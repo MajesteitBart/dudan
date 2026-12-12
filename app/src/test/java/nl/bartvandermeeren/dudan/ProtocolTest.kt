@@ -149,6 +149,15 @@ class TurnReducerTest {
     }
 
     @Test
+    fun approvalWaitIsExcludedFromWorkTimeEvenWhenTheTurnEndsDuringAnotherApproval() {
+        val request = nl.bartvandermeeren.dudan.data.ApprovalRequest("run", "sample", null, listOf("once"), requestId = "a")
+        val waiting = TurnReducer.apply(start, AgentEvent.ApprovalRequested(request), 1000)
+        val running = TurnReducer.apply(waiting, AgentEvent.ApprovalResolved("a"), 11000)
+        val second = TurnReducer.apply(running, AgentEvent.ApprovalRequested(request), 12000)
+        assertEquals(2000L, TurnReducer.finish(second, RunOutcome.Cancelled, null, null, 19000).workedMs)
+    }
+
+    @Test
     fun cancelledKeepsPartialText() {
         val m = reduce(AgentEvent.TextDelta("Half"), AgentEvent.Finished(RunOutcome.Cancelled, null, null))
         assertEquals(MessageState.Cancelled, m.state)

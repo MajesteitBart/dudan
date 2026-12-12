@@ -25,6 +25,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import nl.bartvandermeeren.dudan.chat.FollowUpQueue
+import nl.bartvandermeeren.dudan.chat.FollowUpStore
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.Conversation
 import nl.bartvandermeeren.dudan.chat.MessageState
@@ -127,6 +129,128 @@ class ChatEngineTest {
     }
 
     private fun String.json(): JsonObject = Json.parseToJsonElement(this).jsonObject
+
+    @Test
+    fun completionWaitsForSteerAndAMissingReceiptReplaysOnlyTheOriginalInput() = runBlocking {
+        val finish = CountDownLatch(1)
+        val admission = AtomicInteger()
+        val keys = CopyOnWriteArrayList<String>()
+        val inputs = CopyOnWriteArrayList<String>()
+        script { req ->
+            when (req.path) {
+                "/v1/runs" -> {
+                    inputs += req.body.readUtf8().json().getValue("input").jsonPrimitive.content
+                    MockResponse().setBody("""{"run_id":"r${admission.incrementAndGet()}"}""")
+                }
+                "/v1/runs/r1/events" -> {
+                    finish.await(8, TimeUnit.SECONDS)
+                    sse("""{"event":"run.completed","output":"first"}""")
+                }
+                "/v1/runs/r1/steer" -> {
+                    keys += req.getHeader("Idempotency-Key")!!
+                    finish.countDown()
+                    if (keys.size == 1) MockResponse().setResponseCode(503).setBodyDelay(200, TimeUnit.MILLISECONDS).setBody("{}")
+                    else MockResponse().setBody("""{"accepted":true,"run_id":"r1","input_id":"input","replayed":true}""")
+                }
+                "/v1/runs/r1" -> MockResponse().setBody("""{"run_id":"r1","status":"completed","steers":[{"input_id":"input","taken":true}]}""")
+                "/v1/runs/r2/events" -> sse("""{"event":"run.completed","output":"second"}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val id = withContext(dispatcher) { engine.startNew().also { engine.send(it, "question") } }
+        val flow = withContext(dispatcher) { engine.conversation(id) }
+        withTimeout(8000) { flow.first { it.activeRunId == "r1" } }
+        withContext(dispatcher) {
+            assertTrue(engine.queueFollowUp(id, "steer"))
+            assertTrue(engine.queueFollowUp(id, "later"))
+            engine.steerFollowUp(id, flow.value.followUps.items.first().id)
+        }
+        withTimeout(8000) { flow.first { it.messages.last().text == "second" && !it.isBusy } }
+        assertEquals(listOf("question", "later"), inputs)
+        assertEquals(2, keys.size)
+        assertEquals(keys.first(), keys.last())
+        assertTrue(flow.value.followUps.isEmpty)
+    }
+
+    @Test
+    fun failedFollowUpRetainsOneBatchAndRetriesAnIdenticalRequestAfterSettingsChange() = runBlocking {
+        val finish = CountDownLatch(1)
+        val attempts = CopyOnWriteArrayList<Pair<String?, String>>()
+        script { req ->
+            when (req.path) {
+                "/v1/runs" -> {
+                    attempts += req.getHeader("Idempotency-Key") to req.body.readUtf8()
+                    if (attempts.size == 2) MockResponse().setResponseCode(503)
+                    else MockResponse().setBody("""{"run_id":"r${attempts.size}"}""")
+                }
+                "/v1/runs/r1/events" -> {
+                    finish.await(8, TimeUnit.SECONDS)
+                    sse("""{"event":"run.completed","output":"first"}""")
+                }
+                "/v1/runs/r3/events" -> sse("""{"event":"run.completed","output":"retried"}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val id = withContext(dispatcher) { engine.startNew().also { engine.send(it, "question") } }
+        val flow = withContext(dispatcher) { engine.conversation(id) }
+        withTimeout(8000) { flow.first { it.activeRunId == "r1" } }
+        withContext(dispatcher) { engine.queueFollowUp(id, "keep") }
+        finish.countDown()
+        val failed = withTimeout(8000) { flow.first { it.followUpError != null } }
+        assertEquals("keep", failed.followUps.admitting?.text)
+        assertTrue(failed.followUps.items.isEmpty())
+        withContext(dispatcher) {
+            settings = settings.copy(richReplies = !settings.richReplies)
+            assertTrue(engine.sendFollowUps(id))
+            assertFalse(engine.sendFollowUps(id))
+        }
+        withTimeout(8000) { flow.first { it.messages.last().text == "retried" && !it.isBusy } }
+        assertTrue(attempts[1].first!!.startsWith("followup-"))
+        assertEquals(attempts[1], attempts[2])
+    }
+
+    @Test
+    fun restartReattachesWithoutReadmittingAndAnApprovalCannotBeSteered() = reattach("active", null)
+
+    @Test
+    fun restartBeforeAdmissionReceiptKeepsTheQueueAndUsesTheRunDiscoveredByTheRelay() = reattach(null, "active")
+
+    private fun reattach(savedRun: String?, discoveredRun: String?) = runBlocking {
+        val saved = mutableMapOf("s1" to FollowUpQueue(runId = savedRun).enqueue("item", "keep"))
+        val store = object : FollowUpStore {
+            override fun read(sessionId: String) = saved[sessionId]
+            override fun write(sessionId: String, queue: FollowUpQueue) { saved[sessionId] = queue }
+        }
+        val release = CountDownLatch(1)
+        script { req ->
+            when (req.path) {
+                "/api/sessions/s1/messages" -> MockResponse().setBody(buildJsonObject {
+                    put("session_id", "s1")
+                    put("data", buildJsonArray {})
+                    discoveredRun?.let { put("active_run_id", it) }
+                }.toString())
+                "/v1/runs/active" -> MockResponse().setBody("""{"run_id":"active","session_id":"s1","status":"running","approval":{"command":"test"}}""")
+                "/v1/runs/active/events" -> {
+                    release.await(8, TimeUnit.SECONDS)
+                    sse("""{"event":"run.cancelled"}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val restored = ChatEngine(HermesApi(OkHttpClient()) { settings.server }, scope, store = store) { settings }
+        val flow = withContext(dispatcher) { restored.load("s1"); restored.conversation("s1") }
+        withTimeout(8000) { flow.first { it.activeRunId == "active" } }
+        withContext(dispatcher) {
+            assertTrue(flow.value.messages.last().approval != null)
+            restored.steerFollowUp("s1", "item")
+            assertEquals("keep", flow.value.followUps.waiting.single().text)
+            assertTrue(restored.conversation("s2").value.followUps.isEmpty)
+        }
+        release.countDown()
+        withTimeout(8000) { flow.first { !it.isBusy && it.followUps.stopped } }
+        assertFalse(requests.any { it.startsWith("POST") })
+        assertEquals("keep", flow.value.followUps.waiting.single().text)
+    }
 
     @Test
     fun everyTurnTellsHermesWhereItWasAsked() {

@@ -37,7 +37,7 @@ import okhttp3.Response
 class HermesApi(
     private val http: OkHttpClient,
     private val server: suspend () -> ServerConfig,
-) {
+) : PushDevices {
     data class ServerConfig(val baseUrl: String, val apiKey: String)
 
     class HermesException(val status: Int, override val message: String, val code: String? = null) : IOException(message)
@@ -101,6 +101,9 @@ class HermesApi(
 
     // Desktop requests use fixed routes on the configured server. Disable automatic POST retries and redirects.
     private val desktopHttp by lazy { http.newBuilder().cache(null).retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).callTimeout(15, java.util.concurrent.TimeUnit.SECONDS).build() }
+
+    /** Keep a multi-request operation on the account that started it, even across a settings change. */
+    fun forServer(config: ServerConfig) = HermesApi(http.newBuilder().followRedirects(false).followSslRedirects(false).build()) { config }
 
     /** A viewer keeps its original authenticated server, including during release after settings change. */
     suspend fun desktopClient(): HermesApi {
@@ -214,6 +217,45 @@ class HermesApi(
         send(request("api", "sessions", id).patch(body.toBody()).build())
     }
 
+    // ---- Push wakes (see PushWake.kt) ----------------------------------------------------------
+
+    override suspend fun registerPushDevice(token: String, instance: String): String? {
+        val body = buildJsonObject {
+            put("token", token)
+            put("platform", "android")
+            put("instance", instance)
+        }
+        return try {
+            sendJson(request("v1", "push", "devices").post(body.toBody()).build()).asObject()?.str("device_id")
+        } catch (e: HermesException) {
+            if (e.status == 404) null else throw e
+        }
+    }
+
+    override suspend fun unregisterPushDevice(deviceId: String) {
+        try {
+            send(request("v1", "push", "devices", deviceId).delete().build())
+        } catch (e: HermesException) {
+            if (e.status != 404) throw e
+        }
+    }
+
+    /** What [wake] points at, or null when it expired or belongs to another account. */
+    suspend fun pushWake(wake: PushWake): WakeTarget? {
+        val o = try {
+            getJson("v1", "push", "wakes", wake.id).asObject()
+        } catch (e: HermesException) {
+            if (e.status == 404 || e.status == 403) return null else throw e
+        } ?: return null
+        val session = o.str("session_id")?.takeIf { it.isNotBlank() } ?: return null
+        val kind = when (o.str("kind")) {
+            "reply" -> WakeTarget.Kind.Reply
+            "heartbeat" -> WakeTarget.Kind.Heartbeat
+            else -> return null
+        }
+        return WakeTarget(kind, session, o.str("run_id"), o.str("result_id"))
+    }
+
     suspend fun deleteSession(id: String) {
         send(request("api", "sessions", id).delete().build())
     }
@@ -250,7 +292,8 @@ class HermesApi(
 
     private fun messagePage(root: JsonElement): MessagePage {
         val o = root.asObject()
-        return MessagePage(o?.str("session_id"), o?.get("data").asArray().orEmpty().mapNotNull { it.asObject()?.let(HermesMessage::from) })
+        return MessagePage(o?.str("session_id"), o?.get("data").asArray().orEmpty().mapNotNull { it.asObject()?.let(HermesMessage::from) },
+            o?.str("active_run_id")?.takeIf { it.isNotBlank() })
     }
 
     // ---- Agent turns ----------------------------------------------------------------------------
@@ -276,13 +319,17 @@ class HermesApi(
         model: ModelChoice,
         instructions: String?,
         idempotencyKey: String?,
-    ): RunAdmission {
-        val body = buildJsonObject {
+    ): RunAdmission = admitRun(runBody(sessionId, input, model, instructions), idempotencyKey)
+
+    internal fun runBody(sessionId: String, input: String, model: ModelChoice, instructions: String?) =
+        buildJsonObject {
             put("input", input)
             put("session_id", sessionId)
             putModel(model)
             if (!instructions.isNullOrBlank()) put("instructions", instructions)
         }
+
+    internal suspend fun admitRun(body: JsonObject, idempotencyKey: String?): RunAdmission {
         val request = request("v1", "runs").post(body.toBody())
         if (idempotencyKey != null) request.header("Idempotency-Key", idempotencyKey)
         val root = sendJson(request.build()).asObject()
@@ -298,13 +345,51 @@ class HermesApi(
 
     suspend fun runStatus(runId: String): RunStatus {
         val o = getJson("v1", "runs", runId).asObject() ?: JsonObject(emptyMap())
+        if (o.str("run_id")?.let { it != runId } == true) throw IOException("Unexpected run")
         return RunStatus(
+            sessionId = o.str("session_id"),
+            steers = o["steers"].asArray()?.mapNotNull { entry ->
+                val row = entry.asObject() ?: return@mapNotNull null
+                val id = row.str("input_id") ?: return@mapNotNull null
+                id to (row.bool("taken") ?: return@mapNotNull null)
+            }?.toMap(),
             status = o.str("status").orEmpty(),
             output = o.str("output"),
             error = o.str("error"),
             approval = o["approval"].asObject()?.let(AgentEventParser::parseApproval),
             attachments = OutboundAttachment.parse(o["attachments"]),
+            pendingSteer = o.str("pending_steer")?.takeIf { it.isNotBlank() },
         )
+    }
+
+    /**
+     * Sends [text] into the running [runId] (`POST /v1/runs/{id}/steer`). The same [idempotencyKey]
+     * joins the steer already admitted, even after the run ended. False when the run no longer takes
+     * steers (`409 run_not_accepting_steer`); the caller then sends the text as the next turn.
+     */
+    suspend fun steerRun(runId: String, text: String, idempotencyKey: String): Boolean =
+        steerReceipt(runId, text, idempotencyKey) != null
+
+    data class SteerReceipt(val inputId: String?)
+
+    suspend fun steerReceipt(runId: String, text: String, idempotencyKey: String): SteerReceipt? {
+        val request = request("v1", "runs", runId, "steer")
+            .header("Idempotency-Key", idempotencyKey)
+            .post(buildJsonObject { put("input", text) }.toBody())
+            .build()
+        return try {
+            // Only an explicit acceptance counts: a server without the steer route may answer 200 with
+            // something else, and showing that as sent would lose the message.
+            val result = sendJson(request).asObject() ?: throw IOException("Missing steer response")
+            if (result.str("run_id")?.let { it != runId } == true) throw IOException("Unexpected steer target")
+            when {
+                result["accepted"] == JsonPrimitive(true) -> SteerReceipt(result.str("input_id"))
+                result["accepted"] == JsonPrimitive(false) || result.str("object") == "hermes.run" -> null
+                else -> throw IOException("Unconfirmed steer")
+            }
+        } catch (e: HermesException) {
+            if (e.status in setOf(404, 405) || (e.status == 409 && e.code == "run_not_accepting_steer")) null else throw e
+        }
     }
 
     suspend fun stopRun(runId: String) {
@@ -384,11 +469,26 @@ class HermesApi(
             segments.forEach { addPathSegment(it) }
             query.forEach { (key, value) -> if (value != null) addQueryParameter(key, value) }
         }.build()
-        return Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer ${config.apiKey}")
-            .header("Accept", "application/json")
+        return Request.Builder().url(url).header("Accept", "application/json").apply {
+            if (config.apiKey.startsWith("dudan1.")) {
+                val parts = config.apiKey.split('.')
+                val origin = url.newBuilder().encodedPath("/").query(null).fragment(null).build().toString().removeSuffix("/")
+                val digest = java.security.MessageDigest.getInstance("SHA-256").digest(origin.toByteArray())
+                val expected = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+                if (!url.isHttps || parts.size != 5 || parts[1] != expected || base.encodedPath != "/" ||
+                    base.query != null || base.fragment != null || base.username.isNotEmpty() || base.password.isNotEmpty() ||
+                    !parts[2].matches(Regex("[a-f0-9]{32}")) || parts.drop(3).any { !it.matches(Regex("[A-Za-z0-9_-]{43}")) }) {
+                    throw HermesException(0, "Use the HTTPS address paired with this device key.")
+                }
+                // Keep both secrets in Authorization so the edge's standard log redaction covers them.
+                header("Authorization", "Bearer dudan1." + parts.drop(2).joinToString("."))
+            } else header("Authorization", "Bearer " + config.apiKey)
+        }
     }
+
+    private val relayHttp by lazy { http.newBuilder().followRedirects(false).followSslRedirects(false).build() }
+
+    private fun client(request: Request) = if (request.header("Authorization")?.startsWith("Bearer dudan1.") == true) relayHttp else http
 
     private suspend fun getJson(vararg segments: String, query: Map<String, String?> = emptyMap()): JsonElement =
         sendJson(request(*segments, query = query).get().build())
@@ -401,7 +501,7 @@ class HermesApi(
 
     /** The answer's JSON, and the server's clock when it answered in seconds, from its Date header; null without one. */
     private suspend fun exchange(request: Request): Pair<JsonElement, Double?> {
-        val response = http.newCall(request).await()
+        val response = client(request).newCall(request).await()
         // Own the response from here on, so cancellation before the IO switch still closes it.
         try {
             return withContext(Dispatchers.IO) {
@@ -416,7 +516,8 @@ class HermesApi(
     }
 
     private fun sse(makeRequest: suspend () -> Request): Flow<AgentEvent> = callbackFlow {
-        val call = http.newCall(makeRequest())
+        val request = makeRequest()
+        val call = client(request).newCall(request)
         val reader = launch(Dispatchers.IO) {
             try {
                 call.execute().use { resp ->

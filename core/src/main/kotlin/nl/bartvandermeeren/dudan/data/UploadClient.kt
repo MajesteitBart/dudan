@@ -240,6 +240,7 @@ class UploadClient(
     private class OffsetMismatch(message: String, val serverOffset: Long) : UploadException(message, 409, "offset_mismatch")
 
     private fun request(c: Config, vararg segments: String, query: Map<String, String> = emptyMap()): Request.Builder {
+        if (c.apiKey.startsWith("dudan1.")) throw java.io.IOException("Uploads are unavailable on the chat relay.")
         val base: HttpUrl = c.baseUrl.toHttpUrlOrNull() ?: throw UploadException("The upload server address isn't valid.")
         val url = base.newBuilder().apply {
             segments.forEach { addPathSegment(it) }

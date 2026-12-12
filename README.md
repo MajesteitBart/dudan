@@ -62,7 +62,7 @@ Six backgrounds, eight accent colors, frosted glass and a layout that adapts to 
 
 ## Get started
 
-You'll need Android 12 or later on a 64-bit ARM phone, a Booper app channel or Hermes API server, and Tailscale connecting the phone and server. Download the APK from the [latest release](https://github.com/MajesteitBart/dudan/releases/latest), or build it yourself.
+You'll need Android 12 or later on a 64-bit ARM phone, a Booper app channel or Hermes API server, and a private connection to the server. Use Tailscale for direct access or the optional [HTTPS chat relay](docs/mobile-relay.md) for Booper. Download the APK from the [latest release](https://github.com/MajesteitBart/dudan/releases/latest), or build it yourself.
 
 For guided installation, [copy the setup prompt and let your agent prepare Hermes and walk you through the phone setup](skills/README.md#let-your-agent-set-it-up).
 

@@ -61,10 +61,21 @@ data class UiMessage(
     val origin: TurnOrigin? = null,
     /** Set on a scheduled task's result. It is no turn's answer: see HistoryMapper. */
     val scheduled: ScheduledLabel? = null,
+    /** Steering inputs accepted for this reply, keyed by local input ID. */
+    val steeringInputs: Map<String, String> = emptyMap(),
+    private val waitingSince: Long? = null,
+    private val waitedMs: Long = 0,
 ) {
     val isStreaming: Boolean get() = state == MessageState.Streaming
     val reviewsBackground: Boolean get() = review != null
-    val workedMs: Long? get() = if (startedAtMs != null && finishedAtMs != null) finishedAtMs - startedAtMs else null
+    fun withApproval(request: ApprovalRequest?, nowMs: Long): UiMessage {
+        if (request != null) return copy(approval = request, waitingSince = waitingSince ?: nowMs)
+        val pause = waitingSince?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L
+        return copy(approval = null, waitingSince = null, waitedMs = waitedMs + pause)
+    }
+
+    fun workingTime(nowMs: Long) = startedAtMs?.let { ((waitingSince ?: nowMs) - it - waitedMs).coerceAtLeast(0L) }
+    val workedMs: Long? get() = finishedAtMs?.let(::workingTime)
 }
 
 /**
@@ -85,6 +96,13 @@ data class Conversation(
     /** "Review and finish" is checking with Hermes before it starts the turn. */
     val reviewing: Boolean = false,
     val reviewError: String? = null,
+    /** Messages typed while a turn runs, in order; see [FollowUpQueue]. */
+    val followUps: FollowUpQueue = FollowUpQueue(),
+    /** Why the last steer didn't reach the running turn; the item stays queued. */
+    val followUpError: FollowUpNotice? = null,
+    val checkingQueue: Boolean = false,
+    /** The run this chat's turn is in, once the server named it; only that run takes steers. */
+    val activeRunId: String? = null,
 ) {
     val isBusy: Boolean get() = messages.lastOrNull()?.isStreaming == true
     val showGreeting: Boolean get() = messages.isEmpty() && !loading && loadError == null

@@ -77,7 +77,7 @@ data class SessionSummary(
 data class ToolCallRef(val id: String?, val name: String, val arguments: String?)
 
 /** Rows of a session's transcript. [sessionId] is the live session Hermes resolved, which changes when it compresses a chat. */
-data class MessagePage(val sessionId: String?, val messages: List<HermesMessage>)
+data class MessagePage(val sessionId: String?, val messages: List<HermesMessage>, val activeRunId: String? = null)
 
 /** Which scheduled task delivered a result row, from Clark's `scheduled: {job_id, title}`; either can be missing. */
 data class ScheduledRef(val jobId: String?, val title: String?)
@@ -452,6 +452,10 @@ data class RunStatus(
     val error: String?,
     val approval: ApprovalRequest?,
     val attachments: List<OutboundAttachment> = emptyList(),
+    /** On an ended run: the steers its model never read, one per line, which the client sends again. */
+    val pendingSteer: String? = null,
+    val sessionId: String? = null,
+    val steers: Map<String, Boolean>? = null,
 ) {
     val isTerminal: Boolean get() = status in setOf("completed", "failed", "cancelled", "interrupted")
     val outcome: RunOutcome

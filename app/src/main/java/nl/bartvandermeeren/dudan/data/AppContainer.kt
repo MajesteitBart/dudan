@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -58,7 +59,14 @@ class AppContainer(context: Context) {
 
     val skillCatalog = SkillCatalog(api, appScope) { settingsSnapshot.value.harness }
 
-    val engine = ChatEngine(api, appScope, skills = skillCatalog::skills) { settings.current() }
+    internal val followUps = AndroidFollowUpStore(appContext)
+    val engine = ChatEngine(api, appScope, skills = skillCatalog::skills, store = followUps) { settings.current() }
+
+    val pushWakes = PushWakes(appContext, api, settings)
+
+    fun syncPush() {
+        if (pushProvider !== PushTransport.None) PushWorker.enqueue(appContext)
+    }
 
     val kokoroModel = ModelPackage(appContext, http, appScope, ModelPackage.KOKORO)
 
@@ -89,8 +97,28 @@ class AppContainer(context: Context) {
         if (WakeWordService.listens(settingsSnapshot.value)) WakeWordService.start(appContext)
     }
 
+    // Publish a changed account to the UI only after the previous engine and queue scope are gone.
+    internal val chatSettings = MutableStateFlow<AppSettings?>(null)
+
     init {
-        ReplyNotifier(appContext, engine, settings, appScope)
+        appScope.launch {
+            settings.flow.collect { current ->
+                val account = PushWakes.accountOf(current.server)
+                if (followUps.account != null && followUps.account != account) {
+                    engine.reset()
+                    skillCatalog.reset()
+                    val manager = appContext.getSystemService(android.app.NotificationManager::class.java)
+                    manager?.activeNotifications?.filter { it.notification.channelId in setOf("scheduled", "replies") }
+                        ?.forEach { manager.cancel(it.tag, it.id) }
+                }
+                if (followUps.account != account) {
+                    followUps.account = account
+                    syncPush()
+                }
+                chatSettings.value = current
+            }
+        }
+        ReplyNotifier(appContext, engine, settings, appScope, pushWakes)
         appScope.launch {
             settings.flow.map { WakeWordService.listens(it) }.distinctUntilChanged().collect { on ->
                 if (on) {

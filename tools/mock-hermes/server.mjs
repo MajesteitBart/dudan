@@ -39,6 +39,8 @@ import { CLARK, handleJobs, jobEndpoints, seedJobs, setResultSink } from "./jobs
 
 const PORT = Number(process.argv[2] ?? 8642);
 const UPLOAD_PORT = Number(process.argv[3] ?? 8645);
+const HOST = process.env.MOCK_HOST ?? "0.0.0.0";
+const followUpAttempts = new Set();
 const KEY = process.env.MOCK_KEY ?? "dev-key-dudan-0000000000";
 const LANG = process.env.MOCK_LANG === "en" ? "en" : "nl";
 const SKILL_DETAIL = process.env.MOCK_NO_SKILL_DETAIL !== "1";
@@ -590,6 +592,11 @@ const server = http.createServer(async (req, res) => {
 
   if (path === "/v1/runs" && req.method === "POST") {
     const body = await readBody(req);
+    const key = req.headers["idempotency-key"];
+    if (process.env.MOCK_FAIL_FOLLOWUP === "1" && key?.startsWith("followup-") && !followUpAttempts.has(key)) {
+      followUpAttempts.add(key);
+      return send(res, 503, { error: { message: "Synthetic admission failure" } });
+    }
     const s = sessions.get(body.session_id);
     if (!s) return send(res, 404, { error: { message: "Session not found" } });
     console.log("  run", body.session_id, "model:", body.provider ?? "-", body.model ?? "(server default)", JSON.stringify(body.model_options ?? {}));
@@ -602,7 +609,7 @@ const server = http.createServer(async (req, res) => {
       for (const l of run.listeners) l(event);
     };
     (async () => {
-      await sleep(300);
+      await sleep(Number(process.env.MOCK_RUN_DELAY_MS ?? 300));
       const result = await agentTurn(s, body.input, emit, run.control, body.instructions);
       run.status = result.status;
       run.output = result.output ?? null;
@@ -626,6 +633,18 @@ const server = http.createServer(async (req, res) => {
       res.on("close", () => run.listeners.delete(write));
       return;
     }
+    if (parts[3] === "steer" && req.method === "POST") {
+      const key = req.headers["idempotency-key"];
+      const { input } = await readBody(req);
+      run.steers ??= new Map();
+      if (run.steers.has(key)) return send(res, 200, { ...run.steers.get(key), replayed: true });
+      if (run.status !== "running" || input.startsWith("Wait ")) {
+        return send(res, 409, { error: { code: "run_not_accepting_steer", message: "Turn closed" } });
+      }
+      const receipt = { object: "hermes.run.steer", run_id: parts[2], accepted: true, input_id: randomUUID() };
+      run.steers.set(key, receipt);
+      return send(res, 200, receipt);
+    }
     if (parts[3] === "stop") {
       run.control.stopped = true;
       return send(res, 200, { run_id: parts[2], status: "stopping" });
@@ -641,7 +660,7 @@ const server = http.createServer(async (req, res) => {
   send(res, 404, { error: { message: `No route ${req.method} ${path}` } });
 });
 
-server.listen(PORT, "0.0.0.0", () => console.log(`mock hermes on http://0.0.0.0:${PORT} key=${KEY}`));
+server.listen(PORT, HOST, () => console.log("mock hermes on", HOST, PORT));
 
 // Upload service ---------------------------------------------------------------------------------
 // Stand-in for tools/hermes-upload/dudan_upload.py with the same endpoints, status codes and error
@@ -797,4 +816,4 @@ const uploadServer = http.createServer(async (req, res) => {
 });
 
 mkdirSync(join(UPLOAD_DIR, ".partial"), { recursive: true });
-uploadServer.listen(UPLOAD_PORT, "0.0.0.0", () => console.log(`mock upload service on http://0.0.0.0:${UPLOAD_PORT}, files in ${UPLOAD_DIR}`));
+uploadServer.listen(UPLOAD_PORT, HOST, () => console.log(`mock upload service on http://${HOST}:${UPLOAD_PORT}, files in ${UPLOAD_DIR}`));

@@ -49,6 +49,7 @@ class ReplyNotifier(
     private val engine: ChatEngine,
     private val settings: SettingsRepository,
     scope: CoroutineScope,
+    private val pushes: PushWakes,
 ) {
     private var lastSeq = engine.completedTurns.value?.seq ?: 0L
     private val acks = DeliveryAcks(context)
@@ -58,11 +59,14 @@ class ReplyNotifier(
             engine.completedTurns.collect { turn ->
                 if (turn == null || turn.seq <= lastSeq) return@collect
                 lastSeq = turn.seq
+                val current = settings.current()
+                val account = PushWakes.accountOf(current.server)
+                turn.runId?.let { if (!pushes.claim(account, it)) return@collect }
                 if (!AppVisibility.anyVisible && !PhoneControl.openedSomething(turn.tools)) {
                     // An answer with only files names them; file names aren't markdown.
                     val body = if (turn.text.isNotBlank()) SpeechText.fromMarkdown(turn.text)
                     else context.resources.getQuantityString(R.plurals.attachment_notification, turn.files.size, turn.files.size, turn.files.joinToString(", "))
-                    post(turn.sessionId, CHANNEL, R.string.notification_channel_replies, settings.current().assistantName, body)
+                    postChatNotification(context, turn.sessionId, CHANNEL, R.string.notification_channel_replies, current.assistantName, body, account = account)
                 }
             }
         }
@@ -107,6 +111,7 @@ internal fun postChatNotification(
     body: String,
     tag: String? = null,
     id: Int = sessionId.hashCode(),
+    account: String? = null,
 ) {
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
     val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -114,6 +119,8 @@ internal fun postChatNotification(
     val open = Intent(context, MainActivity::class.java)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         .putExtra(MainActivity.EXTRA_SESSION_ID, sessionId)
+    open.identifier = "$account/$sessionId"
+    if (account != null) open.putExtra(MainActivity.EXTRA_ACCOUNT, account)
     val pending = PendingIntent.getActivity(
         context, sessionId.hashCode(), open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )

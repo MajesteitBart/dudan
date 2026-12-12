@@ -25,6 +25,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.AccountTree
@@ -201,7 +204,7 @@ fun AssistantMessageItem(
     ) {
         message.scheduled?.let { ScheduledLabelRow(it, chatTitle) }
         val hasWork = message.steps.isNotEmpty() || message.reasoning.isNotBlank()
-        if (message.isStreaming && message.text.isEmpty() && !hasWork) {
+        if (message.isStreaming && message.approval == null && message.text.isEmpty() && !hasWork) {
             WorkingRow(
                 label = stringResource(
                     when {
@@ -213,7 +216,7 @@ fun AssistantMessageItem(
             )
         }
         if (hasWork) WorkPanel(message)
-        if (message.isStreaming && message.reconnecting && hasWork) {
+        if (message.isStreaming && message.reconnecting && (hasWork || message.text.isNotBlank() || message.approval != null)) {
             Text(stringResource(R.string.status_reconnecting, LocalHarness.current.name), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
         }
         message.approval?.let { ApprovalCard(it, onApproval) }
@@ -392,7 +395,7 @@ private fun ShimmerText(text: String) {
 private fun WorkPanel(message: UiMessage) {
     var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    if (message.isStreaming) {
+    if (message.isStreaming && message.approval == null) {
         LaunchedEffect(message.id) {
             while (true) {
                 now = System.currentTimeMillis()
@@ -403,6 +406,7 @@ private fun WorkPanel(message: UiMessage) {
     val running = message.steps.lastOrNull { it.running }
     val title = when {
         message.isStreaming && message.stopping -> stringResource(R.string.status_stopping)
+        message.approval != null -> stringResource(R.string.approval_waiting)
         message.isStreaming && running != null -> stringResource(R.string.work_running_tool, prettyToolName(running.title))
         message.isStreaming -> stringResource(R.string.work_running)
         else -> {
@@ -410,7 +414,7 @@ private fun WorkPanel(message: UiMessage) {
             if (ms != null && ms > 0) stringResource(R.string.work_done_duration, formatDuration(ms)) else stringResource(R.string.work_done)
         }
     }
-    val elapsed = message.startedAtMs?.let { formatDuration(now - it) }
+    val elapsed = message.workingTime(now)?.let(::formatDuration)
     Column(
         Modifier
             .fillMaxWidth()
@@ -425,7 +429,9 @@ private fun WorkPanel(message: UiMessage) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (message.isStreaming) {
+            if (message.approval != null) {
+                Icon(Icons.Outlined.Shield, null, tint = Palette.SparkAmber, modifier = Modifier.size(20.dp))
+            } else if (message.isStreaming) {
                 DudanMark(size = 20.dp, working = true)
             } else {
                 DudanMark(size = 18.dp)
@@ -438,7 +444,7 @@ private fun WorkPanel(message: UiMessage) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            if (message.isStreaming && elapsed != null) {
+            if (message.isStreaming && message.approval == null && elapsed != null) {
                 Text(elapsed, style = MaterialTheme.typography.bodyMedium, color = Palette.TextTertiary)
             }
             Icon(
@@ -571,6 +577,19 @@ private fun ApprovalCard(request: ApprovalRequest, onChoice: (String) -> Unit) {
                     )
                 }
             }
+            Text(stringResource(R.string.approval_scope), style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary)
+            var confirmAlways by remember(request) { mutableStateOf(false) }
+            if (confirmAlways) {
+                AlertDialog(
+                    onDismissRequest = { confirmAlways = false },
+                    title = { Text(stringResource(R.string.approval_always_confirm)) },
+                    text = { Text(request.command ?: request.description.orEmpty()) },
+                    confirmButton = {
+                        TextButton(onClick = { confirmAlways = false; onChoice("always") }) { Text(approvalLabel("always")) }
+                    },
+                    dismissButton = { TextButton(onClick = { confirmAlways = false }) { Text(stringResource(R.string.cancel)) } },
+                )
+            }
             val primary = request.choices.firstOrNull { it != "deny" }
             val accent = LocalAccent.current
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -580,7 +599,9 @@ private fun ApprovalCard(request: ApprovalRequest, onChoice: (String) -> Unit) {
                     Box(
                         Modifier
                             .then(if (isPrimary) Modifier.pane(CircleShape, accent.color) else Modifier.outlined(CircleShape))
-                            .clickable(enabled = request.pendingChoice == null) { onChoice(choice) },
+                            .clickable(enabled = request.pendingChoice == null) {
+                                if (choice == "always") confirmAlways = true else onChoice(choice)
+                            }.heightIn(min = 48.dp), contentAlignment = Alignment.Center,
                     ) {
                         Row(
                             Modifier.padding(horizontal = 16.dp, vertical = 10.dp),

@@ -222,7 +222,10 @@ object HistoryMapper {
             }
             if (reply != null) ids[reply] = message.id
         }
-        return if (ids.isEmpty()) transcript else transcript.mapIndexed { index, message -> ids[index]?.let { message.copy(id = it) } ?: message }
+        return if (ids.isEmpty()) transcript else transcript.mapIndexed { index, message -> ids[index]?.let { id ->
+            val original = shown.firstOrNull { it.id == id }
+            message.copy(id = id, steeringInputs = original?.steeringInputs.orEmpty())
+        } ?: message }
     }
 
     /** One-line summary of tool arguments: the command, query, URL or path when there is one. */

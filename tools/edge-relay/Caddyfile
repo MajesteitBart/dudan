@@ -1,0 +1,24 @@
+# The private relay initiates SSH remote forwarding to this loopback port.
+# The port is never an upstream API, even when both services run on one host.
+{
+    servers {
+        timeouts {
+            read_body 30s
+            idle 5m
+        }
+    }
+}
+
+{$DUDAN_RELAY_HOST} {
+    @browser header Origin *
+    respond @browser 403
+    request_body {
+        max_size 1MB
+    }
+    reverse_proxy 127.0.0.1:18701 {
+        flush_interval -1
+        header_up X-Dudan-Peer {remote_host}
+        header_up -Cookie
+        header_down -Set-Cookie
+    }
+}
