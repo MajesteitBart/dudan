@@ -69,8 +69,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val api = container.api
     val skillCatalog = container.skillCatalog
 
-    val settings: StateFlow<AppSettings?> = container.settings.flow
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val settings: StateFlow<AppSettings?> = container.chatSettings
 
     val sessions = engine.sessions
 
@@ -83,15 +82,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, Conversation(_currentId.value, isNew = true))
 
     var screen by mutableStateOf(Screen.Chat)
-    var composerText by mutableStateOf("")
-    private val drafts = mutableMapOf<String, String>()
+    private var draftText by mutableStateOf("")
+    private var draftSave: Job? = null
+    private var draftSaveKey: String? = null
+    var composerText: String
+        get() = draftText
+        set(value) {
+            draftText = value
+            draftSave?.cancel()
+            val id = _currentId.value
+            if (engine.conversation(id).value.isNew) return
+            val key = container.followUps.draftKey(id) ?: return
+            draftSaveKey = key
+            // Clear on send immediately. Encrypt after a short typing pause instead of every keystroke.
+            draftSave = viewModelScope.launch {
+                if (value.isNotBlank()) kotlinx.coroutines.delay(250)
+                container.followUps.writeDraft(key, value)
+            }
+        }
 
     /** A notification can open this chat or another while a follow-up is still being typed. */
     private fun switchDraft(id: String) {
         if (_currentId.value == id) return
-        if (composerText.isNotBlank() && !conversation.value.isNew) drafts[_currentId.value] = composerText
+        if (draftSave?.isActive == true) {
+            draftSave?.cancel()
+            draftSaveKey?.let { container.followUps.writeDraft(it, draftText) }
+        }
         _currentId.value = id
-        composerText = drafts.remove(id).orEmpty()
+        draftText = container.followUps.draftKey(id)?.let(container.followUps::readDraft).orEmpty()
         clearAttachments()
     }
     val attachments = mutableStateListOf<Attachment>()
@@ -137,9 +155,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val server = s?.server ?: return@collect
                 if (previousServer != null && previousServer != server) {
                     modelCatalog.value = null
-                    drafts.clear()
+                    draftSave?.cancel()
                     _currentId.value = engine.startNew()
-                    composerText = ""
+                    draftText = ""
                     clearAttachments()
                     engine.refreshSessions()
                     loadModels()
@@ -552,7 +570,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val supertonicModel get() = container.supertonicModel
 
     fun deleteSession(id: String) {
-        engine.deleteSession(id) { if (_currentId.value == id) newChat() }
+        val key = container.followUps.draftKey(id)
+        engine.deleteSession(id) {
+            if (_currentId.value == id) newChat()
+            if (key != null) container.followUps.writeDraft(key, "")
+        }
     }
 
     fun renameSession(id: String, title: String) = engine.renameSession(id, title)

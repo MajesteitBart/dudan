@@ -12,7 +12,7 @@ The relay allows text runs, events, steering, stop, approvals, session creation,
 
 The [chat engine](../core/src/main/kotlin/nl/bartvandermeeren/dudan/chat/ChatEngine.kt) sends waiting rows together, in order, after a completed turn. Stop or failure leaves them for manual sending. Reopen the conversation to recover an interrupted run. **Retry** reuses the saved request and key. To abandon a failed send, open its row and choose **Stop retrying**. The first request may already have reached the server.
 
-Android encrypts the [queue](../app/src/main/java/nl/bartvandermeeren/dudan/data/AndroidFollowUpStore.kt) for each server, key and chat. The relay remembers runs it admitted. Discovering runs started on other connections would require the server to include `active_run_id` on the session's messages page.
+Android encrypts the [queue](../app/src/main/java/nl/bartvandermeeren/dudan/data/AndroidFollowUpStore.kt) and text drafts for existing chats separately for each server and key. Drafts save after a short typing pause. Reopen the chat to restore one. The relay remembers runs it admitted. Discovering runs started on other connections would require the server to include `active_run_id` on the session's messages page.
 
 ## 1. Check the software locally
 
