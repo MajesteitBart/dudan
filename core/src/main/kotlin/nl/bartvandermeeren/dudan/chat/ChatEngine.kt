@@ -70,6 +70,8 @@ class ChatEngine(
         val origin: TurnOrigin,
         /** Set for "Review result and finish"; see [reviewBackground]. */
         var review: ReviewRequest? = null,
+        /** Set when this turn carries queued follow-ups; the same batch always admits the same run. */
+        val followUpKey: String? = null,
     ) {
         val input: String = AttachmentNotes.compose(text, files)
         val startedAt = System.currentTimeMillis()
@@ -298,7 +300,85 @@ class ChatEngine(
         images: List<PreparedImage> = emptyList(),
         files: List<FileRef> = emptyList(),
         origin: TurnOrigin = TurnOrigin(device = device),
-    ): Boolean = startTurn(sessionId, text, images, files, origin)
+    ): Boolean {
+        // While a turn runs, plain text waits in the chat's queue instead of being dropped.
+        if (flowFor(sessionId).value.isBusy && images.isEmpty() && files.isEmpty()) return queueFollowUp(sessionId, text)
+        return startTurn(sessionId, text, images, files, origin)
+    }
+
+    // ---- Follow-ups while a turn runs -----------------------------------------------------------
+
+    /** Queues [text] behind the running turn. False when it is blank or nothing is running. */
+    fun queueFollowUp(sessionId: String, text: String): Boolean {
+        val flow = flowFor(sessionId)
+        if (text.isBlank() || !flow.value.isBusy) return false
+        flow.update { it.copy(followUps = it.followUps.enqueue("fu-" + nextLocalId(), text), followUpError = null) }
+        return true
+    }
+
+    /** Drops a follow-up that hasn't been sent anywhere yet. */
+    fun cancelFollowUp(sessionId: String, id: String) {
+        flowFor(sessionId).update { it.copy(followUps = it.followUps.cancel(id), followUpError = null) }
+    }
+
+    /**
+     * Sends a queued follow-up into the running turn now. It only shows as sent once the server
+     * accepted it; a refusal or a failed request puts it back in line with the text intact.
+     */
+    fun steerFollowUp(sessionId: String, id: String) {
+        val flow = flowFor(sessionId)
+        val turn = turns[sessionId] ?: return
+        val runId = turn.runId?.takeIf { turn.usesRuns } ?: return
+        val started = flow.value.followUps.beginSteer(id, runId) ?: return
+        val item = started.items.first { it.id == id }
+        flow.update { it.copy(followUps = started, followUpError = null) }
+        scope.launch {
+            val accepted = try {
+                api.steerRun(runId, item.text, id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                flow.update { it.copy(followUpError = "Couldn't reach the running turn. It will go out next.") }
+                false
+            }
+            flow.update { it.copy(followUps = if (accepted) it.followUps.steerAccepted(id) else it.followUps.steerRefused(id)) }
+            // The turn may have ended while the steer was out; settle it the way the end of a turn does.
+            if (turns[sessionId]?.runId != runId) settleFollowUps(sessionId, runId, completed = true)
+        }
+    }
+
+    /** Sends every waiting follow-up as one turn, for example after the turn they waited on failed or stopped. */
+    fun sendFollowUps(sessionId: String): Boolean {
+        val flow = flowFor(sessionId)
+        if (flow.value.isBusy) return false
+        val (rest, batch) = flow.value.followUps.drain() ?: return false
+        flow.update { it.copy(followUps = rest, followUpError = null) }
+        return startTurn(sessionId, batch.text, followUpKey = batch.idempotencyKey)
+    }
+
+    /**
+     * After [runId] ended: steers its model never read come back in line, then a completed turn sends
+     * what waits as the next turn. A stopped or failed turn leaves the queue for the user to send.
+     */
+    private suspend fun settleFollowUps(sessionId: String, runId: String?, completed: Boolean) {
+        val flow = conversations[sessionId] ?: return
+        if (flow.value.followUps.isEmpty) return
+        if (runId != null && flow.value.followUps.items.any { it.steeredRun == runId && it.state == QueuedFollowUp.State.Steered }) {
+            var pending: String? = null
+            for (attempt in 0 until 3) {
+                try {
+                    val status = api.runStatus(runId)
+                    if (status.isTerminal) { pending = status.pendingSteer; break }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+                delay(1_000L * (attempt + 1))
+            }
+            flow.update { it.copy(followUps = it.followUps.runEnded(runId, pending)) }
+        }
+        if (completed && !flow.value.isBusy) sendFollowUps(sessionId)
+    }
 
     private fun startTurn(
         sessionId: String,
@@ -307,6 +387,7 @@ class ChatEngine(
         files: List<FileRef> = emptyList(),
         origin: TurnOrigin = TurnOrigin(device = device),
         review: ReviewRequest? = null,
+        followUpKey: String? = null,
     ): Boolean {
         val flow = flowFor(sessionId)
         if (flow.value.isBusy || (text.isBlank() && images.isEmpty() && files.isEmpty())) return false
@@ -320,7 +401,7 @@ class ChatEngine(
         val wasNew = flow.value.isNew
         flow.update { it.copy(messages = it.messages + user + assistant, loaded = true, loadError = null) }
         if (wasNew) addOptimisticSession(sessionId, text.ifBlank { files.joinToString(", ") { it.name } })
-        val turn = Turn(sessionId, user.id, assistant.id, text, images, files, origin, review)
+        val turn = Turn(sessionId, user.id, assistant.id, text, images, files, origin, review, followUpKey)
         turns[sessionId] = turn
         syncActivity()
         turn.job = scope.launch { runTurn(turn) }
@@ -506,9 +587,13 @@ class ChatEngine(
                 val rich = turn.review?.richReplies ?: settings.richReplies
                 val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage)
                 val events: Flow<AgentEvent> = if (turn.usesRuns) {
-                    val runId = if (turn.review == null) api.startRun(sessionId, turn.input, model, withSkills(instructions, turn.text))
-                    else admitReview(turn, model, rich, settings)
+                    val runId = when {
+                        turn.review != null -> admitReview(turn, model, rich, settings)
+                        turn.followUpKey != null -> api.admitRun(sessionId, turn.input, model, withSkills(instructions, turn.text), turn.followUpKey).runId
+                        else -> api.startRun(sessionId, turn.input, model, withSkills(instructions, turn.text))
+                    }
                     turn.runId = runId
+                    if (turns[sessionId] === turn) conversations[sessionId]?.update { it.copy(activeRunId = runId) }
                     if (turn.stopRequested) sendStop(turn)
                     api.runEvents(runId)
                 } else {
@@ -536,7 +621,10 @@ class ChatEngine(
                     else -> TurnReducer.finish(message, RunOutcome.Failed, null, "The run ended without a result.", System.currentTimeMillis())
                 }
             }
-            if (turns[sessionId] === turn) turns.remove(sessionId)
+            if (turns[sessionId] === turn) {
+                turns.remove(sessionId)
+                conversations[sessionId]?.update { it.copy(activeRunId = null) }
+            }
             syncActivity()
             val message = conversations[sessionId]?.value?.messages?.firstOrNull { it.id == turn.messageId }
             // Only files listed under this chat show in it, so only those count.
@@ -550,6 +638,10 @@ class ChatEngine(
             // results coming; the transcript says which.
             val delegated = message?.steps.orEmpty().any { it.kind == StepKind.Subagent || (it.kind == StepKind.Tool && "delegate" in it.title) }
             if (!cancelled && (delegated || watches.containsKey(sessionId))) scope.launch { refreshAfterTurn(sessionId) }
+            if (!cancelled) {
+                val completed = message?.state == MessageState.Done && !turn.stopRequested
+                scope.launch { settleFollowUps(sessionId, turn.runId, completed) }
+            }
         }
     }
 

@@ -37,7 +37,7 @@ import okhttp3.Response
 class HermesApi(
     private val http: OkHttpClient,
     private val server: suspend () -> ServerConfig,
-) {
+) : PushDevices {
     data class ServerConfig(val baseUrl: String, val apiKey: String)
 
     class HermesException(val status: Int, override val message: String, val code: String? = null) : IOException(message)
@@ -214,6 +214,45 @@ class HermesApi(
         send(request("api", "sessions", id).patch(body.toBody()).build())
     }
 
+    // ---- Push wakes (see PushWake.kt) ----------------------------------------------------------
+
+    override suspend fun registerPushDevice(token: String, instance: String): String? {
+        val body = buildJsonObject {
+            put("token", token)
+            put("platform", "android")
+            put("instance", instance)
+        }
+        return try {
+            sendJson(request("v1", "push", "devices").post(body.toBody()).build()).asObject()?.str("device_id")
+        } catch (e: HermesException) {
+            if (e.status == 404) null else throw e
+        }
+    }
+
+    override suspend fun unregisterPushDevice(deviceId: String) {
+        try {
+            send(request("v1", "push", "devices", deviceId).delete().build())
+        } catch (e: HermesException) {
+            if (e.status != 404) throw e
+        }
+    }
+
+    /** What [wake] points at, or null when it expired or belongs to another account. */
+    suspend fun pushWake(wake: PushWake): WakeTarget? {
+        val o = try {
+            getJson("v1", "push", "wakes", wake.id).asObject()
+        } catch (e: HermesException) {
+            if (e.status == 404 || e.status == 403) return null else throw e
+        } ?: return null
+        val session = o.str("session_id")?.takeIf { it.isNotBlank() } ?: return null
+        val kind = when (o.str("kind")) {
+            "reply" -> WakeTarget.Kind.Reply
+            "heartbeat" -> WakeTarget.Kind.Heartbeat
+            else -> return null
+        }
+        return WakeTarget(kind, session, o.str("run_id"))
+    }
+
     suspend fun deleteSession(id: String) {
         send(request("api", "sessions", id).delete().build())
     }
@@ -304,7 +343,26 @@ class HermesApi(
             error = o.str("error"),
             approval = o["approval"].asObject()?.let(AgentEventParser::parseApproval),
             attachments = OutboundAttachment.parse(o["attachments"]),
+            pendingSteer = o.str("pending_steer")?.takeIf { it.isNotBlank() },
         )
+    }
+
+    /**
+     * Sends [text] into the running [runId] (`POST /v1/runs/{id}/steer`). The same [idempotencyKey]
+     * joins the steer already admitted, even after the run ended. False when the run no longer takes
+     * steers (`409 run_not_accepting_steer`); the caller then sends the text as the next turn.
+     */
+    suspend fun steerRun(runId: String, text: String, idempotencyKey: String): Boolean {
+        val request = request("v1", "runs", runId, "steer")
+            .header("Idempotency-Key", idempotencyKey)
+            .post(buildJsonObject { put("input", text) }.toBody())
+            .build()
+        return try {
+            val root = sendJson(request).asObject()
+            root?.bool("accepted") != false
+        } catch (e: HermesException) {
+            if (e.status == 409 && e.code == "run_not_accepting_steer") false else throw e
+        }
     }
 
     suspend fun stopRun(runId: String) {

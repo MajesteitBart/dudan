@@ -192,6 +192,19 @@ fun ChatPane(
             }
         }
 
+        FollowUpStrip(
+            queue = conversation.followUps,
+            busy = conversation.isBusy,
+            canSteer = conversation.activeRunId != null,
+            error = conversation.followUpError,
+            onSteer = vm::steerFollowUp,
+            onCancel = vm::cancelFollowUp,
+            onSendAll = vm::sendFollowUps,
+            modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .widthIn(max = 880.dp)
+                .padding(start = 10.dp, end = 10.dp, top = 4.dp),
+        )
         Composer(
             text = vm.composerText,
             onTextChange = { vm.composerText = it },

@@ -452,6 +452,8 @@ data class RunStatus(
     val error: String?,
     val approval: ApprovalRequest?,
     val attachments: List<OutboundAttachment> = emptyList(),
+    /** On an ended run: the steers its model never read, one per line, which the client sends again. */
+    val pendingSteer: String? = null,
 ) {
     val isTerminal: Boolean get() = status in setOf("completed", "failed", "cancelled", "interrupted")
     val outcome: RunOutcome

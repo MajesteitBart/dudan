@@ -386,4 +386,17 @@
     <string name="openui_error_min">Vul %s of meer in</string>
     <string name="openui_error_max">Vul %s of minder in</string>
     <string name="openui_error_pattern">Dit heeft niet de juiste vorm</string>
+    <string name="action_queue">Wachtrij</string>
+    <string name="action_queue_description">Bericht in de wachtrij zetten tot deze beurt klaar is</string>
+    <string name="followup_header_waiting">Wacht op deze beurt</string>
+    <string name="followup_header_stopped">Nog niet verstuurd</string>
+    <string name="followup_steer">Nu sturen</string>
+    <string name="followup_steer_description">Nu naar de lopende beurt sturen: %1$s</string>
+    <string name="followup_cancel_description">Bericht uit de wachtrij halen: %1$s</string>
+    <string name="followup_sending">Versturen…</string>
+    <string name="followup_sent">Naar lopende beurt gestuurd</string>
+    <string name="followup_send_all">Versturen</string>
+    <string name="followup_send_all_description">Berichten uit de wachtrij nu versturen</string>
+    <string name="followup_files_wait">Foto\'s en bestanden kunnen mee zodra deze beurt klaar is. Je concept blijft staan.</string>
+    <string name="push_reply_ready">Er staat een antwoord klaar.</string>
 </resources>

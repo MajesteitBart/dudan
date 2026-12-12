@@ -204,8 +204,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val text = (textOverride ?: composerText).trim()
         val picked = attachments.toList()
         if (text.isEmpty() && picked.isEmpty()) return
-        if (conversation.value.isBusy || preparingSend) return
+        if (preparingSend) return
         val sessionId = _currentId.value
+        if (conversation.value.isBusy) {
+            // Text waits in the chat's queue; the draft clears only once it is in line. Photos and files keep
+            // the draft as it is, since a steer carries text only.
+            if (picked.isNotEmpty()) _notices.trySend(Notice(R.string.followup_files_wait))
+            else if (engine.queueFollowUp(sessionId, text)) composerText = ""
+            return
+        }
         speaker.stop()
         if (picked.isEmpty()) {
             if (engine.send(sessionId, text)) composerText = ""
@@ -272,6 +279,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Sends what an OpenUI button or follow-up in a reply asks for. The draft in the composer stays. */
+    /** Sends a queued follow-up into the running turn now. */
+    fun steerFollowUp(id: String) = engine.steerFollowUp(_currentId.value, id)
+
+    fun cancelFollowUp(id: String) = engine.cancelFollowUp(_currentId.value, id)
+
+    /** Sends what waits as one turn, after the turn it waited on stopped or failed. */
+    fun sendFollowUps() {
+        engine.sendFollowUps(_currentId.value)
+    }
+
     fun sendFromReply(text: String): Boolean {
         if (preparingSend) return false
         speaker.stop()

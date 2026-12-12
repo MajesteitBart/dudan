@@ -85,6 +85,12 @@ data class Conversation(
     /** "Review and finish" is checking with Hermes before it starts the turn. */
     val reviewing: Boolean = false,
     val reviewError: String? = null,
+    /** Messages typed while a turn runs, in order; see [FollowUpQueue]. */
+    val followUps: FollowUpQueue = FollowUpQueue(),
+    /** Why the last steer didn't reach the running turn; the item stays queued. */
+    val followUpError: String? = null,
+    /** The run this chat's turn is in, once the server named it; only that run takes steers. */
+    val activeRunId: String? = null,
 ) {
     val isBusy: Boolean get() = messages.lastOrNull()?.isStreaming == true
     val showGreeting: Boolean get() = messages.isEmpty() && !loading && loadError == null
