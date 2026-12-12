@@ -1,9 +1,13 @@
 package nl.bartvandermeeren.dudan.chat
 
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+
 /**
  * A message typed while the agent is still working on a turn. It waits in [FollowUpQueue] until the
  * user steers it into the running turn or the turn ends, when the queue goes out as the next turn.
  */
+@Serializable
 data class QueuedFollowUp(
     /** Local id; also the steer's `Idempotency-Key`, so a retried steer joins the one already admitted. */
     val id: String,
@@ -11,6 +15,7 @@ data class QueuedFollowUp(
     val state: State = State.Queued,
     /** The run a steer went to, once it was sent. */
     val steeredRun: String? = null,
+    val inputId: String? = null,
 ) {
     enum class State {
         /** Waiting; can be steered or cancelled. */
@@ -24,23 +29,23 @@ data class QueuedFollowUp(
     val cancellable: Boolean get() = state == State.Queued
 }
 
-/**
- * Pure state for one chat's follow-ups, kept in the order they were typed. The engine owns one per
- * session, so queues never cross chats, servers or accounts.
- *
- * Races it settles:
- * - A steer that reaches a run that just ended gets `409 run_not_accepting_steer`: the item goes back
- *   to [QueuedFollowUp.State.Queued] and leaves with the next turn.
- * - A steer the run accepted but its model never read comes back in the run's `pending_steer`: those
- *   items return to the queue, in their original order, instead of being lost.
- * - [drain] hands out each item once and derives one idempotency key from the item ids, so a retried
- *   or reconnecting send of the same batch joins the run already admitted.
- */
-data class FollowUpQueue(val items: List<QueuedFollowUp> = emptyList()) {
+/** The run and the exact batch awaiting admission survive a process restart, separately per account. */
+interface FollowUpStore {
+    fun read(sessionId: String): FollowUpQueue?
+    fun write(sessionId: String, queue: FollowUpQueue)
+}
 
-    val isEmpty: Boolean get() = items.isEmpty()
+enum class FollowUpNotice { Refused, Unconfirmed, AdmissionFailed }
 
-    /** Items that still go out with the next turn, in order. */
+@Serializable
+data class FollowUpQueue(
+    val items: List<QueuedFollowUp> = emptyList(),
+    val runId: String? = null,
+    val stopped: Boolean = false,
+    val admitting: Batch? = null,
+) {
+    val isEmpty: Boolean get() = items.isEmpty() && admitting == null
+    val unresolved: Boolean get() = items.any { it.steeredRun != null }
     val waiting: List<QueuedFollowUp> get() = items.filter { it.state == QueuedFollowUp.State.Queued }
 
     fun enqueue(id: String, text: String): FollowUpQueue {
@@ -58,48 +63,42 @@ data class FollowUpQueue(val items: List<QueuedFollowUp> = emptyList()) {
         return replace(item.copy(state = QueuedFollowUp.State.Steering, steeredRun = runId))
     }
 
-    fun steerAccepted(id: String): FollowUpQueue =
+    fun steerAccepted(id: String, inputId: String? = null): FollowUpQueue =
         items.firstOrNull { it.id == id && it.state == QueuedFollowUp.State.Steering }
-            ?.let { replace(it.copy(state = QueuedFollowUp.State.Steered)) } ?: this
+            ?.let { replace(it.copy(state = QueuedFollowUp.State.Steered, inputId = inputId)) } ?: this
 
-    /** The run refused the steer, or the request failed: back in line for the next turn. */
+    /** The run explicitly refused the steer: back in line for the next turn. */
     fun steerRefused(id: String): FollowUpQueue =
         items.firstOrNull { it.id == id && it.state == QueuedFollowUp.State.Steering }
             ?.let { replace(it.copy(state = QueuedFollowUp.State.Queued, steeredRun = null)) } ?: this
 
-    /**
-     * The run [runId] ended. Steers its model took are done and leave the queue; those listed in
-     * [pendingSteer] (the run's `pending_steer`, one text per line) go back in line. A steer still
-     * in flight stays as it is; its answer settles it.
-     */
-    fun runEnded(runId: String, pendingSteer: String?): FollowUpQueue {
-        val untaken = pendingSteer?.lines()?.map { it.trim() }?.filter { it.isNotEmpty() }?.toMutableList() ?: mutableListOf()
+    /** Prefer input IDs. Older servers return only the newline-joined text, including embedded newlines. */
+    fun runEnded(runId: String, pendingSteer: String?, taken: Map<String, Boolean>? = null): FollowUpQueue {
+        var pending = "\n" + pendingSteer.orEmpty() + "\n"
         val next = items.mapNotNull { item ->
             if (item.steeredRun != runId || item.state != QueuedFollowUp.State.Steered) return@mapNotNull item
-            // Each pending line restores at most one item with that text, so two identical follow-ups stay two.
-            if (untaken.remove(item.text)) item.copy(state = QueuedFollowUp.State.Queued, steeredRun = null) else null
+            val needle = "\n" + item.text + "\n"
+            val unused = if (taken != null && item.inputId != null) {
+                !(taken[item.inputId] ?: return@mapNotNull item)
+            } else pending.contains(needle)
+            if (!unused) return@mapNotNull null
+            pending = pending.replaceFirst(needle, "\n")
+            QueuedFollowUp(item.id, item.text)
         }
         return copy(items = next)
     }
 
-    /**
-     * Takes every queued item for the next turn. Returns the remaining queue and the batch, or null
-     * when nothing waits. Items still steering stay behind.
-     */
+    /** An in-flight steer must settle before later items can leave. */
     fun drain(): Pair<FollowUpQueue, Batch>? {
-        val out = waiting
-        if (out.isEmpty()) return null
-        val ids = out.map { it.id }.toSet()
-        return copy(items = items.filterNot { it.id in ids }) to Batch(out)
+        if (unresolved || admitting != null || items.isEmpty()) return null
+        return copy(items = emptyList()) to Batch(items)
     }
 
     private fun replace(item: QueuedFollowUp) = copy(items = items.map { if (it.id == item.id) item else it })
 
-    /** Follow-ups sent together as one turn. */
-    data class Batch(val items: List<QueuedFollowUp>) {
-        /** One message per line, as Hermes joins a run's `pending_steer`. */
+    @Serializable
+    data class Batch(val items: List<QueuedFollowUp>, val body: JsonObject? = null) {
         val text: String get() = items.joinToString("\n") { it.text }
-        /** Same batch, same key: a retry after a dropped connection can't start a second run. */
-        val idempotencyKey: String get() = "followup-" + items.joinToString("+") { it.id }.hashCode().toUInt().toString(16) + "-" + items.size
+        val idempotencyKey: String get() = "followup-" + java.util.UUID.nameUUIDFromBytes(items.joinToString("+") { it.id }.toByteArray())
     }
 }

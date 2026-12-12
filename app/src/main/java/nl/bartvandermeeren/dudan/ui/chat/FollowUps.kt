@@ -8,21 +8,32 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import nl.bartvandermeeren.dudan.chat.FollowUpNotice
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,7 +52,7 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 
 /**
  * Messages typed while the agent works, right above the composer, in the order they go out. Each row
- * says what happens to it: it waits, it is being sent into the current turn, or the turn has it.
+ * waits here until the server confirms the steer. Accepted steers appear with the reply.
  * Nothing shows while the queue is empty, so an idle chat stays quiet.
  */
 @Composable
@@ -50,45 +61,101 @@ fun FollowUpStrip(
     busy: Boolean,
     /** The running turn's run; steering needs it. */
     canSteer: Boolean,
-    error: String?,
+    error: FollowUpNotice?,
+    checking: Boolean,
     onSteer: (String) -> Unit,
     onCancel: (String) -> Unit,
     onSendAll: () -> Unit,
+    onDismissFailed: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (queue.isEmpty) return
+    val failed = queue.admitting?.takeUnless { busy }
+    val rows = failed?.items.orEmpty() + queue.items.filterNot { it.state == QueuedFollowUp.State.Steered }
+    val uncertain = failed != null || error == FollowUpNotice.Unconfirmed
+    if (rows.isEmpty() && error == null) return
+    var inspect by remember { mutableStateOf<String?>(null) }
+    rows.firstOrNull { it.id == inspect }?.let { row ->
+        val locked = row in failed?.items.orEmpty()
+        AlertDialog(
+            onDismissRequest = { inspect = null },
+            title = { Text(stringResource(if (locked) R.string.followup_unknown else R.string.followup_header)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (locked) Text(stringResource(R.string.followup_discard_warning), modifier = Modifier.padding(bottom = 16.dp))
+                    SelectionContainer { Text(if (locked) failed!!.text else row.text) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { inspect = null }) { Text(stringResource(R.string.action_close)) }
+            },
+            dismissButton = {
+                if (locked) TextButton(onClick = { inspect = null; onDismissFailed() }) {
+                    Text(stringResource(R.string.followup_discard))
+                }
+            },
+        )
+    }
+    var removing by remember { mutableStateOf<String?>(null) }
+    queue.waiting.firstOrNull { it.id == removing }?.let { row ->
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            title = { Text(stringResource(R.string.followup_remove)) },
+            text = { Text(row.text, Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = {
+                TextButton(onClick = { removing = null; onCancel(row.id) }) { Text(stringResource(R.string.action_remove)) }
+            },
+            dismissButton = { TextButton(onClick = { removing = null }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
     Column(
         modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
-            .background(Palette.Card)
+            .background(Palette.GlassWash)
             .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 4.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (uncertain) Icon(Icons.Rounded.Warning, null, Modifier.padding(end = 6.dp).size(18.dp), tint = Palette.SparkAmber)
             Text(
-                stringResource(if (busy) R.string.followup_header_waiting else R.string.followup_header_stopped) + " · " + queue.items.size,
+                stringResource(when {
+                    checking -> R.string.followup_checking
+                    uncertain -> R.string.followup_unknown
+                    busy -> R.string.followup_header_waiting
+                    else -> R.string.followup_header_stopped
+                }) + if (rows.isEmpty()) "" else " · " + rows.size,
                 color = Palette.TextSecondary,
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
             )
-            if (!busy && queue.waiting.isNotEmpty()) {
+            if (!busy && !checking && (failed != null || error == FollowUpNotice.Unconfirmed)) {
+                TextAction(stringResource(R.string.action_retry), stringResource(R.string.followup_retry), onSendAll, emphasized = true)
+            } else if (!busy && !checking && !queue.unresolved && queue.waiting.isNotEmpty()) {
                 TextAction(stringResource(R.string.followup_send_all), stringResource(R.string.followup_send_all_description), onSendAll, emphasized = true)
             }
         }
-        if (error != null) {
-            Text(error, color = Palette.TextSecondary, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 2.dp).semantics { liveRegion = LiveRegionMode.Polite })
+        if (error != null && !checking) {
+            val notice = when (error) {
+                FollowUpNotice.Refused -> R.string.followup_refused
+                FollowUpNotice.Unconfirmed -> R.string.followup_check_failed
+                FollowUpNotice.AdmissionFailed -> R.string.followup_send_failed
+            }
+            Text(stringResource(notice), color = Palette.TextSecondary, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 2.dp).semantics { liveRegion = LiveRegionMode.Polite })
         }
         // With the keyboard up the strip gets at most a few rows; the rest scrolls instead of pushing the chat away.
-        Column(Modifier.heightIn(max = 168.dp).verticalScroll(rememberScrollState())) {
-            queue.items.forEachIndexed { index, item ->
-                FollowUpRow(index + 1, item, busy && canSteer, onSteer, onCancel)
+        val keyboard = androidx.compose.foundation.layout.WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
+        Column(Modifier.heightIn(max = if (keyboard) 64.dp else 120.dp).verticalScroll(rememberScrollState())) {
+            rows.forEachIndexed { index, item ->
+                androidx.compose.runtime.key(item.id) {
+                    FollowUpRow(index + 1, item, busy && canSteer, item in failed?.items.orEmpty(), uncertain,
+                        onInspect = { inspect = item.id }, onSteer = onSteer, onCancel = { removing = it })
+                }
             }
         }
     }
 }
 
 @Composable
-private fun FollowUpRow(position: Int, item: QueuedFollowUp, canSteer: Boolean, onSteer: (String) -> Unit, onCancel: (String) -> Unit) {
+private fun FollowUpRow(position: Int, item: QueuedFollowUp, canSteer: Boolean, locked: Boolean, uncertain: Boolean, onInspect: () -> Unit, onSteer: (String) -> Unit, onCancel: (String) -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
             "$position",
@@ -102,8 +169,11 @@ private fun FollowUpRow(position: Int, item: QueuedFollowUp, canSteer: Boolean, 
             overflow = TextOverflow.Ellipsis,
             color = Palette.TextPrimary,
             style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+            modifier = Modifier.weight(1f).clickable(onClickLabel = stringResource(R.string.followup_read), onClick = onInspect)
+                .heightIn(min = 48.dp).then(Modifier.padding(horizontal = 6.dp))
+                .wrapContentHeight(Alignment.CenterVertically),
         )
+        if (locked) return@Row
         when (item.state) {
             QueuedFollowUp.State.Queued -> {
                 if (canSteer) TextAction(stringResource(R.string.followup_steer), stringResource(R.string.followup_steer_description, item.text), { onSteer(item.id) })
@@ -112,19 +182,17 @@ private fun FollowUpRow(position: Int, item: QueuedFollowUp, canSteer: Boolean, 
                     Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .clickable(onClickLabel = cancel) { onCancel(item.id) }
+                        .clickable { onCancel(item.id) }
                         .semantics { contentDescription = cancel },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(Icons.Rounded.Close, contentDescription = null, tint = Palette.TextSecondary, modifier = Modifier.size(20.dp))
                 }
             }
-            QueuedFollowUp.State.Steering -> Status(stringResource(R.string.followup_sending)) {
+            QueuedFollowUp.State.Steering -> if (!uncertain) Status(stringResource(R.string.followup_sending)) {
                 CircularProgressIndicator(strokeWidth = 2.dp, color = Palette.TextSecondary, modifier = Modifier.size(14.dp))
             }
-            QueuedFollowUp.State.Steered -> Status(stringResource(R.string.followup_sent)) {
-                Icon(Icons.Rounded.Check, contentDescription = null, tint = Palette.TextSecondary, modifier = Modifier.size(16.dp))
-            }
+            QueuedFollowUp.State.Steered -> Unit
         }
     }
 }
@@ -146,9 +214,11 @@ private fun TextAction(label: String, description: String, onClick: () -> Unit, 
     Box(
         Modifier
             .heightIn(min = 48.dp)
+            .widthIn(min = 48.dp, max = 125.dp)
             .clip(CircleShape)
-            .clickable(onClickLabel = description, onClick = onClick)
-            .semantics(mergeDescendants = true) { contentDescription = description }
+            .then(if (emphasized) Modifier.background(Palette.Button) else Modifier)
+            .clickable(onClick = onClick)
+            .clearAndSetSemantics { contentDescription = description }
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {

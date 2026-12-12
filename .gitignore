@@ -3,6 +3,8 @@
 build/
 /app/build/
 local.properties
+google-services.json
+/app/push-res/
 signing.properties
 *.jks
 *.keystore

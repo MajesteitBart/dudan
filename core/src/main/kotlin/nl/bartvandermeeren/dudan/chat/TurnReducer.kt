@@ -41,12 +41,12 @@ object TurnReducer {
             message.copy(text = text, steps = message.steps + Step(StepKind.Commentary, event.text.trim()))
         }
 
-        is AgentEvent.ApprovalRequested -> message.copy(approval = event.request)
+        is AgentEvent.ApprovalRequested -> message.withApproval(event.request, nowMs)
 
         is AgentEvent.ApprovalResolved -> {
             val current = message.approval
             val matches = current != null && (event.requestId == null || current.requestId == null || current.requestId == event.requestId)
-            if (matches) message.copy(approval = null) else message
+            if (matches) message.withApproval(null, nowMs) else message
         }
 
         is AgentEvent.SubagentStarted -> message.copy(
@@ -79,11 +79,10 @@ object TurnReducer {
         is AgentEvent.Finished ->
             finish(message.copy(attachments = event.attachments.ifEmpty { message.attachments }), event.outcome, event.output, event.error, nowMs)
 
-        is AgentEvent.Failed -> message.copy(
+        is AgentEvent.Failed -> message.withApproval(null, nowMs).copy(
             state = MessageState.Failed,
             error = event.message,
             finishedAtMs = nowMs,
-            approval = null,
             steps = message.steps.stopRunning(),
             reconnecting = false,
             stopping = false,
@@ -97,12 +96,11 @@ object TurnReducer {
             RunOutcome.Cancelled -> MessageState.Cancelled
             RunOutcome.Failed, RunOutcome.Interrupted -> MessageState.Failed
         }
-        return message.copy(
+        return message.withApproval(null, nowMs).copy(
             text = output?.takeIf { it.isNotBlank() } ?: message.text,
             state = state,
             error = if (state == MessageState.Failed) error ?: message.error ?: "The run did not finish." else null,
             finishedAtMs = nowMs,
-            approval = null,
             steps = message.steps.stopRunning(),
             reconnecting = false,
             stopping = false,

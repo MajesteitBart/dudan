@@ -65,7 +65,10 @@ class MainActivity : ComponentActivity() {
     private fun handleIntent(intent: Intent?) {
         intent ?: return
         val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
-        sessionId?.let { vm.openSession(it) }
+        val account = intent.getStringExtra(EXTRA_ACCOUNT)
+        if (sessionId != null) {
+            if (account == null) vm.openSession(sessionId) else vm.openNotification(sessionId, account)
+        }
         val startVoice = intent.getBooleanExtra(EXTRA_START_VOICE, false)
         val startLive = intent.getBooleanExtra(EXTRA_START_LIVE, false)
         // The overlay hands over before its first message too; what follows is still an assistant chat.
@@ -91,6 +94,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         // Stable intent keys for callers created before the rename.
+        const val EXTRA_ACCOUNT = "nl.bartvandermeeren.dudan.ACCOUNT"
         const val EXTRA_SESSION_ID = "nl.bartvandermeeren.aight.SESSION_ID"
         const val EXTRA_START_VOICE = "nl.bartvandermeeren.aight.START_VOICE"
         const val EXTRA_START_LIVE = "nl.bartvandermeeren.aight.START_LIVE"

@@ -9,6 +9,9 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// Only opt-in builds resolve Firebase. The directory supplies local res/values Firebase IDs.
+val pushResources = providers.gradleProperty("dudanPushRes").orNull
+
 // Release builds are signed with a local keystore described in signing.properties (git-ignored).
 // Without it, release falls back to the debug key so `assembleRelease` still works on a fresh checkout.
 val signingProps = Properties().apply {
@@ -42,6 +45,13 @@ tasks.named("preBuild") { dependsOn(fetchSherpa) }
 android {
     namespace = "nl.bartvandermeeren.dudan"
     compileSdk = 36
+    sourceSets["main"].kotlin.srcDir(if (pushResources == null) "src/plain/kotlin" else "src/fcm/kotlin")
+    if (pushResources != null) {
+        sourceSets["main"].res.srcDir(file(pushResources))
+        for (variant in listOf("debug", "release")) {
+            sourceSets[variant].manifest.srcFile("src/fcm/AndroidManifest.xml")
+        }
+    }
 
     defaultConfig {
         // Keep the installed identity so updates retain app data and permissions.
@@ -104,6 +114,7 @@ kotlin {
 
 dependencies {
     implementation(project(":core"))
+    if (pushResources != null) implementation("com.google.firebase:firebase-messaging:25.0.1")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)

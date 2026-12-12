@@ -6,7 +6,7 @@ package nl.bartvandermeeren.dudan.data
  * ([HermesApi.pushWake]) and builds the notification from that answer. Chat text, titles, session ids,
  * names and keys never travel through the provider.
  *
- * Wire contract (the server side is not in Booper yet; see docs/mobile-relay.md):
+ * Wire contract (see docs/mobile-relay.md):
  * - push data: `{"v":"1","w":"<wake id, 16-128 chars [A-Za-z0-9_-]>"}`; anything else is ignored.
  * - `POST /v1/push/devices` `{"token","platform":"android","instance"}` -> `{"device_id"}`
  * - `DELETE /v1/push/devices/{device_id}`
@@ -18,7 +18,7 @@ data class PushWake(val id: String) {
 
         /** The wake in a push's data, or null for anything that isn't exactly a version 1 wake. */
         fun parse(data: Map<String, String>): PushWake? {
-            if (data["v"] != "1") return null
+            if (data.size != 2 || data["v"] != "1") return null
             val id = data["w"] ?: return null
             return if (ID.matches(id)) PushWake(id) else null
         }
@@ -26,7 +26,7 @@ data class PushWake(val id: String) {
 }
 
 /** What a wake points at, fetched with the app's own credentials. */
-data class WakeTarget(val kind: Kind, val sessionId: String, val runId: String?) {
+data class WakeTarget(val kind: Kind, val sessionId: String, val runId: String?, val resultId: String? = null) {
     enum class Kind { Reply, Heartbeat }
 }
 
@@ -107,12 +107,17 @@ class PushRegistrar(
     ): PushRegistrationState {
         var state = previous
         if (state != null && state.account != account) {
-            state.deviceId?.let { id -> runCatching { (previousDevices ?: devices).unregisterPushDevice(id) } }
+            state.deviceId?.let { id ->
+                runCatching { previousDevices?.unregisterPushDevice(id) }
+                transport.revoke()
+            }
             state = null
         }
         val current = state ?: PushRegistrationState(account, null, null)
         if (!enabled) {
-            current.deviceId?.let { devices.unregisterPushDevice(it) }
+            current.deviceId?.let {
+                try { devices.unregisterPushDevice(it) } finally { transport.revoke() }
+            }
             return current.copy(deviceId = null, tokenHash = null)
         }
         if (current.unsupported) return current
@@ -123,9 +128,9 @@ class PushRegistrar(
         val tokenHash = hash(token)
         if (current.deviceId != null && current.tokenHash == tokenHash) return current
         // A refreshed token replaces the old device row rather than adding a second one.
-        current.deviceId?.let { runCatching { devices.unregisterPushDevice(it) } }
         val deviceId = devices.registerPushDevice(token, instance)
             ?: return current.copy(deviceId = null, tokenHash = null, unsupported = true)
+        current.deviceId?.takeIf { it != deviceId }?.let { devices.unregisterPushDevice(it) }
         return current.copy(deviceId = deviceId, tokenHash = tokenHash)
     }
 }

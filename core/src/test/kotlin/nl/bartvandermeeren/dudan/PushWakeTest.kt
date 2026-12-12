@@ -30,7 +30,7 @@ class PushWakeTest {
     fun contentInAPushIsNeverPassedOn() {
         // A provider or a forged push can add fields; the app only keeps the wake id.
         val wake = PushWake.parse(mapOf("v" to "1", "w" to wakeId, "body" to "secret reply", "session_id" to "s1"))
-        assertEquals(PushWake(wakeId), wake)
+        assertNull(wake)
     }
 
     @Test

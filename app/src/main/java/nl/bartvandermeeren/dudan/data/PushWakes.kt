@@ -1,115 +1,129 @@
 package nl.bartvandermeeren.dudan.data
 
+import android.app.NotificationManager
 import android.content.Context
-import kotlinx.coroutines.CancellationException
-import nl.bartvandermeeren.dudan.R
-import nl.bartvandermeeren.dudan.voice.SpeechText
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
+import androidx.core.app.NotificationManagerCompat
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import java.security.MessageDigest
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import nl.bartvandermeeren.dudan.R
+import nl.bartvandermeeren.dudan.appContainer
+import nl.bartvandermeeren.dudan.voice.SpeechText
 
-/**
- * The phone side of push wakes (see [PushWake] in :core). A push provider's service hands each
- * message's data to [handle]; nothing here depends on a particular provider, so a build without one
- * configured uses [PushTransport.None] and has no push at all.
- *
- * Nothing from the push itself reaches the screen. The wake id is looked up on the app's own server
- * with the app's own key, and only a wake for the server and account set up now leads to a
- * notification, which opens that chat when tapped.
- */
+/** Only wake IDs go through WorkManager. Both local replies and wakes claim the same run. */
 class PushWakes(
     private val context: Context,
     private val api: HermesApi,
     private val settings: SettingsRepository,
 ) {
     private val prefs = context.getSharedPreferences("push_wakes", Context.MODE_PRIVATE)
-    private val dedup = WakeDeduper(prefs.getString(SEEN, "").orEmpty().split(',').filter { it.isNotEmpty() })
+    private val dedup = WakeDeduper(prefs.getString("seen", "").orEmpty().split(',').filter { it.isNotEmpty() })
+    private val syncing = Mutex()
+    private var registeredClient: HermesApi? = null
 
-    /** Handles one push. Returns true when it led to a notification. */
-    suspend fun handle(data: Map<String, String>): Boolean {
-        val wake = PushWake.parse(data) ?: return false
-        if (!dedup.firstSeen(wake.id)) return false
-        prefs.edit().putString(SEEN, dedup.snapshot().joinToString(",")).apply()
-        val target = try {
-            api.pushWake(wake)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Offline or the server is away: the reply shows the next time the chat opens.
-            null
-        } ?: return false
-        // Heartbeats keep going out over WhatsApp; a wake for one is acknowledged and nothing more.
-        if (target.kind != WakeTarget.Kind.Reply) return false
-        if (AppVisibility.shows(target.sessionId)) return false
-        val current = settings.current()
-        val body = try {
-            api.sessionTail(target.sessionId, 4).messages.lastOrNull { it.role == "assistant" }?.content?.let(::plainText)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        }
-        postChatNotification(
-            context,
-            target.sessionId,
-            CHANNEL,
-            R.string.notification_channel_replies,
-            current.assistantName,
-            body?.let(SpeechText::fromMarkdown)?.takeIf { it.isNotBlank() } ?: context.getString(R.string.push_reply_ready),
-            tag = "wake",
-        )
+    @Synchronized
+    fun claim(account: String, run: String): Boolean {
+        if (!dedup.firstSeen(sha256("$account/$run"))) return false
+        prefs.edit().putString("seen", dedup.snapshot().joinToString(",")).apply()
         return true
     }
 
-    /**
-     * Brings this phone's push registration in line with the current server and the notification
-     * permission. A provider's service calls this on start and on every new token; [transport] is
-     * [PushTransport.None] on builds without one. Previous registrations on another server are
-     * removed only when that server is still the one [api] talks to, so a switch never sends the old
-     * device id to a new server.
-     */
-    suspend fun syncRegistration(transport: PushTransport, enabled: Boolean) {
-        val server = settings.current().server
-        if (server.baseUrl.isBlank()) return
-        val account = accountOf(server)
-        val previous = prefs.getString(REG_ACCOUNT, null)?.let {
-            PushRegistrationState(it, prefs.getString(REG_DEVICE, null), prefs.getString(REG_TOKEN, null), prefs.getBoolean(REG_UNSUPPORTED, false))
+    private fun allowed(): Boolean =
+        NotificationManagerCompat.from(context).areNotificationsEnabled() &&
+            context.getSystemService(NotificationManager::class.java)?.getNotificationChannel("replies")?.importance != NotificationManager.IMPORTANCE_NONE
+
+    suspend fun handle(wake: PushWake) {
+        val current = settings.current()
+        val account = accountOf(current.server)
+        if (!allowed() || prefs.getString("account", null) != account || !prefs.contains("device")) return
+        val client = api.forServer(current.server)
+        val target = client.pushWake(wake) ?: return
+        if (target.kind == WakeTarget.Kind.Heartbeat) {
+            val result = target.resultId ?: return
+            val row = client.sessionTail(target.sessionId, 40).messages.firstOrNull {
+                it.id == result && it.isScheduledResult && it.role == "assistant"
+            } ?: return
+            if (settings.current().server != current.server || !allowed()) return
+            ScheduledResultsCheck(context).deliver(account, target.sessionId, row, current.assistantName)
+            return
         }
-        // The old server isn't reachable through [api] any more; its row expires there on its own.
-        val carried = previous?.takeIf { it.account == account }
-        val instance = prefs.getString(INSTANCE, null) ?: java.util.UUID.randomUUID().toString().also { prefs.edit().putString(INSTANCE, it).apply() }
-        val state = PushRegistrar(transport, ::sha256).sync(carried, api, account, api, instance, enabled)
-        prefs.edit()
-            .putString(REG_ACCOUNT, state.account)
-            .putString(REG_DEVICE, state.deviceId)
-            .putString(REG_TOKEN, state.tokenHash)
-            .putBoolean(REG_UNSUPPORTED, state.unsupported)
-            .apply()
+        // A late wake must never show a newer reply.
+        val run = target.runId ?: return
+        val result = client.runStatus(run)
+        if (result.status != "completed" || result.sessionId != target.sessionId) return
+        if (settings.current().server != current.server || !allowed() || !claim(account, run)) return
+        if (AppVisibility.shows(target.sessionId)) return
+        val body = result.output?.takeIf { it.isNotBlank() }?.let(SpeechText::fromMarkdown)
+        postChatNotification(context, target.sessionId, "replies", R.string.notification_channel_replies,
+            current.assistantName, body ?: context.getString(R.string.push_reply_ready), account = account)
     }
 
-    private fun plainText(content: JsonElement): String? = when (content) {
-        is JsonPrimitive -> content.contentOrNull
-        is JsonArray -> content.mapNotNull { (it as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull }.joinToString("\n")
-        else -> null
+    suspend fun syncRegistration() = syncing.withLock {
+        val current = settings.current()
+        val account = accountOf(current.server)
+        val client = api.forServer(current.server)
+        val previous = prefs.getString("account", null)?.let {
+            PushRegistrationState(it, prefs.getString("device", null), prefs.getString("token", null))
+        }
+        // Never send a provider token to a legacy server, a cleartext connection or a redirect.
+        val eligible = current.isConfigured && current.serverUrl.startsWith("https://", true) && allowed()
+        val instance = if (previous?.account == account) prefs.getString("instance", null) else null
+        val install = instance ?: UUID.randomUUID().toString()
+        val registrar = PushRegistrar(pushProvider, ::sha256)
+        var prior = previous
+        if (prior != null && prior.account != account) {
+            registrar.sync(prior, registeredClient, account, client, install, enabled = false)
+            prior = null
+            prefs.edit().remove("device").remove("token").apply()
+        }
+        val enabled = eligible && "push_register" in client.capabilities().endpoints
+        val state = registrar.sync(prior, null, account, client, install, enabled)
+        registeredClient = client
+        prefs.edit().putString("account", account).putString("device", state.deviceId)
+            .putString("token", state.tokenHash).putString("instance", install).apply()
     }
 
     companion object {
-        private const val SEEN = "seen"
-        private const val INSTANCE = "instance"
-        private const val REG_ACCOUNT = "reg_account"
-        private const val REG_DEVICE = "reg_device"
-        private const val REG_TOKEN = "reg_token"
-        private const val REG_UNSUPPORTED = "reg_unsupported"
-        const val CHANNEL = "replies"
-
-        /** The account a registration belongs to: server and key, hashed, so the key itself is never stored twice. */
         fun accountOf(server: HermesApi.ServerConfig): String = sha256(server.baseUrl + "\n" + server.apiKey)
-
         fun sha256(value: String): String =
             MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+}
+
+class PushWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        if (pushProvider === PushTransport.None) return Result.success()
+        val pushes = applicationContext.appContainer.pushWakes
+        val id = inputData.getString("wake")
+        return try {
+            if (id == null) pushes.syncRegistration() else pushes.handle(PushWake(id))
+            Result.success()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            if (runAttemptCount < 5) Result.retry() else Result.failure()
+        }
+    }
+
+    companion object {
+        fun enqueue(context: Context, wake: String? = null) {
+            val request = OneTimeWorkRequestBuilder<PushWorker>()
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            if (wake != null) request.setInputData(workDataOf("wake" to wake))
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            WorkManager.getInstance(context).enqueueUniqueWork("push-" + (wake ?: "registration"),
+                if (wake == null) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP, request.build())
+        }
     }
 }

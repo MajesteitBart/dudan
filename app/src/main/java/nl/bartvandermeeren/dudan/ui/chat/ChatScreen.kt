@@ -195,8 +195,10 @@ fun ChatPane(
         FollowUpStrip(
             queue = conversation.followUps,
             busy = conversation.isBusy,
-            canSteer = conversation.activeRunId != null,
+            canSteer = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true,
+            onDismissFailed = vm::dismissFailedBatch,
             error = conversation.followUpError,
+            checking = conversation.checkingQueue,
             onSteer = vm::steerFollowUp,
             onCancel = vm::cancelFollowUp,
             onSendAll = vm::sendFollowUps,
@@ -215,6 +217,7 @@ fun ChatPane(
             voiceLevel = voiceLevel,
             voiceText = voiceText,
             busy = conversation.isBusy || vm.preparingSend,
+            queueEnabled = conversation.isBusy || !conversation.followUps.isEmpty,
             onAddClick = { showAddMenu = true },
             onMicClick = actions.onMic,
             onStopListening = actions.onStopListening,
@@ -355,7 +358,7 @@ private fun MessageList(vm: MainViewModel, settings: AppSettings, speakingId: St
     val working = remember(desktops.sessions) { desktops.sessions.filter { it.state != DesktopState.Stopped } }
     val skillSlugs = remember(skills) { skills.mapTo(HashSet()) { SkillTags.slug(it.name) } }
     val messages = conversation.messages
-    val retryId = conversation.retryId
+    val retryId = conversation.retryId.takeIf { conversation.followUps.isEmpty && conversation.followUps.runId == null }
     val reviewId = conversation.reviewId
     val listState = rememberLazyListState()
     // Saving a file the agent returned keeps going when its row scrolls away, until the chat closes.
@@ -403,7 +406,18 @@ private fun MessageList(vm: MainViewModel, settings: AppSettings, speakingId: St
                             reviewError = conversation.reviewError,
                             onReview = vm::reviewBackground.takeIf { message.id == reviewId },
                         )
-                        Role.Assistant -> AssistantMessageItem(
+                        Role.Assistant -> {
+                            message.steeringInputs.forEach { (id, text) ->
+                                Text(
+                                    stringResource(R.string.followup_sent),
+                                    color = Palette.TextSecondary,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.fillMaxWidth().padding(end = 20.dp),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                                )
+                                UserMessageItem(nl.bartvandermeeren.dudan.chat.UiMessage(id, Role.User, text), skillSlugs = skillSlugs)
+                            }
+                            AssistantMessageItem(
                             message = message,
                             isLast = index == messages.lastIndex,
                             canRetry = message.id == retryId,
@@ -414,7 +428,8 @@ private fun MessageList(vm: MainViewModel, settings: AppSettings, speakingId: St
                             onApproval = vm::resolveApproval,
                             chatTitle = chatTitle,
                             attachments = { OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves) },
-                        )
+                            )
+                        }
                     }
                 }
                 working.forEach { desktop ->

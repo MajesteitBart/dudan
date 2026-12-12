@@ -58,11 +58,14 @@ class AppContainer(context: Context) {
 
     val skillCatalog = SkillCatalog(api, appScope) { settingsSnapshot.value.harness }
 
-    val engine = ChatEngine(api, appScope, skills = skillCatalog::skills) { settings.current() }
+    private val followUps = AndroidFollowUpStore(appContext)
+    val engine = ChatEngine(api, appScope, skills = skillCatalog::skills, store = followUps) { settings.current() }
 
-    /** Push wakes for finished replies. No provider is configured in this build, so this stays idle. */
-    val pushTransport: PushTransport = PushTransport.None
     val pushWakes = PushWakes(appContext, api, settings)
+
+    fun syncPush() {
+        if (pushProvider !== PushTransport.None) PushWorker.enqueue(appContext)
+    }
 
     val kokoroModel = ModelPackage(appContext, http, appScope, ModelPackage.KOKORO)
 
@@ -94,7 +97,21 @@ class AppContainer(context: Context) {
     }
 
     init {
-        ReplyNotifier(appContext, engine, settings, appScope)
+        appScope.launch {
+            settings.flow.map { it.server }.distinctUntilChanged().collect { server ->
+                val account = PushWakes.accountOf(server)
+                if (followUps.account != null && followUps.account != account) {
+                    engine.reset()
+                    skillCatalog.reset()
+                    val manager = appContext.getSystemService(android.app.NotificationManager::class.java)
+                    manager?.activeNotifications?.filter { it.notification.channelId in setOf("scheduled", "replies") }
+                        ?.forEach { manager.cancel(it.tag, it.id) }
+                }
+                followUps.account = account
+                syncPush()
+            }
+        }
+        ReplyNotifier(appContext, engine, settings, appScope, pushWakes)
         appScope.launch {
             settings.flow.map { WakeWordService.listens(it) }.distinctUntilChanged().collect { on ->
                 if (on) {

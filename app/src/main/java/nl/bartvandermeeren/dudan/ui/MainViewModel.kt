@@ -84,6 +84,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     var screen by mutableStateOf(Screen.Chat)
     var composerText by mutableStateOf("")
+    private val drafts = mutableMapOf<String, String>()
+
+    /** A notification can open this chat or another while a follow-up is still being typed. */
+    private fun switchDraft(id: String) {
+        if (_currentId.value == id) return
+        if (composerText.isNotBlank() && !conversation.value.isNew) drafts[_currentId.value] = composerText
+        _currentId.value = id
+        composerText = drafts.remove(id).orEmpty()
+        clearAttachments()
+    }
     val attachments = mutableStateListOf<Attachment>()
     private var attachmentIds = 0L
     private var draftGeneration = 0L
@@ -122,13 +132,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             // Chats, runs and models belong to one server; switching servers starts clean.
-            var previousServer: String? = null
+            var previousServer: nl.bartvandermeeren.dudan.data.HermesApi.ServerConfig? = null
             settings.collect { s ->
-                val server = s?.serverUrl ?: return@collect
+                val server = s?.server ?: return@collect
                 if (previousServer != null && previousServer != server) {
-                    engine.reset()
-                    skillCatalog.reset()
                     modelCatalog.value = null
+                    drafts.clear()
                     _currentId.value = engine.startNew()
                     composerText = ""
                     clearAttachments()
@@ -145,16 +154,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun newChat(profile: ModelProfile = ModelProfile.Chats) {
         val current = conversation.value
         val reusable = current.isNew && current.messages.isEmpty() && ChatEngine.profileOf(current.sessionId) == profile
-        if (!reusable) _currentId.value = engine.startNew(profile)
-        composerText = ""
-        clearAttachments()
+        if (!reusable) switchDraft(engine.startNew(profile))
+        else {
+            composerText = ""
+            clearAttachments()
+        }
         screen = Screen.Chat
     }
 
+    fun openNotification(id: String, account: String) {
+        viewModelScope.launch {
+            if (nl.bartvandermeeren.dudan.data.PushWakes.accountOf(container.settings.current().server) == account) openSession(id)
+        }
+    }
+
     fun openSession(id: String) {
-        clearAttachments()
-        composerText = ""
-        _currentId.value = id
+        switchDraft(id)
         engine.load(id)
         screen = Screen.Chat
     }
@@ -163,6 +178,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The app is back in front: show what arrived while it was away, such as background results. */
     fun onAppResumed() {
+        container.syncPush()
         engine.load(_currentId.value)
         if (engine.sessions.value.loadedOnce) engine.refreshSessions()
         markScheduledSeen()
@@ -174,7 +190,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!AppVisibility.activityResumed || screen != Screen.Chat) return
         val c = conversation.value
         val newest = newestScheduledMs(c) ?: return
-        val server = settings.value?.serverUrl ?: return
+        val server = settings.value?.server?.let(nl.bartvandermeeren.dudan.data.PushWakes::accountOf) ?: return
         // The milliseconds drop the server's fraction of one; one more covers the row itself.
         viewModelScope.launch { container.scheduledResults.markSeen(server, c.sessionId, (newest + 1) / 1000.0) }
     }
@@ -206,7 +222,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (text.isEmpty() && picked.isEmpty()) return
         if (preparingSend) return
         val sessionId = _currentId.value
-        if (conversation.value.isBusy) {
+        if (conversation.value.isBusy || !conversation.value.followUps.isEmpty) {
             // Text waits in the chat's queue; the draft clears only once it is in line. Photos and files keep
             // the draft as it is, since a steer carries text only.
             if (picked.isNotEmpty()) _notices.trySend(Notice(R.string.followup_files_wait))
@@ -278,17 +294,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return states.takeIf { list -> list.all { it is UploadState.Done } }?.map { (it as UploadState.Done).ref }
     }
 
-    /** Sends what an OpenUI button or follow-up in a reply asks for. The draft in the composer stays. */
     /** Sends a queued follow-up into the running turn now. */
     fun steerFollowUp(id: String) = engine.steerFollowUp(_currentId.value, id)
 
     fun cancelFollowUp(id: String) = engine.cancelFollowUp(_currentId.value, id)
 
     /** Sends what waits as one turn, after the turn it waited on stopped or failed. */
+    fun dismissFailedBatch() = engine.dismissFailedBatch(_currentId.value)
+
     fun sendFollowUps() {
         engine.sendFollowUps(_currentId.value)
     }
 
+    /** Sends what an OpenUI button or follow-up in a reply asks for. The draft in the composer stays. */
     fun sendFromReply(text: String): Boolean {
         if (preparingSend) return false
         speaker.stop()

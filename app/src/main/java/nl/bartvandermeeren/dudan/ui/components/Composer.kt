@@ -57,7 +57,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -97,6 +97,7 @@ fun Composer(
     /** What the recognizer heard so far, shown instead of the text field while listening. */
     voiceText: String = "",
     busy: Boolean,
+    queueEnabled: Boolean = false,
     onAddClick: () -> Unit,
     onMicClick: () -> Unit,
     onStopListening: () -> Unit,
@@ -136,7 +137,7 @@ fun Composer(
     val hasContent = text.isNotBlank() || attachments.isNotEmpty()
     val mode = when {
         // While the agent works, typed text can only wait in line, so the button says that instead of "send".
-        busy && hasContent && !listening -> TrailingMode.BusyContent
+        queueEnabled && (busy || hasContent) && !listening -> TrailingMode.BusyContent
         busy -> TrailingMode.Busy
         listening -> TrailingMode.Listening
         hasContent -> TrailingMode.Content
@@ -194,7 +195,7 @@ fun Composer(
                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = Palette.TextPrimary, fontSize = 18.sp),
                     visualTransformation = remember(skillSlugs, accent) { SkillTagHighlight(skillSlugs, accent.soft) },
                     cursorBrush = SolidColor(accent.soft),
-                    maxLines = 8,
+                    maxLines = if (queueEnabled) 3 else 8,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -233,8 +234,8 @@ fun Composer(
                         TrailingMode.Busy ->
                             CircleIconButton(Icons.Rounded.Stop, stringResource(R.string.action_stop), accent.color, onStop, tint = accent.on)
                         TrailingMode.BusyContent -> {
-                            CircleIconButton(Icons.Rounded.Stop, stringResource(R.string.action_stop), Palette.Card, onStop, size = 44.dp)
-                            QueueButton(accent.color, accent.on, onSend)
+                            if (busy) CircleIconButton(Icons.Rounded.Stop, stringResource(R.string.action_stop), Palette.Card, onStop)
+                            QueueButton(accent.color, accent.on, hasContent, onSend)
                         }
                         TrailingMode.Listening -> {
                             CircleIconButton(Icons.Rounded.Stop, stringResource(R.string.action_stop_listening), Palette.Card, onStopListening)
@@ -313,21 +314,22 @@ fun ModelPickerButton(title: String, subtitle: String, onClick: () -> Unit, modi
 
 /** The busy composer's primary action: it puts the draft in line behind the running turn and says so. */
 @Composable
-private fun QueueButton(background: Color, tint: Color, onClick: () -> Unit) {
+private fun QueueButton(background: Color, tint: Color, enabled: Boolean, onClick: () -> Unit) {
     val description = stringResource(R.string.action_queue_description)
     Row(
         Modifier
             .heightIn(min = 48.dp)
             .clip(CircleShape)
-            .background(background)
-            .clickable(onClickLabel = description, onClick = onClick)
-            .semantics(mergeDescendants = true) { contentDescription = description }
+            .background(if (enabled) background else Palette.Disabled)
+            .clickable(enabled = enabled, onClick = onClick)
+            .clearAndSetSemantics { contentDescription = description }
             .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
-        Text(stringResource(R.string.action_queue), color = tint, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+        val ink = if (enabled) tint else Palette.TextSecondary
+        Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = ink, modifier = Modifier.size(20.dp))
+        Text(stringResource(R.string.action_queue), color = ink, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
     }
 }
 

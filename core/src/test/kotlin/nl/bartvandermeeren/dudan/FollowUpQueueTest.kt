@@ -74,12 +74,23 @@ class FollowUpQueueTest {
     }
 
     @Test
-    fun drainHandsOutEachItemOnceAndKeepsInFlightSteers() {
+    fun noLaterMessageCanOvertakeAnUnconfirmedSteer() {
         val q = queue("a", "b", "c").beginSteer("fu-1", "run1")!!
-        val (rest, batch) = q.drain()!!
-        assertEquals("a\nc", batch.text)
-        assertEquals(listOf("fu-1"), rest.items.map { it.id })
+        assertNull(q.drain())
+        assertNull(q.steerAccepted("fu-1").drain())
+        val (rest, batch) = q.steerRefused("fu-1").drain()!!
+        assertEquals("a\nb\nc", batch.text)
         assertNull(rest.drain())
+    }
+
+    @Test
+    fun matchingInputIdsSurviveDuplicatesAndMultilineMessages() {
+        val q = queue("a\nb", "other", "a\nb")
+            .beginSteer("fu-0", "run1")!!.steerAccepted("fu-0", "first")
+            .beginSteer("fu-2", "run1")!!.steerAccepted("fu-2", "second")
+        val end = q.runEnded("run1", "a\nb", mapOf("first" to true, "second" to false))
+        assertEquals(listOf("other", "a\nb"), end.waiting.map { it.text })
+        assertEquals(listOf("a\nb", "other"), q.runEnded("run1", "a\nb").waiting.map { it.text })
     }
 
     @Test

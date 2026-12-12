@@ -74,7 +74,7 @@ class ScheduledResultsCheck(private val context: Context) {
             }
             // Read again: the user may have opened the chat meanwhile.
             val mark = read()?.takeIf { it.server == server }?.markFor(session.id) ?: return
-            if (!AppVisibility.shows(session.id)) ScheduledCatchUp.fresh(rows, mark).forEach { post(session, it) }
+            ScheduledCatchUp.fresh(rows, mark).forEach { deliver(server, session.id, it, ScheduledCatchUp.title(it, session)) }
             update(server) { it?.seen(session.id, ScheduledCatchUp.advance(mark, session.lastActive, rows, now)) }
         }
         if (due.isNotEmpty() && AppVisibility.activityResumed && app != null) {
@@ -85,13 +85,17 @@ class ScheduledResultsCheck(private val context: Context) {
         }
     }
 
-    private fun post(session: SessionSummary, row: HermesMessage) {
+    /** The periodic check and an opaque heartbeat wake may arrive in either order. */
+    suspend fun deliver(account: String, sessionId: String, row: HermesMessage, title: String) {
+        if (PushWakes.accountOf(SettingsRepository(context).current().server) != account) return
+        if (row.id != null && !DeliveryAcks(context).record("scheduled:$account:$sessionId:" + row.id)) return
+        if (AppVisibility.shows(sessionId)) return
         val files = row.attachments.map { it.name }
         val body = ScheduledCatchUp.preview(row).ifBlank {
             if (files.isEmpty()) "" else context.resources.getQuantityString(R.plurals.attachment_notification, files.size, files.size, files.joinToString(", "))
         }
         val id = (row.id ?: row.timestamp?.toString() ?: body).hashCode()
-        postChatNotification(context, session.id, CHANNEL, R.string.notification_channel_scheduled, ScheduledCatchUp.title(row, session), body, tagFor(session.id), id)
+        postChatNotification(context, sessionId, CHANNEL, R.string.notification_channel_scheduled, title, body, tagFor(sessionId), id, account)
     }
 
     private fun cancelNotifications(sessionId: String) {
@@ -119,9 +123,9 @@ class ScheduledResultsWorker(context: Context, params: WorkerParameters) : Corou
         val settings = app?.settings ?: SettingsRepository(applicationContext)
         val current = settings.current()
         if (!current.isConfigured) return Result.success()
-        val api = app?.api ?: HermesApi(OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()) { current.server }
+        val api = app?.api?.forServer(current.server) ?: HermesApi(OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()) { current.server }
         try {
-            (app?.scheduledResults ?: ScheduledResultsCheck(applicationContext)).check(api, current.serverUrl, app)
+            (app?.scheduledResults ?: ScheduledResultsCheck(applicationContext)).check(api, PushWakes.accountOf(current.server), app)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

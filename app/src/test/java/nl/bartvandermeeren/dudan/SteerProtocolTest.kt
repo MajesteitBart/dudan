@@ -3,6 +3,7 @@ package nl.bartvandermeeren.dudan
 import kotlinx.coroutines.runBlocking
 import nl.bartvandermeeren.dudan.data.HermesApi
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -53,5 +54,38 @@ class SteerProtocolTest {
     fun pendingSteerComesBackOnTheRunStatus() = runBlocking {
         server.enqueue(MockResponse().setBody("""{"run_id":"r1","status":"completed","output":"done","pending_steer":"two\nthree"}"""))
         assertEquals("two\nthree", api().runStatus("r1").pendingSteer)
+    }
+
+    @Test
+    fun pairingRequiresItsOriginalHttpsOriginAndSplitsOutTheOriginBinding() = runBlocking {
+        val origin = "https://chat.example.invalid"
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(origin.toByteArray())
+        val host = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(hash)
+        val credentials = listOf("a".repeat(32), "b".repeat(43), "c".repeat(43)).joinToString(".")
+        val key = "dudan1.$host.$credentials"
+        var attempts = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            attempts++
+            val req = chain.request()
+            assertEquals("Bearer dudan1.$credentials", req.header("Authorization"))
+            okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("OK").body("{}".toResponseBody()).build()
+        }.build()
+        fun at(base: String) = HermesApi(client) { HermesApi.ServerConfig(base, key) }
+        at(origin).verify()
+        for (wrong in listOf("http://chat.example.invalid", "https://other.example.invalid", "$origin/path", "$origin:8443")) {
+            assertTrue(runCatching { at(wrong).verify() }.exceptionOrNull() is HermesApi.HermesException)
+        }
+        assertEquals(1, attempts)
+    }
+
+    @Test
+    fun onlyAReceiptForThisRunCountsAndPassiveWakesNameTheExactResult() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"accepted":true,"run_id":"other"}"""))
+        assertTrue(runCatching { api().steerRun("r1", "x", "key") }.isFailure)
+        server.enqueue(MockResponse().setBody("""{"kind":"heartbeat","session_id":"scheduled","result_id":"entry"}"""))
+        val wake = api().pushWake(nl.bartvandermeeren.dudan.data.PushWake("opaque_test_wake"))
+        assertEquals("scheduled", wake?.sessionId)
+        assertEquals("entry", wake?.resultId)
     }
 }
