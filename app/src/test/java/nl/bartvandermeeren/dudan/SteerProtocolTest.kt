@@ -2,6 +2,8 @@ package nl.bartvandermeeren.dudan
 
 import kotlinx.coroutines.runBlocking
 import nl.bartvandermeeren.dudan.data.HermesApi
+import nl.bartvandermeeren.dudan.data.WakeTarget
+import nl.bartvandermeeren.dudan.data.wakeChannelEnabled
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
@@ -77,6 +79,16 @@ class SteerProtocolTest {
             assertTrue(runCatching { at(wrong).verify() }.exceptionOrNull() is HermesApi.HermesException)
         }
         assertEquals(1, attempts)
+    }
+
+    @Test
+    fun aMutedChannelDoesNotUnregisterOrSilenceTheOtherKindOfWake() {
+        for (replies in listOf(false, true)) for (scheduled in listOf(false, true)) {
+            val channels = mapOf("replies" to replies, "scheduled" to scheduled)
+            assertEquals(replies || scheduled, wakeChannelEnabled(null, channels::getValue))
+            assertEquals(replies, wakeChannelEnabled(WakeTarget.Kind.Reply, channels::getValue))
+            assertEquals(scheduled, wakeChannelEnabled(WakeTarget.Kind.Heartbeat, channels::getValue))
+        }
     }
 
     @Test

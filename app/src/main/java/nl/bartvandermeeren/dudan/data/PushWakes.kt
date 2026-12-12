@@ -21,6 +21,13 @@ import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.appContainer
 import nl.bartvandermeeren.dudan.voice.SpeechText
 
+/** Before resolving a wake, keep the registration if either channel can notify. */
+internal fun wakeChannelEnabled(kind: WakeTarget.Kind?, enabled: (String) -> Boolean) = when (kind) {
+    null -> enabled("replies") || enabled("scheduled")
+    WakeTarget.Kind.Reply -> enabled("replies")
+    WakeTarget.Kind.Heartbeat -> enabled("scheduled")
+}
+
 /** Only wake IDs go through WorkManager. Both local replies and wakes claim the same run. */
 class PushWakes(
     private val context: Context,
@@ -39,9 +46,10 @@ class PushWakes(
         return true
     }
 
-    private fun allowed(): Boolean =
-        NotificationManagerCompat.from(context).areNotificationsEnabled() &&
-            context.getSystemService(NotificationManager::class.java)?.getNotificationChannel("replies")?.importance != NotificationManager.IMPORTANCE_NONE
+    private fun allowed(kind: WakeTarget.Kind? = null): Boolean =
+        NotificationManagerCompat.from(context).areNotificationsEnabled() && wakeChannelEnabled(kind) { channel ->
+            context.getSystemService(NotificationManager::class.java)?.getNotificationChannel(channel)?.importance != NotificationManager.IMPORTANCE_NONE
+        }
 
     suspend fun handle(wake: PushWake) {
         val current = settings.current()
@@ -49,12 +57,13 @@ class PushWakes(
         if (!allowed() || prefs.getString("account", null) != account || !prefs.contains("device")) return
         val client = api.forServer(current.server)
         val target = client.pushWake(wake) ?: return
+        if (!allowed(target.kind)) return
         if (target.kind == WakeTarget.Kind.Heartbeat) {
             val result = target.resultId ?: return
             val row = client.sessionTail(target.sessionId, 40).messages.firstOrNull {
                 it.id == result && it.isScheduledResult && it.role == "assistant"
             } ?: return
-            if (settings.current().server != current.server || !allowed()) return
+            if (settings.current().server != current.server || !allowed(target.kind)) return
             ScheduledResultsCheck(context).deliver(account, target.sessionId, row, current.assistantName)
             return
         }
@@ -62,7 +71,7 @@ class PushWakes(
         val run = target.runId ?: return
         val result = client.runStatus(run)
         if (result.status != "completed" || result.sessionId != target.sessionId) return
-        if (settings.current().server != current.server || !allowed() || !claim(account, run)) return
+        if (settings.current().server != current.server || !allowed(target.kind) || !claim(account, run)) return
         if (AppVisibility.shows(target.sessionId)) return
         val body = result.output?.takeIf { it.isNotBlank() }?.let(SpeechText::fromMarkdown)
         postChatNotification(context, target.sessionId, "replies", R.string.notification_channel_replies,

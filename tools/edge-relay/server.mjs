@@ -122,7 +122,7 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat }) {
       if (!identifier.test(result.run_id ?? "") || (result.session_id && result.session_id !== body.session_id)) return send(res, 502);
       store.track(result.run_id, body.session_id);
     }
-    if (path.endsWith("/messages")) result.active_run_id = store.active(path.split("/")[3]) ?? null;
+    if (path.endsWith("/messages")) result.active_run_id ??= store.active(path.split("/")[3]) ?? null;
     if (path === "/v1/capabilities") {
       const endpoints = Object.fromEntries(Object.entries(result.endpoints ?? {}).filter(([, spec]) =>
         Object.hasOwn(routes, spec.method) && routes[spec.method].test(spec.path?.replace(/\{[^}]+\}/g, "1"))));

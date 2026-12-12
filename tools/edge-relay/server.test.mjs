@@ -78,6 +78,13 @@ test("both credentials, one origin, strict methods and paths, device limits and 
   assert.equal((await call("/v1/runs/r1/steer", "POST", { input: "hi" })).status, 429);
 });
 
+test("messages preserve a run started through another connection", async t => {
+  const { call, page } = await fixture(t);
+  page.active_run_id = "external-run";
+  const messages = await (await call("/api/sessions/heartbeat/messages")).json();
+  assert.equal(messages.active_run_id, "external-run");
+});
+
 test("mobile chat, SSE, idempotency, completion, passive heartbeat, token refresh, revocation and wake ownership", async t => {
   const { call, phone, sent, received, tick, run, page } = await fixture(t);
   const register = token => call("/v1/push/devices", "POST", { token, platform: "android", instance: "test" });
