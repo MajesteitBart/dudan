@@ -341,7 +341,10 @@ class ChatEngine(
                 flow.update { it.copy(followUpError = "Couldn't reach the running turn. It will go out next.") }
                 false
             }
-            flow.update { it.copy(followUps = if (accepted) it.followUps.steerAccepted(id) else it.followUps.steerRefused(id)) }
+            flow.update {
+                if (accepted) it.copy(followUps = it.followUps.steerAccepted(id))
+                else it.copy(followUps = it.followUps.steerRefused(id), followUpError = it.followUpError ?: "The running turn didn't take it. It will go out next.")
+            }
             // The turn may have ended while the steer was out; settle it the way the end of a turn does.
             if (turns[sessionId]?.runId != runId) settleFollowUps(sessionId, runId, completed = true)
         }

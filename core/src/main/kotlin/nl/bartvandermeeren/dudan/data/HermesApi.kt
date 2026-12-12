@@ -358,8 +358,9 @@ class HermesApi(
             .post(buildJsonObject { put("input", text) }.toBody())
             .build()
         return try {
-            val root = sendJson(request).asObject()
-            root?.bool("accepted") != false
+            // Only an explicit acceptance counts: a server without the steer route may answer 200 with
+            // something else, and showing that as sent would lose the message.
+            sendJson(request).asObject()?.bool("accepted") == true
         } catch (e: HermesException) {
             if (e.status == 409 && e.code == "run_not_accepting_steer") false else throw e
         }
