@@ -60,6 +60,10 @@ class AppContainer(context: Context) {
 
     val engine = ChatEngine(api, appScope, skills = skillCatalog::skills) { settings.current() }
 
+    /** Push wakes for finished replies. No provider is configured in this build, so this stays idle. */
+    val pushTransport: PushTransport = PushTransport.None
+    val pushWakes = PushWakes(appContext, api, settings)
+
     val kokoroModel = ModelPackage(appContext, http, appScope, ModelPackage.KOKORO)
 
     val orukeetModel = ModelPackage(appContext, http, appScope, ModelPackage.ORUKEET)
