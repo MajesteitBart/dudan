@@ -1,0 +1,70 @@
+# dudan chat relay for a public HTTPS edge (prepared, not deployed).
+#
+# The phone talks to https://{$DUDAN_RELAY_HOST} over mobile data. The edge reaches Booper's dudan
+# channel over the tailnet, so ClarkBox keeps no public port. Only the chat API passes: every other
+# path, including desktops, scheduled tasks, the phone's MCP tools and any owner or admin route,
+# gets a 404 here. Booper still checks its own bearer token on every request.
+#
+# Environment on the edge (never in this file or in git):
+#   DUDAN_RELAY_HOST   public name, e.g. chat.example.org
+#   DUDAN_UPSTREAM     ClarkBox's tailnet address and dudan port, e.g. 100.x.y.z:8642
+
+{
+	servers {
+		# Long-running SSE streams for runs.
+		timeouts {
+			read_body 30s
+			idle 5m
+		}
+	}
+}
+
+{$DUDAN_RELAY_HOST} {
+	encode zstd gzip
+
+	# Booper refuses browsers already; refuse them before they reach the tailnet too.
+	@browser header Origin *
+	respond @browser 403
+
+	# One expression, since separate path and path_regexp matchers in a block must all match.
+	@chat path_regexp chat ^/((v1/)?health|v1/(capabilities|models|skills(/[^/]+)?)|api/model/options|v1/runs(/[^/]+(/(events|steer|stop|resume|approval))?)?|(api|v1)/sessions(/[^/]+(/(messages|chat/stream|feedback|evidence/[^/]+|attachments/[^/]+/[^/]+))?)?|(v1/)?uploads(/[0-9a-f]{32})?|v1/push/(devices(/[^/]+)?|wakes/[^/]+))$
+
+	@uploads path /uploads /uploads/* /v1/uploads /v1/uploads/*
+	request_body @uploads {
+		max_size 64MB
+	}
+	@small not path /uploads /uploads/* /v1/uploads /v1/uploads/*
+	request_body @small {
+		max_size 1MB
+	}
+
+	handle @chat {
+		reverse_proxy {$DUDAN_UPSTREAM} {
+			# Run events are server-sent events; pass each one on as it comes.
+			flush_interval -1
+			header_up -X-Forwarded-For
+			header_up -Cookie
+		}
+	}
+
+	handle {
+		respond 404
+	}
+
+	log {
+		# Paths only; no query strings, headers or bodies, which can hold tokens or chat text.
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				request>uri query {
+					delete *
+				}
+				request>remote_ip ip_mask {
+					ipv4 24
+					ipv6 48
+				}
+			}
+		}
+	}
+}
