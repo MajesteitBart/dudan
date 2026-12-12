@@ -1,67 +1,105 @@
-# Chat over mobile data: steering, push and the edge relay
+# Android chat over mobile data
 
-[Back to dudan](../README.md) | [Documentation](README.md)
+[Back to dudan](../README.md) | [Direct connections](setup.md)
 
-This page covers three pieces that together let dudan chat with Clark from a phone without Tailscale: follow-ups and steering while a turn runs, push wakes for finished replies, and an HTTPS relay on a public edge. The first works against Booper today. The other two are ready on the phone and in this repo but need a server side and setup that have not happened yet.
+Use the [chat relay](../tools/edge-relay/server.mjs) to reach one private Booper profile over HTTPS. The phone needs no VPN. The private host opens an outbound SSH tunnel to a public edge running [Caddy](../tools/edge-relay/Caddyfile). Only the private host holds the Booper API key.
 
-## Follow-ups while a turn runs
+The relay allows text runs, events, steering, stop, approvals, session creation, history, reply attachments and model discovery. It excludes desktop control, phone control, job management, session deletion, uploads and image sends. Each enrolled phone can read the profile's chats and run its agent. Choose a Booper profile whose tool permissions suit every enrolled phone.
 
-While the agent works on a turn, the composer's send button becomes **Queue** and anything typed waits in a strip above the composer, numbered in the order it goes out. Each row has two actions:
+## Sending a follow-up
 
-- **Send now** steers the message into the running turn with `POST /v1/runs/{id}/steer`. The row says "Sending…" until the server answers and "Sent to current turn" once it accepted. A refused steer (`409 run_not_accepting_steer`, the run just ended) or a failed request puts the row back in line with its text intact.
-- **×** removes a row that hasn't gone anywhere. A steer already sent can't be taken back, so those rows have no cancel.
+**Queue** saves text for the next turn. Tap a row to read it in full or use the cross to remove it. While the agent works, **Add now** sends the selected row to the active run. A pending approval applies to the command on screen. Decide that request before steering again.
 
-When the turn completes, everything still waiting goes out as the next turn, one message per line. When the turn was stopped or failed, the strip stays as "Not sent yet" with a **Send** button, so stopping the agent never fires the queue by surprise. Photos and files can't be steered: queuing them shows a notice and keeps the draft.
+The [chat engine](../core/src/main/kotlin/nl/bartvandermeeren/dudan/chat/ChatEngine.kt) sends waiting rows together, in order, after a completed turn. Stop or failure leaves them for manual sending. Reopen the conversation to recover an interrupted run. **Retry** reuses the saved request and key. To abandon a failed send, open its row and choose **Stop retrying**. The first request may already have reached the server.
 
-Races the client settles (`FollowUpQueue` in `:core`, covered by `FollowUpQueueTest`):
+Android encrypts the [queue](../app/src/main/java/nl/bartvandermeeren/dudan/data/AndroidFollowUpStore.kt) for each server, key and chat. The relay remembers runs it admitted. Discovering runs started on other connections would require the server to include `active_run_id` on the session's messages page.
 
-- Steering always targets the run this chat's turn is in (`Conversation.activeRunId`), and only once the server named it.
-- Each steer uses its queue item id as `Idempotency-Key`, so a retry joins the steer already admitted.
-- A steer the run accepted but its model never read comes back in the ended run's `pending_steer` and returns to the queue in its original order. Two identical follow-ups stay two.
-- The next turn's batch derives one `Idempotency-Key` from its item ids, so a reconnect or retry admits the same run instead of a second one.
-- Queues live per chat, and switching servers clears them with the rest of the engine's state, so they never cross chats or servers. A steer or settle still in flight after a switch finds its chat gone and does nothing. Changing only the API key on the same server doesn't reset the engine; that predates this change.
+## 1. Check the software locally
 
-### Missing server contract: run discovery
+The local checks use synthetic data. The live tunnel, public certificate and Firebase delivery steps are a draft for the operator. Run the following in the checkout with Node 24.2 or later, Caddy 2.11.9, JDK 17 and Android SDK 36. Set `DUDAN_RELAY_HOST` to the intended DNS name for validation.
 
-Booper keeps a session's latest run (`lastRunId` in `src/channels/dudan/sessions.ts`) but doesn't return it. After the app process dies mid-turn, the phone can't find the run to steer or settle. Needed on `GET /api/sessions/{id}`:
-
-```json
-{ "active_run_id": "run_… or null", "last_run_id": "run_… or null" }
+```sh
+node --version
+caddy version
+java -version
+node --test tools/edge-relay/server.test.mjs
+caddy validate --config tools/edge-relay/Caddyfile --adapter caddyfile
+./gradlew testDebugUnitTest :app:assembleDebug
 ```
 
-`active_run_id` is set while a run of this session is `queued`, `selecting` or `running`. Until it exists, a queue survives only as long as the app process.
+The [relay tests](../tools/edge-relay/server.test.mjs) use a loopback API and local delivery doubles. They check rejected credentials, blocked routes, rate limits, SSE, token changes, wake ownership and delivery. The Android build above omits Firebase.
 
-## Push wakes for finished replies
+## 2. Configure the private host
 
-A push carries no chat content, no session id and no names: only an opaque wake id. The phone looks the wake up on its own server with its own key and builds the notification from that answer, so the push provider learns that something happened and nothing else. Heartbeats stay on WhatsApp; the phone ignores heartbeat wakes.
+These operator steps grant access to chats. Use a private directory outside the checkout with owner-only permissions. Keep a separate directory and relay process for each Booper profile.
 
-What runs on the phone (`PushWake.kt` in `:core`, `PushWakes.kt` in `:app`, covered by `PushWakeTest`):
+1. Set the following environment variables for the relay process. Supply secrets through the host's secret manager.
+2. Initialize the device file with the JSON object `{}` only on the first install. Preserve existing entries on upgrades.
+3. Start the relay under a service supervisor with `node tools/edge-relay/server.mjs`. Its listener binds to `127.0.0.1:18700`.
 
-- `PushWake.parse` accepts exactly `{"v":"1","w":"<16-128 chars of [A-Za-z0-9_-]>"}` and drops any other field a provider or a forged push adds.
-- `WakeDeduper` notifies each wake once, also across restarts and duplicate deliveries.
-- `PushRegistrar` keeps one registration per server and account: it registers on the first token, replaces the device row when the token refreshes, unregisters when notifications are turned off or the token goes away, removes the old registration first on a server or key switch, and stops asking a server that answered 404.
-- `PushWakes.handle` fetches the wake, skips it when that chat is on screen, and posts the reply notification on the existing Replies channel. Tapping it opens that chat. Without the notification permission nothing is posted.
-- Builds without a provider use `PushTransport.None` and behave as before.
+| Variable | Required | Usage |
+| --- | --- | --- |
+| `DUDAN_API_PORT` | Yes | Port of the local Booper dudan channel on IPv4 loopback |
+| `DUDAN_API_KEY` | Yes | Bearer for that channel, never an owner or admin key |
+| `DUDAN_DEVICE_FILE` | Yes | Absolute path to the device ID and secret hash registry |
+| `DUDAN_RELAY_DB` | Yes | Private SQLite file for device tokens, run IDs and pending wakes |
+| `DUDAN_FCM_FILE` | For push | Absolute path to the Firebase service account JSON |
+| `DUDAN_HEARTBEAT_SESSION` | For heartbeat wakes | Session ID of the chat receiving passive scheduled results |
 
-### Missing pieces
+## 3. Connect the HTTPS edge
 
-1. **A provider.** The build has no Firebase dependency or `google-services.json`. Adding FCM means a Firebase project, the `firebase-messaging` dependency, a `FirebaseMessagingService` that passes `message.data` to `PushWakes.handle` and new tokens to `PushRegistrar.sync`, and the Firebase app id, project id and API key as build config with no secrets in git. Those need Bart's approval.
-2. **The server side in Booper:**
+1. On the edge, reserve loopback port 18701 for the tunnel. Keep SSH gateway ports disabled and restrict a dedicated SSH user to remote forwarding on that port. Use a dedicated key and verify the host key independently.
+2. On the private host, set `DUDAN_SSH_TARGET` to the enrolled SSH destination. Supervise the following outbound connection with restart on failure.
 
+```sh
+ssh -NT -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:18701:127.0.0.1:18700 "$DUDAN_SSH_TARGET"
 ```
-POST   /v1/push/devices        {"token","platform":"android","instance"} -> {"device_id"}
-DELETE /v1/push/devices/{id}   -> 204, idempotent
-GET    /v1/push/wakes/{wake}   -> {"kind":"reply","session_id","run_id"}; 404 when expired or unknown
+
+3. Point the public DNS name at the edge and set `DUDAN_RELAY_HOST` to that name in Caddy's environment. Keep Caddy and the tunnel listener in the same network namespace.
+4. Validate the [Caddyfile](../tools/edge-relay/Caddyfile) before enabling the site. On an existing proxy, integrate the site block and merge the global options with the host's configuration. Keep request headers, paths and bodies out of logs.
+
+Caddy terminates TLS and can see chat content. It replaces the peer header with the socket address. The private relay allows 240 requests per IP, 180 per device and 30 POSTs per device in each one-minute window. A limit returns HTTP 429.
+
+## 4. Enroll one phone
+
+1. Set `DUDAN_ORIGIN` to the exact public HTTPS origin without a trailing slash. Set `DUDAN_PAIR_FILE` to a new owner-only file path outside the checkout. Run this on the private host with the registry and API key from step 2.
+
+```sh
+node tools/edge-relay/devices.mjs "$DUDAN_ORIGIN" "$DUDAN_PAIR_FILE"
 ```
 
-Booper then creates a wake when a dudan run completes, stores it for about 24 hours and sends `{"v":"1","w":"<wake>"}` through FCM HTTP v1 with a service account that lives on ClarkBox only. All three routes sit behind the dudan bearer token.
+2. Restart the relay to load the new registry. Transfer the file contents privately to that phone. Treat the entire string as a credential.
+3. In Android connection settings, select **Booper**. Enter the origin as **Server URL** and paste the string as **API key**. Tap **Connect** and remove the temporary copy after enrollment.
 
-## HTTPS relay on the edge
+The [enrollment tool](../tools/edge-relay/devices.mjs) creates a unique random device secret and a proof derived from the upstream key and device ID. [Android](../core/src/main/kotlin/nl/bartvandermeeren/dudan/data/HermesApi.kt) checks the paired origin and refuses redirects. The relay verifies both values before forwarding a request. A copied enrollment string grants the same access until revoked.
 
-`tools/edge-relay/Caddyfile` is a prepared config for a public HTTPS edge such as the existing UpCloud server. Caddy takes the certificate, refuses browser requests and passes only the chat API on to Booper's dudan channel over the tailnet. ClarkBox keeps no public port. Booper still checks its bearer token on every request.
+To revoke access, remove the phone's ID from the registry and restart the relay. Rotating the upstream key requires enrolling every phone again. To roll back the route, disable the Caddy site, stop the tunnel and relay, and restore the phone's direct connection.
 
-What passes: health, capabilities, models, skills, runs and their events, steer, stop, resume and approval, sessions with messages, chat streams, feedback, evidence and attachments, uploads, and the future push routes. Everything else answers 404, including desktops, scheduled tasks and any owner or admin route. The phone's MCP server isn't on ClarkBox and isn't reachable through it. Request bodies are capped at 1 MB except uploads. The log keeps paths and a masked IP, never query strings, headers or bodies. `python -I tools/edge-relay/test_allowlist.py` checks the allowlist against 45 paths.
+## 5. Enable optional Android push
 
-To use it, Bart would point a DNS name at the edge, set `DUDAN_RELAY_HOST` and `DUDAN_UPSTREAM` in the edge's environment, run Caddy there and enter `https://<name>` as the server in dudan. None of that has been done. The existing direct Tailscale address keeps working unchanged.
+1. Register the installed application ID in the [Firebase Android setup](https://firebase.google.com/docs/cloud-messaging/android/get-started). Debug uses `nl.bartvandermeeren.aight.debug`. Release uses `nl.bartvandermeeren.aight`.
+2. In an external Android resources directory, create `values/firebase.xml` with a `resources` root. Add string resources `google_app_id`, `google_api_key`, `project_id` and `gcm_defaultSenderId`. Use the Android app ID, client API key, project ID and numeric project number from that app.
+3. Build the matching variant. For a debug check, set `DUDAN_PUSH_RES` to the absolute resources directory and run the following.
 
-Before it goes live, two hardening steps are worth deciding on: a second credential at the edge (mutual TLS with a client certificate on the phone is the strongest), and rate limiting, which stock Caddy doesn't include.
+```sh
+./gradlew :app:assembleDebug "-PdudanPushRes=$DUDAN_PUSH_RES"
+```
+
+4. Enable [FCM HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api) and grant the private sender permission to send messages in this project. The [sender](../tools/edge-relay/fcm.mjs) reads `project_id`, `client_email` and `private_key` from the service account file. Keep that file off the phone and edge.
+5. Restart the relay with push enabled. Reopen the app and allow notifications. To disable push, turn off notifications and reopen the app to unregister.
+
+The [wake store](../tools/edge-relay/wakes.mjs) checks tracked runs and the configured heartbeat chat every 15 seconds after each scan. The first successful scan marks existing results as seen. Later scans inspect the latest 40 rows. A longer outage can miss older results. Only a passive `scheduled_result` already written to that chat triggers a heartbeat wake. A WhatsApp-only heartbeat needs a corresponding passive chat result from the server. The relay leaves WhatsApp delivery alone.
+
+Firebase receives a device token and an opaque wake ID with a version number. [Android](../app/src/main/java/nl/bartvandermeeren/dudan/data/PushWakes.kt) fetches the referenced run or scheduled result with its paired credentials. Wakes expire after 24 hours.
+
+## 6. Verify the installation
+
+Run the following without credentials. Expect HTTP 401. Stop the rollout if the edge returns chat data.
+
+```sh
+curl -sS -o /dev/null -w '%{http_code}\n' "$DUDAN_ORIGIN/v1/capabilities"
+```
+
+On an enrolled test phone using cellular data, send a harmless text and queue another while the first runs. Confirm the second arrives once. With notifications enabled, leave the app during a test turn and check that tapping the notification opens that chat. Check a new passive result in the configured heartbeat chat the same way.
