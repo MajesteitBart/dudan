@@ -10,6 +10,8 @@ import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.DataLine
 import javax.sound.sampled.TargetDataLine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -362,9 +364,9 @@ data class TranscriptResult(
  * - `voxtral-mini-latest` uses temperature 0 and repeated `context_bias` keyphrases.
  * - Any non-Latin script output (e.g. CJK, Korean, Cyrillic, Arabic) triggers a pinned retry and is dropped if it persists.
  */
-class SpeechTranscriber(http: OkHttpClient) {
+class SpeechTranscriber(http: OkHttpClient, private val ledger: LiveCostLedger = LiveCostLedger()) {
     private val json = Json { ignoreUnknownKeys = true }
-    private val client = http.newBuilder()
+    private val client = http.liveRequestBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
@@ -396,6 +398,7 @@ class SpeechTranscriber(http: OkHttpClient) {
         for (model in models) {
             val result = runCatching {
                 val first = executeRequest(
+                    prefs = prefs,
                     url = url,
                     key = key,
                     provider = prefs.sttProvider,
@@ -410,6 +413,7 @@ class SpeechTranscriber(http: OkHttpClient) {
                 val finalText = if (needsRetry) {
                     val retried = runCatching {
                         executeRequest(
+                            prefs = prefs,
                             url = url,
                             key = key,
                             provider = prefs.sttProvider,
@@ -419,7 +423,10 @@ class SpeechTranscriber(http: OkHttpClient) {
                             includeBias = true,
                             assistantName = assistantName,
                         ).text
-                    }.getOrDefault("")
+                    }.getOrElse {
+                        if (it is LiveCostException || it is kotlinx.coroutines.CancellationException) throw it
+                        ""
+                    }
                     if (containsUnsupportedScript(retried)) "" else retried
                 } else {
                     first.text
@@ -428,6 +435,7 @@ class SpeechTranscriber(http: OkHttpClient) {
             }
             if (result.isSuccess) return@withContext result.getOrThrow()
             lastError = result.exceptionOrNull()
+            if (lastError is LiveCostException || lastError is kotlinx.coroutines.CancellationException) throw lastError
         }
         throw lastError ?: IllegalStateException("STT failed")
     }
@@ -437,7 +445,8 @@ class SpeechTranscriber(http: OkHttpClient) {
         val detectedLanguage: String?,
     )
 
-    private fun executeRequest(
+    private suspend fun executeRequest(
+        prefs: LivePrefs,
         url: String,
         key: String,
         provider: SttProvider,
@@ -485,26 +494,25 @@ class SpeechTranscriber(http: OkHttpClient) {
             .post(builder.build())
             .build()
 
-        client.newCall(req).execute().use { resp ->
-            if (resp.code == 422 && provider == SttProvider.Mistral && includeBias) {
-                return executeRequest(
-                    url = url,
-                    key = key,
-                    provider = provider,
-                    model = model,
-                    wavBytes = wavBytes,
-                    forcedLanguage = forcedLanguage,
-                    includeBias = false,
-                    assistantName = assistantName,
-                )
+        val service = if (provider == SttProvider.Mistral) LiveService.MistralSpeech else LiveService.OpenAiSpeech
+        val audioMillis = (wavBytes.size - 44).coerceAtLeast(0).toLong().let { (it + 31) / 32 }
+        currentCoroutineContext().ensureActive()
+        ledger.reserve(prefs, service).use { reservation ->
+            client.newCall(req).execute().use { resp ->
+                if (resp.code == 422 && provider == SttProvider.Mistral && includeBias) {
+                    // The provider received the request. Retain the ceiling even on rejection.
+                    reservation.settle(audioMillis = audioMillis)
+                } else {
+                    if (!resp.isSuccessful) error("STT HTTP ${resp.code}")
+                    val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                    reservation.recordUsage(obj["usage"] as? kotlinx.serialization.json.JsonObject, audioMillis)
+                    val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                    val lang = obj["language"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    return RawTranscript(text, lang)
+                }
             }
-            if (!resp.isSuccessful) error("STT HTTP ${resp.code}: ${resp.body?.string().orEmpty().take(200)}")
-            val raw = resp.body?.string().orEmpty()
-            val obj = json.parseToJsonElement(raw).jsonObject
-            val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
-            val lang = obj["language"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            return RawTranscript(text, lang)
         }
+        return executeRequest(prefs, url, key, provider, model, wavBytes, forcedLanguage, false, assistantName)
     }
 
     companion object {

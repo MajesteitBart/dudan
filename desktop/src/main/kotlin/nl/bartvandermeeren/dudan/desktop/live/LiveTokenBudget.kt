@@ -19,7 +19,7 @@ data class LiveSessionBudgetConfig(
     /** Maximum uninterrupted session age before forcing a clean context reset (ms). */
     val maxSessionAgeMs: Long = 10 * 60_000L,
     /** Close idle streaming WebSockets after this silence period while zero-cost local VAD stays awake. */
-    val idleDisconnectMs: Long = 3 * 60_000L,
+    val idleDisconnectMs: Long = 90_000L,
     /** Soft warning threshold for a single session (USD). */
     val softWarningUsd: Double = 0.50,
     /** Hard auto-pause cap for a single session (USD) so an open mic can never burn runaway spend. */
@@ -280,14 +280,10 @@ class LiveTokenBudget(
             isGeminiLive: Boolean,
         ): Double {
             return if (isGeminiLive) {
-                // Gemini Live paid-tier rates: Audio $3/$12 per 1M, Video $1/1M (~258 tok/frame), Text $0.75/$4.50 per 1M.
-                val audioInTok = (audioSecs.coerceAtLeast(0.0) * TOKENS_PER_AUDIO_SEC).toLong()
-                val frameTok = framesSent.coerceAtLeast(0) * TOKENS_PER_FRAME
-                val textInTok = (inputTokens - audioInTok - frameTok).coerceAtLeast(0L)
-                (audioInTok / 1_000_000.0) * 3.0 +
-                    (frameTok / 1_000_000.0) * 1.0 +
-                    (textInTok / 1_000_000.0) * 0.75 +
-                    (outputTokens / 1_000_000.0) * 4.50
+                // Without modality details, estimate at the higher audio rates. The ledger
+                // separately holds the verified ceiling, including rebilled context.
+                val minimumInput = (audioSecs * TOKENS_PER_AUDIO_SEC).toLong() + framesSent * TOKENS_PER_FRAME
+                maxOf(inputTokens, minimumInput) * 3.0 / 1_000_000 + outputTokens * 12.0 / 1_000_000
             } else {
                 // Conservative OpenAI multimodal planner estimate (when metered via API key rather than ChatGPT plan).
                 (inputTokens / 1_000_000.0) * 1.25 + (outputTokens / 1_000_000.0) * 5.0

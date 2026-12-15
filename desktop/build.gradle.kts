@@ -1,3 +1,4 @@
+import java.nio.file.Files
 import java.net.URI
 import java.security.MessageDigest
 import org.gradle.internal.os.OperatingSystem
@@ -74,7 +75,7 @@ val buildLiveHelper by tasks.registering(Exec::class) {
     inputs.dir(liveHelperDir.dir("src"))
     outputs.file(liveHelperBinary)
     onlyIf { OperatingSystem.current().isWindows }
-    commandLine("cargo", "build", "--release")
+    commandLine("cargo", "build", "--release", "--locked")
     doLast {
         check(liveHelperBinary.asFile.isFile) {
             "Expected native helper at ${liveHelperBinary.asFile} after cargo build --release"
@@ -145,6 +146,8 @@ dependencies {
 }
 
 tasks.test {
+    // Loopback provider fixtures must never share the installed app's accounting ledger.
+    doFirst { environment("DUDAN_HOME", Files.createTempDirectory("dudan-test-home").toString()) }
     // DesktopJourneyTest walks through the app against tools/mock-hermes and only runs when it's given:
     //   MOCK_LANG=en node tools/mock-hermes/server.mjs 8650
     //   ./gradlew :desktop:test -Pdudan.mock=http://127.0.0.1:8650
@@ -157,14 +160,16 @@ tasks.test {
     systemProperty("dudan.shots", layout.buildDirectory.dir("ui-shots").get().asFile.path)
 }
 
+val liveTestVersion = providers.gradleProperty("dudan.liveTestVersion").orNull
+val liveTest = liveTestVersion != null
 compose.desktop {
     application {
-        mainClass = "nl.bartvandermeeren.dudan.desktop.MainKt"
+        mainClass = "nl.bartvandermeeren.dudan.desktop." + if (liveTest) "LiveTestLauncher" else "MainKt"
 
         nativeDistributions {
             targetFormats(TargetFormat.Msi)
-            packageName = "dudan"
-            packageVersion = "0.2.0"
+            packageName = if (liveTest) "Dudan Live Test" else "dudan"
+            packageVersion = liveTestVersion ?: "0.2.0"
             description = "Your Hermes agent, one shortcut away"
             vendor = "Bart van der Meeren"
             copyright = "MIT License"
@@ -175,11 +180,11 @@ compose.desktop {
             windows {
                 // Made from assets/dudan-app-icon.png at 16 to 256 px.
                 iconFile.set(project.file("packaging/dudan.ico"))
-                menuGroup = "dudan"
+                menuGroup = if (liveTest) "Dudan Live Test" else "dudan"
                 shortcut = true
                 perUserInstall = true
                 // Keep it: Windows Installer recognizes updates by this id.
-                upgradeUuid = "6f0d3f4e-2a51-4c3b-9d38-7b1e5a9c2d14"
+                upgradeUuid = if (liveTest) "649ea46a-b1c6-40b3-a13a-9236a2896e52" else "6f0d3f4e-2a51-4c3b-9d38-7b1e5a9c2d14"
             }
         }
     }

@@ -2,7 +2,9 @@ mod capture;
 mod hooks;
 mod input;
 mod overlay;
+mod privacy;
 mod protocol;
+mod synthetic_smoke;
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufWriter, Write};
@@ -18,9 +20,8 @@ use windows::Win32::UI::HiDpi::{
 use crate::capture::{enumerate_monitors, monitor_for_point, CaptureService};
 use crate::hooks::{EventEmitter, HookHandle};
 use crate::input::{
-    active_window_info, active_window_monitor, click, cursor_pos, drag, focus_window, list_windows,
-    mouse_down, mouse_up, move_cursor, press_chord, scroll, type_text, virtual_desktop_bounds,
-    CursorSpeed, InputGuard,
+    active_window_monitor, click, cursor_pos, drag, focus_window, list_windows, move_cursor,
+    press_chord, scroll, type_text, virtual_desktop_bounds, Action, CursorSpeed, InputGuard,
 };
 use crate::overlay::{OverlayHandle, OverlaySpec, OverlayTheme};
 use crate::protocol::{Command, Envelope, Response};
@@ -31,8 +32,8 @@ const CONTROL_EVENT_CAPACITY: usize = 256;
 fn is_protected_control_event(val: &serde_json::Value) -> bool {
     matches!(
         val.get("event").and_then(|v| v.as_str()),
-        Some("hotkey_up" | "hotkey_cancel" | "kill_esc_twice")
-    )
+        Some("hotkey_up" | "hotkey_cancel" | "kill_esc_twice" | "overlay_stop_click")
+    ) || val["reason"] == privacy::BLOCKED
 }
 
 struct WriterState {
@@ -66,6 +67,14 @@ impl WriterQueue {
             rpc_capacity: rpc_capacity.max(1),
             control_capacity: control_capacity.max(1),
         })
+    }
+
+    fn block_stream(&self, capture: &CaptureService) {
+        let active = capture.stop_stream();
+        self.lock.lock().unwrap().latest_frame = None;
+        if active {
+            self.push_control_event(json!({"event":"user_takeover","reason":privacy::BLOCKED}));
+        }
     }
 
     fn send_rpc(&self, value: serde_json::Value) {
@@ -234,146 +243,72 @@ fn run_stdout_writer<W: Write>(queue: Arc<WriterQueue>, out: W) {
 }
 
 fn main() {
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if std::env::args_os().skip(1).any(|arg| arg == "--synthetic-smoke") {
+        return synthetic_smoke::run();
+    }
+    if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.is_err()
+    {
+        return;
     }
 
     let stdout = StdoutWriter::spawn_stdout();
     let hook_emit: EventEmitter = stdout.hook_emitter();
-    let frame_emit: EventEmitter = stdout.frame_emitter();
-
     let guard = Arc::new(InputGuard::new());
+    let frame_emit: EventEmitter = {
+        let guard = Arc::clone(&guard);
+        let frames = stdout.frame_emitter();
+        let queue = stdout.rpc_queue();
+        Arc::new(move |event| {
+            if event["reason"] == privacy::BLOCKED {
+                guard.abort();
+                queue.lock.lock().unwrap().latest_frame = None;
+                queue.push_control_event(event);
+            } else {
+                frames(event);
+            }
+        })
+    };
     let capture = CaptureService::new();
     let hooks = HookHandle::start(Arc::clone(&guard), hook_emit, "rctrl");
     let overlay = OverlayHandle::start(Arc::clone(&guard));
     let mut theme = OverlayTheme::default();
 
-    // Dedicated FIFO input worker so `cancel` / `set_acting(false)` / `overlay_update` / `snapshot`
-    // run IMMEDIATELY on the stdin reader thread and can preempt an in-flight click/move/type within <= 4 ms.
-    let (input_tx, input_rx) = mpsc::channel::<(Option<u64>, Option<u64>, Command)>();
+    // Slow PrintWindow, UI Automation and OCR calls must never delay a cancel
+    // on stdin. The worker exclusively owns the last single-use planning ticket.
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (input_tx, input_rx) = mpsc::sync_channel::<Envelope>(8);
     let input_worker = {
         let guard = Arc::clone(&guard);
+        let capture = Arc::clone(&capture);
+        let stopping = Arc::clone(&stopping);
         let out_queue = stdout.rpc_queue();
         let nudger = overlay.nudger();
         thread::Builder::new()
-            .name("dudan-live-input".to_string())
+            .name("dudan-live-input".into())
             .spawn(move || {
-                while let Ok((id, gen, cmd)) = input_rx.recv() {
-                    let response = match cmd {
-                        Command::SetActing { acting } => {
-                            match guard.begin_acting_for_generation(acting, gen) {
-                                Ok(applied) => {
-                                    nudger.nudge();
-                                    Response::ok(id, json!({ "acting": acting, "applied": applied, "gen": guard.current_gen() }))
-                                }
-                                Err(e) => Response::err(id, e),
-                            }
-                        }
-                        Command::Move { x, y, speed } => match guard.check_action_allowed(gen) {
-                            Err(e) => Response::err(id, e),
-                            Ok(()) => {
-                                let res = move_cursor(x, y, CursorSpeed::parse(speed.as_deref()), &guard);
-                                nudger.nudge();
-                                match res {
-                                    Ok(()) => Response::ok(id, json!({ "x": x, "y": y })),
-                                    Err(e) => Response::err(id, e),
-                                }
-                            }
-                        },
-                        Command::Click { x, y, button, count, speed } => match guard.check_action_allowed(gen) {
-                            Err(e) => Response::err(id, e),
-                            Ok(()) => {
-                                let res = click(
-                                    x,
-                                    y,
-                                    button.as_deref(),
-                                    count.unwrap_or(1),
-                                    CursorSpeed::parse(speed.as_deref()),
-                                    &guard,
-                                );
-                                nudger.nudge();
-                                match res {
-                                    Ok(()) => Response::ok(id, json!({ "x": x, "y": y })),
-                                    Err(e) => Response::err(id, e),
-                                }
-                            }
-                        },
-                        Command::MouseDown { x, y, button, speed } => match guard.check_action_allowed(gen) {
-                            Err(e) => Response::err(id, e),
-                            Ok(()) => {
-                                let res = mouse_down(
-                                    x,
-                                    y,
-                                    button.as_deref(),
-                                    CursorSpeed::parse(speed.as_deref()),
-                                    &guard,
-                                );
-                                nudger.nudge();
-                                match res {
-                                    Ok(()) => Response::ok(id, json!({ "down": true })),
-                                    Err(e) => Response::err(id, e),
-                                }
-                            }
-                        },
-                        Command::MouseUp { x, y, button } => match guard.check_action_allowed(gen) {
-                            Err(e) => Response::err(id, e),
-                            Ok(()) => match mouse_up(x, y, button.as_deref(), &guard) {
-                                Ok(()) => Response::ok(id, json!({ "up": true })),
-                                Err(e) => Response::err(id, e),
-                            },
-                        },
-                        Command::Drag { x1, y1, x2, y2, button, speed } => match guard.check_action_allowed(gen) {
-                            Err(e) => Response::err(id, e),
-                            Ok(()) => {
-                                let res = drag(
-                                    x1,
-                                    y1,
-                                    x2,
-                                    y2,
-                                    button.as_deref(),
-                                    CursorSpeed::parse(speed.as_deref()),
-                                    &guard,
-                                );
-                                nudger.nudge();
-                                match res {
-                                    Ok(()) => Response::ok(id, json!({ "dragged": true })),
-                                    Err(e) => Response::err(id, e),
-                                }
-                            }
-                        },
-                        Command::Scroll { x, y, dx, dy } => match guard.check_action_allowed(gen) {
-                            Err(e) => Response::err(id, e),
-                            Ok(()) => match scroll(x, y, dx, dy, &guard) {
-                                Ok(()) => Response::ok(id, json!({ "scrolled": true })),
-                                Err(e) => Response::err(id, e),
-                            },
-                        },
-                        Command::TypeText { text } => match guard.check_action_allowed(gen) {
-                            Err(e) => Response::err(id, e),
-                            Ok(()) => {
-                                let res = type_text(&text, &guard);
-                                nudger.nudge();
-                                match res {
-                                    Ok(()) => Response::ok(id, json!({ "typed": text.chars().count() })),
-                                    Err(e) => Response::err(id, e),
-                                }
-                            }
-                        },
-                        Command::Press { chord } => match guard.check_action_allowed(gen) {
-                            Err(e) => Response::err(id, e),
-                            Ok(()) => match press_chord(&chord, &guard) {
-                                Ok(()) => Response::ok(id, json!({ "pressed": chord })),
-                                Err(e) => Response::err(id, e),
-                            },
-                        },
-                        Command::FocusWindow { query } => match guard.check_action_allowed(gen) {
-                            Err(e) => Response::err(id, e),
-                            Ok(()) => match focus_window(&query) {
-                                Ok(win) => Response::ok(id, json!(win)),
-                                Err(e) => Response::err(id, e),
-                            },
-                        },
-                        _ => Response::err(id, "unsupported worker command"),
+                let mut ticket = None;
+                while let Ok(env) = input_rx.recv() {
+                    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let id = env.id;
+                    let generation = env.gen.unwrap_or_else(|| guard.current_gen());
+                    let result = worker_command(env, &guard, &capture, &mut ticket);
+                    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    if matches!(&result,Err(error) if error == privacy::BLOCKED) {
+                        guard.cancel_for_generation(Some(generation));
+                        ticket = None;
+                        out_queue.block_stream(&capture);
+                    }
+                    if result.is_err() {
+                        guard.clear_typing_progress();
+                    }
+                    nudger.nudge();
+                    let response = match result {
+                        Ok(data) => Response::ok(id, data),
+                        Err(msg) => Response::err(id, msg),
                     };
                     out_queue.send_rpc(json!(response));
                 }
@@ -384,6 +319,7 @@ fn main() {
     let (vx, vy, vw, vh) = virtual_desktop_bounds();
     stdout.send(json!({
         "event": "ready",
+        "guard_version": 1,
         "version": env!("CARGO_PKG_VERSION"),
         "virtual_screen": { "x": vx, "y": vy, "width": vw, "height": vh },
         "monitors": enumerate_monitors(),
@@ -400,14 +336,22 @@ fn main() {
         }
         let env: Envelope = match serde_json::from_str(trimmed) {
             Ok(e) => e,
-            Err(e) => {
-                stdout.send(json!(Response::err(None, format!("bad json: {e}"))));
+            Err(_) => {
+                stdout.send(json!(Response::err(None, "invalid helper command")));
                 continue;
             }
         };
         let id = env.id;
         let gen = env.gen;
         let response = match env.cmd {
+            Command::DesktopUnlocked => {
+                let unlocked = privacy::unlocked();
+                if !unlocked {
+                    guard.abort();
+                    stdout.queue.block_stream(&capture);
+                }
+                Response::ok(id, json!({"unlocked":unlocked}))
+            }
             Command::Ping => Response::ok(
                 id,
                 json!({
@@ -440,34 +384,40 @@ fn main() {
                     Err(e) => Response::err(id, e),
                 }
             }
-            Command::SetActing { acting: false } => {
-                // Disarm acting immediately on the reader thread (stale generation is safely ignored).
-                match guard.begin_acting_for_generation(false, gen) {
-                    Ok(applied) => {
-                        overlay.nudge();
-                        Response::ok(id, json!({ "acting": false, "applied": applied, "gen": guard.current_gen() }))
-                    }
-                    Err(e) => Response::err(id, e),
+            Command::SetActing { acting } => match guard.begin_acting_for_generation(acting, gen) {
+                Ok(applied) => {
+                    overlay.nudge();
+                    Response::ok(
+                        id,
+                        json!({"acting":acting,"applied":applied,"gen":guard.current_gen()}),
+                    )
                 }
-            }
+                Err(e) => Response::err(id, e),
+            },
             Command::Cancel => {
                 // Preempt any in-flight click/move/drag/type immediately without waiting on input_worker!
                 let active_gen = guard.cancel_for_generation(gen);
                 overlay.nudge();
                 Response::ok(id, json!({ "aborted": true, "gen": active_gen }))
             }
-            cmd @ (Command::SetActing { acting: true }
+            cmd @ (Command::Snapshot { .. }
             | Command::Move { .. }
             | Command::Click { .. }
-            | Command::MouseDown { .. }
-            | Command::MouseUp { .. }
             | Command::Drag { .. }
             | Command::Scroll { .. }
             | Command::TypeText { .. }
             | Command::Press { .. }
             | Command::FocusWindow { .. }) => {
-                if input_tx.send((id, gen, cmd)).is_err() {
-                    Response::err(id, "input worker closed")
+                if input_tx
+                    .try_send(Envelope {
+                        id,
+                        gen,
+                        cmd,
+                        source_frame: env.source_frame,
+                    })
+                    .is_err()
+                {
+                    Response::err(id, "input worker unavailable")
                 } else {
                     continue;
                 }
@@ -478,34 +428,52 @@ fn main() {
                 interval_ms,
                 ring_seconds,
             } => {
-                capture.start_stream(max_width, quality, interval_ms, ring_seconds, Arc::clone(&frame_emit));
-                Response::ok(id, json!({ "streaming": true }))
+                capture.stop_stream();
+                stdout.queue.lock.lock().unwrap().latest_frame = None;
+                if privacy::unlocked() {
+                    capture.start_stream(
+                        max_width,
+                        quality,
+                        interval_ms,
+                        ring_seconds,
+                        Arc::clone(&frame_emit),
+                    );
+                    Response::ok(id, json!({ "streaming": true }))
+                } else {
+                    guard.abort();
+                    Response::err(id, privacy::BLOCKED)
+                }
             }
             Command::StopStream => {
                 capture.stop_stream();
+                stdout.queue.lock.lock().unwrap().latest_frame = None;
                 Response::ok(id, json!({ "streaming": false }))
             }
-            Command::Snapshot {
-                monitor,
-                max_width,
-                quality,
-                include_windows,
-            } => match capture.snapshot(monitor, max_width, quality, include_windows, true, 300) {
-                Ok((frame, _)) => Response::ok(id, json!(frame)),
-                Err(e) => Response::err(id, e),
-            },
-            Command::RingList { limit } => Response::ok(id, json!({ "frames": capture.ring_list(limit) })),
+            Command::RingList { .. } | Command::RingGet { .. } if !privacy::unlocked() => {
+                guard.abort();
+                stdout.queue.block_stream(&capture);
+                Response::err(id, privacy::BLOCKED)
+            }
+            Command::RingList { limit } => {
+                Response::ok(id, json!({ "frames": capture.ring_list(limit) }))
+            }
             Command::RingGet { frame_id } => match capture.ring_get(frame_id) {
                 Some(frame) => Response::ok(id, json!(frame)),
-                None => Response::err(id, format!("frame {frame_id} not found")),
+                None => Response::err(id, "frame not found"),
             },
-            Command::ListWindows => Response::ok(id, json!({ "windows": list_windows() })),
+            Command::ListWindows => {
+                let windows = if privacy::unlocked() {
+                    list_windows()
+                } else {
+                    Vec::new()
+                };
+                Response::ok(id, json!({"windows":windows}))
+            }
             Command::CursorInfo => {
                 let (x, y) = cursor_pos();
                 let monitors = enumerate_monitors();
                 let mon_idx = monitor_for_point(&monitors, x, y);
                 let fg_mon = active_window_monitor(&monitors).unwrap_or(mon_idx);
-                let (title, proc_name) = active_window_info();
                 Response::ok(
                     id,
                     json!({
@@ -513,8 +481,8 @@ fn main() {
                         "y": y,
                         "monitor_index": mon_idx,
                         "active_window_monitor": fg_mon,
-                        "active_window": title,
-                        "active_process": proc_name,
+                        "active_window": "",
+                        "active_process": "",
                         "monitors": monitors,
                     }),
                 )
@@ -569,19 +537,145 @@ fn main() {
         stdout.send(json!(response));
     }
 
+    stopping.store(true, std::sync::atomic::Ordering::Release);
     guard.abort();
-    hooks.stop();
+    capture.stop_stream();
     drop(input_tx);
     let _ = input_worker.join();
-    capture.stop_stream();
+    hooks.stop();
     overlay.stop();
     stdout.shutdown();
+}
+
+fn worker_command(
+    env: Envelope,
+    guard: &InputGuard,
+    capture: &CaptureService,
+    latest: &mut Option<capture::Ticket>,
+) -> Result<serde_json::Value, String> {
+    let Envelope {
+        gen,
+        cmd,
+        source_frame,
+        ..
+    } = env;
+    if let Command::Snapshot {
+        monitor,
+        max_width,
+        quality,
+        include_windows,
+    } = cmd
+    {
+        if gen.is_some() {
+            guard.check_action_allowed(gen)?;
+            *latest = None;
+        }
+        let (frame, _, ticket) = capture
+            .snapshot(monitor, max_width, quality, include_windows, gen)
+            .map_err(|_| privacy::BLOCKED)?;
+        if gen.is_some() {
+            guard.check_action_allowed(gen)?;
+            *latest = Some(ticket);
+        }
+        return Ok(json!(frame));
+    }
+    guard.check_action_allowed(gen)?;
+    let ticket = latest.take().ok_or("planning frame required")?;
+    ticket.validate(source_frame, gen)?;
+    let _apartment = privacy::Apartment::enter()?;
+    let destination = match &cmd {
+        Command::Click { x, y, .. }
+        | Command::Drag { x1: x, y1: y, .. }
+        | Command::Scroll {
+            x: Some(x),
+            y: Some(y),
+            ..
+        } => Some((*x, *y)),
+        _ => None,
+    };
+    let pointer = ticket.recheck(destination)?;
+    if [1, 2, 4, 5, 6].iter().any(|key| unsafe {
+        windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(*key) < 0
+    }) {
+        return Err("physical pointer button held".into());
+    }
+    let action = Action {
+        guard,
+        ticket: &ticket,
+        pointer,
+    };
+    match cmd {
+        Command::Move { x, y, speed } => {
+            move_cursor(x, y, CursorSpeed::parse(speed.as_deref()), &action)?
+        }
+        Command::Click {
+            x,
+            y,
+            button,
+            count,
+            speed,
+        } => click(
+            x,
+            y,
+            button.as_deref(),
+            count.unwrap_or(1),
+            CursorSpeed::parse(speed.as_deref()),
+            &action,
+        )?,
+        Command::Drag {
+            x1,
+            y1,
+            x2,
+            y2,
+            button,
+            speed,
+        } => drag(
+            x1,
+            y1,
+            x2,
+            y2,
+            button.as_deref(),
+            CursorSpeed::parse(speed.as_deref()),
+            &action,
+        )?,
+        Command::Scroll { x, y, dx, dy } => scroll(x, y, dx, dy, &action)?,
+        Command::TypeText { text } => type_text(&text, &action)?,
+        Command::Press { chord } => press_chord(&chord, &action)?,
+        Command::FocusWindow { query } => return Ok(json!(focus_window(&query, &action)?)),
+        _ => return Err("unsupported input".into()),
+    }
+    guard.check_action_allowed(gen)?;
+    Ok(json!({}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn legacy_and_unbound_commands_cannot_reach_the_os() {
+        let guard = InputGuard::new();
+        guard
+            .hooks_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        guard.begin_acting_for_generation(true, Some(3)).unwrap();
+        let capture = CaptureService::new();
+        for cmd in [
+            json!({"cmd":"press","gen":3,"chord":"a"}),
+            json!({"cmd":"type_text","text":"demo","source_frame":1}),
+            json!({"cmd":"click","x":1,"y":1,"gen":4,"source_frame":1}),
+            json!({"cmd":"drag","x1":0,"x2":1,"y1":0,"y2":1,"gen":3,"source_frame":1}),
+            json!({"cmd":"focus_window","gen":3,"source_frame":1,"query":"demo"}),
+            json!({"cmd":"snapshot","gen":2}),
+        ] {
+            let env: Envelope = serde_json::from_value(cmd).unwrap();
+            assert!(worker_command(env, &guard, &capture, &mut None).is_err());
+        }
+        assert!(
+            serde_json::from_value::<Envelope>(json!({"cmd":"mouse_down","x":0,"y":0})).is_err()
+        );
+    }
 
     struct BlockingWriter {
         gate: Arc<(Mutex<bool>, Condvar)>,
@@ -624,7 +718,8 @@ mod tests {
     }
 
     #[test]
-    fn non_blocking_emitter_preserves_terminal_hotkey_events_when_stalled_and_isolated_from_frames() {
+    fn non_blocking_emitter_preserves_terminal_hotkey_events_when_stalled_and_isolated_from_frames()
+    {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let entered = Arc::new((Mutex::new(false), Condvar::new()));
         let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -648,7 +743,10 @@ mod tests {
             while !*flag {
                 let (next, res) = cv.wait_timeout(flag, Duration::from_secs(2)).unwrap();
                 flag = next;
-                assert!(!res.timed_out(), "stdout writer thread should have begun writing");
+                assert!(
+                    !res.timed_out(),
+                    "stdout writer thread should have begun writing"
+                );
             }
         }
 
@@ -691,7 +789,10 @@ mod tests {
             .iter()
             .position(|v| v["event"] == "hotkey_cancel")
             .expect("terminal hotkey_cancel must be delivered after queue saturation");
-        assert!(cancel_idx >= 1, "hotkey_cancel must arrive after hotkey_down");
+        assert!(
+            cancel_idx >= 1,
+            "hotkey_cancel must arrive after hotkey_down"
+        );
         assert_eq!(lines.last().unwrap()["event"], "user_takeover");
         assert_eq!(lines.last().unwrap()["seq"], 31);
     }

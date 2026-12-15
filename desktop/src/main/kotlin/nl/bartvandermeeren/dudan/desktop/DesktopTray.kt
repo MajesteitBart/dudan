@@ -125,13 +125,15 @@ fun TrayMenuWindow(
     val settings by vm.settings.collectAsState()
     val prefs by vm.prefs.collectAsState()
     val liveState by vm.live.state.collectAsState()
+    val conversation by vm.live.conversation.state.collectAsState()
+    val canTalk = prefs.live.enabled && liveState.helperRunning && prefs.live.geminiApiKey.isNotBlank()
     val showAlwaysOn = onToggleAlwaysOn != null && prefs.live.enabled
     val liveHeight = when {
         onLive != null && showAlwaysOn -> MenuHeight + 44.dp
         onLive != null -> MenuHeight
         else -> 153.dp
     }
-    val size = DpSize(MenuWidth + MenuMargin * 2, liveHeight + MenuMargin * 2)
+    val size = DpSize(MenuWidth + MenuMargin * 2, liveHeight + MenuMargin * 2 + (if (canTalk) 44.dp else 0.dp))
     val position = remember(at) { menuPosition(at, size) }
     DialogWindow(
         onCloseRequest = onDismiss,
@@ -172,6 +174,11 @@ fun TrayMenuWindow(
                     onOpen = { onDismiss(); onOpen() },
                     onQuickAsk = { onDismiss(); onQuickAsk() },
                     liveStatus = liveBadge,
+                    conversationActive = conversation.active,
+                    onConversation = if (canTalk) ({
+                        onDismiss()
+                        if (conversation.active) vm.live.stopConversation() else vm.live.startConversation()
+                    }) else null,
                     onLive = onLive?.let { cb -> { onDismiss(); cb() } },
                     alwaysOnStatus = if (showAlwaysOn) alwaysOnBadge else null,
                     onToggleAlwaysOn = if (showAlwaysOn) ({ onDismiss(); onToggleAlwaysOn() }) else null,
@@ -191,6 +198,8 @@ internal fun TrayMenu(
     onQuit: () -> Unit,
     modifier: Modifier = Modifier,
     liveStatus: String? = null,
+    conversationActive: Boolean = false,
+    onConversation: (() -> Unit)? = null,
     onLive: (() -> Unit)? = null,
     alwaysOnStatus: String? = null,
     onToggleAlwaysOn: (() -> Unit)? = null,
@@ -209,6 +218,14 @@ internal fun TrayMenu(
         TrayMenuItem(icon = { ItemIcon(Icons.Outlined.Bolt) }, label = stringResource(Res.string.desktop_tray_quick_ask), keys = quickKeys, onClick = onQuickAsk)
         if (onLive != null) {
             TrayMenuItem(icon = { ItemIcon(DudanIcons.Live) }, label = stringResource(Res.string.desktop_section_live), keys = liveStatus, onClick = onLive)
+        }
+        if (onConversation != null) {
+            TrayMenuItem(
+                icon = { ItemIcon(Icons.Outlined.Mic) },
+                label = if (conversationActive) liveText("End Gemini Live", "Gemini Live stoppen")
+                    else liveText("Start Gemini Live mic", "Gemini Live-microfoon aan"),
+                onClick = onConversation,
+            )
         }
         if (onToggleAlwaysOn != null) {
             TrayMenuItem(

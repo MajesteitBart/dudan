@@ -97,7 +97,12 @@ data class FollowUpQueue(
     private fun replace(item: QueuedFollowUp) = copy(items = items.map { if (it.id == item.id) item else it })
 
     @Serializable
-    data class Batch(val items: List<QueuedFollowUp>, val body: JsonObject? = null) {
+    data class Batch(
+        val items: List<QueuedFollowUp>,
+        val body: JsonObject? = null,
+        /** Recheck even on a manual retry while desktop settings are changing. Never store credentials. */
+        val liveAccount: String? = null,
+    ) {
         val text: String get() = items.joinToString("\n") { it.text }
         val idempotencyKey: String get() = "followup-" + java.util.UUID.nameUUIDFromBytes(items.joinToString("+") { it.id }.toByteArray())
     }

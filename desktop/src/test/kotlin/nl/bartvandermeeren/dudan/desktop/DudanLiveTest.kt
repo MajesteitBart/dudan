@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -54,7 +55,7 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
-private class FakeLiveHelper(
+internal class FakeLiveHelper(
     private val frame: HelperFrame = HelperFrame(
         frameId = 1,
         tsMs = 1000,
@@ -149,6 +150,8 @@ private class FakeLiveHelper(
         snapshotMonitors.add(monitor)
         val picked = if (monitor != null) framesByMonitor[monitor] ?: frame else framesByMonitor[cursorInfo().monitorIndex] ?: frame
         return picked.copy(
+            foregroundHwnd = picked.foregroundHwnd.takeIf { it != 0L } ?: 42L,
+            hash = picked.hash.ifBlank { "fixture-" + picked.frameId },
             windows = if (includeWindows) (allWindows ?: picked.windows) else null,
             monitors = if (includeWindows) monitors.ifEmpty { picked.monitors } else null,
         )
@@ -249,6 +252,32 @@ private class FakeLiveHelper(
 
 @OptIn(ExperimentalTestApi::class)
 class DudanLiveTest {
+    private fun LivePrefs.funded(): LivePrefs {
+        check(URI(plannerBaseUrl).host in setOf("localhost", "127.0.0.1"))
+        check(!System.getenv("DUDAN_HOME").isNullOrBlank())
+        val ledger = LiveCostLedger()
+        return listOf(LiveService.Planner, LiveService.Luna, LiveService.OpenAiSpeech).fold(this) { current, service ->
+            current.copy(billing = ledger.approve(current, service, 100_000_000, 100_000_000, 1000))
+        }
+    }
+
+    private val fixtureDecision = object : DecisionBackend {
+        override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput =
+            when (input.utterance) {
+                "nee, stop" -> DecisionOutput(true, LiveRoute.Ignore, ActionRisk.Safe, cancelTask = true)
+                "uh" -> DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe)
+                else -> DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe)
+            }
+    }
+
+    private fun LiveSessionController.approveFixtureInputs(scope: CoroutineScope) {
+        scope.launch {
+            approval.collect { item ->
+                if (item?.kind == LiveApproval.Kind.Input) respond(item.id, true)
+            }
+        }
+    }
+
     @Test
     fun liveApiKeysAndChatGptTokensAreEncryptedWithDpapiAndRestoreAcrossRestarts() = runBlocking {
         assumeTrue(System.getProperty("os.name").startsWith("Windows"))
@@ -511,10 +540,11 @@ class DudanLiveTest {
                     expiresAtMs = System.currentTimeMillis() + 3_600_000L,
                     scopes = listOf(ChatGptOAuth.SHARING_SCOPE),
                 ),
-                plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
+                plannerBaseUrl = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'),
                 plannerModel = "gpt-6.3-astra",
+                openAiApiKey = "fixture-metered",
                 plannerServiceTier = "fast", // verifies wire normalization "fast" -> "priority"
-            )
+            ).funded()
             val req = PlannerRequest(
                 goal = "click search",
                 frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 2560, screenHeight = 1440, jpegB64 = "AA=="),
@@ -528,7 +558,7 @@ class DudanLiveTest {
             planner.close()
 
             assertEquals("Two turns must reuse ONE persistent WebSocket", 1, upgrades.get())
-            assertEquals(listOf("Bearer chatgpt_sub_token_xyz"), authHeaders.toList())
+            assertEquals(listOf("Bearer fixture-metered"), authHeaders.toList())
             assertEquals(2, receivedPayloads.size)
 
             val sent = Json.parseToJsonElement(receivedPayloads[0]).jsonObject
@@ -610,7 +640,7 @@ class DudanLiveTest {
                 seenRequests.add(path to body)
                 return when (path) {
                     "/v1/decisions" -> MockResponse().setBody(
-                        """{"decisions":{"route":"screen_action","irreversible":false,"needs_screen_context":false}}""",
+                        """{"answers":[{"type":"choice","name":"route","choice":"screen_action","confidence":0.97}]}""",
                     )
                     "/v1/responses" -> {
                         // Return SSE directly (no WS upgrade) to verify transparent WebSocket -> SSE fallback!
@@ -632,11 +662,11 @@ class DudanLiveTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             server.start(InetAddress.getByName("127.0.0.1"), 0)
-            val baseUrl = server.url("/v1").toString().trimEnd('/')
+            val baseUrl = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/')
             val http = OkHttpClient.Builder().readTimeout(10, TimeUnit.SECONDS).build()
             val helper = FakeLiveHelper()
             var agentPrompt: String? = null
-            var prefs = LivePrefs(
+            val prefs = LivePrefs(
                 enabled = true,
                 chatGpt = ChatGptAuth(
                     clientId = "app_dudan",
@@ -649,7 +679,7 @@ class DudanLiveTest {
                 plannerModel = "gpt-6.3-astra",
                 plannerServiceTier = "priority",
                 decisionProvider = DecisionProvider.OpenAiDecisions,
-            )
+            ).funded()
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
@@ -665,15 +695,16 @@ class DudanLiveTest {
                 confirmCountdownMs = 600L,
             )
 
+            controller.approveFixtureInputs(scope)
             controller.runCommandPipeline("search for freefall", sttMs = 45)
             assertTrue(helper.actions.contains("click:-1280,720:left:1"))
-            assertTrue(helper.actions.contains("type:freefall"))
-            assertTrue(helper.actions.contains("press:enter"))
+            assertFalse(helper.actions.contains("type:freefall"))
+            assertFalse(helper.actions.contains("press:enter"))
             assertNull(agentPrompt)
 
-            // Verify credential split: Decisions API uses OpenAI API key; Planner uses Sign in with ChatGPT token!
+            // Both loopback calls require an explicitly funded test key.
             assertEquals("Bearer sk-decisions-api-key", seenAuthByPath.first { it.first == "/v1/decisions" }.second)
-            assertEquals("Bearer chatgpt-oauth-token", seenAuthByPath.last { it.first == "/v1/responses" }.second)
+            assertEquals("Bearer sk-decisions-api-key", seenAuthByPath.last { it.first == "/v1/responses" }.second)
 
             val respBody = seenRequests.last { it.first == "/v1/responses" }.second
             val respJson = Json.parseToJsonElement(respBody).jsonObject
@@ -684,14 +715,10 @@ class DudanLiveTest {
             val tel = controller.state.value.lastTelemetry!!
             assertEquals("live_stream", tel.route)
             assertEquals("sse", tel.transport)
-            assertEquals(3, tel.commandsRun)
+            assertEquals(1, tel.commandsRun)
             assertEquals(45, tel.sttMs)
 
-            // Assistant escalation via LocalHeuristic using the configured assistant name ("ask nova ...").
-            prefs = prefs.copy(decisionProvider = DecisionProvider.LocalOnly)
-            controller.runCommandPipeline("ask nova what is on my calendar tomorrow", sttMs = 0)
-            assertEquals("ask nova what is on my calendar tomorrow", agentPrompt)
-            assertTrue(helper.overlays.any { it.contains("done:Sent to Nova") })
+            assertEquals(1, helper.actions.count { it.startsWith("click:") })
         } finally {
             scope.cancel()
             server.shutdown()
@@ -699,7 +726,7 @@ class DudanLiveTest {
     }
 
     @Test
-    fun decisionGateAndSttUseConfiguredAssistantNameWithWordBoundaries() = runBlocking {
+    fun offlineRoutingNeverGuessesIntentFromAnAssistantName() = runBlocking {
         val local = LocalHeuristicDecisionBackend()
         val prefs = LivePrefs(enabled = true, decisionProvider = DecisionProvider.LocalOnly)
 
@@ -707,19 +734,19 @@ class DudanLiveTest {
             DecisionInput(utterance = "vraag nova wat er op mijn agenda staat", assistantName = "Nova"),
             prefs,
         )
-        assertEquals(LiveRoute.ChatAgent, byName.route)
+        assertEquals(LiveRoute.Ignore, byName.route)
 
         val partialWord = local.evaluate(
             DecisionInput(utterance = "ask novak about the file", assistantName = "Nova"),
             prefs,
         )
-        assertEquals(LiveRoute.ScreenAction, partialWord.route)
+        assertEquals(LiveRoute.Ignore, partialWord.route)
 
         val generic = local.evaluate(
             DecisionInput(utterance = "vraag assistent om een samenvatting", assistantName = ""),
             prefs,
         )
-        assertEquals(LiveRoute.ChatAgent, generic.route)
+        assertEquals(LiveRoute.Ignore, generic.route)
 
         val parsed = parseDecisionResponse(
             Json.parseToJsonElement("""{"route":"chat_agent","irreversible":false,"needs_screen_context":true}"""),
@@ -753,14 +780,14 @@ class DudanLiveTest {
             val prefs = LivePrefs(
                 enabled = true,
                 openAiApiKey = "sk-test",
-                plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
+                plannerBaseUrl = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'),
                 decisionProvider = DecisionProvider.LocalOnly,
                 confirmIrreversible = true,
-            )
+            ).funded()
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
-                decisionGate = DecisionGate(http),
+                decisionGate = fixtureDecision,
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { prefs },
@@ -791,7 +818,7 @@ class DudanLiveTest {
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
-                decisionGate = DecisionGate(http),
+                decisionGate = fixtureDecision,
                 planner = StreamingPlanner(
                     http = http,
                     tokenResolver = { p -> p.chatGpt.accessToken.ifBlank { p.openAiApiKey } },
@@ -818,6 +845,7 @@ class DudanLiveTest {
             val store = DesktopSettings(root)
             runBlocking {
                 store.saveSetup("http://127.0.0.1:9", "demo", "Demo User", "Nova")
+                store.setLivePrefs { it.copy(geminiApiKey = "synthetic-only") }
             }
             Locale.setDefault(Locale.US)
             runDesktopComposeUiTest(width = 1180, height = 820) {
@@ -827,13 +855,19 @@ class DudanLiveTest {
                     vm.openLiveSettings()
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
+                waitForText("Start with microphone")
+                onNodeWithText("Start with microphone").performScrollTo()
+                shot("live-session-en")
                 waitForText("Sign in with ChatGPT")
                 onNodeWithText("API keys").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-en")
+                onNodeWithText("Gemini conversations", substring = true).performScrollTo().performClick()
+                onNodeWithText("Allow paid requests").performScrollTo().assertIsNotEnabled()
+                shot("live-cost-en")
                 onNodeWithText("Providers and models").performScrollTo().performClick()
-                waitForText("Reset context")
-                onNodeWithText("Reset context").performScrollTo()
+                waitForText("End and clear session")
+                onNodeWithText("End and clear session").performScrollTo()
                 shot("dudan-live-settings-en-advanced")
             }
 
@@ -859,10 +893,16 @@ class DudanLiveTest {
                     vm.openLiveSettings()
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
+                waitForText("Start met microfoon")
+                onNodeWithText("Start met microfoon").performScrollTo()
+                shot("live-session-nl")
                 waitForText("Ingelogd als user@example.test")
                 onNodeWithText("API-sleutels").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-nl")
+                onNodeWithText("Gesprekken met Gemini", substring = true).performScrollTo().performClick()
+                onNodeWithText("Betaalde verzoeken toestaan").performScrollTo().assertIsNotEnabled()
+                shot("live-cost-nl")
             }
         } finally {
             scope.cancel()
@@ -911,8 +951,8 @@ class DudanLiveTest {
             val prefs = LivePrefs(
                 enabled = true,
                 openAiApiKey = "sk-test-stt",
-                plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
-            )
+                plannerBaseUrl = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'),
+            ).funded()
             val wav = MicRecorder.encodeWav16kMono(ByteArray(3200))
 
             // 1. Bilingual prompt & temperature=0 sent without pinning a single language, including configured assistant name.
@@ -1203,7 +1243,7 @@ class DudanLiveTest {
                 seenPromptBodies.add(body)
                 val delta = when (callNo.incrementAndGet()) {
                     // Turn 1: initial vague command starts on Monitor 0.
-                    1 -> """click 400 300 \"Wrong tab\"\ndone \"Tried\"\n"""
+                    1 -> """done \"Tried\"\n"""
                     // Turn 2: after user correction, controller sends Monitor 1 (left portrait) with original goal!
                     else -> """click 360 640 \"Dudan thread\"\ndone \"Dudan-thread geopend\"\n"""
                 }
@@ -1227,22 +1267,23 @@ class DudanLiveTest {
             val prefs = LivePrefs(
                 enabled = true,
                 openAiApiKey = "sk-test",
-                plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
+                plannerBaseUrl = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'),
                 decisionProvider = DecisionProvider.LocalOnly,
-            )
+            ).funded()
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
-                decisionGate = DecisionGate(http),
+                decisionGate = fixtureDecision,
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { prefs },
                 readDelayMsProvider = { 0L },
             )
 
+            controller.approveFixtureInputs(scope)
             // 1. Initial command without app name lands on active Monitor 0.
             controller.runCommandPipeline("open de Dudan thread", sttMs = 20)
-            assertEquals(listOf<Int?>(0), helper.snapshotMonitors.toList())
+            assertEquals(listOf<Int?>(0), helper.snapshotMonitors.distinct())
 
             helper.actions.clear()
             helper.snapshotMonitors.clear()
@@ -1251,7 +1292,7 @@ class DudanLiveTest {
             controller.runCommandPipeline("je zit op het verkeerde scherm, er is nog een scherm", sttMs = 30)
 
             assertTrue("Must call helper.cancel() immediately on wrong-screen correction", helper.actions.contains("cancel"))
-            assertEquals("Must immediately inspect Monitor 1 (left screen), never Monitor 0", listOf<Int?>(1), helper.snapshotMonitors.toList())
+            assertEquals("Must immediately inspect Monitor 1 (left screen), never Monitor 0", listOf<Int?>(1), helper.snapshotMonitors.distinct())
             assertFalse("Must NEVER click on Monitor 0 (x >= 0) after correction", helper.actions.any { it.startsWith("click:") && !it.startsWith("click:-") })
             assertTrue("Must click inside left monitor's negative X coordinate (-720, 855)", helper.actions.contains("click:-720,855:left:1"))
 
@@ -1317,23 +1358,24 @@ class DudanLiveTest {
             val prefs = LivePrefs(
                 enabled = true,
                 openAiApiKey = "sk-test",
-                plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
+                plannerBaseUrl = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'),
                 decisionProvider = DecisionProvider.LocalOnly,
-            )
+            ).funded()
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
-                decisionGate = DecisionGate(http),
+                decisionGate = fixtureDecision,
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { prefs },
                 readDelayMsProvider = { 0L },
             )
 
+            controller.approveFixtureInputs(scope)
             // Generic prompt starts on Monitor 0, planner calls focus "T3 Code" + stale click.
             controller.runCommandPipeline("open mijn huidige thread", sttMs = 15)
 
-            assertEquals("Iteration 1 captures Monitor 0, Iteration 2 must capture Monitor 1", listOf<Int?>(0, 1), helper.snapshotMonitors.toList())
+            assertEquals("Iteration 1 captures Monitor 0, Iteration 2 must capture Monitor 1", listOf<Int?>(0, 1), helper.snapshotMonitors.distinct())
             assertTrue("Focus must have been executed", helper.actions.contains("focus:T3 Code"))
             assertFalse("Stale click on Monitor 0 (200,200) must be DISCARDED", helper.actions.contains("click:200,200:left:1"))
             assertTrue("Verified click on Monitor 1 (-720,855) must execute after fresh screenshot", helper.actions.contains("click:-720,855:left:1"))
@@ -1355,7 +1397,7 @@ class DudanLiveTest {
                 }
             }
             controller.runCommandPipeline("zoek het venster op het scherm", sttMs = 15)
-            assertEquals(listOf<Int?>(0, 1), helper.snapshotMonitors.toList())
+            assertEquals(listOf<Int?>(0, 1), helper.snapshotMonitors.distinct())
             assertFalse("Stale click after monitor switch must be DISCARDED", helper.actions.contains("click:240,240:left:1"))
             assertTrue("Verified click on Monitor 1 must execute", helper.actions.contains("click:-720,855:left:1"))
         } finally {
@@ -1408,19 +1450,20 @@ class DudanLiveTest {
             val prefs = LivePrefs(
                 enabled = true,
                 openAiApiKey = "sk-test",
-                plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
+                plannerBaseUrl = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'),
                 decisionProvider = DecisionProvider.LocalOnly,
-            )
+            ).funded()
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
-                decisionGate = DecisionGate(http),
+                decisionGate = fixtureDecision,
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { prefs },
                 readDelayMsProvider = { 0L },
             )
 
+            controller.approveFixtureInputs(scope)
             controller.runCommandPipeline("open mijn notitie in Obsidian", sttMs = 10)
             assertTrue("Ambiguous target across two monitors must NOT click", helper.actions.none { it.startsWith("click:") })
             assertEquals("monitor_clarify", controller.state.value.lastTelemetry?.route)
@@ -1428,7 +1471,7 @@ class DudanLiveTest {
 
             // User answers "links" -> immediately resumes original goal on Monitor 1!
             controller.runCommandPipeline("links", sttMs = 10)
-            assertEquals(listOf<Int?>(1), helper.snapshotMonitors.toList())
+            assertEquals(listOf<Int?>(1), helper.snapshotMonitors.distinct())
             assertTrue("Must click on left monitor after user chose 'links'", helper.actions.contains("click:-720,855:left:1"))
 
             // Scenario B: 3 monitors — wrong-screen correction from Monitor 0 leaves 2 candidates (Monitor 1 & Monitor 2) -> must ask!
@@ -1587,13 +1630,13 @@ class DudanLiveTest {
                 enabled = true,
                 activationMode = LiveActivationMode.AlwaysOn,
                 openAiApiKey = "sk-test",
-                plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
+                plannerBaseUrl = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'),
                 decisionProvider = DecisionProvider.LocalOnly,
-            )
+            ).funded()
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
-                decisionGate = DecisionGate(http),
+                decisionGate = fixtureDecision,
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 alwaysOn = alwaysOn,
@@ -1601,6 +1644,7 @@ class DudanLiveTest {
                 readDelayMsProvider = { 0L },
             )
 
+            controller.approveFixtureInputs(scope)
             controller.applyPrefs(prefs)
             waitUntil { alwaysOn.isRunning() && helper.isRunning }
 
@@ -1608,9 +1652,9 @@ class DudanLiveTest {
             waitUntil(timeoutMs = 5_000L) { helper.actions.contains("click:-720,855:left:1") }
 
             assertTrue("Barge-in must have fired during Monitor 0 delayed click", bargedIn.get())
-            assertTrue("Helper must be cancelled immediately on speech start", helper.actions.contains("cancel"))
+            assertTrue("Correction must cancel old input", helper.actions.contains("cancel"))
             assertFalse("Delayed click on wrong Monitor 0 (800,600) must NEVER execute!", helper.actions.any { it.startsWith("click:800,600") })
-            assertEquals("Monitor 0 first, then Monitor 1 after correction", listOf<Int?>(0, 1), helper.snapshotMonitors.toList())
+            assertEquals("Monitor 0 first, then Monitor 1 after correction", listOf<Int?>(0, 1), helper.snapshotMonitors.distinct())
             assertTrue("Original goal must be preserved after barge-in", plannerBodies.size >= 2 && plannerBodies[1].contains("open de Dudan thread"))
             assertTrue("Monitor 0 must be marked excluded", plannerBodies[1].contains("EXCLUDED BY USER - DO NOT CLICK"))
             assertTrue("Always-on mic must remain running continuously (full-duplex)", alwaysOn.isRunning())
@@ -1622,7 +1666,7 @@ class DudanLiveTest {
     }
 
     @Test
-    fun fullDuplexShortNoiseAndIgnoredSpeechFreezeThenResumeSafely() = runBlocking {
+    fun fullDuplexShortNoiseAndIgnoredSpeechLeaveInputRunning() = runBlocking {
         val pcmSource = FakePcmSource()
         val alwaysOn = AlwaysOnListener(
             vad = VoiceActivityDetector(frameMs = 40L, preRollFrames = 4, onsetFramesNeeded = 2, silenceEndMs = 160L, minSpeechMs = 200L),
@@ -1640,7 +1684,7 @@ class DudanLiveTest {
                         val delta = if (turn == 1) {
                             """click 640 360 \"Search box\"\ndone \"Clicked\"\n"""
                         } else {
-                            """click 640 360 \"Search box\"\ndone \"Resumed and clicked\"\n"""
+                            """done \"Clicked\"\n"""
                         }
                         val sse = "event: response.output_text.delta\n" +
                             """data: {"type":"response.output_text.delta","delta":"$delta"}""" +
@@ -1670,13 +1714,13 @@ class DudanLiveTest {
                 enabled = true,
                 activationMode = LiveActivationMode.AlwaysOn,
                 openAiApiKey = "sk-test",
-                plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
+                plannerBaseUrl = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'),
                 decisionProvider = DecisionProvider.LocalOnly,
-            )
+            ).funded()
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
-                decisionGate = DecisionGate(http),
+                decisionGate = fixtureDecision,
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 alwaysOn = alwaysOn,
@@ -1684,14 +1728,15 @@ class DudanLiveTest {
                 readDelayMsProvider = { 0L },
             )
 
+            controller.approveFixtureInputs(scope)
             controller.applyPrefs(prefs)
             waitUntil { alwaysOn.isRunning() && helper.isRunning }
 
-            // 1. Short noise spike freezes & aborts mid-flight click, then DiscardedNoise resumes & finishes safely!
+            // 1. Noise leaves the original click running.
             val job1 = controller.submitTextCommand("click the search box")
             job1.join()
-            assertTrue("Short noise must have triggered SpeechStarted freeze/cancel", helper.actions.contains("cancel"))
-            assertEquals("Paused task must re-verify screen on iteration 2 after abort", 2, plannerCalls.get())
+            assertEquals("Only initial turn cancellation", 1, helper.actions.count { it == "cancel" })
+            assertEquals("Verify the result once on a fresh frame", 2, plannerCalls.get())
             assertTrue("Task must resume and complete click after noise discarded", helper.actions.contains("click:-1280,720:left:1"))
 
             // 2. Ambient filler ("uh") passes VAD -> STT -> DecisionGate Ignore -> resumes without killing task!
@@ -1707,7 +1752,7 @@ class DudanLiveTest {
             }
             val job2 = controller.submitTextCommand("click the search box again")
             job2.join()
-            assertTrue("Ambient filler must freeze first, then resume and complete click", helper.actions.contains("click:-1280,720:left:1"))
+            assertTrue("Ambient speech must allow the click to finish", helper.actions.contains("click:-1280,720:left:1"))
             assertEquals("Re-verified on iteration 2 after ignored ambient filler", 2, plannerCalls.get())
         } finally {
             alwaysOn.stop()
@@ -1778,16 +1823,16 @@ class DudanLiveTest {
                 enabled = true,
                 activationMode = LiveActivationMode.AlwaysOn,
                 openAiApiKey = "sk-test",
-                plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
+                plannerBaseUrl = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'),
                 decisionProvider = DecisionProvider.LocalOnly,
-            )
+            ).funded()
             val budget = LiveTokenBudget(
                 config = LiveSessionBudgetConfig(softWarningUsd = 0.05, hardCapUsd = 0.20),
             )
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
-                decisionGate = DecisionGate(http),
+                decisionGate = fixtureDecision,
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 alwaysOn = alwaysOn,
@@ -1796,11 +1841,12 @@ class DudanLiveTest {
                 readDelayMsProvider = { 0L },
             )
 
+            controller.approveFixtureInputs(scope)
             controller.applyPrefs(prefs)
             waitUntil { alwaysOn.isRunning() && helper.isRunning }
 
             controller.submitTextCommand("open slow panel")
-            waitUntil(timeoutMs = 4_000L) { controller.state.value.statusText == "Stopped. You have control." }
+            waitUntil(timeoutMs = 4_000L) { sttCall.get() == 2 && !helper.isHelperActing }
             // Wait past slow STT #1 (350ms) to verify stale STT #1 NEVER runs planner or clicks!
             delay(450)
             assertEquals("Stale STT #1 must NOT trigger a second planner call", 1, plannerCalls.get())
@@ -1815,14 +1861,14 @@ class DudanLiveTest {
             escJob.join()
             assertTrue("Escx2 must prevent delayed click from landing", helper.actions.none { it.startsWith("click:") })
 
-            // HotkeyDown (PTT / tap-to-pause in always-on) also cancels active execution with zero late clicks.
+            // The speech hotkey leaves the running job alone.
             helper.actions.clear()
             helper.onClickStarted = {
                 scope.launch { helper._events.emit(HelperEvent.HotkeyDown(System.currentTimeMillis())) }
             }
             val hotkeyJob = controller.submitTextCommand("open slow panel via hotkey")
             hotkeyJob.join()
-            assertTrue("HotkeyDown must prevent delayed click from landing", helper.actions.none { it.startsWith("click:") })
+            assertEquals("Speech onset must not cancel work", 1, helper.actions.count { it.startsWith("click:") })
 
             // Mute stops always-on listener cleanly; unmuting resumes it.
             controller.setAlwaysOnPaused(true)
@@ -1877,10 +1923,10 @@ class DudanLiveTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             server.start(InetAddress.getByName("127.0.0.1"), 0)
-            val customBase = server.url("/v1").toString().trimEnd('/')
+            val customBase = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/')
             val http = OkHttpClient.Builder().readTimeout(10, TimeUnit.SECONDS).build()
 
-            // Default StreamingPlanner MUST NOT send chatGpt.accessToken to a non-OpenAI base URL; must use openAiApiKey.
+            // Default StreamingPlanner MUST NOT send chatGpt.accessToken to a non-OpenAI base URL; explicit funding is required.
             val defaultPlanner = StreamingPlanner(http = http, preferWebSocket = false)
             val customPrefs = LivePrefs(
                 enabled = true,
@@ -1900,7 +1946,9 @@ class DudanLiveTest {
                 history = emptyList(),
                 iteration = 1,
             )
-            defaultPlanner.streamPlan(req, customPrefs).toList()
+            assertTrue(runCatching { defaultPlanner.streamPlan(req, customPrefs).toList() }.isFailure)
+            assertTrue(seenPlannerAuth.isEmpty())
+            defaultPlanner.streamPlan(req, customPrefs.funded()).toList()
             assertEquals(listOf("Bearer sk-fallback-key"), seenPlannerAuth.toList())
 
             // 2. Always-on local decision fallback ignores ambient conversation instead of acting.
@@ -1919,11 +1967,11 @@ class DudanLiveTest {
                 openAiApiKey = "sk-ptt",
                 plannerBaseUrl = customBase,
                 decisionProvider = DecisionProvider.LocalOnly,
-            )
+            ).funded()
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
-                decisionGate = DecisionGate(http),
+                decisionGate = fixtureDecision,
                 planner = defaultPlanner,
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { pttPrefs },
@@ -1975,13 +2023,13 @@ class DudanLiveTest {
             }
             try {
                 wsServer.start(InetAddress.getByName("127.0.0.1"), 0)
-                val wsBase = wsServer.url("/v1").toString().trimEnd('/')
+                val wsBase = wsServer.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/')
                 val wsPlanner = StreamingPlanner(http = http, preferWebSocket = true)
                 val wsPrefs = LivePrefs(
                     enabled = true,
                     openAiApiKey = "sk-ws-test",
                     plannerBaseUrl = wsBase,
-                )
+                ).funded()
                 val emittedBeforeDrop = CopyOnWriteArrayList<PlannerEvent>()
                 val partialResult = runCatching {
                     wsPlanner.streamPlan(req, wsPrefs).collect { emittedBeforeDrop.add(it) }
@@ -2021,8 +2069,8 @@ class DudanLiveTest {
                 val ssePrefs = LivePrefs(
                     enabled = true,
                     openAiApiKey = "sk-sse-test",
-                    plannerBaseUrl = sseGuardServer.url("/v1").toString().trimEnd('/'),
-                )
+                    plannerBaseUrl = sseGuardServer.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'),
+                ).funded()
 
                 // Case A: premature EOF -> fails and emits zero commands.
                 sseMode.set(1)
@@ -2232,7 +2280,7 @@ class DudanLiveTest {
         )
         try {
             server.start(InetAddress.getByName("127.0.0.1"), 0)
-            val baseUrl = server.url("/v1").toString().trimEnd('/')
+            val baseUrl = server.url("/v1").newBuilder().host("127.0.0.1").build().toString().trimEnd('/')
             val http = OkHttpClient()
             val helper = FakeLiveHelper()
             var prefs = LivePrefs(
@@ -2241,11 +2289,11 @@ class DudanLiveTest {
                 openAiApiKey = "sk-test",
                 plannerBaseUrl = baseUrl,
                 decisionProvider = DecisionProvider.LocalOnly,
-            )
+            ).funded()
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
-                decisionGate = DecisionGate(http),
+                decisionGate = fixtureDecision,
                 planner = StreamingPlanner(http = http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 mic = mic,

@@ -40,7 +40,8 @@ internal object VoiceInbox {
     private const val TTL = 30_000L
     private val CLEANUP_EXTS = setOf("seen", "ack", "tmp", "claim")
 
-    private fun directory(): File? {
+    internal fun directory(): File? {
+        LiveTestLauncher.home?.let { return File(it, "voice-inbox") }
         System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it, "voice-inbox") }
         return System.getenv("LOCALAPPDATA")?.let { File(it, "dudan-voice") }
     }

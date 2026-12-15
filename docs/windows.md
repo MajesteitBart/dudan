@@ -40,6 +40,22 @@ When another app already holds the quick question's keys, Settings > Keyboard sh
 
 Dudan Live uses the local keyboard, mouse and screen. Enable it in Settings when you want to control this PC. Agent screen controls a remote desktop. Phone control stays on Android.
 
+### Talk while Windows works
+
+In Settings > Dudan Live, enable Live and save your Gemini key. Check [Paid Live services](live-billing.md) before starting. Gemini handles the conversation. OpenAI Decisions uses Luna to route screen requests, and Astra uses ChatGPT sign-in by default. To use paid API planning, approve it separately. The existing push-to-talk and local speech detection modes still use their own transcription provider.
+
+Choose **Start with microphone** for a fresh conversation. Google receives speech and replies aloud. To continue in a specific Booper chat, open that chat first and use **Start Gemini Live mic** from the tray. You can ask a question or think aloud while Dudan works. A correction changes the remaining steps. Move the mouse or use the keyboard to take over. End the conversation with **End session** or double Escape.
+
+To share an app, bring it to the front and select **Share active window** in the floating controls. Check the local preview, then select **Share this window** only if Google and the screen planner may see its entire contents. The preview expires after 30 seconds. Live samples about once per second and skips repeated images. A switch of window ends sharing, including when a separate dialog opens. Share the new window and tell Live how to continue. Protected or unreadable windows can block capture. Local checks can miss sensitive content. Use **Stop sharing** before opening private information.
+
+For a warning that disappeared, ask about it or select a time in the floating controls. The local preview covers at most five minutes, 300 different images and 24 MiB. Short warnings can fall between captures. Only **Ask Gemini about this image** sends that earlier image again. Stopping sharing clears the local images. No recording folder is required.
+
+Check the highlighted target and full text before choosing **Allow once**. If the recipient or effect is unclear, cancel and finish the step yourself. If the window changes, the approval expires. Silence never approves an action. A [handoff to the same chat](windows-live-handoff.md) asks you to review the text separately. The phone uses ordinary chat sync.
+
+Windows connects directly to [Gemini 4 Live](https://aistudio.google.com/docs/live-api/get-started-websocket). It requests [context compression](https://aistudio.google.com/docs/live-api/session-management) at 24,000 tokens toward 8,000. A planned connection refresh can resume a valid session. If the handle is unavailable, the session ends. A deliberate restart clears the in-memory conversation. Live suppresses quiet audio locally and closes after 90 seconds without user activity. A session lasts at most ten minutes and can end sooner at a usage limit. Check [Google's billing guidance](https://aistudio.google.com/docs/live-api/best-practices#pricing-billing) for repeated context charges.
+
+### One-shot questions
+
 A local voice app can send a one-shot question and image through the [Windows voice inbox](../desktop/src/main/kotlin/nl/bartvandermeeren/dudan/desktop/VoiceInbox.kt). The sender encrypts the packet for the current Windows user with DPAPI. The default protocol label is `dudan-voice/ask-dudan/v1`. To match an existing sender, put its label in a UTF-8 `protocol.txt` file in `%LOCALAPPDATA%\dudan-voice` or the test profile's `voice-inbox` directory. Only use senders you trust with your agent. Accepted questions start a separate chat.
 
 ## Build
@@ -53,6 +69,10 @@ dudan for Windows is the `:desktop` Gradle module, a Compose Multiplatform app o
 ```
 
 `packageMsi` bundles a Java runtime and downloads the WiX toolset the first time. The build fetches sherpa-onnx's JVM and Windows jars into `desktop/libs` once, checked against their SHA-256. The version is `packageVersion` in `desktop/build.gradle.kts`.
+
+### Private Windows test build
+
+Use JDK 17, Rust MSVC and Inno Setup 6 on Windows. From the repository root, run `./desktop/packaging/build-live-test.ps1 -Version 0.2.1`. The script stages and checks the application, then writes the per-user installer and SHA-256 file under `desktop/build/live-test`. The installer creates a **Dudan Live Test** Start menu entry and keeps its data under `%LOCALAPPDATA%\Dudan Live Test`. Run `./desktop/packaging/test-live-test.ps1 -Version 0.2.1` to check the installed version, helper and profile isolation without starting Live.
 
 ### Publish a release
 

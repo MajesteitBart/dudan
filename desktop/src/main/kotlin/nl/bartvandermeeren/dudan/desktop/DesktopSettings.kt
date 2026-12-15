@@ -25,6 +25,9 @@ import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
 import nl.bartvandermeeren.dudan.desktop.live.CursorSpeed
 import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
 import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
+import nl.bartvandermeeren.dudan.desktop.live.LiveBilling
+import nl.bartvandermeeren.dudan.desktop.live.LiveCostException
+import nl.bartvandermeeren.dudan.desktop.live.LiveCostLedger
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.SttProvider
 import nl.bartvandermeeren.dudan.voice.Kokoro
@@ -114,6 +117,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val sttProvider: String = SttProvider.OpenAi.id,
         /** DPAPI-encrypted, Base64. */
         val sttApiKey: String = "",
+        val billing: LiveBilling = LiveBilling(),
+        val geminiModel: String = "gemini-4-live",
         val plannerModel: String = LivePrefs.DEFAULT_PLANNER_MODEL,
         val plannerServiceTier: String = LivePrefs.DEFAULT_PLANNER_TIER,
         val plannerBaseUrl: String = LivePrefs.DEFAULT_OPENAI_BASE_URL,
@@ -174,13 +179,24 @@ class DesktopSettings(val dir: File = defaultDir()) {
     private fun load(): Stored = runCatching { json.decodeFromString<Stored>(file.readText()) }.getOrElse { Stored() }
 
     private suspend fun edit(change: (Stored) -> Stored) = lock.withLock {
-        val next = change(stored)
+        var next = change(stored)
         if (next == stored) return@withLock
         withContext(Dispatchers.IO) {
             dir.mkdirs()
             // Write beside the file and move it over, so a crash mid-write never leaves half a settings file.
             val temp = File(dir, "settings.json.tmp")
             temp.writeText(json.encodeToString(Stored.serializer(), next))
+            if (next.live.billing != stored.live.billing && next.live.billing.ledgerId.isNotBlank()) {
+                try {
+                    LiveCostLedger(dir).publish(next.live.billing)
+                } catch (_: LiveCostException) {
+                    // Damaged spending history must never prevent removing a credential.
+                    // Clear all approvals so no new grant can survive an interrupted save.
+                    val disabled = next.copy(live = next.live.copy(billing = next.live.billing.copy(grants = emptyMap())))
+                    temp.writeText(json.encodeToString(Stored.serializer(), disabled))
+                    next = disabled
+                }
+            }
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         }
         stored = next
@@ -254,7 +270,13 @@ class DesktopSettings(val dir: File = defaultDir()) {
     suspend fun setLivePrefs(change: (LivePrefs) -> LivePrefs) = edit { current ->
         val before = current.live.toLivePrefs()
         val next = change(before)
-        if (next == before) current else current.copy(live = next.toStored())
+        if (next == before) current else {
+            // A reset revokes the approval but must retain the link to prior spending.
+            val linked = if (next.billing.ledgerId.isEmpty() && before.billing.ledgerId.isNotEmpty()) {
+                next.copy(billing = LiveBilling(ledgerId = before.billing.ledgerId))
+            } else next
+            current.copy(live = linked.toStored())
+        }
     }
 
     private fun Stored.activeHarness() = harness?.let { Harness.fromName(it) } ?: Harness.fromLegacyUrl(serverUrl)
@@ -317,6 +339,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         decisionApiKey = unprotect(decisionApiKey),
         sttProvider = SttProvider.fromId(sttProvider),
         sttApiKey = unprotect(sttApiKey),
+        billing = billing,
+        geminiModel = geminiModel,
         plannerModel = plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
         plannerServiceTier = plannerServiceTier.ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },
         plannerBaseUrl = plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL },
@@ -350,6 +374,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         decisionApiKey = protect(decisionApiKey.trim()),
         sttProvider = sttProvider.id,
         sttApiKey = protect(sttApiKey.trim()),
+        billing = billing.copy(grants = billing.grants.filter { (service, grant) -> service.identity(this) == grant.identity }),
+        geminiModel = geminiModel,
         plannerModel = plannerModel.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
         plannerServiceTier = plannerServiceTier.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },
         plannerBaseUrl = plannerBaseUrl.trim().ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL },
@@ -382,6 +408,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         private const val HERMES_EFFORT = "default"
 
         fun defaultDir(): File {
+            LiveTestLauncher.home?.let { return it }
             System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it) }
             val appData = System.getenv("APPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Roaming")
             return File(appData, "dudan")
@@ -392,6 +419,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
          * %LOCALAPPDATA%, beside the folder the installer owns. A DUDAN_HOME profile keeps its own.
          */
         fun voicesDir(): File {
+            LiveTestLauncher.home?.let { return File(it, "voices") }
             System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it, "voices") }
             val local = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Local")
             return File(local, "dudan-voices")

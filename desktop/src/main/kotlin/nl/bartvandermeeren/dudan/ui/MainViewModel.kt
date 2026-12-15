@@ -50,6 +50,7 @@ import nl.bartvandermeeren.dudan.chat.libraryChats
 import nl.bartvandermeeren.dudan.chat.userMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.FileRef
+import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.MAX_ATTACHMENT_BYTES
 import nl.bartvandermeeren.dudan.data.ModelCatalog
@@ -77,6 +78,7 @@ import nl.bartvandermeeren.dudan.desktop.SnoozeOption
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptOAuth
 import nl.bartvandermeeren.dudan.desktop.live.DecisionGate
+import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
 import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
@@ -195,6 +197,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         get() = destination
         set(value) {
             browseTargets.returnToResults = false
+            if (destination != value) liveHandoff.invalidate()
             destination = value
         }
 
@@ -257,19 +260,9 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     internal var onLiveBringToFront: (() -> Unit)? = null
 
-    internal fun askFromLive(prompt: String, image: PreparedImage?) {
-        if (!settings.value.isConfigured || prompt.isBlank()) return
-        val id = engine.startNew(ModelProfile.Assistant)
-        val origin = TurnOrigin(TurnOrigin.Surface.Live, screenshot = image != null, device = TurnOrigin.Device.Desktop)
-        val images = listOfNotNull(image)
-        if (engine.send(id, prompt, images, origin = origin)) {
-            closeSearch()
-            chatFilter = null
-            screen = Screen.Chat
-            followThreadLink(id)
-            focusComposer = true
-            onLiveBringToFront?.invoke()
-        }
+    private val liveHandoff = LiveHandoffBinding(engine, scope.coroutineContext.minusKey(Job)) {
+        if (screen != Screen.Chat) null
+        else LiveHandoffBinding.Target.from(settings.value, followUps.account, currentId.value, conversation.value)
     }
 
     internal fun openLiveSettings() {
@@ -357,7 +350,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
                     }
                     fresh.accessToken
                 } else {
-                    latest.openAiApiKey.trim().ifBlank { livePrefs.openAiApiKey.trim() }
+                    ""
                 }
             },
         ),
@@ -365,7 +358,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         prefsProvider = { prefs.value.live },
         assistantNameProvider = { store.current().assistantName },
         onUpdateSpeed = { speed -> update { setLivePrefs { it.copy(cursorSpeed = speed) } } },
-        onAskAgent = { prompt, image -> scope.launch { askFromLive(prompt, image) } },
+        bindHandoff = liveHandoff::bind,
     )
 
     suspend fun verifyOpenAiKey(apiKey: String, baseUrl: String): Result<String> = withContext(Dispatchers.IO) {
@@ -387,6 +380,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     private fun switchDraft(id: String) {
         if (_currentId.value == id) return
+        liveHandoff.invalidate()
         if (draftSave?.isActive == true) {
             draftSave?.cancel()
             scope.launch(Dispatchers.IO) { followUps.flush() }
@@ -510,6 +504,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             var allChannels = false
             settings.collect { s ->
                 val account = if (s.isConfigured) s.server.placementAccount() else null
+                if (followUps.account != account || s.harness != Harness.Booper) liveHandoff.invalidate()
                 followUps.account = account
                 if (previousServer != s.server) marks.use(s.server.placementAccount(), s.pairedRelay)
                 if (!s.isConfigured) {

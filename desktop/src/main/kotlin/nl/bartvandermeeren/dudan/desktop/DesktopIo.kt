@@ -218,8 +218,8 @@ object DesktopFiles {
  * another account's dudan on the port isn't this one.
  */
 class SingleInstance(
-    private val identity: String = identityOf(System.getProperty("user.name"), System.getenv("DUDAN_HOME")),
-    private val port: Int = portFor(identity),
+    private val identity: String = defaultIdentity(),
+    private val port: Int = defaultPort(identity),
     private val onShow: () -> Unit,
 ) {
     private var server: ServerSocket? = null
@@ -269,6 +269,13 @@ class SingleInstance(
         private const val PORT = 48652
         private const val SHOW = "dudan:show"
         private const val SHOWN = "dudan:shown"
+
+        internal fun defaultIdentity(): String = identityOf(
+            System.getProperty("user.name"), LiveTestLauncher.home?.path ?: System.getenv("DUDAN_HOME"),
+        )
+
+        // A separate range also prevents contacting a stable instance on a hash collision.
+        internal fun defaultPort(identity: String): Int = portFor(identity) + if (LiveTestLauncher.home != null) 1000 else 0
 
         /** The Windows account and the DUDAN_HOME profile, if any; the same folder written another way is the same profile. */
         fun identityOf(user: String?, home: String?): String =

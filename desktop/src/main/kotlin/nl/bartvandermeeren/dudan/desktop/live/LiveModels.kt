@@ -70,10 +70,16 @@ data class LivePrefs(
     val overlayBgHex: String = "#12151C",
     val overlayInkHex: String = "#F3F5F8",
     val rollingContextDir: String = "",
+    val billing: LiveBilling = LiveBilling(),
+    val geminiModel: String = "gemini-4-live",
 ) {
+    val meteredPlanner: Boolean get() = LiveService.Planner in billing.grants
     val hasPlannerCredentials: Boolean
-        get() = (chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(plannerBaseUrl)) ||
-            openAiApiKey.isNotBlank()
+        get() = if (meteredPlanner) {
+            openAiApiKey.isNotBlank() && billing.grants[LiveService.Planner]?.identity == LiveService.Planner.identity(this)
+        } else {
+            chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(plannerBaseUrl)
+        }
     val hasPlannerKey: Boolean get() = hasPlannerCredentials
     val effectiveSttKey: String get() = when (sttProvider) {
         SttProvider.OpenAi -> openAiApiKey
@@ -178,6 +184,7 @@ data class SixClockSample(
     val commandsRun: Int = 0,
     val transport: String = "",
     val returnedTier: String? = null,
+    val requestedTier: String? = null,
     val cancelledReason: String? = null,
 ) {
     fun summaryLine(): String = buildString {
@@ -190,6 +197,7 @@ data class SixClockSample(
         if (firstTokenMs > 0) append("ttft ${firstTokenMs}ms · ")
         if (firstActionMs > 0) append("act1 ${firstActionMs}ms · ")
         append("total ${totalMs}ms · $commandsRun cmds")
+        if (!requestedTier.isNullOrBlank()) append(" / requested=$requestedTier")
         if (!returnedTier.isNullOrBlank()) append(" · tier=$returnedTier")
         if (!cancelledReason.isNullOrBlank()) append(" · stopped: $cancelledReason")
     }

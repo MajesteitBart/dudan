@@ -1,42 +1,36 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::privacy::{self, Apartment, Foreground, PointerControl, BLOCKED};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use jpeg_encoder::{ColorType, Encoder};
 use serde_json::json;
-use windows::core::{Interface, BOOL};
-use windows::Win32::Foundation::{LPARAM, RECT};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
-};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
-    GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush,
+    GetMonitorInfoW, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
+    HMONITOR, MONITORINFOEXW,
 };
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use crate::hooks::EventEmitter;
-use crate::input::{active_window_info, cursor_pos, list_windows};
+use crate::input::checked_cursor;
 use crate::protocol::{FramePayload, MonitorInfo, RingMeta};
 
 const MAX_RING_BYTES: usize = 64 * 1024 * 1024; // 64 MB RAM cap for 5-min rolling ring
 const MAX_RING_FRAMES: usize = 240;
 
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+    checked_monitors().unwrap_or_default()
+}
+
+pub fn checked_monitors() -> Result<Vec<MonitorInfo>, String> {
     unsafe extern "system" fn mon_proc(
         hmon: HMONITOR,
         _hdc: HDC,
@@ -56,12 +50,15 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
             let name = String::from_utf16_lossy(&info.szDevice[..nul]);
             let mut dpi_x: u32 = 96;
             let mut dpi_y: u32 = 96;
-            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-            if dpi_x == 0 {
-                dpi_x = 96;
-            }
-            if dpi_y == 0 {
-                dpi_y = 96;
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err()
+                || dpi_x == 0
+                || dpi_y == 0
+                || name.is_empty()
+                || r.right <= r.left
+                || r.bottom <= r.top
+            {
+                out.clear();
+                return BOOL(0);
             }
             let scale_percent = ((dpi_x * 100 + 48) / 96).max(50);
             out.push(MonitorInfo {
@@ -76,34 +73,28 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
                 dpi_y,
                 scale_percent,
             });
+        } else {
+            out.clear();
+            return BOOL(0);
         }
         BOOL(1)
     }
 
     let mut monitors = Vec::new();
     unsafe {
-        let _ = EnumDisplayMonitors(
+        if !EnumDisplayMonitors(
             None,
             None,
             Some(mon_proc),
             LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
-        );
+        )
+        .as_bool()
+            || monitors.is_empty()
+        {
+            return Err(BLOCKED.into());
+        }
     }
-    if monitors.is_empty() {
-        monitors.push(MonitorInfo {
-            index: 0,
-            primary: true,
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            name: "DISPLAY1".to_string(),
-            dpi_x: 96,
-            dpi_y: 96,
-            scale_percent: 100,
-        });
-    }
-    monitors
+    Ok(monitors)
 }
 
 pub fn monitor_for_point(monitors: &[MonitorInfo], x: i32, y: i32) -> usize {
@@ -142,165 +133,14 @@ pub fn monitor_for_rect(monitors: &[MonitorInfo], x: i32, y: i32, w: i32, h: i32
     monitor_for_point(monitors, cx, cy)
 }
 
-struct DxgiMonitor {
-    mon_x: i32,
-    mon_y: i32,
-    width: u32,
-    height: u32,
-    _device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    dupl: IDXGIOutputDuplication,
-    staging: ID3D11Texture2D,
-    last_bgra: Vec<u8>,
-}
-
-impl DxgiMonitor {
-    fn open(mon: &MonitorInfo) -> Option<Self> {
-        unsafe {
-            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-            let mut adapter_idx = 0u32;
-            while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
-                adapter_idx += 1;
-                let mut out_idx = 0u32;
-                while let Ok(output) = adapter.EnumOutputs(out_idx) {
-                    out_idx += 1;
-                    let Ok(desc) = output.GetDesc() else {
-                        continue;
-                    };
-                    let r = desc.DesktopCoordinates;
-                    if r.left == mon.x
-                        && r.top == mon.y
-                        && (r.right - r.left) == mon.width
-                        && (r.bottom - r.top) == mon.height
-                    {
-                        let mut device: Option<ID3D11Device> = None;
-                        let mut context: Option<ID3D11DeviceContext> = None;
-                        D3D11CreateDevice(
-                            &adapter,
-                            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
-                            windows::Win32::Foundation::HMODULE::default(),
-                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                            None,
-                            D3D11_SDK_VERSION,
-                            Some(&mut device),
-                            None,
-                            Some(&mut context),
-                        )
-                        .ok()?;
-                        let device = device?;
-                        let context = context?;
-                        let output1: IDXGIOutput1 = output.cast().ok()?;
-                        let dupl = output1.DuplicateOutput(&device).ok()?;
-                        let d = dupl.GetDesc();
-                        let w = d.ModeDesc.Width.max(1);
-                        let h = d.ModeDesc.Height.max(1);
-                        // DXGI duplication returns unrotated surfaces. For any non-identity
-                        // display rotation (90, 180, or 270 deg) or dimension mismatch, return
-                        // None so capture falls back cleanly to upright GDI.
-                        if !is_dxgi_surface_upright(
-                            desc.Rotation,
-                            d.Rotation,
-                            w,
-                            h,
-                            mon.width,
-                            mon.height,
-                        ) {
-                            return None;
-                        }
-                        let tex_desc = D3D11_TEXTURE2D_DESC {
-                            Width: w,
-                            Height: h,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: d.ModeDesc.Format,
-                            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
-                                Count: 1,
-                                Quality: 0,
-                            },
-                            Usage: D3D11_USAGE_STAGING,
-                            BindFlags: 0,
-                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                            MiscFlags: 0,
-                        };
-                        let mut staging: Option<ID3D11Texture2D> = None;
-                        device
-                            .CreateTexture2D(&tex_desc, None, Some(&mut staging))
-                            .ok()?;
-                        return Some(Self {
-                            mon_x: mon.x,
-                            mon_y: mon.y,
-                            width: w,
-                            height: h,
-                            _device: device,
-                            context,
-                            dupl,
-                            staging: staging?,
-                            last_bgra: Vec::new(),
-                        });
-                    }
-                }
-            }
-            None
-        }
-    }
-
-    /// Returns `Ok(true)` when a new frame was copied into `self.last_bgra`, `Ok(false)` when unchanged,
-    /// and `Err(())` when DXGI duplication must be dropped (e.g. ACCESS_LOST).
-    fn grab(&mut self, timeout_ms: u32) -> Result<bool, ()> {
-        unsafe {
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource = None;
-            match self.dupl.AcquireNextFrame(timeout_ms, &mut info, &mut resource) {
-                Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
-                Err(_) => return Err(()),
-            }
-            let copy_res = (|| -> Result<(), ()> {
-                let res = resource.ok_or(())?;
-                let tex: ID3D11Texture2D = res.cast().map_err(|_| ())?;
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                tex.GetDesc(&mut desc);
-                if desc.Width != self.width || desc.Height != self.height {
-                    return Err(());
-                }
-                self.context.CopyResource(&self.staging, &tex);
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context
-                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .map_err(|_| ())?;
-                let row_bytes = (self.width * 4) as usize;
-                let total = row_bytes * self.height as usize;
-                self.last_bgra.resize(total, 0);
-                let src_base = mapped.pData as *const u8;
-                let pitch = mapped.RowPitch as usize;
-                for y in 0..self.height as usize {
-                    let src = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
-                    let dst = &mut self.last_bgra[y * row_bytes..(y + 1) * row_bytes];
-                    dst.copy_from_slice(src);
-                }
-                self.context.Unmap(&self.staging, 0);
-                Ok(())
-            })();
-            let _ = self.dupl.ReleaseFrame();
-            copy_res?;
-            Ok(true)
-        }
-    }
-}
-
-/// Fast GDI BitBlt capture for any monitor region (respects WDA_EXCLUDEFROMCAPTURE on Win10 2004+).
-fn capture_gdi_monitor(mon: &MonitorInfo, out_bgra: &mut Vec<u8>) -> Result<(u32, u32), String> {
-    let w = mon.width.max(1);
-    let h = mon.height.max(1);
+/// Print only the foreground HWND into a fresh memory surface. Never read a
+/// desktop DC, fall back to desktop duplication or reuse an earlier frame.
+fn render(fg: &Foreground) -> Result<Vec<u8>, String> {
+    let (w, h) = (fg.w, fg.h);
     unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.0.is_null() {
-            return Err("GetDC failed".to_string());
-        }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let mem_dc = CreateCompatibleDC(None);
         if mem_dc.0.is_null() {
-            let _ = ReleaseDC(None, screen_dc);
-            return Err("CreateCompatibleDC failed".to_string());
+            return Err(BLOCKED.into());
         }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -316,37 +156,214 @@ fn capture_gdi_monitor(mon: &MonitorInfo, out_bgra: &mut Vec<u8>) -> Result<(u32
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let hbm = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-            .map_err(|e| {
+            .map_err(|_| {
                 let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
-                format!("CreateDIBSection failed: {e}")
+                BLOCKED
             })?;
         let old = SelectObject(mem_dc, hbm.into());
-        let blt_ok = BitBlt(
-            mem_dc,
-            0,
-            0,
-            w,
-            h,
-            Some(screen_dc),
-            mon.x,
-            mon.y,
-            SRCCOPY | CAPTUREBLT,
-        )
-        .is_ok();
-        let total = (w as usize) * (h as usize) * 4;
-        if blt_ok && !bits.is_null() {
-            out_bgra.resize(total, 0);
-            std::ptr::copy_nonoverlapping(bits as *const u8, out_bgra.as_mut_ptr(), total);
+        let total = w as usize * h as usize * 4;
+        let mut pixels = Vec::new();
+        if !old.0.is_null() && !bits.is_null() {
+            std::ptr::write_bytes(bits.cast::<u8>(), 0, total);
+            // PW_CLIENTONLY | PW_RENDERFULLCONTENT. A failed or blank render is never shared.
+            if PrintWindow(HWND(fg.hwnd as _), mem_dc, PRINT_WINDOW_FLAGS(3)).as_bool()
+                && GdiFlush().as_bool()
+            {
+                pixels = std::slice::from_raw_parts(bits.cast::<u8>(), total).to_vec();
+            }
+            SelectObject(mem_dc, old);
         }
-        SelectObject(mem_dc, old);
         let _ = DeleteObject(hbm.into());
         let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(None, screen_dc);
-        if !blt_ok {
-            return Err("BitBlt failed".to_string());
+        if pixels.is_empty() {
+            return Err(BLOCKED.into());
         }
-        Ok((w as u32, h as u32))
+        Ok(pixels)
+    }
+}
+
+fn on_black_monitor(fg: &Foreground, pixels: &[u8]) -> Result<Vec<u8>, String> {
+    let m = &fg.monitors[fg.index];
+    let size = i64::from(m.width) * i64::from(m.height);
+    if !(1..=32_000_000).contains(&size) {
+        return Err(BLOCKED.into());
+    }
+    let mut surface = vec![0; size as usize * 4];
+    let left = fg.x.max(m.x);
+    let right = (fg.x + fg.w).min(m.x + m.width);
+    if right <= left {
+        return Err(BLOCKED.into());
+    }
+    let bytes = (right - left) as usize * 4;
+    for y in fg.y.max(m.y)..(fg.y + fg.h).min(m.y + m.height) {
+        let src = ((y - fg.y) * fg.w + (left - fg.x)) as usize * 4;
+        let dst = ((y - m.y) * m.width + (left - m.x)) as usize * 4;
+        surface[dst..dst + bytes].copy_from_slice(&pixels[src..src + bytes]);
+    }
+    Ok(surface)
+}
+
+pub struct Ticket {
+    pub id: u64,
+    pub gen: u64,
+    pub fg: Foreground,
+    pub started: Instant,
+    hash: String,
+}
+
+impl Ticket {
+    pub fn fresh(&self) -> bool {
+        self.started.elapsed() <= Duration::from_secs(5)
+    }
+    pub fn validate(&self, id: Option<u64>, gen: Option<u64>) -> Result<(), String> {
+        if id != Some(self.id) || gen != Some(self.gen) || !self.fresh() {
+            return Err("stale frame".into());
+        }
+        Ok(())
+    }
+    fn check_foreground(&self) -> Result<(), String> {
+        if !self.fresh() || Foreground::read(Some(self.fg.index), true)? != self.fg {
+            return Err("foreground changed".into());
+        }
+        Ok(())
+    }
+
+    pub fn recheck(&self, destination: Option<(i32, i32)>) -> Result<Option<PointerProof>, String> {
+        self.check_foreground()?;
+        let pointer = if let Some(to) = destination {
+            let from = checked_cursor()?;
+            Some((
+                to,
+                PointerControl::read(&self.fg, to),
+                (from != to)
+                    .then(|| PointerControl::read(&self.fg, from))
+                    .flatten()
+                    .map(|c| (from, c)),
+            ))
+        } else {
+            None
+        };
+        // Always bind the pre-motion render to the original approved digest.
+        let pixels = render(&self.fg)?;
+        if privacy::fingerprint(&self.fg, &pixels).map_err(|_| BLOCKED)? != self.hash {
+            return Err("foreground changed".into());
+        }
+        Ok(pointer.map(|(point, target, origin)| PointerProof {
+            point,
+            target,
+            origin,
+            pixels,
+        }))
+    }
+}
+
+// Scoped to one command. Never update this baseline after a hover or a first click.
+pub struct PointerProof {
+    point: (i32, i32),
+    target: Option<PointerControl>,
+    origin: Option<((i32, i32), PointerControl)>,
+    pixels: Vec<u8>,
+}
+
+impl PointerProof {
+    pub fn check(&self, ticket: &Ticket, point: (i32, i32)) -> Result<(), String> {
+        let fg = &ticket.fg;
+        if self.point != point || checked_cursor()? != point {
+            return Err("pointer changed".into());
+        }
+        ticket.check_foreground()?;
+        let pixels = render(fg)?;
+        if pixels != self.pixels {
+            let origin = self.origin.as_ref().and_then(|(p, old)| {
+                (PointerControl::read(fg, *p).as_ref() == Some(old)).then_some(old)
+            });
+            if !self.repaint_allowed(fg, &pixels, origin) {
+                return Err("foreground changed".into());
+            }
+            if !privacy::inspect_pixels(&pixels, fg.w, fg.h).unwrap_or(false) {
+                return Err(BLOCKED.into());
+            }
+            // OCR can take time. Do not send to a different render on its return.
+            ticket.check_foreground()?;
+            if render(fg)? != pixels {
+                return Err("foreground changed".into());
+            }
+        }
+        if !self.matches_target(point, PointerControl::read(fg, point).as_ref()) {
+            return Err("pointer control changed".into());
+        }
+        Ok(())
+    }
+
+    fn matches_target(&self, point: (i32, i32), current: Option<&PointerControl>) -> bool {
+        point == self.point && self.target.as_ref() == current
+    }
+
+    fn repaint_allowed(
+        &self,
+        fg: &Foreground,
+        pixels: &[u8],
+        origin: Option<&PointerControl>,
+    ) -> bool {
+        let Some(target) = self.target.as_ref() else {
+            return false;
+        };
+        if pixels.len() != self.pixels.len() || pixels.len() != fg.w as usize * fg.h as usize * 4 {
+            return false;
+        }
+        let controls = [Some(target), origin].map(|c| c.filter(|item| item.permits_repaint()));
+        let stride = fg.w as usize * 4;
+        for (row, (before, after)) in self
+            .pixels
+            .chunks_exact(stride)
+            .zip(pixels.chunks_exact(stride))
+            .enumerate()
+        {
+            if before == after {
+                continue;
+            }
+            let y = fg.y + row as i32;
+            for (col, (a, b)) in before
+                .chunks_exact(4)
+                .zip(after.chunks_exact(4))
+                .enumerate()
+            {
+                if a == b {
+                    continue;
+                }
+                let x = fg.x + col as i32;
+                let Some(control) = controls.iter().flatten().find(|c| c.contains(x, y)) else {
+                    return false;
+                };
+                // Recoloring may change contrast or invert text. Reject adding or
+                // erasing a sharp edge within the control, even under a reused UIA ID.
+                let offset = row * stride + col * 4;
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = x.saturating_add(dx);
+                    let ny = y.saturating_add(dy);
+                    if !control.contains(nx, ny)
+                        || nx < fg.x
+                        || ny < fg.y
+                        || nx >= fg.x + fg.w
+                        || ny >= fg.y + fg.h
+                    {
+                        continue;
+                    }
+                    let n = (ny - fg.y) as usize * stride + (nx - fg.x) as usize * 4;
+                    let contrast = |image: &[u8]| {
+                        (0..3)
+                            .map(|i| image[offset + i].abs_diff(image[n + i]))
+                            .max()
+                            .unwrap()
+                    };
+                    let (old, new) = (contrast(&self.pixels), contrast(pixels));
+                    if old.min(new) <= 8 && old.max(new) >= 32 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -361,13 +378,13 @@ fn downscale_bgra_to_rgb_and_fingerprints(
     let (target_w, target_h) = if max_dim > 0 && src_w.max(src_h) > max_dim {
         if src_w >= src_h {
             let tw = max_dim.max(1);
-            let th = ((src_h as u64 * tw as u64 + (src_w as u64 / 2)) / src_w.max(1) as u64)
-                .max(1) as u32;
+            let th = ((src_h as u64 * tw as u64 + (src_w as u64 / 2)) / src_w.max(1) as u64).max(1)
+                as u32;
             (tw, th)
         } else {
             let th = max_dim.max(1);
-            let tw = ((src_w as u64 * th as u64 + (src_h as u64 / 2)) / src_h.max(1) as u64)
-                .max(1) as u32;
+            let tw = ((src_w as u64 * th as u64 + (src_h as u64 / 2)) / src_h.max(1) as u64).max(1)
+                as u32;
             (tw, th)
         }
     } else {
@@ -411,10 +428,7 @@ fn downscale_bgra_to_rgb_and_fingerprints(
                     + bgra[i10 + 1] as u16
                     + bgra[i11 + 1] as u16)
                     >> 2;
-                let b = (bgra[i00] as u16
-                    + bgra[i01] as u16
-                    + bgra[i10] as u16
-                    + bgra[i11] as u16)
+                let b = (bgra[i00] as u16 + bgra[i01] as u16 + bgra[i10] as u16 + bgra[i11] as u16)
                     >> 2;
                 let di = dst_row + (x as usize) * 3;
                 rgb[di] = r as u8;
@@ -431,9 +445,10 @@ fn downscale_bgra_to_rgb_and_fingerprints(
         for gx in 0..9usize {
             let px = ((gx * target_w as usize) / 9).min(target_w as usize - 1);
             let idx = (py * target_w as usize + px) * 3;
-            dhash_luma[gy * 9 + gx] =
-                ((rgb[idx] as u16 * 77 + rgb[idx + 1] as u16 * 150 + rgb[idx + 2] as u16 * 29) >> 8)
-                    as u8;
+            dhash_luma[gy * 9 + gx] = ((rgb[idx] as u16 * 77
+                + rgb[idx + 1] as u16 * 150
+                + rgb[idx + 2] as u16 * 29)
+                >> 8) as u8;
         }
     }
     let mut hash: u64 = 0;
@@ -453,7 +468,9 @@ fn downscale_bgra_to_rgb_and_fingerprints(
         for gx in 0..32usize {
             let px = ((gx * target_w as usize) / 32).min(target_w as usize - 1);
             let idx = (py * target_w as usize + px) * 3;
-            let y_val = ((rgb[idx] as u16 * 77 + rgb[idx + 1] as u16 * 150 + rgb[idx + 2] as u16 * 29)
+            let y_val = ((rgb[idx] as u16 * 77
+                + rgb[idx + 1] as u16 * 150
+                + rgb[idx + 2] as u16 * 29)
                 >> 8) as u8;
             thumb.push(y_val);
         }
@@ -497,16 +514,14 @@ fn now_ms() -> u64 {
 struct RingEntry {
     payload: FramePayload,
     raw_bytes: usize,
+    expires: Instant,
 }
 
 pub struct CaptureService {
     frame_seq: AtomicU64,
     ring: Mutex<VecDeque<RingEntry>>,
     ring_bytes: Mutex<usize>,
-    dxgi: Mutex<Option<DxgiMonitor>>,
-    gdi_scratch: Mutex<Vec<u8>>,
-    stream_running: Arc<AtomicBool>,
-    stream_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    stream: Mutex<Option<Arc<()>>>,
 }
 
 impl CaptureService {
@@ -515,19 +530,23 @@ impl CaptureService {
             frame_seq: AtomicU64::new(1),
             ring: Mutex::new(VecDeque::new()),
             ring_bytes: Mutex::new(0),
-            dxgi: Mutex::new(None),
-            gdi_scratch: Mutex::new(Vec::new()),
-            stream_running: Arc::new(AtomicBool::new(false)),
-            stream_thread: Mutex::new(None),
+            stream: Mutex::new(None),
         })
     }
 
     fn push_ring(&self, payload: FramePayload, ring_seconds: u64) {
         let raw_bytes = payload.jpeg_b64.len();
-        let cutoff = payload.ts_ms.saturating_sub(ring_seconds.max(30) * 1000);
+        let cutoff = payload
+            .ts_ms
+            .saturating_sub(ring_seconds.clamp(1, 300) * 1000);
         let mut ring = self.ring.lock().unwrap();
         let mut total = self.ring_bytes.lock().unwrap();
-        ring.push_back(RingEntry { payload, raw_bytes });
+        let expires = Instant::now() + Duration::from_secs(ring_seconds.clamp(1, 300));
+        ring.push_back(RingEntry {
+            payload,
+            raw_bytes,
+            expires,
+        });
         *total += raw_bytes;
         while ring.len() > MAX_RING_FRAMES
             || *total > MAX_RING_BYTES
@@ -546,6 +565,7 @@ impl CaptureService {
         let take = limit.unwrap_or(ring.len());
         ring.iter()
             .rev()
+            .filter(|e| e.expires > Instant::now())
             .take(take)
             .map(|e| RingMeta {
                 frame_id: e.payload.frame_id,
@@ -564,7 +584,7 @@ impl CaptureService {
         let ring = self.ring.lock().unwrap();
         ring.iter()
             .rev()
-            .find(|e| e.payload.frame_id == frame_id)
+            .find(|e| e.payload.frame_id == frame_id && e.expires > Instant::now())
             .map(|e| e.payload.clone())
     }
 
@@ -574,109 +594,61 @@ impl CaptureService {
         max_width: u32,
         quality: u8,
         include_windows: bool,
-        push_to_ring: bool,
-        ring_seconds: u64,
-    ) -> Result<(FramePayload, Vec<u8>), String> {
+        gen: Option<u64>,
+    ) -> Result<(FramePayload, Vec<u8>, Ticket), String> {
         let started = Instant::now();
-        let monitors = enumerate_monitors();
-        let (cx, cy) = cursor_pos();
-        let idx = monitor_idx
-            .filter(|&i| i < monitors.len())
-            .unwrap_or_else(|| monitor_for_point(&monitors, cx, cy));
-        let mon = &monitors[idx];
-
-        let mut backend = "dxgi";
-        let (rgb, out_w, out_h, hash, thumb) = {
-            let mut dxgi_guard = self.dxgi.lock().unwrap();
-            let needs_open = match dxgi_guard.as_ref() {
-                Some(d) => {
-                    d.mon_x != mon.x
-                        || d.mon_y != mon.y
-                        || d.width != mon.width as u32
-                        || d.height != mon.height as u32
-                }
-                None => true,
-            };
-            if needs_open {
-                *dxgi_guard = DxgiMonitor::open(mon);
-            }
-
-            let dxgi_result = if let Some(d) = dxgi_guard.as_mut() {
-                match d.grab(16) {
-                    Ok(true) => Some(downscale_bgra_to_rgb_and_fingerprints(
-                        &d.last_bgra,
-                        d.width,
-                        d.height,
-                        max_width,
-                    )),
-                    Ok(false) if !d.last_bgra.is_empty() => {
-                        // Nothing changed since last DXGI frame: reuse cached desktop pixels!
-                        Some(downscale_bgra_to_rgb_and_fingerprints(
-                            &d.last_bgra,
-                            d.width,
-                            d.height,
-                            max_width,
-                        ))
-                    }
-                    Ok(false) => None, // First frame hadn't changed yet; grab once with GDI
-                    Err(()) => {
-                        *dxgi_guard = None;
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-            if let Some(res) = dxgi_result {
-                res
-            } else {
-                backend = "gdi";
-                let mut scratch = self.gdi_scratch.lock().unwrap();
-                let (w, h) = capture_gdi_monitor(mon, &mut scratch)?;
-                downscale_bgra_to_rgb_and_fingerprints(&scratch, w, h, max_width)
-            }
-        };
-
+        let ts_ms = now_ms();
+        let _apartment = Apartment::enter()?;
+        let fg = Foreground::read(monitor_idx, true)?;
+        let mon = &fg.monitors[fg.index];
+        let (cx, cy) = checked_cursor()?;
+        let pixels = render(&fg)?;
+        if !privacy::inspect_pixels(&pixels, fg.w, fg.h).unwrap_or(false) {
+            return Err(BLOCKED.into());
+        }
+        let hash = privacy::fingerprint(&fg, &pixels).map_err(|_| BLOCKED)?;
+        let surface = on_black_monitor(&fg, &pixels)?;
+        let (rgb, out_w, out_h, _, thumb) = downscale_bgra_to_rgb_and_fingerprints(
+            &surface,
+            mon.width as u32,
+            mon.height as u32,
+            max_width.clamp(1, 4096),
+        );
         let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
-        let (active_window, active_process) = active_window_info();
-        let windows = if include_windows {
-            Some(list_windows())
-        } else {
-            None
-        };
         let payload = FramePayload {
+            foreground_hwnd: fg.hwnd,
             frame_id: self.frame_seq.fetch_add(1, Ordering::Relaxed),
-            ts_ms: now_ms(),
-            monitor_index: idx,
+            ts_ms,
+            monitor_index: fg.index,
             origin_x: mon.x,
             origin_y: mon.y,
             screen_width: mon.width,
             screen_height: mon.height,
             image_width: out_w,
             image_height: out_h,
-            active_window,
-            active_process,
+            active_window: String::new(),
+            active_process: String::new(),
             cursor_x: cx,
             cursor_y: cy,
-            hash: format!("{hash:016x}"),
+            hash: hash.clone(),
             capture_ms: started.elapsed().as_millis() as u64,
-            backend: backend.to_string(),
+            backend: "foreground".into(),
             jpeg_b64: BASE64.encode(&jpeg),
-            windows,
-            monitors: if include_windows {
-                Some(monitors.clone())
-            } else {
-                None
-            },
+            windows: None,
+            monitors: include_windows.then(|| fg.monitors.clone()),
         };
-        if push_to_ring {
-            let mut ring_copy = payload.clone();
-            ring_copy.windows = None;
-            ring_copy.monitors = None;
-            self.push_ring(ring_copy, ring_seconds);
+        if Foreground::read(monitor_idx, true)? != fg || started.elapsed() > Duration::from_secs(5)
+        {
+            return Err(BLOCKED.into());
         }
-        Ok((payload, thumb))
+        let ticket = Ticket {
+            id: payload.frame_id,
+            gen: gen.unwrap_or_default(),
+            fg,
+            started,
+            hash,
+        };
+        Ok((payload, thumb, ticket))
     }
 
     pub fn start_stream(
@@ -687,29 +659,39 @@ impl CaptureService {
         ring_seconds: u64,
         emit: EventEmitter,
     ) {
-        self.stop_stream();
-        self.stream_running.store(true, Ordering::Release);
+        let token = Arc::new(());
+        {
+            let mut active = self.stream.lock().unwrap();
+            *active = Some(Arc::clone(&token));
+            self.clear_ring();
+        }
         let me = Arc::clone(self);
-        let running = Arc::clone(&self.stream_running);
         let step = Duration::from_millis(interval_ms.clamp(80, 2000));
 
-        let handle = thread::Builder::new()
+        thread::Builder::new()
             .name("dudan-live-stream".to_string())
             .spawn(move || {
                 let mut last_thumb: Vec<u8> = Vec::new();
-                let mut last_window = String::new();
+                let mut last_window = 0;
                 let mut last_monitor = usize::MAX;
-                while running.load(Ordering::Acquire) {
+                let current = |active: &Option<Arc<()>>| {
+                    active.as_ref().is_some_and(|s| Arc::ptr_eq(s, &token))
+                };
+                while current(&me.stream.lock().unwrap()) {
                     let loop_start = Instant::now();
-                    if let Ok((payload, thumb)) =
-                        me.snapshot(None, max_width, quality, false, false, ring_seconds)
+                    if let Ok((payload, thumb, _)) =
+                        me.snapshot(None, max_width, quality, false, None)
                     {
                         let changed = last_monitor != payload.monitor_index
-                            || last_window != payload.active_window
+                            || last_window != payload.foreground_hwnd
                             || thumb_changed(&last_thumb, &thumb);
+                        let active = me.stream.lock().unwrap();
+                        if !current(&active) {
+                            break;
+                        }
                         if changed {
                             last_monitor = payload.monitor_index;
-                            last_window = payload.active_window.clone();
+                            last_window = payload.foreground_hwnd;
                             last_thumb = thumb;
                             me.push_ring(payload.clone(), ring_seconds);
                             emit(json!({
@@ -717,6 +699,16 @@ impl CaptureService {
                                 "frame": payload,
                             }));
                         }
+                    } else {
+                        let mut active = me.stream.lock().unwrap();
+                        if current(&active) {
+                            *active = None;
+                            me.clear_ring();
+                            emit(
+                                json!({"event":"user_takeover","reason":BLOCKED,"ts_ms":now_ms()}),
+                            );
+                        }
+                        break;
                     }
                     let elapsed = loop_start.elapsed();
                     if elapsed < step {
@@ -725,95 +717,174 @@ impl CaptureService {
                 }
             })
             .expect("spawn stream thread");
-        *self.stream_thread.lock().unwrap() = Some(handle);
     }
 
-    pub fn stop_stream(&self) {
-        self.stream_running.store(false, Ordering::Release);
-        if let Some(handle) = self.stream_thread.lock().unwrap().take() {
-            let _ = handle.join();
-        }
+    fn clear_ring(&self) {
+        let mut ring = self.ring.lock().unwrap();
+        ring.clear();
+        *self.ring_bytes.lock().unwrap() = 0;
     }
-}
 
-fn is_dxgi_surface_upright(
-    out_rotation: DXGI_MODE_ROTATION,
-    dupl_rotation: DXGI_MODE_ROTATION,
-    mode_w: u32,
-    mode_h: u32,
-    mon_w: i32,
-    mon_h: i32,
-) -> bool {
-    let upright_rot = |rot: DXGI_MODE_ROTATION| {
-        rot == DXGI_MODE_ROTATION_IDENTITY || rot == DXGI_MODE_ROTATION_UNSPECIFIED
-    };
-    upright_rot(out_rotation)
-        && upright_rot(dupl_rotation)
-        && mon_w > 0
-        && mon_h > 0
-        && mode_w == mon_w as u32
-        && mode_h == mon_h as u32
+    pub fn stop_stream(&self) -> bool {
+        // Never join an unresponsive window on the cancellation reader. A
+        // detached capture can neither publish nor populate a later session.
+        let mut active = self.stream.lock().unwrap();
+        let was_running = active.take().is_some();
+        self.clear_ring();
+        was_running
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
-    };
+    fn synthetic_window() -> Foreground {
+        Foreground {
+            hwnd: 10,
+            pid: 33,
+            focus: 25,
+            runtime: vec![1, 2],
+            title: "test".into(),
+            process: "editor.exe".into(),
+            x: -3,
+            y: 1,
+            w: 5,
+            h: 2,
+            index: 0,
+            monitors: vec![MonitorInfo {
+                index: 0,
+                primary: false,
+                x: -4,
+                y: 0,
+                width: 4,
+                height: 4,
+                name: "left".into(),
+                dpi_x: 120,
+                dpi_y: 120,
+                scale_percent: 125,
+            }],
+        }
+    }
+
+    fn pointer_proof() -> PointerProof {
+        PointerProof {
+            point: (-2, 1),
+            target: Some(PointerControl {
+                runtime: vec![4, 5],
+                kind: windows::Win32::UI::Accessibility::UIA_ListItemControlTypeId.0,
+                name: "Report".into(),
+                automation_id: "row-1".into(),
+                bounds: RECT {
+                    left: -3,
+                    top: 1,
+                    right: 0,
+                    bottom: 3,
+                },
+            }),
+            origin: None,
+            pixels: vec![240; 5 * 2 * 4],
+        }
+    }
 
     #[test]
-    fn dxgi_rejects_rotated_displays_including_180_degree_same_dimensions() {
-        assert!(is_dxgi_surface_upright(
-            DXGI_MODE_ROTATION_IDENTITY,
-            DXGI_MODE_ROTATION_IDENTITY,
-            2560,
-            1440,
-            2560,
-            1440
-        ));
-        assert!(is_dxgi_surface_upright(
-            DXGI_MODE_ROTATION_UNSPECIFIED,
-            DXGI_MODE_ROTATION_IDENTITY,
-            2560,
-            1440,
-            2560,
-            1440
-        ));
-        // 180-degree rotated display keeps identical width/height but produces upside-down DXGI frames.
-        assert!(!is_dxgi_surface_upright(
-            DXGI_MODE_ROTATION_ROTATE180,
-            DXGI_MODE_ROTATION_IDENTITY,
-            2560,
-            1440,
-            2560,
-            1440
-        ));
-        assert!(!is_dxgi_surface_upright(
-            DXGI_MODE_ROTATION_IDENTITY,
-            DXGI_MODE_ROTATION_ROTATE180,
-            2560,
-            1440,
-            2560,
-            1440
-        ));
-        // 90 and 270 degree rotations must also fall back to GDI.
-        assert!(!is_dxgi_surface_upright(
-            DXGI_MODE_ROTATION_ROTATE90,
-            DXGI_MODE_ROTATION_ROTATE90,
-            2560,
-            1440,
-            1440,
-            2560
-        ));
-        assert!(!is_dxgi_surface_upright(
-            DXGI_MODE_ROTATION_ROTATE270,
-            DXGI_MODE_ROTATION_IDENTITY,
-            1440,
-            2560,
-            1440,
-            2560
-        ));
+    fn hover_and_selection_recolor_the_same_item_without_rebasing() {
+        let fg = synthetic_window();
+        let mut proof = pointer_proof();
+        proof.pixels[4..8].fill(10); // label
+        for (background, label) in [(220, 10), (50, 255)] {
+            let mut next = proof.pixels.clone();
+            next[..12].fill(background);
+            next[20..32].fill(background);
+            next[4..8].fill(label);
+            assert!(proof.repaint_allowed(&fg, &next, None));
+            next[16] ^= 1;
+            assert!(!proof.repaint_allowed(&fg, &next, None));
+        }
+    }
+
+    #[test]
+    fn hover_exit_needs_a_verified_origin_and_target() {
+        let mut fg = synthetic_window();
+        fg.monitors[0].width = 6;
+        let mut proof = pointer_proof();
+        let mut origin = proof.target.clone().unwrap();
+        origin.bounds.left = 0;
+        origin.bounds.right = 2;
+        origin.runtime.push(2);
+        let mut next = proof.pixels.clone();
+        next[12..20].fill(225);
+        assert!(!proof.repaint_allowed(&fg, &next, None));
+        assert!(proof.repaint_allowed(&fg, &next, Some(&origin)));
+        proof.target = None;
+        assert!(!proof.repaint_allowed(&fg, &next, Some(&origin)));
+    }
+
+    #[test]
+    fn changed_control_or_new_glyph_at_target_blocks_dispatch() {
+        let fg = synthetic_window();
+        let mut proof = pointer_proof();
+        let original = proof.target.clone().unwrap();
+        assert!(proof.matches_target(proof.point, Some(&original)));
+        assert!(!proof.matches_target((-1, 1), Some(&original)));
+        assert!(!proof.matches_target(proof.point, None));
+        for change in 0..5 {
+            let mut replaced = original.clone();
+            match change {
+                0 => replaced.runtime.push(42),
+                1 => replaced.name = "Delete".into(),
+                2 => replaced.bounds.left -= 1,
+                3 => replaced.kind += 1,
+                _ => replaced.automation_id.clear(),
+            }
+            assert!(!proof.matches_target(proof.point, Some(&replaced)));
+        }
+        let mut next = proof.pixels.clone();
+        next[4..8].fill(0);
+        assert!(!proof.repaint_allowed(&fg, &next, None));
+        next[4..8].fill(230);
+        proof.target.as_mut().unwrap().bounds.right = 2000;
+        assert!(!proof.repaint_allowed(&fg, &next, None));
+        proof.target.as_mut().unwrap().bounds = original.bounds;
+        proof.target.as_mut().unwrap().name.clear();
+        assert!(!proof.repaint_allowed(&fg, &next, None));
+    }
+
+    #[test]
+    fn only_intersection_of_foreground_and_selected_monitor_is_visible() {
+        let fg = synthetic_window();
+        let pixels = vec![255; 5 * 2 * 4];
+        let surface = on_black_monitor(&fg, &pixels).unwrap();
+        for row in 0..4 {
+            for column in 0..4 {
+                let offset = (row * 4 + column) * 4;
+                let visible = (1..=2).contains(&row) && column > 0;
+                assert_eq!(surface[offset], if visible { 255 } else { 0 });
+                assert_eq!(fg.contains(column as i32 - 4, row as i32), visible);
+            }
+        }
+        assert!(!fg.contains(0, 1));
+    }
+
+    #[test]
+    fn mismatched_instruction_monitor_and_expired_frame_fail_closed() {
+        let mut t = Ticket {
+            id: 5,
+            gen: 7,
+            fg: synthetic_window(),
+            started: Instant::now(),
+            hash: String::new(),
+        };
+        assert!(t.validate(Some(5), Some(7)).is_ok());
+        assert!(t.validate(None, Some(7)).is_err());
+        assert!(t.validate(Some(6), Some(7)).is_err());
+        assert!(t.validate(Some(5), Some(8)).is_err());
+        let mut changed = t.fg.clone();
+        changed.monitors[0].dpi_x = 144;
+        assert!(changed != t.fg);
+        changed.monitors.clear();
+        assert!(changed != t.fg);
+        t.started -= Duration::from_secs(6);
+        assert!(t.validate(Some(5), Some(7)).is_err());
     }
 
     #[test]
