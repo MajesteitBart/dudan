@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -57,6 +59,7 @@ import java.awt.event.MouseEvent
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.awt.image.BaseMultiResolutionImage
+import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
@@ -113,19 +116,35 @@ class DesktopTray(image: Image, tooltip: String, private val onOpen: () -> Unit,
 private val MenuWidth = 336.dp
 /** Room around the card for its shadow; the window itself is transparent. */
 private val MenuMargin = 14.dp
-/** Three items, a divider and the card's padding: 6 + 44 + 44 + 9 + 44 + 6. */
-private val MenuHeight = 153.dp
+/** Four items, a divider and the card's padding: 6 + 44 + 44 + 44 + 9 + 44 + 6. */
+private val MenuHeight = 197.dp
 
 /**
- * The tray icon's menu, drawn by dudan: open, a quick question with its keys, quit. It opens beside [at],
+ * The tray icon's menu, drawn by dudan: open, a quick question with its keys, Dudan Live, quit. It opens beside [at],
  * above the pointer when there's room, as Windows 11 places a tray menu, and goes away with Esc, a choice
  * or a click anywhere else.
  */
 @Composable
-fun TrayMenuWindow(at: Point, vm: MainViewModel, onOpen: () -> Unit, onQuickAsk: () -> Unit, onQuit: () -> Unit, onDismiss: () -> Unit) {
+fun TrayMenuWindow(
+    at: Point,
+    vm: MainViewModel,
+    onOpen: () -> Unit,
+    onQuickAsk: () -> Unit,
+    onLive: (() -> Unit)? = null,
+    onToggleAlwaysOn: (() -> Unit)? = null,
+    onQuit: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     val settings by vm.settings.collectAsState()
     val prefs by vm.prefs.collectAsState()
-    val size = DpSize(MenuWidth + MenuMargin * 2, MenuHeight + MenuMargin * 2)
+    val liveState by vm.live.state.collectAsState()
+    val showAlwaysOn = onToggleAlwaysOn != null && prefs.live.enabled
+    val liveHeight = when {
+        onLive != null && showAlwaysOn -> MenuHeight + 44.dp
+        onLive != null -> MenuHeight
+        else -> 153.dp
+    }
+    val size = DpSize(MenuWidth + MenuMargin * 2, liveHeight + MenuMargin * 2)
     val position = remember(at) { menuPosition(at, size) }
     DialogWindow(
         onCloseRequest = onDismiss,
@@ -155,10 +174,20 @@ fun TrayMenuWindow(at: Point, vm: MainViewModel, onOpen: () -> Unit, onQuickAsk:
         }
         DudanTheme(settings.reduceTransparency, Accent.from(settings.accent), Sky.from(settings.sky), prefs.textScale, settings.harness) {
             Box(Modifier.fillMaxSize().padding(MenuMargin), contentAlignment = Alignment.BottomCenter) {
+                val liveBadge = stringResource(if (prefs.live.enabled) Res.string.desktop_live_tray_on else Res.string.desktop_live_state_off)
+                val alwaysOnBadge = when {
+                    prefs.live.activationMode != LiveActivationMode.AlwaysOn -> stringResource(Res.string.desktop_live_state_off)
+                    liveState.alwaysOnPaused -> stringResource(Res.string.desktop_live_tray_paused)
+                    else -> stringResource(Res.string.desktop_live_tray_on)
+                }
                 TrayMenu(
                     quickKeys = prefs.shortcut(ShortcutAction.QuickAsk)?.label(),
                     onOpen = { onDismiss(); onOpen() },
                     onQuickAsk = { onDismiss(); onQuickAsk() },
+                    liveStatus = liveBadge,
+                    onLive = onLive?.let { cb -> { onDismiss(); cb() } },
+                    alwaysOnStatus = if (showAlwaysOn) alwaysOnBadge else null,
+                    onToggleAlwaysOn = if (showAlwaysOn) ({ onDismiss(); onToggleAlwaysOn() }) else null,
                     onQuit = { onDismiss(); onQuit() },
                 )
             }
@@ -166,9 +195,19 @@ fun TrayMenuWindow(at: Point, vm: MainViewModel, onOpen: () -> Unit, onQuickAsk:
     }
 }
 
-/** The menu's card: open dudan, a quick question with its keys, and quit, apart from the divider. */
+/** The menu's card: open dudan, a quick question with its keys, optional Dudan Live, and quit. */
 @Composable
-internal fun TrayMenu(quickKeys: String?, onOpen: () -> Unit, onQuickAsk: () -> Unit, onQuit: () -> Unit, modifier: Modifier = Modifier) {
+internal fun TrayMenu(
+    quickKeys: String?,
+    onOpen: () -> Unit,
+    onQuickAsk: () -> Unit,
+    onQuit: () -> Unit,
+    modifier: Modifier = Modifier,
+    liveStatus: String? = null,
+    onLive: (() -> Unit)? = null,
+    alwaysOnStatus: String? = null,
+    onToggleAlwaysOn: (() -> Unit)? = null,
+) {
     val shape = RoundedCornerShape(16.dp)
     Column(
         modifier
@@ -181,6 +220,17 @@ internal fun TrayMenu(quickKeys: String?, onOpen: () -> Unit, onQuickAsk: () -> 
     ) {
         TrayMenuItem(icon = { DudanMark(size = 20.dp) }, label = stringResource(Res.string.desktop_tray_open), onClick = onOpen)
         TrayMenuItem(icon = { ItemIcon(Icons.Outlined.Bolt) }, label = stringResource(Res.string.desktop_tray_quick_ask), keys = quickKeys, onClick = onQuickAsk)
+        if (onLive != null) {
+            TrayMenuItem(icon = { ItemIcon(Icons.Outlined.GraphicEq) }, label = stringResource(Res.string.desktop_section_live), keys = liveStatus, onClick = onLive)
+        }
+        if (onToggleAlwaysOn != null) {
+            TrayMenuItem(
+                icon = { ItemIcon(Icons.Outlined.Mic) },
+                label = stringResource(Res.string.desktop_live_tray_always_on),
+                keys = alwaysOnStatus,
+                onClick = onToggleAlwaysOn,
+            )
+        }
         Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp).height(1.dp).background(Palette.Hairline))
         TrayMenuItem(icon = { ItemIcon(Icons.Outlined.PowerSettingsNew) }, label = stringResource(Res.string.desktop_tray_quit), onClick = onQuit)
     }

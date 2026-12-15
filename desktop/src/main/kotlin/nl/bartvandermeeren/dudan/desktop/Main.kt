@@ -44,6 +44,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.chat.BackgroundStatus
+import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
@@ -71,7 +72,8 @@ fun main() {
     val vm = MainViewModel(store, appScope)
     val quick = QuickAsk(vm, appScope)
 
-    application {
+    try {
+        application {
         var mainVisible by remember { mutableStateOf(true) }
         var mainWindow by remember { mutableStateOf<java.awt.Window?>(null) }
         var mainFocused by remember { mutableStateOf(false) }
@@ -87,6 +89,7 @@ fun main() {
             mainWindow?.requestFocus()
         }
         showFromOutside = ::showMain
+        vm.onLiveBringToFront = ::showMain
 
         // A click on the icon or on a reply's notification: open dudan on the chat that answered.
         fun openFromTray() {
@@ -148,7 +151,20 @@ fun main() {
                 at, vm,
                 onOpen = ::showMain,
                 onQuickAsk = quick::open,
+                onLive = { vm.openLiveSettings() },
+                onToggleAlwaysOn = {
+                    val livePrefs = vm.prefs.value.live
+                    when {
+                        livePrefs.activationMode != LiveActivationMode.AlwaysOn -> {
+                            vm.live.setAlwaysOnPaused(false)
+                            vm.update { setLivePrefs { it.copy(activationMode = LiveActivationMode.AlwaysOn) } }
+                        }
+                        vm.live.state.value.alwaysOnPaused -> vm.live.setAlwaysOnPaused(false)
+                        else -> vm.update { setLivePrefs { it.copy(activationMode = LiveActivationMode.PushToTalk) } }
+                    }
+                },
                 onQuit = {
+                    vm.live.stopService()
                     tray.remove()
                     instance.release()
                     exitApplication()
@@ -225,6 +241,9 @@ fun main() {
         }
 
         if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) })
+        }
+    } finally {
+        vm.live.stopService()
     }
 }
 

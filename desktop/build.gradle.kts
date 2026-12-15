@@ -1,5 +1,6 @@
 import java.net.URI
 import java.security.MessageDigest
+import org.gradle.internal.os.OperatingSystem
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -53,9 +54,29 @@ val sharedResources by tasks.registering(Sync::class) {
     into(layout.buildDirectory.dir("sharedResources"))
 }
 
-// The Android app's Google Sans files, on the classpath for Compose Desktop's Font(resource).
+// The Android app's Google Sans files and Dudan Live's native Windows helper binary, on the classpath.
+val liveHelperDir = layout.projectDirectory.dir("native/dudan-live-win")
+val liveHelperBinary = liveHelperDir.file("target/release/dudan-live-helper.exe")
+val buildLiveHelper by tasks.registering(Exec::class) {
+    workingDir = liveHelperDir.asFile
+    inputs.file(liveHelperDir.file("Cargo.toml"))
+    inputs.file(liveHelperDir.file("Cargo.lock"))
+    inputs.dir(liveHelperDir.dir("src"))
+    outputs.file(liveHelperBinary)
+    onlyIf { OperatingSystem.current().isWindows }
+    commandLine("cargo", "build", "--release")
+    doLast {
+        check(liveHelperBinary.asFile.isFile) {
+            "Expected native helper at ${liveHelperBinary.asFile} after cargo build --release"
+        }
+    }
+}
 tasks.processResources {
     from(rootProject.file("app/src/main/res/font")) { into("fonts") }
+    if (OperatingSystem.current().isWindows) {
+        dependsOn(buildLiveHelper)
+        from(liveHelperBinary) { into("native") }
+    }
 }
 
 // sherpa-onnx reads replies aloud with the phone's voices (Kokoro, Supertonic). Its JVM jars are only
@@ -137,9 +158,8 @@ compose.desktop {
             vendor = "Bart van der Meeren"
             copyright = "MIT License"
             licenseFile.set(rootProject.file("LICENSE"))
-            // What suggestRuntimeModules finds, plus jdk.crypto.ec: TLS loads it as a service, so jdeps can't
-            // see it, and HTTPS to a server with an elliptic-curve certificate fails without it.
-            modules("java.instrument", "jdk.unsupported", "jdk.crypto.ec")
+            // What suggestRuntimeModules finds, plus jdk.crypto.ec (TLS EC certs) and jdk.httpserver (OAuth loopback).
+            modules("java.instrument", "jdk.unsupported", "jdk.crypto.ec", "jdk.httpserver")
 
             windows {
                 // Made from assets/dudan-app-icon.png at 16 to 256 px.
