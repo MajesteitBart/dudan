@@ -149,6 +149,7 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 @Composable
 fun Sidebar(
     docked: Boolean,
+    showTabs: Boolean,
     vm: MainViewModel,
     onActivity: () -> Unit,
     sessions: SessionsState,
@@ -343,7 +344,7 @@ fun Sidebar(
                     }
                 }
             }
-            if (docked) SidebarTools(vm.screen, onNewChat, navigate)
+            if (showTabs) SidebarTools(vm.screen, onNewChat, navigate)
         }
     }
 }

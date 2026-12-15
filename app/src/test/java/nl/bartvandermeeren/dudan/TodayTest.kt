@@ -6,6 +6,7 @@ import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.showChatList
 import nl.bartvandermeeren.dudan.ui.phoneDestination
 import nl.bartvandermeeren.dudan.ui.sidebarWidth
+import nl.bartvandermeeren.dudan.ui.tabsBelowPanes
 import nl.bartvandermeeren.dudan.ui.todayFeed
 import org.junit.Assert.*
 import org.junit.Test
@@ -55,9 +56,11 @@ class TodayTest {
     }
 
     @Test fun compactWindowsReserveRoomForBothPanes() {
+        assertFalse(tabsBelowPanes(599))
         assertEquals(320, sidebarWidth(875))
         for (width in 600..1100) {
             val sidebar = sidebarWidth(width)
+            assertEquals(width < 656, tabsBelowPanes(width))
             assertTrue(sidebar in 264..320)
             assertTrue(width - sidebar - 1 >= 335)
         }

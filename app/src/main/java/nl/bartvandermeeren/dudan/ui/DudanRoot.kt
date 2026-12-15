@@ -48,6 +48,7 @@ import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
 import nl.bartvandermeeren.dudan.ui.chat.Sidebar
+import nl.bartvandermeeren.dudan.ui.chat.SidebarTools
 import nl.bartvandermeeren.dudan.ui.extras.ActivityScreen
 import androidx.compose.runtime.key
 import nl.bartvandermeeren.dudan.ui.extras.LibraryScreen
@@ -231,12 +232,14 @@ private fun DudanScreens(vm: MainViewModel) {
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))) {
-        val wide = maxWidth >= 600.dp
+        val width = maxWidth.value.toInt()
+        val wide = width >= 600
+        val bottomTools = tabsBelowPanes(width) && docked
         val showInbox = showChatList(screen, wide, docked, listOpen)
         val cover = !wide && showInbox
         val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
         val tab = if (!wide && !ime) phoneDestination(screen, cover) else null
-        val sidebar = sidebarWidth(maxWidth.value.toInt()).dp
+        val sidebar = sidebarWidth(width).dp
         val back: () -> Unit = {
             vm.screen = if (vm.browseTargets.returnToResults) Screen.Search else Screen.Chat
         }
@@ -258,11 +261,12 @@ private fun DudanScreens(vm: MainViewModel) {
 
         BackHandler(screen == Screen.Chat && !cover && vm.canReturnToThread) { vm.returnToThread() }
 
-        Column(Modifier.fillMaxSize().then(if (tab != null) Modifier.navigationBarsPadding() else Modifier)) {
+        Column(Modifier.fillMaxSize().then(if (tab != null || bottomTools) Modifier.navigationBarsPadding() else Modifier)) {
             val chatList: @Composable () -> Unit = {
                 pages.SaveableStateProvider("inbox") {
                     Sidebar(
                         docked = wide,
+                        showTabs = wide && !bottomTools,
                         vm = vm, sessions = sessions, currentSessionId = currentId,
                         onNewChat = ::today, onChats = ::inbox,
                         onActivity = { vm.screen = Screen.Activity },
@@ -347,6 +351,10 @@ private fun DudanScreens(vm: MainViewModel) {
                         ) { chatList() }
                     }
                 }
+            }
+            if (bottomTools && !ime) SidebarTools(screen, ::today) { target ->
+                focus.clearFocus()
+                vm.screen = target
             }
             if (tab != null) DestinationTabs(tab, ::today) { target ->
                 focus.clearFocus()

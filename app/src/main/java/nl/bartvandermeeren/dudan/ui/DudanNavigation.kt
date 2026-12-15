@@ -32,7 +32,9 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 
 // The sidebar is the only column beside the chat, including on an unfolded phone.
 // Six 48 dp targets plus padding need 320 dp. Keep at least 335 dp for the detail pane and 1 dp for its divider.
-internal fun sidebarWidth(width: Int): Int = (width - 336).coerceIn(264, 320)
+internal const val TabRowWidth = 320
+internal fun sidebarWidth(width: Int): Int = (width - 336).coerceIn(264, TabRowWidth)
+internal fun tabsBelowPanes(width: Int) = width >= 600 && sidebarWidth(width) < TabRowWidth
 
 internal val Screen.usesChatList: Boolean get() = when (this) {
     Screen.Chat, Screen.Live -> true
