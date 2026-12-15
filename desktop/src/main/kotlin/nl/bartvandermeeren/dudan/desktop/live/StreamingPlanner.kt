@@ -187,6 +187,10 @@ class StreamingPlanner(
                     }
                     "response.completed" -> {
                         val respObj = obj["response"] as? JsonObject
+                        val status = respObj?.get("status")?.jsonPrimitive?.contentOrNull
+                        if (status != null && !status.equals("completed", ignoreCase = true)) {
+                            error("Planner stream ended with status: $status")
+                        }
                         returnedTier = respObj?.get("service_tier")?.jsonPrimitive?.contentOrNull
                         val usage = respObj?.get("usage") as? JsonObject
                         val inTok = usage?.get("input_tokens")?.jsonPrimitive?.longOrNull
@@ -204,9 +208,9 @@ class StreamingPlanner(
                         )
                         return@withLock
                     }
-                    "response.failed", "error" -> {
+                    "response.failed", "response.incomplete", "error" -> {
                         val msg = extractErrorMessage(obj, frame)
-                        error("Planner error: $msg")
+                        error("Planner error ($type): $msg")
                     }
                 }
             }
@@ -308,6 +312,8 @@ class StreamingPlanner(
                 val body = resp.body ?: error("Empty planner stream")
                 val reader = BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8))
                 var currentEventType = ""
+                var completedSuccessfully = false
+                var chatFinishReason: String? = null
 
                 while (currentCoroutineContext().isActive) {
                     val rawLine = reader.readLine() ?: break
@@ -321,17 +327,47 @@ class StreamingPlanner(
                     }
                     if (!rawLine.startsWith("data:")) continue
                     val data = rawLine.substring(5).trim()
-                    if (data.isEmpty() || data == "[DONE]") break
+                    if (data.isEmpty()) continue
+                    if (data == "[DONE]") {
+                        if (!useChatCompletions || chatFinishReason == null || chatFinishReason == "stop") {
+                            completedSuccessfully = true
+                        }
+                        break
+                    }
 
                     val root = runCatching { json.parseToJsonElement(data) }.getOrNull() as? JsonObject ?: continue
                     val type = root["type"]?.jsonPrimitive?.contentOrNull ?: currentEventType
-                    if (type == "response.completed") {
-                        val respObj = root["response"] as? JsonObject
-                        returnedTier = respObj?.get("service_tier")?.jsonPrimitive?.contentOrNull
-                        val usage = respObj?.get("usage") as? JsonObject
-                        inTok = usage?.get("input_tokens")?.jsonPrimitive?.longOrNull
-                        outTok = usage?.get("output_tokens")?.jsonPrimitive?.longOrNull
-                        continue
+                    when (type) {
+                        "response.completed" -> {
+                            val respObj = root["response"] as? JsonObject
+                            val status = respObj?.get("status")?.jsonPrimitive?.contentOrNull
+                            if (status != null && !status.equals("completed", ignoreCase = true)) {
+                                error("Planner stream ended with status: $status")
+                            }
+                            returnedTier = respObj?.get("service_tier")?.jsonPrimitive?.contentOrNull
+                            val usage = respObj?.get("usage") as? JsonObject
+                            inTok = usage?.get("input_tokens")?.jsonPrimitive?.longOrNull
+                            outTok = usage?.get("output_tokens")?.jsonPrimitive?.longOrNull
+                            completedSuccessfully = true
+                            continue
+                        }
+                        "response.failed", "response.incomplete", "error" -> {
+                            error("Planner stream error ($type): ${extractErrorMessage(root, data)}")
+                        }
+                    }
+
+                    if (useChatCompletions) {
+                        val choices = root["choices"] as? JsonArray
+                        val finishReason = choices?.firstOrNull()?.jsonObject?.get("finish_reason")?.jsonPrimitive?.contentOrNull
+                        if (!finishReason.isNullOrBlank()) {
+                            chatFinishReason = finishReason
+                            if (finishReason == "length" || finishReason == "content_filter") {
+                                error("Planner stream incomplete ($finishReason)")
+                            }
+                            if (finishReason == "stop") {
+                                completedSuccessfully = true
+                            }
+                        }
                     }
 
                     val delta = extractDelta(root, type, data) ?: continue
@@ -342,6 +378,9 @@ class StreamingPlanner(
                         emitEvent(PlannerEvent.FirstToken(elapsedMs(started)))
                     }
                     commandCount += drainLines(delta, lineBuf, started, emitEvent)
+                }
+                if (!completedSuccessfully) {
+                    throw java.io.IOException("Planner SSE stream ended before completion")
                 }
                 commandCount += flushTail(lineBuf, started, emitEvent)
             }
@@ -533,8 +572,8 @@ class StreamingPlanner(
         if (type == "response.output_text.delta") {
             return root["delta"]?.jsonPrimitive?.contentOrNull
         }
-        if (type == "error" || type == "response.failed") {
-            error("Planner stream error: ${extractErrorMessage(root, raw)}")
+        if (type == "error" || type == "response.failed" || type == "response.incomplete") {
+            error("Planner stream error ($type): ${extractErrorMessage(root, raw)}")
         }
         val choices = root["choices"] as? JsonArray
         if (choices != null && choices.isNotEmpty()) {

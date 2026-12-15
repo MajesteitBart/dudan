@@ -1947,6 +1947,56 @@ class DudanLiveTest {
             } finally {
                 wsServer.shutdown()
             }
+
+            // 6. SSE stream MUST NOT flush truncated tail commands on EOF without completion, nor on response.incomplete/failed.
+            val sseMode = AtomicInteger(0)
+            val sseGuardServer = MockWebServer()
+            sseGuardServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val body = when (sseMode.get()) {
+                        // Clean HTTP EOF mid-command ("click 100 2" without newline or completion event).
+                        1 -> "data: {\"type\":\"response.output_text.delta\",\"delta\":\"click 100 2\"}\n\n"
+                        // response.incomplete after unterminated tail command.
+                        2 -> "data: {\"type\":\"response.output_text.delta\",\"delta\":\"click 100 2\"}\n\n" +
+                            "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}\n\n"
+                        // Confirmed response.completed flushes unterminated final command cleanly.
+                        else -> "data: {\"type\":\"response.output_text.delta\",\"delta\":\"click 100 200 \\\"OK\\\"\"}\n\n" +
+                            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                    }
+                    return MockResponse().setHeader("Content-Type", "text/event-stream").setBody(body)
+                }
+            }
+            try {
+                sseGuardServer.start(InetAddress.getByName("127.0.0.1"), 0)
+                val ssePlanner = StreamingPlanner(http = http, preferWebSocket = false)
+                val ssePrefs = LivePrefs(
+                    enabled = true,
+                    openAiApiKey = "sk-sse-test",
+                    plannerBaseUrl = sseGuardServer.url("/v1").toString().trimEnd('/'),
+                )
+
+                // Case A: premature EOF -> fails and emits zero commands.
+                sseMode.set(1)
+                val eofEvents = CopyOnWriteArrayList<PlannerEvent>()
+                val eofRes = runCatching { ssePlanner.streamPlan(req, ssePrefs).collect { eofEvents.add(it) } }
+                assertTrue("Premature SSE EOF without completion must fail", eofRes.isFailure)
+                assertTrue("Truncated tail must NOT execute on EOF", eofEvents.none { it is PlannerEvent.Command })
+
+                // Case B: response.incomplete -> fails and emits zero commands.
+                sseMode.set(2)
+                val incEvents = CopyOnWriteArrayList<PlannerEvent>()
+                val incRes = runCatching { ssePlanner.streamPlan(req, ssePrefs).collect { incEvents.add(it) } }
+                assertTrue("response.incomplete must fail", incRes.isFailure)
+                assertTrue("Truncated tail must NOT execute on response.incomplete", incEvents.none { it is PlannerEvent.Command })
+
+                // Case C: confirmed response.completed -> flushes final command cleanly.
+                sseMode.set(3)
+                val okEvents = ssePlanner.streamPlan(req, ssePrefs).toList()
+                val cmds = okEvents.filterIsInstance<PlannerEvent.Command>().map { it.command }
+                assertEquals(listOf(LiveCommand.Click(100, 200, label = "OK")), cmds)
+            } finally {
+                sseGuardServer.shutdown()
+            }
         } finally {
             scope.cancel()
             server.shutdown()
