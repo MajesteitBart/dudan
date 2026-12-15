@@ -10,6 +10,7 @@ import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import nl.bartvandermeeren.dudan.desktop.LiveTestLauncher
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
@@ -598,6 +599,9 @@ class NativeHelperClient(
         private const val EXE_NAME = "dudan-live-helper.exe"
 
         fun resolveHelperExe(): File? {
+            if (LiveTestLauncher.home != null) {
+                return File(LiveTestLauncher.executable.parentFile, "app/$EXE_NAME").takeIf(File::isFile)
+            }
             // 1. Explicit override (tests / custom installs).
             System.getenv("DUDAN_LIVE_HELPER")?.takeIf { it.isNotBlank() }?.let { path ->
                 val f = File(path)

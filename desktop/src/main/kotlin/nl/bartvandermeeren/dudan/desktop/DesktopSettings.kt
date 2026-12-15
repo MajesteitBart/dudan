@@ -382,6 +382,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         private const val HERMES_EFFORT = "default"
 
         fun defaultDir(): File {
+            LiveTestLauncher.home?.let { return it }
             System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it) }
             val appData = System.getenv("APPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Roaming")
             return File(appData, "dudan")
@@ -392,6 +393,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
          * %LOCALAPPDATA%, beside the folder the installer owns. A DUDAN_HOME profile keeps its own.
          */
         fun voicesDir(): File {
+            LiveTestLauncher.home?.let { return File(it, "voices") }
             System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it, "voices") }
             val local = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Local")
             return File(local, "dudan-voices")
