@@ -37,11 +37,13 @@ class DesktopSettingsTest {
     @Test
     fun aLegacyHermesConnectionKeepsItsUploadSidecarAndProfile() = runBlocking {
         assertEquals(Harness.Booper, DesktopSettings(dir).current().harness)
+        assertEquals("", Harness.Booper.defaultUrl)
+        assertEquals("http://my-server:8652", Harness.Booper.exampleUrl)
         File(dir, "settings.json").writeText("""{"serverUrl":"http://existing:8642","assistantName":"Scout"}""")
         val store = DesktopSettings(dir)
         assertEquals(Harness.Hermes, store.current().harness)
         assertEquals("http://existing:8645", store.current().uploads.baseUrl.trimEnd('/'))
-        store.saveSetup(Harness.Booper.defaultUrl, "", "", "Clark", Harness.Booper)
+        store.saveSetup("http://booper.example:8652", "", "", "Clark", Harness.Booper)
         assertEquals("http://existing:8642", DesktopSettings(dir).current().connectionFor(Harness.Hermes).url)
     }
 

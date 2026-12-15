@@ -43,11 +43,7 @@ object TaskDistiller {
         "chatgpt" to "ChatGPT",
         "openai" to "OpenAI",
         "minecraft" to "Minecraft",
-        "todoist" to "Todoist",
-        "moneybird" to "Moneybird",
-        "linear" to "Linear",
         "dudan" to "Dudan",
-        "clark" to "Clark",
     )
 
     fun distill(rawUtterance: String, maxWords: Int = 6, maxChars: Int = 38): String {

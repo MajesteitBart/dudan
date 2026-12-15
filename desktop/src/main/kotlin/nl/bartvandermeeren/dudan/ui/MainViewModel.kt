@@ -246,8 +246,9 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         ),
         transcriber = SpeechTranscriber(http),
         prefsProvider = { prefs.value.live },
+        assistantNameProvider = { store.current().assistantName },
         onUpdateSpeed = { speed -> update { setLivePrefs { it.copy(cursorSpeed = speed) } } },
-        onAskClark = { prompt, image -> scope.launch { askFromLive(prompt, image) } },
+        onAskAgent = { prompt, image -> scope.launch { askFromLive(prompt, image) } },
     )
 
     suspend fun verifyOpenAiKey(apiKey: String, baseUrl: String): Result<String> = withContext(Dispatchers.IO) {

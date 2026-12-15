@@ -551,7 +551,7 @@ class DudanLiveTest {
         assertEquals(listOf(LiveCommand.Scroll(dy = -5)), grammar.match("scroll naar beneden"))
         assertEquals(listOf(LiveCommand.Press("ctrl+tab")), grammar.match("volgende tab"))
         assertEquals(listOf(LiveCommand.Press("alt+left")), grammar.match("ga terug"))
-        assertEquals(listOf(LiveCommand.TypeText("Hello Bart")), grammar.match("type Hello Bart"))
+        assertEquals(listOf(LiveCommand.TypeText("Hello Alex")), grammar.match("type Hello Alex"))
         assertEquals(listOf(LiveCommand.Press("ctrl+shift+t")), grammar.match("press ctrl+shift+t"))
         assertEquals(listOf(LiveCommand.FocusWindow("zen")), grammar.match("switch to zen"))
         assertEquals(listOf(LiveCommand.Stop), grammar.match("annuleer"))
@@ -585,8 +585,8 @@ class DudanLiveTest {
         assertEquals(LiveCommand.Press("ctrl+l"), CommandDslParser.parseLine("press ctrl+l"))
         assertEquals(LiveCommand.Drag(10, 20, 300, 400), CommandDslParser.parseLine("drag 10 20 300 400"))
         assertEquals(
-            LiveCommand.AskClark("Check my calendar for tomorrow", attachScreen = true),
-            CommandDslParser.parseLine("""clark "Check my calendar for tomorrow""""),
+            LiveCommand.AskAgent("Check my calendar for tomorrow", attachScreen = true),
+            CommandDslParser.parseLine("""agent "Check my calendar for tomorrow""""),
         )
         assertEquals(LiveCommand.Done("Opened Freefall"), CommandDslParser.parseLine("""done "Opened Freefall""""))
         assertNull(CommandDslParser.parseLine("```"))
@@ -631,7 +631,7 @@ class DudanLiveTest {
             val baseUrl = server.url("/v1").toString().trimEnd('/')
             val http = OkHttpClient.Builder().readTimeout(10, TimeUnit.SECONDS).build()
             val helper = FakeLiveHelper()
-            var clarkPrompt: String? = null
+            var agentPrompt: String? = null
             var prefs = LivePrefs(
                 enabled = true,
                 chatGpt = ChatGptAuth(
@@ -656,7 +656,8 @@ class DudanLiveTest {
                 ),
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { prefs },
-                onAskClark = { p, _ -> clarkPrompt = p },
+                assistantNameProvider = { "Nova" },
+                onAskAgent = { p, _ -> agentPrompt = p },
                 confirmCountdownMs = 600L,
             )
 
@@ -664,7 +665,7 @@ class DudanLiveTest {
             assertTrue(helper.actions.contains("click:-1280,720:left:1"))
             assertTrue(helper.actions.contains("type:freefall"))
             assertTrue(helper.actions.contains("press:enter"))
-            assertNull(clarkPrompt)
+            assertNull(agentPrompt)
 
             // Verify credential split: Decisions API uses OpenAI API key; Planner uses Sign in with ChatGPT token!
             assertEquals("Bearer sk-decisions-api-key", seenAuthByPath.first { it.first == "/v1/decisions" }.second)
@@ -682,14 +683,51 @@ class DudanLiveTest {
             assertEquals(3, tel.commandsRun)
             assertEquals(45, tel.sttMs)
 
-            // Clark escalation via LocalHeuristic ("ask clark ...").
+            // Assistant escalation via LocalHeuristic using the configured assistant name ("ask nova ...").
             prefs = prefs.copy(decisionProvider = DecisionProvider.LocalOnly)
-            controller.runCommandPipeline("ask clark what is on my calendar tomorrow", sttMs = 0)
-            assertEquals("ask clark what is on my calendar tomorrow", clarkPrompt)
+            controller.runCommandPipeline("ask nova what is on my calendar tomorrow", sttMs = 0)
+            assertEquals("ask nova what is on my calendar tomorrow", agentPrompt)
+            assertTrue(helper.overlays.any { it.contains("done:Sent to Nova") })
         } finally {
             scope.cancel()
             server.shutdown()
         }
+    }
+
+    @Test
+    fun decisionGateAndSttUseConfiguredAssistantNameWithWordBoundaries() = runBlocking {
+        val local = LocalHeuristicDecisionBackend()
+        val prefs = LivePrefs(enabled = true, decisionProvider = DecisionProvider.LocalOnly)
+
+        val byName = local.evaluate(
+            DecisionInput(utterance = "vraag nova wat er op mijn agenda staat", assistantName = "Nova"),
+            prefs,
+        )
+        assertEquals(LiveRoute.ChatAgent, byName.route)
+
+        val partialWord = local.evaluate(
+            DecisionInput(utterance = "ask novak about the file", assistantName = "Nova"),
+            prefs,
+        )
+        assertEquals(LiveRoute.ScreenAction, partialWord.route)
+
+        val generic = local.evaluate(
+            DecisionInput(utterance = "vraag assistent om een samenvatting", assistantName = ""),
+            prefs,
+        )
+        assertEquals(LiveRoute.ChatAgent, generic.route)
+
+        val parsed = parseDecisionResponse(
+            Json.parseToJsonElement("""{"route":"chat_agent","irreversible":false,"needs_screen_context":true}"""),
+            latencyMs = 5,
+            provider = "openai-decisions",
+        )
+        assertEquals(LiveRoute.ChatAgent, parsed.route)
+        assertTrue(parsed.attachScreenForAgent)
+
+        assertTrue(SpeechTranscriber.whisperVocab("Nova").contains("vraag Nova"))
+        assertTrue(SpeechTranscriber.whisperVocab("").contains("vraag assistent"))
+        assertTrue(SpeechTranscriber.mistralBias("Nova").contains("Nova"))
     }
 
     @Test
@@ -850,7 +888,7 @@ class DudanLiveTest {
                 seenBodies.add(body)
                 return when (callCount.incrementAndGet()) {
                     // 1. Normal bilingual call returns Dutch/English directly.
-                    1 -> MockResponse().setBody("""{"text":"Open mijn Todoist"}""")
+                    1 -> MockResponse().setBody("""{"text":"Open mijn agenda"}""")
                     // 2. Non-Latin hallucination triggers automatic pinned retry (#3).
                     2 -> MockResponse().setBody("""{"text":"안녕하세요"}""")
                     3 -> MockResponse().setBody("""{"text":"Klik op verstuur"}""")
@@ -873,11 +911,12 @@ class DudanLiveTest {
             )
             val wav = MicRecorder.encodeWav16kMono(ByteArray(3200))
 
-            // 1. Bilingual prompt & temperature=0 sent without pinning a single language.
-            val r1 = stt.transcribe(wav, prefs)
-            assertEquals("Open mijn Todoist", r1.text)
+            // 1. Bilingual prompt & temperature=0 sent without pinning a single language, including configured assistant name.
+            val r1 = stt.transcribe(wav, prefs, assistantName = "Nova")
+            assertEquals("Open mijn agenda", r1.text)
             assertTrue(seenBodies[0].contains("name=\"prompt\""))
             assertTrue(seenBodies[0].contains("Dutch (Nederlands) or English"))
+            assertTrue(seenBodies[0].contains("Dudan, Nova"))
             assertTrue(seenBodies[0].contains("name=\"temperature\""))
             assertFalse(seenBodies[0].contains("name=\"language\""))
 
@@ -907,8 +946,8 @@ class DudanLiveTest {
             TaskDistiller.distill("kun je heel even explore captcha examples alsjeblieft"),
         )
         assertEquals(
-            "Open mijn Todoist",
-            TaskDistiller.distill("eh zou je even open mijn todoist voor mij"),
+            "Open mijn GitHub",
+            TaskDistiller.distill("eh zou je even open mijn github voor mij"),
         )
         assertEquals(
             LiveCommand.TaskTitle("Build a Minecraft house"),
@@ -1330,12 +1369,12 @@ class DudanLiveTest {
         // Scenario A: Obsidian is open on BOTH Monitor 0 and Monitor 1 -> asks cleanly, zero clicks, resumes on "links"!
         val twoMonitors = listOf(primary, leftPortrait)
         val dupObsidianWindows = listOf(
-            HelperWindow(10, "Personal Vault - Obsidian", "Obsidian.exe", -8, -8, 2576, 1408, monitorIndex = 0, focused = true),
-            HelperWindow(11, "Personal Vault - Obsidian", "Obsidian.exe", -1440, 831, 1440, 1256, monitorIndex = 1, focused = false),
+            HelperWindow(10, "Notes - Obsidian", "Obsidian.exe", -8, -8, 2576, 1408, monitorIndex = 0, focused = true),
+            HelperWindow(11, "Notes - Obsidian", "Obsidian.exe", -1440, 831, 1440, 1256, monitorIndex = 1, focused = false),
         )
         val dummyJpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
-        val frame0 = HelperFrame(1, monitorIndex = 0, originX = 0, originY = 0, screenWidth = 2560, screenHeight = 1440, imageWidth = 1280, imageHeight = 720, activeWindow = "Personal Vault - Obsidian", activeProcess = "Obsidian.exe", jpegB64 = dummyJpeg, windows = dupObsidianWindows, monitors = twoMonitors)
-        val frame1 = HelperFrame(2, monitorIndex = 1, originX = -1440, originY = -425, screenWidth = 1440, screenHeight = 2560, imageWidth = 720, imageHeight = 1280, activeWindow = "Personal Vault - Obsidian", activeProcess = "Obsidian.exe", jpegB64 = dummyJpeg, windows = dupObsidianWindows, monitors = twoMonitors)
+        val frame0 = HelperFrame(1, monitorIndex = 0, originX = 0, originY = 0, screenWidth = 2560, screenHeight = 1440, imageWidth = 1280, imageHeight = 720, activeWindow = "Notes - Obsidian", activeProcess = "Obsidian.exe", jpegB64 = dummyJpeg, windows = dupObsidianWindows, monitors = twoMonitors)
+        val frame1 = HelperFrame(2, monitorIndex = 1, originX = -1440, originY = -425, screenWidth = 1440, screenHeight = 2560, imageWidth = 720, imageHeight = 1280, activeWindow = "Notes - Obsidian", activeProcess = "Obsidian.exe", jpegB64 = dummyJpeg, windows = dupObsidianWindows, monitors = twoMonitors)
 
         val server = MockWebServer()
         val plannerCall = AtomicInteger(0)
@@ -1360,7 +1399,7 @@ class DudanLiveTest {
                 framesByMonitor = mapOf(0 to frame0, 1 to frame1),
                 monitors = twoMonitors,
                 allWindows = dupObsidianWindows,
-                cursorState = HelperCursorInfo(500, 500, 0, 0, "Personal Vault - Obsidian", "Obsidian.exe", twoMonitors),
+                cursorState = HelperCursorInfo(500, 500, 0, 0, "Notes - Obsidian", "Obsidian.exe", twoMonitors),
             )
             val prefs = LivePrefs(
                 enabled = true,
@@ -1533,7 +1572,7 @@ class DudanLiveTest {
             val bargedIn = java.util.concurrent.atomic.AtomicBoolean(false)
             helper.clickDelayMs = 450L
             helper.onClickStarted = {
-                // The moment Monitor 0's delayed click starts, Bart speaks "nee, verkeerde scherm" live!
+                // The moment Monitor 0's delayed click starts, the user speaks "nee, verkeerde scherm" live!
                 if (bargedIn.compareAndSet(false, true)) {
                     helper.clickDelayMs = 0L
                     pcmSource.pushSpeechUtterance()

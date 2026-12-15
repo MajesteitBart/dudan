@@ -91,9 +91,9 @@ object CommandDslParser {
                 if (title.isEmpty()) null else LiveCommand.TaskTitle(title)
             }
             "done", "finish" -> LiveCommand.Done(unquote(rest).trim().ifEmpty { "Done" })
-            "clark", "ask_clark", "escalate", "not_for_me" -> {
+            "agent", "ask_agent", "assistant", "escalate", "not_for_me" -> {
                 val prompt = unquote(rest).trim()
-                if (prompt.isEmpty()) null else LiveCommand.AskClark(prompt, attachScreen = true)
+                if (prompt.isEmpty()) null else LiveCommand.AskAgent(prompt, attachScreen = true)
             }
             "stop" -> LiveCommand.Stop
             else -> null

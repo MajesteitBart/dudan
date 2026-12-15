@@ -4,7 +4,7 @@
 
 ## Booper side
 
-Select **Booper** under **Connection → Harness**. The default connection is Clark on `http://100.91.52.84:8652`. On another Booper host, use the address and port configured for `channels.dudan` in `booper.yaml`. Enable that channel and enter its token as the API key in dudan. Tap **Connect** during setup or **Save and test** in Settings. Both the phone and Windows app remember the verified connection for each harness.
+Select **Booper** under **Connection → Harness** and enter the address and port configured for `channels.dudan` in `booper.yaml` (for example, `http://my-server:8652`). Enable that channel and enter its token as the API key in dudan. Tap **Connect** during setup or **Save and test** in Settings. Both the phone and Windows app remember the verified connection for each harness.
 
 File uploads use the same URL and token as chat unless you enter a separate upload URL.
 

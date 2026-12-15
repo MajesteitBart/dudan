@@ -44,14 +44,14 @@ data class ModelChoice(
 
 /** Both harnesses expose the Runs API. The assistant name identifies the agent inside the harness. */
 enum class Harness(val defaultUrl: String, val exampleUrl: String = defaultUrl) {
-    Booper("http://100.91.52.84:8652"),
+    Booper("", "http://my-server:8652"),
     Hermes("", "http://my-server:8642");
 
     val defaultAssistantName: String get() = if (this == Booper) AppSettings.DEFAULT_ASSISTANT_NAME else name
 
     companion object {
         val Default = Booper
-        /** Older releases stored one URL. Clark used port 8652. Other saved servers used Hermes upload semantics. */
+        /** Older releases stored one URL. Booper used port 8652. Other saved servers used Hermes upload semantics. */
         fun fromLegacyUrl(url: String?): Harness = when {
             url.isNullOrBlank() -> Default
             runCatching { java.net.URI(url.trim()).port }.getOrNull() == 8652 -> Booper

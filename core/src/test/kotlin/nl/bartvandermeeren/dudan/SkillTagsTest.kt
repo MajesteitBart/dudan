@@ -30,7 +30,7 @@ import org.junit.Test
 
 class SkillTagsTest {
     private val todoist = SkillInfo("todoist-task-operator", "Manage Todoist tasks", "productivity")
-    private val planning = SkillInfo("planning_with_files", "Plan long tasks in files", "openclaw-imports")
+    private val planning = SkillInfo("planning_with_files", "Plan long tasks in files", "workflow")
     private val notes = SkillInfo("Obsidian Notes", "Search and write notes in the vault", "knowledge")
     private val skills = listOf(todoist, planning, notes)
 
