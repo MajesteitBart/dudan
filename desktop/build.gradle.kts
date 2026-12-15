@@ -53,9 +53,13 @@ val sharedResources by tasks.registering(Sync::class) {
     into(layout.buildDirectory.dir("sharedResources"))
 }
 
-// The Android app's Google Sans files, on the classpath for Compose Desktop's Font(resource).
+// The Android app's Google Sans files and Dudan Live's native Windows helper binary, on the classpath.
+val liveHelperBinary = layout.projectDirectory.file("native/dudan-live-win/target/release/dudan-live-helper.exe")
 tasks.processResources {
     from(rootProject.file("app/src/main/res/font")) { into("fonts") }
+    if (liveHelperBinary.asFile.isFile) {
+        from(liveHelperBinary) { into("native") }
+    }
 }
 
 // sherpa-onnx reads replies aloud with the phone's voices (Kokoro, Supertonic). Its JVM jars are only
@@ -137,9 +141,8 @@ compose.desktop {
             vendor = "Bart van der Meeren"
             copyright = "MIT License"
             licenseFile.set(rootProject.file("LICENSE"))
-            // What suggestRuntimeModules finds, plus jdk.crypto.ec: TLS loads it as a service, so jdeps can't
-            // see it, and HTTPS to a server with an elliptic-curve certificate fails without it.
-            modules("java.instrument", "jdk.unsupported", "jdk.crypto.ec")
+            // What suggestRuntimeModules finds, plus jdk.crypto.ec (TLS EC certs) and jdk.httpserver (OAuth loopback).
+            modules("java.instrument", "jdk.unsupported", "jdk.crypto.ec", "jdk.httpserver")
 
             windows {
                 // Made from assets/dudan-app-icon.png at 16 to 256 px.

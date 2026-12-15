@@ -121,6 +121,8 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit,
 
             ReadAloudSection(vm, settings)
 
+            LiveSettingsSection(vm)
+
             Section(stringResource(Res.string.section_appearance)) {
                 SkyPicker(Sky.from(settings.sky)) { sky -> vm.update { setSky(sky.name) } }
                 AccentPicker(Accent.from(settings.accent)) { accent -> vm.update { setAccent(accent.name) } }

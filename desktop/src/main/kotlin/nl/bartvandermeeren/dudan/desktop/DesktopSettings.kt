@@ -21,6 +21,12 @@ import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.ModelChoice
 import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.data.ReasoningEffort
+import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
+import nl.bartvandermeeren.dudan.desktop.live.CursorSpeed
+import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
+import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
+import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
+import nl.bartvandermeeren.dudan.desktop.live.SttProvider
 import nl.bartvandermeeren.dudan.voice.Kokoro
 import nl.bartvandermeeren.dudan.voice.Supertonic
 
@@ -46,6 +52,8 @@ data class DesktopPrefs(
     val englishVoice: String = Kokoro.DEFAULT,
     /** The Supertonic voice for Dutch and the other languages Kokoro can't read. */
     val otherVoice: String = Supertonic.DEFAULT,
+    /** Dudan Live settings and DPAPI-protected direct API keys. */
+    val live: LivePrefs = LivePrefs(),
 ) {
     fun shortcut(action: ShortcutAction): KeyCombo? = shortcuts[action]
 }
@@ -69,6 +77,46 @@ class DesktopSettings(val dir: File = defaultDir()) {
 
     @Serializable
     private data class StoredConnection(val url: String, val encryptedKey: String, val assistant: String)
+
+    @Serializable
+    private data class StoredChatGpt(
+        val clientId: String = "",
+        val subject: String = "",
+        val email: String = "",
+        val name: String = "",
+        /** DPAPI-encrypted, Base64. */
+        val accessToken: String = "",
+        /** DPAPI-encrypted, Base64. */
+        val refreshToken: String = "",
+        val expiresAtMs: Long = 0L,
+        val scopes: List<String> = emptyList(),
+    )
+
+    @Serializable
+    private data class StoredLive(
+        val enabled: Boolean = false,
+        val activationMode: String = LiveActivationMode.PushToTalk.id,
+        val hotkey: String = LivePrefs.DEFAULT_HOTKEY,
+        val chatGpt: StoredChatGpt = StoredChatGpt(),
+        /** DPAPI-encrypted, Base64. */
+        val openAiApiKey: String = "",
+        val decisionProvider: String = DecisionProvider.OpenAiDecisions.id,
+        val decisionEndpoint: String = "",
+        /** DPAPI-encrypted, Base64. */
+        val decisionApiKey: String = "",
+        val sttProvider: String = SttProvider.OpenAi.id,
+        /** DPAPI-encrypted, Base64. */
+        val sttApiKey: String = "",
+        val plannerModel: String = LivePrefs.DEFAULT_PLANNER_MODEL,
+        val plannerServiceTier: String = LivePrefs.DEFAULT_PLANNER_TIER,
+        val plannerBaseUrl: String = LivePrefs.DEFAULT_OPENAI_BASE_URL,
+        val decisionModel: String = LivePrefs.DEFAULT_DECISION_MODEL,
+        val cursorSpeed: String = CursorSpeed.Fast.id,
+        val confirmIrreversible: Boolean = true,
+        val overlayAccentHex: String = "#0285FF",
+        val overlayBgHex: String = "#12151C",
+        val overlayInkHex: String = "#F3F5F8",
+    )
 
     @Serializable
     private data class Stored(
@@ -97,6 +145,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val readAloud: Boolean = false,
         val englishVoice: String = Kokoro.DEFAULT,
         val otherVoice: String = Supertonic.DEFAULT,
+        val live: StoredLive = StoredLive(),
     )
 
     private val file = File(dir, "settings.json")
@@ -184,6 +233,11 @@ class DesktopSettings(val dir: File = defaultDir()) {
     suspend fun setOtherVoice(id: String) = edit { it.copy(otherVoice = Supertonic.voice(id).id) }
     suspend fun setRichReplies(value: Boolean) = edit { it.copy(openUiReplies = value) }
 
+    suspend fun setLivePrefs(change: (LivePrefs) -> LivePrefs) = edit { current ->
+        val next = change(current.live.toLivePrefs())
+        current.copy(live = next.toStored())
+    }
+
     private fun Stored.activeHarness() = harness?.let { Harness.fromName(it) } ?: Harness.fromLegacyUrl(serverUrl)
 
     private fun Stored.toSettings() = AppSettings(
@@ -217,8 +271,71 @@ class DesktopSettings(val dir: File = defaultDir()) {
             readAloud = readAloud,
             englishVoice = Kokoro.voice(englishVoice).id,
             otherVoice = Supertonic.voice(otherVoice).id,
+            live = live.toLivePrefs(),
         )
     }
+
+    private fun StoredLive.toLivePrefs() = LivePrefs(
+        enabled = enabled,
+        activationMode = LiveActivationMode.fromId(activationMode),
+        hotkey = hotkey.ifBlank { LivePrefs.DEFAULT_HOTKEY },
+        chatGpt = ChatGptAuth(
+            clientId = chatGpt.clientId,
+            subject = chatGpt.subject,
+            email = chatGpt.email,
+            name = chatGpt.name,
+            accessToken = unprotect(chatGpt.accessToken),
+            refreshToken = unprotect(chatGpt.refreshToken),
+            expiresAtMs = chatGpt.expiresAtMs,
+            scopes = chatGpt.scopes,
+        ),
+        openAiApiKey = unprotect(openAiApiKey),
+        decisionProvider = DecisionProvider.fromId(decisionProvider),
+        decisionEndpoint = decisionEndpoint,
+        decisionApiKey = unprotect(decisionApiKey),
+        sttProvider = SttProvider.fromId(sttProvider),
+        sttApiKey = unprotect(sttApiKey),
+        plannerModel = plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
+        plannerServiceTier = plannerServiceTier.ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },
+        plannerBaseUrl = plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL },
+        decisionModel = decisionModel.ifBlank { LivePrefs.DEFAULT_DECISION_MODEL },
+        cursorSpeed = CursorSpeed.fromId(cursorSpeed),
+        confirmIrreversible = confirmIrreversible,
+        overlayAccentHex = overlayAccentHex.ifBlank { "#0285FF" },
+        overlayBgHex = overlayBgHex.ifBlank { "#12151C" },
+        overlayInkHex = overlayInkHex.ifBlank { "#F3F5F8" },
+    )
+
+    private fun LivePrefs.toStored() = StoredLive(
+        enabled = enabled,
+        activationMode = activationMode.id,
+        hotkey = hotkey.trim().ifBlank { LivePrefs.DEFAULT_HOTKEY },
+        chatGpt = StoredChatGpt(
+            clientId = chatGpt.clientId.trim(),
+            subject = chatGpt.subject.trim(),
+            email = chatGpt.email.trim(),
+            name = chatGpt.name.trim(),
+            accessToken = protect(chatGpt.accessToken.trim()),
+            refreshToken = protect(chatGpt.refreshToken.trim()),
+            expiresAtMs = chatGpt.expiresAtMs,
+            scopes = chatGpt.scopes,
+        ),
+        openAiApiKey = protect(openAiApiKey.trim()),
+        decisionProvider = decisionProvider.id,
+        decisionEndpoint = decisionEndpoint.trim(),
+        decisionApiKey = protect(decisionApiKey.trim()),
+        sttProvider = sttProvider.id,
+        sttApiKey = protect(sttApiKey.trim()),
+        plannerModel = plannerModel.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
+        plannerServiceTier = plannerServiceTier.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },
+        plannerBaseUrl = plannerBaseUrl.trim().ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL },
+        decisionModel = decisionModel.trim().ifBlank { LivePrefs.DEFAULT_DECISION_MODEL },
+        cursorSpeed = cursorSpeed.id,
+        confirmIrreversible = confirmIrreversible,
+        overlayAccentHex = overlayAccentHex.trim().ifBlank { "#0285FF" },
+        overlayBgHex = overlayBgHex.trim().ifBlank { "#12151C" },
+        overlayInkHex = overlayInkHex.trim().ifBlank { "#F3F5F8" },
+    )
 
     private fun StoredModel.toChoice(defaultEffort: ReasoningEffort?) = ModelChoice(
         provider = provider,

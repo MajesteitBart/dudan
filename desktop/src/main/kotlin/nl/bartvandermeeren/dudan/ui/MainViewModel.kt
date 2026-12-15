@@ -10,7 +10,9 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.delay
@@ -18,12 +20,14 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.Conversation
 import nl.bartvandermeeren.dudan.chat.PreparedImage
@@ -48,6 +52,14 @@ import nl.bartvandermeeren.dudan.desktop.ShortcutKey
 import nl.bartvandermeeren.dudan.desktop.ShortcutProblem
 import nl.bartvandermeeren.dudan.desktop.Shortcuts
 import nl.bartvandermeeren.dudan.desktop.SnoozeOption
+import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
+import nl.bartvandermeeren.dudan.desktop.live.ChatGptOAuth
+import nl.bartvandermeeren.dudan.desktop.live.DecisionGate
+import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
+import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
+import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
+import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
+import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
 import nl.bartvandermeeren.dudan.desktop.res.Res
 import nl.bartvandermeeren.dudan.desktop.res.background_review_prompt
 import nl.bartvandermeeren.dudan.desktop.res.desktop_action_download
@@ -126,6 +138,121 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     val preparingSend: Boolean get() = encoding > 0
 
     val prefs: StateFlow<DesktopPrefs> = store.prefs
+
+    internal var onLiveBringToFront: (() -> Unit)? = null
+
+    internal fun askFromLive(prompt: String, image: PreparedImage?) {
+        if (!settings.value.isConfigured || prompt.isBlank()) return
+        val id = engine.startNew(ModelProfile.Assistant)
+        val origin = TurnOrigin(TurnOrigin.Surface.Live, screenshot = image != null, device = TurnOrigin.Device.Desktop)
+        val images = listOfNotNull(image)
+        if (engine.send(id, prompt, images, origin = origin)) {
+            searchQuery.value = ""
+            clearDraft()
+            _currentId.value = id
+            screen = Screen.Chat
+            focusComposer = true
+            onLiveBringToFront?.invoke()
+        }
+    }
+
+    internal fun openLiveSettings() {
+        screen = Screen.Settings
+        onLiveBringToFront?.invoke()
+    }
+
+    val chatGptOAuth = ChatGptOAuth(http)
+    var chatGptSigningIn by mutableStateOf(false)
+        private set
+    var chatGptError by mutableStateOf<String?>(null)
+        private set
+    private var chatGptSignInJob: Job? = null
+
+    fun signInWithChatGpt() {
+        if (chatGptSigningIn) return
+        chatGptError = null
+        chatGptSigningIn = true
+        val previous = prefs.value.live.chatGpt
+        chatGptSignInJob = scope.launch {
+            try {
+                val connected = chatGptOAuth.signIn(
+                    previous = previous,
+                    onRegistration = { issuedClientId ->
+                        store.setLivePrefs { it.copy(chatGpt = it.chatGpt.copy(clientId = issuedClientId)) }
+                    },
+                )
+                store.setLivePrefs { it.copy(chatGpt = connected) }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                chatGptError = e.message ?: "ChatGPT sign-in failed. Try again."
+            } finally {
+                chatGptSigningIn = false
+                chatGptSignInJob = null
+            }
+        }
+    }
+
+    fun cancelChatGptSignIn() {
+        chatGptSignInJob?.cancel()
+        chatGptSignInJob = null
+        chatGptSigningIn = false
+    }
+
+    fun signOutChatGpt() {
+        cancelChatGptSignIn()
+        chatGptError = null
+        val current = prefs.value.live.chatGpt
+        scope.launch {
+            runCatching { chatGptOAuth.revoke(current) }
+            // Keep only the registered clientId so the user can sign in with the same or a different ChatGPT account.
+            store.setLivePrefs {
+                it.copy(chatGpt = ChatGptAuth(clientId = current.clientId))
+            }
+        }
+    }
+
+    val live: LiveSessionController = LiveSessionController(
+        scope = scope,
+        helper = NativeHelperClient(),
+        decisionGate = DecisionGate(http),
+        planner = StreamingPlanner(
+            http = http,
+            tokenResolver = { livePrefs ->
+                val latest = prefs.value.live
+                val base = livePrefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }
+                if (latest.chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(base)) {
+                    val fresh = chatGptOAuth.ensureFreshToken(currentProvider = { prefs.value.live.chatGpt }) { updated ->
+                        store.setLivePrefs { it.copy(chatGpt = updated) }
+                    }
+                    fresh.accessToken
+                } else {
+                    latest.openAiApiKey.trim().ifBlank { livePrefs.openAiApiKey.trim() }
+                }
+            },
+        ),
+        transcriber = SpeechTranscriber(http),
+        prefsProvider = { prefs.value.live },
+        onUpdateSpeed = { speed -> update { setLivePrefs { it.copy(cursorSpeed = speed) } } },
+        onAskClark = { prompt, image -> scope.launch { askFromLive(prompt, image) } },
+    )
+
+    suspend fun verifyOpenAiKey(apiKey: String, baseUrl: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanKey = apiKey.trim()
+            require(cleanKey.isNotBlank()) { "API key is empty" }
+            val base = baseUrl.trim().trimEnd('/').ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }
+            val req = okhttp3.Request.Builder()
+                .url("$base/models")
+                .header("Authorization", "Bearer $cleanKey")
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                "Connected"
+            }
+        }
+    }
 
     /** The chat list stays open beside the chat unless the user closes it. */
     var sidebarOpen by mutableStateOf(true)
@@ -243,6 +370,11 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         }
         scope.launch {
             speaker.failed.collect { if (it > 0) tell(Notice(Res.string.desktop_voice_failed), speakingQuick) }
+        }
+        scope.launch {
+            prefs.map { it.live }.distinctUntilChanged().collect { livePrefs ->
+                live.applyPrefs(livePrefs)
+            }
         }
         DesktopSpeaker.Engine.entries.forEach { engine ->
             scope.launch {
