@@ -7,7 +7,6 @@
     <string name="greeting_anonymous">Ready when you are</string>
     <string name="greeting_subtitle">What should we work on?</string>
     <string name="composer_hint">Ask %1$s</string>
-    <string name="disclaimer">%1$s is an AI agent and can make mistakes.</string>
     <string name="new_chat">New chat</string>
     <string name="search_chats">Search chats</string>
     <string name="search_hint">Search your chats</string>

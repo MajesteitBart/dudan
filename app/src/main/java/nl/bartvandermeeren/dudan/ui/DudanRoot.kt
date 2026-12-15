@@ -348,7 +348,7 @@ private fun DudanScreens(vm: MainViewModel) {
                     }
                 }
             }
-            if (tab != null) PhoneTabs(tab, ::today) { target ->
+            if (tab != null) DestinationTabs(tab, ::today) { target ->
                 focus.clearFocus()
                 if (target == Screen.Chat) inbox() else vm.screen = target
             }

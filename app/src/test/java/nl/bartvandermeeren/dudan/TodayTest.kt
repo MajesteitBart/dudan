@@ -55,7 +55,7 @@ class TodayTest {
     }
 
     @Test fun compactWindowsReserveRoomForBothPanes() {
-        assertEquals(306, sidebarWidth(875))
+        assertEquals(320, sidebarWidth(875))
         for (width in 600..1100) {
             val sidebar = sidebarWidth(width)
             assertTrue(sidebar in 264..320)

@@ -292,7 +292,6 @@ private fun ResponsePanel(
                             )
                             Role.Assistant -> AssistantMessageItem(
                                 message = message,
-                                isLast = index == conversation.messages.lastIndex,
                                 formReply = conversation.messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
                                 canRetry = message.id == retryId,
                                 assistantName = settings.assistantName,
@@ -303,7 +302,6 @@ private fun ResponsePanel(
                                 },
                                 onRetry = { state.sessionId?.let(state.engine::retry) },
                                 onApproval = { choice -> state.sessionId?.let { state.engine.resolveApproval(it, choice) } },
-                                showDisclaimer = false,
                             )
                         }
                     }

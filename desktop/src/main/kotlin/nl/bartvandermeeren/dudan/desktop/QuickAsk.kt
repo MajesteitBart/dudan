@@ -264,14 +264,12 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit) {
                         )
                         Role.Assistant -> AssistantMessageItem(
                             message = message,
-                            isLast = message.id == last?.id,
                             canRetry = message.id == conversation.retryId,
                             assistantName = settings.assistantName,
                             speaking = speakingId == message.id,
                             onSpeak = { vm.toggleSpeak(message.id, message.text, quick = true) },
                             onRetry = { vm.engine.retry(quick.sessionId) },
                             onApproval = { vm.engine.resolveApproval(quick.sessionId, it) },
-                            showDisclaimer = false,
                             attachments = { OutboundAttachments(vm.api, quick.sessionId, message.attachments, saves) },
                         )
                     }

@@ -537,7 +537,6 @@ private fun MessageList(
                             }
                             AssistantMessageItem(
                                 message = message,
-                                isLast = index == messages.lastIndex,
                                 formReply = messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
                                 canRetry = message.id == retryId,
                                 assistantName = settings.assistantName,

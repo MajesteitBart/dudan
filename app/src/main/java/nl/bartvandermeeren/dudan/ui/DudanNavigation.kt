@@ -31,7 +31,8 @@ import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
 // The sidebar is the only column beside the chat, including on an unfolded phone.
-internal fun sidebarWidth(width: Int): Int = (width * .35f).toInt().coerceIn(264, 320)
+// Six 48 dp targets plus padding need 320 dp. Keep at least 335 dp for the detail pane and 1 dp for its divider.
+internal fun sidebarWidth(width: Int): Int = (width - 336).coerceIn(264, 320)
 
 internal val Screen.usesChatList: Boolean get() = when (this) {
     Screen.Chat, Screen.Live -> true
@@ -73,15 +74,17 @@ internal fun phoneDestination(screen: Screen, inbox: Boolean): Destination? =
     Destination.entries.firstOrNull { it.screen == screen && (it != Destination.Chats || inbox) }
 
 @Composable
-internal fun PhoneTabs(selected: Destination, onNewChat: () -> Unit, navigate: (Screen) -> Unit) {
+internal fun DestinationTabs(selected: Destination?, onNewChat: () -> Unit, navigate: (Screen) -> Unit) {
     val accent = LocalAccent.current
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         BoxWithConstraints(Modifier.weight(1f).clip(CircleShape).background(Palette.Surface).padding(horizontal = 4.dp)) {
             val width = maxWidth / Destination.entries.size
-            val offset by animateDpAsState(width * selected.ordinal, tween(220), label = "Active section")
-            Box(Modifier.offset(x = offset).width(width).height(48.dp).padding(vertical = 4.dp)
-                .background(accent.soft.copy(alpha = .16f), CircleShape))
+            if (selected != null) {
+                val offset by animateDpAsState(width * selected.ordinal, tween(220), label = "Active section")
+                Box(Modifier.offset(x = offset).width(width).height(48.dp).padding(vertical = 4.dp)
+                    .background(accent.soft.copy(alpha = .16f), CircleShape))
+            }
             Row(Modifier.fillMaxWidth().selectableGroup()) {
                 for (dest in Destination.entries) {
                     val label = stringResource(dest.label)
