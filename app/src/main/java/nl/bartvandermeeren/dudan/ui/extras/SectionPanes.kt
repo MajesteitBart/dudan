@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import nl.bartvandermeeren.dudan.ui.LocalChatPanel
 import nl.bartvandermeeren.dudan.ui.Screen
+import nl.bartvandermeeren.dudan.ui.TabRowWidth
 import nl.bartvandermeeren.dudan.ui.chat.SidebarHeader
 import nl.bartvandermeeren.dudan.ui.chat.SidebarTools
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
@@ -49,10 +50,9 @@ internal fun SectionPanes(sidebar: (@Composable () -> Unit)?, detail: @Composabl
                         docked = true,
                         onChats = { panel.navigate(Screen.Chat) },
                         onSearch = if (panel.screen == Screen.Search) null else ({ panel.navigate(Screen.Search) }),
-                        onNewChat = panel.newChat,
                     )
                     Box(Modifier.weight(1f).fillMaxWidth()) { sidebar() }
-                    SidebarTools(panel.screen, panel.navigate)
+                    if (panel.width >= TabRowWidth.dp) SidebarTools(panel.screen, panel.newChat, panel.navigate)
                 }
                 VerticalDivider(color = Palette.Hairline)
             }

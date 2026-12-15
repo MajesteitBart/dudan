@@ -294,7 +294,7 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
                     }
                 }
             }
-            if (tab != null) CompactTabs(tab, ::today) { target ->
+            if (tab != null) DestinationTabs(tab, ::today) { target ->
                 focus.clearFocus()
                 if (target == Screen.Chat) inbox() else vm.screen = target
             }

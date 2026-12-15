@@ -5,7 +5,6 @@ import android.text.format.DateFormat
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Spring
@@ -49,7 +48,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
-import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Schedule
@@ -91,7 +89,6 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -132,6 +129,7 @@ import nl.bartvandermeeren.dudan.data.SnoozeFor
 import nl.bartvandermeeren.dudan.data.WorkState
 import nl.bartvandermeeren.dudan.data.inboxRows
 import nl.bartvandermeeren.dudan.ui.Destination
+import nl.bartvandermeeren.dudan.ui.DestinationTabs
 import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
@@ -151,6 +149,7 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 @Composable
 fun Sidebar(
     docked: Boolean,
+    showTabs: Boolean,
     vm: MainViewModel,
     onActivity: () -> Unit,
     sessions: SessionsState,
@@ -272,7 +271,7 @@ fun Sidebar(
         }
         Column(modifier.fillMaxHeight().background(Palette.Background)) {
             SidebarHeader(docked, onChats = { filter = null; folder = null; onChats() },
-                onSearch = onSearch, onNewChat = onNewChat, filterMenu = filterMenu)
+                onSearch = onSearch, filterMenu = filterMenu)
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 // In short windows keep everything reachable in one list, even with the keyboard up.
                 val pinFolders = maxHeight >= 240.dp && filter == null
@@ -345,7 +344,7 @@ fun Sidebar(
                     }
                 }
             }
-            if (docked) SidebarTools(vm.screen, navigate)
+            if (showTabs) SidebarTools(vm.screen, onNewChat, navigate)
         }
     }
 }
@@ -389,7 +388,6 @@ internal fun SidebarHeader(
     docked: Boolean,
     onChats: () -> Unit,
     onSearch: (() -> Unit)?,
-    onNewChat: () -> Unit,
     filterMenu: (@Composable () -> Unit)? = null,
 ) {
     Row(
@@ -412,38 +410,19 @@ internal fun SidebarHeader(
                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
                 color = Palette.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (onSearch != null) ToolButton(Icons.Rounded.Search, stringResource(R.string.search_chats), onClick = onSearch)
-        if (docked) ToolButton(Icons.Outlined.Edit, stringResource(R.string.new_chat), onClick = onNewChat)
-        else filterMenu?.invoke()
-    }
-}
-
-@Composable
-internal fun SidebarTools(screen: Screen, navigate: (Screen) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        for (dest in Destination.entries) {
-            if (dest == Destination.Chats) continue
-            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                ToolButton(dest.icon, stringResource(dest.label), active = dest.matches(screen)) { navigate(dest.screen) }
+        if (onSearch != null) {
+            val search = stringResource(R.string.search_chats)
+            LongPressLabel(search) {
+                PlainIconButton(Icons.Rounded.Search, search, onClick = onSearch, iconSize = 22.dp, tint = Palette.Icon)
             }
         }
+        if (!docked) filterMenu?.invoke()
     }
 }
 
 @Composable
-private fun ToolButton(icon: ImageVector, label: String, active: Boolean? = null, onClick: () -> Unit) {
-    LongPressLabel(label) {
-        PlainIconButton(icon, label, onClick = onClick, iconSize = 22.dp,
-            modifier = Modifier.semantics { if (active != null) selected = active },
-            tint = animateColorAsState(when (active) {
-                true -> LocalAccent.current.soft
-                false -> Palette.TextSecondary
-                null -> Palette.Icon
-            }, tween(160), label = "Navigation icon").value)
-    }
+internal fun SidebarTools(screen: Screen, onNewChat: () -> Unit, navigate: (Screen) -> Unit) {
+    DestinationTabs(Destination.entries.firstOrNull { it.matches(screen) }, onNewChat, navigate)
 }
 
 /** Icon-only buttons say what they are on a long press. */

@@ -92,7 +92,7 @@ internal fun compactDestination(screen: Screen, inbox: Boolean): Destination? =
     Destination.entries.firstOrNull { it.matches(screen) && (it != Destination.Chats || inbox) }
 
 @Composable
-internal fun CompactTabs(selected: Destination, onNewChat: () -> Unit, navigate: (Screen) -> Unit) {
+internal fun DestinationTabs(selected: Destination?, onNewChat: () -> Unit, navigate: (Screen) -> Unit) {
     val accent = LocalAccent.current
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
@@ -101,11 +101,13 @@ internal fun CompactTabs(selected: Destination, onNewChat: () -> Unit, navigate:
     ) {
         BoxWithConstraints(Modifier.weight(1f).clip(CircleShape).background(Palette.Surface).padding(horizontal = 4.dp)) {
             val width = maxWidth / Destination.entries.size
-            val offset by animateDpAsState(width * selected.ordinal, tween(220), label = "Active section")
-            Box(
-                Modifier.offset(x = offset).width(width).height(48.dp).padding(vertical = 4.dp)
-                    .background(accent.soft.copy(alpha = .16f), CircleShape),
-            )
+            if (selected != null) {
+                val offset by animateDpAsState(width * selected.ordinal, tween(220), label = "Active section")
+                Box(
+                    Modifier.offset(x = offset).width(width).height(48.dp).padding(vertical = 4.dp)
+                        .background(accent.soft.copy(alpha = .16f), CircleShape),
+                )
+            }
             Row(Modifier.fillMaxWidth().selectableGroup()) {
                 for (dest in Destination.entries) {
                     val label = stringResource(dest.label)

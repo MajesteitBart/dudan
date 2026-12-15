@@ -1,7 +1,6 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -39,7 +38,6 @@ import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
-import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Inbox
@@ -122,6 +120,7 @@ import nl.bartvandermeeren.dudan.desktop.chatPreview
 import nl.bartvandermeeren.dudan.desktop.chatTitle
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.Destination
+import nl.bartvandermeeren.dudan.ui.DestinationTabs
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
@@ -171,7 +170,6 @@ fun Sidebar(
                 onChats()
             },
             onSearch = onSearch,
-            onNewChat = onNewChat,
             filterMenu = {
                 if (docked) {
                     val label = stringResource(Res.string.desktop_refresh)
@@ -290,7 +288,7 @@ fun Sidebar(
                 }
             }
         }
-        if (docked) SidebarTools(vm.screen, navigate)
+        if (docked) SidebarTools(vm.screen, onNewChat, navigate)
     }
 }
 
@@ -318,7 +316,6 @@ internal fun SidebarHeader(
     docked: Boolean,
     onChats: () -> Unit,
     onSearch: (() -> Unit)?,
-    onNewChat: () -> Unit,
     filterMenu: (@Composable () -> Unit)? = null,
 ) {
     val chromeEnd = if (docked) 0.dp else LocalWindowChrome.current.controlsWidth
@@ -353,47 +350,19 @@ internal fun SidebarHeader(
                 )
             }
         }
-        if (onSearch != null) ToolButton(Icons.Rounded.Search, stringResource(Res.string.search_chats), onClick = onSearch)
-        if (docked) ToolButton(Icons.Outlined.Edit, stringResource(Res.string.new_chat), onClick = onNewChat)
-        else filterMenu?.invoke()
-    }
-}
-
-@Composable
-internal fun SidebarTools(screen: Screen, navigate: (Screen) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        for (dest in Destination.entries) {
-            if (dest == Destination.Chats) continue
-            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                ToolButton(dest.icon, stringResource(dest.label), active = dest.matches(screen)) { navigate(dest.screen) }
+        if (onSearch != null) {
+            val search = stringResource(Res.string.search_chats)
+            HoverLabel(search) {
+                PlainIconButton(Icons.Rounded.Search, search, onClick = onSearch, iconSize = 22.dp, tint = Palette.Icon)
             }
         }
+        if (!docked) filterMenu?.invoke()
     }
 }
 
 @Composable
-private fun ToolButton(icon: ImageVector, label: String, active: Boolean? = null, onClick: () -> Unit) {
-    HoverLabel(label) {
-        PlainIconButton(
-            icon,
-            label,
-            onClick = onClick,
-            iconSize = 22.dp,
-            modifier = Modifier.semantics { if (active != null) selected = active },
-            tint = animateColorAsState(
-                when (active) {
-                    true -> LocalAccent.current.soft
-                    false -> Palette.TextSecondary
-                    null -> Palette.Icon
-                },
-                tween(160),
-                label = "Navigation icon",
-            ).value,
-        )
-    }
+internal fun SidebarTools(screen: Screen, onNewChat: () -> Unit, navigate: (Screen) -> Unit) {
+    DestinationTabs(Destination.entries.firstOrNull { it.matches(screen) }, onNewChat, navigate)
 }
 
 /** Icon-only buttons say what they are when the pointer rests on them. */

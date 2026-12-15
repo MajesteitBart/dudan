@@ -5,7 +5,6 @@
     <string name="greeting_anonymous">Ik ben er klaar voor</string>
     <string name="greeting_subtitle">Waar gaan we aan werken?</string>
     <string name="composer_hint">Vraag het %1$s</string>
-    <string name="disclaimer">%1$s is een AI-agent en kan fouten maken.</string>
     <string name="new_chat">Nieuw gesprek</string>
     <string name="search_chats">Zoeken in gesprekken</string>
     <string name="search_hint">Zoek in je gesprekken</string>

@@ -220,7 +220,6 @@ private fun MessageImage(ref: ImageRef, index: Int, count: Int, onPhoto: ((Image
 @Composable
 fun AssistantMessageItem(
     message: UiMessage,
-    isLast: Boolean,
     canRetry: Boolean,
     assistantName: String,
     speaking: Boolean,
@@ -228,7 +227,6 @@ fun AssistantMessageItem(
     onRetry: () -> Unit,
     onApproval: (String) -> Unit,
     modifier: Modifier = Modifier,
-    showDisclaimer: Boolean = true,
     onModel: (() -> Unit)? = null,
     chatTitle: String? = null,
     onTask: (() -> Unit)? = null,
@@ -288,14 +286,6 @@ fun AssistantMessageItem(
         }
         if (message.state == MessageState.Done && message.text.isNotBlank()) {
             ActionRow(message.text, speaking, onSpeak)
-            if (isLast && showDisclaimer) {
-                Text(
-                    stringResource(Res.string.disclaimer, assistantName),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Palette.TextTertiary,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-            }
         }
     }
 }

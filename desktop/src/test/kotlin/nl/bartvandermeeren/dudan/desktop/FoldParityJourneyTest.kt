@@ -6,7 +6,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -123,6 +126,17 @@ class FoldParityJourneyTest {
             onAllNodesWithText("Autumn school break").onFirst().performClick()
             waitForText("Shall I put it in your calendar?", timeout = 15_000)
             shot("fold-04-chat-light")
+
+            // The header logo also says Chats. Exercise the tab in both sidebar layouts.
+            val chats = hasContentDescription("Chats") and isSelectable()
+            onNode(chats).assertIsSelected()
+            onNodeWithContentDescription("Settings").performClick()
+            onNodeWithContentDescription("Settings").assertIsSelected()
+            onNode(chats).performClick()
+            waitForText("Shall I put it in your calendar?")
+            onNode(chats).assertIsSelected()
+            onNodeWithContentDescription("Read aloud").assertExists()
+            onNode(hasText("can make mistakes", substring = true)).assertDoesNotExist()
 
             onNodeWithContentDescription("Add").performClick()
             waitForText("Images")
@@ -278,7 +292,7 @@ class FoldParityJourneyTest {
             }
             waitUntil(timeoutMillis = 10_000) { vm.sessions.value.loadedOnce }
             waitForText(", Alex")
-            // Open compact chat list -> shows CompactTabs bottom bar.
+            // Open compact chat list -> shows the bottom tabs.
             onNodeWithContentDescription("Chats").performClick()
             waitForText("Autumn school break")
             onNodeWithContentDescription("Tasks").assertExists()
