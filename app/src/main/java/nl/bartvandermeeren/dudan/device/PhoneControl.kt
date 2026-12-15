@@ -33,7 +33,7 @@ class PhoneControl(private val context: Context, private val settings: StateFlow
     sealed interface State {
         data object Off : State
         data class Running(val port: Int) : State
-        data class Failed(val message: String) : State
+        data class Failed(val portsBusy: Boolean) : State
     }
 
     /** How a tool's activity start went. */
@@ -125,51 +125,10 @@ class PhoneControl(private val context: Context, private val settings: StateFlow
         NotificationManagerCompat.from(context).notify(id, notification)
     }
 
-    /**
-     * What to set up on the Hermes host, with this phone's address and token filled in. Hermes reaches the
-     * phone through tools/hermes-phone-bridge, which keeps the tools registered while the phone is away.
-     */
-    fun setup(harness: Harness, address: String?, token: String): String = when (harness) {
-        Harness.Booper -> """
-            |# Set this variable in the Booper service environment:
-            |# DUDAN_PHONE_AUTHORIZATION=Bearer $token
-            |
-            |# Merge into booper.yaml and restart Booper:
-            |mcp:
-            |  servers:
-            |    phone:
-            |      url: http://${address ?: "<this phone's Tailscale IP>"}:$PORT/mcp
-            |      headersEnv: { Authorization: DUDAN_PHONE_AUTHORIZATION }
-            |      tools: ["*"]
-        """.trimMargin()
-        Harness.Hermes -> hermesSetup(address, token)
-    }
-
-    private fun hermesSetup(address: String?, token: String): String = """
-        |# dudan phone control, on the Hermes host.
-        |# 1. Copy tools/hermes-phone-bridge/dudan_phone_bridge.py from the dudan repo to ~/.hermes/
-        |
-        |# 2. Give Hermes its MCP client, if it doesn't have it yet:
-        |hermes pm install --extra mcp
-        |
-        |# 3. Add to ~/.hermes/.env:
-        |DUDAN_PHONE_TOKEN=$token
-        |
-        |# 4. Add to ~/.hermes/config.yaml (merge into an existing mcp_servers: block):
-        |mcp_servers:
-        |  phone:
-        |    command: python3
-        |    args: ["${'$'}{userHome}/.hermes/dudan_phone_bridge.py"]
-        |    env:
-        |      DUDAN_PHONE_URL: http://${address ?: "<this phone's Tailscale IP>"}:$PORT/mcp
-        |      DUDAN_PHONE_TOKEN: ${'$'}{DUDAN_PHONE_TOKEN}
-        |
-        |# 5. Restart the gateway and check: hermes gateway restart && hermes mcp test phone
-    """.trimMargin()
-
     companion object {
         /** Next to Hermes' own 8642. */
         const val PORT = 8643
+        const val ALTERNATE_PORT = 8644
         private const val ACTIONS_CHANNEL = "phone_actions"
         private const val NOTIFY_ID_BASE = 0x5000_0000
 
@@ -183,3 +142,40 @@ class PhoneControl(private val context: Context, private val settings: StateFlow
         fun openedSomething(tools: List<String>): Boolean = tools.any(OPENING_TOOL::containsMatchIn)
     }
 }
+
+internal fun PhoneControl.State.Running.setup(harness: Harness, address: String, token: String): String = when (harness) {
+    Harness.Booper -> """
+        |# Set this variable in the Booper service environment:
+        |# DUDAN_PHONE_AUTHORIZATION=Bearer $token
+        |
+        |# In booper.yaml, update only phone.url if phone is already configured.
+        |# For a first setup use this section, then restart Booper.
+        |phone:
+        |  url: http://$address:$port/mcp
+        |  authorizationEnv: DUDAN_PHONE_AUTHORIZATION
+        |  tools: ["*"]
+    """.trimMargin()
+    Harness.Hermes -> hermesSetup(address, token)
+}
+
+private fun PhoneControl.State.Running.hermesSetup(address: String, token: String): String = """
+    |# dudan phone control, on the Hermes host.
+    |# 1. Copy tools/hermes-phone-bridge/dudan_phone_bridge.py from the dudan repo to ~/.hermes/
+    |
+    |# 2. Give Hermes its MCP client, if it doesn't have it yet:
+    |hermes pm install --extra mcp
+    |
+    |# 3. Add to ~/.hermes/.env:
+    |DUDAN_PHONE_TOKEN=$token
+    |
+    |# 4. Add to ~/.hermes/config.yaml (merge into an existing mcp_servers: block):
+    |mcp_servers:
+    |  phone:
+    |    command: python3
+    |    args: ["${'$'}{userHome}/.hermes/dudan_phone_bridge.py"]
+    |    env:
+    |      DUDAN_PHONE_URL: http://$address:$port/mcp
+    |      DUDAN_PHONE_TOKEN: ${'$'}{DUDAN_PHONE_TOKEN}
+    |
+    |# 5. Restart the gateway and check: hermes gateway restart && hermes mcp test phone
+""".trimMargin()

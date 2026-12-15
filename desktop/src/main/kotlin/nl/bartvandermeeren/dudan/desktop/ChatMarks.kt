@@ -1,10 +1,17 @@
 package nl.bartvandermeeren.dudan.desktop
 
+import nl.bartvandermeeren.dudan.data.Placement
+import nl.bartvandermeeren.dudan.data.PlacementJournal
+import nl.bartvandermeeren.dudan.data.PlacementRequest
+import nl.bartvandermeeren.dudan.data.PlacementSnapshot
+import nl.bartvandermeeren.dudan.data.PlacementSync
+import nl.bartvandermeeren.dudan.data.SessionSummary
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,22 +30,34 @@ data class ChatMark(
     val unread: Boolean = false,
     /** The chat's last activity when it was settled; anything newer brings it back. */
     val settled: Double? = null,
+    val settledCount: Int? = null,
+    /** Android settles against a message count, never against a desktop timestamp. */
+    val remoteSettled: Boolean = false,
     /** When the snooze ends, in epoch milliseconds. */
     val snoozedUntil: Long? = null,
+    val saved: Boolean = false,
+    val muted: Boolean = false,
+    val changed: Long = 0L,
+    val title: String = "",
 ) {
-    val isEmpty: Boolean get() = this == ChatMark()
+    val isEmpty: Boolean
+        get() = seen == null && !unread && settled == null && settledCount == null &&
+            !remoteSettled && snoozedUntil == null && !saved && !muted
 }
 
 /** One server's marks. Chats active after [baseline] that were never on screen count as unread. */
 @Serializable
-data class ServerMarks(val baseline: Double? = null, val chats: Map<String, ChatMark> = emptyMap()) {
+data class ServerMarks(
+    val baseline: Double? = null,
+    val chats: Map<String, ChatMark> = emptyMap(),
+    val journal: PlacementJournal = PlacementJournal(),
+) {
     fun of(id: String): ChatMark = chats[id] ?: ChatMark()
 }
 
 /**
- * The chat list's own state per chat: seen, unread, settled and snoozed, kept per server in chats.json
- * beside settings.json. It stays on this PC, as T3 Code's sidebar state stays on its machine; Hermes
- * has no field for it, and the phone doesn't show it.
+ * Read state stays local. Placement edits and their durable outbox are one atomic snapshot
+ * per credential. A late reply cannot touch another account.
  */
 class ChatMarks(private val dir: File, private val scope: CoroutineScope) {
     @Serializable
@@ -47,16 +66,26 @@ class ChatMarks(private val dir: File, private val scope: CoroutineScope) {
     private val file = File(dir, "chats.json")
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
     private val lock = Mutex()
+    private var pendingWrite: Job? = null
+
+    /** Wait for the last snapshot before closing this profile. */
+    suspend fun flush() {
+        pendingWrite?.join()
+    }
+
     // Changed on the Swing thread, written on an IO thread.
     @Volatile private var stored: Stored = runCatching { json.decodeFromString<Stored>(file.readText()) }.getOrElse { Stored() }
     private var server = ""
+    private var paired = false
+    val sync = PlacementSync()
 
     private val _current = MutableStateFlow(ServerMarks())
     /** The marks of the server set with [use]. */
     val current: StateFlow<ServerMarks> = _current.asStateFlow()
 
     /** Switches to [serverUrl]'s marks. */
-    fun use(serverUrl: String) {
+    fun use(serverUrl: String, pairedRelay: Boolean = false) {
+        paired = pairedRelay
         server = serverUrl
         _current.value = stored.servers[serverUrl] ?: ServerMarks()
     }
@@ -74,15 +103,76 @@ class ChatMarks(private val dir: File, private val scope: CoroutineScope) {
         update(id) { it.copy(seen = upTo, unread = false) }
     }
 
-    fun markUnread(id: String) = update(id) { it.copy(unread = true) }
+    fun markUnread(id: String, title: String = "") = update(id, title) {
+        it.copy(unread = true, changed = System.currentTimeMillis())
+    }
 
-    fun settle(id: String, lastActive: Double?) = update(id) { it.copy(settled = lastActive ?: 0.0, snoozedUntil = null) }
+    fun toggleSaved(id: String, title: String = "") = update(id, title) {
+        it.copy(saved = !it.saved, changed = System.currentTimeMillis())
+    }
 
-    fun unsettle(id: String) = update(id) { it.copy(settled = null) }
+    fun toggleMuted(id: String, title: String = "") = update(id, title) {
+        it.copy(muted = !it.muted, changed = System.currentTimeMillis())
+    }
 
-    fun snooze(id: String, untilMs: Long) = update(id) { it.copy(snoozedUntil = untilMs, settled = null) }
+    fun settle(id: String, lastActive: Double?, messageCount: Int? = null) =
+        move(id, Placement(messageCount = messageCount), lastActive)
 
-    fun unsnooze(id: String) = update(id) { it.copy(snoozedUntil = null) }
+    fun unsettle(id: String) = move(id, null)
+    fun snooze(id: String, untilMs: Long) = move(id, Placement(wakeAt = untilMs))
+    fun unsnooze(id: String) = move(id, null)
+
+    private fun ChatMark.placed(value: Placement?, lastActive: Double? = null) = copy(
+        settled = if (value != null && value.wakeAt == null && !paired) lastActive ?: 0.0 else null,
+        remoteSettled = paired && value != null && value.wakeAt == null,
+        settledCount = value?.messageCount,
+        snoozedUntil = value?.wakeAt,
+    )
+
+    private fun move(id: String, value: Placement?, lastActive: Double? = null) {
+        change { marks ->
+            val next = marks.of(id).placed(value, lastActive)
+            marks.copy(
+                chats = if (next.isEmpty) marks.chats - id else marks.chats + (id to next),
+                journal = if (paired) marks.journal.edit(id, value) else marks.journal,
+            )
+        }
+        if (paired) sync.refresh()
+    }
+
+    suspend fun exchange(account: String, send: suspend (PlacementRequest) -> PlacementSnapshot) {
+        if (!paired || server != account) return
+        val journal = current.value.journal.prepare()
+        if (journal != current.value.journal) {
+            change { it.copy(journal = journal) }
+            flush()
+            if (server != account) return
+        }
+        val sent = journal.request()
+        val snapshot = send(sent)
+        if (!snapshot.ready || server != account || !paired) return
+        val now = System.currentTimeMillis()
+        change { marks ->
+            val chats = marks.chats.toMutableMap()
+            val merged = marks.journal.merge(sent, snapshot) { id, value ->
+                val old = marks.of(id)
+                val next = old.placed(value?.live(now))
+                if (next.isEmpty) chats.remove(id) else chats[id] = next
+            }
+            if (merged.pending.isNotEmpty() && merged != marks.journal) sync.refresh()
+            marks.copy(chats = chats, journal = merged)
+        }
+    }
+
+    fun newActivity(sessions: List<SessionSummary>) {
+        if (!paired) return
+        sessions.filterNot { it.local }.forEach { chat ->
+            val mark = current.value.of(chat.id)
+            if (mark.remoteSettled && mark.settledCount != null && chat.messageCount > mark.settledCount) {
+                unsettle(chat.id)
+            }
+        }
+    }
 
     /** Brings back chats whose snooze ran out by [nowMs], as unread, so they stand out in the list. */
     fun wake(nowMs: Long) {
@@ -93,8 +183,10 @@ class ChatMarks(private val dir: File, private val scope: CoroutineScope) {
 
     fun forget(id: String) = change { it.copy(chats = it.chats - id) }
 
-    private fun update(id: String, transform: (ChatMark) -> ChatMark) = change { marks ->
-        val next = transform(marks.of(id))
+    private fun update(id: String, title: String = "", transform: (ChatMark) -> ChatMark) = change { marks ->
+        val old = marks.of(id)
+        val raw = transform(old)
+        val next = if (raw.isEmpty) ChatMark() else raw.copy(title = title.ifBlank { old.title }.take(100))
         marks.copy(chats = if (next.isEmpty) marks.chats - id else marks.chats + (id to next))
     }
 
@@ -105,14 +197,16 @@ class ChatMarks(private val dir: File, private val scope: CoroutineScope) {
         _current.value = next
         stored = stored.copy(servers = stored.servers + (server to next))
         val snapshot = stored
-        scope.launch(Dispatchers.IO) {
+        pendingWrite = scope.launch(Dispatchers.IO) {
             lock.withLock {
                 // The newest state wins: a write queued behind this one carries a later snapshot.
                 if (snapshot !== stored) return@withLock
-                dir.mkdirs()
-                val temp = File(dir, "chats.json.tmp")
-                temp.writeText(json.encodeToString(Stored.serializer(), snapshot))
-                Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                runCatching {
+                    dir.mkdirs()
+                    val temp = File(dir, "chats.json.tmp")
+                    temp.writeText(json.encodeToString(Stored.serializer(), snapshot))
+                    Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
             }
         }
     }

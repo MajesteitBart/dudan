@@ -78,7 +78,8 @@ data class AppSettings(
     /** Solid panels instead of frosted glass (see LocalReduceTransparency). */
     val reduceTransparency: Boolean = false,
     /** The name of the accent color (ui.theme.Accent). */
-    val accent: String = "Moon",
+    val accent: String = "Blue",
+    val themeMode: String = "dark",
     /** The name of the background (ui.theme.Sky). */
     val sky: String = "Dusk",
     val speechLanguage: String = "",
@@ -101,17 +102,24 @@ data class AppSettings(
     val uploadUrl: String = "",
     val harness: Harness = Harness.Default,
     val otherConnections: Map<Harness, HarnessConnection> = emptyMap(),
+    val privateNotifications: Boolean = true,
 ) {
     fun connectionFor(selected: Harness): HarnessConnection {
         if (selected == harness) return HarnessConnection(serverUrl.ifBlank { selected.defaultUrl }, apiKey, assistantName)
         return otherConnections[selected] ?: HarnessConnection(selected.defaultUrl, "", selected.defaultAssistantName)
     }
 
+    val pairedRelay: Boolean get() = apiKey.startsWith("dudan1.") && serverUrl.startsWith("https://", true)
+
     val isConfigured: Boolean get() = serverUrl.isNotBlank() && apiKey.isNotBlank()
     val server: HermesApi.ServerConfig get() = HermesApi.ServerConfig(serverUrl, apiKey)
 
-    /** Uploads take the active connection’s API key. */
-    val uploads: UploadClient.Config get() = UploadClient.Config(UploadClient.baseUrlFor(serverUrl, uploadUrl, harness), apiKey)
+    /** A paired device always uploads to its chat origin, even with a legacy override saved. */
+    val uploads: UploadClient.Config get() = UploadClient.Config(
+        if (apiKey.startsWith("dudan1.")) HermesApi.normalizeBaseUrl(serverUrl)
+        else UploadClient.baseUrlFor(serverUrl, uploadUrl, harness),
+        apiKey,
+    )
 
     fun modelFor(profile: ModelProfile): ModelChoice = when (profile) {
         ModelProfile.Chats -> model

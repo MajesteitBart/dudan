@@ -1,5 +1,14 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,7 +21,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -20,29 +28,37 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Alarm
+import androidx.compose.material.icons.outlined.Bookmark
+import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FilterList
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Inbox
+import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.MarkChatRead
 import androidx.compose.material.icons.outlined.MarkChatUnread
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Snooze
 import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -58,6 +74,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -65,293 +82,324 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import nl.bartvandermeeren.dudan.data.AppSettings
-import nl.bartvandermeeren.dudan.data.AttachmentNotes
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.desktop.ChatGroup
 import nl.bartvandermeeren.dudan.desktop.ChatRow
 import nl.bartvandermeeren.dudan.desktop.ChatTimes
 import nl.bartvandermeeren.dudan.desktop.SnoozeOption
 import nl.bartvandermeeren.dudan.desktop.ThreadSort
+import nl.bartvandermeeren.dudan.desktop.WorkState
+import nl.bartvandermeeren.dudan.desktop.chatPreview
+import nl.bartvandermeeren.dudan.desktop.chatTitle
 import nl.bartvandermeeren.dudan.desktop.res.*
+import nl.bartvandermeeren.dudan.ui.Destination
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
-import nl.bartvandermeeren.dudan.ui.components.Avatar
-import nl.bartvandermeeren.dudan.ui.components.DudanIcons
-import nl.bartvandermeeren.dudan.ui.components.GlassDefaults
+import nl.bartvandermeeren.dudan.ui.components.DudanMark
 import nl.bartvandermeeren.dudan.ui.components.GlassDialog
 import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
 import nl.bartvandermeeren.dudan.ui.components.GlassMenuItem
+import nl.bartvandermeeren.dudan.ui.components.LocalWindowChrome
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
-import nl.bartvandermeeren.dudan.ui.components.glass
-import nl.bartvandermeeren.dudan.ui.components.outlined
+import nl.bartvandermeeren.dudan.ui.components.ThreadLinks
+import nl.bartvandermeeren.dudan.ui.components.copyToClipboard
 import nl.bartvandermeeren.dudan.ui.components.pane
+import nl.bartvandermeeren.dudan.ui.components.windowDragRegion
+import nl.bartvandermeeren.dudan.ui.extras.MarkIcons
+import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.LocalHarness
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import org.jetbrains.compose.resources.stringResource
 
-/**
- * The chat list beside the chat, after T3 Code's sidebar: search, sort and a new chat on top, the open
- * chats under them, and Working, Snoozed and Settled folded along the bottom. A chat's menu (right
- * click) pins, snoozes, settles, renames and deletes it.
- */
+/** The Fold sidebar: active threads, pinned Snoozed & Settled folders, and bottom section tools. */
 @Composable
-fun Sidebar(vm: MainViewModel, settings: AppSettings, onClose: () -> Unit, modifier: Modifier = Modifier) {
+fun Sidebar(
+    docked: Boolean,
+    vm: MainViewModel,
+    onChats: () -> Unit,
+    onActivity: () -> Unit,
+    onSearch: () -> Unit,
+    navigate: (Screen) -> Unit,
+    onOpenSession: (String) -> Unit,
+    onNewChat: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val sessions by vm.sessions.collectAsState()
-    val groups by vm.chatGroups.collectAsState()
+    val groups by vm.allChats.collectAsState()
     val currentId by vm.currentId.collectAsState()
-    val query by vm.searchQuery.collectAsState()
-    val prefs by vm.prefs.collectAsState()
     val now by vm.now.collectAsState()
-    // A search looks through every group, folded or not.
-    val collapsed = if (query.isBlank()) vm.collapsedGroups else emptySet()
+    val filter = vm.chatFilter
+    val shown = vm.visibleGroups("")
+    val accent = LocalAccent.current.soft
 
-    Column(
-        modifier
-            .fillMaxHeight()
-            // A glass card on the sky beside the chat, like the panels in Superhuman's hero.
-            .padding(start = 10.dp, top = 8.dp, bottom = 10.dp)
-            .glass(GlassDefaults.CardShape),
-    ) {
-        Row(
-            // The buttons share the sort button's size and right edge, so the two rows line up.
-            Modifier.fillMaxWidth().height(60.dp).padding(start = 22.dp, end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                Text(settings.assistantName, style = MaterialTheme.typography.titleLarge, color = Palette.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                if (sessions.loading) {
-                    Spacer(Modifier.width(10.dp))
-                    CircularProgressIndicator(strokeWidth = 2.dp, color = Palette.TextSecondary, modifier = Modifier.size(14.dp))
-                }
-            }
-            HoverLabel(stringResource(Res.string.new_chat)) {
-                PlainIconButton(DudanIcons.NewChat, stringResource(Res.string.new_chat), onClick = { vm.newChat() }, size = 38.dp, iconSize = 20.dp)
-            }
-            HoverLabel(stringResource(Res.string.action_close_sidebar)) {
-                PlainIconButton(DudanIcons.SidePanel, stringResource(Res.string.action_close_sidebar), onClick = onClose, size = 38.dp, iconSize = 20.dp)
-            }
-        }
-        Row(
-            Modifier.fillMaxWidth().padding(start = 14.dp, end = 8.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            SearchField(
-                query = query,
-                onChange = { vm.searchQuery.value = it },
-                focus = vm.focusSearch,
-                onFocused = { vm.focusSearch = false },
-                onSubmit = { groups.visible(collapsed).firstOrNull()?.let { vm.openSession(it.session.id) } },
-                modifier = Modifier.weight(1f),
-            )
-            SortButton(prefs.threadSort) { sort -> vm.update { setThreadSort(sort) } }
-        }
-
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val bottomMax = maxHeight * 0.55f
-            Column(Modifier.fillMaxSize()) {
-                LazyColumn(
-                    // The top fade stays within the top padding, so a selected first row is never faded at rest.
-                    Modifier.weight(1f).fillMaxWidth().fadeEdges(top = 8.dp, bottom = 12.dp),
-                    contentPadding = PaddingValues(top = 6.dp, bottom = 8.dp),
-                ) {
-                    val empty = groups.open.isEmpty() && groups.working.isEmpty() && groups.snoozed.isEmpty() && groups.settled.isEmpty()
-                    if (empty && sessions.loadedOnce && !sessions.loading) {
-                        item {
-                            Text(
-                                when {
-                                    query.isNotBlank() -> stringResource(Res.string.desktop_no_matches)
-                                    else -> sessions.error ?: stringResource(Res.string.no_chats)
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Palette.TextTertiary,
-                                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
-                            )
+    Column(modifier.fillMaxHeight().background(Palette.Background)) {
+        SidebarHeader(
+            docked = docked,
+            onChats = {
+                vm.chatFilter = null
+                vm.expandedFolder = null
+                onChats()
+            },
+            onSearch = onSearch,
+            onNewChat = onNewChat,
+            filterMenu = {
+                if (docked) {
+                    val label = stringResource(Res.string.desktop_refresh)
+                    HoverLabel(label) {
+                        Box(
+                            Modifier.size(44.dp).clip(CircleShape)
+                                .clickable(enabled = !sessions.loading, role = Role.Button, onClick = vm::refreshChats)
+                                .semantics { contentDescription = label },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (sessions.loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = accent)
+                            else Icon(Icons.Rounded.Refresh, null, tint = Palette.Icon, modifier = Modifier.size(21.dp))
                         }
                     }
-                    chatRows(vm, groups.open, currentId, now)
+                } else if (sessions.loading) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
                 }
-                // Docked along the bottom, as in T3 Code; they scroll on their own once they fill half the list.
-                if (groups.working.isNotEmpty() || groups.snoozed.isNotEmpty() || groups.settled.isNotEmpty()) {
-                    // A hairline keeps the open chats, which scroll under it, apart from the groups.
-                    Box(Modifier.fillMaxWidth().padding(horizontal = 22.dp).height(1.dp).background(Palette.Hairline))
+                FilterButton(vm, onActivity = onActivity)
+            },
+        )
+        if (sessions.error != null) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    stringResource(Res.string.desktop_list_unavailable),
+                    Modifier.weight(1f),
+                    color = Palette.Danger,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                TextButton(onClick = vm::refreshSessions, enabled = !sessions.loading) {
+                    Text(stringResource(Res.string.action_retry))
+                }
+            }
+        }
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val pinned = filter == null && maxHeight >= 240.dp
+            val folderLimit = minOf(maxHeight * .48f, (maxHeight - 184.dp).coerceAtLeast(0.dp))
+            val mainRows = if (pinned) groups.active else groups.visible(shown)
+            val list = rememberLazyListState()
+            LaunchedEffect(filter) { list.scrollToItem(0) }
+            LaunchedEffect(currentId) {
+                val index = mainRows.indexOfFirst { it.session.id == currentId }
+                if (index >= 0 && list.layoutInfo.visibleItemsInfo.none { it.key == currentId }) {
+                    list.scrollToItem(index)
+                }
+            }
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f)) {
                     LazyColumn(
-                        Modifier.fillMaxWidth().heightIn(max = bottomMax).fadeEdges(top = 6.dp, bottom = 6.dp),
-                        contentPadding = PaddingValues(top = 4.dp, bottom = 4.dp),
+                        state = list,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
                     ) {
-                        listOf(ChatGroup.Working to Res.string.desktop_group_working, ChatGroup.Snoozed to Res.string.desktop_group_snoozed, ChatGroup.Settled to Res.string.desktop_group_settled)
-                            .forEach { (group, label) ->
-                                val rows = groups.rows(group)
-                                if (rows.isEmpty()) return@forEach
-                                item(key = "group:$group") {
-                                    GroupHeader(stringResource(label), rows.size, open = group !in collapsed) { vm.toggleGroup(group) }
-                                }
-                                if (group !in collapsed) chatRows(vm, rows, currentId, now)
+                        ChatGroup.entries.forEach { group ->
+                            if (filter != null && filter != group) return@forEach
+                            if (pinned && group != ChatGroup.Active) return@forEach
+                            val rows = groups.rows(group)
+                            if (filter != null) {
+                                item(key = "group:$group") { GroupHeading(group, rows.size) }
+                            } else if (group != ChatGroup.Active) {
+                                item(key = "group:$group") { Folder(vm, group, rows.size) }
                             }
+                            if (group in shown) chatRows(vm, rows, currentId, docked, now, onOpenSession)
+                        }
+                        if (mainRows.isEmpty() && sessions.loadedOnce && !sessions.loading && sessions.error == null) {
+                            item {
+                                Text(
+                                    stringResource(
+                                        when {
+                                            filter != null -> Res.string.inbox_empty_folder
+                                            sessions.items.isEmpty() -> Res.string.no_chats
+                                            else -> Res.string.inbox_empty
+                                        },
+                                    ),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Palette.TextSecondary,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 16.dp),
+                                )
+                            }
+                        }
+                    }
+                    VerticalScrollbar(rememberScrollbarAdapter(list), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                }
+                if (pinned) {
+                    Column(Modifier.padding(horizontal = 12.dp)) {
+                        for (group in listOf(ChatGroup.Snoozed, ChatGroup.Settled)) {
+                            val rows = groups.rows(group)
+                            Folder(vm, group, rows.size)
+                            key(group) {
+                                AnimatedVisibility(
+                                    visible = vm.expandedFolder == group,
+                                    enter = expandVertically(tween(230), expandFrom = Alignment.Top) + fadeIn(tween(180)),
+                                    exit = shrinkVertically(tween(190), shrinkTowards = Alignment.Top) + fadeOut(tween(145)),
+                                ) {
+                                    val folderState = rememberLazyListState()
+                                    LaunchedEffect(currentId) {
+                                        val index = rows.indexOfFirst { it.session.id == currentId }
+                                        if (index >= 0 && folderState.layoutInfo.visibleItemsInfo.none { it.key == currentId }) {
+                                            folderState.scrollToItem(index)
+                                        }
+                                    }
+                                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = folderLimit), state = folderState) {
+                                        if (rows.isEmpty()) item {
+                                            Text(
+                                                stringResource(Res.string.inbox_empty_folder),
+                                                Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = Palette.TextSecondary,
+                                            )
+                                        }
+                                        chatRows(vm, rows, currentId, docked, now, onOpenSession)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+        if (docked) SidebarTools(vm.screen, navigate)
+    }
+}
 
-        // The avatar opens Settings, as it does on the phone's sidebar.
-        Row(
-            Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Spacer(Modifier.weight(1f))
-            val settingsLabel = stringResource(Res.string.settings)
-            HoverLabel(settingsLabel) {
+private fun LazyListScope.chatRows(
+    vm: MainViewModel,
+    rows: List<ChatRow>,
+    currentId: String,
+    docked: Boolean,
+    now: Long,
+    onOpenSession: (String) -> Unit,
+) {
+    items(rows, key = { it.session.id }) { row ->
+        ChatRowItem(
+            vm = vm,
+            row = row,
+            selected = row.session.id == currentId && (!docked || vm.screen == Screen.Chat),
+            now = now,
+            onClick = { onOpenSession(row.session.id) },
+        )
+    }
+}
+
+@Composable
+internal fun SidebarHeader(
+    docked: Boolean,
+    onChats: () -> Unit,
+    onSearch: (() -> Unit)?,
+    onNewChat: () -> Unit,
+    filterMenu: (@Composable () -> Unit)? = null,
+) {
+    val chromeEnd = if (docked) 0.dp else LocalWindowChrome.current.controlsWidth
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 52.dp)
+            .padding(start = if (docked) 10.dp else 20.dp, end = 6.dp + chromeEnd),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val chats = stringResource(Res.string.inbox_title)
+        if (docked) {
+            HoverLabel(chats) {
                 Box(
-                    Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable(role = Role.Button) { vm.screen = Screen.Settings }
-                        .semantics { contentDescription = settingsLabel },
+                    Modifier.size(44.dp).clip(CircleShape)
+                        .clickable(role = Role.Button) { onChats() }
+                        .semantics { contentDescription = chats },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Avatar(settings.userName.ifBlank { "?" }, size = 40.dp, modifier = Modifier.clearAndSetSemantics { })
+                    DudanMark(30.dp)
                 }
             }
-        }
-    }
-}
-
-private fun LazyListScope.chatRows(vm: MainViewModel, rows: List<ChatRow>, currentId: String, now: Long) {
-    items(rows, key = { it.session.id }) { row ->
-        ChatRowItem(vm, row, selected = row.session.id == currentId, now = now)
-    }
-}
-
-@Composable
-private fun SearchField(query: String, onChange: (String) -> Unit, focus: Boolean, onFocused: () -> Unit, onSubmit: () -> Unit, modifier: Modifier = Modifier) {
-    val requester = remember { FocusRequester() }
-    LaunchedEffect(focus) {
-        if (focus) runCatching { requester.requestFocus() }
-        onFocused()
-    }
-    val accent = LocalAccent.current
-    val label = stringResource(Res.string.search_chats)
-    BasicTextField(
-        value = query,
-        onValueChange = onChange,
-        singleLine = true,
-        textStyle = MaterialTheme.typography.bodyMedium.copy(color = Palette.TextPrimary),
-        cursorBrush = SolidColor(accent.soft),
-        modifier = modifier
-            .focusRequester(requester)
-            .semantics { contentDescription = label }
-            .onPreviewKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown && event.key == Key.Enter) {
-                    onSubmit()
-                    true
-                } else {
-                    false
-                }
-            },
-        decorationBox = { field ->
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 38.dp)
-                    .outlined(RoundedCornerShape(14.dp), fill = Palette.Surface, outline = Palette.Hairline)
-                    .padding(start = 10.dp, end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(Icons.Rounded.Search, contentDescription = null, tint = Palette.TextSecondary, modifier = Modifier.size(18.dp))
-                Box(Modifier.weight(1f)) {
-                    if (query.isEmpty()) Text(stringResource(Res.string.desktop_search), style = MaterialTheme.typography.bodyMedium, color = Palette.TextTertiary, maxLines = 1)
-                    field()
-                }
-                if (query.isNotEmpty()) {
-                    PlainIconButton(Icons.Rounded.Close, stringResource(Res.string.cancel), onClick = { onChange("") }, size = 30.dp, iconSize = 16.dp)
-                }
-            }
-        },
-    )
-}
-
-@Composable
-private fun SortButton(selected: ThreadSort, onSelect: (ThreadSort) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    val label = stringResource(Res.string.desktop_sort)
-    Box {
-        HoverLabel(label) { PlainIconButton(Icons.AutoMirrored.Rounded.Sort, label, onClick = { open = true }, size = 38.dp, iconSize = 20.dp) }
-        GlassDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            listOf(
-                ThreadSort.Activity to Res.string.desktop_sort_activity,
-                ThreadSort.Created to Res.string.desktop_sort_created,
-                ThreadSort.Title to Res.string.desktop_sort_title,
-            ).forEach { (sort, name) ->
-                DropdownMenuItem(
-                    text = { Text(stringResource(name), color = Palette.TextPrimary) },
-                    trailingIcon = { if (sort == selected) Icon(Icons.Rounded.Check, null, tint = LocalAccent.current.soft, modifier = Modifier.size(18.dp)) },
-                    onClick = {
-                        open = false
-                        onSelect(sort)
-                    },
+            Spacer(Modifier.weight(1f).heightIn(min = 52.dp).windowDragRegion())
+            filterMenu?.invoke()
+        } else {
+            Box(Modifier.weight(1f).heightIn(min = 52.dp).windowDragRegion(), contentAlignment = Alignment.CenterStart) {
+                Text(
+                    chats,
+                    Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = Palette.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
+        if (onSearch != null) ToolButton(Icons.Rounded.Search, stringResource(Res.string.search_chats), onClick = onSearch)
+        if (docked) ToolButton(Icons.Outlined.Edit, stringResource(Res.string.new_chat), onClick = onNewChat)
+        else filterMenu?.invoke()
     }
 }
 
-/** "Working   2 ⌄": a group's name and size, smaller and quieter than a chat's title; a click folds it. */
 @Composable
-private fun GroupHeader(label: String, count: Int, open: Boolean, onToggle: () -> Unit) {
+internal fun SidebarTools(screen: Screen, navigate: (Screen) -> Unit) {
     Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(start = 12.dp, end = 12.dp, top = 8.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onToggle)
-            .semantics(mergeDescendants = true) {}
-            // The name lines up with the titles of the rows under it.
-            .padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, style = MaterialTheme.typography.labelMedium.copy(letterSpacing = 0.3.sp), color = Palette.TextTertiary, modifier = Modifier.weight(1f))
-        Text(count.toString(), style = MaterialTheme.typography.labelSmall, color = Palette.TextTertiary)
-        Spacer(Modifier.width(4.dp))
-        Icon(if (open) Icons.Rounded.KeyboardArrowDown else Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = Palette.TextTertiary, modifier = Modifier.size(18.dp))
+        for (dest in Destination.entries) {
+            if (dest == Destination.Chats) continue
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                ToolButton(dest.icon, stringResource(dest.label), active = dest.matches(screen)) { navigate(dest.screen) }
+            }
+        }
     }
 }
 
-/** Selected rows sit on a quiet pane; the rest are bare text on the sidebar's glass. */
-private fun Modifier.selectedPane(selected: Boolean, shape: Shape): Modifier =
-    if (selected) pane(shape, Palette.Surface, outline = Palette.Hairline) else clip(shape)
+@Composable
+private fun ToolButton(icon: ImageVector, label: String, active: Boolean? = null, onClick: () -> Unit) {
+    HoverLabel(label) {
+        PlainIconButton(
+            icon,
+            label,
+            onClick = onClick,
+            iconSize = 22.dp,
+            modifier = Modifier.semantics { if (active != null) selected = active },
+            tint = animateColorAsState(
+                when (active) {
+                    true -> LocalAccent.current.soft
+                    false -> Palette.TextSecondary
+                    null -> Palette.Icon
+                },
+                tween(160),
+                label = "Navigation icon",
+            ).value,
+        )
+    }
+}
 
 /** Icon-only buttons say what they are when the pointer rests on them. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HoverLabel(label: String, content: @Composable () -> Unit) {
+internal fun HoverLabel(label: String, content: @Composable () -> Unit) {
     TooltipBox(
         positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
         tooltip = { PlainTooltip { Text(label) } },
@@ -360,131 +408,242 @@ private fun HoverLabel(label: String, content: @Composable () -> Unit) {
     )
 }
 
+private val ChatGroup.label
+    get() = when (this) {
+        ChatGroup.Active -> Res.string.inbox_name
+        ChatGroup.Snoozed -> Res.string.inbox_snoozed
+        ChatGroup.Settled -> Res.string.inbox_settled
+    }
+
+@Composable
+private fun FilterButton(vm: MainViewModel, onActivity: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    val prefs by vm.prefs.collectAsState()
+    val label = stringResource(Res.string.inbox_filter)
+    val accent = LocalAccent.current.soft
+    Box {
+        HoverLabel(label) {
+            PlainIconButton(
+                Icons.Outlined.FilterList,
+                label,
+                { open = true },
+                iconSize = 21.dp,
+                tint = if (vm.screen == Screen.Activity || vm.chatFilter != null) accent else Palette.Icon,
+            )
+        }
+        GlassDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(Res.string.activity), color = Palette.TextPrimary) },
+                onClick = { open = false; onActivity() },
+            )
+            listOf(null, ChatGroup.Active, ChatGroup.Snoozed, ChatGroup.Settled).forEach { group ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(group?.label ?: Res.string.inbox_open_all), color = Palette.TextPrimary) },
+                    trailingIcon = { if (group == vm.chatFilter) Icon(Icons.Rounded.Check, null, tint = accent, modifier = Modifier.size(18.dp)) },
+                    onClick = { vm.chatFilter = group; vm.expandedFolder = null; open = false },
+                )
+            }
+            HorizontalDivider(color = Palette.Hairline)
+            Text(
+                stringResource(Res.string.desktop_sort),
+                Modifier.padding(start = 12.dp, top = 12.dp),
+                style = MaterialTheme.typography.labelMedium,
+                color = Palette.TextSecondary,
+            )
+            listOf(
+                ThreadSort.Activity to Res.string.desktop_sort_activity,
+                ThreadSort.Created to Res.string.desktop_sort_created,
+                ThreadSort.Title to Res.string.desktop_sort_title,
+            ).forEach { (sort, name) ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(name), color = Palette.TextPrimary) },
+                    trailingIcon = { if (sort == prefs.threadSort) Icon(Icons.Rounded.Check, null, tint = accent, modifier = Modifier.size(18.dp)) },
+                    onClick = { open = false; vm.update { setThreadSort(sort) } },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupHeading(group: ChatGroup, count: Int) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 8.dp).semantics { heading() },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(group.label), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = Palette.TextSecondary)
+        Text(count.toString(), style = MaterialTheme.typography.bodyMedium, color = LocalAccent.current.soft)
+    }
+}
+
+@Composable
+private fun Folder(vm: MainViewModel, group: ChatGroup, count: Int) {
+    val open = vm.expandedFolder == group
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(role = Role.Button) { vm.expandedFolder = if (open) null else group }
+            .semantics { selected = open }
+            .heightIn(min = 52.dp).padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            if (group == ChatGroup.Snoozed) Icons.Outlined.Schedule else Icons.Rounded.Check,
+            null,
+            Modifier.size(19.dp),
+            tint = Palette.Icon,
+        )
+        Text(stringResource(group.label), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = Palette.TextPrimary)
+        Text(count.toString(), style = MaterialTheme.typography.bodyMedium, color = LocalAccent.current.soft)
+        val direction = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
+        val angle by animateFloatAsState(if (open) direction * 90f else 0f, tween(200), label = "Folder arrow")
+        Icon(
+            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            null,
+            tint = Palette.TextSecondary,
+            modifier = Modifier.size(18.dp).rotate(angle),
+        )
+    }
+}
+
 /**
- * One chat: its title and how long ago it was active, and under it what it's doing or how it began.
- * Unread chats wear a dot in the accent and a heavier title.
+ * One chat with its title and status or preview.
+ * Unread chats wear an accent dot and heavier title; right-click or Shift+F10 opens its menu.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun ChatRowItem(vm: MainViewModel, row: ChatRow, selected: Boolean, now: Long) {
+private fun ChatRowItem(vm: MainViewModel, row: ChatRow, selected: Boolean, now: Long, onClick: () -> Unit) {
     val session = row.session
+    val marks by vm.marks.current.collectAsState()
+    val mark = marks.of(session.id)
+    val work by vm.work.collectAsState()
+    val live = work[session.id]
     var menu by remember { mutableStateOf(false) }
-    val accent = LocalAccent.current
-    val title = session.displayTitle.ifBlank { stringResource(Res.string.untitled_chat) }
-    val status = statusLine(vm, row, now)
-    val unreadLabel = stringResource(Res.string.desktop_unread)
+    val accent = LocalAccent.current.soft
+    val title = session.chatTitle.ifBlank { stringResource(Res.string.untitled_chat) }
+    val status = statusLine(vm, row, live?.state, now)
+    val unreadLabel = stringResource(Res.string.activity_new)
+    val options = stringResource(Res.string.activity_options, title)
     Box {
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 1.dp)
-                .heightIn(min = 44.dp)
-                .selectedPane(selected, RoundedCornerShape(16.dp))
-                .clickable { vm.openSession(session.id) }
-                // The chat's menu is a right click away.
+                .padding(vertical = 1.dp)
+                .pane(RoundedCornerShape(16.dp), if (selected) accent.copy(alpha = .14f) else Color.Transparent)
+                .onPreviewKeyEvent {
+                    if (it.type == KeyEventType.KeyDown && it.key == Key.F10 && it.isShiftPressed) {
+                        menu = true
+                        true
+                    } else false
+                }
+                .clickable(role = Role.Button, onClick = onClick)
+                .semantics {
+                    this.selected = selected
+                    customActions = listOf(CustomAccessibilityAction(options) { menu = true; true })
+                }
+                .heightIn(min = 68.dp)
                 .onPointerEvent(PointerEventType.Press) { if (it.buttons.isSecondaryPressed) menu = true }
-                .padding(start = 6.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Superhuman's selection mark: a short bar in the accent at the start of the row. Unread is a dot there.
-            Box(Modifier.width(8.dp), contentAlignment = Alignment.Center) {
-                when {
-                    selected -> Box(Modifier.width(3.dp).height(20.dp).clip(RoundedCornerShape(2.dp)).background(accent.color))
-                    row.unread -> Box(Modifier.size(7.dp).clip(CircleShape).background(accent.soft).semantics { contentDescription = unreadLabel })
-                }
-            }
-            Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        title,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, fontWeight = if (row.unread) FontWeight.SemiBold else FontWeight.Medium),
-                        color = if (selected || row.unread) Palette.TextPrimary else Palette.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    TrailingTime(row, now)
-                }
-                if (status != null || session.pinned || session.jobId != null) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (row.group == ChatGroup.Working) {
-                            CircularProgressIndicator(strokeWidth = 1.5.dp, color = accent.soft, modifier = Modifier.size(10.dp))
-                            Spacer(Modifier.width(2.dp))
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 16.sp,
+                        lineHeight = 22.sp,
+                        fontWeight = if (row.unread) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = if (selected) accent else Palette.TextPrimary,
+                    maxLines = if (status == null) 2 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (status != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (row.activity != null) {
+                            CircularProgressIndicator(strokeWidth = 1.5.dp, color = accent, modifier = Modifier.size(10.dp))
                         }
                         Text(
-                            status.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (row.group == ChatGroup.Working) Palette.TextSecondary else Palette.TextTertiary,
-                            maxLines = 1,
+                            status,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                            color = when {
+                                live?.state == WorkState.Approval -> Accent.Amber.soft
+                                row.activity != null || row.unread -> accent
+                                else -> Palette.TextSecondary
+                            },
+                            maxLines = if (row.snoozedUntil != null) 2 else 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        // A chat Clark keeps for a scheduled task's results.
-                        if (session.jobId != null) {
-                            Icon(Icons.Outlined.Schedule, contentDescription = stringResource(Res.string.session_scheduled_task), tint = Palette.TextTertiary, modifier = Modifier.size(15.dp))
-                        }
-                        if (session.pinned) Icon(Icons.Outlined.PushPin, contentDescription = stringResource(Res.string.pin), tint = Palette.TextTertiary, modifier = Modifier.size(15.dp))
                     }
                 }
+            }
+            if (row.unread) Box(
+                Modifier.size(8.dp).clip(CircleShape).background(accent)
+                    .semantics { contentDescription = unreadLabel },
+            )
+            MarkIcons(mark)
+            if (session.jobId != null) {
+                Icon(Icons.Outlined.Schedule, contentDescription = stringResource(Res.string.session_scheduled_task), tint = Palette.TextSecondary, modifier = Modifier.size(16.dp))
+            }
+            if (session.pinned) {
+                Icon(Icons.Outlined.PushPin, contentDescription = stringResource(Res.string.pin), tint = Palette.TextSecondary, modifier = Modifier.size(16.dp))
             }
         }
         ChatMenu(vm, session, expanded = menu, onDismiss = { menu = false })
     }
 }
 
-/** Snoozed chats show when they're back, in the accent and with an alarm, as T3 Code does; the rest how long ago they moved. */
+/** What the second line says: what the chat is doing while it works, snooze deadline, or preview. */
 @Composable
-private fun TrailingTime(row: ChatRow, now: Long) {
-    val until = row.snoozedUntil
-    if (until != null) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-            Icon(Icons.Outlined.Alarm, contentDescription = null, tint = LocalAccent.current.soft, modifier = Modifier.size(13.dp))
-            Text(ChatTimes.left(until, now), style = MaterialTheme.typography.labelSmall, color = LocalAccent.current.soft)
-        }
-    } else {
-        Text(ChatTimes.ago(row.session.lastActive, now, stringResource(Res.string.desktop_time_now)), style = MaterialTheme.typography.labelSmall, color = Palette.TextTertiary)
-    }
-}
-
-/** What the second line says: what the chat is doing while it works, else how it began when the title doesn't say. */
-@Composable
-private fun statusLine(vm: MainViewModel, row: ChatRow, now: Long): String? {
+private fun statusLine(vm: MainViewModel, row: ChatRow, workState: WorkState?, now: Long): String? {
     val activity = row.activity
-    if (activity != null) {
-        val conversation by remember(row.session.id) { vm.engine.conversation(row.session.id) }.collectAsState()
-        val waiting = conversation.messages.lastOrNull()?.approval != null
-        val running = ChatTimes.running(activity.since, now)
-        return when {
-            waiting -> stringResource(Res.string.desktop_status_waiting, running)
-            activity.turn -> stringResource(Res.string.desktop_status_working, running)
-            else -> stringResource(Res.string.desktop_status_background, running)
+    if (activity != null || workState != null) {
+        return when (workState) {
+            WorkState.Approval -> stringResource(Res.string.activity_approval)
+            WorkState.Reconnecting -> stringResource(Res.string.activity_reconnecting)
+            WorkState.Stopping -> stringResource(Res.string.status_stopping)
+            WorkState.Running -> stringResource(Res.string.activity_running)
+            WorkState.Background -> stringResource(Res.string.activity_background)
+            null -> {
+                val running = if (now - (activity?.since ?: now) < 60_000) stringResource(Res.string.desktop_time_now)
+                else ChatTimes.running(activity?.since ?: now, now)
+                if (activity?.turn == true) stringResource(Res.string.desktop_running, running)
+                else stringResource(Res.string.desktop_status_background, running)
+            }
         }
     }
-    return firstLine(row.session)
+    row.snoozedUntil?.let { return stringResource(Res.string.desktop_until, snoozeTime(it, now)) }
+    row.session.chatPreview?.let { return it }
+    if (row.session.jobId != null) return stringResource(Res.string.session_scheduled_task)
+    return null
 }
-
-/** The chat's first question, when the title isn't simply that. */
-private fun firstLine(session: SessionSummary): String? =
-    session.preview?.let(AttachmentNotes::clean)?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() }
-        ?.takeIf { !session.displayTitle.startsWith(it.take(40)) }
 
 private enum class MenuPage { Main, Snooze }
 
 /**
- * A chat's menu, from a right click on its row or from the chat's own ⋯: pin, read state, snooze,
- * settle, rename and delete. Snooze opens its times in the same menu.
+ * A chat's menu, from a right click on its row or from the chat's own ⋯:
+ * settle, snooze, save/mute, copy thread link, pin, read state, rename, delete.
  */
 @Composable
-fun ChatMenu(vm: MainViewModel, session: SessionSummary?, expanded: Boolean, onDismiss: () -> Unit, deleteId: String? = session?.id) {
+fun ChatMenu(
+    vm: MainViewModel,
+    session: SessionSummary?,
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    deleteId: String? = session?.id,
+    onChatFiles: (() -> Unit)? = null,
+) {
     var page by remember { mutableStateOf(MenuPage.Main) }
     var renaming by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
-    // From every chat, not the search's: a chat the search hides is still settled or snoozed.
     val groups by vm.allChats.collectAsState()
+    val marks by vm.marks.current.collectAsState()
     val now by vm.now.collectAsState()
     val row = session?.let { groups.row(it.id) }
+    val mark = session?.let { marks.of(it.id) }
     fun close() {
         onDismiss()
         page = MenuPage.Main
@@ -492,25 +651,45 @@ fun ChatMenu(vm: MainViewModel, session: SessionSummary?, expanded: Boolean, onD
     GlassDropdownMenu(expanded = expanded, onDismissRequest = ::close) {
         when (page) {
             MenuPage.Main -> {
+                if (onChatFiles != null) {
+                    MenuEntry(Icons.Outlined.FolderOpen, stringResource(Res.string.library_title)) { close(); onChatFiles() }
+                }
                 if (session != null) {
-                    MenuEntry(Icons.Outlined.PushPin, stringResource(if (session.pinned) Res.string.unpin else Res.string.pin)) {
-                        close()
-                        vm.setPinned(session.id, !session.pinned)
+                    if (row?.activity == null) {
+                        if (row?.group == ChatGroup.Settled) {
+                            MenuEntry(Icons.Outlined.Inbox, stringResource(Res.string.desktop_reopen)) { close(); vm.unsettle(session.id) }
+                        } else {
+                            MenuEntry(Icons.Outlined.TaskAlt, stringResource(Res.string.desktop_settle)) { close(); vm.settle(session.id) }
+                        }
+                        if (row?.group == ChatGroup.Snoozed) {
+                            MenuEntry(Icons.Outlined.Snooze, stringResource(Res.string.desktop_unsnooze)) { close(); vm.unsnooze(session.id) }
+                        } else {
+                            MenuEntry(Icons.Outlined.Snooze, stringResource(Res.string.desktop_snooze), more = true) { page = MenuPage.Snooze }
+                        }
                     }
+                    MenuEntry(
+                        if (mark?.saved == true) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
+                        stringResource(if (mark?.saved == true) Res.string.activity_unsave else Res.string.activity_save),
+                    ) { close(); vm.toggleSaved(session.id, session.chatTitle) }
+                    MenuEntry(
+                        if (mark?.muted == true) Icons.Outlined.Notifications else Icons.Outlined.NotificationsOff,
+                        stringResource(if (mark?.muted == true) Res.string.activity_unmute else Res.string.activity_mute),
+                    ) { close(); vm.toggleMuted(session.id, session.chatTitle) }
                     if (row?.unread == true) {
                         MenuEntry(Icons.Outlined.MarkChatRead, stringResource(Res.string.desktop_mark_read)) { close(); vm.markRead(session.id) }
                     } else {
-                        MenuEntry(Icons.Outlined.MarkChatUnread, stringResource(Res.string.desktop_mark_unread)) { close(); vm.markUnread(session.id) }
+                        MenuEntry(Icons.Outlined.MarkChatUnread, stringResource(Res.string.desktop_mark_unread)) { close(); vm.markUnread(session.id, session.chatTitle) }
                     }
-                    if (row?.group == ChatGroup.Snoozed) {
-                        MenuEntry(Icons.Outlined.Snooze, stringResource(Res.string.desktop_unsnooze)) { close(); vm.unsnooze(session.id) }
-                    } else {
-                        MenuEntry(Icons.Outlined.Snooze, stringResource(Res.string.desktop_snooze), more = true) { page = MenuPage.Snooze }
+                    ThreadLinks.url(session.id)?.let { url ->
+                        MenuEntry(Icons.Outlined.Link, stringResource(Res.string.copy_thread_link)) {
+                            close()
+                            copyToClipboard(url)
+                            vm.notify(Res.string.thread_link_copied)
+                        }
                     }
-                    if (row?.group == ChatGroup.Settled) {
-                        MenuEntry(Icons.Outlined.Inbox, stringResource(Res.string.desktop_reopen)) { close(); vm.unsettle(session.id) }
-                    } else {
-                        MenuEntry(Icons.Outlined.TaskAlt, stringResource(Res.string.desktop_settle)) { close(); vm.settle(session.id) }
+                    MenuEntry(Icons.Outlined.PushPin, stringResource(if (session.pinned) Res.string.unpin else Res.string.pin)) {
+                        close()
+                        vm.setPinned(session.id, !session.pinned)
                     }
                     MenuEntry(Icons.Outlined.DriveFileRenameOutline, stringResource(Res.string.rename)) { close(); renaming = true }
                 }
@@ -534,7 +713,7 @@ fun ChatMenu(vm: MainViewModel, session: SessionSummary?, expanded: Boolean, onD
         }
     }
     if (renaming && session != null) {
-        RenameDialog(session.displayTitle, onDismiss = { renaming = false }, onConfirm = {
+        RenameDialog(session.chatTitle, onDismiss = { renaming = false }, onConfirm = {
             renaming = false
             vm.renameSession(session.id, it)
         })
@@ -543,7 +722,7 @@ fun ChatMenu(vm: MainViewModel, session: SessionSummary?, expanded: Boolean, onD
         GlassDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text(stringResource(Res.string.delete_chat_title)) },
-            text = { Text(stringResource(Res.string.delete_chat_body, session?.displayTitle.orEmpty(), LocalHarness.current.name)) },
+            text = { Text(stringResource(Res.string.delete_chat_body, session?.chatTitle.orEmpty(), LocalHarness.current.name)) },
             confirmButton = { TextButton(onClick = { confirmDelete = false; vm.deleteSession(deleteId) }) { Text(stringResource(Res.string.delete)) } },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(stringResource(Res.string.cancel)) } },
         )

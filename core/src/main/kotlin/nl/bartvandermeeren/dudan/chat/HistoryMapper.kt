@@ -7,6 +7,7 @@ import nl.bartvandermeeren.dudan.data.AttachmentNotes
 import nl.bartvandermeeren.dudan.data.HermesJson
 import nl.bartvandermeeren.dudan.data.HermesMessage
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
+import nl.bartvandermeeren.dudan.data.WorkerReports
 import nl.bartvandermeeren.dudan.data.contentImages
 import nl.bartvandermeeren.dudan.data.contentText
 
@@ -25,6 +26,7 @@ object HistoryMapper {
         // Files the agent returned wait for the next reply, like the steps.
         val files = mutableListOf<OutboundAttachment>()
         var turnStartedAt: Long? = null
+        var answeringWorker = false
         // Where the waiting work goes in [out], and the row it started on, which names it, so rows added later
         // don't move it or change its id.
         var workAt: Int? = null
@@ -60,8 +62,15 @@ object HistoryMapper {
         val shownFiles = mutableSetOf<Triple<String, String, Int>>()
 
         messages.forEachIndexed { index, message ->
-            if (message.displayKind == "hidden") return@forEachIndexed
             val timestampMs = message.timestamp?.let { (it * 1000).toLong() }
+            if (WorkerReports.isReport(message)) {
+                flushWork(index, timestampMs)
+                answeringWorker = true
+                turnStartedAt = timestampMs
+                return@forEachIndexed
+            }
+            if (message.displayKind == "hidden") return@forEachIndexed
+            if (message.role == "user") answeringWorker = false
             // A background result is stored as a user row for the model's sake; nobody typed it.
             if (BackgroundWork.isDelivery(message)) {
                 flushWork(index, timestampMs)
@@ -89,7 +98,7 @@ object HistoryMapper {
                         text = text,
                         attachments = attachments,
                         finishedAtMs = timestampMs,
-                        scheduled = ScheduledLabel(message.scheduled?.title ?: message.scheduled?.jobId, timestampMs),
+                        scheduled = ScheduledLabel(message.scheduled?.title ?: message.scheduled?.jobId, timestampMs, message.scheduled?.jobId),
                     )
                 }
                 return@forEachIndexed
@@ -107,8 +116,15 @@ object HistoryMapper {
                 }
                 "assistant" -> {
                     message.reasoning?.takeIf { it.isNotBlank() }?.let { reasoning.append(it.trim()).append("\n\n") }
-                    val text = message.content.contentText()
+                    val content = message.content.contentText()
+                    val silent = answeringWorker && message.toolCalls.isEmpty() && content.trim() == "[SILENT]"
+                    val text = if (silent) "" else content
                     message.attachments.filterTo(files) { shownFiles.add(Triple(it.sessionId, it.inputId, it.index)) }
+                    if (message.toolCalls.isEmpty() && (content.isNotBlank() || files.isNotEmpty())) answeringWorker = false
+                    if (silent && files.isEmpty()) {
+                        clearWork()
+                        return@forEachIndexed
+                    }
                     if (message.toolCalls.isNotEmpty()) {
                         if (text.isNotBlank()) steps += Step(StepKind.Commentary, text.trim())
                         message.toolCalls.forEach { call ->

@@ -69,8 +69,11 @@ import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.components.CtaButton
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
+import nl.bartvandermeeren.dudan.ui.components.LocalWindowChrome
 import nl.bartvandermeeren.dudan.ui.components.Segmented
+import nl.bartvandermeeren.dudan.ui.components.WindowControlsHeight
 import nl.bartvandermeeren.dudan.ui.components.glass
+import nl.bartvandermeeren.dudan.ui.components.windowDragRegion
 import nl.bartvandermeeren.dudan.ui.openui.openExternalUrl
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
@@ -279,11 +282,14 @@ internal fun FormField(
 @Composable
 fun SetupScreen(vm: MainViewModel, settings: AppSettings) {
     val form = rememberConnectionForm(vm, settings)
-    Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.Center) {
-        Column(
-            Modifier.widthIn(max = 480.dp).fillMaxWidth().padding(horizontal = 24.dp, vertical = 40.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
+    val chromeEnd = LocalWindowChrome.current.controlsWidth
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxWidth().padding(end = chromeEnd).height(WindowControlsHeight).align(Alignment.TopStart).windowDragRegion())
+        Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.Center) {
+            Column(
+                Modifier.widthIn(max = 480.dp).fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 48.dp, bottom = 40.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
             DudanMark(size = 72.dp, halo = true)
             Spacer(Modifier.height(18.dp))
             Text(
@@ -326,6 +332,7 @@ fun SetupScreen(vm: MainViewModel, settings: AppSettings) {
                 Text(stringResource(Res.string.desktop_setup_help, form.harness.name), style = MaterialTheme.typography.labelMedium, color = LocalAccent.current.soft)
                 Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, tint = LocalAccent.current.soft, modifier = Modifier.size(14.dp))
             }
+        }
         }
     }
 }

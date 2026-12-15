@@ -4,12 +4,14 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.speech.SpeechRecognizer
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -40,10 +42,9 @@ enum class Opener {
 
     /**
      * Whether the overlay listens as it opens: always for the wake word and Clark, else with Listen right
-     * away on. Without the microphone, the side button opens for typing; the wake word and Clark still
-     * listen, which opens the app to ask for the microphone.
+     * away on. The permission check belongs to listen(), which can ask the app for microphone access.
      */
-    fun listens(listenOnInvoke: Boolean, hasMic: Boolean) = this != Assist || (listenOnInvoke && hasMic)
+    fun listens(listenOnInvoke: Boolean) = this != Assist || listenOnInvoke
 
     companion object {
         /** The opener named in the session's show arguments; the side button names none. */
@@ -100,6 +101,8 @@ class AssistState(
     var shown by mutableStateOf(false)
         private set
 
+    var voiceNotice by mutableStateOf<Int?>(null)
+        private set
     private var speakNextReply = false
     private var seenTurnSeq = 0L
 
@@ -131,9 +134,10 @@ class AssistState(
     fun onShown(opener: Opener = Opener.Assist) {
         val opening = openings.open()
         shown = true
+        AppVisibility.overlaySessionId = null
         AppVisibility.overlayShown = true
         container.phoneControl.ensureRunning()
-        speech.cancel()
+        cancelListening()
         speaker.stop()
         sessionId = null
         text = ""
@@ -147,7 +151,11 @@ class AssistState(
             settings = current
             // Listening comes first: the user may already be talking. Without the microphone, listening
             // opens the app to ask for it, as when the overlay is already open.
-            if (current.isConfigured && opener.listens(current.listenOnInvoke, hasMic())) startListening(wakeWord = opener == Opener.WakeWord)
+            if (current.isConfigured && opener.listens(current.listenOnInvoke) &&
+                text.isBlank() && !attachScreenshot && !speech.isActive
+            ) {
+                startListening(wakeWord = opener == Opener.WakeWord)
+            }
             // Load the voice model now, so a spoken reply doesn't wait for it.
             if (current.speakReplies) speaker.warmUp()
             // The overlay can open without the app ever running, so load the skills for the $ list here too.
@@ -159,7 +167,8 @@ class AssistState(
         openings.close()
         shown = false
         AppVisibility.overlayShown = false
-        speech.cancel()
+        AppVisibility.overlaySessionId = null
+        cancelListening()
         speaker.stop()
         screenshot = null
     }
@@ -168,6 +177,8 @@ class AssistState(
 
     /** Listens for a question. [wakeWord] says the wake word asked for it, so nobody may be looking. */
     fun startListening(wakeWord: Boolean = false) {
+        pendingRetry?.cancel()
+        stopped = false
         heardWakeWord = wakeWord
         handsFree = wakeWord
         retries = 0
@@ -183,8 +194,19 @@ class AssistState(
      */
     private var handsFree = false
     private var retries = 0
+    private var pendingRetry: Job? = null
+    private var stopped = false
+
+    /** Stop any delayed attempt too, including when switching to typing or attaching a screenshot. */
+    fun cancelListening() {
+        pendingRetry?.cancel()
+        voiceNotice = null
+        stopped = true
+        speech.cancel()
+    }
 
     private fun listen() {
+        voiceNotice = null
         if (!hasMic()) {
             // The overlay can't show a permission prompt; the app can.
             openInApp(null, OpenMode.Voice)
@@ -200,7 +222,7 @@ class AssistState(
                 val wake = heardWakeWord
                 val heard = if (wake) WakePhrase.stripLeading(result, settings?.wakePhrase.orEmpty()) else result
                 heardWakeWord = false
-                if (wake && heard.isBlank() && shown) {
+                if (wake && heard.isBlank() && shown && !stopped) {
                     // Only the wake phrase, then a pause long enough to end the recording: now the question.
                     listen()
                     return@start
@@ -208,16 +230,22 @@ class AssistState(
                 if (heard.isNotBlank()) {
                     text = listOf(text.trim(), heard.trim()).filter { it.isNotEmpty() }.joinToString(" ")
                     send(spoken = true)
+                } else if (shown) {
+                    voiceNotice = R.string.assist_no_speech
                 }
             },
             onError = { code ->
+                if (stopped) return@start
                 val next = if (shown && text.isBlank()) {
                     afterError(code, retries, wakeWord = heardWakeWord && handsFree, phoneRecognizer = speech.usesPhoneRecognizer)
                 } else {
                     AfterError.End
                 }
                 when (next) {
-                    AfterError.End -> heardWakeWord = false
+                    AfterError.End -> {
+                        heardWakeWord = false
+                        voiceNotice = voiceError(code)
+                    }
                     AfterError.ListenAgain -> {
                         // Only once: the next silence ends listening.
                         heardWakeWord = false
@@ -226,7 +254,7 @@ class AssistState(
                     AfterError.Retry -> {
                         retries++
                         val opening = openings.latest
-                        scope.launch {
+                        pendingRetry = scope.launch {
                             delay(RETRY_DELAY_MS * retries)
                             if (openings.isCurrent(opening) && !speech.isActive && text.isBlank()) listen()
                         }
@@ -248,6 +276,13 @@ class AssistState(
     }
 
     internal companion object {
+        fun voiceError(code: Int): Int = when {
+            SpeechInput.isSilence(code) -> R.string.assist_no_speech
+            code == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> R.string.assist_mic_blocked
+            code == SpeechInput.ERROR_UNAVAILABLE -> R.string.assist_no_recognizer
+            else -> R.string.assist_voice_failed
+        }
+
         const val MAX_RETRIES = 2
         private const val RETRY_DELAY_MS = 300L
 
@@ -269,6 +304,8 @@ class AssistState(
     fun stopListening() {
         // Someone touched the phone: silence after this means there's nothing to ask.
         handsFree = false
+        stopped = true
+        pendingRetry?.cancel()
         speech.stop()
     }
 
@@ -280,11 +317,11 @@ class AssistState(
         val message = text.trim()
         val shot = screenshot.takeIf { attachScreenshot }
         if (message.isEmpty() && shot == null) return
-        val id = sessionId ?: engine.startNew(ModelProfile.Assistant).also { sessionId = it }
+        val id = sessionId ?: engine.startNew(ModelProfile.Assistant).also { sessionId = it; AppVisibility.overlaySessionId = it }
         if (engine.conversation(id).value.isBusy) return
         text = ""
         attachScreenshot = false
-        speech.cancel()
+        cancelListening()
         speakNextReply = spoken
         if (shot == null) {
             engine.send(id, message, origin = origin())
@@ -299,7 +336,7 @@ class AssistState(
     /** Sends what an OpenUI button or follow-up asks for; false while a reply is still running. Its reply is shown, not read aloud. */
     fun sendFromReply(message: String): Boolean {
         val id = sessionId ?: return false
-        speech.cancel()
+        cancelListening()
         if (engine.conversation(id).value.isBusy) return false
         speakNextReply = false
         return engine.send(id, message, origin = origin())

@@ -151,6 +151,15 @@
             android:foregroundServiceType="microphone" />
 
         <service
+            android:name=".data.PrivateNotifications"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Receive chat notifications over an authenticated connection to the user's own relay without a cloud push provider." />
+        </service>
+
+        <service
             android:name=".device.PhoneControlService"
             android:exported="false"
             android:foregroundServiceType="specialUse">

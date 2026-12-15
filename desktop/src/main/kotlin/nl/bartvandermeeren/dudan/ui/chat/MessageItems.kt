@@ -15,17 +15,18 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -43,6 +44,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -57,8 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.layout.ContentScale
-import nl.bartvandermeeren.dudan.ui.theme.LocalHarness
-import org.jetbrains.compose.resources.stringResource
+import androidx.compose.ui.semantics.Role as SemanticRole
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,8 +68,10 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.util.Locale
 import kotlinx.coroutines.delay
-import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.chat.BackgroundStatus
 import nl.bartvandermeeren.dudan.chat.ImageRef
 import nl.bartvandermeeren.dudan.chat.MessageState
@@ -77,49 +80,82 @@ import nl.bartvandermeeren.dudan.chat.Step
 import nl.bartvandermeeren.dudan.chat.StepKind
 import nl.bartvandermeeren.dudan.chat.UiMessage
 import nl.bartvandermeeren.dudan.data.ApprovalRequest
+import nl.bartvandermeeren.dudan.data.FileRef
 import nl.bartvandermeeren.dudan.data.ScheduleText
+import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.openui.OpenUiText
-import nl.bartvandermeeren.dudan.ui.components.FileBadge
-import nl.bartvandermeeren.dudan.ui.components.Markdown
-import nl.bartvandermeeren.dudan.ui.openui.LocalStreaming
-import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
+import nl.bartvandermeeren.dudan.ui.components.FileBadge
+import nl.bartvandermeeren.dudan.ui.components.GlassDialog
+import nl.bartvandermeeren.dudan.ui.components.LocalThreadTitles
+import nl.bartvandermeeren.dudan.ui.components.Markdown
+import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.components.copyToClipboard
 import nl.bartvandermeeren.dudan.ui.components.highlightSkillTags
 import nl.bartvandermeeren.dudan.ui.components.outlined
 import nl.bartvandermeeren.dudan.ui.components.pane
 import nl.bartvandermeeren.dudan.ui.components.rememberImageBitmap
+import nl.bartvandermeeren.dudan.ui.components.threadText
+import nl.bartvandermeeren.dudan.ui.openui.LocalFormReply
+import nl.bartvandermeeren.dudan.ui.openui.LocalStreaming
 import nl.bartvandermeeren.dudan.ui.theme.GoogleSansCode
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
+import nl.bartvandermeeren.dudan.ui.theme.LocalDark
+import nl.bartvandermeeren.dudan.ui.theme.LocalHarness
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import nl.bartvandermeeren.dudan.voice.SpeechText
+import org.jetbrains.compose.resources.stringResource
 
-/** A bubble like Superhuman's "yes!", tinted with the user's accent, its tail toward the edge they write from. */
-private val UserBubbleShape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomEnd = 6.dp, bottomStart = 22.dp)
+private val UserBubbleShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomEnd = 6.dp, bottomStart = 20.dp)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlugs: Set<String> = emptySet()) {
+fun UserMessageItem(
+    message: UiMessage,
+    modifier: Modifier = Modifier,
+    skillSlugs: Set<String> = emptySet(),
+    sourceId: String = message.id,
+    onPhoto: ((ImageRef) -> Unit)? = null,
+    onVideo: ((FileRef) -> Unit)? = null,
+) {
     Column(
         modifier
             .fillMaxWidth()
-            .padding(start = 56.dp, end = 12.dp),
+            .padding(start = 56.dp, end = 24.dp),
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (message.images.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                message.images.take(4).forEach { MessageImage(it) }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                message.images.forEachIndexed { index, image ->
+                    MessageImage(image, index, message.images.size, onPhoto)
+                }
             }
         }
-        message.files.forEach { FileBadge(it) }
+        message.files.forEach { file ->
+            FileBadge(
+                file,
+                if (onVideo != null && file.mime.startsWith("video/")) {
+                    Modifier.clickable(onClickLabel = stringResource(Res.string.media_play)) { onVideo(file) }
+                } else Modifier,
+            )
+        }
         if (message.text.isNotBlank()) {
             var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
             val long = message.text.length > 420 || message.text.count { it == '\n' } > 6
             val accent = LocalAccent.current
-            val styled = remember(message.text, skillSlugs, accent) { highlightSkillTags(message.text, skillSlugs, accent.soft) }
-            Box(Modifier.pane(UserBubbleShape, accent.bubble)) {
+            val link = accent.soft
+            val titles = LocalThreadTitles.current
+            val styled = remember(message.text, skillSlugs, link, titles) {
+                highlightSkillTags(threadText(message.text, link, titles), skillSlugs, link)
+            }
+            val bubble = if (LocalDark.current) accent.color.copy(alpha = 0.37f) else accent.soft.copy(alpha = 0.12f)
+            Box(Modifier.pane(UserBubbleShape, bubble)) {
                 Box(Modifier.animateContentSize()) {
-                    SelectionContainer {
+                    QuoteSelection(sourceId, styled.text, markdown = false) {
                         Text(
                             styled,
                             style = MaterialTheme.typography.bodyLarge,
@@ -127,7 +163,10 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
                             maxLines = if (long && !expanded) 6 else Int.MAX_VALUE,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(
-                                start = 22.dp, end = if (long) 52.dp else 22.dp, top = 14.dp, bottom = 14.dp,
+                                start = 16.dp,
+                                end = if (long) 52.dp else 16.dp,
+                                top = 11.dp,
+                                bottom = 11.dp,
                             ),
                         )
                     }
@@ -135,10 +174,11 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
                         Box(
                             Modifier
                                 .align(Alignment.BottomEnd)
-                                .padding(8.dp)
-                                .size(36.dp)
-                                .pane(CircleShape, Palette.Card)
-                                .clickable { expanded = !expanded },
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable { expanded = !expanded }
+                                .padding(7.dp)
+                                .pane(CircleShape, Palette.Card),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -155,25 +195,28 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
 }
 
 @Composable
-private fun MessageImage(ref: ImageRef) {
+private fun MessageImage(ref: ImageRef, index: Int, count: Int, onPhoto: ((ImageRef) -> Unit)?) {
     val image by rememberImageBitmap(ref.source, maxDimension = 720)
     Box(
         Modifier
-            .sizeIn(maxWidth = 200.dp, maxHeight = 200.dp)
-            .size(168.dp)
-            .pane(RoundedCornerShape(24.dp), Palette.Card),
+            .size(if (count == 1) 168.dp else 110.dp)
+            .pane(RoundedCornerShape(18.dp), Palette.Card)
+            .then(
+                if (onPhoto == null) Modifier
+                else Modifier.clickable(onClickLabel = stringResource(Res.string.media_view)) { onPhoto(ref) },
+            ),
     ) {
-        image?.let { Image(it, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(168.dp)) }
+        image?.let {
+            Image(
+                it,
+                contentDescription = stringResource(Res.string.chat_image_label, index + 1, count),
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
     }
 }
 
-/**
- * An answer: the work panel, approval, text and status. [attachments] draws the files returned with it
- * below the text. The side-key overlay leaves it empty, since Save file needs an activity for the
- * document picker. A scheduled task's result gets a label above it; [chatTitle] is the open chat's
- * title, which the label doesn't repeat. [canRetry] offers Retry on a failed or stopped answer; see
- * [nl.bartvandermeeren.dudan.chat.Conversation.retryId].
- */
 @Composable
 fun AssistantMessageItem(
     message: UiMessage,
@@ -181,42 +224,48 @@ fun AssistantMessageItem(
     canRetry: Boolean,
     assistantName: String,
     speaking: Boolean,
-    /** Null hides Read aloud; the Windows app has no voices yet. */
-    onSpeak: (() -> Unit)?,
+    onSpeak: () -> Unit,
     onRetry: () -> Unit,
     onApproval: (String) -> Unit,
     modifier: Modifier = Modifier,
     showDisclaimer: Boolean = true,
+    onModel: (() -> Unit)? = null,
     chatTitle: String? = null,
+    onTask: (() -> Unit)? = null,
+    formReply: String? = null,
     attachments: @Composable () -> Unit = {},
 ) {
     Column(
         modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp),
+            .padding(horizontal = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        message.scheduled?.let { ScheduledLabelRow(it, chatTitle) }
+        if (onModel != null && message.text.isNotBlank()) {
+            AssistantByline(assistantName, message.finishedAtMs ?: message.startedAtMs, onModel)
+        }
+        message.scheduled?.let { ScheduledLabelRow(it, chatTitle, onTask) }
         val hasWork = message.steps.isNotEmpty() || message.reasoning.isNotBlank()
-        if (message.isStreaming && message.text.isEmpty() && !hasWork) {
+        if (message.isStreaming && message.approval == null && message.text.isEmpty() && !hasWork) {
             WorkingRow(
                 label = stringResource(
                     when {
                         message.stopping -> Res.string.status_stopping
                         message.reconnecting -> Res.string.status_reconnecting
                         else -> Res.string.status_thinking
-                    }, LocalHarness.current.name,
+                    },
+                    LocalHarness.current.name,
                 ),
             )
         }
         if (hasWork) WorkPanel(message)
-        if (message.isStreaming && message.reconnecting && hasWork) {
+        if (message.isStreaming && message.reconnecting && (hasWork || message.text.isNotBlank() || message.approval != null)) {
             Text(stringResource(Res.string.status_reconnecting, LocalHarness.current.name), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
         }
         message.approval?.let { ApprovalCard(it, onApproval) }
         if (message.text.isNotBlank()) {
-            CompositionLocalProvider(LocalStreaming provides message.isStreaming) {
-                SelectionContainer { Markdown(message.text) }
+            CompositionLocalProvider(LocalStreaming provides message.isStreaming, LocalFormReply provides formReply) {
+                QuoteSelection(message.id, message.text) { Markdown(message.text) }
             }
         }
         attachments()
@@ -251,13 +300,46 @@ fun AssistantMessageItem(
     }
 }
 
-/**
- * "Scheduled task · 07:30" on the phone's clock, with the date when it isn't today. The task's name goes in
- * when the chat has another title, such as the chat a task was scheduled from.
- */
 @Composable
-private fun ScheduledLabelRow(label: ScheduledLabel, chatTitle: String?) {
-    val locale = java.util.Locale.getDefault()
+private fun AssistantByline(name: String, time: Long?, onModel: () -> Unit) {
+    val locale = Locale.getDefault()
+    val clock = remember(locale, time) {
+        time?.let {
+            val local = LocalDateTime.ofInstant(Instant.ofEpochMilli(it), ZoneId.systemDefault())
+            local.format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale))
+        }
+    }
+    val action = stringResource(Res.string.chat_choose_model)
+    Row(
+        Modifier.clip(RoundedCornerShape(16.dp))
+            .clickable(role = SemanticRole.Button, onClickLabel = action, onClick = onModel)
+            .heightIn(min = 38.dp)
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        DudanMark(size = 18.dp)
+        Text(
+            name,
+            style = MaterialTheme.typography.labelLarge,
+            color = Palette.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Icon(Icons.Rounded.KeyboardArrowDown, null, tint = Palette.TextSecondary, modifier = Modifier.size(16.dp))
+        if (clock != null) Text(
+            clock,
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.TextSecondary,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun ScheduledLabelRow(label: ScheduledLabel, chatTitle: String?, onTask: (() -> Unit)?) {
+    val locale = Locale.getDefault()
     val text = remember(locale) { ScheduleText(locale) }
     val at = remember(label.atMs, text) {
         label.atMs?.let { ms ->
@@ -271,18 +353,20 @@ private fun ScheduledLabelRow(label: ScheduledLabel, chatTitle: String?) {
         title != null || at != null -> stringResource(Res.string.scheduled_result, title ?: at.orEmpty())
         else -> stringResource(Res.string.session_scheduled_task)
     }
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Icon(Icons.Outlined.Schedule, contentDescription = null, tint = Palette.TextSecondary, modifier = Modifier.size(16.dp))
-        Text(line, style = MaterialTheme.typography.labelLarge, color = Palette.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val tint = if (onTask != null) LocalAccent.current.soft else Palette.TextSecondary
+    Row(
+        if (onTask == null) Modifier else Modifier.heightIn(min = 40.dp).clip(RoundedCornerShape(12.dp))
+            .clickable(role = SemanticRole.Button, onClickLabel = stringResource(Res.string.task_details), onClick = onTask)
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(Icons.Outlined.Schedule, contentDescription = null, tint = tint, modifier = Modifier.size(16.dp))
+        Text(line, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, color = tint, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (onTask != null) Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = tint, modifier = Modifier.size(18.dp))
     }
 }
 
-/**
- * A result a subagent delivered after the agent's turn ended. It reads as a notice from background
- * work, not as something the user said. While the agent hasn't looked at it, the last one offers to
- * have it review the results and finish; nothing continues until the user asks. [onReview] is null
- * when this isn't the result waiting for review.
- */
 @Composable
 fun BackgroundResultItem(
     message: UiMessage,
@@ -307,7 +391,7 @@ fun BackgroundResultItem(
             stringResource(Res.string.background_partly_failed, result.failedCount, taskCount)
         else -> stringResource(Res.string.background_failed)
     }
-    Column(modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
+    Column(modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
         Box(Modifier.fillMaxWidth().pane(RoundedCornerShape(20.dp), Palette.Code, outline = Palette.Hairline)) {
             Column(Modifier.padding(horizontal = 18.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -321,7 +405,7 @@ fun BackgroundResultItem(
                     var longer by remember(message.id) { mutableStateOf(false) }
                     Box(Modifier.animateContentSize()) {
                         if (expanded) {
-                            SelectionContainer { Markdown(message.text, style = MaterialTheme.typography.bodyMedium) }
+                            QuoteSelection(message.id, message.text) { Markdown(message.text, style = MaterialTheme.typography.bodyMedium) }
                         } else {
                             val preview = remember(message.text) { SpeechText.fromMarkdown(message.text).trim() }
                             Text(
@@ -384,12 +468,11 @@ private fun ShimmerText(text: String) {
     Text("$text$dots", style = MaterialTheme.typography.bodyLarge, color = Palette.TextSecondary)
 }
 
-/** beautifului.dev's "Thought for 4 seconds ⌄": a quiet line that expands into the agent's steps as tool chips. */
 @Composable
 private fun WorkPanel(message: UiMessage) {
     var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    if (message.isStreaming) {
+    if (message.isStreaming && message.approval == null) {
         LaunchedEffect(message.id) {
             while (true) {
                 now = System.currentTimeMillis()
@@ -400,6 +483,7 @@ private fun WorkPanel(message: UiMessage) {
     val running = message.steps.lastOrNull { it.running }
     val title = when {
         message.isStreaming && message.stopping -> stringResource(Res.string.status_stopping)
+        message.approval != null -> stringResource(Res.string.approval_waiting)
         message.isStreaming && running != null -> stringResource(Res.string.work_running_tool, prettyToolName(running.title))
         message.isStreaming -> stringResource(Res.string.work_running)
         else -> {
@@ -407,13 +491,8 @@ private fun WorkPanel(message: UiMessage) {
             if (ms != null && ms > 0) stringResource(Res.string.work_done_duration, formatDuration(ms)) else stringResource(Res.string.work_done)
         }
     }
-    val elapsed = message.startedAtMs?.let { formatDuration(now - it) }
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .animateContentSize(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
+    val elapsed = message.workingTime(now)?.let(::formatDuration)
+    Column(Modifier.fillMaxWidth().animateContentSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             Modifier
                 .clip(RoundedCornerShape(12.dp))
@@ -422,7 +501,9 @@ private fun WorkPanel(message: UiMessage) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (message.isStreaming) {
+            if (message.approval != null) {
+                Icon(Icons.Outlined.Shield, null, tint = Palette.SparkAmber, modifier = Modifier.size(20.dp))
+            } else if (message.isStreaming) {
                 DudanMark(size = 20.dp, working = true)
             } else {
                 DudanMark(size = 18.dp)
@@ -435,7 +516,7 @@ private fun WorkPanel(message: UiMessage) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            if (message.isStreaming && elapsed != null) {
+            if (message.isStreaming && message.approval == null && elapsed != null) {
                 Text(elapsed, style = MaterialTheme.typography.bodyMedium, color = Palette.TextTertiary)
             }
             Icon(
@@ -447,9 +528,7 @@ private fun WorkPanel(message: UiMessage) {
         }
         AnimatedVisibility(expanded, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
             Column(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 4.dp, top = 2.dp, bottom = 4.dp),
+                Modifier.fillMaxWidth().padding(start = 4.dp, top = 2.dp, bottom = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (message.reasoning.isNotBlank()) {
@@ -488,10 +567,6 @@ private fun StepItem(step: Step) {
     }
 }
 
-/**
- * One step as a beautifului.dev tool chip: icon, a bold label and, for tools, the call itself in a
- * monospace pill on the same line. Prose details (thoughts, a subagent's result) go underneath.
- */
 @Composable
 private fun StepRow(
     icon: @Composable () -> Unit,
@@ -528,13 +603,7 @@ private fun StepRow(
                 }
             }
             if (!monospace && !detail.isNullOrBlank() && detailLines > 0) {
-                Text(
-                    detail,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Palette.TextSecondary,
-                    maxLines = detailLines,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Text(detail, style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary, maxLines = detailLines, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -543,9 +612,8 @@ private fun StepRow(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ApprovalCard(request: ApprovalRequest, onChoice: (String) -> Unit) {
-    // beautifului.dev's approval card: a darker card inside the chat card, one white primary choice.
-    val shape = RoundedCornerShape(20.dp)
-    Box(Modifier.fillMaxWidth().pane(shape, Palette.Code, outline = Palette.SparkAmber.copy(alpha = 0.4f))) {
+    val shape = RoundedCornerShape(24.dp)
+    Box(Modifier.fillMaxWidth().pane(shape, Palette.ChromeSolid)) {
         Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(Icons.Outlined.Shield, contentDescription = null, tint = Palette.SparkAmber, modifier = Modifier.size(22.dp))
@@ -562,11 +630,22 @@ private fun ApprovalCard(request: ApprovalRequest, onChoice: (String) -> Unit) {
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         color = Palette.TextPrimary,
-                        maxLines = 8,
-                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(14.dp),
                     )
                 }
+            }
+            Text(stringResource(Res.string.approval_scope), style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary)
+            var confirmAlways by remember(request) { mutableStateOf(false) }
+            if (confirmAlways) {
+                GlassDialog(
+                    onDismissRequest = { confirmAlways = false },
+                    title = { Text(stringResource(Res.string.approval_always_confirm)) },
+                    text = { Text(request.command ?: request.description.orEmpty()) },
+                    confirmButton = {
+                        TextButton(onClick = { confirmAlways = false; onChoice("always") }) { Text(approvalLabel("always")) }
+                    },
+                    dismissButton = { TextButton(onClick = { confirmAlways = false }) { Text(stringResource(Res.string.cancel)) } },
+                )
             }
             val primary = request.choices.firstOrNull { it != "deny" }
             val accent = LocalAccent.current
@@ -577,7 +656,11 @@ private fun ApprovalCard(request: ApprovalRequest, onChoice: (String) -> Unit) {
                     Box(
                         Modifier
                             .then(if (isPrimary) Modifier.pane(CircleShape, accent.color) else Modifier.outlined(CircleShape))
-                            .clickable(enabled = request.pendingChoice == null) { onChoice(choice) },
+                            .clickable(enabled = request.pendingChoice == null) {
+                                if (choice == "always") confirmAlways = true else onChoice(choice)
+                            }
+                            .heightIn(min = 44.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
                         Row(
                             Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -615,15 +698,14 @@ private fun ErrorRow(message: String, onRetry: (() -> Unit)?) {
             Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = Palette.Danger, modifier = Modifier.size(20.dp))
             Text(message, style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary, modifier = Modifier.weight(1f))
             if (onRetry != null) {
-                PlainIconButton(Icons.Rounded.Refresh, stringResource(Res.string.action_retry), onClick = onRetry, size = 40.dp, iconSize = 22.dp)
+                PlainIconButton(Icons.Rounded.Refresh, stringResource(Res.string.action_retry), onClick = onRetry, size = 44.dp, iconSize = 22.dp)
             }
         }
     }
 }
 
 @Composable
-private fun ActionRow(reply: String, speaking: Boolean, onSpeak: (() -> Unit)?) {
-    // OpenUI blocks are copied and shared as the markdown they stand for.
+private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit) {
     val text = remember(reply) { OpenUiText.expand(reply) }
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) {
@@ -637,18 +719,18 @@ private fun ActionRow(reply: String, speaking: Boolean, onSpeak: (() -> Unit)?) 
             if (copied) Icons.Rounded.Check else Icons.Outlined.ContentCopy,
             stringResource(Res.string.action_copy),
             onClick = { copyToClipboard(text); copied = true },
-            size = 44.dp, iconSize = 22.dp,
+            size = 44.dp,
+            iconSize = 20.dp,
         )
         Spacer(Modifier.weight(1f))
-        if (onSpeak != null) {
-            PlainIconButton(
-                if (speaking) Icons.Outlined.Stop else Icons.AutoMirrored.Outlined.VolumeUp,
-                stringResource(if (speaking) Res.string.action_stop_reading else Res.string.action_read_aloud),
-                onClick = onSpeak,
-                size = 44.dp, iconSize = 22.dp,
-                tint = if (speaking) LocalAccent.current.soft else Palette.Icon,
-            )
-        }
+        PlainIconButton(
+            if (speaking) Icons.Outlined.Stop else Icons.AutoMirrored.Outlined.VolumeUp,
+            stringResource(if (speaking) Res.string.action_stop_reading else Res.string.action_read_aloud),
+            onClick = onSpeak,
+            size = 44.dp,
+            iconSize = 20.dp,
+            tint = if (speaking) LocalAccent.current.soft else Palette.Icon,
+        )
     }
 }
 
@@ -657,9 +739,8 @@ fun prettyToolName(raw: String): String {
     return cleaned.replaceFirstChar { it.uppercase() }
 }
 
-/** Tool steps are often sub-second, so show one decimal below ten seconds. */
 fun formatStepDuration(seconds: Double): String =
-    if (seconds < 10) String.format(java.util.Locale.ROOT, "%.1fs", seconds) else formatDuration((seconds * 1000).toLong())
+    if (seconds < 10) String.format(Locale.ROOT, "%.1fs", seconds) else formatDuration((seconds * 1000).toLong())
 
 fun formatDuration(ms: Long): String {
     val totalSeconds = (ms / 1000).coerceAtLeast(0)

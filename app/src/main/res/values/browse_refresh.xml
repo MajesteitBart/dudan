@@ -1,0 +1,31 @@
+<resources>
+    <string name="refresh_search">Search Dudan</string>
+    <string name="refresh_search_recent">Recent searches</string>
+    <string name="refresh_clear_recent">Clear history</string>
+    <string name="refresh_conversations">Chats</string>
+    <string name="refresh_preferences">Personal</string>
+    <string name="refresh_voice">Assistant and voice</string>
+    <string name="refresh_services">Connections and data</string>
+    <string name="refresh_theme">Theme</string>
+    <string name="refresh_light">Light</string>
+    <string name="refresh_dark">Dark</string>
+    <string name="refresh_system">System</string>
+    <string name="refresh_settings_search">Search settings</string>
+    <string name="refresh_connection">Server, access key and names</string>
+    <string name="refresh_models">Models for each mode</string>
+    <string name="refresh_voices">Languages and voices for replies</string>
+    <string name="refresh_speech">Dictation language and pauses</string>
+    <string name="refresh_assistant">Direct listening, wake word and microphone</string>
+    <string name="refresh_files">Notifications, rich replies and uploads</string>
+    <string name="refresh_phone">Phone access via Tailscale</string>
+    <string name="refresh_appearance">Theme, background and accent colour</string>
+    <string name="refresh_history">Chat sources</string>
+    <string name="refresh_show_key">Show access key</string>
+    <string name="refresh_hide_key">Hide access key</string>
+    <string name="refresh_cached">Recent files and photos</string>
+    <string name="refresh_shortcuts">Quick links</string>
+    <string name="refresh_see_all">Show all %1$d</string>
+    <string name="refresh_fewer">Show fewer</string>
+    <string name="pref_on">On</string>
+    <string name="pref_off">Off</string>
+</resources>

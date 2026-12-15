@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan
 
+import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.Harness
 import java.io.ByteArrayInputStream
 import java.io.InputStream
@@ -19,6 +20,7 @@ import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.UploadClient
 import nl.bartvandermeeren.dudan.ui.isModelPhoto
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -95,6 +97,10 @@ class AttachmentNotesTest {
         // A title cut from the first message can end in the middle of a note.
         val cut = AttachmentNotes.compose("", listOf(pdf, video)).take(40)
         assertEquals("Bart's off", SessionSummary("s", cut, null, "api_server", null, null, false, 1).displayTitle)
+        val note = AttachmentNotes.note(video)
+        for (end in note.indexOf("'. It") until note.length) {
+            assertEquals("clip.mp4", AttachmentNotes.clean(note.take(end)))
+        }
         assertEquals("Plain title", AttachmentNotes.clean("Plain title"))
     }
 
@@ -146,6 +152,71 @@ class UploadClientTest {
     }
 
     private val bytes = ByteArray(700 * 1024) { (it % 251).toByte() }
+
+    @Test
+    fun pairedUploadsIgnoreOldOverridesAndBindEveryRequestToTheHttpsOrigin() = runBlocking {
+        val origin = "https://chat.example.invalid"
+        val digest = MessageDigest.getInstance("SHA-256").digest(origin.toByteArray())
+        val binding = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+        val credentials = listOf("a".repeat(32), "b".repeat(43), "c".repeat(43)).joinToString(".")
+        val key = "dudan1.$binding.$credentials"
+        val settings = AppSettings(serverUrl = origin, apiKey = key, uploadUrl = "https://other.invalid")
+        val paths = mutableListOf<String>()
+        val sha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("Bearer dudan1.$credentials", request.header("Authorization"))
+            assertEquals("chat.example.invalid", request.url.host)
+            paths += request.method + " " + request.url.encodedPath
+            val body = when (request.method) {
+                "GET" -> """{"ok":true,"max_bytes":262144000,"chunk_bytes":2097152}"""
+                "POST" -> """{"id":"id.tag","offset":0,"chunk_bytes":2097152}"""
+                "PUT" -> {
+                    assertEquals("0", request.url.queryParameter("offset"))
+                    """{"complete":true,"path":"/fixture/movie.mp4","sha256":"$sha"}"""
+                }
+                else -> "{}"
+            }
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("OK").body(body.toResponseBody()).build()
+        }.build()
+        val paired = UploadClient(http) { settings.uploads }
+        assertEquals(UploadClient.Health(262144000, 2097152), paired.health())
+        var handle: UploadClient.UploadHandle? = null
+        assertEquals("/fixture/movie.mp4", paired.upload(source(bytes), onCreated = { handle = it }).path)
+        paired.delete(requireNotNull(handle))
+        for (bad in listOf("http://chat.example.invalid", "https://other.invalid", "$origin/other", "$origin:8443")) {
+            val wrong = paired.forServer(settings.copy(serverUrl = bad).uploads)
+            assertTrue(runCatching { wrong.health() }.isFailure)
+            assertTrue(runCatching { wrong.upload(source(bytes)) }.isFailure)
+        }
+        assertEquals(listOf("GET /health", "POST /uploads", "PUT /uploads/id.tag", "DELETE /uploads/id.tag"), paths)
+    }
+
+    @Test
+    fun pairedHealthRecoversAnIdleConnectionButCannotFollowARedirect() = runBlocking {
+        MockWebServer().use { host ->
+            host.start()
+            val origin = "https://chat.example.invalid"
+            val digest = MessageDigest.getInstance("SHA-256").digest(origin.toByteArray())
+            val binding = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+            val key = listOf("dudan1", binding, "a".repeat(32), "b".repeat(43), "c".repeat(43)).joinToString(".")
+            val healthy = MockResponse().setBody("""{"ok":true,"max_bytes":262144000,"chunk_bytes":2097152}""")
+            host.enqueue(healthy)
+            host.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+            host.enqueue(healthy)
+            host.enqueue(MockResponse().setResponseCode(307).addHeader("Location", host.url("/wrong")))
+            host.enqueue(healthy)
+            // Map the checked test origin to a local socket only inside this test.
+            val http = OkHttpClient.Builder().retryOnConnectionFailure(false).addInterceptor { chain ->
+                chain.proceed(chain.request().newBuilder().url(host.url("/health")).build())
+            }.build()
+            val client = UploadClient(http) { UploadClient.Config(origin, key) }
+            repeat(2) { assertEquals(UploadClient.Health(262144000, 2097152), client.health()) }
+            assertTrue(runCatching { client.health() }.isFailure)
+            assertEquals(4, host.requestCount)
+        }
+    }
 
     @Test
     fun uploadsInChunksAndReturnsThePath() = runBlocking {

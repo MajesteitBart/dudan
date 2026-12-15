@@ -93,7 +93,7 @@ object AttachmentNotes {
         val (text, files) = parse(preview)
         val cut = cutNote.find(text)
         val words = (if (cut != null) text.substring(0, cut.range.first) else text).trim()
-        val names = files.map { it.name } + listOfNotNull(cut?.groupValues?.get(1)?.substringBefore("'. It is saved")?.trim()?.takeIf { it.isNotEmpty() }?.let(::decodeName))
+        val names = files.map { it.name } + listOfNotNull(cut?.groupValues?.get(1)?.substringBefore("'")?.trim()?.takeIf { it.isNotEmpty() }?.let(::decodeName))
         return words.ifBlank { names.joinToString(", ") }
     }
 

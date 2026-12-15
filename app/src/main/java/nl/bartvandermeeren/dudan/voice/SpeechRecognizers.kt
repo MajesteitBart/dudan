@@ -18,12 +18,19 @@ object SpeechRecognizers {
         "com.samsung.android.bixby.agent",
     )
 
+    // A second installation (for example a debug build) has a different package but the same
+    // forwarding service. The two proxies must never delegate recognition to one another.
+    internal fun isExternal(ownPackage: String, servicePackage: String, serviceClass: String): Boolean =
+        ownPackage != servicePackage &&
+            serviceClass != "nl.bartvandermeeren.aight.assist.AightRecognitionService" &&
+            serviceClass != "nl.bartvandermeeren.dudan.assist.DudanRecognitionService"
+
     /** Installed recognition services other than ours, best first. */
     fun candidates(context: Context): List<ComponentName> {
         val services = context.packageManager
             .queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
             .map { ComponentName(it.serviceInfo.packageName, it.serviceInfo.name) }
-            .filter { it.packageName != context.packageName }
+            .filter { isExternal(context.packageName, it.packageName, it.className) }
         return services.sortedBy { service ->
             preferredPackages.indexOf(service.packageName).let { if (it < 0) preferredPackages.size else it }
         }

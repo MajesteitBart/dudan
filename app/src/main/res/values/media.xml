@@ -1,0 +1,21 @@
+<resources>
+    <string name="media_view">Open photo</string>
+    <string name="media_play">Play video</string>
+    <string name="media_pause">Pause video</string>
+    <string name="media_missing">This video is no longer available on this device. Share the original again to play it.</string>
+    <string name="media_error">Couldn’t open this attachment.</string>
+    <string name="media_crop">Crop</string>
+    <string name="media_draw">Draw</string>
+    <string name="media_cover">Cover</string>
+    <string name="media_ask">Ask</string>
+    <string name="media_hint">Describe an edit for the chat</string>
+    <string name="media_drop">Discard</string>
+    <string name="media_discard">Discard your changes?</string>
+    <string name="media_redo">Redo</string>
+    <string name="media_add">Add to chat</string>
+    <string name="media_apply">Done</string>
+    <string name="media_apply_crop">Apply crop</string>
+    <string name="media_reset">Reset</string>
+    <string name="media_move">Drag to move. Pinch to resize.</string>
+    <string name="media_brush">Brush width</string>
+</resources>

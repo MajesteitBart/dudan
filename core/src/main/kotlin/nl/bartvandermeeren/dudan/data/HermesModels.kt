@@ -35,7 +35,10 @@ internal fun JsonObject.bool(key: String): Boolean? =
  * A page of chats, and [serverSeconds], the server's clock when it listed them: its Date header, which counts whole
  * seconds. Null when it sent none.
  */
-data class SessionListing(val sessions: List<SessionSummary>, val serverSeconds: Double?)
+data class SessionListing(
+    val sessions: List<SessionSummary>, val serverSeconds: Double?, val hasMore: Boolean = false,
+    val titlesPending: Boolean = false,
+)
 
 /** A chat in the drawer. [jobId] is set on a chat Clark made for a scheduled task's results; Hermes sends none. */
 data class SessionSummary(
@@ -51,18 +54,38 @@ data class SessionSummary(
     /** Made by this app for a chat Hermes hasn't listed yet, so its times are the device's clock, not Hermes'. */
     val local: Boolean = false,
 ) {
+    // A server or manual title always wins. The preview can be the beginning of a
+    // structured annotation request, including bundle ids and tool instructions.
     val displayTitle: String
-        get() = title?.let(AttachmentNotes::clean)?.trim()?.takeIf { it.isNotEmpty() }
-            ?: preview?.let(AttachmentNotes::clean)?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() }?.take(80)
-            ?: ""
+        get() {
+            val label = title?.let(AttachmentNotes::clean)?.trim().orEmpty()
+            if (label.isNotEmpty() && !annotationHeader.matches(label)) return label
+            val text = preview?.let(AttachmentNotes::clean)?.trim().orEmpty()
+            if (annotationHeader.matches(text.substringBefore('\n').trim()) || annotationHeader.matches(label)) {
+                return annotationNote.find(text)?.groupValues?.get(1)?.trim()?.take(70) ?: "AnnotateThis"
+            }
+            return text.lineSequence().first().trim().take(80)
+        }
+
+    val displayPreview: String?
+        get() {
+            val text = preview?.let(AttachmentNotes::clean)?.trim() ?: return null
+            if (text.isBlank() || annotationHeader.matches(text.substringBefore('\n').trim())) return null
+            val heading = displayTitle
+            if (title.isNullOrBlank() || text.equals(heading, ignoreCase = true)) return null
+            return text.takeUnless { heading.length >= 32 && it.startsWith(heading.trimEnd('…', '.'), ignoreCase = true) }
+        }
 
     companion object {
+        private val annotationHeader = Regex("<annotated_(?:image|video)>")
+        private val annotationNote = Regex("""(?m)^\d+\.\s+([^\r\n]+)""")
+
         fun from(o: JsonObject): SessionSummary? {
             val id = o.str("id") ?: return null
             return SessionSummary(
                 id = id,
-                title = o.str("title"),
-                preview = o.str("preview"),
+                title = o.str("title")?.takeUnless(WorkerReports::isReportPreview),
+                preview = o.str("preview")?.takeUnless(WorkerReports::isReportPreview),
                 source = o.str("source"),
                 startedAt = o.dbl("started_at"),
                 lastActive = o.dbl("last_active") ?: o.dbl("started_at"),
@@ -317,6 +340,26 @@ data class ServerCapabilities(val model: String?, val endpoints: Set<String>, va
     }
 }
 
+/** Configuration from the task definition. Never substitute the chat's current model. */
+data class TaskSettings(
+    val type: String, val model: String?, val profile: String?, val provider: String?,
+    val inherited: Boolean, val reasoning: String?, val timeoutMs: Int?, val maxCalls: Int?,
+) {
+    companion object {
+        fun from(value: JsonElement?): TaskSettings? {
+            val o = value.asObject() ?: return null
+            val type = o.str("type")?.takeIf { it in setOf("script", "gated", "agent") } ?: return null
+            val timeout = o.int("timeout_ms")?.takeIf { it > 0 }
+            if (type == "script") return TaskSettings(type, null, null, null, false, null, timeout, null)
+            return TaskSettings(type, o.str("model")?.takeIf { it.isNotBlank() } ?: return null,
+                o.str("profile"), o.str("provider"), o.bool("inherited") == true,
+                o.str("reasoning"), timeout, o.int("max_calls")?.takeIf { it > 0 })
+        }
+    }
+}
+
+data class TaskDetail(val prompt: String?, val settings: TaskSettings?)
+
 /**
  * A scheduled task from GET /api/jobs, in Hermes' shape or Clark's imitation of it. [schedule] is the server's own
  * display text; [scheduleExpr] the raw schedule (a cron, Clark's `at YYYY-MM-DDTHH:MM`, Hermes' `run_at` or
@@ -344,6 +387,8 @@ data class JobInfo(
     val deliver: String? = null,
     val sessionId: String? = null,
     val lastShadow: Boolean = false,
+    val running: Boolean = false,
+    val settings: TaskSettings? = null,
 ) {
     /** The zone whose clock the server runs this task's cron on, when it says and it's a zone Java knows. */
     val zoneId: ZoneId? get() = timezone?.let { runCatching { ZoneId.of(it) }.getOrNull() }
@@ -376,6 +421,8 @@ data class JobInfo(
                 deliver = o.str("deliver"),
                 sessionId = o.str("session_id")?.takeIf { it.isNotBlank() },
                 lastShadow = o.bool("last_shadow") ?: false,
+                running = o.str("state") == "running",
+                settings = TaskSettings.from(o["settings"]),
             )
         }
     }

@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
@@ -189,7 +190,8 @@ private fun AnnotatedString.Builder.appendChildren(parent: Node, link: Color) {
 
 private fun AnnotatedString.Builder.appendInline(node: Node, link: Color) {
     when (node) {
-        is MdText -> append(node.literal)
+        is MdText -> if (node.parent is Link || node.parent is Image) append(node.literal)
+            else append(threadText(node.literal, link, emptyMap()))
         is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { appendChildren(node, link) }
         is StrongEmphasis -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { appendChildren(node, link) }
         is Strikethrough -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { appendChildren(node, link) }
@@ -281,15 +283,13 @@ private fun TableView(node: TableBlock, style: TextStyle) {
     }
     val columns = rows.maxOfOrNull { it.cells.size } ?: 0
     val cellStyle = style.copy(fontSize = 15.sp, lineHeight = 22.sp)
-    TableGrid(rows.size, columns) { r, col ->
+    TableGrid(rows.size, columns, headerRows = rows.takeWhile { it.header }.size) { r, col ->
         val row = rows[r]
         Text(
             row.cells.getOrElse(col) { AnnotatedString("") },
             style = if (row.header) cellStyle.copy(fontWeight = FontWeight.SemiBold) else cellStyle,
             color = Palette.TextPrimary,
-            modifier = Modifier
-                .background(if (row.header) Palette.Surface else Color.Transparent)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
         )
     }
 }
@@ -300,8 +300,12 @@ private fun TableView(node: TableBlock, style: TextStyle) {
  * Cells are measured once because OpenUI components such as LazyRow cannot answer intrinsic queries.
  */
 @Composable
-fun TableGrid(rowCount: Int, columnCount: Int, alignRight: List<Boolean> = emptyList(), cell: @Composable (row: Int, column: Int) -> Unit) {
+fun TableGrid(
+    rowCount: Int, columnCount: Int, alignRight: List<Boolean> = emptyList(), headerRows: Int = 1,
+    cell: @Composable (row: Int, column: Int) -> Unit,
+) {
     if (rowCount == 0 || columnCount == 0) return
+    val headerColor = Palette.Surface
     val rowBottoms = remember(rowCount) { IntArray(rowCount) }
     Box(
         Modifier
@@ -318,6 +322,10 @@ fun TableGrid(rowCount: Int, columnCount: Int, alignRight: List<Boolean> = empty
                 }
             },
             modifier = Modifier.drawWithContent {
+                // A short label occupies only part of its column. Paint the entire measured header once.
+                if (headerRows > 0) {
+                    drawRect(headerColor, size = Size(size.width, rowBottoms[headerRows - 1].toFloat()))
+                }
                 drawContent()
                 val stroke = 1.dp.toPx()
                 rowBottoms.dropLast(1).forEach { y ->
@@ -346,7 +354,8 @@ fun TableGrid(rowCount: Int, columnCount: Int, alignRight: List<Boolean> = empty
                     repeat(columnCount) { c ->
                         val measured = placeables[r * columnCount + c]
                         val inset = if (alignRight.getOrElse(c) { false }) widths[c] - measured.width else 0
-                        measured.placeRelative(left + inset, top)
+                        val verticalInset = if (r < headerRows) (heights[r] - measured.height) / 2 else 0
+                        measured.placeRelative(left + inset, top + verticalInset)
                         left += widths[c]
                     }
                     top += heights[r]

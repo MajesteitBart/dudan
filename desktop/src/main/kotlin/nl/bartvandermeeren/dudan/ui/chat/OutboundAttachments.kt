@@ -1,9 +1,13 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -12,45 +16,78 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.desktop.DesktopFiles
+import nl.bartvandermeeren.dudan.desktop.DesktopSettings
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.components.FileKind
+import nl.bartvandermeeren.dudan.ui.components.ImageCodec
+import nl.bartvandermeeren.dudan.ui.components.ImageLimits
 import nl.bartvandermeeren.dudan.ui.components.formatBytes
 import nl.bartvandermeeren.dudan.ui.components.pane
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
+import org.jetbrains.skia.Image as SkiaImage
+
+private const val PREVIEW_MAX_DIMENSION = 1600
+internal const val LIBRARY_THUMBNAIL_DIMENSION = 512
+
+private data class CachedPreview(val skia: SkiaImage, val bitmap: ImageBitmap)
+
+/** Decoded previews by SHA-256, so scrolling back to an image doesn't download it again. */
+private val previewCache = object : LinkedHashMap<String, CachedPreview>(32, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedPreview>?) = size > 32
+}
+
+private val noPreview = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+private val previewDecodes = Semaphore(1)
 
 /**
- * Files the agent returned with an answer, as on the phone; see docs/outbound-attachments.md. Each has
- * Save file, which asks where it goes in Windows' own save dialog. Nothing is opened or run: Show in
- * folder points Explorer at the saved file. A save runs in [saves], so it keeps going while its row
- * scrolls away.
+ * Files the agent returned with an answer; see docs/outbound-attachments.md. Images render inline
+ * at their own aspect ratio and open in MediaViewer/PhotoEditor when clicked; every file has
+ * Save file + Show in folder.
  */
 @Composable
-fun OutboundAttachments(api: HermesApi, sessionId: String, attachments: List<OutboundAttachment>, saves: AttachmentSaves) {
+fun OutboundAttachments(
+    api: HermesApi,
+    sessionId: String,
+    attachments: List<OutboundAttachment>,
+    saves: AttachmentSaves,
+    onUse: AcceptPhoto? = null,
+) {
     // Metadata names its chat; a file listed under another chat doesn't show in this one.
     attachments.filter { it.sessionId == sessionId }.forEach { file ->
-        key(file.inputId, file.index, file.sha256) { OutboundAttachmentItem(api, file, saves) }
+        key(file.inputId, file.index, file.sha256) { OutboundAttachmentItem(api, file, saves, onUse) }
     }
 }
 
@@ -95,8 +132,7 @@ class AttachmentSaves(private val scope: CoroutineScope) {
                 states.remove(key)
                 throw e
             } catch (e: Exception) {
-                // 404 and 410: the server no longer has the bytes, or not for this chat.
-                State.Failed(if (e is HermesApi.HermesException && e.status in setOf(404, 410)) Res.string.attachment_gone else Res.string.attachment_save_failed)
+                State.Failed(problemFor(e, Res.string.attachment_save_failed))
             }
         }
     }
@@ -104,7 +140,6 @@ class AttachmentSaves(private val scope: CoroutineScope) {
     private suspend fun save(api: HermesApi, file: OutboundAttachment, target: File) {
         val partial = withContext(Dispatchers.IO) { File.createTempFile(".dudan-", ".part", target.absoluteFile.parentFile) }
         try {
-            // Deletes the partial file itself when the download or the check fails.
             api.downloadAttachment(file, partial)
             withContext(Dispatchers.IO) { Files.move(partial.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING) }
         } finally {
@@ -114,40 +149,166 @@ class AttachmentSaves(private val scope: CoroutineScope) {
 }
 
 @Composable
-private fun OutboundAttachmentItem(api: HermesApi, file: OutboundAttachment, saves: AttachmentSaves) {
+private fun OutboundAttachmentItem(
+    api: HermesApi,
+    file: OutboundAttachment,
+    saves: AttachmentSaves,
+    onUse: AcceptPhoto?,
+) {
+    var expanded by remember { mutableStateOf<Media?>(null) }
+    expanded?.let { MediaViewer(it, onClose = { expanded = null }, onUse = onUse) }
+
+    val wantsPreview = file.previewable && file.sha256 !in noPreview
+    var preview by remember { mutableStateOf(if (wantsPreview) synchronized(previewCache) { previewCache[file.sha256] } else null) }
+    var loading by remember { mutableStateOf(wantsPreview && preview == null) }
+    var previewProblem by remember { mutableStateOf<StringResource?>(null) }
+    var retry by remember { mutableIntStateOf(0) }
+
     val state = saves[file]
     val saving = state == AttachmentSaves.State.Saving
     val title = stringResource(Res.string.attachment_save)
+
+    LaunchedEffect(api, file, retry) {
+        if (!wantsPreview || preview != null) return@LaunchedEffect
+        loading = true
+        previewProblem = null
+        try {
+            val decoded = withVerifiedFile(api, file) { temp ->
+                previewDecodes.withPermit { decodePreview(temp, PREVIEW_MAX_DIMENSION) }
+            }
+            synchronized(previewCache) { previewCache[file.sha256] = decoded }
+            preview = decoded
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: NoPreview) {
+            noPreview += file.sha256
+        } catch (e: Exception) {
+            previewProblem = problemFor(e, Res.string.attachment_unavailable)
+        } finally {
+            loading = false
+        }
+    }
+
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
+        Column(
             Modifier
                 .widthIn(max = 420.dp)
                 .fillMaxWidth()
-                .pane(RoundedCornerShape(18.dp), Palette.Card)
-                .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                .pane(RoundedCornerShape(20.dp), Palette.ChromeSolid)
+                .then(
+                    when {
+                        preview != null -> Modifier.clickable(onClickLabel = stringResource(Res.string.media_view)) {
+                            expanded = Media.Photo { preview?.skia }
+                        }
+                        DesktopFiles.safeVideoExtension(file.mime) != null -> Modifier.clickable(onClickLabel = stringResource(Res.string.media_play)) {
+                            expanded = Media.ReturnedVideo(api, file)
+                        }
+                        else -> Modifier
+                    },
+                ),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            FileKind(file.mime, file.name)
-            Column(Modifier.weight(1f)) {
-                Text(file.name, style = MaterialTheme.typography.labelLarge, color = Palette.TextPrimary, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                Text(formatBytes(file.size), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
+            preview?.let { item ->
+                Image(
+                    item.bitmap,
+                    contentDescription = file.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .heightIn(max = 320.dp)
+                        .aspectRatio(item.bitmap.width.toFloat() / item.bitmap.height.coerceAtLeast(1)),
+                )
             }
-            if (state is AttachmentSaves.State.Saved) {
-                TextButton(onClick = { DesktopFiles.showInFolder(state.file) }) { Text(stringResource(Res.string.desktop_show_in_folder)) }
-            }
-            TextButton(
-                onClick = { DesktopFiles.saveAs(title, file.name)?.let { saves.start(api, file, it) } },
-                enabled = !saving,
+            Row(
+                Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(title)
+                FileKind(file.mime, file.name)
+                Column(Modifier.weight(1f)) {
+                    Text(file.name, style = MaterialTheme.typography.labelLarge, color = Palette.TextPrimary, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                    Text(formatBytes(file.size), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
+                }
+                if (state is AttachmentSaves.State.Saved) {
+                    TextButton(onClick = { DesktopFiles.showInFolder(state.file) }) {
+                        Text(stringResource(Res.string.desktop_show_in_folder))
+                    }
+                }
+                TextButton(
+                    onClick = { DesktopFiles.saveAs(title, file.name)?.let { saves.start(api, file, it) } },
+                    enabled = !saving,
+                ) {
+                    Text(title)
+                }
+            }
+            if (loading || saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+        previewProblem?.let { message ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(message), style = MaterialTheme.typography.bodySmall, color = Palette.Danger, modifier = Modifier.weight(1f, fill = false))
+                if (message != Res.string.attachment_gone) {
+                    TextButton(onClick = { retry++ }) { Text(stringResource(Res.string.action_retry)) }
+                }
             }
         }
-        if (saving) LinearProgressIndicator(Modifier.widthIn(max = 420.dp).fillMaxWidth())
         when (state) {
-            is AttachmentSaves.State.Failed -> Text(stringResource(state.message), style = MaterialTheme.typography.bodySmall, color = Palette.Danger)
+            is AttachmentSaves.State.Failed -> if (state.message != previewProblem) {
+                Text(stringResource(state.message), style = MaterialTheme.typography.bodySmall, color = Palette.Danger)
+            }
             is AttachmentSaves.State.Saved -> Text(stringResource(Res.string.attachment_saved), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
             AttachmentSaves.State.Saving, null -> Unit
         }
     }
+}
+
+private fun problemFor(error: Exception, otherwise: StringResource): StringResource =
+    if (error is HermesApi.HermesException && error.status in setOf(404, 410)) Res.string.attachment_gone else otherwise
+
+/**
+ * Downloads [file] into a private temporary file, runs [use] on the verified copy off the main thread,
+ * and deletes it again even when cancelled or failing.
+ */
+internal suspend fun <T> withVerifiedFile(api: HermesApi, file: OutboundAttachment, use: suspend (File) -> T): T {
+    val temp = withContext(Dispatchers.IO) { AttachmentTemp.create(file.mime) }
+    try {
+        api.downloadAttachment(file, temp)
+        withContext(Dispatchers.IO) { DesktopFiles.markFromWeb(temp) }
+        return withContext(Dispatchers.IO) { use(temp) }
+    } finally {
+        temp.delete()
+    }
+}
+
+/** Grid previews use the same size, digest and pixel checks as the chat, with a tighter data budget. */
+internal suspend fun libraryThumbnail(api: HermesApi, file: OutboundAttachment): ImageBitmap? {
+    if (!file.previewable || file.size > 2L * 1024 * 1024) return null
+    synchronized(previewCache) { previewCache[file.sha256]?.bitmap }?.let { return it }
+    return withVerifiedFile(api, file) { temp ->
+        previewDecodes.withPermit { decodePreview(temp, LIBRARY_THUMBNAIL_DIMENSION).bitmap }
+    }
+}
+
+private object AttachmentTemp {
+    private var swept = false
+
+    @Synchronized
+    fun create(mime: String): File {
+        val dir = File(DesktopSettings.defaultDir(), "cache/attachments").apply { mkdirs() }
+        if (!swept) {
+            dir.listFiles()?.forEach { it.delete() }
+            swept = true
+        }
+        val ext = DesktopFiles.safeTempExtension(mime)
+        return File.createTempFile("attachment-", ".$ext", dir)
+    }
+}
+
+private class NoPreview(message: String) : IOException(message)
+
+private fun decodePreview(file: File, maxDimension: Int): CachedPreview {
+    val maxPixels = file.inputStream().buffered().use(ImageLimits::maxPixels)
+    val bytes = file.readBytes()
+    val raw = runCatching { SkiaImage.makeFromEncoded(bytes) }.getOrNull() ?: throw NoPreview("Invalid image")
+    if (!ImageLimits.allows(raw.width, raw.height, maxPixels)) throw NoPreview("Unsupported image size")
+    val scaled = ImageCodec.decodeSkiaImage(bytes, maxDimension) ?: throw NoPreview("Decode failed")
+    return CachedPreview(scaled, scaled.toComposeImageBitmap())
 }

@@ -9,6 +9,7 @@ import nl.bartvandermeeren.dudan.openui.OpenUiParser
 import nl.bartvandermeeren.dudan.openui.OpenUiText
 import nl.bartvandermeeren.dudan.openui.Pending
 import nl.bartvandermeeren.dudan.openui.UiNode
+import nl.bartvandermeeren.dudan.ui.openui.FormScope
 import nl.bartvandermeeren.dudan.ui.openui.ImageClaim
 import nl.bartvandermeeren.dudan.ui.openui.OpenUiHost
 import nl.bartvandermeeren.dudan.ui.openui.OpenUiScope
@@ -260,6 +261,59 @@ class OpenUiTextTest {
             val root = OpenUiEvaluator(OpenUiParser.parse(body), emptyMap()).root()
             assertTrue(body, OpenUiText.hasRenderableRoot(root))
         }
+    }
+
+    @Test
+    fun formReceiptUsesTheSubmittedChoiceAndCommentOnlyAfterAcceptance() {
+        val program = OpenUiParser.parse("""
+            root = Form("review", Buttons([submit]), [choice, comment])
+            submit = Button("Submit answer", Action([@ToAssistant("My preference")]))
+            choice = FormControl("Review", RadioGroup("mode", [RadioItem("One at a time", "", "one"), RadioItem("All together", "", "all")], "one"))
+            comment = FormControl("Comment", TextArea("note"))
+        """.trimIndent())
+        val node = OpenUiEvaluator(program, emptyMap()).root() as UiNode
+        val button = node.node("buttons")!!.nodes("buttons").single()
+        val form = FormScope("review").also { it.node = node }
+        val sent = mutableListOf<String>()
+        var accept = false
+        val host = OpenUiHost(send = { if (accept) sent += it; accept }, openUrl = {})
+        val inputs = mutableStateMapOf<String, Any?>("review/mode" to "all", "review/note" to "Keep\nmy comment")
+        val scope = OpenUiScope(program, emptyMap(), mutableStateMapOf(), inputs, false, host) {}
+        fun submit() = scope.run(button["action"], "Submit answer", form)
+        submit()
+        assertNull(form.submitted)
+        accept = true
+        submit()
+        inputs.clear()
+        submit()
+        val summary = "Review: All together\nComment: Keep\nmy comment"
+        assertEquals(summary, form.submitted)
+        assertEquals("My preference\n\n$summary", sent.single())
+        val restored = FormScope("review").also { it.node = node }
+        assertEquals(summary, restored.previousAnswer(scope, sent.single()))
+        assertEquals("Comment: Other", restored.previousAnswer(scope, "My preference\n\nComment: Other"))
+        assertNull(restored.previousAnswer(scope, "My preference"))
+        assertNull(restored.previousAnswer(scope, "My preference\n\nReview: Unknown"))
+        assertNull(restored.previousAnswer(scope, "My preference\n\nReview: All together\nUnrelated: text"))
+        assertNull(restored.previousAnswer(scope, "My preference\n\nOther: All together"))
+        assertNull(restored.previousAnswer(scope, "Other\n\n$summary"))
+    }
+
+    @Test
+    fun invalidFormsAndOpeningLinksLeaveTheFormEditable() {
+        val program = OpenUiParser.parse("""
+            root = Form("review", Buttons([Button("Submit")]), [FormControl("Reason", Input("why", "", "text", {required: true}))])
+        """.trimIndent())
+        val form = FormScope("review").also { it.node = OpenUiEvaluator(program, emptyMap()).root() as UiNode }
+        val links = mutableListOf<String>()
+        val host = OpenUiHost(send = { error("Invalid form must not send") }, openUrl = { links += it })
+        val scope = OpenUiScope(program, emptyMap(), mutableStateMapOf(), mutableStateMapOf(), false, host) {}
+        scope.run(null, "Submit", form)
+        assertTrue("why" in form.errors)
+        assertNull(form.submitted)
+        scope.run(ActionStep.OpenUrl("https://example.com"), "View", form)
+        assertEquals(listOf("https://example.com"), links)
+        assertNull(form.submitted)
     }
 
     @Test

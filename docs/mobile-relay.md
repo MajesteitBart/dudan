@@ -4,7 +4,11 @@
 
 Use the [chat relay](../tools/edge-relay/server.mjs) to reach one private Booper profile over HTTPS. The phone needs no VPN. The private host opens an outbound SSH tunnel to a public edge running [Caddy](../tools/edge-relay/Caddyfile). Only the private host holds the Booper API key.
 
-The relay allows text runs, events, steering, stop, approvals, session creation, history, reply attachments and model discovery. It excludes desktop control, phone control, job management, session deletion, uploads and image sends. Each enrolled phone can read the profile's chats and run its agent. Choose a Booper profile whose tool permissions suit every enrolled phone.
+Each enrolled phone can read the profile's chats and run its agent. Choose a Booper profile whose tool permissions suit every enrolled phone. File uploads, inline photos and Agent Screen each require a separate device allowlist. The relay blocks phone control, job management and session deletion.
+
+Android sends photos to the session's `chat/stream` endpoint as inline images and reads the answer over SSE. A turn accepts up to eight images totaling 5 MiB before base64 encoding. Allow 8 MiB for that POST at the edge. Files use the separate chunked upload service.
+
+Agent Screen requires a Booper desktop with PNG polling enabled. Reopen the chat after enabling it. Take control pauses the agent. Closing the viewer releases control and leaves the agent paused until explicit handback. The relay scopes viewer IDs to the enrollment. Booper checks the conversation, grant, lease, epoch and input sequence. The phone cannot create or stop a desktop through these routes.
 
 ## Sending a follow-up
 
@@ -16,13 +20,13 @@ Android encrypts the [queue](../app/src/main/java/nl/bartvandermeeren/dudan/data
 
 ## 1. Check the software locally
 
-The local checks use synthetic data. The live tunnel, public certificate and Firebase delivery steps are a draft for the operator. Run the following in the checkout with Node 24.2 or later, Caddy 2.11.9, JDK 17 and Android SDK 36. Set `DUDAN_RELAY_HOST` to the intended DNS name for validation.
+The local checks use synthetic data. Choose one notification transport in step 5. Run the following in the checkout with Node 24.2 or later, Caddy 2.11.9, JDK 17 and Android SDK 36. Set `DUDAN_RELAY_HOST` to the intended DNS name for validation.
 
 ```sh
 node --version
 caddy version
 java -version
-node --test tools/edge-relay/server.test.mjs
+node --test tools/edge-relay/server.test.mjs tools/edge-relay/placements.test.mjs
 caddy validate --config tools/edge-relay/Caddyfile --adapter caddyfile
 ./gradlew testDebugUnitTest :app:assembleDebug
 ```
@@ -43,7 +47,16 @@ These operator steps grant access to chats. Use a private directory outside the 
 | `DUDAN_API_KEY` | Yes | Bearer for that channel, never an owner or admin key |
 | `DUDAN_DEVICE_FILE` | Yes | Absolute path to the device ID and secret hash registry |
 | `DUDAN_RELAY_DB` | Yes | Private SQLite file for device tokens, run IDs and pending wakes |
-| `DUDAN_FCM_FILE` | For push | Absolute path to the Firebase service account JSON |
+| `DUDAN_SKILL_DEVICES` | Optional | Comma-separated device IDs allowed to read the name and Markdown instructions of individual catalog skills. Leave unset for descriptions only. The instructions themselves can contain private text. |
+| `DUDAN_TITLE_DEVICES` | Optional | Device IDs, separated by commas, that may see local titles on untitled Dudan chats. Empty by default. |
+| `DUDAN_TITLE_HOME` | Optional | Private Linux directory with Qwen3 1.7B Q8_0 as `model.gguf` and llama.cpp b8070 under `bin/`. Requires Python 3 and memfd. |
+| `DUDAN_TITLE_DB` | Optional | Private SQLite file for generated labels and hashed keys. The relay uses the opening preview in memory and leaves original messages and manual titles alone. |
+| `DUDAN_TASK_DEVICES` | Optional | Comma-separated device IDs allowed to read scheduled task summaries. Leave unset to show only existing result chats. |
+| `DUDAN_UPLOAD_DEVICES` | Optional | Comma-separated device IDs from the registry that may upload files. Leave unset to disable uploads. |
+| `DUDAN_IMAGE_DEVICES` | Optional | Comma-separated device IDs allowed to send inline images. |
+| `DUDAN_DESKTOP_DEVICES` | Optional | Comma-separated device IDs allowed to view and take control of Agent Screen. |
+| `DUDAN_PRIVATE_WAKE` | For self-hosted delivery | Set to `1` for direct delivery over the paired HTTPS connection |
+| `DUDAN_FCM_FILE` | For Firebase only | Absolute path to the Firebase service account JSON |
 | `DUDAN_HEARTBEAT_SESSION` | For heartbeat wakes | Session ID of the chat receiving passive scheduled results |
 
 ## 3. Connect the HTTPS edge
@@ -60,7 +73,7 @@ ssh -NT -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=ye
 3. Point the public DNS name at the edge and set `DUDAN_RELAY_HOST` to that name in Caddy's environment. Keep Caddy and the tunnel listener in the same network namespace.
 4. Validate the [Caddyfile](../tools/edge-relay/Caddyfile) before enabling the site. On an existing proxy, integrate the site block and merge the global options with the host's configuration. Keep request headers, paths and bodies out of logs.
 
-Caddy terminates TLS and can see chat content. It replaces the peer header with the socket address. The private relay allows 240 requests per IP, 180 per device and 30 POSTs per device in each one-minute window. A limit returns HTTP 429.
+Caddy terminates TLS and can see chat content. It replaces the peer header with the socket address. The private relay allows 240 requests per IP each minute. Within that limit each device can make 180 ordinary requests including up to 30 POSTs. Desktop polling and control share a separate allowance of 230 requests per device per minute. A limit returns HTTP 429.
 
 ## 4. Enroll one phone
 
@@ -77,7 +90,31 @@ The [enrollment tool](../tools/edge-relay/devices.mjs) creates a unique random d
 
 To revoke access, remove the phone's ID from the registry and restart the relay. Rotating the upstream key requires enrolling every phone again. To roll back the route, disable the Caddy site, stop the tunnel and relay, and restore the phone's direct connection.
 
-## 5. Enable optional Android push
+### Sync the inbox with Windows
+
+[Configure shared chat status](placement-sync.md) to sync settled, snoozed and reopened chats between paired devices. Each device needs its own enrollment.
+
+### Show scheduled tasks on one phone
+
+Add the approved device ID to `DUDAN_TASK_DEVICES` and restart the relay. The paired Android app reads `GET /v1/task-summaries`. The relay asks Booper for the list and returns only names, IDs, schedule, status, times and result chat IDs. It omits prompts, delivery destinations and edit notes. Job management stays off. Remove the ID and restart the relay to return to result chats only.
+
+### Enable uploads for one phone
+
+Add the approved device ID to `DUDAN_UPLOAD_DEVICES`, then restart the relay and its tunnel. In **Settings** under **Replies and files**, tap **Check the upload service**. Paired phones always use their HTTPS chat origin. Direct connections keep their separate upload setting.
+
+Selecting a document starts its upload. The [relay](../tools/edge-relay/uploads.mjs) accepts files up to 250 MiB in chunks of at most 2 MiB. The upstream service can lower those limits. The relay binds each upload handle to its creating phone. Only that phone can resume the transfer or cancel it. A completed file can remain in the upstream artifact store after cancellation. Removing the device ID from the upload list and restarting the relay disables its uploads while retaining chat.
+
+## 5. Choose how Android receives notifications
+
+### Self-hosted delivery
+
+Set `DUDAN_PRIVATE_WAKE=1`, leave `DUDAN_FCM_FILE` unset and restart the relay and its tunnel. Allow HTTPS requests to stay open for at least 60 seconds. Install a standard Android build without Firebase resources. Connect the phone as in step 4 and allow notifications. In **Settings** under **Replies and files**, use **Live notifications** to turn the listener off or on.
+
+The [listener](../app/src/main/java/nl/bartvandermeeren/dudan/data/PrivateNotifications.kt) keeps a silent Android notification visible. Each authenticated request to `GET /v1/push/next` waits up to 45 seconds. The relay returns an opaque ID or HTTP 204. The phone fetches the matching result and acknowledges the ID with `DELETE /v1/push/wakes/{id}`. An interrupted connection can receive the same ID again. Android filters repeat alerts. The relay keeps pending IDs for 24 hours.
+
+This option uses some battery. Android power saving can delay delivery. After a reboot or force stop, reopen the app. A new enrollment starts receiving alerts when the phone first listens.
+
+### Firebase delivery
 
 1. Register the installed application ID in the [Firebase Android setup](https://firebase.google.com/docs/cloud-messaging/android/get-started). Debug uses `nl.bartvandermeeren.aight.debug`. Release uses `nl.bartvandermeeren.aight`.
 2. In an external Android resources directory, create `values/firebase.xml` with a `resources` root. Add string resources `google_app_id`, `google_api_key`, `project_id` and `gcm_defaultSenderId`. Use the Android app ID, client API key, project ID and numeric project number from that app.
@@ -89,6 +126,8 @@ To revoke access, remove the phone's ID from the registry and restart the relay.
 
 4. Enable [FCM HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api) and grant the private sender permission to send messages in this project. The [sender](../tools/edge-relay/fcm.mjs) reads `project_id`, `client_email` and `private_key` from the service account file. Keep that file off the phone and edge.
 5. Restart the relay with push enabled. Reopen the app and allow notifications. To disable push, turn off notifications and reopen the app to unregister.
+
+### Reply and heartbeat sources
 
 The [wake store](../tools/edge-relay/wakes.mjs) checks tracked runs and the configured heartbeat chat every 15 seconds after each scan. The first successful scan marks existing results as seen. Later scans inspect the latest 40 rows. A longer outage can miss older results. Only a passive `scheduled_result` already written to that chat triggers a heartbeat wake. A WhatsApp-only heartbeat needs a corresponding passive chat result from the server. The relay leaves WhatsApp delivery alone.
 
@@ -103,3 +142,13 @@ curl -sS -o /dev/null -w '%{http_code}\n' "$DUDAN_ORIGIN/v1/capabilities"
 ```
 
 On an enrolled test phone using cellular data, send a harmless text and queue another while the first runs. Confirm the second arrives once. With notifications enabled, leave the app during a test turn and check that tapping the notification opens that chat. Check a new passive result in the configured heartbeat chat the same way.
+
+### Optional task instructions and skill resources
+
+Both reads default to off. DUDAN_TASK_PROMPT_DEVICES also requires task summary access.
+GET /v1/task-prompts/{id} returns just the matching ID and prompt. No job controls are proxied.
+DUDAN_SKILL_FILE_DEVICES requires skill body access and an absolute DUDAN_SKILL_ROOT on the relay host.
+The catalog document must match the local SKILL.md exactly. Only these phones receive relative resource names.
+GET /v1/skill-files/{name}?path=... reads a single text document up to 512 KiB. Scripts are plain text.
+Links, hidden entries, nested skills and common credential filenames are excluded. Content checks are
+heuristic. Only enable these reads for a trusted, reviewed catalog and task set free of secrets.

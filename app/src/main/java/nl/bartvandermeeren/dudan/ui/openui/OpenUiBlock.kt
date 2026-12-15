@@ -119,6 +119,14 @@ val LocalOpenUiHost = staticCompositionLocalOf<OpenUiHost?> { null }
 /** True while the message a block belongs to is still streaming; unresolved parts show as placeholders then. */
 val LocalStreaming = staticCompositionLocalOf { false }
 
+/** The next user message can restore a submitted form when a chat is reloaded. */
+internal val LocalFormReply = compositionLocalOf<String?> { null }
+
+internal fun ActionStep.ToAssistant.prompt(label: String) = buildString {
+    append(message.ifBlank { label })
+    context?.takeIf { it != message }?.let { append("\n\n").append(it) }
+}
+
 /** Everything the components of one block share: its program, its `$variables` and the values typed into it. */
 internal class OpenUiScope(
     val program: OpenUiProgram,
@@ -133,21 +141,20 @@ internal class OpenUiScope(
 
     /** Runs a Button's or ListItem's action. Without an action, pressing it sends [label], as in the reference renderer. */
     fun run(action: Any?, label: String, form: FormScope?) {
+        if (form?.submitted != null) return
         for (step in stepsFor(unbind(action), label)) {
             when (step) {
                 is ActionStep.ToAssistant -> {
                     if (form != null && !form.validate(this)) return
-                    val message = buildString {
-                        append(step.message.ifBlank { label })
-                        step.context?.takeIf { it != step.message }?.let { append("\n\n").append(it) }
-                        form?.summary(this@OpenUiScope)?.takeIf { it.isNotBlank() }?.let { append("\n\n").append(it) }
-                    }.trim()
+                    val summary = form?.summary(this)?.takeIf { it.isNotBlank() }
+                    val message = listOfNotNull(step.prompt(label), summary).joinToString("\n\n").trim()
                     val host = host ?: return
                     // Nothing was sent, so the steps after it (a Reset, say) must not run either.
                     if (message.isNotEmpty() && !host.send(message)) {
                         busyNotice()
                         return
                     }
+                    if (message.isNotEmpty()) form?.submitted = summary ?: message
                 }
                 is ActionStep.OpenUrl -> host?.openUrl(step.url)
                 is ActionStep.SetState -> state[step.target] = unbind(OpenUiEvaluator(program, values()).eval(step.value, step.scope))
@@ -156,7 +163,7 @@ internal class OpenUiScope(
         }
     }
 
-    private fun stepsFor(action: Any?, label: String): List<ActionStep> = when (action) {
+    internal fun stepsFor(action: Any?, label: String): List<ActionStep> = when (action) {
         is ActionPlan -> action.steps
         is ActionStep -> listOf(action)
         // The v0.1 action objects: {type: "open_url", url} and {type: "continue_conversation", context}.
@@ -654,7 +661,7 @@ internal fun DataTable(headers: List<String>, rows: List<List<Any?>>, numeric: L
         if (r == 0) {
             Text(
                 headers[c], style = cellStyle.copy(fontWeight = FontWeight.SemiBold, textAlign = align), color = Palette.TextPrimary,
-                modifier = Modifier.background(Palette.Surface).padding(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
             )
         } else {
             val cell = unbind(rows[r - 1].getOrNull(c))

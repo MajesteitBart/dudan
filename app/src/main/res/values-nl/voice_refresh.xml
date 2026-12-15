@@ -1,0 +1,11 @@
+<resources>
+    <string name="voice_now_listening">Ik luister…</string>
+    <string name="voice_live_title">%1$s Live</string>
+    <string name="voice_to_draft">Naar concept</string>
+    <string name="voice_transcript">Gesprek</string>
+    <string name="voice_turn_busy">Dit gesprek is bezig. Je woorden zijn niet verstuurd.\n\n%1$s</string>
+    <string name="voice_add_screen">Dit scherm toevoegen?</string>
+    <string name="voice_screen_explainer">%1$s ziet deze schermafbeelding zodra je je vraag verstuurt.</string>
+    <string name="voice_attach_screen">Toevoegen</string>
+    <string name="voice_cancel">Annuleren</string>
+</resources>

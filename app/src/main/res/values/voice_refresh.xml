@@ -1,0 +1,11 @@
+<resources>
+    <string name="voice_now_listening">I’m listening…</string>
+    <string name="voice_live_title">%1$s Live</string>
+    <string name="voice_to_draft">Save as draft</string>
+    <string name="voice_transcript">Conversation</string>
+    <string name="voice_turn_busy">This chat is busy. Your words weren’t sent.\n\n%1$s</string>
+    <string name="voice_add_screen">Add this screen?</string>
+    <string name="voice_screen_explainer">%1$s will see this screenshot when you send your question.</string>
+    <string name="voice_attach_screen">Add screenshot</string>
+    <string name="voice_cancel">Cancel</string>
+</resources>

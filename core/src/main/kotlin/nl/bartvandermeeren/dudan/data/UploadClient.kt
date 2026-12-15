@@ -49,6 +49,14 @@ class UploadClient(
 
     data class Health(val maxBytes: Long, val chunkBytes: Int)
 
+    fun forServer(destination: Config) = UploadClient(http, busyWaitMs) { destination }
+
+    private val relayHttp by lazy {
+        http.newBuilder().cache(null).followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+    }
+
+    private val relayReadHttp by lazy { relayHttp.newBuilder().retryOnConnectionFailure(true).build() }
+
     // The health GET can reconnect if Booper has closed an idle socket shared with chat.
     private val healthHttp = http.newBuilder().retryOnConnectionFailure(true).build()
 
@@ -240,18 +248,23 @@ class UploadClient(
     private class OffsetMismatch(message: String, val serverOffset: Long) : UploadException(message, 409, "offset_mismatch")
 
     private fun request(c: Config, vararg segments: String, query: Map<String, String> = emptyMap()): Request.Builder {
-        if (c.apiKey.startsWith("dudan1.")) throw java.io.IOException("Uploads are unavailable on the chat relay.")
         val base: HttpUrl = c.baseUrl.toHttpUrlOrNull() ?: throw UploadException("The upload server address isn't valid.")
         val url = base.newBuilder().apply {
             segments.forEach { addPathSegment(it) }
             query.forEach { (k, v) -> addQueryParameter(k, v) }
         }.build()
-        return Request.Builder().url(url).header("Authorization", "Bearer ${c.apiKey}").header("Accept", "application/json")
+        return Request.Builder().url(url).header("Authorization", HermesApi.authorization(base, c.apiKey)).header("Accept", "application/json")
     }
 
     /** Cancelling the coroutine cancels the call, so a removed file stops uploading mid-chunk. */
     private suspend fun send(request: Request, client: OkHttpClient = http): JsonObject {
-        val call = client.newCall(request)
+        val paired = request.header("Authorization")?.startsWith("Bearer dudan1.") == true
+        val transport = when {
+            !paired -> client
+            request.method == "GET" -> relayReadHttp
+            else -> relayHttp
+        }
+        val call = transport.newCall(request)
         val response = suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {

@@ -174,6 +174,9 @@ class SpeechInput(private val context: Context) {
             return
         }
         recognizer = created
+        // Each attempt owns its listener. A late callback from a cancelled request must never
+        // close the new microphone or submit speech to a different opening of the assistant.
+        val listener = listenerFor(created)
         created.setRecognitionListener(listener)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -197,6 +200,11 @@ class SpeechInput(private val context: Context) {
         _partial.value = ""
         _phase.value = Phase.Starting
         created.startListening(intent)
+        main.postDelayed({
+            if (recognizer === created && _phase.value == Phase.Starting) {
+                listener.onError(SpeechRecognizer.ERROR_CLIENT)
+            }
+        }, START_TIMEOUT_MS)
     }
 
     /**
@@ -241,8 +249,9 @@ class SpeechInput(private val context: Context) {
         onListening = null
         local?.cancel()
         local = null
-        recognizer?.runCatching { cancel(); destroy() }
+        val previous = recognizer
         recognizer = null
+        previous?.runCatching { cancel(); destroy() }
         if (pausedWakeWord) {
             pausedWakeWord = false
             WakeMic.release()
@@ -251,36 +260,42 @@ class SpeechInput(private val context: Context) {
         _level.value = 0f
     }
 
-    private val listener = object : RecognitionListener {
+    private fun listenerFor(owner: SpeechRecognizer) = object : RecognitionListener {
+        private val current get() = recognizer === owner
+
         override fun onReadyForSpeech(params: Bundle?) {
             // After a stop() that came while starting, the phase stays Processing.
-            if (_phase.value != Phase.Starting) return
+            if (!current || _phase.value != Phase.Starting) return
             _phase.value = Phase.Listening
             onListening?.invoke()
         }
 
-        override fun onBeginningOfSpeech() = Unit
+        override fun onBeginningOfSpeech() = onReadyForSpeech(null)
 
         override fun onRmsChanged(rmsdB: Float) {
+            if (!current) return
             _level.value = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
         }
 
         override fun onBufferReceived(buffer: ByteArray?) = Unit
 
         override fun onEndOfSpeech() {
+            if (!current) return
             _phase.value = Phase.Processing
             _level.value = 0f
         }
 
         override fun onError(error: Int) {
+            if (!current) return
             android.util.Log.w("DudanSpeech", "recognizer ${candidates.getOrNull(attempt)} error $error in phase ${_phase.value}")
-            // A recognizer that fails before it ever listens (no language pack, offline, busy) gets
-            // replaced by the next installed one instead of failing the whole voice input.
-            if (_phase.value == Phase.Starting && error in fallbackErrors && attempt + 1 < candidates.size) {
-                recognizer?.runCatching { destroy() }
+            val code = recognitionError(error, _phase.value, _partial.value.isNotBlank())
+            if (attempt + 1 < candidates.size && canTryNext(code, _phase.value, _partial.value.isNotBlank())) {
+                _phase.value = Phase.Starting
                 recognizer = null
+                owner.runCatching { destroy() }
                 attempt++
-                main.post { if (onResult != null) launch() }
+                val request = onResult
+                main.post { if (request != null && request === onResult && _phase.value == Phase.Starting) launch() }
                 return
             }
             val callback = onError
@@ -293,24 +308,30 @@ class SpeechInput(private val context: Context) {
             if (partial.isNotBlank() && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
                 resultCallback?.invoke(partial)
             } else {
-                callback?.invoke(error)
+                callback?.invoke(code)
             }
         }
 
         override fun onResults(results: Bundle?) {
+            if (!current) return
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                ?: _partial.value
+                ?.takeIf { it.isNotBlank() } ?: _partial.value
+            if (text.isBlank()) return onError(SpeechRecognizer.ERROR_NO_MATCH)
             val callback = onResult
             onResult = null
             onError = null
             release()
-            callback?.invoke(text.orEmpty())
+            callback?.invoke(text)
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
+            if (!current) return
             partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                 ?.takeIf { it.isNotBlank() }
-                ?.let { _partial.value = it }
+                ?.let {
+                    onReadyForSpeech(null)
+                    _partial.value = it
+                }
         }
 
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
@@ -318,9 +339,28 @@ class SpeechInput(private val context: Context) {
 
     companion object {
         const val ERROR_UNAVAILABLE = -1
+        private const val START_TIMEOUT_MS = 6_000L
         private const val STOP_TIMEOUT_MS = 2_500L
 
+        // Some recognizers return NO_MATCH before ever becoming ready. That is a startup
+        // failure, not a reason to end the assistant's listening attempt as user silence.
+        internal fun recognitionError(error: Int, phase: Phase, hasPartial: Boolean): Int =
+            if (phase == Phase.Starting && !hasPartial && isSilence(error)) SpeechRecognizer.ERROR_CLIENT else error
+
+        // Some Android providers announce readiness before discovering the language is missing.
+        // Never switch providers after Stop or discard a partial transcript.
+        internal fun canTryNext(code: Int, phase: Phase, hasPartial: Boolean): Boolean {
+            if (hasPartial) return false
+            return when (phase) {
+                Phase.Starting -> code in fallbackErrors
+                Phase.Listening -> code == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                    code == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
+                Phase.Processing, Phase.Idle -> false
+            }
+        }
+
         private val fallbackErrors = setOf(
+            SpeechRecognizer.ERROR_AUDIO,
             SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
             SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY,

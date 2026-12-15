@@ -1,0 +1,17 @@
+<resources>
+    <string name="nav_today">Today</string>
+    <string name="nav_tasks">Tasks</string>
+    <string name="nav_media">Media</string>
+    <string name="today_morning">Good morning</string>
+    <string name="today_afternoon">Good afternoon</string>
+    <string name="today_evening">Good evening</string>
+    <string name="today_night">Good night</string>
+    <string name="today_name">%1$s, %2$s</string>
+    <string name="today_ready">What should we work on?</string>
+    <string name="today_all">All activity</string>
+    <string name="today_continue">Continue</string>
+    <string name="today_search">Search Dudan</string>
+    <string name="today_open">Open chat</string>
+    <string name="today_hide">Hide chats</string>
+    <string name="today_show">Show chats</string>
+</resources>

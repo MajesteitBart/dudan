@@ -21,6 +21,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
@@ -32,10 +33,21 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 class OverlayHost {
     private val layers = mutableStateListOf<Layer>()
 
-    internal class Layer(val onDismiss: () -> Unit, val content: @Composable () -> Unit)
+    internal class Layer(
+        val onDismiss: () -> Unit,
+        val scrim: Color,
+        val fullBleed: Boolean,
+        val content: @Composable () -> Unit,
+    )
 
     internal fun add(layer: Layer) { layers += layer }
     internal fun remove(layer: Layer) { layers -= layer }
+
+    /** True when a dark full-bleed overlay (such as MediaViewer or PhotoEditor) is on top. */
+    val hasDarkFullBleed: Boolean get() = layers.any { it.fullBleed }
+
+    /** True when a modal dialog or sheet sits on top, so clicking the top scrim dismisses it instead of dragging. */
+    val hasModal: Boolean get() = layers.any { !it.fullBleed }
 
     /** Closes the top layer; false when there is none, so the key goes on to the window. */
     fun dismissTop(): Boolean {
@@ -50,17 +62,18 @@ class OverlayHost {
         layers.forEach { layer ->
             key(layer) {
                 val appear = remember { MutableTransitionState(false).apply { targetState = true } }
+                val backdrop = if (layer.scrim == Color.Unspecified) Palette.BackdropEdge.copy(alpha = 0.55f) else layer.scrim
                 Box(Modifier.fillMaxSize()) {
                     Box(
                         Modifier
                             .fillMaxSize()
-                            .background(Palette.BackdropEdge.copy(alpha = 0.55f))
+                            .background(backdrop)
                             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = layer.onDismiss),
                     )
                     AnimatedVisibility(
                         appear,
-                        enter = fadeIn(tween(140)) + scaleIn(tween(160), initialScale = 0.96f),
-                        modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                        enter = fadeIn(tween(140)) + scaleIn(tween(160), initialScale = if (layer.fullBleed) 1f else 0.96f),
+                        modifier = if (layer.fullBleed) Modifier.fillMaxSize() else Modifier.align(Alignment.Center).padding(24.dp),
                     ) {
                         layer.content()
                     }
@@ -81,11 +94,18 @@ val LocalWindowShown = compositionLocalOf { true }
 
 /** Shows [content] as a layer above the window while this is in the composition. */
 @Composable
-fun Overlay(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+fun Overlay(
+    onDismiss: () -> Unit,
+    scrim: Color = Color.Unspecified,
+    fullBleed: Boolean = false,
+    content: @Composable () -> Unit,
+) {
     val host = LocalOverlayHost.current ?: error("Overlay needs an OverlayHost; see DudanWindow")
     val currentDismiss = rememberUpdatedState(onDismiss)
     val currentContent = rememberUpdatedState(content)
-    val layer = remember { OverlayHost.Layer({ currentDismiss.value() }, { currentContent.value() }) }
+    val layer = remember(scrim, fullBleed) {
+        OverlayHost.Layer({ currentDismiss.value() }, scrim, fullBleed) { currentContent.value() }
+    }
     DisposableEffect(host, layer) {
         host.add(layer)
         onDispose { host.remove(layer) }

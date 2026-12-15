@@ -209,6 +209,8 @@ private fun CategoryCanvas(
     val ticks = niceTicks(if (bars) min(0.0, bottom) else bottom, if (bars) max(0.0, top) else top)
     val tickTexts = ticks.map { formatCompact(it) }
     val surface = Palette.Background
+    val textPrimary = Palette.TextPrimary
+    val textSecondary = Palette.TextSecondary
 
     fun indexAt(x: Float, left: Float, width: Float): Int = ((x - left) / (width / count)).toInt().coerceIn(0, count - 1)
 
@@ -256,7 +258,7 @@ private fun CategoryCanvas(
         val every = max(1, ceil(widest / band).toInt())
         labels.forEachIndexed { i, label ->
             if (i % every != 0 && i != selected) return@forEachIndexed
-            val layout = measurer.measure(label.take(14), axisStyle.copy(color = if (i == selected) Palette.TextPrimary else Palette.TextSecondary))
+            val layout = measurer.measure(label.take(14), axisStyle.copy(color = if (i == selected) textPrimary else textSecondary))
             val cx = left + band * (i + 0.5f)
             drawText(layout, topLeft = Offset((cx - layout.size.width / 2f).coerceIn(left, size.width - layout.size.width), plotBottom + 6.dp.toPx()))
         }

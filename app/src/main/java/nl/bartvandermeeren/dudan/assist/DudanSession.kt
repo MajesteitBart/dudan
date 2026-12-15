@@ -90,6 +90,7 @@ class DudanSession(context: Context) :
         setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(this@DudanSession))
         setContent {
             DudanTheme(
+                themeMode = state.settings?.themeMode,
                 reduceTransparency = state.settings?.reduceTransparency == true,
                 accent = Accent.from(state.settings?.accent),
                 harness = state.settings?.harness ?: Harness.Default,

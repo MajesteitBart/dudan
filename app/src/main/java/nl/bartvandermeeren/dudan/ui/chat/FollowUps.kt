@@ -16,38 +16,40 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import nl.bartvandermeeren.dudan.chat.FollowUpNotice
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import nl.bartvandermeeren.dudan.R
+import nl.bartvandermeeren.dudan.chat.FollowUpNotice
 import nl.bartvandermeeren.dudan.chat.FollowUpQueue
 import nl.bartvandermeeren.dudan.chat.QueuedFollowUp
+import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
 /**
@@ -107,14 +109,17 @@ fun FollowUpStrip(
             dismissButton = { TextButton(onClick = { removing = null }) { Text(stringResource(R.string.cancel)) } },
         )
     }
+    // Bound the entire strip, including recovery instructions, so large text can scroll above the field.
+    val keyboard = androidx.compose.foundation.layout.WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
     Column(
         modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(Palette.GlassWash)
-            .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 4.dp),
+            .heightIn(max = if (keyboard) 104.dp else 184.dp)
+            .then(if (uncertain) Modifier.clip(RoundedCornerShape(18.dp)).background(Palette.WarningPane) else Modifier)
+            .verticalScroll(rememberScrollState())
+            .padding(start = if (uncertain) 12.dp else 0.dp, top = 4.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
             if (uncertain) Icon(Icons.Rounded.Warning, null, Modifier.padding(end = 6.dp).size(18.dp), tint = Palette.SparkAmber)
             Text(
                 stringResource(when {
@@ -141,14 +146,11 @@ fun FollowUpStrip(
             }
             Text(stringResource(notice), color = Palette.TextSecondary, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 2.dp).semantics { liveRegion = LiveRegionMode.Polite })
         }
-        // With the keyboard up the strip gets at most a few rows; the rest scrolls instead of pushing the chat away.
-        val keyboard = androidx.compose.foundation.layout.WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
-        Column(Modifier.heightIn(max = if (keyboard) 64.dp else 120.dp).verticalScroll(rememberScrollState())) {
-            rows.forEachIndexed { index, item ->
-                androidx.compose.runtime.key(item.id) {
-                    FollowUpRow(index + 1, item, busy && canSteer, item in failed?.items.orEmpty(), uncertain,
-                        onInspect = { inspect = item.id }, onSteer = onSteer, onCancel = { removing = it })
-                }
+        rows.forEachIndexed { index, item ->
+            androidx.compose.runtime.key(item.id) {
+                HorizontalDivider(color = Palette.Hairline)
+                FollowUpRow(index + 1, item, busy && canSteer, item in failed?.items.orEmpty(), uncertain,
+                    onInspect = { inspect = item.id }, onSteer = onSteer, onCancel = { removing = it })
             }
         }
     }
@@ -165,7 +167,7 @@ private fun FollowUpRow(position: Int, item: QueuedFollowUp, canSteer: Boolean, 
         )
         Text(
             item.text,
-            maxLines = 2,
+            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             color = Palette.TextPrimary,
             style = MaterialTheme.typography.bodyMedium,
@@ -176,7 +178,7 @@ private fun FollowUpRow(position: Int, item: QueuedFollowUp, canSteer: Boolean, 
         if (locked) return@Row
         when (item.state) {
             QueuedFollowUp.State.Queued -> {
-                if (canSteer) TextAction(stringResource(R.string.followup_steer), stringResource(R.string.followup_steer_description, item.text), { onSteer(item.id) })
+                if (canSteer) TextAction(stringResource(R.string.chat_steer), stringResource(R.string.followup_steer_description, item.text), { onSteer(item.id) })
                 val cancel = stringResource(R.string.followup_cancel_description, item.text)
                 Box(
                     Modifier
@@ -216,7 +218,7 @@ private fun TextAction(label: String, description: String, onClick: () -> Unit, 
             .heightIn(min = 48.dp)
             .widthIn(min = 48.dp, max = 125.dp)
             .clip(CircleShape)
-            .then(if (emphasized) Modifier.background(Palette.Button) else Modifier)
+            .then(if (emphasized) Modifier.background(LocalAccent.current.color) else Modifier)
             .clickable(onClick = onClick)
             .clearAndSetSemantics { contentDescription = description }
             .padding(horizontal = 12.dp),
@@ -224,7 +226,7 @@ private fun TextAction(label: String, description: String, onClick: () -> Unit, 
     ) {
         Text(
             label,
-            color = Palette.TextPrimary,
+            color = if (emphasized) LocalAccent.current.on else LocalAccent.current.soft,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Medium,
         )

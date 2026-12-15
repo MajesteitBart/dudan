@@ -6,7 +6,7 @@
 
 Select **Booper** under **Connection → Harness** and enter the address and port configured for `channels.dudan` in `booper.yaml` (for example, `http://my-server:8652`). Enable that channel and enter its token as the API key in dudan. Tap **Connect** during setup or **Save and test** in Settings. Both the phone and Windows app remember the verified connection for each harness.
 
-File uploads use the same URL and token as chat unless you enter a separate upload URL.
+Direct Booper connections use the chat address for uploads unless you set a separate upload URL. Paired devices always upload to the HTTPS relay. To share settled and snoozed chats, [enable inbox sync](placement-sync.md).
 
 For phone control, **Copy Booper setup** supplies the MCP server entry for `booper.yaml` and the environment variable with the phone’s bearer token. Restart Booper after applying both.
 
@@ -55,6 +55,8 @@ With Settings > Phone control on, Hermes can act on the phone: open apps and lin
 Every turn sent from dudan also tells the agent that these tools act on the phone the user is holding, and that a timer, an alarm, an app, directions or music means using them rather than explaining how or scheduling a Hermes task. With Phone control off, the turn says so instead, and the agent points the user to the setting. Review result and finish leaves this out, so two phones with different settings send the same request and share one run. Turns from other channels don't carry this; there the agent goes by the tool descriptions alone.
 
 The phone runs a small MCP server (Streamable HTTP, `POST /mcp`, port 8643) in a foreground service, with a silent notification while it runs. It only answers connections that arrive on the phone's own Tailscale address, and each request needs a bearer token that the app generates and keeps encrypted with an Android Keystore key. Browser requests, recognized by an `Origin` header, are refused. The service starts again after a reboot or an app update.
+
+If port 8643 is busy, dudan retries it, then tries 8644. Settings shows the port in use. The app remembers that port between restarts. Turn Phone control off and back on to try 8643 first again. If the port changes, update the port in Booper's `phone.url` or Hermes' `DUDAN_PHONE_URL` and restart the host service. Keep the existing key and tool permissions. Connect Tailscale to copy setup instructions with the current address.
 
 Hermes doesn't connect to the phone directly. After a few failed reconnects, Hermes parks an HTTP MCP server, drops its tools and probes again only every five minutes. A phone drops off the tailnet often enough that its tools would keep disappearing. So Hermes starts `tools/hermes-phone-bridge/dudan_phone_bridge.py`, a stdio MCP server (Python 3, standard library only) that forwards each call to the phone. While the phone is away, the bridge answers with a tool error the agent can relay ("The phone isn't reachable…"), and it serves the tool list from a cache. Once the phone is back, the next call goes through.
 

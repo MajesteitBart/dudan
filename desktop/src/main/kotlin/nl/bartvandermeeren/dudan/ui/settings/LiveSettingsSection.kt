@@ -113,8 +113,8 @@ fun LiveSettingsSection(vm: MainViewModel) {
         }
     }
 
-    // Unified Dudan Live card matching SettingsScreen's one-card-per-feature layout.
-    Section(title = stringResource(Res.string.desktop_section_live)) {
+    // Card 1: On/off switch and live command runner
+    Section {
         Text(
             stringResource(Res.string.desktop_live_intro),
             style = MaterialTheme.typography.bodySmall,
@@ -220,14 +220,10 @@ fun LiveSettingsSection(vm: MainViewModel) {
                 }
             }
         }
-        LiveSubsectionDivider()
+    }
 
-        // Subsection 2: Sign in with ChatGPT (live screen actions with Astra 6.3 Low Fast)
-        Text(
-            stringResource(Res.string.desktop_live_chatgpt_title),
-            style = MaterialTheme.typography.titleSmall,
-            color = Palette.TextPrimary,
-        )
+    // Card 2: Sign in with ChatGPT (live screen actions with Astra 6.3 Low Fast)
+    Section(title = stringResource(Res.string.desktop_live_chatgpt_title)) {
         if (live.chatGpt.isConnected) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -290,14 +286,10 @@ fun LiveSettingsSection(vm: MainViewModel) {
                 )
             }
         }
-        LiveSubsectionDivider()
+    }
 
-        // Subsection 3: API keys (Decisions API and voice transcription)
-        Text(
-            stringResource(Res.string.desktop_live_keys_title),
-            style = MaterialTheme.typography.titleSmall,
-            color = Palette.TextPrimary,
-        )
+    // Card 3: API keys (Decisions API and voice transcription)
+    Section(title = stringResource(Res.string.desktop_live_keys_title)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(Icons.Outlined.Lock, contentDescription = null, tint = Palette.TextTertiary, modifier = Modifier.size(14.dp))
             Text(stringResource(Res.string.desktop_live_keys_detail), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
@@ -376,14 +368,10 @@ fun LiveSettingsSection(vm: MainViewModel) {
                 },
             )
         }
-        LiveSubsectionDivider()
+    }
 
-        // Subsection 4: Controls and safety
-        Text(
-            stringResource(Res.string.desktop_live_controls_title),
-            style = MaterialTheme.typography.titleSmall,
-            color = Palette.TextPrimary,
-        )
+    // Card 4: Controls and safety
+    Section(title = stringResource(Res.string.desktop_live_controls_title)) {
         HotkeyPresetRow(
             selected = live.hotkey,
             onSelect = { hk -> vm.update { setLivePrefs { it.copy(hotkey = hk) } } },
@@ -414,9 +402,10 @@ fun LiveSettingsSection(vm: MainViewModel) {
         ) { on ->
             vm.update { setLivePrefs { it.copy(confirmIrreversible = on) } }
         }
-        LiveSubsectionDivider()
+    }
 
-        // Subsection 5: Collapsible providers and models
+    // Card 5: Collapsible providers and models
+    Section {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -578,17 +567,6 @@ fun LiveSettingsSection(vm: MainViewModel) {
             }
         }
     }
-}
-
-@Composable
-private fun LiveSubsectionDivider() {
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp)
-            .height(1.dp)
-            .background(Palette.Hairline),
-    )
 }
 
 @Composable

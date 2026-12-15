@@ -1280,7 +1280,7 @@ class LiveSessionController(
                 val mon = cursor.activeWindowMonitor.takeIf { knownMonitors.any { m -> m.index == it } }
                 val shot = helper.snapshot(maxWidth = 1280, quality = 80, includeWindows = false, monitor = mon)
                 val bytes = Base64.getDecoder().decode(shot.jpegB64)
-                ImageCodec.prepare(bytes)
+                ImageCodec.prepareFast(bytes, shot.jpegB64)
             }.getOrNull()
         } else {
             null
@@ -1500,7 +1500,7 @@ class LiveSessionController(
                 val screen = if (cmd.attachScreen) {
                     runCatching {
                         val bytes = Base64.getDecoder().decode(frame.jpegB64)
-                        ImageCodec.prepare(bytes)
+                        ImageCodec.prepareFast(bytes, frame.jpegB64)
                     }.getOrNull()
                 } else {
                     null

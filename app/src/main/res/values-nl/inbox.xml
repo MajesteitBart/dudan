@@ -1,0 +1,25 @@
+<resources>
+    <string name="inbox_title">Gesprekken</string>
+    <string name="sidebar_hide">Zijbalk verbergen</string>
+    <string name="sidebar_show">Zijbalk tonen</string>
+    <string name="inbox_active">Actief</string>
+    <string name="inbox_name">Inbox</string>
+    <string name="inbox_snoozed">Gesnoozed</string>
+    <string name="inbox_settled">Afgerond</string>
+    <string name="inbox_settle">Afronden</string>
+    <string name="inbox_snooze">Snooze</string>
+    <string name="inbox_filter">Gesprekken filteren</string>
+    <string name="inbox_restore">Terug in inbox</string>
+    <string name="inbox_later_feedback">Gesnoozed tot %1$s</string>
+    <string name="inbox_undo">Ongedaan maken</string>
+    <string name="inbox_empty">Je inbox is leeg</string>
+    <string name="inbox_timing">Het gesprek komt op het gekozen tijdstip terug in je inbox. Je meldingsinstellingen blijven hetzelfde.</string>
+    <string name="inbox_hour">Over een uur</string>
+    <string name="inbox_tomorrow">Morgen om 09.00</string>
+    <string name="inbox_monday">Volgende maandag om 09.00</string>
+    <string name="inbox_until">Tot %1$s</string>
+    <string name="inbox_empty_folder">Geen gesprekken</string>
+    <string name="inbox_open_all">Alle gesprekken</string>
+    <string name="copy_thread_link">Link naar chat kopiëren</string>
+    <string name="thread_link_copied">Link naar chat gekopieerd</string>
+</resources>

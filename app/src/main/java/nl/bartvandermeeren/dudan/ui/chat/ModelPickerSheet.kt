@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,58 +48,61 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 fun ModelPickerSheet(vm: MainViewModel, settings: AppSettings, initialProfile: ModelProfile, onDismiss: () -> Unit) {
     val catalog by vm.modelCatalog.collectAsStateWithLifecycle()
     val error by vm.modelCatalogError.collectAsStateWithLifecycle()
-    var profile by remember { mutableStateOf(initialProfile) }
+    var profile by rememberSaveable(initialProfile) { mutableStateOf(initialProfile) }
     val selected = settings.modelFor(profile)
     GlassSheet(onDismiss) {
-        // Two defaults: regular chats, and quick chats started from the assistant.
-        Segmented(
-            options = ModelProfile.entries.map { it to stringResource(if (it == ModelProfile.Chats) R.string.profile_chats else R.string.profile_assistant) },
-            selected = profile,
-            onSelect = { profile = it },
-            modifier = Modifier.padding(horizontal = 20.dp),
-        )
-        Text(
-            stringResource(if (profile == ModelProfile.Chats) R.string.profile_chats_detail else R.string.profile_assistant_detail),
-            style = MaterialTheme.typography.bodySmall,
-            color = Palette.TextSecondary,
-            modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 10.dp),
-        )
-        val runsOn = catalog?.optionFor(selected)
-        Column(Modifier.padding(start = 24.dp, end = 24.dp, top = 12.dp)) {
-            val efforts = runsOn?.efforts.orEmpty()
-            if (efforts.isNotEmpty()) {
-                OptionPicker(
-                    title = stringResource(R.string.reasoning_title),
-                    selected = selected.effort,
-                    choices = listOf(null) + efforts,
-                    label = { effortLabel(it) },
-                    detail = { effort -> effort?.let { runsOn?.effortDescriptions?.get(it.wire) } },
-                    onSelect = { vm.setModel(profile, selected.copy(effort = it)) },
-                )
-            }
-            val tiers = runsOn?.tiers.orEmpty()
-            if (tiers.isNotEmpty()) {
-                OptionPicker(
-                    title = stringResource(R.string.service_tier),
-                    selected = selected.serviceTier,
-                    choices = listOf(null) + tiers.map { it.id },
-                    label = { id -> tiers.firstOrNull { it.id == id && runsOn?.serviceTiers != null }?.name ?: tierLabel(id) },
-                    detail = { id -> tiers.firstOrNull { it.id == id }?.description },
-                    onSelect = { vm.setModel(profile, selected.copy(serviceTier = it)) },
-                )
-            }
-        }
         fun keepOptions(choice: ModelChoice): ModelChoice {
             val moved = choice.copy(effort = selected.effort, serviceTier = selected.serviceTier)
             return catalog?.supported(moved) ?: moved
         }
-        Text(
-            stringResource(R.string.model_picker_title),
-            style = MaterialTheme.typography.titleMedium,
-            color = Palette.TextSecondary,
-            modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 22.dp, bottom = 6.dp),
-        )
-        LazyColumn(Modifier.heightIn(max = 460.dp)) {
+        // A single scrolling sheet keeps every choice reachable in landscape and at large font sizes.
+        LazyColumn(Modifier.heightIn(max = 720.dp)) {
+            item {
+                // Two defaults: regular chats, and quick chats started from the assistant.
+                Segmented(
+                    options = ModelProfile.entries.map { it to stringResource(if (it == ModelProfile.Chats) R.string.profile_chats else R.string.profile_assistant) },
+                    selected = profile,
+                    onSelect = { profile = it },
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+                Text(
+                    stringResource(if (profile == ModelProfile.Chats) R.string.profile_chats_detail else R.string.profile_assistant_detail),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.TextSecondary,
+                    modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 10.dp),
+                )
+                val runsOn = catalog?.optionFor(selected)
+                Column(Modifier.padding(start = 24.dp, end = 24.dp, top = 12.dp)) {
+                    val efforts = runsOn?.efforts.orEmpty()
+                    if (efforts.isNotEmpty()) {
+                        OptionPicker(
+                            title = stringResource(R.string.reasoning_title),
+                            selected = selected.effort,
+                            choices = listOf(null) + efforts,
+                            label = { effortLabel(it) },
+                            detail = { effort -> effort?.let { runsOn?.effortDescriptions?.get(it.wire) } },
+                            onSelect = { vm.setModel(profile, selected.copy(effort = it)) },
+                        )
+                    }
+                    val tiers = runsOn?.tiers.orEmpty()
+                    if (tiers.isNotEmpty()) {
+                        OptionPicker(
+                            title = stringResource(R.string.service_tier),
+                            selected = selected.serviceTier,
+                            choices = listOf(null) + tiers.map { it.id },
+                            label = { id -> tiers.firstOrNull { it.id == id && runsOn?.serviceTiers != null }?.name ?: tierLabel(id) },
+                            detail = { id -> tiers.firstOrNull { it.id == id }?.description },
+                            onSelect = { vm.setModel(profile, selected.copy(serviceTier = it)) },
+                        )
+                    }
+                }
+                Text(
+                    stringResource(R.string.model_picker_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Palette.TextSecondary,
+                    modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 22.dp, bottom = 6.dp),
+                )
+            }
             item {
                 SheetChoice(
                     title = stringResource(R.string.model_default, LocalHarness.current.name),
@@ -158,6 +162,7 @@ private fun <T> OptionPicker(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(16.dp))
                 .clickable { open = true }
+                .heightIn(min = 52.dp)
                 .padding(vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

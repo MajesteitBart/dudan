@@ -2,8 +2,13 @@ package nl.bartvandermeeren.dudan
 
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.net.BindException
 import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.Socket
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -12,6 +17,7 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.device.AppMatcher
 import nl.bartvandermeeren.dudan.device.LaunchableApp
 import nl.bartvandermeeren.dudan.device.LinkRules
@@ -23,6 +29,7 @@ import nl.bartvandermeeren.dudan.device.Tailnet
 import nl.bartvandermeeren.dudan.device.objectSchema
 import nl.bartvandermeeren.dudan.device.requireInt
 import nl.bartvandermeeren.dudan.device.requireString
+import nl.bartvandermeeren.dudan.device.setup
 import nl.bartvandermeeren.dudan.device.stringProperty
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -142,6 +149,65 @@ class McpHttpServerTest {
             origin?.let { header("Origin", it) }
         }.build(),
     ).execute()
+
+    @Test
+    fun busyPortFallsBackWithoutBypassingAuthorization() = runBlocking {
+        ServerSocket(0).use { busy ->
+            val second = McpHttpServer(busy.localPort, { token }, McpHandler(listOf(echo), "test"), { true })
+            try {
+                second.startWithFallback(0)
+                assertTrue(second.localPort > 0 && second.localPort != busy.localPort)
+                val request = Request.Builder().url("http://127.0.0.1:${second.localPort}/mcp")
+                    .post("""{"jsonrpc":"2.0","id":1,"method":"ping"}""".toRequestBody(json))
+                http.newCall(request.build()).execute().use { assertEquals(401, it.code) }
+                http.newCall(request.header("Authorization", "Bearer $token").build()).execute().use { assertEquals(200, it.code) }
+            } finally {
+                second.stop()
+            }
+        }
+    }
+
+    @Test
+    fun retriesPreferredPortBeforeChangingAddress() = runBlocking {
+        ServerSocket(0).use { busy ->
+            val preferred = busy.localPort
+            val second = McpHttpServer(preferred, { token }, McpHandler(listOf(echo), "test"), { true })
+            try {
+                val starting = launch(start = CoroutineStart.UNDISPATCHED) { second.startWithFallback(0) }
+                assertEquals(-1, second.localPort)
+                busy.close()
+                starting.join()
+                assertEquals(preferred, second.localPort)
+            } finally {
+                second.stop()
+            }
+        }
+    }
+
+    @Test
+    fun neitherPortAvailableDoesNotReportAListener() = runBlocking {
+        ServerSocket(0).use { first ->
+            ServerSocket(0).use { other ->
+                val second = McpHttpServer(first.localPort, { token }, McpHandler(listOf(echo), "test"), { true })
+                try {
+                    val failure = runCatching { second.startWithFallback(other.localPort) }.exceptionOrNull()
+                    assertTrue(failure is BindException)
+                    assertEquals(-1, second.localPort)
+                } finally {
+                    second.stop()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun setupUsesBoundPortForBothHosts() {
+        val running = PhoneControl.State.Running(PhoneControl.ALTERNATE_PORT)
+        val booper = running.setup(Harness.Booper, "100.64.0.7", token)
+        assertTrue(booper.contains("\nphone:\n  url: http://100.64.0.7:8644/mcp\n  authorizationEnv: DUDAN_PHONE_AUTHORIZATION"))
+        assertFalse(booper.contains("servers:"))
+        assertTrue(running.setup(Harness.Hermes, "100.64.0.7", token).contains("DUDAN_PHONE_URL: http://100.64.0.7:8644/mcp"))
+    }
 
     @Test
     fun servesMcpOverPost() {

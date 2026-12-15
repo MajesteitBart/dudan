@@ -54,6 +54,7 @@ data class LivePrefs(
     val hotkey: String = DEFAULT_HOTKEY,
     val chatGpt: ChatGptAuth = ChatGptAuth(),
     val openAiApiKey: String = "",
+    val geminiApiKey: String = "",
     val decisionProvider: DecisionProvider = DecisionProvider.OpenAiDecisions,
     val decisionEndpoint: String = "",
     val decisionApiKey: String = "",
@@ -68,6 +69,7 @@ data class LivePrefs(
     val overlayAccentHex: String = "#0285FF",
     val overlayBgHex: String = "#12151C",
     val overlayInkHex: String = "#F3F5F8",
+    val rollingContextDir: String = "",
 ) {
     val hasPlannerCredentials: Boolean
         get() = (chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(plannerBaseUrl)) ||

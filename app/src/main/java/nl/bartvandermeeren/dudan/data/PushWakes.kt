@@ -46,15 +46,18 @@ class PushWakes(
         return true
     }
 
-    private fun allowed(kind: WakeTarget.Kind? = null): Boolean =
+    internal fun allowed(kind: WakeTarget.Kind? = null): Boolean =
         NotificationManagerCompat.from(context).areNotificationsEnabled() && wakeChannelEnabled(kind) { channel ->
             context.getSystemService(NotificationManager::class.java)?.getNotificationChannel(channel)?.importance != NotificationManager.IMPORTANCE_NONE
         }
 
-    suspend fun handle(wake: PushWake) {
+    suspend fun handle(wake: PushWake, pairedServer: HermesApi.ServerConfig? = null) {
         val current = settings.current()
         val account = accountOf(current.server)
-        if (!allowed() || prefs.getString("account", null) != account || !prefs.contains("device")) return
+        if (!allowed()) return
+        if (pairedServer == null) {
+            if (prefs.getString("account", null) != account || !prefs.contains("device")) return
+        } else if (current.server != pairedServer || !current.pairedRelay || !current.privateNotifications) return
         val client = api.forServer(current.server)
         val target = client.pushWake(wake) ?: return
         if (!allowed(target.kind)) return
@@ -72,10 +75,11 @@ class PushWakes(
         val result = client.runStatus(run)
         if (result.status != "completed" || result.sessionId != target.sessionId) return
         if (settings.current().server != current.server || !allowed(target.kind) || !claim(account, run)) return
-        if (AppVisibility.shows(target.sessionId)) return
+        if (AppVisibility.showsReply(target.sessionId)) return
         val body = result.output?.takeIf { it.isNotBlank() }?.let(SpeechText::fromMarkdown)
         postChatNotification(context, target.sessionId, "replies", R.string.notification_channel_replies,
-            current.assistantName, body ?: context.getString(R.string.push_reply_ready), account = account)
+            current.assistantName, body ?: context.getString(R.string.push_reply_ready), account = account,
+            messageId = replyReceipt(result.output, result.attachments.map { it.name }))
     }
 
     suspend fun syncRegistration() = syncing.withLock {

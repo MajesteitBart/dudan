@@ -1,5 +1,10 @@
 package nl.bartvandermeeren.dudan.desktop
 
+import nl.bartvandermeeren.dudan.data.Placement
+import nl.bartvandermeeren.dudan.data.PlacementRow
+import nl.bartvandermeeren.dudan.data.PlacementSnapshot
+import nl.bartvandermeeren.dudan.data.placementAccount
+import nl.bartvandermeeren.dudan.data.HermesApi
 import java.io.File
 import java.nio.file.Files
 import java.time.LocalDateTime
@@ -35,7 +40,7 @@ class ChatGroupsTest {
     }
 
     @Test
-    fun eachChatLandsInOneGroupWorkingFirst() {
+    fun runningChatsRemainActiveWithNoDuplicateOrSnoozeClock() {
         val sessions = listOf(chat("open", 60.0), chat("running", 30.0), chat("snoozed", 600.0), chat("settled", 3600.0), chat("snoozedAndRunning", 10.0))
         val marks = ServerMarks(
             baseline = nowS - 10_000,
@@ -47,10 +52,37 @@ class ChatGroupsTest {
         )
         val activity = mapOf("running" to ChatEngine.Activity(now - 5_000, turn = true), "snoozedAndRunning" to ChatEngine.Activity(now, turn = false))
         val groups = ChatGroups.arrange(sessions, marks, activity, now, ThreadSort.Activity)
-        assertEquals(listOf("open"), groups.open.map { it.session.id })
-        assertEquals(listOf("snoozedAndRunning", "running"), groups.working.map { it.session.id })
+        assertEquals(listOf("snoozedAndRunning", "running", "open"), groups.active.map { it.session.id })
+        assertEquals(null, groups.active.first().snoozedUntil)
+        assertTrue(groups.active.first().activity != null)
         assertEquals(listOf("snoozed"), groups.snoozed.map { it.session.id })
         assertEquals(listOf("settled"), groups.settled.map { it.session.id })
+    }
+
+    @Test
+    fun labelsUseTheSameReadableTitleForSearchAndDisplay() {
+        val generated = chat("one", 10.0, "Dutch title: “Begroting december”").copy(preview = "Controleer de facturen")
+        val manual = chat("two", 20.0, "Draft Dutch title: final wording")
+        val fallback = chat("three", 30.0, "Dutch title:").copy(preview = "Renew the lease")
+        assertEquals("Begroting december", generated.chatTitle)
+        assertEquals("Controleer de facturen", generated.chatPreview)
+        assertEquals(manual.title, manual.chatTitle)
+        assertEquals("Renew the lease", fallback.chatTitle)
+        assertEquals(null, fallback.chatPreview)
+        val question = "Compare the fixed energy contracts for me"
+        assertEquals(question, manual.copy(title = question.take(40), preview = question).chatTitle)
+        assertEquals(null, manual.copy(preview = manual.title).chatPreview)
+        val rows = ChatGroups.arrange(listOf(generated, manual, fallback), ServerMarks(), emptyMap(), now, ThreadSort.Title)
+        assertEquals(listOf("one"), rows.matching("Facturen begroting").active.map { it.session.id })
+        assertEquals(listOf("two"), rows.matching("Dutch title").active.map { it.session.id })
+    }
+
+    @Test
+    fun newMessagesWakeSettledChatsEvenInTheSameSecond() {
+        val session = chat("one", 1.0)
+        val mark = ChatMark(settled = session.lastActive, settledCount = 2)
+        assertTrue(ChatGroups.isSettled(session, mark))
+        assertFalse(ChatGroups.isSettled(session.copy(messageCount = 4), mark))
     }
 
     @Test
@@ -64,7 +96,7 @@ class ChatGroupsTest {
     fun anExpiredSnoozeNoLongerHides() {
         val marks = ServerMarks(chats = mapOf("a" to ChatMark(snoozedUntil = now - 1)))
         val groups = ChatGroups.arrange(listOf(chat("a", 60.0)), marks, emptyMap(), now, ThreadSort.Activity)
-        assertEquals(listOf("a"), groups.open.map { it.session.id })
+        assertEquals(listOf("a"), groups.active.map { it.session.id })
     }
 
     @Test
@@ -86,7 +118,7 @@ class ChatGroupsTest {
     @Test
     fun pinnedChatsLeadEverySort() {
         val sessions = listOf(chat("b", 10.0, title = "Beta", startedAgo = 500.0), chat("a", 20.0, title = "alpha", startedAgo = 100.0), chat("p", 900.0, title = "Zulu", pinned = true))
-        fun order(sort: ThreadSort) = ChatGroups.arrange(sessions, ServerMarks(), emptyMap(), now, sort).open.map { it.session.id }
+        fun order(sort: ThreadSort) = ChatGroups.arrange(sessions, ServerMarks(), emptyMap(), now, sort).active.map { it.session.id }
         assertEquals(listOf("p", "b", "a"), order(ThreadSort.Activity))
         assertEquals(listOf("p", "a", "b"), order(ThreadSort.Created))
         assertEquals(listOf("p", "a", "b"), order(ThreadSort.Title))
@@ -96,8 +128,8 @@ class ChatGroupsTest {
     fun searchLooksAtTitlesAndFirstQuestions() {
         val sessions = listOf(chat("one", 10.0, title = "Holiday plans"), chat("two", 20.0, title = "Taxes"))
         val groups = ChatGroups.arrange(sessions, ServerMarks(), emptyMap(), now, ThreadSort.Activity)
-        assertEquals(listOf("one"), groups.matching("holiday").open.map { it.session.id })
-        assertEquals(listOf("two"), groups.matching("question of two").open.map { it.session.id })
+        assertEquals(listOf("one"), groups.matching("holiday").active.map { it.session.id })
+        assertEquals(listOf("two"), groups.matching("question of two").active.map { it.session.id })
     }
 
     @Test
@@ -115,8 +147,8 @@ class ChatGroupsTest {
         val sessions = listOf(chat("open", 60.0), chat("settled", 3600.0))
         val marks = ServerMarks(chats = mapOf("settled" to ChatMark(settled = nowS)))
         val groups = ChatGroups.arrange(sessions, marks, emptyMap(), now, ThreadSort.Activity)
-        assertEquals(listOf("open"), groups.visible(setOf(ChatGroup.Settled)).map { it.session.id })
-        assertEquals(listOf("open", "settled"), groups.visible(emptySet()).map { it.session.id })
+        assertEquals(listOf("open"), groups.visible(setOf(ChatGroup.Active)).map { it.session.id })
+        assertEquals(listOf("open", "settled"), groups.visible(ChatGroup.entries.toSet()).map { it.session.id })
     }
 
     @Test
@@ -145,6 +177,47 @@ class ChatGroupsTest {
     }
 
     @Test
+    fun firstWindowsLaunchDoesNotSeedAndOnlyExplicitChangesSurviveOffline() = kotlinx.coroutines.runBlocking {
+        val first = HermesApi.ServerConfig("https://example.test", "a").placementAccount()
+        val other = HermesApi.ServerConfig("https://example.test", "b").placementAccount()
+        val chats = (0..99).map { chat("id$it", it.toDouble()) }.reversed()
+        val seed = (1..99).associate { "id$it" to PlacementRow(0, Placement(messageCount = 2)) }
+        val marks = ChatMarks(dir, scope).apply { use(first, true) }
+        marks.markUnread("id1")
+        marks.exchange(first) {
+            assertTrue(it.seed == null && it.changes.isEmpty())
+            PlacementSnapshot(false, emptyMap())
+        }
+        assertFalse(marks.current.value.journal.initialized)
+        marks.exchange(first) { PlacementSnapshot(true, seed) }
+        val groups = ChatGroups.arrange(chats, marks.current.value, emptyMap(), now, ThreadSort.Activity)
+        assertEquals(99, groups.settled.size)
+        assertEquals("id0", groups.active.single().session.id)
+        assertTrue(marks.current.value.of("id1").unread)
+        marks.unsettle("id1")
+        marks.snooze("id2", now + 60000)
+        marks.flush()
+        val restored = ChatMarks(dir, scope).apply { use(first, true) }
+        restored.exchange(first) { request ->
+            assertEquals(setOf("id1", "id2"), request.changes.keys)
+            assertEquals(null, request.changes.getValue("id1").value)
+            PlacementSnapshot(true, seed + request.changes.mapValues { it.value.copy(version = 1) })
+        }
+        assertTrue(restored.current.value.journal.pending.isEmpty())
+        restored.exchange(first) { PlacementSnapshot(true, mapOf("id1" to PlacementRow(2, Placement(messageCount = 2)))) }
+        restored.newActivity(listOf(chat("id1", 0.0).copy(messageCount = 3)))
+        assertFalse(restored.current.value.of("id1").remoteSettled)
+        restored.wake(now + 60000)
+        assertEquals(null, restored.current.value.of("id2").snoozedUntil)
+        restored.exchange(first) {
+            restored.use(other, true)
+            PlacementSnapshot(true, seed)
+        }
+        assertEquals(ServerMarks(), restored.current.value)
+        restored.flush()
+    }
+
+    @Test
     fun marksArePerServerAndSurviveARestart() {
         val marks = ChatMarks(dir, scope)
         marks.use("http://clark:8642")
@@ -157,7 +230,7 @@ class ChatGroupsTest {
         marks.use("http://other:8642")
         assertEquals(ServerMarks(), marks.current.value)
 
-        Thread.sleep(200)
+        kotlinx.coroutines.runBlocking { marks.flush() }
         val again = ChatMarks(dir, scope).apply { use("http://clark:8642") }
         assertEquals(nowS - 100, again.current.value.baseline!!, 0.0)
         assertEquals(nowS - 50, again.current.value.of("a").settled!!, 0.0)

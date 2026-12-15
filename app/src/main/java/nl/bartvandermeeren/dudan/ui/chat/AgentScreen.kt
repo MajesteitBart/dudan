@@ -12,6 +12,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DesktopWindows
+import nl.bartvandermeeren.dudan.ui.extras.BrowseBadge
+import nl.bartvandermeeren.dudan.ui.extras.BrowseViolet
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -83,11 +87,12 @@ fun AgentScreenCard(api: HermesApi, session: DesktopSession, capability: Desktop
     // Small by default: one row with a thumbnail and the state. Tapping it shows the preview in place; Open goes full screen.
     var inline by rememberSaveable("inline:${session.id}") { mutableStateOf(false) }
     val stopped = view.session.state == DesktopState.Stopped
-    Column(Modifier.padding(horizontal = 16.dp).widthIn(max = CardMaxWidth).fillMaxWidth().pane(RoundedCornerShape(18.dp))
+    Column(Modifier.padding(horizontal = 16.dp).widthIn(max = CardMaxWidth).fillMaxWidth().pane(RoundedCornerShape(24.dp))
         .clickable(enabled = !stopped, onClickLabel = stringResource(if (inline) R.string.desktop_collapse else R.string.desktop_show)) { inline = !inline }
         .animateContentSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (!inline && view.bitmap != null) DesktopSurface(view, false, Modifier.width(64.dp).aspectRatio(aspect)) {}
+            if (!inline && view.bitmap != null) DesktopSurface(view, false, Modifier.width(64.dp).aspectRatio(aspect).clip(RoundedCornerShape(10.dp))) {}
+            else BrowseBadge(Icons.Outlined.DesktopWindows, BrowseViolet)
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.desktop_title), color = Palette.TextPrimary, style = MaterialTheme.typography.titleSmall)
                 Text(if (stopped) stoppedLine(view) else stringResource(statusLabel(view)), color = Palette.TextSecondary, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)

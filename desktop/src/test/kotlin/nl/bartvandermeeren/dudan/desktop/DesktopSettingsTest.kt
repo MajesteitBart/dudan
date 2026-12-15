@@ -179,4 +179,27 @@ class DesktopSettingsTest {
         File(dir, "settings.json").writeText("{ not json")
         assertFalse(DesktopSettings(dir).current().isConfigured)
     }
+
+    @Test
+    fun switchingAccountsOrHarnessesNeverLeaksAnExplicitUploadUrl() = runBlocking {
+        val store = DesktopSettings(dir)
+        store.saveSetup("http://account-a:8652", "key-a", "Alex", "Nova", Harness.Booper)
+        store.setUploadUrl("http://uploads-a:9000")
+        assertEquals("http://uploads-a:9000", store.current().uploads.baseUrl.trimEnd('/'))
+
+        // Changing server URL on the same harness clears the explicit upload host.
+        store.saveSetup("http://account-b:8652", "key-b", "Alex", "Nova", Harness.Booper)
+        assertEquals("http://account-b:8652", store.current().uploads.baseUrl.trimEnd('/'))
+        assertEquals("", store.current().uploadUrl)
+
+        // Setting an upload host on Booper and switching to Hermes isolates both harnesses.
+        store.setUploadUrl("http://uploads-b:9001")
+        store.saveSetup("http://hermes-c:8642", "key-c", "Alex", "Hermes", Harness.Hermes)
+        assertEquals("http://hermes-c:8645", store.current().uploads.baseUrl.trimEnd('/'))
+        assertEquals("", DesktopSettings(dir).current().uploadUrl)
+
+        // Switching back to Booper on the same server restores Booper's own upload URL.
+        store.saveSetup("http://account-b:8652", "key-b", "Alex", "Nova", Harness.Booper)
+        assertEquals("http://uploads-b:9001", DesktopSettings(dir).current().uploads.baseUrl.trimEnd('/'))
+    }
 }

@@ -39,7 +39,6 @@ import kotlinx.serialization.json.put
 import nl.bartvandermeeren.dudan.desktop.live.*
 import nl.bartvandermeeren.dudan.ui.DudanRoot
 import nl.bartvandermeeren.dudan.ui.MainViewModel
-import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.components.OverlayHost
 import okhttp3.OkHttpClient
@@ -276,6 +275,8 @@ class DudanLiveTest {
                         scopes = listOf("openid", ChatGptOAuth.SHARING_SCOPE),
                     ),
                     openAiApiKey = "sk-live-secret-openai-999",
+                    geminiApiKey = "test-stored-key",
+                    rollingContextDir = "demo-folder",
                     decisionProvider = DecisionProvider.JevClef,
                     decisionEndpoint = "https://clef.example.test/decide",
                     decisionApiKey = "clef-secret-444",
@@ -289,6 +290,7 @@ class DudanLiveTest {
             assertFalse("ChatGPT access token leaked", "oauth-access-secret-111" in raw)
             assertFalse("ChatGPT refresh token leaked", "oauth-refresh-secret-222" in raw)
             assertFalse("OpenAI key leaked in plaintext", "sk-live-secret-openai-999" in raw)
+            assertFalse("test-stored-key" in raw)
             assertFalse("Decision key leaked in plaintext", "clef-secret-444" in raw)
             assertFalse("Mistral key leaked in plaintext", "mistral-secret-333" in raw)
 
@@ -303,6 +305,8 @@ class DudanLiveTest {
             assertEquals("oauth-access-secret-111", reloaded.chatGpt.accessToken)
             assertEquals("oauth-refresh-secret-222", reloaded.chatGpt.refreshToken)
             assertEquals("sk-live-secret-openai-999", reloaded.openAiApiKey)
+            assertEquals("test-stored-key", reloaded.geminiApiKey)
+            assertEquals("demo-folder", reloaded.rollingContextDir)
             assertEquals(DecisionProvider.JevClef, reloaded.decisionProvider)
             assertEquals("https://clef.example.test/decide", reloaded.decisionEndpoint)
             assertEquals("clef-secret-444", reloaded.decisionApiKey)
@@ -813,19 +817,19 @@ class DudanLiveTest {
         try {
             val store = DesktopSettings(root)
             runBlocking {
-                store.saveSetup("http://127.0.0.1:9", "demo", "Demo User", "Clark")
+                store.saveSetup("http://127.0.0.1:9", "demo", "Demo User", "Nova")
             }
             Locale.setDefault(Locale.US)
             runDesktopComposeUiTest(width = 1180, height = 820) {
                 val vm = MainViewModel(store, scope)
                 val overlay = OverlayHost()
                 runOnIdle {
-                    vm.screen = Screen.Settings
+                    vm.openLiveSettings()
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
                 waitForText("Sign in with ChatGPT")
                 onNodeWithText("API keys").performScrollTo()
-                onNodeWithText("Dudan Live").performScrollTo()
+                waitForText("Dudan Live")
                 shot("dudan-live-settings-en")
                 onNodeWithText("Providers and models").performScrollTo().performClick()
                 waitForText("Reset context")
@@ -852,12 +856,12 @@ class DudanLiveTest {
                 val vm = MainViewModel(store, scope)
                 val overlay = OverlayHost()
                 runOnIdle {
-                    vm.screen = Screen.Settings
+                    vm.openLiveSettings()
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
                 waitForText("Ingelogd als user@example.test")
                 onNodeWithText("API-sleutels").performScrollTo()
-                onNodeWithText("Dudan Live").performScrollTo()
+                waitForText("Dudan Live")
                 shot("dudan-live-settings-nl")
             }
         } finally {

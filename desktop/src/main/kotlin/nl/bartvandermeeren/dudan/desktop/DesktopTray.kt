@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bolt
-import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material3.Icon
@@ -31,18 +30,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.painter.Painter
-import androidx.compose.ui.graphics.toAwtImage
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpSize
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindow
 import androidx.compose.ui.window.WindowPosition
@@ -58,10 +52,10 @@ import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
-import java.awt.image.BaseMultiResolutionImage
 import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
+import nl.bartvandermeeren.dudan.ui.components.DudanIcons
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
 import nl.bartvandermeeren.dudan.ui.components.GlassDefaults
 import nl.bartvandermeeren.dudan.ui.settings.label
@@ -103,13 +97,6 @@ class DesktopTray(image: Image, tooltip: String, private val onOpen: () -> Unit,
 
     fun remove() {
         icon?.let { runCatching { SystemTray.getSystemTray().remove(it) } }
-    }
-
-    companion object {
-        /** The icon at every size Windows may draw it, 100% to 300% scaling, so it stays sharp. */
-        fun image(painter: Painter): Image = BaseMultiResolutionImage(
-            *listOf(16, 20, 24, 32, 40, 48, 64).map { px -> painter.toAwtImage(Density(1f), LayoutDirection.Ltr, Size(px.toFloat(), px.toFloat())) }.toTypedArray(),
-        )
     }
 }
 
@@ -172,13 +159,13 @@ fun TrayMenuWindow(
             window.requestFocus()
             onDispose { window.removeWindowFocusListener(focus) }
         }
-        DudanTheme(settings.reduceTransparency, Accent.from(settings.accent), Sky.from(settings.sky), prefs.textScale, settings.harness) {
+        DudanTheme(settings.reduceTransparency, Accent.from(settings.accent), Sky.from(settings.sky), prefs.textScale, settings.harness, settings.themeMode) {
             Box(Modifier.fillMaxSize().padding(MenuMargin), contentAlignment = Alignment.BottomCenter) {
-                val liveBadge = stringResource(if (prefs.live.enabled) Res.string.desktop_live_tray_on else Res.string.desktop_live_state_off)
+                val liveBadge = stringResource(if (prefs.live.enabled) Res.string.pref_on else Res.string.pref_off)
                 val alwaysOnBadge = when {
-                    prefs.live.activationMode != LiveActivationMode.AlwaysOn -> stringResource(Res.string.desktop_live_state_off)
+                    prefs.live.activationMode != LiveActivationMode.AlwaysOn -> stringResource(Res.string.pref_off)
                     liveState.alwaysOnPaused -> stringResource(Res.string.desktop_live_tray_paused)
-                    else -> stringResource(Res.string.desktop_live_tray_on)
+                    else -> stringResource(Res.string.pref_on)
                 }
                 TrayMenu(
                     quickKeys = prefs.shortcut(ShortcutAction.QuickAsk)?.label(),
@@ -221,7 +208,7 @@ internal fun TrayMenu(
         TrayMenuItem(icon = { DudanMark(size = 20.dp) }, label = stringResource(Res.string.desktop_tray_open), onClick = onOpen)
         TrayMenuItem(icon = { ItemIcon(Icons.Outlined.Bolt) }, label = stringResource(Res.string.desktop_tray_quick_ask), keys = quickKeys, onClick = onQuickAsk)
         if (onLive != null) {
-            TrayMenuItem(icon = { ItemIcon(Icons.Outlined.GraphicEq) }, label = stringResource(Res.string.desktop_section_live), keys = liveStatus, onClick = onLive)
+            TrayMenuItem(icon = { ItemIcon(DudanIcons.Live) }, label = stringResource(Res.string.desktop_section_live), keys = liveStatus, onClick = onLive)
         }
         if (onToggleAlwaysOn != null) {
             TrayMenuItem(

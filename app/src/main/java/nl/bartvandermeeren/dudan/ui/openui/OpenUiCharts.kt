@@ -197,7 +197,8 @@ private fun CategoryCanvas(
     onSelect: (Int?) -> Unit,
 ) {
     val measurer = rememberTextMeasurer()
-    val axisStyle = TextStyle(fontSize = 11.sp, color = Palette.TextSecondary)
+    val selectedColor = Palette.TextPrimary
+    val axisStyle = TextStyle(fontSize = 12.sp, color = Palette.TextSecondary)
     val bars = kind == "BarChart"
     val count = labels.size
     // Stacked bars reach the sum of their positive parts; everything else its largest value.
@@ -256,7 +257,7 @@ private fun CategoryCanvas(
         val every = max(1, ceil(widest / band).toInt())
         labels.forEachIndexed { i, label ->
             if (i % every != 0 && i != selected) return@forEachIndexed
-            val layout = measurer.measure(label.take(14), axisStyle.copy(color = if (i == selected) Palette.TextPrimary else Palette.TextSecondary))
+            val layout = measurer.measure(label.take(14), axisStyle.copy(color = if (i == selected) selectedColor else axisStyle.color))
             val cx = left + band * (i + 0.5f)
             drawText(layout, topLeft = Offset((cx - layout.size.width / 2f).coerceIn(left, size.width - layout.size.width), plotBottom + 6.dp.toPx()))
         }

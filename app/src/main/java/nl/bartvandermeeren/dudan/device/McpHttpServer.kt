@@ -7,6 +7,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.BindException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -18,6 +19,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import kotlin.concurrent.thread
+import kotlinx.coroutines.delay
 
 /**
  * The HTTP side of phone control: one endpoint, POST /mcp, for Hermes' MCP client. That's its only
@@ -39,13 +41,34 @@ class McpHttpServer(
     private val clients: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
     @Volatile private var socket: ServerSocket? = null
 
-    /** The port it listens on, which differs from the requested one when that was 0. */
+    /** The actual bound port, including when a fallback was needed. */
     val localPort: Int get() = socket?.localPort ?: -1
 
-    fun start() {
+    fun start() = listen(port)
+
+    /** Give a previous service instance time to release the port before changing the host's address. */
+    suspend fun startWithFallback(alternate: Int) {
+        try {
+            listen(port)
+        } catch (_: BindException) {
+            delay(400)
+            try {
+                listen(port)
+            } catch (_: BindException) {
+                listen(alternate)
+            }
+        }
+    }
+
+    private fun listen(requested: Int) {
         val server = ServerSocket()
-        server.reuseAddress = true
-        server.bind(InetSocketAddress(port))
+        try {
+            server.reuseAddress = true
+            server.bind(InetSocketAddress(requested))
+        } catch (e: IOException) {
+            runCatching { server.close() }
+            throw e
+        }
         socket = server
         thread(name = "dudan-mcp-accept", isDaemon = true) { acceptLoop(server) }
     }

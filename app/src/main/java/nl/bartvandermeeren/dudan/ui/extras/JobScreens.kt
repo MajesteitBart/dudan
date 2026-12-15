@@ -98,6 +98,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.chat.userMessage
+import nl.bartvandermeeren.dudan.chat.matchesWords
+import nl.bartvandermeeren.dudan.chat.libraryChats
+import nl.bartvandermeeren.dudan.data.SessionSummary
+import nl.bartvandermeeren.dudan.data.AppSettings
+import androidx.compose.material.icons.rounded.Refresh
+import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
+import nl.bartvandermeeren.dudan.ui.components.RefreshList
 import nl.bartvandermeeren.dudan.data.DELIVER_APP
 import nl.bartvandermeeren.dudan.data.DELIVER_NOWHERE
 import nl.bartvandermeeren.dudan.data.DeliveryTarget
@@ -112,6 +119,8 @@ import nl.bartvandermeeren.dudan.data.JobSchedule
 import nl.bartvandermeeren.dudan.data.ScheduleText
 import nl.bartvandermeeren.dudan.data.newTaskDelivery
 import nl.bartvandermeeren.dudan.ui.MainViewModel
+import nl.bartvandermeeren.dudan.ui.LocalChatPanel
+import androidx.compose.runtime.key
 import nl.bartvandermeeren.dudan.ui.components.CtaButton
 import nl.bartvandermeeren.dudan.ui.components.GlassDialog
 import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
@@ -134,33 +143,58 @@ private val DraftSaver = listSaver<ScheduleDraft, Any>(save = { it.encode() }, r
 /**
  * Scheduled tasks: run, pause and resume each one and, where the server allows it, add, change and delete them.
  * The editor is state inside this screen, the way SkillsScreen opens a skill, so Back returns to the list where it was.
- * A task whose results go to a chat in dudan opens that chat with Results, once the chat exists.
+ * The task sheet links each delivery to its message, including in chats shared by several tasks.
  */
 @Composable
-fun JobsScreen(vm: MainViewModel, onBack: () -> Unit) {
+fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
+    val paired = settings.pairedRelay
+    val api = remember(settings.server) { vm.api.forServer(settings.server) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var filter by rememberSaveable { mutableIntStateOf(0) }
+    var historyOnly by remember { mutableStateOf(false) }
+    var resultChats by remember { mutableStateOf<List<SessionSummary>?>(null) }
+    var refreshing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val sessions by vm.sessions.collectAsStateWithLifecycle()
     var list by remember { mutableStateOf<JobList?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busyJob by remember { mutableStateOf<String?>(null) }
     // Null until the server says. When it can't say, the controls show and any error speaks for itself.
-    var manages by remember { mutableStateOf<Boolean?>(null) }
+    var manages by remember { mutableStateOf<Boolean?>(if (paired) false else null) }
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedJob by rememberSaveable(settings.server) { mutableStateOf<String?>(null) }
+    var selectedChat by rememberSaveable(settings.server) { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
     suspend fun load() {
-        // The chats too, so Results shows for a task chat that came after the drawer last loaded.
-        vm.refreshSessions()
+        if (refreshing) return
+        refreshing = true
+        error = null
         try {
-            list = vm.api.jobs()
-            error = null
+            val loaded = try {
+                if (paired) api.taskSummaries() else api.jobs()
+            } catch (e: HermesApi.HermesException) {
+                if (e.status != 404) throw e
+                null
+            }
+            historyOnly = loaded == null
+            list = loaded ?: JobList(emptyList())
+            if (paired || historyOnly) {
+                resultChats = api.libraryChats(if (settings.showAllChannels) null else "api_server")
+            } else {
+                resultChats = null
+                vm.refreshSessions()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            error = e.userMessage(vm.settings.value?.harness ?: Harness.Default)
+            error = e.userMessage(settings.harness)
+        } finally {
+            refreshing = false
         }
     }
+    LaunchedEffect(query, filter) { if (editing == null) listState.scrollToItem(0) }
     LaunchedEffect(Unit) {
-        launch {
+        if (!paired) launch {
             manages = try {
                 vm.api.capabilities().managesJobs
             } catch (e: CancellationException) {
@@ -171,17 +205,17 @@ fun JobsScreen(vm: MainViewModel, onBack: () -> Unit) {
         }
         load()
     }
-    // Clark makes a task's chat when the first result comes in; the drawer's list says which exist.
-    LaunchedEffect(Unit) { vm.refreshSessions() }
     fun act(job: JobInfo, action: String) {
         busyJob = job.id
         scope.launch {
-            runCatching { vm.api.jobAction(job.id, action) }.onFailure { e ->
-                if (e is CancellationException) throw e
-                error = e.userMessage(vm.settings.value?.harness ?: Harness.Default)
-            }
+            val failure = runCatching { api.jobAction(job.id, action) }.exceptionOrNull()
+            if (failure is CancellationException) throw failure
             load()
             busyJob = null
+            if (failure != null) {
+                error = failure.userMessage(settings.harness)
+                return@launch
+            }
             // Run now answers before the run ends; its result reaches the task chat a little later.
             if (action == "run") for (wait in RESULT_CHECKS_MS) {
                 delay(wait)
@@ -189,121 +223,256 @@ fun JobsScreen(vm: MainViewModel, onBack: () -> Unit) {
             }
         }
     }
+    var focusedJob by rememberSaveable(settings.server) { mutableStateOf<String?>(null) }
+    var pendingJob by remember { mutableStateOf<String?>(null) }
     val done: (Boolean) -> Unit = { changed ->
+        pendingJob?.let { focusedJob = it }
+        pendingJob = null
         editing = null
         if (changed) scope.launch { load() }
-    }
-
-    editing?.let { target ->
-        val loaded = list
-        val job = loaded?.jobs?.firstOrNull { it.id == target }
-        when {
-            target == NEW_JOB -> JobEditor(vm, null, loaded?.deliveryTargets.orEmpty(), done)
-            job != null -> JobEditor(vm, job, loaded?.deliveryTargets.orEmpty(), done)
-            // Back from the background the list comes first; a task deleted meanwhile closes the editor.
-            loaded == null -> ScreenFrame(null, onBack = { editing = null }) { LoadingOrError(loading = true, error = error) {} }
-            else -> LaunchedEffect(target) { editing = null }
-        }
-        if (target == NEW_JOB || job != null || loaded == null) return
     }
 
     val zone = remember { ZoneId.systemDefault() }
     val locale = LocalConfiguration.current.locales[0]
     val text = remember(locale) { ScheduleText(locale) }
     val today = LocalDate.now(zone)
-    val canAdd = manages == true && list != null
-    ScreenFrame(stringResource(R.string.scheduled_tasks), onBack) {
-        Box(Modifier.fillMaxSize()) {
-            LoadingOrError(list == null && error == null, if (list == null) error else null) {
-                val jobs = list?.jobs.orEmpty()
-                LazyColumn(
-                    Modifier.fillMaxSize(),
-                    state = listState,
-                    // Room under the last card for New task.
-                    contentPadding = PaddingValues(top = 4.dp, bottom = if (canAdd) 104.dp else 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    if (jobs.isEmpty()) {
-                        item { Text(stringResource(if (canAdd) R.string.no_jobs_add else R.string.no_jobs), color = Palette.TextTertiary, modifier = Modifier.padding(24.dp)) }
-                    }
-                    error?.let { item { Text(it, color = Palette.Danger, modifier = Modifier.padding(horizontal = 24.dp)) } }
-                    items(jobs, key = { it.id }) { job ->
-                        val chat = job.sessionId?.takeIf { id -> sessions.items.any { it.id == id } }
-                        JobCard(
-                            job = job,
-                            schedule = text.summary(job, zone, today),
-                            nextRun = text.serverTime(job.nextRunAt, zone, today),
-                            readOnlyNote = if (manages == true && !job.editable) job.editNote ?: stringResource(R.string.job_read_only) else null,
-                            busy = busyJob == job.id,
-                            onEdit = if (manages == true && job.editable) ({ editing = job.id }) else null,
-                            onResults = chat?.let { id -> { vm.openSession(id) } },
-                            onAction = { act(job, it) },
-                        )
+    val canAdd = !paired && !historyOnly && manages == true && list != null
+    val available = resultChats ?: sessions.items
+    val chats = remember(available) { available.associateBy { it.id } }
+    val all = list?.jobs.orEmpty()
+    val jobs = remember(all, query, filter) {
+        all.filter { job ->
+            val paused = job.paused || !job.enabled
+            (filter == 0 || (filter == 2) == paused) && matchesWords(query, job.name, job.prompt, job.schedule, job.settings?.model, job.settings?.profile, job.settings?.provider)
+        }.sortedWith(compareBy<JobInfo> { it.paused || !it.enabled }.thenByDescending { it.running }
+            .thenBy { it.nextRunAt ?: "~" }.thenBy { it.name.lowercase() })
+    }
+    val results = if (historyOnly) available.filter { it.jobId != null && matchesWords(query, it.displayTitle, it.jobId) } else emptyList()
+    val refresh: @Composable () -> Unit = {
+        if (refreshing) CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp), strokeWidth = 2.dp)
+        else PlainIconButton(Icons.Rounded.Refresh, stringResource(R.string.browse_refresh), size = 48.dp,
+            onClick = { scope.launch { load() } })
+    }
+    val wide = LocalChatPanel.current != null
+    val focused = jobs.firstOrNull { it.id == focusedJob } ?: jobs.firstOrNull()
+    val result = results.firstOrNull { it.id == focusedJob } ?: results.firstOrNull()
+    val directory: @Composable () -> Unit = {
+        Column(Modifier.fillMaxSize()) {
+            BrowseSearch(query, stringResource(R.string.task_search)) { query = it }
+            if (!historyOnly) BrowseFilters(listOf(R.string.browse_all, R.string.task_active, R.string.task_paused), filter) { filter = it }
+            LazyColumn(Modifier.weight(1f), state = listState) {
+                items(jobs, key = { it.id }) { job ->
+                    DirectoryRow(job.name, job.id == (editing ?: focused?.id), text.summary(job, zone, today)) {
+                        if (editing == null) focusedJob = job.id else if (editing != job.id) pendingJob = job.id
                     }
                 }
+                items(results, key = { it.id }) { chat ->
+                    DirectoryRow(chat.displayTitle.ifBlank { chat.jobId.orEmpty() }, chat.id == result?.id) { focusedJob = chat.id }
+                }
             }
-            // At the bottom, in thumb reach, like the drawer's tools.
-            if (canAdd) {
-                CtaButton(
-                    stringResource(R.string.job_new),
-                    onClick = { editing = NEW_JOB },
-                    icon = Icons.Rounded.Add,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-                )
+            if (canAdd && editing == null) CtaButton(
+                stringResource(R.string.job_new), onClick = { editing = NEW_JOB },
+                icon = Icons.Rounded.Add, modifier = Modifier.align(Alignment.CenterHorizontally).padding(10.dp),
+            )
+        }
+    }
+    if (!wide) {
+        (selectedJob ?: chats[selectedChat]?.jobId)?.let { id ->
+            val job = all.firstOrNull { it.id == id }
+            val chatId = selectedChat ?: job?.sessionId ?: available.firstOrNull { it.jobId == id }?.id
+            val chat = chats[chatId]
+            if (job != null || chat != null) {
+                TaskDetails(vm, settings, id, job?.name ?: chat?.displayTitle, chatId, chat?.jobId,
+                    summary = job, onDismiss = { selectedJob = null; selectedChat = null })
+            }
+        }
+    }
+    SectionPanes(directory) {
+        if (!paired) editing?.let { target ->
+            val loaded = list
+            val job = loaded?.jobs?.firstOrNull { it.id == target }
+            when {
+                target == NEW_JOB -> JobEditor(vm, null, loaded?.deliveryTargets.orEmpty(), done, pendingJob, { pendingJob = null })
+                job != null -> JobEditor(vm, job, loaded.deliveryTargets, done, pendingJob, { pendingJob = null })
+                // Back from the background the list comes first; a task deleted meanwhile closes the editor.
+                loaded == null -> ScreenFrame(null, onBack = { editing = null }) { LoadingOrError(loading = true, error = error) {} }
+                else -> LaunchedEffect(target) { editing = null }
+            }
+            if (target == NEW_JOB || job != null || loaded == null) return@SectionPanes
+        }
+        ScreenFrame(stringResource(R.string.scheduled_tasks), onBack, action = refresh) {
+            if (wide) {
+                val id = focused?.id ?: result?.jobId
+                val chatId = result?.id ?: focused?.sessionId ?: available.firstOrNull { it.jobId == id }?.id
+                when {
+                    error != null -> BrowseFailure { scope.launch { load() } }
+                    list == null -> LoadingOrError(true, null) {}
+                    id == null && result == null -> {
+                        val label = when {
+                            query.isNotBlank() || filter != 0 -> R.string.browse_empty
+                            historyOnly -> R.string.task_no_results
+                            canAdd -> R.string.no_jobs_add
+                            else -> R.string.no_jobs
+                        }
+                        Text(stringResource(label), Modifier.padding(24.dp), color = Palette.TextSecondary)
+                    }
+                    else -> key(id, chatId, focused) {
+                        TaskDetails(vm, settings, id, focused?.name ?: result?.displayTitle, chatId, chats[chatId]?.jobId,
+                            summary = focused, onDismiss = {}, inlineActions = {
+                                if (historyOnly) Text(stringResource(R.string.task_history), color = Palette.TextSecondary)
+                                if (focused != null) {
+                                    val times = listOfNotNull(
+                                        text.serverTime(focused.nextRunAt, zone, today)?.takeIf { focused.enabled && !focused.paused }
+                                            ?.let { stringResource(R.string.job_next, it) },
+                                        text.serverTime(focused.lastRunAt, zone, today)?.let { stringResource(R.string.task_last, it) },
+                                    )
+                                    if (times.isNotEmpty()) Text(times.joinToString(" · "), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+                                    if (focused.lastShadow) Text(stringResource(R.string.job_shadow), style = MaterialTheme.typography.bodySmall, color = Palette.TextTertiary)
+                                    if (manages == true && !focused.editable) Text(focused.editNote ?: stringResource(R.string.job_read_only),
+                                        style = MaterialTheme.typography.bodySmall, color = Palette.TextTertiary)
+                                }
+                                if (focused != null && !paired) {
+                                    JobActions(focused, busyJob == focused.id,
+                                        onEdit = if (manages == true && focused.editable) ({ editing = focused.id }) else null,
+                                        onAction = { act(focused, it) })
+                                }
+                            })
+                    }
+                }
+                return@ScreenFrame
+            }
+            RefreshList(refreshing, { scope.launch { load() } }, Modifier.fillMaxSize().imePadding()) {
+                Column {
+                    if (list != null) {
+                        BrowseSearch(query, stringResource(R.string.task_search)) { query = it }
+                        if (!historyOnly) BrowseFilters(listOf(R.string.browse_all, R.string.task_active, R.string.task_paused), filter) { filter = it }
+                    }
+                    LazyColumn(
+                        Modifier.fillMaxSize(), state = listState,
+                        contentPadding = PaddingValues(top = 4.dp, bottom = if (canAdd) 104.dp else 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (error != null) item {
+                            if (paired) BrowseFailure { scope.launch { load() } }
+                            else Column(Modifier.padding(horizontal = 24.dp)) {
+                                Text(error.orEmpty(), color = Palette.Danger)
+                                TextButton(onClick = { scope.launch { load() } }) { Text(stringResource(R.string.browse_refresh)) }
+                            }
+                        }
+                        if ((paired || historyOnly) && list != null) item {
+                            Text(stringResource(if (historyOnly) R.string.task_history else R.string.task_readonly),
+                                Modifier.padding(horizontal = 24.dp, vertical = 4.dp), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+                        }
+                        if (jobs.isEmpty() && results.isEmpty() && !refreshing && error == null && list != null) item {
+                            val label = when {
+                                query.isNotBlank() || filter != 0 -> R.string.browse_empty
+                                historyOnly -> R.string.task_no_results
+                                canAdd -> R.string.no_jobs_add
+                                else -> R.string.no_jobs
+                            }
+                            Text(stringResource(label), color = Palette.TextSecondary, modifier = Modifier.padding(24.dp))
+                        }
+                        items(results, key = { it.id }) { session ->
+                            Row(Modifier.listCard().clickable(onClickLabel = stringResource(R.string.task_details)) { selectedChat = session.id }.padding(18.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                BrowseBadge(Icons.Outlined.ChatBubbleOutline, BrowseGreen)
+                                Text(session.displayTitle.ifBlank { session.jobId.orEmpty() }, color = Palette.TextPrimary, style = MaterialTheme.typography.titleMedium)
+                            }
+                        }
+                        items(jobs, key = { it.id }) { job ->
+                            JobCard(
+                                job = job,
+                                schedule = text.summary(job, zone, today),
+                                nextRun = text.serverTime(job.nextRunAt, zone, today),
+                                lastRun = text.serverTime(job.lastRunAt, zone, today),
+                                readOnlyNote = if (manages == true && !job.editable) job.editNote ?: stringResource(R.string.job_read_only) else null,
+                                busy = busyJob == job.id,
+                                onEdit = if (!paired && manages == true && job.editable) ({ editing = job.id }) else null,
+                                onDetails = { selectedJob = job.id },
+                                onAction = if (paired) null else ({ act(job, it) }),
+                            )
+                        }
+                    }
+                }
+                // At the bottom, in thumb reach, like the drawer's tools.
+                if (canAdd) {
+                    CtaButton(
+                        stringResource(R.string.job_new),
+                        onClick = { editing = NEW_JOB },
+                        icon = Icons.Rounded.Add,
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+                    )
+                }
             }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun JobCard(
     job: JobInfo,
     schedule: String?,
     nextRun: String?,
+    lastRun: String?,
     readOnlyNote: String?,
     busy: Boolean,
     onEdit: (() -> Unit)?,
-    onResults: (() -> Unit)?,
-    onAction: (String) -> Unit,
+    onDetails: () -> Unit,
+    onAction: ((String) -> Unit)?,
 ) {
     val paused = job.paused || !job.enabled
     Column(
         Modifier
             .listCard(RoundedCornerShape(24.dp))
-            .then(if (onEdit != null) Modifier.clickable(onClickLabel = stringResource(R.string.job_edit), onClick = onEdit) else Modifier)
+            .clickable(onClickLabel = stringResource(R.string.task_details), onClick = onDetails)
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(job.name, style = MaterialTheme.typography.titleMedium, color = Palette.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        val meta = listOfNotNull(
-            schedule,
-            nextRun?.takeIf { !paused }?.let { stringResource(R.string.job_next, it) },
-            if (paused) stringResource(R.string.job_paused) else null,
-        ).joinToString(" · ")
-        if (meta.isNotBlank()) Text(meta, style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(job.name, style = MaterialTheme.typography.titleMedium, color = Palette.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val meta = listOfNotNull(
+                schedule,
+                nextRun?.takeIf { !paused }?.let { stringResource(R.string.job_next, it) },
+                if (paused) stringResource(R.string.job_paused) else null,
+                if (job.running) stringResource(R.string.task_running) else null,
+            ).joinToString(" · ")
+            if (meta.isNotBlank()) Text(meta, style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+            job.settings?.let { config ->
+                val model = if (config.type == "script") stringResource(R.string.task_script)
+                    else listOfNotNull(config.model, config.reasoningLabel()).joinToString(" · ")
+                Text(model, style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary)
+            }
+            lastRun?.let { Text(stringResource(R.string.task_last, it), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary) }
+        }
         job.prompt?.takeIf { it.isNotBlank() }?.let {
             Text(it, style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
         }
         readOnlyNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Palette.TextTertiary) }
         if (job.lastShadow) Text(stringResource(R.string.job_shadow), style = MaterialTheme.typography.bodySmall, color = Palette.TextTertiary)
-        FlowRow(
-            Modifier.padding(top = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (busy) {
-                CircularProgressIndicator(strokeWidth = 2.dp, color = Palette.TextSecondary, modifier = Modifier.padding(8.dp).size(18.dp))
+        Text(stringResource(R.string.task_details), style = MaterialTheme.typography.labelLarge, color = LocalAccent.current.soft)
+        JobActions(job, busy, onEdit, onAction)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun JobActions(job: JobInfo, busy: Boolean, onEdit: (() -> Unit)?, onAction: ((String) -> Unit)?) {
+    val paused = job.paused || !job.enabled
+    if (onAction != null) FlowRow(
+        Modifier.padding(top = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (busy) {
+            CircularProgressIndicator(strokeWidth = 2.dp, color = Palette.TextSecondary, modifier = Modifier.padding(8.dp).size(18.dp))
+        } else {
+            PillButton(Icons.Rounded.Bolt, stringResource(R.string.job_run_now)) { onAction("run") }
+            if (paused) {
+                PillButton(Icons.Outlined.PlayArrow, stringResource(R.string.job_resume)) { onAction("resume") }
             } else {
-                PillButton(Icons.Rounded.Bolt, stringResource(R.string.job_run_now)) { onAction("run") }
-                if (onResults != null) PillButton(Icons.Outlined.ChatBubbleOutline, stringResource(R.string.job_results), onClick = onResults)
-                if (paused) {
-                    PillButton(Icons.Outlined.PlayArrow, stringResource(R.string.job_resume)) { onAction("resume") }
-                } else {
-                    PillButton(Icons.Outlined.Pause, stringResource(R.string.job_pause)) { onAction("pause") }
-                }
-                if (onEdit != null) PillButton(Icons.Outlined.Edit, stringResource(R.string.job_edit), onClick = onEdit)
+                PillButton(Icons.Outlined.Pause, stringResource(R.string.job_pause)) { onAction("pause") }
             }
+            if (onEdit != null) PillButton(Icons.Outlined.Edit, stringResource(R.string.job_edit), onClick = onEdit)
         }
     }
 }
@@ -313,7 +482,9 @@ private fun JobCard(
  * `every 90m`) or doesn't send (Clark's `at …`) stays as it is when only the instruction changes.
  */
 @Composable
-private fun JobEditor(vm: MainViewModel, job: JobInfo?, targets: List<DeliveryTarget>, onDone: (changed: Boolean) -> Unit) {
+private fun JobEditor(vm: MainViewModel, job: JobInfo?, targets: List<DeliveryTarget>, onDone: (changed: Boolean) -> Unit,
+    pendingJob: String?, cancelSwitch: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     val zone = remember { ZoneId.systemDefault() }
     val locale = LocalConfiguration.current.locales[0]
@@ -420,6 +591,11 @@ private fun JobEditor(vm: MainViewModel, job: JobInfo?, targets: List<DeliveryTa
         }
     }
 
+    LaunchedEffect(pendingJob) {
+        if (pendingJob != null) {
+            if (busy) cancelSwitch() else back()
+        }
+    }
     ScreenFrame(
         title = null,
         onBack = ::back,
@@ -502,11 +678,11 @@ private fun JobEditor(vm: MainViewModel, job: JobInfo?, targets: List<DeliveryTa
     }
     if (confirmDiscard) {
         GlassDialog(
-            onDismissRequest = { confirmDiscard = false },
+            onDismissRequest = { confirmDiscard = false; cancelSwitch() },
             title = { Text(stringResource(R.string.job_discard_title)) },
             text = { Text(stringResource(R.string.job_discard_body)) },
             confirmButton = { TextButton(onClick = { confirmDiscard = false; onDone(false) }) { Text(stringResource(R.string.job_discard)) } },
-            dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text(stringResource(R.string.job_keep_editing)) } },
+            dismissButton = { TextButton(onClick = { confirmDiscard = false; cancelSwitch() }) { Text(stringResource(R.string.job_keep_editing)) } },
         )
     }
 }

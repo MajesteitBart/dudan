@@ -44,6 +44,18 @@ class HermesApi(
 
     // ---- Health and discovery -----------------------------------------------------------------
 
+    /** Only used on a client pinned to one paired server for the whole exchange. */
+    suspend fun placements(batch: PlacementRequest): PlacementSnapshot {
+        val builder = request("v1", "placements")
+        require(builder.build().header("Authorization")?.startsWith("Bearer dudan1.") == true)
+        val req = if (batch.seed == null && batch.changes.isEmpty()) builder.get() else {
+            val body = kotlinx.serialization.json.Json.encodeToString(PlacementRequest.serializer(), batch)
+            builder.post(body.toRequestBody(JSON))
+        }
+        val result = sendJson(req.build())
+        return kotlinx.serialization.json.Json.decodeFromJsonElement(PlacementSnapshot.serializer(), result)
+    }
+
     /** Returns the advertised model alias (profile name) on success; throws on auth or network errors. */
     suspend fun verify(): String? = capabilities().model
 
@@ -186,14 +198,24 @@ class HermesApi(
         return SkillDetail.from(o, name)
     }
 
+    suspend fun skillFile(name: String, path: String): String {
+        val file = getJson("v1", "skill-files", name, query = mapOf("path" to path)).asObject()
+        if (file?.str("name") != name || file.str("path") != path) throw HermesException(502, "Unexpected skill file")
+        return file.str("body") ?: throw HermesException(415, "No readable text")
+    }
+
     // ---- Sessions -------------------------------------------------------------------------------
 
     suspend fun listSessions(source: String?, limit: Int = 100): List<SessionSummary> = sessionListing(source, limit).sessions
 
     /** The chats as [listSessions] gives them, and the server's clock when it listed them. */
-    suspend fun sessionListing(source: String?, limit: Int = 100): SessionListing {
-        val (root, serverSeconds) = exchange(request("api", "sessions", query = mapOf("limit" to limit.toString(), "source" to source)).get().build())
-        return SessionListing(root.asObject()?.get("data").asArray().orEmpty().mapNotNull { it.asObject()?.let(SessionSummary::from) }, serverSeconds)
+    suspend fun sessionListing(source: String?, limit: Int = 100, offset: Int = 0): SessionListing {
+        val (root, serverSeconds) = exchange(request("api", "sessions", query = mapOf("limit" to limit.toString(),
+            "source" to source, "offset" to offset.takeIf { it > 0 }?.toString())).get().build())
+        val page = root.asObject() ?: throw HermesException(0, "Invalid chat list")
+        val rows = page.get("data").asArray() ?: throw HermesException(0, "Invalid chat list")
+        return SessionListing(rows.mapNotNull { it.asObject()?.let(SessionSummary::from) }, serverSeconds,
+            page.bool("has_more") == true, page.bool("titles_pending") == true)
     }
 
     suspend fun createSession(id: String, title: String? = null) {
@@ -238,6 +260,20 @@ class HermesApi(
         } catch (e: HermesException) {
             if (e.status != 404) throw e
         }
+    }
+
+    /** Long-poll a paired relay. Never interpret an arbitrary response as a wake. */
+    suspend fun nextPrivateWake(): PushWake? {
+        val result = getJson("v1", "push", "next")
+        if (result is JsonNull) return null
+        val row = result.asObject() ?: throw HermesException(0, "Invalid notification")
+        if (row.keys != setOf("v", "w")) throw HermesException(0, "Invalid notification")
+        return PushWake.parse(mapOf("v" to row.str("v").orEmpty(), "w" to row.str("w").orEmpty()))
+            ?: throw HermesException(0, "Invalid notification")
+    }
+
+    suspend fun acknowledgePrivateWake(wake: PushWake) {
+        send(request("v1", "push", "wakes", wake.id).delete().build())
     }
 
     /** What [wake] points at, or null when it expired or belongs to another account. */
@@ -286,6 +322,27 @@ class HermesApi(
         val root = getJson("api", "sessions", id, "messages", query = query)
         if (root.asObject()?.get("pagination").asObject()?.str("order") != "latest") return null
         return messagePage(root).messages
+    }
+
+    /** Only consume pages belonging to the requested chat. Older servers return a single default transcript. */
+    suspend fun libraryPage(id: String, offset: Int, limit: Int, fromStart: Boolean = false): Pair<List<HermesMessage>, Boolean> {
+        val order = if (fromStart) "oldest" else "latest"
+        val query = mapOf("order" to order, "limit" to limit.toString(), "offset" to offset.toString())
+        val root = getJson("api", "sessions", id, "messages", query = query).asObject()
+            ?: throw HermesException(0, "Invalid history")
+        val paging = root["pagination"].asObject()
+        val paged = paging?.str("order") == order
+        if (root["data"].asArray() == null || root.str("session_id")?.let { it != id } == true ||
+            (paged && paging?.int("offset")?.let { it != offset } == true)) throw HermesException(0, "Unexpected history page")
+        // An opening probe is optional. Never fetch the default 500 rows to emulate it.
+        if (fromStart && !paged) return emptyList<HermesMessage>() to false
+        if (!paged) {
+            val page = sessionMessages(id)
+            if (page.sessionId != null && page.sessionId != id) throw HermesException(0, "Unexpected chat")
+            return page.messages to false
+        }
+        val rows = messagePage(root).messages
+        return rows to (rows.isNotEmpty() && rows.size >= (paging?.int("limit") ?: limit))
     }
 
     @Volatile private var tailUnsupportedOn: String? = null
@@ -419,7 +476,20 @@ class HermesApi(
 
     // ---- Scheduled jobs -------------------------------------------------------------------------
 
-    /** The tasks, paused and disabled ones included, and where their results can go; one request. */
+    /** A separate, read-only route. A paired device never requests the management API. */
+    suspend fun taskDetail(id: String): TaskDetail? {
+        if ("task_prompt" !in capabilities().endpoints) return null
+        val task = getJson("v1", "task-prompts", id).asObject()
+        if (task?.str("id") != id) throw HermesException(502, "Unexpected task")
+        return TaskDetail(task.str("prompt"), TaskSettings.from(task["settings"]))
+    }
+
+    suspend fun taskSummaries(): JobList {
+        val root = getJson("v1", "task-summaries").asObject()
+        if (root?.get("jobs").asArray() == null) throw HermesException(0, "Invalid task list")
+        return JobList.from(root)
+    }
+
     suspend fun jobs(): JobList = JobList.from(getJson("api", "jobs", query = mapOf("include_disabled" to "true")).asObject())
 
     /** One task with its whole prompt; the list may cut it short. A server without this endpoint answers 404, see [lacksJobEndpoint]. */
@@ -469,21 +539,8 @@ class HermesApi(
             segments.forEach { addPathSegment(it) }
             query.forEach { (key, value) -> if (value != null) addQueryParameter(key, value) }
         }.build()
-        return Request.Builder().url(url).header("Accept", "application/json").apply {
-            if (config.apiKey.startsWith("dudan1.")) {
-                val parts = config.apiKey.split('.')
-                val origin = url.newBuilder().encodedPath("/").query(null).fragment(null).build().toString().removeSuffix("/")
-                val digest = java.security.MessageDigest.getInstance("SHA-256").digest(origin.toByteArray())
-                val expected = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
-                if (!url.isHttps || parts.size != 5 || parts[1] != expected || base.encodedPath != "/" ||
-                    base.query != null || base.fragment != null || base.username.isNotEmpty() || base.password.isNotEmpty() ||
-                    !parts[2].matches(Regex("[a-f0-9]{32}")) || parts.drop(3).any { !it.matches(Regex("[A-Za-z0-9_-]{43}")) }) {
-                    throw HermesException(0, "Use the HTTPS address paired with this device key.")
-                }
-                // Keep both secrets in Authorization so the edge's standard log redaction covers them.
-                header("Authorization", "Bearer dudan1." + parts.drop(2).joinToString("."))
-            } else header("Authorization", "Bearer " + config.apiKey)
-        }
+        return Request.Builder().url(url).header("Accept", "application/json")
+            .header("Authorization", authorization(base, config.apiKey))
     }
 
     private val relayHttp by lazy { http.newBuilder().followRedirects(false).followSslRedirects(false).build() }
@@ -546,6 +603,21 @@ class HermesApi(
         private val JSON = "application/json; charset=utf-8".toMediaType()
 
         private fun JsonObject.toBody() = toString().toRequestBody(JSON)
+
+        /** Both clients must verify the paired origin before sending any credential or file bytes. */
+        internal fun authorization(base: HttpUrl, apiKey: String): String {
+            if (!apiKey.startsWith("dudan1.")) return "Bearer $apiKey"
+            val parts = apiKey.split('.')
+            val origin = base.toString().removeSuffix("/")
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(origin.toByteArray())
+            val expected = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+            if (!base.isHttps || parts.size != 5 || parts[1] != expected || base.encodedPath != "/" ||
+                base.query != null || base.fragment != null || base.username.isNotEmpty() || base.password.isNotEmpty() ||
+                !parts[2].matches(Regex("[a-f0-9]{32}")) || parts.drop(3).any { !it.matches(Regex("[A-Za-z0-9_-]{43}")) }) {
+                throw HermesException(0, "Use the HTTPS address paired with this device key.")
+            }
+            return "Bearer dudan1." + parts.drop(2).joinToString(".")
+        }
 
         fun normalizeBaseUrl(raw: String): String {
             var url = raw.trim()

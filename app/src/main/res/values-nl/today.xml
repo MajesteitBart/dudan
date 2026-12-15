@@ -1,0 +1,17 @@
+<resources>
+    <string name="nav_today">Vandaag</string>
+    <string name="nav_tasks">Taken</string>
+    <string name="nav_media">Media</string>
+    <string name="today_morning">Goedemorgen</string>
+    <string name="today_afternoon">Goedemiddag</string>
+    <string name="today_evening">Goedenavond</string>
+    <string name="today_night">Goedenacht</string>
+    <string name="today_name">%1$s, %2$s</string>
+    <string name="today_ready">Waar beginnen we mee?</string>
+    <string name="today_all">Alle activiteit</string>
+    <string name="today_continue">Verdergaan</string>
+    <string name="today_search">Zoeken in Dudan</string>
+    <string name="today_open">Gesprek openen</string>
+    <string name="today_hide">Gesprekken verbergen</string>
+    <string name="today_show">Gesprekken tonen</string>
+</resources>

@@ -22,6 +22,29 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class JobsApiTest {
+    @Test fun pairedSettingsAreSeparateFromTheInstructionAndChatModel() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HermesApi(OkHttpClient()) { HermesApi.ServerConfig(server.url("/").toString(), "fixture") }
+            val config = """{"type":"gated","model":"voice-1","provider":"local","profile":"quick","inherited":true,"reasoning":"low","timeout_ms":1200000,"max_calls":40}"""
+            val jobs = JobList.from(json("""{"jobs":[{"id":"a","settings":$config},{"id":"b","settings":{"type":"script","model":"wrong","timeout_ms":60000}},{"id":"old"}]}""")).jobs
+            assertNull(jobs.last().settings)
+            assertNull(jobs[1].settings!!.model)
+            assertEquals(60000, jobs[1].settings!!.timeoutMs)
+            server.enqueue(MockResponse().setBody("""{"endpoints":{"task_prompt":{}},"model":"chat"}"""))
+            server.enqueue(MockResponse().setBody("""{"id":"a","prompt":null,"settings":$config}"""))
+            val response = api.taskDetail("a")!!
+            assertNull(response.prompt)
+            assertEquals(jobs.first().settings, response.settings)
+            val settings = response.settings!!
+            assertEquals("voice-1", settings.model)
+            assertEquals("low", settings.reasoning)
+            assertEquals(40, settings.maxCalls)
+            assertTrue(settings.inherited)
+            server.takeRequest()
+            assertEquals("/v1/task-prompts/a", server.takeRequest().path)
+        }
+    }
+
     private fun json(text: String) = HermesJson.parseToJsonElement(text) as JsonObject
 
     // Trimmed from cron/jobs.py create_job and _normalize_job_record (Hermes 0.21).

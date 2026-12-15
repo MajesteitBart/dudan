@@ -26,6 +26,18 @@ export function wakeStore(file, sender, devices) {
 
   return {
     close: () => db.close(),
+    subscribe(device) {
+      // A NULL token identifies an enrolled phone receiving wakes directly, never via Firebase.
+      sql("INSERT INTO phones VALUES(?,?,NULL) ON CONFLICT(device) DO UPDATE SET token=NULL WHERE token IS NOT NULL")
+        .run(device, opaque());
+    },
+    pending(device) {
+      return sql("SELECT id FROM wakes WHERE device=? AND sent=0 AND created>unixepoch()-? ORDER BY rowid LIMIT 1")
+        .get(device, day)?.id;
+    },
+    ack(device, id) {
+      sql("UPDATE wakes SET sent=1 WHERE device=? AND id=?").run(device, id);
+    },
     register(device, token) {
       // Only a new registration for this authenticated phone can replace its token.
       return sql(`INSERT INTO phones VALUES(?,?,?) ON CONFLICT(device) DO UPDATE SET token=excluded.token
@@ -59,24 +71,27 @@ export function wakeStore(file, sender, devices) {
         if (run.status === "completed" && (run.output?.trim() || run.attachments?.length)) publish(session, "reply", id);
         sql("UPDATE runs SET done=1 WHERE id=?").run(id);
       }
-      if (!heartbeat || !sender) return;
+      if (!heartbeat) return;
       const page = await get("/api/sessions/" + heartbeat + "/messages?order=latest&limit=40");
       if (page.session_id !== heartbeat || !Array.isArray(page.data)) return;
       // The first successful scan is the baseline. A passive result never starts a run.
       const first = !sql("SELECT 1 FROM results WHERE session=? AND id=''").get(heartbeat);
       for (const row of page.data) {
-        if (row.display_kind !== "scheduled_result" || !row.id || row.role !== "assistant") continue;
+        if (row.display_kind !== "scheduled_result" || row.role !== "assistant") continue;
+        if (!(typeof row.id === "string" && row.id) && !Number.isSafeInteger(row.id)) continue;
         if (sql("SELECT 1 FROM results WHERE session=? AND id=?").get(heartbeat, row.id)) continue;
-        if (!first) publish(heartbeat, "heartbeat", row.id);
+        // node:sqlite binds numbers as REAL. Android matches the wire ID "9", not SQLite's "9.0".
+        // Keep the existing results index encoding so upgrades never replay old heartbeats.
+        if (!first) publish(heartbeat, "heartbeat", String(row.id));
         sql("INSERT INTO results VALUES(?,?)").run(heartbeat, row.id);
       }
       if (first) sql("INSERT INTO results VALUES(?,'')").run(heartbeat);
     },
     async deliver() {
       if (!sender) return;
-      for (const { id } of sql("SELECT id FROM wakes WHERE sent=0 ORDER BY created LIMIT 100").all()) {
+      for (const { id } of sql("SELECT w.id FROM wakes w JOIN phones p USING(device) WHERE w.sent=0 AND p.token IS NOT NULL ORDER BY w.created LIMIT 100").all()) {
         const row = sql("SELECT p.device,p.token FROM phones p JOIN wakes w USING(device) WHERE w.id=?").get(id);
-        if (!row || !Object.hasOwn(devices, row.device)) continue;
+        if (!row?.token || !Object.hasOwn(devices, row.device)) continue;
         try {
           const outcome = await sender(row.token, id);
           if (outcome === "revoked") sql("DELETE FROM phones WHERE device=? AND token=?").run(row.device, row.token);

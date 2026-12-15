@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -25,38 +26,37 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import nl.bartvandermeeren.dudan.ui.theme.LocalReduceTransparency
+import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
 /**
- * The phone's bottom sheet as a panel in the middle of the window, with the same lit edge. It stays
- * open until a choice closes it, Esc, or a click beside it.
+ * The phone's bottom sheet as a centered panel inside the window. It stays open until a choice
+ * closes it, Esc, or a click outside it.
  */
 @Composable
 fun GlassSheet(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val shape = RoundedCornerShape(28.dp)
-    val edge = if (LocalReduceTransparency.current) GlassDefaults.SolidBorder else GlassDefaults.Border
     Overlay(onDismiss) {
         Column(
             Modifier
-                .widthIn(min = 360.dp, max = 480.dp)
+                .widthIn(min = 360.dp, max = 520.dp)
                 .heightIn(max = 680.dp)
                 .clip(shape)
-                .background(windowGlass(Palette.Sheet, Palette.SheetSolid))
-                .border(edge, shape)
-                // Clicks inside the panel don't reach the scrim behind it.
+                .background(Palette.SheetSolid)
+                .border(1.dp, Palette.Hairline, shape)
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}
-                .padding(top = 12.dp, bottom = 12.dp),
+                .padding(top = 16.dp, bottom = 14.dp),
             content = content,
         )
     }
 }
 
-/** One choice in a sheet, as in beautifului.dev's model picker: the name, a quieter line under it, a check on the one in use. */
+/** One choice in a sheet: the name, a quieter line under it, and a check on the one in use. */
 @Composable
 fun SheetChoice(title: String, subtitle: String?, selected: Boolean, onClick: () -> Unit, singleLine: Boolean = true) {
     Row(
@@ -82,7 +82,25 @@ fun SheetChoice(title: String, subtitle: String?, selected: Boolean, onClick: ()
         }
         if (selected) {
             Spacer(Modifier.size(12.dp))
-            Icon(Icons.Rounded.Check, contentDescription = null, tint = Palette.TextPrimary, modifier = Modifier.size(20.dp))
+            Icon(Icons.Rounded.Check, contentDescription = null, tint = LocalAccent.current.soft, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+@Composable
+internal fun SheetAction(icon: ImageVector, title: String, detail: String? = null, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Icon(icon, null, tint = Palette.Icon, modifier = Modifier.size(22.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary)
+            if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
         }
     }
 }

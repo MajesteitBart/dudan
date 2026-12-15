@@ -1,6 +1,6 @@
 package nl.bartvandermeeren.dudan.ui.components
 
-import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -32,25 +32,22 @@ import androidx.compose.ui.unit.dp
 import nl.bartvandermeeren.dudan.ui.theme.LocalReduceTransparency
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
-/** A bottom sheet of window glass that blurs the screen behind it, with a lit edge and a drag handle. */
+/** A bottom sheet of window glass that blurs the screen behind it, with a drag handle. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GlassSheet(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
-    val edge = if (LocalReduceTransparency.current) GlassDefaults.SolidBorder else GlassDefaults.Border
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         shape = shape,
         containerColor = windowGlass(Palette.Sheet, Palette.SheetSolid),
         scrimColor = Palette.BackdropEdge.copy(alpha = 0.45f),
-        // The content draws the lit edge, so it also takes the handle and the navigation bar inset;
-        // otherwise the edge would stop short of both.
         dragHandle = null,
         contentWindowInsets = { WindowInsets(0) },
     ) {
         BlurBehindWindow()
-        Column(Modifier.border(edge, shape).navigationBarsPadding().padding(bottom = 12.dp)) {
+        Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
             BottomSheetDefaults.DragHandle(Modifier.align(Alignment.CenterHorizontally))
             content()
         }
@@ -65,6 +62,7 @@ fun SheetChoice(title: String, subtitle: String?, selected: Boolean, onClick: ()
             .fillMaxWidth()
             .padding(horizontal = 12.dp)
             .then(if (selected) Modifier.pane(RoundedCornerShape(16.dp), Palette.Surface, outline = Palette.Hairline) else Modifier.clip(RoundedCornerShape(16.dp)))
+            .heightIn(min = 48.dp)
             .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
