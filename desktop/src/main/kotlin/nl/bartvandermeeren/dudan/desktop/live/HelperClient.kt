@@ -151,6 +151,7 @@ sealed interface HelperEvent {
     data class Ready(val monitors: List<HelperMonitor>) : HelperEvent
     data class HotkeyDown(val tsMs: Long) : HelperEvent
     data class HotkeyUp(val tsMs: Long) : HelperEvent
+    data class HotkeyCancel(val reason: String, val tsMs: Long) : HelperEvent
     data class KillEscTwice(val tsMs: Long) : HelperEvent
     data class UserTakeover(val reason: String, val tsMs: Long) : HelperEvent
     data class OverlayStopClick(val tsMs: Long) : HelperEvent
@@ -290,6 +291,10 @@ class NativeHelperClient(
             }
             "hotkey_down" -> _events.tryEmit(HelperEvent.HotkeyDown(ts))
             "hotkey_up" -> _events.tryEmit(HelperEvent.HotkeyUp(ts))
+            "hotkey_cancel" -> {
+                val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "chord"
+                _events.tryEmit(HelperEvent.HotkeyCancel(reason, ts))
+            }
             "kill_esc_twice" -> _events.tryEmit(HelperEvent.KillEscTwice(ts))
             "user_takeover" -> {
                 val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "input"

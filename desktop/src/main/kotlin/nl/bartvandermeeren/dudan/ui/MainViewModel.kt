@@ -202,12 +202,15 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     fun signOutChatGpt() {
         cancelChatGptSignIn()
         chatGptError = null
-        val current = prefs.value.live.chatGpt
         scope.launch {
-            runCatching { chatGptOAuth.revoke(current) }
-            // Keep only the registered clientId so the user can sign in with the same or a different ChatGPT account.
-            store.setLivePrefs {
-                it.copy(chatGpt = ChatGptAuth(clientId = current.clientId))
+            var cleared = ChatGptAuth()
+            store.setLivePrefs { live ->
+                cleared = live.chatGpt
+                // Keep only the registered clientId so the user can sign in with the same or a different ChatGPT account.
+                live.copy(chatGpt = ChatGptAuth(clientId = live.chatGpt.clientId))
+            }
+            if (cleared.isConnected || cleared.refreshToken.isNotBlank()) {
+                runCatching { chatGptOAuth.revoke(cleared) }
             }
         }
     }
@@ -222,8 +225,18 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
                 val latest = prefs.value.live
                 val base = livePrefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }
                 if (latest.chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(base)) {
-                    val fresh = chatGptOAuth.ensureFreshToken(currentProvider = { prefs.value.live.chatGpt }) { updated ->
-                        store.setLivePrefs { it.copy(chatGpt = updated) }
+                    val fresh = chatGptOAuth.ensureFreshToken(currentProvider = { prefs.value.live.chatGpt }) { previous, updated ->
+                        var persisted = false
+                        store.setLivePrefs { live ->
+                            if (ChatGptOAuth.matchesSessionForRefresh(stored = live.chatGpt, expected = previous)) {
+                                persisted = true
+                                live.copy(chatGpt = updated)
+                            } else {
+                                persisted = false
+                                live
+                            }
+                        }
+                        persisted
                     }
                     fresh.accessToken
                 } else {

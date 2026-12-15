@@ -6,6 +6,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -65,9 +66,11 @@ class LiveSessionController(
     private val executionGeneration = AtomicLong(0L)
     private val actionGeneration = AtomicLong(0L)
     private val sttGeneration = AtomicLong(0L)
+    private val hotkeyGeneration = AtomicLong(0L)
     private val speechActive = AtomicBoolean(false)
     private val transcriptionInFlight = AtomicBoolean(false)
     private val bargeInFrozen = MutableStateFlow(false)
+    private var hotkeyOverlayJob: Job? = null
     private var eventCollectorJob: Job? = null
     private var idleWatchdogJob: Job? = null
 
@@ -173,11 +176,16 @@ class LiveSessionController(
         serviceGeneration.incrementAndGet()
         executionGeneration.incrementAndGet()
         sttGeneration.incrementAndGet()
+        hotkeyGeneration.incrementAndGet()
         val cancelGen = actionGeneration.incrementAndGet()
         cancelledReason = "disabled"
         speechActive.set(false)
         transcriptionInFlight.set(false)
         bargeInFrozen.value = false
+        hotkeyOverlayJob?.cancel()
+        hotkeyOverlayJob = null
+        hotkeyStartedPttMic = false
+        hotkeyDownAtMs = 0L
         transcriptionJob?.cancel()
         transcriptionJob = null
         activeJob?.cancel()
@@ -404,7 +412,13 @@ class LiveSessionController(
             }
             is HelperEvent.HotkeyDown -> onHotkeyDown()
             is HelperEvent.HotkeyUp -> onHotkeyUp()
+            is HelperEvent.HotkeyCancel -> onHotkeyCancel()
             is HelperEvent.KillEscTwice -> {
+                hotkeyGeneration.incrementAndGet()
+                hotkeyOverlayJob?.cancel()
+                hotkeyOverlayJob = null
+                hotkeyStartedPttMic = false
+                alwaysOn.setPttCaptureActive(false)
                 mic.cancel()
                 if (activeJob?.isActive == true || transcriptionInFlight.get()) {
                     cancelActive("esc_twice")
@@ -413,6 +427,11 @@ class LiveSessionController(
                 }
             }
             is HelperEvent.OverlayStopClick -> {
+                hotkeyGeneration.incrementAndGet()
+                hotkeyOverlayJob?.cancel()
+                hotkeyOverlayJob = null
+                hotkeyStartedPttMic = false
+                alwaysOn.setPttCaptureActive(false)
                 mic.cancel()
                 if (activeJob?.isActive == true || transcriptionInFlight.get()) {
                     cancelActive("stop_button")
@@ -577,8 +596,11 @@ class LiveSessionController(
         }
         if (started.isSuccess) {
             hotkeyStartedPttMic = true
+            val hkGen = hotkeyGeneration.incrementAndGet()
             _state.update { it.copy(phase = LivePhase.Listening, statusText = "Listening") }
-            scope.launch {
+            hotkeyOverlayJob?.cancel()
+            hotkeyOverlayJob = scope.launch {
+                if (hkGen != hotkeyGeneration.get() || !hotkeyStartedPttMic) return@launch
                 runCatching { helper.overlayUpdate("listening", "Listening", monitor = lastCapturedMonitor) }
             }
         } else {
@@ -594,9 +616,37 @@ class LiveSessionController(
         }
     }
 
+    private fun onHotkeyCancel() {
+        val wasPttMic = hotkeyStartedPttMic
+        val cancelHkGen = hotkeyGeneration.incrementAndGet()
+        val prevOverlayJob = hotkeyOverlayJob
+        hotkeyOverlayJob = null
+        hotkeyStartedPttMic = false
+        hotkeyDownAtMs = 0L
+        if (!wasPttMic) return
+
+        helper.overlayAudio(0f)
+        mic.cancel()
+        alwaysOn.setPttCaptureActive(false)
+        val snapExecGen = executionGeneration.get()
+        scope.launch {
+            prevOverlayJob?.cancelAndJoin()
+            if (cancelHkGen == hotkeyGeneration.get() &&
+                activeJob?.isActive != true &&
+                !speechActive.get() &&
+                !transcriptionInFlight.get()
+            ) {
+                returnToRestingOverlay(expectedExecGen = snapExecGen)
+            }
+        }
+    }
+
     private fun onHotkeyUp() {
         val prefs = prefsProvider()
         val heldMs = (System.currentTimeMillis() - hotkeyDownAtMs).coerceAtLeast(0L)
+        val upHkGen = hotkeyGeneration.incrementAndGet()
+        val prevOverlayJob = hotkeyOverlayJob
+        hotkeyOverlayJob = null
 
         // In Always-on mode: quick tap toggles Pause / Resume cleanly.
         if (prefs.activationMode == LiveActivationMode.AlwaysOn) {
@@ -621,7 +671,12 @@ class LiveSessionController(
         val audio = mic.stop()
         if (audio == null || audio.peakRms < 0.004) {
             val snapExecGen = executionGeneration.get()
-            scope.launch { returnToRestingOverlay(expectedExecGen = snapExecGen) }
+            scope.launch {
+                prevOverlayJob?.cancelAndJoin()
+                if (upHkGen == hotkeyGeneration.get()) {
+                    returnToRestingOverlay(expectedExecGen = snapExecGen)
+                }
+            }
             return
         }
         budget.recordSttAudio(audio.durationMs)

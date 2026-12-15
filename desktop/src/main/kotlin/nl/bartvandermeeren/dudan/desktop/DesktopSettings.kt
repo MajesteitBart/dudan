@@ -234,8 +234,9 @@ class DesktopSettings(val dir: File = defaultDir()) {
     suspend fun setRichReplies(value: Boolean) = edit { it.copy(openUiReplies = value) }
 
     suspend fun setLivePrefs(change: (LivePrefs) -> LivePrefs) = edit { current ->
-        val next = change(current.live.toLivePrefs())
-        current.copy(live = next.toStored())
+        val before = current.live.toLivePrefs()
+        val next = change(before)
+        if (next == before) current else current.copy(live = next.toStored())
     }
 
     private fun Stored.activeHarness() = harness?.let { Harness.fromName(it) } ?: Harness.fromLegacyUrl(serverUrl)
