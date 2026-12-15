@@ -494,22 +494,16 @@ class SpeechTranscriber(http: OkHttpClient, private val ledger: LiveCostLedger =
             .post(builder.build())
             .build()
 
-        val service = if (provider == SttProvider.Mistral) LiveService.MistralSpeech else LiveService.OpenAiSpeech
-        val audioMillis = (wavBytes.size - 44).coerceAtLeast(0).toLong().let { (it + 31) / 32 }
         currentCoroutineContext().ensureActive()
-        ledger.reserve(prefs, service).use { reservation ->
-            client.newCall(req).execute().use { resp ->
-                if (resp.code == 422 && provider == SttProvider.Mistral && includeBias) {
-                    // The provider received the request. Retain the ceiling even on rejection.
-                    reservation.settle(audioMillis = audioMillis)
-                } else {
-                    if (!resp.isSuccessful) error("STT HTTP ${resp.code}")
-                    val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
-                    reservation.recordUsage(obj["usage"] as? kotlinx.serialization.json.JsonObject, audioMillis)
-                    val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
-                    val lang = obj["language"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                    return RawTranscript(text, lang)
-                }
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 422 && provider == SttProvider.Mistral && includeBias) {
+                // Retry once without context_bias when Mistral rejects bias parameters.
+            } else {
+                if (!resp.isSuccessful) error("STT HTTP ${resp.code}")
+                val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                val lang = obj["language"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                return RawTranscript(text, lang)
             }
         }
         return executeRequest(prefs, url, key, provider, model, wavBytes, forcedLanguage, false, assistantName)

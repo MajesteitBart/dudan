@@ -1,6 +1,5 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -43,9 +42,8 @@ internal class LiveHandoffBinding(
     fun bind(): LiveHandoff? {
         val start = generation.get()
         val target = current() ?: return null
-        val used = AtomicBoolean()
         return LiveHandoff { summary ->
-            if (!used.compareAndSet(false, true) || summary.isBlank()) return@LiveHandoff false
+            if (summary.isBlank()) return@LiveHandoff false
             withContext(chatContext) {
                 engine.handoffLive(target.sessionId, summary) {
                     isActive && generation.get() == start && current() == target

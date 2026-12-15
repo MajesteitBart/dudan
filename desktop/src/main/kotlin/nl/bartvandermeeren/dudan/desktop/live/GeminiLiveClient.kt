@@ -27,7 +27,7 @@ class GeminiLiveClient internal constructor(
     private companion object {
         const val ENDPOINT = "https://generativelanguage.googleapis.com/ws/" +
             "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-        const val IDLE_MS = 90_000L
+        const val IDLE_MS = 300_000L
         const val QUEUE_WATERMARK = 32_768L
         const val MAX_MESSAGE = 2 * 1024 * 1024
         const val FAILURE = "Gemini Live stopped. Check the connection, key and audio devices."
@@ -145,11 +145,14 @@ class GeminiLiveClient internal constructor(
                 val message = Json.parseToJsonElement(text).jsonObject
                 require("error" !in message)
                 if ("setupComplete" in message) {
-                    check(audio == null && message.size == 1 && message["setupComplete"] is JsonObject)
+                    check(audio == null)
                     val device = sound()
                     audio = device
                     val gate = GeminiSilenceGate(
-                        emit = { send(webSocket, GeminiProtocol.media(it, video = false)) },
+                        emit = {
+                            lastUser = now()
+                            send(webSocket, GeminiProtocol.media(it, video = false))
+                        },
                         endStream = { send(webSocket, GeminiProtocol.audioStreamEnd()) },
                     )
                     device.start(
@@ -174,8 +177,9 @@ class GeminiLiveClient internal constructor(
                 }
             }
             if (rotate) guarded(webSocket) {
-                check(++reconnects <= 2 && now() - lastUser < IDLE_MS)
-                val nextHandle = checkNotNull(resumption.take(now()))
+                check(now() - lastUser < IDLE_MS)
+                val nextHandle = resumption.take(now())
+                reconnects++
                 disconnect()
                 beforeReconnect()
                 connect(nextHandle)
@@ -189,9 +193,8 @@ class GeminiLiveClient internal constructor(
 
     private fun receive(ws: WebSocket, message: JsonObject, events: MutableList<GeminiEvent>) {
         require(message.isNotEmpty())
-        if ("toolCall" in message) require(message.keys.all { it == "toolCall" || it == "usageMetadata" })
         if ("goAway" in message) require(message["goAway"] is JsonObject)
-        message["usageMetadata"]?.let { events.add(GeminiProtocol.usage(it.jsonObject)) }
+        message["usageMetadata"]?.let { GeminiProtocol.usage(it.jsonObject)?.let(events::add) }
         message["sessionResumptionUpdate"]?.let { resumption.update(it.jsonObject, now()) }
         if (message["voiceActivity"]?.jsonObject?.string("type") == "ACTIVITY_START") lastUser = now()
         message["serverContent"]?.jsonObject?.let { content ->
@@ -207,10 +210,16 @@ class GeminiLiveClient internal constructor(
             }
             if (!interrupted) {
                 content["outputTranscription"]?.jsonObject?.let {
-                    if ("text" in it) events.add(GeminiEvent.Reply(it.string("text")))
+                    if ("text" in it) {
+                        lastUser = now()
+                        events.add(GeminiEvent.Reply(it.string("text")))
+                    }
                 }
                 content["modelTurn"]?.jsonObject?.get("parts")?.jsonArray?.forEach { part ->
-                    part.jsonObject["inlineData"]?.let { device.play(GeminiProtocol.playback(it.jsonObject)) }
+                    part.jsonObject["inlineData"]?.let {
+                        lastUser = now()
+                        device.play(GeminiProtocol.playback(it.jsonObject))
+                    }
                 }
             }
         }
@@ -239,7 +248,7 @@ class GeminiLiveClient internal constructor(
                 return
             } catch (e: Exception) {
                 close()
-                GeminiEvent.Error(if (e is Idle) "Gemini Live stopped after 90 seconds of inactivity." else FAILURE, idle = e is Idle)
+                GeminiEvent.Error(if (e is Idle) "Gemini Live stopped after 5 minutes of inactivity." else FAILURE, idle = e is Idle)
             }
         }
         // Never expose provider close reasons, URLs, transcripts or credentials as diagnostics.

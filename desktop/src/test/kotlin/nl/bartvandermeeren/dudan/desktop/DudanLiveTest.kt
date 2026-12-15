@@ -1,10 +1,12 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import java.io.File
 import java.net.InetAddress
@@ -862,9 +864,7 @@ class DudanLiveTest {
                 onNodeWithText("API keys").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-en")
-                onNodeWithText("Gemini conversations", substring = true).performScrollTo().performClick()
-                onNodeWithText("Allow paid requests").performScrollTo().assertIsNotEnabled()
-                shot("live-cost-en")
+                onNodeWithText("Ask before risky actions").performScrollTo()
                 onNodeWithText("Providers and models").performScrollTo().performClick()
                 waitForText("End and clear session")
                 onNodeWithText("End and clear session").performScrollTo()
@@ -874,6 +874,7 @@ class DudanLiveTest {
             runBlocking {
                 store.setLivePrefs {
                     it.copy(
+                        openAiApiKey = "sk-synthetic-openai",
                         chatGpt = ChatGptAuth(
                             clientId = "app_demo",
                             subject = "sub-1",
@@ -897,12 +898,72 @@ class DudanLiveTest {
                 onNodeWithText("Start met microfoon").performScrollTo()
                 shot("live-session-nl")
                 waitForText("Ingelogd als user@example.test")
-                onNodeWithText("API-sleutels").performScrollTo()
-                waitForText("Dudan Live")
+                onNodeWithText("OpenAI API-sleutel gebruiken voor schermacties").performScrollTo()
+                onNodeWithText("Vragen bij risicovolle acties").performScrollTo()
                 shot("dudan-live-settings-nl")
-                onNodeWithText("Gesprekken met Gemini", substring = true).performScrollTo().performClick()
-                onNodeWithText("Betaalde verzoeken toestaan").performScrollTo().assertIsNotEnabled()
-                shot("live-cost-nl")
+            }
+        } finally {
+            scope.cancel()
+            root.deleteRecursively()
+            Locale.setDefault(locale)
+        }
+    }
+
+    @Test
+    fun liveSettingsTogglesPlannerApiOptInAndRiskyConfirmationWithoutBillingWall() {
+        assumeTrue(System.getProperty("os.name").startsWith("Windows"))
+        val root = Files.createTempDirectory("dudan-live-toggles-ui").toFile()
+        val locale = Locale.getDefault()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        try {
+            val store = DesktopSettings(root)
+            runBlocking {
+                store.saveSetup("http://127.0.0.1:9", "demo", "Demo User", "Nova")
+                store.setLivePrefs {
+                    it.copy(
+                        enabled = false,
+                        openAiApiKey = "sk-synthetic-openai",
+                        geminiApiKey = "synthetic-gemini-key",
+                    )
+                }
+            }
+
+            Locale.setDefault(Locale.forLanguageTag("nl-NL"))
+            runDesktopComposeUiTest(width = 1180, height = 820) {
+                val vm = MainViewModel(store, scope)
+                val overlay = OverlayHost()
+                runOnIdle { vm.openLiveSettings() }
+                setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
+                waitForText("Gemini Live")
+                assertTrue(onAllNodes(androidx.compose.ui.test.hasText("Betaalde Live-diensten", substring = true)).fetchSemanticsNodes().isEmpty())
+
+                // Astra stays on ChatGPT by default; opting into the API key toggles cleanly.
+                assertFalse(store.prefs.value.live.meteredPlanner)
+                onNodeWithText("OpenAI API-sleutel gebruiken voor schermacties").performScrollTo().performClick()
+                waitUntil(timeoutMillis = 5_000) { store.prefs.value.live.meteredPlanner }
+                onNodeWithText("OpenAI API-sleutel gebruiken voor schermacties").performScrollTo().performClick()
+                waitUntil(timeoutMillis = 5_000) { !store.prefs.value.live.meteredPlanner }
+
+                // Risky confirmation toggle works cleanly.
+                assertTrue(store.prefs.value.live.confirmIrreversible)
+                onNodeWithText("Vragen bij risicovolle acties").performScrollTo().performClick()
+                waitUntil(timeoutMillis = 5_000) { !store.prefs.value.live.confirmIrreversible }
+                shot("live-controls-nl")
+                onNodeWithText("Vragen bij risicovolle acties").performScrollTo().performClick()
+                waitUntil(timeoutMillis = 5_000) { store.prefs.value.live.confirmIrreversible }
+            }
+
+            Locale.setDefault(Locale.US)
+            runDesktopComposeUiTest(width = 1180, height = 820) {
+                val vm = MainViewModel(store, scope)
+                val overlay = OverlayHost()
+                runOnIdle { vm.openLiveSettings() }
+                setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
+                waitForText("Gemini Live")
+                assertTrue(onAllNodes(androidx.compose.ui.test.hasText("Paid Live services", substring = true)).fetchSemanticsNodes().isEmpty())
+                onNodeWithText("Use OpenAI API key for screen actions").performScrollTo()
+                onNodeWithText("Ask before risky actions").performScrollTo()
+                shot("live-controls-en")
             }
         } finally {
             scope.cancel()
@@ -1876,10 +1937,10 @@ class DudanLiveTest {
             controller.setAlwaysOnPaused(false)
             waitUntil { alwaysOn.isRunning() && !controller.state.value.alwaysOnPaused }
 
-            // Budget hard cap auto-pauses always-on cleanly on next utterance.
-            budget.recordSttAudio(10_000_000L) // pushes estimated cost above $0.20 hardCapUsd
-            activePcmSource.get().pushSpeechUtterance(loudFrames = 6, silenceFrames = 5)
-            waitUntil { controller.state.value.alwaysOnPaused && !alwaysOn.isRunning() }
+            // Session usage meter tracks high usage without forcibly pausing always-on listening.
+            budget.recordSttAudio(10_000_000L)
+            assertEquals(BudgetAlertLevel.HardCapReached, budget.snapshot().alertLevel)
+            assertTrue(alwaysOn.isRunning() && !controller.state.value.alwaysOnPaused)
         } finally {
             alwaysOn.stop()
             scope.cancel()

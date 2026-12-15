@@ -160,13 +160,10 @@ class OpenAiDecisionsBackend(
 
         runCatching {
             ensureActive()
-            ledger.reserve(prefs, LiveService.Luna).use { reservation ->
-                shortClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
-                    reservation.recordUsage(root["usage"] as? JsonObject)
-                    parseLunaAnswer(root, elapsedMs(started))
-                }
+            shortClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                parseLunaAnswer(root, elapsedMs(started))
             }
         }.getOrElse {
             if (it is kotlinx.coroutines.CancellationException) throw it
@@ -213,13 +210,10 @@ class JevClefDecisionBackend(
         runCatching {
             val request = builder.build()
             ensureActive()
-            ledger.reserve(prefs, LiveService.JevClef).use { reservation ->
-                shortClient.newCall(request).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
-                    reservation.recordUsage(root["usage"] as? JsonObject)
-                    parseDecisionResponse(root, elapsedMs(started), "jev-clef")
-                }
+            shortClient.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                parseDecisionResponse(root, elapsedMs(started), "jev-clef")
             }
         }.getOrElse {
             if (it is kotlinx.coroutines.CancellationException) throw it

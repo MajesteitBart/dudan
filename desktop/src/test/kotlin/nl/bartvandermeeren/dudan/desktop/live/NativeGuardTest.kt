@@ -17,24 +17,27 @@ class NativeGuardTest {
         put("frame_id", 9)
         put("ts_ms", System.currentTimeMillis())
         put("foreground_hwnd", 1234567)
-        put("backend", "foreground")
+        put("backend", "dxgi")
+        put("active_window", "Zen Browser")
+        put("active_process", "zen.exe")
         put("jpeg_b64", "synthetic")
-        put("hash", "a".repeat(64))
+        put("hash", "a".repeat(16))
     }
 
     @Test fun localWindowIdentityCannotBeSerializedWithTheFrame() {
         val frame = json.decodeNativeFrame(payload)
         assertEquals(1234567L, frame.foregroundHwnd)
+        assertEquals("Zen Browser", frame.activeWindow)
+        assertEquals("zen.exe", frame.activeProcess)
         assertFalse(json.encodeToString(frame).contains("1234567"))
     }
 
-    @Test fun unsafeOrLegacyFrameIsBlockedBeforeUse() {
+    @Test fun invalidOrMalformedFrameIsRejected() {
         for ((key, value) in listOf(
-            "active_window" to JsonPrimitive("protected title"),
-            "active_process" to JsonPrimitive("sensitive.exe"),
-            "foreground_hwnd" to JsonPrimitive(0),
-            "backend" to JsonPrimitive("dxgi"),
+            "backend" to JsonPrimitive("unknown"),
+            "jpeg_b64" to JsonPrimitive(""),
             "hash" to JsonPrimitive(""),
+            "frame_id" to JsonPrimitive(0),
         )) {
             assertThrows(HelperCaptureBlockedException::class.java) {
                 json.decodeNativeFrame(JsonObject(payload + (key to value)))
@@ -42,18 +45,18 @@ class NativeGuardTest {
         }
     }
 
-    @Test fun onlyOneTickOfClockSkewIsAccepted() {
+    @Test fun smallClockSkewIsAcceptedAndLargeFutureSkewRejected() {
         val frame = JsonObject(payload + ("ts_ms" to JsonPrimitive(1000L)))
-        assertEquals(9L, json.decodeNativeFrame(frame, nowMs = 984).frameId)
+        assertEquals(9L, json.decodeNativeFrame(frame, nowMs = 950).frameId)
         assertThrows(HelperCaptureBlockedException::class.java) {
-            json.decodeNativeFrame(frame, nowMs = 983)
+            json.decodeNativeFrame(frame, nowMs = 949)
         }
     }
 
     @Test fun staleFramesRequireExplicitHistoryLookup() {
         val stale = JsonObject(payload + ("ts_ms" to JsonPrimitive(1L)))
         assertThrows(HelperCaptureBlockedException::class.java) {
-            json.decodeNativeFrame(stale, nowMs = 5_002)
+            json.decodeNativeFrame(stale, nowMs = 15_002)
         }
         assertEquals(9L, json.decodeNativeFrame(stale, history = true).frameId)
     }

@@ -49,7 +49,6 @@ class LiveConversationJourneyTest {
 
         fun inputs() = sent.mapNotNull { it["realtimeInput"]?.jsonObject }
 
-        // Use the revision the provider actually saw, including after a takeover.
         fun revision(): Long {
             val content = sent.last { "clientContent" in it }.getValue("clientContent").jsonObject
             val turn = content.getValue("turns").jsonArray.single().jsonObject
@@ -71,17 +70,21 @@ class LiveConversationJourneyTest {
     private class Journey(val scope: TestScope) {
         val helper = FakeLiveHelper(frame = HelperFrame(
             frameId = 1, foregroundHwnd = 42L, hash = "synthetic", jpegB64 = "/9j/2Q==",
-            activeWindow = "private-window-title",
+            activeWindow = "Zen Browser",
         ))
         var unlocked = true
         val decisions = mutableListOf<String>()
         val submissions = mutableListOf<String>()
+        val fallbackAsks = mutableListOf<String>()
+        var bindTarget: Boolean = true
         lateinit var wire: Wire
         lateinit var audio: Audio
         private val http = OkHttpClient.Builder().addInterceptor { error("Unexpected provider call") }.build()
-        private val base = LivePrefs(enabled = true, activationMode = LiveActivationMode.PushToTalk,
-            geminiApiKey = "synthetic-gemini-key")
-        private val prefs = base.copy(billing = LiveCostLedger().approve(base, LiveService.Gemini, 100, 100, 10))
+        private val prefs = LivePrefs(
+            enabled = true,
+            activationMode = LiveActivationMode.PushToTalk,
+            geminiApiKey = "synthetic-gemini-key",
+        )
         val controller = LiveSessionController(
             scope = scope.backgroundScope,
             helper = object : LiveHelper by helper {
@@ -96,7 +99,8 @@ class LiveConversationJourneyTest {
             planner = StreamingPlanner(http, preferWebSocket = false),
             transcriber = SpeechTranscriber(http),
             prefsProvider = { prefs },
-            bindHandoff = { LiveHandoff { submissions.add(it) } },
+            onAskAgent = { prompt, _ -> fallbackAsks.add(prompt) },
+            bindHandoff = { if (bindTarget) LiveHandoff { submissions.add(it) } else null },
             geminiFactory = { key, callback ->
                 GeminiLiveClient(key, callback, object : WebSocket.Factory {
                     override fun newWebSocket(request: Request, listener: WebSocketListener) =
@@ -119,38 +123,13 @@ class LiveConversationJourneyTest {
             drain()
             assertTrue(state.connected)
         }
-
-        fun share() {
-            conversation.share()
-            drain()
-            assertFalse(state.sharing)
-            assertTrue(wire.inputs().none { "video" in it })
-            conversation.confirmWindow(requireNotNull(state.preview))
-            drain()
-            assertTrue(state.sharing)
-            assertEquals("/9j/2Q==", wire.inputs().single { "video" in it }.getValue("video")
-                .jsonObject.getValue("data").jsonPrimitive.content)
-        }
-
-        fun pending(summary: String): LiveApproval {
-            wire.steer("handoff", summary)
-            drain()
-            return requireNotNull(controller.approval.value).also {
-                assertEquals(LiveApproval.Kind.Handoff, it.kind)
-                assertEquals(summary, it.detail)
-                assertNull(it.frame)
-            }
-        }
     }
 
     private fun journey(body: Journey.() -> Unit) = runTest {
-        // The controller constructs its own ledger. Route defaultDir to a disposable
-        // profile even when the test worker inherited a personal DUDAN_HOME.
         val home = LiveTestLauncher::class.java.getDeclaredField("home").apply { isAccessible = true }
         val original = LiveTestLauncher.home
         try {
             home.set(null, folder.root)
-            assertEquals(folder.root, DesktopSettings.defaultDir())
             val session = Journey(this)
             try {
                 session.start()
@@ -164,101 +143,78 @@ class LiveConversationJourneyTest {
         }
     }
 
-    @Test fun audioOnlyUntilSharedThenQuestionPreservesTaskAndApprovalSendsOnlySummaryOnce() = journey {
-        audio.capture(ByteArray(640) { 2 })
-        assertEquals(java.util.Base64.getEncoder().encodeToString(ByteArray(640) { 2 }), wire.inputs().single().getValue("audio").jsonObject.getValue("data").jsonPrimitive.content)
-        wire.steer("start", "Draft the report")
-        drain()
-        assertEquals(ConversationState.Notice.ShareFirst, state.notice)
-        assertTrue(helper.snapshotMonitors.isEmpty())
-        assertTrue(wire.inputs().none { "video" in it })
-        assertTrue(decisions.isEmpty())
+    @Test fun autoSharesActiveScreenAndHandsOffDirectlyWithoutPopup() = journey {
+        // Screen sharing begins automatically on connect with no preview popup.
+        assertTrue(state.sharing)
+        assertNull(state.preview)
+        assertEquals("/9j/2Q==", wire.inputs().single { "video" in it }.getValue("video")
+            .jsonObject.getValue("data").jsonPrimitive.content)
 
-        share()
+        // Audio streams while screen sharing is active.
+        audio.capture(ByteArray(640) { 2 })
+        assertTrue(wire.inputs().any { "audio" in it })
+
+        // Steering a task sends straight to the bound chat without a blocking popup.
         val summary = "Draft the report"
         wire.steer("start", summary)
         drain()
         assertEquals(listOf(summary), decisions)
-        val approval = requireNotNull(controller.approval.value)
-        assertEquals(LiveApproval.Kind.Handoff, approval.kind)
-        assertNull(approval.frame)
-        assertEquals(summary, approval.detail)
-        val revision = wire.revision()
+        assertNull(controller.approval.value)
+        assertEquals(listOf(summary), submissions)
+        assertTrue(fallbackAsks.isEmpty())
+
+        // Spoken replies play audio without interrupting or leaking the API key.
         wire.receive("""{"serverContent":{"inputTranscription":{"text":"What are you doing?"}}}""")
-        wire.receive("""{"serverContent":{"outputTranscription":{"text":"Waiting for approval."},
+        wire.receive("""{"serverContent":{"outputTranscription":{"text":"Drafting it now."},
             "modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AwQ="}}]}}}""")
         drain()
-        assertEquals("Waiting for approval.", state.reply)
+        assertEquals("Drafting it now.", state.reply)
         assertArrayEquals(byteArrayOf(3, 4), audio.playback.single())
-        assertEquals(revision, wire.revision())
-        assertSame(approval, controller.approval.value)
-        assertTrue(submissions.isEmpty())
-        controller.respond(approval.id, true)
-        drain()
-        controller.respond(approval.id, true)
-        drain()
-        assertEquals(listOf(summary), submissions)
-        assertNull(controller.approval.value)
-        assertFalse(wire.sent.toString().contains("private-window-title"))
         assertFalse(wire.sent.toString().contains("synthetic-gemini-key"))
     }
 
-    @Test fun cancellationAndMouseTakeoverRevokeApprovalsAndRejectOldRevisions() = journey {
-        share()
-        val first = pending("Check totals")
-        wire.steer("cancel", "Stop checking")
+    @Test fun handoffFallsBackToNewChatWhenNoChatIsOpen() = journey {
+        bindTarget = false
+        controller.stopConversation()
         drain()
-        assertNull(controller.approval.value)
-        controller.respond(first.id, true)
-        val second = pending("Review notes")
+        start()
+        wire.steer("handoff", "Research competitor pricing")
+        drain()
+        assertTrue(submissions.isEmpty())
+        assertEquals(listOf("Research competitor pricing"), fallbackAsks)
+    }
+
+    @Test fun mouseTakeoverCancelsActiveWorkAndRejectsOldRevisions() = journey {
         val revision = wire.revision()
         val cancels = helper.actions.count { it == "cancel" }
         assertTrue(helper._events.tryEmit(HelperEvent.UserTakeover("mouse", 123L)))
         drain()
         assertTrue(helper.actions.count { it == "cancel" } > cancels)
         assertFalse(helper.isHelperActing)
-        assertNull(controller.approval.value)
-        controller.respond(second.id, true)
+        // Stale revision from before takeover is rejected.
         wire.steer("handoff", "Stale retry", revision)
         drain()
         assertTrue(state.connected)
-        assertNull(controller.approval.value)
         assertTrue(submissions.isEmpty())
     }
 
-    @Test fun unapprovedWindowPreviewStaysLocalAndExpires() = journey {
-        conversation.share()
-        drain()
-        val expired = requireNotNull(state.preview)
-        scope.testScheduler.advanceTimeBy(30_001)
-        drain()
-        assertNull(state.preview)
-        conversation.confirmWindow(expired)
-        conversation.share()
-        drain()
-        val declined = requireNotNull(state.preview)
-        conversation.dismissPreview()
-        conversation.confirmWindow(declined)
-        drain()
-        assertFalse(state.sharing)
-        assertTrue(wire.inputs().none { "video" in it })
-    }
-
     @Test fun onlyQueuedFramesCountAsSentAfterBackpressure() = journey {
-        conversation.share()
+        controller.stopConversation()
+        drain()
+        controller.startConversation()
         drain()
         wire.backlog = 40_000L
-        conversation.confirmWindow(requireNotNull(state.preview))
+        wire.connect()
         drain()
-        assertTrue(wire.inputs().none { "video" in it })
+        assertEquals(0, wire.inputs().count { "video" in it })
         wire.backlog = 0
         scope.testScheduler.advanceTimeBy(3001)
         drain()
         assertEquals(1, wire.inputs().count { "video" in it })
     }
 
-    @Test fun stoppingSharingKeepsAudioButRevokesEvenAnOpenPreview() = journey {
-        share()
+    @Test fun pausingSharingKeepsAudioAndClearsRecallUntilResumed() = journey {
+        assertTrue(state.sharing)
         conversation.preview(0)
         val frame = requireNotNull(state.preview)
         conversation.stopSharing()
@@ -277,19 +233,15 @@ class LiveConversationJourneyTest {
         assertTrue("audio" in wire.inputs().last())
     }
 
-    @Test fun lockClosesMediaClearsRecallAndRevokesPendingHandoff() = journey {
-        share()
-        val approval = pending("Review totals")
+    @Test fun lockClosesMediaAndClearsRecall() = journey {
         conversation.preview(0)
         val frame = requireNotNull(state.preview)
         unlocked = false
-        scope.testScheduler.advanceTimeBy(1000)
+        scope.testScheduler.advanceTimeBy(2001)
         drain()
         assertEquals(ConversationState(notice = ConversationState.Notice.Protected), state)
         assertTrue(wire.cancelled && audio.closed)
-        assertNull(controller.approval.value)
         val sent = wire.sent.size
-        controller.respond(approval.id, true)
         conversation.sendPreview(frame)
         audio.capture(ByteArray(640) { 2 })
         wire.receive("""{"serverContent":{"outputTranscription":{"text":"Late reply"}}}""")
@@ -300,7 +252,6 @@ class LiveConversationJourneyTest {
     }
 
     @Test fun stopDropsAlreadyQueuedEventsAndOldSocketCannotAffectNextSession() = journey {
-        share()
         val old = wire
         val mic = audio
         old.receive("""{"serverContent":{"outputTranscription":{"text":"Private reply"}}}""")
@@ -316,13 +267,8 @@ class LiveConversationJourneyTest {
         old.receive("""{"serverContent":{"outputTranscription":{"text":"Late reply"}}}""")
         mic.capture(byteArrayOf(1, 2))
         drain()
-        assertEquals(ConversationState(active = true, connected = true), state)
-        assertNull(controller.approval.value)
+        assertTrue(state.active && state.connected && state.sharing)
         assertTrue(submissions.isEmpty())
-        assertTrue(wire.inputs().isEmpty())
         assertFalse(wire.sent.toString().contains("Private"))
-        conversation.preview(0)
-        assertNull(state.preview)
-        assertTrue(state.missed)
     }
 }

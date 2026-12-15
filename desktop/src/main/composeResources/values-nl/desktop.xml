@@ -155,9 +155,13 @@
     <string name="desktop_live_save_changes">Wijzigingen opslaan</string>
     <string name="desktop_live_keys_saved">Sleutels opgeslagen op deze pc.</string>
     <string name="desktop_live_test_openai">Test OpenAI-sleutel</string>
-    <string name="desktop_live_key_ok">OpenAI heeft de sleutel geaccepteerd. Controleer de limieten voordat je Live gebruikt.</string>
+    <string name="desktop_live_key_ok">OpenAI heeft de sleutel geaccepteerd.</string>
     <string name="desktop_live_key_rejected">OpenAI weigerde deze sleutel. Controleer of je de volledige sleutel plakte en probeer opnieuw.</string>
     <string name="desktop_live_key_unreachable">Kan OpenAI niet bereiken. Controleer je internetverbinding of server-URL en probeer opnieuw.</string>
+    <string name="desktop_live_use_api_planner">OpenAI API-sleutel gebruiken voor schermacties</string>
+    <string name="desktop_live_use_api_planner_detail">Staat standaard uit zodat Astra je ChatGPT-abonnement gebruikt. Dudan schakelt nooit zelf over op de API-sleutel.</string>
+    <string name="desktop_live_confirm_risky">Vragen bij risicovolle acties</string>
+    <string name="desktop_live_confirm_risky_detail">Vraag om bevestiging voordat Dudan iets verstuurt, verwijdert, betaalt of publiceert.</string>
     <string name="desktop_live_controls_title">Bediening en veiligheid</string>
     <string name="desktop_live_hotkey">Sneltoets voor spraak</string>
     <string name="desktop_live_hotkey_detail">Houd ingedrukt om te praten. Druk kort om continu luisteren te pauzeren of te hervatten.</string>

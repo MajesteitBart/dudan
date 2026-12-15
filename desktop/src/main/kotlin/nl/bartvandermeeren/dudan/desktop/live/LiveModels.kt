@@ -71,12 +71,13 @@ data class LivePrefs(
     val overlayInkHex: String = "#F3F5F8",
     val rollingContextDir: String = "",
     val billing: LiveBilling = LiveBilling(),
+    val usePaidApiForPlanner: Boolean = false,
     val geminiModel: String = "gemini-4-live",
 ) {
-    val meteredPlanner: Boolean get() = LiveService.Planner in billing.grants
+    val meteredPlanner: Boolean get() = usePaidApiForPlanner || LiveService.Planner in billing.grants
     val hasPlannerCredentials: Boolean
         get() = if (meteredPlanner) {
-            openAiApiKey.isNotBlank() && billing.grants[LiveService.Planner]?.identity == LiveService.Planner.identity(this)
+            openAiApiKey.isNotBlank()
         } else {
             chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(plannerBaseUrl)
         }

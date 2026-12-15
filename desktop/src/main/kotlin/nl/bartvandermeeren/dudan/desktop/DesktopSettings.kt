@@ -118,6 +118,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         /** DPAPI-encrypted, Base64. */
         val sttApiKey: String = "",
         val billing: LiveBilling = LiveBilling(),
+        val usePaidApiForPlanner: Boolean = false,
         val geminiModel: String = "gemini-4-live",
         val plannerModel: String = LivePrefs.DEFAULT_PLANNER_MODEL,
         val plannerServiceTier: String = LivePrefs.DEFAULT_PLANNER_TIER,
@@ -186,17 +187,6 @@ class DesktopSettings(val dir: File = defaultDir()) {
             // Write beside the file and move it over, so a crash mid-write never leaves half a settings file.
             val temp = File(dir, "settings.json.tmp")
             temp.writeText(json.encodeToString(Stored.serializer(), next))
-            if (next.live.billing != stored.live.billing && next.live.billing.ledgerId.isNotBlank()) {
-                try {
-                    LiveCostLedger(dir).publish(next.live.billing)
-                } catch (_: LiveCostException) {
-                    // Damaged spending history must never prevent removing a credential.
-                    // Clear all approvals so no new grant can survive an interrupted save.
-                    val disabled = next.copy(live = next.live.copy(billing = next.live.billing.copy(grants = emptyMap())))
-                    temp.writeText(json.encodeToString(Stored.serializer(), disabled))
-                    next = disabled
-                }
-            }
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         }
         stored = next
@@ -340,6 +330,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         sttProvider = SttProvider.fromId(sttProvider),
         sttApiKey = unprotect(sttApiKey),
         billing = billing,
+        usePaidApiForPlanner = usePaidApiForPlanner,
         geminiModel = geminiModel,
         plannerModel = plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
         plannerServiceTier = plannerServiceTier.ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },
@@ -374,7 +365,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         decisionApiKey = protect(decisionApiKey.trim()),
         sttProvider = sttProvider.id,
         sttApiKey = protect(sttApiKey.trim()),
-        billing = billing.copy(grants = billing.grants.filter { (service, grant) -> service.identity(this) == grant.identity }),
+        billing = billing,
+        usePaidApiForPlanner = usePaidApiForPlanner,
         geminiModel = geminiModel,
         plannerModel = plannerModel.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
         plannerServiceTier = plannerServiceTier.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },

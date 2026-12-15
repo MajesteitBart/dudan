@@ -244,7 +244,7 @@ internal class InputPermit(
     private val consumed = AtomicBoolean()
 
     fun claim(owner: Any?, gen: Long?): Long {
-        check(session === owner && generation == gen && frame.foregroundHwnd != 0L && frame.frameId > 0) {
+        check(session === owner && generation == gen && frame.frameId > 0) {
             "Input does not belong to this session or instruction"
         }
         check(consumed.compareAndSet(false, true)) { "Input frame already used" }
@@ -259,12 +259,9 @@ internal fun Json.decodeNativeFrame(
 ): HelperFrame {
     val hwnd = data.jsonObject["foreground_hwnd"]?.jsonPrimitive?.longOrNull ?: 0L
     val frame = decodeFromJsonElement<HelperFrame>(data)
-    if (hwnd == 0L || frame.backend != "foreground" || frame.activeWindow.isNotEmpty() ||
-        frame.activeProcess.isNotEmpty() || !frame.windows.isNullOrEmpty() || frame.jpegB64.isEmpty() ||
-        frame.hash.length != 64 || frame.frameId <= 0 || frame.tsMs <= 0L ||
-        // The JVM clock can trail Rust SystemTime by one Windows timer tick.
-        // Old frames still expire after five seconds, independently enforced by the helper.
-        (!history && nowMs - frame.tsMs !in -16L..5_000L)
+    if (frame.backend !in setOf("dxgi", "gdi", "foreground") || frame.jpegB64.isEmpty() ||
+        frame.hash.isBlank() || frame.frameId <= 0 || frame.tsMs <= 0L ||
+        (!history && nowMs - frame.tsMs !in -50L..15_000L)
     ) throw HelperCaptureBlockedException()
     return frame.copy(foregroundHwnd = hwnd)
 }

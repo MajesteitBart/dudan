@@ -156,9 +156,13 @@
     <string name="desktop_live_save_changes">Save changes</string>
     <string name="desktop_live_keys_saved">Keys saved on this PC.</string>
     <string name="desktop_live_test_openai">Test OpenAI key</string>
-    <string name="desktop_live_key_ok">OpenAI accepted the key. Check the service limits before using Live.</string>
+    <string name="desktop_live_key_ok">OpenAI accepted the key.</string>
     <string name="desktop_live_key_rejected">OpenAI rejected this key. Check that you pasted the full key and try again.</string>
     <string name="desktop_live_key_unreachable">Couldn\'t reach OpenAI. Check your internet connection or server URL and try again.</string>
+    <string name="desktop_live_use_api_planner">Use OpenAI API key for screen actions</string>
+    <string name="desktop_live_use_api_planner_detail">Off by default so Astra uses your ChatGPT plan. Dudan never switches to the API key on its own.</string>
+    <string name="desktop_live_confirm_risky">Ask before risky actions</string>
+    <string name="desktop_live_confirm_risky_detail">Ask confirmation before sending, deleting, paying, or publishing.</string>
     <string name="desktop_live_controls_title">Controls and safety</string>
     <string name="desktop_live_hotkey">Voice shortcut</string>
     <string name="desktop_live_hotkey_detail">Hold to speak, or tap to pause or resume always-on listening.</string>

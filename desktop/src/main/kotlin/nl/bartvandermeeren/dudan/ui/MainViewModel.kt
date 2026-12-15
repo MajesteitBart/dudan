@@ -260,6 +260,21 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     internal var onLiveBringToFront: (() -> Unit)? = null
 
+    internal fun askFromLive(prompt: String, image: PreparedImage?) {
+        if (!settings.value.isConfigured || prompt.isBlank()) return
+        val id = engine.startNew(ModelProfile.Assistant)
+        val origin = TurnOrigin(TurnOrigin.Surface.Live, screenshot = image != null, device = TurnOrigin.Device.Desktop)
+        val images = listOfNotNull(image)
+        if (engine.send(id, prompt, images, origin = origin)) {
+            closeSearch()
+            chatFilter = null
+            screen = Screen.Chat
+            followThreadLink(id)
+            focusComposer = true
+            onLiveBringToFront?.invoke()
+        }
+    }
+
     private val liveHandoff = LiveHandoffBinding(engine, scope.coroutineContext.minusKey(Job)) {
         if (screen != Screen.Chat) null
         else LiveHandoffBinding.Target.from(settings.value, followUps.account, currentId.value, conversation.value)
@@ -358,6 +373,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         prefsProvider = { prefs.value.live },
         assistantNameProvider = { store.current().assistantName },
         onUpdateSpeed = { speed -> update { setLivePrefs { it.copy(cursorSpeed = speed) } } },
+        onAskAgent = { prompt, image -> scope.launch { askFromLive(prompt, image) } },
         bindHandoff = liveHandoff::bind,
     )
 

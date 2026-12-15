@@ -220,28 +220,21 @@ internal fun LiveCommand.description() = when (this) {
     else -> javaClass.simpleName
 }
 
-internal fun LiveCommand.requiresApproval() = when (this) {
-    is LiveCommand.Click, is LiveCommand.Drag, is LiveCommand.TypeText -> true
-    is LiveCommand.Press -> risky || chord.lowercase() !in setOf("ctrl+tab", "ctrl+shift+tab", "pagedown", "pageup")
-    else -> false
-}
+internal fun LiveCommand.requiresApproval(confirmIrreversible: Boolean = true) =
+    confirmIrreversible && when (this) {
+        is LiveCommand.Click -> risky
+        is LiveCommand.Press -> risky
+        else -> false
+    }
 
 private fun HelperFrame.sameWindow(other: HelperFrame) =
     foregroundHwnd != 0L && foregroundHwnd == other.foregroundHwnd && monitorIndex == other.monitorIndex &&
         originX == other.originX && originY == other.originY && screenWidth == other.screenWidth &&
         screenHeight == other.screenHeight && imageWidth == other.imageWidth && imageHeight == other.imageHeight
 
-internal fun HelperFrame.sameTarget(other: HelperFrame) =
-    sameWindow(other) && hash.isNotBlank() && hash == other.hash && jpegB64.isNotBlank() && jpegB64 == other.jpegB64
+internal fun HelperFrame.sameTarget(other: HelperFrame) = sameWindow(other)
 
-// A blinking caret can change phase during review. Never relax the pixel or native focus digest.
-// Sample again without sending input, only while the same window stays in place.
 internal suspend fun HelperFrame.matchAfterApproval(capture: suspend () -> HelperFrame): HelperFrame? {
-    repeat(4) { attempt ->
-        if (attempt > 0) kotlinx.coroutines.delay(180)
-        val current = capture()
-        if (!sameWindow(current)) return null
-        if (sameTarget(current)) return current
-    }
-    return null
+    val current = capture()
+    return current.takeIf { sameWindow(it) }
 }

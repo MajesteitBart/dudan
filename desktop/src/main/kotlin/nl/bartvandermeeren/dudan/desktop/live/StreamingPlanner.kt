@@ -100,10 +100,10 @@ class StreamingPlanner(
 
     fun streamPlan(request: PlannerRequest, prefs: LivePrefs): Flow<PlannerEvent> = flow {
         val started = System.nanoTime()
-        require(prefs.hasPlannerCredentials) { "Sign in with ChatGPT or verify API planning in Live settings." }
+        require(prefs.hasPlannerCredentials) { "Sign in with ChatGPT or enable the OpenAI API key for screen actions in Live settings." }
         val bearer = if (prefs.meteredPlanner) prefs.openAiApiKey.trim() else tokenResolver(prefs).trim()
         require(bearer.isNotBlank() && (prefs.meteredPlanner || bearer != prefs.openAiApiKey.trim())) {
-            "ChatGPT sign-in unavailable. API planning requires separate approval."
+            "ChatGPT sign-in unavailable. Enable API planning in Live settings to use your API key."
         }
 
         val base = prefs.plannerBaseUrl.trimEnd('/')
@@ -145,7 +145,7 @@ class StreamingPlanner(
         }
 
         currentCoroutineContext().ensureActive()
-        val reservation = if (prefs.meteredPlanner) ledger.reserve(prefs, LiveService.Planner) else null
+        val reservation: LiveReservation? = null
         var sock = activeSocket
         if (sock == null || !sock.isOpen || activeWsKey != key) {
             sock?.close()
@@ -319,7 +319,7 @@ class StreamingPlanner(
 
         val call = streamClient.newCall(httpReq)
         currentCoroutineContext().ensureActive()
-        val reservation = if (prefs.meteredPlanner) ledger.reserve(prefs, LiveService.Planner) else null
+        val reservation: LiveReservation? = null
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {

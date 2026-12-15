@@ -13,7 +13,7 @@ import org.junit.Test
 
 @OptIn(ExperimentalTestApi::class)
 class LiveControlsTest {
-    @Test fun startBlockedWithoutFundingAndReviewExactHandoff() {
+    @Test fun startRequiresKeyAndControlsRenderCleanlyInEnglishAndDutch() {
         val original = Locale.getDefault()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         val helper = FakeLiveHelper().apply { isRunning = true }
@@ -21,7 +21,7 @@ class LiveControlsTest {
         val controller = LiveSessionController(
             scope, helper, DecisionGate(http), StreamingPlanner(http), SpeechTranscriber(http),
             prefsProvider = { LivePrefs(enabled = true) },
-            geminiFactory = { _, _ -> error("Unapproved") },
+            geminiFactory = { _, _ -> error("Missing key") },
         )
         try {
             for (nl in listOf(false, true)) {
@@ -33,7 +33,7 @@ class LiveControlsTest {
                         Surface { ConversationBar(state, controller) }
                     }
                     runOnIdle { controller.startConversation() }
-                    waitForText(if (nl) "Controleer de Gemini" else "Check the Gemini")
+                    waitForText(if (nl) "Voeg eerst je Gemini" else "Add your Gemini")
                     assertFalse(controller.conversation.active)
                     shot("live-funding-$tag")
                 }
@@ -43,37 +43,35 @@ class LiveControlsTest {
                         color = java.awt.Color(0x243b51)
                         fillRect(0, 0, 640, 360)
                         color = java.awt.Color.WHITE
-                        drawString(if (nl) "Voorbeeldvenster" else "Sample window", 24, 32)
+                        drawString(if (nl) "Eerder scherm" else "Earlier screen", 24, 32)
                         dispose()
                     }
                     javax.imageio.ImageIO.write(image, "jpg", this)
                 }.toByteArray()
-                for (sharing in listOf(false, true)) runDesktopComposeUiTest(width = 720, height = 450) {
+                runDesktopComposeUiTest(width = 720, height = 450) {
                     val frame = RecalledFrame(1, jpeg)
-                    setContent { Surface { WindowPreview(frame, sharing, controller.conversation) } }
-                    waitForText(if (sharing) {
-                        if (nl) "Vraag Gemini" else "Ask Gemini"
-                    } else if (nl) "Dit venster delen" else "Share this window")
-                    shot("live-" + (if (sharing) "recall" else "preview") + "-$tag")
+                    setContent { Surface { WindowPreview(frame, true, controller.conversation) } }
+                    waitForText(if (nl) "Vraag Gemini" else "Ask Gemini")
+                    shot("live-recall-$tag")
                 }
                 runDesktopComposeUiTest(width = 700, height = 460) {
-                    val summary = if (nl) "Zoek uit waarom de export mislukte." else "Find out why the export failed."
-                    val request = LiveApproval(13, LiveApproval.Kind.Handoff, summary, null)
+                    val detail = if (nl) "Klik op Versturen" else "Click Send email"
+                    val request = LiveApproval(13, LiveApproval.Kind.Input, detail, HelperFrame(jpegB64 = java.util.Base64.getEncoder().encodeToString(jpeg)), 320 to 180)
                     var approved: Boolean? = null
                     setContent { Surface { ApprovalContent(request) { approved = it } } }
-                    waitForText(summary)
+                    waitForText(detail)
                     shot("live-review-$tag")
                     assertNull(approved)
                     onNodeWithText(if (nl) "Annuleren" else "Cancel").performClick()
                     assertEquals(false, approved)
-                    onNodeWithText(if (nl) "Deze tekst sturen" else "Send this text").performClick()
+                    onNodeWithText(if (nl) "Een keer toestaan" else "Allow once").performClick()
                     assertEquals(true, approved)
                 }
                 runDesktopComposeUiTest(width = 460, height = 180) {
                     setContent {
                         Surface { ConversationBar(ConversationState(active = true, connected = true, sharing = true), controller) }
                     }
-                    waitForText(if (nl) "Delen stoppen" else "Stop sharing")
+                    waitForText(if (nl) "Scherm pauzeren" else "Pause screen")
                     shot("live-sharing-$tag")
                 }
             }

@@ -20,8 +20,9 @@ use windows::Win32::UI::HiDpi::{
 use crate::capture::{enumerate_monitors, monitor_for_point, CaptureService};
 use crate::hooks::{EventEmitter, HookHandle};
 use crate::input::{
-    active_window_monitor, click, cursor_pos, drag, focus_window, list_windows, move_cursor,
-    press_chord, scroll, type_text, virtual_desktop_bounds, Action, CursorSpeed, InputGuard,
+    active_window_info, active_window_monitor, click, cursor_pos, drag, focus_window, list_windows,
+    move_cursor, press_chord, scroll, type_text, virtual_desktop_bounds, Action, CursorSpeed,
+    InputGuard,
 };
 use crate::overlay::{OverlayHandle, OverlaySpec, OverlayTheme};
 use crate::protocol::{Command, Envelope, Response};
@@ -474,6 +475,12 @@ fn main() {
                 let monitors = enumerate_monitors();
                 let mon_idx = monitor_for_point(&monitors, x, y);
                 let fg_mon = active_window_monitor(&monitors).unwrap_or(mon_idx);
+                let (_, active_window, active_process) = active_window_info();
+                let (safe_window, safe_process) = if privacy::is_protected_process(&active_process) {
+                    (String::new(), String::new())
+                } else {
+                    (active_window, active_process)
+                };
                 Response::ok(
                     id,
                     json!({
@@ -481,8 +488,8 @@ fn main() {
                         "y": y,
                         "monitor_index": mon_idx,
                         "active_window_monitor": fg_mon,
-                        "active_window": "",
-                        "active_process": "",
+                        "active_window": safe_window,
+                        "active_process": safe_process,
                         "monitors": monitors,
                     }),
                 )
@@ -582,27 +589,9 @@ fn worker_command(
     guard.check_action_allowed(gen)?;
     let ticket = latest.take().ok_or("planning frame required")?;
     ticket.validate(source_frame, gen)?;
-    let _apartment = privacy::Apartment::enter()?;
-    let destination = match &cmd {
-        Command::Click { x, y, .. }
-        | Command::Drag { x1: x, y1: y, .. }
-        | Command::Scroll {
-            x: Some(x),
-            y: Some(y),
-            ..
-        } => Some((*x, *y)),
-        _ => None,
-    };
-    let pointer = ticket.recheck(destination)?;
-    if [1, 2, 4, 5, 6].iter().any(|key| unsafe {
-        windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(*key) < 0
-    }) {
-        return Err("physical pointer button held".into());
-    }
     let action = Action {
         guard,
         ticket: &ticket,
-        pointer,
     };
     match cmd {
         Command::Move { x, y, speed } => {

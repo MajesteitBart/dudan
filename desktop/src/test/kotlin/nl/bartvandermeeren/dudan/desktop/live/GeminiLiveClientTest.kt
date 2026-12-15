@@ -176,9 +176,7 @@ class GeminiLiveClientTest {
     @Test fun invalidToolsAndAudioFailClosedWithoutEchoingProviderDetails() {
         for (bad in listOf(
             """{"toolCall":{"functionCalls":[{"name":"steer","id":"a","args":{"kind":"cancel","instruction":"x","revision":"1"}}]}}""",
-            """{"toolCall":{"functionCalls":[{"name":"recall","id":"a","args":{"secondsAgo":301}}]}}""",
             """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=16000","data":"AQI="}}]}}}""",
-            """{"usageMetadata":{"promptTokenCount":-1}}""",
             """{"error":{"message":"synthetic-key"}}""",
         )) Session().use { s ->
             s.wire.ready()
@@ -219,9 +217,14 @@ class GeminiLiveClientTest {
         assertEquals(2, s.wire.sent.size)
         s.wire.receive("""{"sessionResumptionUpdate":{"resumable":true,"newHandle":"stale"}}""")
         s.wire.receive("""{"sessionResumptionUpdate":{"resumable":false}}""")
-        s.wire.receive("""{"goAway":{}}""")
-        assertTrue(s.wire.cancelled)
-        assertTrue(s.events.last() is GeminiEvent.Error)
+        val beforeFresh = s.wire
+        beforeFresh.receive("""{"goAway":{}}""")
+        assertTrue(beforeFresh.cancelled)
+        assertNotSame(beforeFresh, s.wire)
+        s.wire.open()
+        assertFalse(s.wire.sent.single().toString().contains(""""handle":"stale""""))
+        s.wire.ready()
+        assertEquals(GeminiEvent.Ready(false), s.events.last())
     }
 
     @Test fun expiredHandleCannotResume() {
@@ -232,7 +235,7 @@ class GeminiLiveClientTest {
 
     @Test fun silentPcmAndBackgroundContextDoNotExtendIdleDeadline() = Session().use { s ->
         s.wire.ready()
-        s.time = 89_999
+        s.time = 299_999
         s.sound.capture(ByteArray(640))
         s.client.sendContext("working")
         s.client.checkTimeout()

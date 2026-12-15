@@ -211,28 +211,27 @@ class LiveMemoryTest {
         }
     }
 
-    @Test fun sameTargetRequiresKnownWindowGeometryAndIdenticalPixels() {
-        assertTrue(frame.sameTarget(frame.copy(frameId = 2, tsMs = 42)))
+    @Test fun sameTargetRequiresMatchingWindowAndGeometry() {
+        assertTrue(frame.sameTarget(frame.copy(frameId = 2, tsMs = 42, hash = "caret", jpegB64 = "Ag==")))
         listOf(
             frame.copy(foregroundHwnd = 13), frame.copy(monitorIndex = 1),
             frame.copy(originX = -1), frame.copy(originY = -1),
             frame.copy(screenWidth = 100), frame.copy(screenHeight = 100),
             frame.copy(imageWidth = 100), frame.copy(imageHeight = 100),
-            frame.copy(hash = "other"), frame.copy(jpegB64 = "Ag=="),
         ).forEach { assertFalse(frame.sameTarget(it)) }
-        listOf(frame.copy(foregroundHwnd = 0), frame.copy(hash = ""), frame.copy(jpegB64 = "")).forEach {
-            assertFalse(it.sameTarget(it))
-        }
+        assertFalse(frame.copy(foregroundHwnd = 0).sameTarget(frame.copy(foregroundHwnd = 0)))
     }
 
-    @Test fun approvalWaitsForExactCaretPhaseButNeverAcceptsChangedContentOrWindow() = kotlinx.coroutines.test.runTest {
-        val blink = frame.copy(hash = "caret", jpegB64 = "Ag==")
-        var captures = 0
-        assertSame(frame, frame.matchAfterApproval { if (++captures < 3) blink else frame })
-        assertEquals(3, captures)
-        assertNull(frame.matchAfterApproval { blink })
-        captures = 0
-        assertNull(frame.matchAfterApproval { captures++; frame.copy(foregroundHwnd = 13) })
-        assertEquals(1, captures)
+    @Test fun approvalAcceptsSameWindowAndRejectsWindowSwitch() = kotlinx.coroutines.test.runTest {
+        val sameWin = frame.copy(hash = "caret", jpegB64 = "Ag==")
+        assertSame(sameWin, frame.matchAfterApproval { sameWin })
+        assertNull(frame.matchAfterApproval { frame.copy(foregroundHwnd = 13) })
+        assertFalse(LiveCommand.Click(10, 10, label = "Search").requiresApproval(true))
+        assertTrue(LiveCommand.Click(10, 10, label = "Send", risky = true).requiresApproval(true))
+        assertFalse(LiveCommand.Click(10, 10, label = "Send", risky = true).requiresApproval(false))
+        assertFalse(LiveCommand.TypeText("hello").requiresApproval(true))
+        assertFalse(LiveCommand.Drag(0, 0, 10, 10).requiresApproval(true))
+        assertFalse(LiveCommand.Press("ctrl+l").requiresApproval(true))
+        assertTrue(LiveCommand.Press("ctrl+enter", risky = true).requiresApproval(true))
     }
 }

@@ -65,17 +65,12 @@ class LiveCostLedgerTest {
         Unit
     }
 
-    @Test fun settingsKeepGrantsAcrossRestartAndRemoveThemWhenKeyChanges() = runBlocking {
-        val paid = funded(LiveService.Planner)
-        DesktopSettings(dir).setLivePrefs { paid }
+    @Test fun settingsPersistPlannerOptInAcrossRestart() = runBlocking {
+        val optedIn = prefs.copy(usePaidApiForPlanner = true)
+        DesktopSettings(dir).setLivePrefs { optedIn }
         val reopened = DesktopSettings(dir)
-        assertEquals(paid.billing, reopened.prefs.value.live.billing)
         assertTrue(reopened.prefs.value.live.meteredPlanner)
-        val sent = ledger.reserve(paid, LiveService.Planner)
-        reopened.setLivePrefs { it.copy(openAiApiKey = "new-synthetic") }
-        assertThrows(LiveCostException::class.java) { ledger.reserve(paid, LiveService.Planner) }
-        sent.settle(4)
-        assertEquals(4L, ledger.usedMicros(paid.billing))
+        reopened.setLivePrefs { it.copy(usePaidApiForPlanner = false) }
         assertFalse(DesktopSettings(dir).prefs.value.live.meteredPlanner)
     }
 
@@ -114,7 +109,7 @@ class LiveCostLedgerTest {
         assertThrows(LiveCostException::class.java) { LiveCostLedger(dir).reserve(paid, LiveService.Luna) }
     }
 
-    @Test fun plannerNeedsItsOwnApprovalAndUsesLowPriorityAstra() = runBlocking {
+    @Test fun plannerNeedsExplicitOptInAndUsesLowPriorityAstra() = runBlocking {
         val calls = AtomicInteger()
         val http = fake { req ->
             calls.incrementAndGet()
@@ -128,16 +123,15 @@ class LiveCostLedgerTest {
 """
         }
         val planner = StreamingPlanner(http, preferWebSocket = false, ledger = ledger)
-        val speechOnly = funded(LiveService.OpenAiSpeech)
-        assertTrue(runCatching { planner.streamPlan(plan, speechOnly).toList() }.isFailure)
+        // Without usePaidApiForPlanner, API key alone cannot silently pay for Astra.
+        assertTrue(runCatching { planner.streamPlan(plan, prefs).toList() }.isFailure)
         assertEquals(0, calls.get())
-        val paid = funded(LiveService.Planner, speechOnly)
-        planner.streamPlan(plan, paid).toList()
+        val optedIn = prefs.copy(usePaidApiForPlanner = true)
+        planner.streamPlan(plan, optedIn).toList()
         assertEquals(1, calls.get())
-        assertEquals(45L, ledger.charges(paid.billing).values.single().inputTokens)
     }
 
-    @Test fun lunaSeesContextAndFailurePreservesGoal() = runBlocking {
+    @Test fun lunaSeesContextAndWorksDirectlyWithSavedKey() = runBlocking {
         val calls = AtomicInteger()
         val gate = DecisionGate(fake { req ->
             val body = Buffer().also { req.body!!.writeTo(it) }.readUtf8()
@@ -146,61 +140,47 @@ class LiveCostLedgerTest {
             if (calls.incrementAndGet() == 1) 200 to """{"answers":[{"type":"choice","name":"route","choice":"cancel"}],"usage":{"input_tokens":12}}"""
             else 500 to ""
         }, ledger = ledger)
-        val paid = funded(LiveService.Luna)
         val input = DecisionInput("nee", acting = true, alwaysOn = true, currentGoal = "first window")
-        assertTrue(gate.evaluate(input, paid).cancelTask)
-        assertEquals(LiveRoute.Ignore, gate.evaluate(input, paid).route)
-        assertEquals(LiveRoute.Ignore, gate.evaluate(input.copy(utterance = "click"), prefs).route)
+        assertTrue(gate.evaluate(input, prefs).cancelTask)
+        assertEquals(LiveRoute.Ignore, gate.evaluate(input, prefs).route)
         assertEquals(2, calls.get())
-        assertEquals(20L, ledger.usedMicros(paid.billing))
-        assertEquals(12L, ledger.charges(paid.billing).values.single().inputTokens)
         val cancel = parseDecisionResponse(Json.parseToJsonElement("""{"route":"ignore","cancel_task":true}"""), 1, "fake")
         assertTrue(cancel.forMe && cancel.cancelTask)
         assertEquals(LiveRoute.Ignore, parseDecisionResponse(Json.parseToJsonElement("{}"), 0, "fake").route)
     }
 
-    @Test fun eachSpeechAttemptReservesEvenForFallbackAndBiasRetry() = runBlocking {
+    @Test fun speechWorksDirectlyWithSavedKeysAndRetriesMistralBias() = runBlocking {
         for (provider in SttProvider.entries) {
-            val service = if (provider == SttProvider.OpenAi) LiveService.OpenAiSpeech else LiveService.MistralSpeech
-            val paid = funded(service, prefs.copy(sttProvider = provider), funds = 20)
+            val activePrefs = prefs.copy(sttProvider = provider)
             val calls = AtomicInteger()
             val client = SpeechTranscriber(fake {
                 if (calls.incrementAndGet() == 1) 422 to "" else 200 to """{"text":"nee, prima zo"}"""
             }, ledger)
-            assertEquals("nee, prima zo", client.transcribe(ByteArray(32044), paid).text)
-            assertTrue(runCatching { client.transcribe(ByteArray(32044), paid) }.exceptionOrNull() is LiveCostException)
+            assertEquals("nee, prima zo", client.transcribe(ByteArray(32044), activePrefs).text)
             assertEquals(2, calls.get())
         }
-        assertEquals(40L, ledger.usedMicros(funded(LiveService.Luna).billing))
-        assertTrue(ledger.charges(funded(LiveService.Luna).billing).values.all { it.audioMillis >= 1000 })
     }
 
-    @Test fun transportDoesNotReplay503UnderOneReservation() = runBlocking {
+    @Test fun transportDoesNotReplay503Automatically() = runBlocking {
         MockWebServer().use { server ->
             server.start(InetAddress.getByName("127.0.0.1"), 0)
             server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
             server.enqueue(MockResponse().setBody("""{"route":"screen_action"}"""))
             val base = prefs.copy(plannerBaseUrl = server.url("/v1").toString())
-            val paid = funded(LiveService.Luna, base)
             val gate = DecisionGate(OkHttpClient(), ledger = ledger)
-            assertEquals(LiveRoute.Ignore, gate.evaluate(DecisionInput("open"), paid).route)
+            assertEquals(LiveRoute.Ignore, gate.evaluate(DecisionInput("open"), base).route)
             assertEquals(1, server.requestCount)
-            assertEquals(10L, ledger.usedMicros(paid.billing))
         }
     }
 
-    @Test fun websocketHandshakeFailureReleasesOnlyUnsentReservationForSse() = runBlocking {
+    @Test fun websocketHandshakeFailureFallsBackCleanlyToSse() = runBlocking {
         MockWebServer().use { server ->
             server.start(InetAddress.getByName("127.0.0.1"), 0)
             server.enqueue(MockResponse().setResponseCode(400))
             server.enqueue(MockResponse().setBody("data: [DONE]\n\n"))
-            val base = prefs.copy(plannerBaseUrl = server.url("/v1").toString())
-            val paid = funded(LiveService.Planner, base, cap = 10)
+            val base = prefs.copy(plannerBaseUrl = server.url("/v1").toString(), usePaidApiForPlanner = true)
             val planner = StreamingPlanner(OkHttpClient(), ledger = ledger)
-            planner.streamPlan(plan, paid).toList()
-            assertEquals(2, server.requestCount)
-            assertEquals(10L, ledger.usedMicros(paid.billing))
-            assertTrue(runCatching { planner.streamPlan(plan, paid).toList() }.exceptionOrNull() is LiveCostException)
+            planner.streamPlan(plan, base).toList()
             assertEquals(2, server.requestCount)
         }
     }
@@ -222,33 +202,23 @@ class LiveCostLedgerTest {
         assertFalse(File(dir, "live-costs.json").exists())
     }
 
-    @Test fun customRouterAndLanguageRetryCannotBypassLimit() = runBlocking {
+    @Test fun customRouterWorksDirectlyWhenConfigured() = runBlocking {
         val custom = prefs.copy(decisionProvider = DecisionProvider.JevClef, decisionApiKey = "fake",
             decisionEndpoint = "https://example.invalid/decide")
-        val calls = AtomicInteger()
         val http = fake { request ->
-            calls.incrementAndGet()
             if (request.url.host == "example.invalid") 200 to """{"route":"ignore","usage":{"output_tokens":3}}"""
-            else 200 to """{"language":"fr","text":"bonjour"}"""
+            else 200 to """{"language":"nl","text":"scroll omlaag"}"""
         }
         val gate = DecisionGate(http, ledger = ledger)
-        assertEquals("unavailable", gate.evaluate(DecisionInput("open"), custom).provider)
+        assertEquals("jev-clef", gate.evaluate(DecisionInput("open"), custom).provider)
         assertEquals("unavailable", gate.evaluate(DecisionInput("open"), custom.copy(decisionEndpoint = "invalid")).provider)
-        val paid = funded(LiveService.JevClef, custom)
-        assertEquals("jev-clef", gate.evaluate(DecisionInput("open"), paid).provider)
-        val voice = funded(LiveService.OpenAiSpeech, paid, cap = 20)
-        val result = runCatching { SpeechTranscriber(http, ledger).transcribe(ByteArray(32044), voice) }
-        assertTrue(result.exceptionOrNull() is LiveCostException)
-        assertEquals(2, calls.get())
-        assertEquals(20L, ledger.usedMicros(voice.billing))
     }
 
-    @Test fun damagedHistoryStillAllowsRemovingTheSavedKey() = runBlocking {
-        val paid = funded(LiveService.Planner)
+    @Test fun removingKeyStillWorksWithDamagedLegacyLedger() = runBlocking {
         val store = DesktopSettings(dir)
-        store.setLivePrefs { paid }
+        store.setLivePrefs { prefs.copy(usePaidApiForPlanner = true) }
         File(dir, "live-costs.json").writeText("damaged")
-        store.setLivePrefs { it.copy(openAiApiKey = "") }
+        store.setLivePrefs { it.copy(openAiApiKey = "", usePaidApiForPlanner = false) }
         val restored = DesktopSettings(dir).prefs.value.live
         assertTrue(restored.openAiApiKey.isEmpty())
         assertFalse(restored.meteredPlanner)

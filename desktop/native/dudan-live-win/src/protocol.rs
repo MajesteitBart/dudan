@@ -176,12 +176,11 @@ pub struct MonitorInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WindowInfo {
+    #[allow(dead_code)]
     #[serde(skip)]
     pub pid: u32,
     pub hwnd: u64,
-    #[serde(skip)]
     pub title: String,
-    #[serde(skip)]
     pub process: String,
     pub x: i32,
     pub y: i32,
@@ -265,12 +264,12 @@ impl Response {
 mod tests {
     use super::*;
     #[test]
-    fn local_window_labels_are_never_rpc_fields() {
+    fn window_info_serializes_title_and_process_without_pid() {
         let window = WindowInfo {
             hwnd: 1,
             pid: 2,
-            title: "sensitive title".into(),
-            process: "private.exe".into(),
+            title: "Zen Browser".into(),
+            process: "zen.exe".into(),
             x: 0,
             y: 0,
             width: 300,
@@ -280,8 +279,8 @@ mod tests {
             minimized: false,
         };
         let wire = serde_json::to_value(window).unwrap();
-        for field in ["title", "process", "pid"] {
-            assert!(wire.get(field).is_none());
-        }
+        assert_eq!(wire["title"], "Zen Browser");
+        assert_eq!(wire["process"], "zen.exe");
+        assert!(wire.get("pid").is_none());
     }
 }

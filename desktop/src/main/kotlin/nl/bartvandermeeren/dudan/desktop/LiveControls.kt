@@ -23,12 +23,12 @@ import org.jetbrains.skia.Image as SkiaImage
 internal fun liveText(en: String, nl: String) = if (Locale.getDefault().language == "nl") nl else en
 
 internal fun ConversationState.Notice.message() = when (this) {
-    ConversationState.Notice.Idle -> liveText("Session ended after 90 seconds of inactivity.", "Sessie na 90 seconden zonder activiteit afgesloten.")
-    ConversationState.Notice.Funding -> liveText("Check the Gemini key and spending limit.", "Controleer de Gemini-sleutel en uitgavenlimiet.")
+    ConversationState.Notice.Idle -> liveText("Session ended after 5 minutes of inactivity.", "Sessie na 5 minuten zonder activiteit afgesloten.")
+    ConversationState.Notice.Funding -> liveText("Add your Gemini API key in Live settings first.", "Voeg eerst je Gemini API-sleutel toe in de Live-instellingen.")
     ConversationState.Notice.Connection -> liveText("Session ended. Check audio, key and connection before starting again.", "Sessie afgelopen. Controleer geluid, sleutel en verbinding voordat je opnieuw begint.")
-    ConversationState.Notice.Protected -> liveText("Sharing stopped. Choose an eligible foreground window.", "Delen gestopt. Kies een toegestaan venster op de voorgrond.")
-    ConversationState.Notice.Expired -> liveText("Session ended after ten minutes.", "Sessie na tien minuten afgesloten.")
-    ConversationState.Notice.ShareFirst -> liveText("Share a window before asking for screen actions.", "Deel eerst een venster om het te laten bedienen.")
+    ConversationState.Notice.Protected -> liveText("Paused while Windows is locked.", "Gepauzeerd terwijl Windows vergrendeld is.")
+    ConversationState.Notice.Expired -> liveText("Session ended.", "Sessie afgesloten.")
+    ConversationState.Notice.ShareFirst -> liveText("Screen sharing is paused.", "Scherm delen is gepauzeerd.")
     ConversationState.Notice.Limit -> liveText("Session limit reached. Check usage.", "Sessielimiet bereikt. Controleer je verbruik.")
 }
 
@@ -40,7 +40,7 @@ internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController) {
         Window(
             onCloseRequest = { if (session.active) live.stopConversation() else live.conversation.dismissNotice() },
             title = "Gemini Live",
-            state = rememberWindowState(position = WindowPosition(Alignment.TopEnd), width = 460.dp, height = 218.dp),
+            state = rememberWindowState(position = WindowPosition(Alignment.TopEnd), width = 460.dp, height = 200.dp),
             alwaysOnTop = true, focusable = false,
         ) {
             Surface(Modifier.fillMaxSize()) { ConversationBar(session, live) }
@@ -61,8 +61,7 @@ internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController) {
     session.preview?.let { frame ->
         Window(
             onCloseRequest = live.conversation::dismissPreview,
-            title = if (session.sharing) liveText("Earlier window", "Eerder venster")
-                else liveText("Check the window before sharing", "Controleer het venster voor het delen"),
+            title = liveText("Earlier screen", "Eerder scherm"),
             state = rememberWindowState(width = 720.dp, height = 490.dp),
             alwaysOnTop = true, focusable = false,
         ) {
@@ -78,11 +77,9 @@ internal fun WindowPreview(frame: RecalledFrame, sharing: Boolean, conversation:
     Column(Modifier.padding(16.dp)) {
         val bitmap = remember(frame) { SkiaImage.makeFromEncoded(frame.jpeg).toComposeImageBitmap() }
         Image(bitmap, null, Modifier.weight(1f).fillMaxWidth())
-        Row {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = conversation::dismissPreview) { Text(liveText("Close", "Sluiten")) }
-            if (!sharing) Button(onClick = { conversation.confirmWindow(frame) }) {
-                Text(liveText("Share this window", "Dit venster delen"))
-            } else Button(onClick = { conversation.sendPreview(frame) }) {
+            Button(onClick = { conversation.sendPreview(frame) }) {
                 Text(liveText("Ask Gemini about this image", "Vraag Gemini naar dit beeld"))
             }
         }
@@ -98,36 +95,38 @@ internal fun ConversationBar(session: ConversationState, live: LiveSessionContro
             session.notice?.let { Text(it.message()) }
             TextButton(onClick = conversation::dismissNotice) { Text(liveText("Close", "Sluiten")) }
         }
-        return
-    }
-    Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(when {
-                !session.connected -> liveText("Connecting...", "Verbinden...")
-                session.sharing -> liveText("Mic and window shared", "Microfoon en venster gedeeld")
-                else -> liveText("Microphone on", "Microfoon aan")
-            }, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            Button(onClick = live::stopConversation) { Text(liveText("End session", "Sessie stoppen")) }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(enabled = session.connected, onClick = {
-                if (session.sharing) conversation.stopSharing() else conversation.share()
-            }) {
-                Text(if (session.sharing) liveText("Stop sharing", "Delen stoppen")
-                    else liveText("Share active window", "Actief venster delen"))
+    } else {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(when {
+                    !session.connected -> liveText("Connecting...", "Verbinden...")
+                    session.sharing -> liveText("Mic and screen active", "Microfoon en scherm actief")
+                    else -> liveText("Mic only (screen paused)", "Alleen microfoon (scherm gepauzeerd)")
+                }, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                Button(onClick = live::stopConversation) { Text(liveText("End session", "Sessie stoppen")) }
             }
-            if (session.sharing) {
-                for (seconds in listOf(3, 10, 30)) {
-                    TextButton(onClick = { conversation.preview(seconds) }) { Text("-$seconds s") }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(enabled = session.connected, onClick = {
+                    if (session.sharing) conversation.stopSharing() else conversation.share()
+                }) {
+                    Text(if (session.sharing) liveText("Pause screen", "Scherm pauzeren")
+                        else liveText("Share screen", "Scherm delen"))
+                }
+                if (session.sharing) {
+                    for (seconds in listOf(3, 10, 30)) {
+                        key(seconds) {
+                            TextButton(onClick = { conversation.preview(seconds) }) { Text("-$seconds s") }
+                        }
+                    }
                 }
             }
+            Text(when {
+                session.missed -> liveText("No image for that moment.", "Geen beeld van dat moment.")
+                session.notice != null -> session.notice.message()
+                session.sharing -> liveText("Gemini sees your active screen. Use the time buttons to look back.", "Gemini ziet je actieve scherm. Gebruik de tijdknoppen om terug te kijken.")
+                else -> liveText("Screen sharing is paused. Click Share screen to resume.", "Scherm delen is gepauzeerd. Klik op Scherm delen om te hervatten.")
+            }, style = MaterialTheme.typography.bodySmall, modifier = Modifier.verticalScroll(rememberScrollState()))
         }
-        Text(when {
-            session.missed -> liveText("No image for that moment.", "Geen beeld van dat moment.")
-            session.notice != null -> session.notice.message()
-            session.sharing -> liveText("Review recent images locally with the time buttons.", "Bekijk recente beelden lokaal met de tijdknoppen.")
-            else -> liveText("Choose a window first. Google and the screen planner can see its contents.", "Kies eerst een venster. Google en de schermplanner kunnen de inhoud zien.")
-        }, style = MaterialTheme.typography.bodySmall, modifier = Modifier.verticalScroll(rememberScrollState()))
     }
 }
 

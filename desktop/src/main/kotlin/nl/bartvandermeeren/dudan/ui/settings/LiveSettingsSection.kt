@@ -28,7 +28,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,18 +46,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import nl.bartvandermeeren.dudan.desktop.live.LiveCostLedger
-import nl.bartvandermeeren.dudan.desktop.live.LiveService
-import nl.bartvandermeeren.dudan.desktop.liveText
 import nl.bartvandermeeren.dudan.desktop.live.BudgetAlertLevel
 import nl.bartvandermeeren.dudan.desktop.live.CursorSpeed
 import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
 import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
 import nl.bartvandermeeren.dudan.desktop.live.LivePhase
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
+import nl.bartvandermeeren.dudan.desktop.live.LiveService
 import nl.bartvandermeeren.dudan.desktop.live.SttProvider
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
@@ -294,6 +289,22 @@ fun LiveSettingsSection(vm: MainViewModel) {
                 )
             }
         }
+        if (live.openAiApiKey.isNotBlank()) {
+            Toggle(
+                stringResource(Res.string.desktop_live_use_api_planner),
+                stringResource(Res.string.desktop_live_use_api_planner_detail),
+                live.meteredPlanner,
+            ) { on ->
+                vm.update {
+                    setLivePrefs {
+                        it.copy(
+                            usePaidApiForPlanner = on,
+                            billing = if (on) it.billing else it.billing.without(LiveService.Planner),
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // Card 3: API keys (Decisions API and voice transcription)
@@ -402,9 +413,15 @@ fun LiveSettingsSection(vm: MainViewModel) {
                 onSelect = { spd -> vm.update { setLivePrefs { it.copy(cursorSpeed = spd) } } },
             )
         }
-    }
 
-    LiveBillingSettings(vm, live, keysDirty, liveState.phase)
+        Toggle(
+            stringResource(Res.string.desktop_live_confirm_risky),
+            stringResource(Res.string.desktop_live_confirm_risky_detail),
+            live.confirmIrreversible,
+        ) { on ->
+            vm.update { setLivePrefs { it.copy(confirmIrreversible = on) } }
+        }
+    }
 
     // Card 5: Collapsible providers and models
     Section {
@@ -692,111 +709,8 @@ private fun HotkeyPresetRow(selected: String, onSelect: (String) -> Unit) {
     }
 }
 
-private fun Long.usd() = java.math.BigDecimal.valueOf(this, 6).stripTrailingZeros().toPlainString()
-
 internal fun String.usdMicros(): Long? {
     val value = trim().replace(',', '.')
     if (!Regex("[0-9]{1,13}([.][0-9]{1,6})?").matches(value)) return null
     return runCatching { value.toBigDecimal().movePointRight(6).longValueExact() }.getOrNull()?.takeIf { it > 0 }
-}
-
-@Composable
-private fun LiveBillingSettings(vm: MainViewModel, live: LivePrefs, keysDirty: Boolean, phase: LivePhase) {
-    val ledger = remember { LiveCostLedger() }
-    val policy = live.billing
-    val current = ledger.month == policy.month
-    var selected by remember { mutableStateOf<LiveService?>(null) }
-    var used by remember(policy) { mutableStateOf<Long?>(null) }
-    var failed by remember(policy) { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(policy, phase) {
-        if (policy.ledgerId.isNotBlank()) {
-            used = withContext(Dispatchers.IO) { runCatching { ledger.usedMicros(policy) }.getOrNull() }
-            failed = used == null
-        }
-    }
-
-    Section(title = stringResource(Res.string.desktop_live_billing)) {
-        val planner = if (live.meteredPlanner && (!current || failed || !live.hasPlannerCredentials)) {
-            stringResource(Res.string.desktop_live_planner_blocked)
-        } else if (live.meteredPlanner) {
-            stringResource(Res.string.desktop_live_api_planner, LiveService.Planner.account(live).orEmpty().take(8))
-        } else {
-            stringResource(Res.string.desktop_live_plan_only)
-        }
-        Text(planner, style = MaterialTheme.typography.titleSmall, color = Palette.TextPrimary)
-        Text(stringResource(Res.string.desktop_live_billing_detail), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
-        if (current && used != null) {
-            Text(stringResource(Res.string.desktop_live_used, used!!.usd(), policy.monthlyMicros.usd(), ledger.month),
-                style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary)
-        }
-        if (failed) Notice(stringResource(Res.string.desktop_live_cost_error), Palette.Danger, error = true)
-        if (keysDirty) Text(stringResource(Res.string.desktop_live_save_first), color = Palette.SparkAmber)
-        val services = listOf(
-            LiveService.Planner to "${live.plannerModel} / ${live.plannerServiceTier}",
-            LiveService.Luna to live.decisionModel,
-            LiveService.OpenAiSpeech to "gpt-4o-mini-transcribe / whisper-1",
-            LiveService.MistralSpeech to "voxtral-mini-latest",
-            LiveService.JevClef to "Jev / Clef",
-            LiveService.Gemini to live.geminiModel,
-        )
-        services.forEach { (service, label) ->
-            val purpose = when (service) {
-                LiveService.Gemini -> liveText("Gemini conversations", "Gesprekken met Gemini")
-                LiveService.Planner -> liveText("Screen actions", "Schermacties")
-                LiveService.Luna, LiveService.JevClef -> liveText("Interpret commands", "Opdrachten begrijpen")
-                LiveService.OpenAiSpeech, LiveService.MistralSpeech -> liveText("Transcribe speech", "Spraak omzetten in tekst")
-            }
-            val identity = remember(service, live) { service.identity(live) }
-            val grant = policy.grants[service]
-            if (identity == null && grant == null) return@forEach
-            val approved = current && !failed && grant != null && grant.identity == identity
-            val host = when (service) {
-                LiveService.Planner, LiveService.OpenAiSpeech, LiveService.Luna -> live.plannerBaseUrl
-                LiveService.JevClef -> live.decisionEndpoint
-                else -> ""
-            }.let { runCatching { java.net.URI(it).host }.getOrNull() }
-            val status = stringResource(if (approved) Res.string.desktop_live_approved else Res.string.desktop_live_blocked)
-            TextButton(onClick = { selected = if (selected == service) null else service }) {
-                Text("$purpose ($label) · $status", color = LocalAccent.current.soft)
-            }
-            if (selected != service) return@forEach
-            if (grant != null) {
-                TextButton(onClick = {
-                    vm.update { setLivePrefs { it.copy(billing = it.billing.without(service)) } }
-                }) {
-                    Text(stringResource(if (service == LiveService.Planner) Res.string.desktop_live_use_plan else Res.string.desktop_live_revoke))
-                }
-            }
-            if (identity == null || keysDirty) return@forEach
-            var monthly by remember(policy, service) { mutableStateOf(policy.monthlyMicros.takeIf { current }?.usd().orEmpty()) }
-            var funds by remember(policy, service) { mutableStateOf(policy.providerLimits[service.provider]?.takeIf { current }?.usd().orEmpty()) }
-            var price by remember(policy, identity) { mutableStateOf(grant?.takeIf { approved }?.ceilingMicros?.usd().orEmpty()) }
-            val cap = monthly.usdMicros()
-            val balance = funds.usdMicros()
-            val maximum = price.usdMicros()
-            Text(stringResource(Res.string.desktop_live_confirm_account, host ?: service.provider, service.account(live).orEmpty().take(8)),
-                style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
-            FormField(monthly, { monthly = it }, stringResource(Res.string.desktop_live_monthly), keyboard = KeyboardType.Decimal)
-            FormField(funds, { funds = it }, stringResource(Res.string.desktop_live_funds, service.provider), keyboard = KeyboardType.Decimal)
-            FormField(price, { price = it }, stringResource(if (service == LiveService.Gemini) Res.string.desktop_live_connection_price else Res.string.desktop_live_price), keyboard = KeyboardType.Decimal)
-            Text(stringResource(Res.string.desktop_live_verify_detail), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
-            TextButton(
-                enabled = cap != null && balance != null && maximum != null && maximum <= minOf(cap, balance),
-                onClick = {
-                    scope.launch {
-                        val updated = withContext(Dispatchers.IO) {
-                            runCatching { ledger.approve(live, service, cap!!, balance!!, maximum!!) }.getOrNull()
-                        }
-                        if (updated == null) failed = true else {
-                            vm.update { setLivePrefs { if (it == live) it.copy(billing = updated) else it } }
-                            selected = null
-                        }
-                    }
-                },
-            ) {
-                Text(stringResource(if (service == LiveService.Planner) Res.string.desktop_live_approve_planner else Res.string.desktop_live_approve))
-            }
-        }
-    }
 }

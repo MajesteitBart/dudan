@@ -10,7 +10,7 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
@@ -19,12 +19,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetForegroundWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    SetForegroundWindow, ShowWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_RESTORE,
 };
 
-use crate::capture::{enumerate_monitors, monitor_for_rect, PointerProof, Ticket};
-use crate::privacy::{self, Foreground};
+use crate::capture::{enumerate_monitors, monitor_for_rect, Ticket};
+use crate::privacy;
 use crate::protocol::{MonitorInfo, WindowInfo};
 
 /// Magic `dwExtraInfo` tag stamped on every event Dudan injects so our low-level hooks
@@ -130,7 +130,6 @@ pub struct InputGuard {
     pub hooks_ready: AtomicBool,
     dispatch: Mutex<()>,
     injecting: AtomicU64,
-    target: AtomicU64,
     revoked: AtomicU64,
     stop_btn_x: AtomicI32,
     stop_btn_y: AtomicI32,
@@ -147,7 +146,6 @@ impl InputGuard {
             hooks_ready: AtomicBool::new(false),
             dispatch: Mutex::new(()),
             injecting: AtomicU64::new(0),
-            target: AtomicU64::new(0),
             revoked: AtomicU64::new(0),
             stop_btn_x: AtomicI32::new(0),
             stop_btn_y: AtomicI32::new(0),
@@ -226,12 +224,9 @@ impl InputGuard {
     }
 
     // Hook callbacks must never wait for the worker inside SendInput.
-    pub fn injection_live(&self, hwnd: u64) -> bool {
-        self.target.load(Ordering::Acquire) == hwnd
-            && hwnd != 0
-            && self
-                .check_action_allowed(Some(self.injecting.load(Ordering::Acquire)))
-                .is_ok()
+    pub fn injection_live(&self) -> bool {
+        self.check_action_allowed(Some(self.injecting.load(Ordering::Acquire)))
+            .is_ok()
     }
 
     pub fn set_stop_button(&self, x: i32, y: i32, r: i32) {
@@ -367,7 +362,6 @@ fn to_abs_virtual(x: i32, y: i32) -> (i32, i32) {
 pub struct Action<'a> {
     pub guard: &'a InputGuard,
     pub ticket: &'a Ticket,
-    pub pointer: Option<PointerProof>,
 }
 impl std::ops::Deref for Action<'_> {
     type Target = InputGuard;
@@ -377,35 +371,25 @@ impl std::ops::Deref for Action<'_> {
 }
 
 impl Action<'_> {
-    fn check(&self, point: Option<(i32, i32)>, at_cursor: bool) -> Result<(), String> {
+    fn check(&self) -> Result<(), String> {
         self.check_action_allowed(Some(self.ticket.gen))?;
-        let fg = &self.ticket.fg;
-        if !self.ticket.fresh() || Foreground::read(Some(fg.index), false)? != *fg {
-            return Err("foreground changed".into());
+        if !self.ticket.fresh() {
+            return Err("stale frame".into());
         }
-        if let Some((x, y)) = point {
-            if !fg.hit(x, y) || (at_cursor && checked_cursor()? != (x, y)) {
-                return Err("target obscured or outside foreground".into());
-            }
+        if !privacy::unlocked() {
+            return Err(privacy::BLOCKED.into());
         }
         Ok(())
     }
 
     fn commit<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         self.with_ownership(self.ticket.gen, || {
-            if !self.ticket.fresh()
-                || unsafe { GetForegroundWindow().0 as u64 } != self.ticket.fg.hwnd
-            {
+            if !self.ticket.fresh() {
                 return Err("stale frame".into());
             }
-            // A modifier held before arming can change what a click or typed key does.
-            if [0x10, 0x11, 0x12, 0x5b, 0x5c]
-                .iter()
-                .any(|key| unsafe { GetAsyncKeyState(*key) < 0 })
-            {
-                return Err("physical modifier held".into());
+            if !privacy::unlocked() {
+                return Err(privacy::BLOCKED.into());
             }
-            self.target.store(self.ticket.fg.hwnd, Ordering::Release);
             self.injecting.store(self.ticket.gen, Ordering::Release);
             let result = self
                 .check_action_allowed(Some(self.ticket.gen))
@@ -418,23 +402,13 @@ impl Action<'_> {
     fn send(
         &self,
         inputs: &[INPUT],
-        point: Option<(i32, i32)>,
-        at_cursor: bool,
+        _point: Option<(i32, i32)>,
+        _at_cursor: bool,
     ) -> Result<(), String> {
         if inputs.is_empty() {
             return Ok(());
         }
-        self.check_action_allowed(Some(self.ticket.gen))?;
-        // Motion can expose a new control under a stationary pointer.
-        // Recheck the rendered pixels before the approved gesture or scroll.
-        if at_cursor {
-            if let Some(proof) = &self.pointer {
-                proof.check(self.ticket, point.ok_or("missing pointer target")?)?;
-            } else {
-                self.ticket.recheck(None)?;
-            }
-        }
-        self.check(point, at_cursor)?;
+        self.check()?;
         self.commit(|| deliver(inputs, raw_send))
     }
 }
@@ -528,17 +502,10 @@ pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Re
     if guard.is_aborted() {
         return Err("aborted".to_string());
     }
-    if !guard.ticket.fg.hit(x, y) {
-        return Err("invalid pointer target".into());
-    }
     let (sx, sy) = checked_cursor()?;
     guard.record_trail(sx, sy);
     let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
-    let (steps, delay_ms) = if guard.ticket.fg.contains(sx, sy) {
-        speed.steps_and_delay(dist)
-    } else {
-        (1, 0)
-    };
+    let (steps, delay_ms) = speed.steps_and_delay(dist);
     for i in 1..=steps {
         if guard.is_aborted() {
             return Err("aborted".to_string());
@@ -695,9 +662,6 @@ pub fn drag(
     guard: &Action<'_>,
 ) -> Result<(), String> {
     validate_button(button)?;
-    if !guard.ticket.fg.hit(x2, y2) {
-        return Err("invalid drag target".into());
-    }
     mouse_down(x1, y1, button, speed, guard)?;
     let drag_speed = if speed == CursorSpeed::Instant {
         CursorSpeed::Fast
@@ -706,7 +670,6 @@ pub fn drag(
     };
     with_release(
         || {
-            let _apartment = privacy::Apartment::enter()?;
             thread::sleep(Duration::from_millis(25));
             move_cursor(x2, y2, drag_speed, guard)
         },
@@ -1018,6 +981,18 @@ pub fn window_title(hwnd: HWND) -> String {
     }
 }
 
+pub fn active_window_info() -> (u64, String, String) {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return (0, String::new(), String::new());
+    }
+    (
+        hwnd.0 as usize as u64,
+        window_title(hwnd),
+        process_name_for_hwnd(hwnd),
+    )
+}
+
 pub fn active_window_monitor(monitors: &[MonitorInfo]) -> Option<usize> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
@@ -1106,48 +1081,28 @@ pub fn focus_window(query: &str, guard: &Action<'_>) -> Result<WindowInfo, Strin
     if needle.is_empty() {
         return Err("empty window query".into());
     }
-    let mut candidates = list_windows().into_iter().filter(|w| {
-        !w.minimized
-            && w.monitor_index == guard.ticket.fg.index
-            && (w.title.to_lowercase().contains(&needle)
-                || w.process.to_lowercase().contains(&needle))
-    });
-    let mut target = candidates.next().ok_or("no eligible target")?;
-    if candidates.next().is_some() {
-        return Err("ambiguous target".into());
+    let mut matches: Vec<WindowInfo> = list_windows()
+        .into_iter()
+        .filter(|w| {
+            w.title.to_lowercase().contains(&needle) || w.process.to_lowercase().contains(&needle)
+        })
+        .collect();
+    if matches.is_empty() {
+        return Err(format!("no window matching \"{query}\""));
     }
+    matches.sort_by_key(|w| (w.minimized, !w.focused));
+    let mut target = matches.remove(0);
     let hwnd = HWND(target.hwnd as _);
-    if !privacy::safe_focus_target(hwnd) {
-        return Err(privacy::BLOCKED.into());
-    }
-    guard.check(None, false)?;
-    let mut pid = 0;
-    let mut rect = RECT::default();
-    if unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0
-            || !IsWindowVisible(hwnd).as_bool()
-            || IsIconic(hwnd).as_bool()
-            || GetWindowRect(hwnd, &mut rect).is_err()
-    } || pid != target.pid
-        || (
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-        ) != (target.x, target.y, target.width, target.height)
-        || window_title(hwnd) != target.title
-        || process_name_for_hwnd(hwnd) != target.process
-        || !privacy::shareable(hwnd)
-    {
-        return Err("target changed".into());
-    }
+    guard.check()?;
     guard.commit(|| unsafe {
-        if !SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() != hwnd {
-            return Err("focus failed".into());
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+        let _ = SetForegroundWindow(hwnd);
         Ok(())
     })?;
     target.focused = true;
+    target.minimized = false;
     Ok(target)
 }
 

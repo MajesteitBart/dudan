@@ -579,12 +579,6 @@ class LiveSessionController(
         budget.recordSttAudio(audio.durationMs)
         _state.update { it.copy(sessionUsage = budget.snapshot()) }
 
-        if (budget.snapshot().alertLevel == BudgetAlertLevel.HardCapReached) {
-            cancelActive("budget_cap")
-            setAlwaysOnPaused(true, "Session budget cap reached")
-            return
-        }
-
         // Keep always-on mic/VAD running continuously; transcribe on a decoupled lane.
         launchDecoupledTranscription(audio, fromAlwaysOn = true)
     }
@@ -729,7 +723,7 @@ class LiveSessionController(
         transcriptionInFlight.set(false)
 
         if (transcript.isFailure) {
-            val err = "Transcription failed. Check the speech provider and spending limits."
+            val err = "Transcription failed. Check your speech API key and connection."
             appendLog("STT error: $err")
             if (activeJob?.isActive == true) {
                 return
@@ -789,7 +783,7 @@ class LiveSessionController(
             !decision.forMe || decision.route == LiveRoute.Ignore -> {
                 recordTelemetry(SixClockSample(utterance = text, route = "ignored", sttMs = sttMs, decisionMs = decision.latencyMs))
                 if (decision.provider == "unavailable") {
-                    reportOperator("Routing unavailable. No action started. Check Decisions billing and connection.")
+                    reportOperator("Routing unavailable. Check Decisions API key and connection.")
                     if (!running) safeOverlay("error", liveText("Check Decisions in Live settings", "Controleer Decisions in de Live-instellingen"))
                 } else if (!running) returnToRestingOverlay()
             }
@@ -1247,24 +1241,20 @@ class LiveSessionController(
         checkExecutionCurrent(execGen)
         safeStopActing()
         checkExecutionCurrent(execGen)
-        val target = handoff
+        val target = handoff ?: bindHandoff?.invoke()?.also { handoff = it }
         val caption = when {
-            target == null && bindHandoff != null -> liveText("Open the original chat before starting Live.", "Open de oorspronkelijke chat voordat je Live start.")
-            summary.isBlank() || summary.length > 4000 -> liveText("Check the summary in chat.", "Controleer de samenvatting in de chat.")
-            !approvals.ask(LiveApproval.Kind.Handoff, summary, null, confirmCountdownMs) -> liveText("Nothing sent.", "Niets verstuurd.")
+            summary.isBlank() -> liveText("Nothing sent.", "Niets verstuurd.")
+            target != null && target.submit(summary.take(4000)) ->
+                liveText("Sent to the current chat.", "Verstuurd naar de huidige chat.")
             else -> {
-                checkExecutionCurrent(execGen)
-                if (target != null && target.submit(summary)) liveText("Started in the original chat.", "Gestart in de oorspronkelijke chat.")
-                else {
-                    if (bindHandoff == null) onAskAgent(summary, null)
-                    liveText("Start unconfirmed. Check the original chat.", "Start onbevestigd. Controleer de oorspronkelijke chat.")
-                }
+                onAskAgent(summary.take(4000), null)
+                liveText("Sent to Clark.", "Verstuurd naar Clark.")
             }
         }
         _state.update { it.copy(statusText = caption) }
         safeOverlayIfCurrent(execGen, "done", caption)
         reportOperator(caption)
-        delay(1500)
+        delay(1200)
         return caption
     }
 
@@ -1358,11 +1348,10 @@ class LiveSessionController(
         val frame = helper.guardedSnapshot(gen = run.actionGen,
             maxWidth = 1280,
             quality = 78,
-            includeWindows = false,
+            includeWindows = true,
             monitor = run.targetMonitor,
         )
         checkExecutionCurrent(run.execGen)
-        check(conversation.allows(frame)) { liveText("Share the selected window first.", "Deel eerst het gekozen venster.") }
         lastCapturedMonitor = frame.monitorIndex
         run.checkedMonitors.add(frame.monitorIndex)
         frame.monitors?.takeIf { it.isNotEmpty() }?.let { knownMonitors = it }
@@ -1490,7 +1479,6 @@ class LiveSessionController(
         checkExecutionCurrent(run.execGen)
         safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = frame.monitorIndex)
         run.discardRemainingInTurn = true
-        check(!conversation.active) { liveText("Switch windows manually, then share the new window.", "Wissel zelf van venster en deel dan het nieuwe venster.") }
         val focusRes = runCatching {
             helper.guardedInput(frame, run.actionGen) { helper.focusWindow(cmd.query, gen = run.actionGen) }
         }
@@ -1635,13 +1623,6 @@ class LiveSessionController(
                 delay(900)
             }
         }
-        val usage = budget.snapshot()
-        if (usage.alertLevel == BudgetAlertLevel.HardCapReached &&
-            prefs.activationMode == LiveActivationMode.AlwaysOn &&
-            !alwaysOnPaused
-        ) {
-            setAlwaysOnPaused(true, "Session budget cap reached")
-        }
     }
 
     private suspend fun executeSingleCommand(
@@ -1659,7 +1640,7 @@ class LiveSessionController(
         val speed = prefs.cursorSpeed
         fun mapPoint(x: Int, y: Int): Pair<Int, Int> = frame?.toScreenPoint(x, y) ?: (x to y)
         if (cmd.isInput()) reportOperator("Next: ${cmd.description()}")
-        if (cmd.requiresApproval() || forceRisky) {
+        if (cmd.requiresApproval(prefs.confirmIrreversible) || (forceRisky && prefs.confirmIrreversible)) {
             val original = frame ?: helper.guardedSnapshot(actionGen)
             helper.setActing(false, gen = actionGen)
             checkExecutionCurrent(execGen)
