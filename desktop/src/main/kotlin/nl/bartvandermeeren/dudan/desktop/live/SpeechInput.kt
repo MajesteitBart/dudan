@@ -370,7 +370,11 @@ class SpeechTranscriber(http: OkHttpClient) {
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    suspend fun transcribe(wavBytes: ByteArray, prefs: LivePrefs): TranscriptResult = withContext(Dispatchers.IO) {
+    suspend fun transcribe(
+        wavBytes: ByteArray,
+        prefs: LivePrefs,
+        assistantName: String = "",
+    ): TranscriptResult = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
         val key = prefs.effectiveSttKey.trim()
         require(key.isNotBlank()) {
@@ -399,6 +403,7 @@ class SpeechTranscriber(http: OkHttpClient) {
                     wavBytes = wavBytes,
                     forcedLanguage = null,
                     includeBias = true,
+                    assistantName = assistantName,
                 )
                 val needsRetry = containsUnsupportedScript(first.text) ||
                     (first.detectedLanguage != null && !isAllowedLanguage(first.detectedLanguage))
@@ -412,6 +417,7 @@ class SpeechTranscriber(http: OkHttpClient) {
                             wavBytes = wavBytes,
                             forcedLanguage = "nl",
                             includeBias = true,
+                            assistantName = assistantName,
                         ).text
                     }.getOrDefault("")
                     if (containsUnsupportedScript(retried)) "" else retried
@@ -439,6 +445,7 @@ class SpeechTranscriber(http: OkHttpClient) {
         wavBytes: ByteArray,
         forcedLanguage: String?,
         includeBias: Boolean,
+        assistantName: String,
     ): RawTranscript {
         val builder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
@@ -457,18 +464,18 @@ class SpeechTranscriber(http: OkHttpClient) {
         when {
             provider == SttProvider.Mistral -> {
                 if (includeBias) {
-                    for (term in MISTRAL_NL_EN_BIAS) {
+                    for (term in mistralBias(assistantName)) {
                         builder.addFormDataPart("context_bias", term)
                     }
                 }
             }
             model == "whisper-1" -> {
                 builder.addFormDataPart("response_format", "verbose_json")
-                builder.addFormDataPart("prompt", WHISPER_NL_EN_VOCAB)
+                builder.addFormDataPart("prompt", whisperVocab(assistantName))
             }
             else -> {
                 builder.addFormDataPart("response_format", "json")
-                builder.addFormDataPart("prompt", BILINGUAL_NL_EN_PROMPT)
+                builder.addFormDataPart("prompt", bilingualPrompt(assistantName))
             }
         }
 
@@ -488,6 +495,7 @@ class SpeechTranscriber(http: OkHttpClient) {
                     wavBytes = wavBytes,
                     forcedLanguage = forcedLanguage,
                     includeBias = false,
+                    assistantName = assistantName,
                 )
             }
             if (!resp.isSuccessful) error("STT HTTP ${resp.code}: ${resp.body?.string().orEmpty().take(200)}")
@@ -500,23 +508,44 @@ class SpeechTranscriber(http: OkHttpClient) {
     }
 
     companion object {
-        internal const val BILINGUAL_NL_EN_PROMPT =
-            "The speaker only speaks Dutch (Nederlands) or English, often mixing both in short Windows desktop commands " +
-                "(for example Dudan, Clark, Todoist, Linear, Moneybird, Chrome, Slack). " +
+        private val BIAS_SANITIZE = Regex("""[^\p{L}\p{N} ._-]""")
+        private val MULTI_SPACE = Regex("""\s+""")
+
+        private fun sanitizeAssistantName(raw: String): String =
+            raw.trim().replace(BIAS_SANITIZE, "").replace(MULTI_SPACE, " ").take(32).trim()
+
+        internal fun bilingualPrompt(assistantName: String = ""): String {
+            val name = sanitizeAssistantName(assistantName)
+            val extra = if (name.isNotEmpty() && !name.equals("Dudan", ignoreCase = true)) ", $name" else ""
+            return "The speaker only speaks Dutch (Nederlands) or English, often mixing both in short Windows desktop commands " +
+                "(for example Dudan$extra, Chrome, Slack, Outlook, Calendar, Notes). " +
                 "Transcribe strictly in Dutch or English only, keeping whichever language is spoken without translating. " +
                 "Never output German, French, Spanish, Welsh, or any other language or non-Latin script."
+        }
 
-        internal const val WHISPER_NL_EN_VOCAB =
-            "Dudan, Clark, Todoist, Linear, Moneybird. Scroll naar beneden, klik op verstuur, open settings, vraag Clark."
+        internal fun whisperVocab(assistantName: String = ""): String {
+            val name = sanitizeAssistantName(assistantName)
+            val extra = if (name.isNotEmpty() && !name.equals("Dudan", ignoreCase = true)) ", $name" else ""
+            val askTarget = name.ifEmpty { "assistent" }
+            return "Dudan$extra, Chrome, Slack, Calendar, Notes. Scroll naar beneden, klik op verstuur, open settings, vraag $askTarget."
+        }
+
+        internal fun mistralBias(assistantName: String = ""): List<String> {
+            val name = sanitizeAssistantName(assistantName)
+            return buildList {
+                add("Dudan")
+                if (name.isNotEmpty() && !name.equals("Dudan", ignoreCase = true) && !name.contains(' ')) {
+                    add(name)
+                }
+                addAll(MISTRAL_NL_EN_BIAS)
+            }
+        }
 
         internal val MISTRAL_NL_EN_BIAS = listOf(
-            "Dudan",
-            "Clark",
             "Nederlands",
             "English",
-            "Todoist",
-            "Linear",
-            "Moneybird",
+            "Chrome",
+            "Slack",
             "klik",
             "scroll",
             "open",

@@ -22,7 +22,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 enum class LiveRoute {
     ScreenAction,
-    ClarkAgent,
+    ChatAgent,
     Ignore,
 }
 
@@ -38,13 +38,14 @@ data class DecisionInput(
     val recentActions: List<String> = emptyList(),
     val acting: Boolean = false,
     val alwaysOn: Boolean = false,
+    val assistantName: String = "",
 )
 
 data class DecisionOutput(
     val forMe: Boolean,
     val route: LiveRoute,
     val risk: ActionRisk,
-    val attachScreenForClark: Boolean = false,
+    val attachScreenForAgent: Boolean = false,
     val latencyMs: Long = 0,
     val provider: String = "local",
 )
@@ -99,13 +100,21 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
         val risky = CommandDslParser.isRiskyLabel(lower)
         val mentionsScreen = SCREEN_REF_HINTS.any { lower.contains(it) }
 
-        // Explicit Clark handoff triggers ("ask clark ...", "clark, ...", "vraag clark ...").
-        if (CLARK_EXPLICIT.any { lower.startsWith(it) }) {
+        // Explicit assistant handoff triggers ("ask <assistant> ...", "vraag assistent ...", "not for me").
+        val assistant = input.assistantName.trim().lowercase()
+        val explicitAgent = AGENT_EXPLICIT.any { startsWithWord(lower, it) } ||
+            (assistant.isNotEmpty() && (
+                startsWithWord(lower, "ask $assistant") ||
+                    startsWithWord(lower, "hey $assistant") ||
+                    startsWithWord(lower, "vraag $assistant") ||
+                    startsWithWord(lower, assistant)
+                ))
+        if (explicitAgent) {
             return DecisionOutput(
                 forMe = true,
-                route = LiveRoute.ClarkAgent,
+                route = LiveRoute.ChatAgent,
                 risk = if (risky) ActionRisk.Irreversible else ActionRisk.Safe,
-                attachScreenForClark = mentionsScreen,
+                attachScreenForAgent = mentionsScreen,
                 latencyMs = elapsedMs(started),
                 provider = "local",
             )
@@ -113,10 +122,10 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
 
         // Direct on-screen imperative action verbs stay in the fast live loop.
         val looksLikeScreenAction = SCREEN_ACTION_HINTS.any { lower.contains(it) }
-        val looksLikeClarkKnowledge = !looksLikeScreenAction && CLARK_KNOWLEDGE_HINTS.any { lower.contains(it) }
+        val looksLikeAgentKnowledge = !looksLikeScreenAction && AGENT_KNOWLEDGE_HINTS.any { lower.contains(it) }
 
-        // In always-on mode, ambient side conversations that do not match an action or Clark hint must be ignored.
-        if (input.alwaysOn && !looksLikeScreenAction && !looksLikeClarkKnowledge) {
+        // In always-on mode, ambient side conversations that do not match an action or assistant hint must be ignored.
+        if (input.alwaysOn && !looksLikeScreenAction && !looksLikeAgentKnowledge) {
             return DecisionOutput(
                 forMe = false,
                 route = LiveRoute.Ignore,
@@ -126,20 +135,21 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             )
         }
 
-        val route = if (looksLikeClarkKnowledge) LiveRoute.ClarkAgent else LiveRoute.ScreenAction
+        val route = if (looksLikeAgentKnowledge) LiveRoute.ChatAgent else LiveRoute.ScreenAction
         return DecisionOutput(
             forMe = true,
             route = route,
             risk = if (risky) ActionRisk.Irreversible else ActionRisk.Safe,
-            attachScreenForClark = route == LiveRoute.ClarkAgent && mentionsScreen,
+            attachScreenForAgent = route == LiveRoute.ChatAgent && mentionsScreen,
             latencyMs = elapsedMs(started),
             provider = "local",
         )
     }
 
     companion object {
-        private val CLARK_EXPLICIT = listOf(
-            "ask clark", "clark ", "clark,", "hey clark", "vraag clark", "not for me",
+        private val AGENT_EXPLICIT = listOf(
+            "ask assistant", "ask the assistant", "ask agent", "ask the agent",
+            "hey assistant", "vraag assistent", "vraag de assistent", "not for me",
         )
         private val SCREEN_ACTION_HINTS = listOf(
             "click", "tap", "press", "type", "scroll", "drag", "open ", "close ", "switch to",
@@ -151,13 +161,18 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             "hoofdscherm", "wrong screen", "wrong monitor", "other screen", "other monitor",
             "another screen", "left screen", "right screen", "left monitor", "right monitor",
         )
-        private val CLARK_KNOWLEDGE_HINTS = listOf(
+        private val AGENT_KNOWLEDGE_HINTS = listOf(
             "what's on my calendar", "whats on my calendar", "my calendar", "mijn agenda",
             "check my email", "my inbox", "summarize", "samenvat", "explain", "leg uit",
             "write an email", "draft a", "remind me", "herinner mij", "create a task",
-            "todoist", "linear", "moneybird", "research ", "onderzoek ", "who is ", "what is ",
-            "wat is ", "wie is ", "why does ", "waarom ", "how do i ", "hoe werkt ",
+            "my tasks", "mijn taken", "my invoices", "mijn facturen", "research ", "onderzoek ",
+            "who is ", "what is ", "wat is ", "wie is ", "why does ", "waarom ", "how do i ", "hoe werkt ",
         )
+        private fun startsWithWord(text: String, prefix: String): Boolean {
+            if (!text.startsWith(prefix)) return false
+            if (text.length == prefix.length) return true
+            return !text[prefix.length].isLetterOrDigit()
+        }
         private val SCREEN_REF_HINTS = listOf(
             "this", "here", "screen", "chart", "page", "window", "error", "email", "message",
             "dit", "deze", "hier", "scherm", "grafiek", "pagina", "venster", "foutmelding",
@@ -172,7 +187,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
 
 /**
  * Calls OpenAI's Decisions API (`POST /v1/decisions` with `gpt-6-luna`) to evaluate
- * `route` (screen_action vs clark_agent) and `risk` (safe vs irreversible) in a single batched call.
+ * `route` (screen_action vs chat_agent) and `risk` (safe vs irreversible) in a single batched call.
  * Automatically falls back to [LocalHeuristicDecisionBackend] if the endpoint is unreachable or unavailable.
  */
 class OpenAiDecisionsBackend(
@@ -201,6 +216,9 @@ class OpenAiDecisionsBackend(
                 if (input.recentActions.isNotEmpty()) {
                     append("\nRecent actions: ").append(input.recentActions.takeLast(4).joinToString("; "))
                 }
+                if (input.assistantName.isNotBlank()) {
+                    append("\nAssistant name: ").append(input.assistantName.trim().take(32))
+                }
                 if (input.alwaysOn) {
                     append("\nMode: always_on (hands-free ambient mic; return ignore for casual speech, side conversations, or non-commands)")
                 }
@@ -211,15 +229,15 @@ class OpenAiDecisionsBackend(
                     put("type", "choice")
                     put("options", buildJsonArray {
                         add(JsonPrimitive("screen_action"))
-                        add(JsonPrimitive("clark_agent"))
+                        add(JsonPrimitive("chat_agent"))
                         add(JsonPrimitive("ignore"))
                     })
                     put(
                         "description",
                         if (input.alwaysOn) {
-                            "screen_action if the user is giving a desktop command; clark_agent if asking Clark a direct question/research/tool request; ignore if casual ambient speech, side conversation, incomplete chatter, or background noise."
+                            "screen_action if the user is giving a desktop command; chat_agent if asking the chat assistant a direct question/research/tool request; ignore if casual ambient speech, side conversation, incomplete chatter, or background noise."
                         } else {
-                            "screen_action if the user wants to click, type, navigate, or manipulate the current Windows desktop; clark_agent if asking a general question, research, calendar/email/tool query, or long writing task; ignore if accidental noise."
+                            "screen_action if the user wants to click, type, navigate, or manipulate the current Windows desktop; chat_agent if asking a general question, research, calendar/email/tool query, or long writing task; ignore if accidental noise."
                         },
                     )
                 })
@@ -231,7 +249,7 @@ class OpenAiDecisionsBackend(
                 add(buildJsonObject {
                     put("name", "needs_screen_context")
                     put("type", "boolean")
-                    put("description", "True if clark_agent needs a screenshot of the current window to answer.")
+                    put("description", "True if chat_agent needs a screenshot of the current window to answer.")
                 })
             })
         }
@@ -257,7 +275,7 @@ class OpenAiDecisionsBackend(
 
 /**
  * Pluggable backend for TypeSafe Jev or Cloudflare Workers AI Clef-Omni HTTP endpoints.
- * Expects JSON response with `route` ("screen_action"|"clark_agent"|"ignore"), `irreversible` (bool),
+ * Expects JSON response with `route` ("screen_action"|"chat_agent"|"ignore"), `irreversible` (bool),
  * and optional `needs_screen_context` (bool), or a `decisions` / `results` map/array.
  */
 class JevClefDecisionBackend(
@@ -319,7 +337,7 @@ internal fun parseDecisionResponse(root: JsonElement, latencyMs: Long, provider:
 
     val routeRaw = extractString(map["route"])?.lowercase() ?: "screen_action"
     val route = when (routeRaw) {
-        "clark", "clark_agent", "agent", "not_for_me" -> LiveRoute.ClarkAgent
+        "chat_agent", "assistant", "assistant_agent", "agent", "not_for_me" -> LiveRoute.ChatAgent
         "ignore", "noise", "none" -> LiveRoute.Ignore
         else -> LiveRoute.ScreenAction
     }
@@ -331,7 +349,7 @@ internal fun parseDecisionResponse(root: JsonElement, latencyMs: Long, provider:
         forMe = forMe,
         route = route,
         risk = if (irreversible) ActionRisk.Irreversible else ActionRisk.Safe,
-        attachScreenForClark = needsScreen,
+        attachScreenForAgent = needsScreen,
         latencyMs = latencyMs,
         provider = provider,
     )

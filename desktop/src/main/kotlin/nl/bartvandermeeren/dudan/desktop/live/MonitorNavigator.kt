@@ -355,7 +355,7 @@ object MonitorNavigator {
             }
         }
 
-        // Title-specific bonus disambiguates two windows of the same app (e.g. "T3 Code - Dudan" vs "T3 Code - Booper").
+        // Title-specific bonus disambiguates two windows of the same app (e.g. "Editor - App" vs "Editor - Docs").
         if (score >= 10 && normTitle.isNotEmpty()) {
             val utteranceTokens = normUtterance.split(' ')
                 .filter { it.length >= 4 && it !in GENERIC_UTTERANCE_STOPWORDS }

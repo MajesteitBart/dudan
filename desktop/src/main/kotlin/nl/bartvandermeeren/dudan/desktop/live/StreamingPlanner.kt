@@ -694,7 +694,7 @@ class StreamingPlanner(
             say "<short overlay status>"
             ask "<short question in the user's language>"  (stop clicking and ask the user which screen or window they mean when unsure)
             confirm click <x> <y> "<Send/Delete/Pay label>"   (prefix irreversible clicks/keys with confirm)
-            clark "<request>"            (hand off to Clark if this is a research/email/calendar/deep question, not a UI action)
+            agent "<request>"            (hand off to the chat assistant if this is a research/email/calendar/deep question, not a UI action)
             done "<brief confirmation>"  (emit once the user's goal is visibly complete)
 
             Rules:

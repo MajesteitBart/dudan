@@ -153,7 +153,7 @@ sealed interface LiveCommand {
 
     data class Done(val summary: String) : LiveCommand
 
-    data class AskClark(val prompt: String, val attachScreen: Boolean = false) : LiveCommand
+    data class AskAgent(val prompt: String, val attachScreen: Boolean = false) : LiveCommand
 
     /** Local meta-control commands that do not hit the screen. */
     data object Stop : LiveCommand

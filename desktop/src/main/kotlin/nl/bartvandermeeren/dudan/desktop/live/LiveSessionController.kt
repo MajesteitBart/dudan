@@ -28,7 +28,7 @@ import nl.bartvandermeeren.dudan.ui.components.ImageCodec
  * - Tier 3 streaming Astra 6.3 Low Priority planner with bounded context, periodic compression/resets,
  *   and token/cost guardrails (including Gemini Live sliding-window rules)
  * - Local safety: Esc×2 instant kill, mouse/keyboard takeover, 3-second irreversible countdown
- * - Clean "Not for me" escalation to Clark inside Dudan's ChatEngine
+ * - Clean "Not for me" escalation to the chat assistant inside Dudan's ChatEngine
  */
 class LiveSessionController(
     private val scope: CoroutineScope,
@@ -40,8 +40,9 @@ class LiveSessionController(
     private val alwaysOn: AlwaysOnListener = AlwaysOnListener(),
     val budget: LiveTokenBudget = LiveTokenBudget(),
     private val prefsProvider: () -> LivePrefs,
+    private val assistantNameProvider: () -> String = { "Assistant" },
     private val onUpdateSpeed: (CursorSpeed) -> Unit = {},
-    private val onAskClark: (prompt: String, screen: PreparedImage?) -> Unit = { _, _ -> },
+    private val onAskAgent: (prompt: String, screen: PreparedImage?) -> Unit = { _, _ -> },
     private val confirmCountdownMs: Long = 3_000L,
     private val readDelayMsProvider: (String) -> Long = ::computeReadDelayMs,
 ) {
@@ -711,7 +712,9 @@ class LiveSessionController(
             }
         }
 
-        val transcript = runCatching { transcriber.transcribe(audio.wavBytes, prefsProvider()) }
+        val transcript = runCatching {
+            transcriber.transcribe(audio.wavBytes, prefsProvider(), assistantName = assistantNameProvider())
+        }
         // Discard stale STT results if a newer utterance or cancel already took over.
         if (mySttGen != sttGeneration.get()) return
         transcriptionInFlight.set(false)
@@ -787,6 +790,7 @@ class LiveSessionController(
                         activeProcess = cursor.activeProcess,
                         acting = true,
                         alwaysOn = true,
+                        assistantName = assistantNameProvider(),
                     ),
                     prefs,
                 )
@@ -839,7 +843,7 @@ class LiveSessionController(
         var lastTransport = ""
         var lastReturnedTier: String? = null
         var finished = false
-        var escalatedToClark = false
+        var escalatedToAgent = false
         var finalCaption = "Done"
         var lastMessageText: String? = null
         var askedQuestion: String? = null
@@ -997,6 +1001,7 @@ class LiveSessionController(
                     activeWindow = cursor.activeWindow,
                     activeProcess = cursor.activeProcess,
                     alwaysOn = fromAlwaysOn,
+                    assistantName = assistantNameProvider(),
                 ),
                 prefs,
             )
@@ -1016,8 +1021,8 @@ class LiveSessionController(
             return
         }
 
-        if (decision.route == LiveRoute.ClarkAgent) {
-            runClarkHandoff(effectiveGoal, utterance, cursor, decision, sttMs, turnStarted)
+        if (decision.route == LiveRoute.ChatAgent) {
+            runAgentHandoff(effectiveGoal, utterance, cursor, decision, sttMs, turnStarted)
             return
         }
 
@@ -1260,7 +1265,9 @@ class LiveSessionController(
         }
     }
 
-    private suspend fun runClarkHandoff(
+    private fun handoffCaption(): String = "Sent to ${assistantNameProvider().trim().ifBlank { "Assistant" }}"
+
+    private suspend fun runAgentHandoff(
         effectiveGoal: String,
         utterance: String,
         cursor: HelperCursorInfo,
@@ -1268,7 +1275,7 @@ class LiveSessionController(
         sttMs: Long,
         turnStarted: Long,
     ) {
-        val screen = if (decision.attachScreenForClark) {
+        val screen = if (decision.attachScreenForAgent) {
             runCatching {
                 val mon = cursor.activeWindowMonitor.takeIf { knownMonitors.any { m -> m.index == it } }
                 val shot = helper.snapshot(maxWidth = 1280, quality = 80, includeWindows = false, monitor = mon)
@@ -1278,12 +1285,12 @@ class LiveSessionController(
         } else {
             null
         }
-        safeOverlay("done", "Sent to Clark")
-        onAskClark(effectiveGoal, screen)
+        safeOverlay("done", handoffCaption())
+        onAskAgent(effectiveGoal, screen)
         recordTelemetry(
             SixClockSample(
                 utterance = utterance,
-                route = "clark_handoff",
+                route = "agent_handoff",
                 sttMs = sttMs,
                 decisionMs = decision.latencyMs,
                 totalMs = elapsedMs(turnStarted),
@@ -1325,7 +1332,7 @@ class LiveSessionController(
                 if (!scope.isActive || !isExecutionCurrent(execGen)) break
                 awaitUnfrozenAndRearm(execGen, run.taskTitle, run.targetMonitor, needActing = true)?.let { run.actionGen = it }
                 runSinglePlannerIteration(run, iteration, prefs)
-                if (run.finished || run.escalatedToClark || !run.sawAnyActionInTurn) {
+                if (run.finished || run.escalatedToAgent || !run.sawAnyActionInTurn) {
                     break
                 }
                 delay(180)
@@ -1486,8 +1493,8 @@ class LiveSessionController(
                 }
             }
             is LiveCommand.FocusWindow -> handleFocusWindowCommand(run, cmd, event.rawLine, frame)
-            is LiveCommand.AskClark -> {
-                run.escalatedToClark = true
+            is LiveCommand.AskAgent -> {
+                run.escalatedToAgent = true
                 run.finished = true
                 run.discardRemainingInTurn = true
                 val screen = if (cmd.attachScreen) {
@@ -1498,8 +1505,8 @@ class LiveSessionController(
                 } else {
                     null
                 }
-                onAskClark(cmd.prompt, screen)
-                run.finalCaption = "Sent to Clark"
+                onAskAgent(cmd.prompt, screen)
+                run.finalCaption = handoffCaption()
             }
             LiveCommand.Stop -> {
                 run.finished = true
@@ -1682,7 +1689,7 @@ class LiveSessionController(
             msgToRead != null -> {
                 delay(readDelayMsProvider(msgToRead))
             }
-            run.finalCaption.trim().length > 14 && run.finalCaption != "Sent to Clark" -> {
+            run.finalCaption.trim().length > 14 && !run.escalatedToAgent -> {
                 safeOverlayIfCurrent(
                     run.execGen,
                     state = "done",
