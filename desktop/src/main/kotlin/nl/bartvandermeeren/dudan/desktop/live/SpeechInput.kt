@@ -32,10 +32,12 @@ data class RecordedAudio(
  * Lightweight 16 kHz mono 16-bit PCM microphone recorder using Java Sound (`TargetDataLine`)
  * so Dudan Live records push-to-talk audio directly with zero external audio daemon dependency.
  */
-class MicRecorder {
+class MicRecorder(
+    private val pcmSourceFactory: () -> AlwaysOnPcmSource = ::openDefaultAlwaysOnPcmSource,
+) {
     private val recording = AtomicBoolean(false)
     private var thread: Thread? = null
-    private var line: TargetDataLine? = null
+    private var source: AlwaysOnPcmSource? = null
     private var pcmOut = ByteArrayOutputStream()
     @Volatile private var startedAt = 0L
     @Volatile private var peakRms = 0.0
@@ -44,20 +46,16 @@ class MicRecorder {
 
     fun start(onLevel: ((Double) -> Unit)? = null): Result<Unit> = runCatching {
         if (!recording.compareAndSet(false, true)) return@runCatching
-        val format = AudioFormat(16_000f, 16, 1, true, false)
-        val info = DataLine.Info(TargetDataLine::class.java, format)
-        val target = AudioSystem.getLine(info) as TargetDataLine
-        target.open(format, 6400)
-        target.start()
+        val pcmSource = pcmSourceFactory()
         pcmOut = ByteArrayOutputStream(32_000)
         peakRms = 0.0
         startedAt = System.currentTimeMillis()
-        line = target
+        source = pcmSource
 
         thread = Thread({
             val buf = ByteArray(1600) // 50 ms chunks
             while (recording.get()) {
-                val read = runCatching { target.read(buf, 0, buf.size) }.getOrDefault(-1)
+                val read = runCatching { pcmSource.read(buf) }.getOrDefault(-1)
                 if (read <= 0) break
                 pcmOut.write(buf, 0, read)
                 val rms = computeRms(buf, read)
@@ -73,16 +71,15 @@ class MicRecorder {
         }
     }.onFailure {
         recording.set(false)
-        runCatching { line?.close() }
-        line = null
+        runCatching { source?.close() }
+        source = null
     }
 
     fun stop(): RecordedAudio? {
         if (!recording.compareAndSet(true, false)) return null
-        runCatching { line?.stop() }
-        runCatching { line?.close() }
+        runCatching { source?.close() }
         runCatching { thread?.join(600) }
-        line = null
+        source = null
         thread = null
         val pcm = pcmOut.toByteArray()
         val duration = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
@@ -92,10 +89,9 @@ class MicRecorder {
 
     fun cancel() {
         if (!recording.compareAndSet(true, false)) return
-        runCatching { line?.stop() }
-        runCatching { line?.close() }
+        runCatching { source?.close() }
         runCatching { thread?.join(400) }
-        line = null
+        source = null
         thread = null
     }
 

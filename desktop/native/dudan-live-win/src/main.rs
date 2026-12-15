@@ -4,9 +4,9 @@ mod input;
 mod overlay;
 mod protocol;
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 
 use serde_json::json;
@@ -24,11 +24,93 @@ use crate::input::{
 use crate::overlay::{OverlayHandle, OverlaySpec, OverlayTheme};
 use crate::protocol::{Command, Envelope, Response};
 
-fn write_json_line(out: &Mutex<io::Stdout>, value: &serde_json::Value) {
-    if let Ok(mut guard) = out.lock() {
-        let _ = serde_json::to_writer(&mut *guard, value);
-        let _ = guard.write_all(b"\n");
-        let _ = guard.flush();
+const STDOUT_CHANNEL_CAPACITY: usize = 256;
+
+enum OutboundMsg {
+    Line(serde_json::Value),
+    Shutdown,
+}
+
+fn send_json_line(tx: &mpsc::SyncSender<OutboundMsg>, value: serde_json::Value) {
+    let _ = tx.send(OutboundMsg::Line(value));
+}
+
+struct StdoutWriter {
+    tx: Option<mpsc::SyncSender<OutboundMsg>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl StdoutWriter {
+    fn spawn_stdout() -> Self {
+        let (tx, rx) = mpsc::sync_channel::<OutboundMsg>(STDOUT_CHANNEL_CAPACITY);
+        let join = thread::Builder::new()
+            .name("dudan-live-stdout".to_string())
+            .spawn(move || {
+                let stdout = io::stdout();
+                run_stdout_writer(rx, stdout.lock());
+            })
+            .expect("spawn stdout writer");
+        Self {
+            tx: Some(tx),
+            join: Some(join),
+        }
+    }
+
+    #[cfg(test)]
+    fn spawn_with_writer<W: Write + Send + 'static>(out: W, capacity: usize) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<OutboundMsg>(capacity);
+        let join = thread::Builder::new()
+            .name("dudan-live-stdout-test".to_string())
+            .spawn(move || run_stdout_writer(rx, out))
+            .expect("spawn test stdout writer");
+        Self {
+            tx: Some(tx),
+            join: Some(join),
+        }
+    }
+
+    fn sender(&self) -> mpsc::SyncSender<OutboundMsg> {
+        self.tx.as_ref().expect("stdout writer active").clone()
+    }
+
+    fn send(&self, value: serde_json::Value) {
+        if let Some(tx) = self.tx.as_ref() {
+            send_json_line(tx, value);
+        }
+    }
+
+    /// Returns a strictly non-blocking emitter safe for Windows WH_KEYBOARD_LL / WH_MOUSE_LL hooks.
+    fn non_blocking_emitter(&self) -> EventEmitter {
+        let tx = self.sender();
+        Arc::new(move |val: serde_json::Value| {
+            let _ = tx.try_send(OutboundMsg::Line(val));
+        })
+    }
+
+    fn shutdown(mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(OutboundMsg::Shutdown);
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn run_stdout_writer<W: Write>(rx: mpsc::Receiver<OutboundMsg>, out: W) {
+    let mut buf = BufWriter::new(out);
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            OutboundMsg::Line(value) => {
+                if serde_json::to_writer(&mut buf, &value).is_err()
+                    || buf.write_all(b"\n").is_err()
+                    || buf.flush().is_err()
+                {
+                    break;
+                }
+            }
+            OutboundMsg::Shutdown => break,
+        }
     }
 }
 
@@ -37,11 +119,8 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    let stdout = Arc::new(Mutex::new(io::stdout()));
-    let emit: EventEmitter = {
-        let out = Arc::clone(&stdout);
-        Arc::new(move |val: serde_json::Value| write_json_line(&out, &val))
-    };
+    let stdout = StdoutWriter::spawn_stdout();
+    let emit: EventEmitter = stdout.non_blocking_emitter();
 
     let guard = Arc::new(InputGuard::new());
     let capture = CaptureService::new();
@@ -54,7 +133,7 @@ fn main() {
     let (input_tx, input_rx) = mpsc::channel::<(Option<u64>, Option<u64>, Command)>();
     let input_worker = {
         let guard = Arc::clone(&guard);
-        let stdout = Arc::clone(&stdout);
+        let out_tx = stdout.sender();
         let nudger = overlay.nudger();
         thread::Builder::new()
             .name("dudan-live-input".to_string())
@@ -176,14 +255,14 @@ fn main() {
                         },
                         _ => Response::err(id, "unsupported worker command"),
                     };
-                    write_json_line(&stdout, &json!(response));
+                    send_json_line(&out_tx, json!(response));
                 }
             })
             .expect("spawn input worker")
     };
 
     let (vx, vy, vw, vh) = virtual_desktop_bounds();
-    emit(json!({
+    stdout.send(json!({
         "event": "ready",
         "version": env!("CARGO_PKG_VERSION"),
         "virtual_screen": { "x": vx, "y": vy, "width": vw, "height": vh },
@@ -202,7 +281,7 @@ fn main() {
         let env: Envelope = match serde_json::from_str(trimmed) {
             Ok(e) => e,
             Err(e) => {
-                write_json_line(&stdout, &json!(Response::err(None, format!("bad json: {e}"))));
+                stdout.send(json!(Response::err(None, format!("bad json: {e}"))));
                 continue;
             }
         };
@@ -363,17 +442,126 @@ fn main() {
             }
             Command::Shutdown => {
                 guard.abort();
-                write_json_line(&stdout, &json!(Response::ok(id, json!({ "bye": true }))));
+                stdout.send(json!(Response::ok(id, json!({ "bye": true }))));
                 break;
             }
         };
-        write_json_line(&stdout, &json!(response));
+        stdout.send(json!(response));
     }
 
     guard.abort();
+    hooks.stop();
     drop(input_tx);
     let _ = input_worker.join();
     capture.stop_stream();
     overlay.stop();
-    hooks.stop();
+    stdout.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct BlockingWriter {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        buf: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for BlockingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let (entered_lock, entered_cv) = &*self.entered;
+            {
+                let mut flag = entered_lock.lock().unwrap();
+                *flag = true;
+                entered_cv.notify_all();
+            }
+            let (lock, cv) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            self.buf.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _data: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn non_blocking_emitter_never_blocks_when_writer_is_stalled_and_drains_cleanly() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = StdoutWriter::spawn_with_writer(
+            BlockingWriter {
+                gate: Arc::clone(&gate),
+                entered: Arc::clone(&entered),
+                buf: Arc::clone(&buf),
+            },
+            2,
+        );
+        let emit = writer.non_blocking_emitter();
+
+        // First event enters the stalled writer thread and blocks inside `write`.
+        emit(json!({ "event": "first" }));
+        {
+            let (lock, cv) = &*entered;
+            let mut flag = lock.lock().unwrap();
+            while !*flag {
+                let (next, res) = cv.wait_timeout(flag, Duration::from_secs(2)).unwrap();
+                flag = next;
+                assert!(!res.timed_out(), "stdout writer thread should have begun writing");
+            }
+        }
+
+        // Fill the bounded queue and overflow it; hook emitter MUST return immediately.
+        let started = Instant::now();
+        for idx in 0..32 {
+            emit(json!({ "event": "burst", "i": idx }));
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "hook event emitter must never block on stalled stdout"
+        );
+
+        // Unblock the writer and shut down cleanly even though `emit` is still alive (like static CTX).
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        writer.shutdown();
+        drop(emit);
+
+        let output = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 1 in-flight + 2 buffered events");
+        assert!(lines[0].contains("\"first\""));
+        assert!(lines[1].contains("\"i\":0"));
+        assert!(lines[2].contains("\"i\":1"));
+    }
+
+    #[test]
+    fn writer_exits_cleanly_on_broken_pipe() {
+        let writer = StdoutWriter::spawn_with_writer(FailingWriter, 4);
+        writer.send(json!({ "ok": true }));
+        writer.shutdown();
+    }
 }

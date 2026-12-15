@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -85,15 +85,175 @@ impl HotkeySpec {
             shift,
         })
     }
+
+    fn is_bare_modifier(self) -> bool {
+        !self.ctrl && !self.alt && !self.shift && is_modifier_vk(self.vk)
+    }
+}
+
+const MODIFIER_VKS: [u16; 8] = [
+    0xA0, // VK_LSHIFT
+    0xA1, // VK_RSHIFT
+    0xA2, // VK_LCONTROL
+    0xA3, // VK_RCONTROL
+    0xA4, // VK_LMENU
+    0xA5, // VK_RMENU
+    0x5B, // VK_LWIN
+    0x5C, // VK_RWIN
+];
+
+fn is_modifier_vk(vk: u16) -> bool {
+    matches!(vk, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C)
+}
+
+fn is_same_modifier_as_spec(spec_vk: u16, mod_vk: u16) -> bool {
+    mod_vk == spec_vk
+        || (spec_vk == 0x10 && matches!(mod_vk, 0xA0 | 0xA1))
+        || (spec_vk == 0x11 && matches!(mod_vk, 0xA2 | 0xA3))
+        || (spec_vk == 0x12 && matches!(mod_vk, 0xA4 | 0xA5))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyAction {
+    None,
+    Down,
+    Up,
+    CancelChord,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HotkeyOutcome {
+    action: HotkeyAction,
+    matched_hotkey: bool,
+}
+
+struct HotkeyState {
+    bits: AtomicU32,
+    active: AtomicBool,
+    chorded: AtomicBool,
+}
+
+impl HotkeyState {
+    fn new(spec: HotkeySpec) -> Self {
+        Self {
+            bits: AtomicU32::new(spec.encode()),
+            active: AtomicBool::new(false),
+            chorded: AtomicBool::new(false),
+        }
+    }
+
+    fn set_spec(&self, spec: HotkeySpec) {
+        self.bits.store(spec.encode(), Ordering::Release);
+        self.active.store(false, Ordering::Release);
+        self.chorded.store(false, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        self.bits.store(0, Ordering::Release);
+        self.active.store(false, Ordering::Release);
+        self.chorded.store(false, Ordering::Release);
+    }
+
+    fn handle_key(
+        &self,
+        vk: u16,
+        is_key_down: bool,
+        is_key_up: bool,
+        is_vk_down: impl Fn(u16) -> bool,
+    ) -> HotkeyOutcome {
+        let bits = self.bits.load(Ordering::Acquire);
+        if bits == 0 {
+            return HotkeyOutcome {
+                action: HotkeyAction::None,
+                matched_hotkey: false,
+            };
+        }
+        let spec = HotkeySpec::decode(bits);
+
+        if vk == spec.vk {
+            if is_key_down {
+                // Ignore OS key-repeat while the hotkey is already held so we never re-emit
+                // `hotkey_down` or wipe an active chord cancellation.
+                if self.active.load(Ordering::Acquire) {
+                    return HotkeyOutcome {
+                        action: HotkeyAction::None,
+                        matched_hotkey: true,
+                    };
+                }
+                if spec.is_bare_modifier() {
+                    let other_mod_down = MODIFIER_VKS
+                        .iter()
+                        .copied()
+                        .any(|m| !is_same_modifier_as_spec(spec.vk, m) && is_vk_down(m));
+                    if other_mod_down {
+                        return HotkeyOutcome {
+                            action: HotkeyAction::None,
+                            matched_hotkey: false,
+                        };
+                    }
+                } else {
+                    let mods_ok = (!spec.ctrl || is_vk_down(0x11))
+                        && (!spec.alt || is_vk_down(0x12))
+                        && (!spec.shift || is_vk_down(0x10));
+                    if !mods_ok {
+                        return HotkeyOutcome {
+                            action: HotkeyAction::None,
+                            matched_hotkey: false,
+                        };
+                    }
+                }
+                self.chorded.store(false, Ordering::Release);
+                if !self.active.swap(true, Ordering::AcqRel) {
+                    return HotkeyOutcome {
+                        action: HotkeyAction::Down,
+                        matched_hotkey: true,
+                    };
+                }
+                return HotkeyOutcome {
+                    action: HotkeyAction::None,
+                    matched_hotkey: true,
+                };
+            } else if is_key_up {
+                if self.active.swap(false, Ordering::AcqRel) {
+                    let was_chorded = self.chorded.swap(false, Ordering::AcqRel);
+                    return HotkeyOutcome {
+                        action: if was_chorded {
+                            HotkeyAction::None
+                        } else {
+                            HotkeyAction::Up
+                        },
+                        matched_hotkey: true,
+                    };
+                }
+                self.chorded.store(false, Ordering::Release);
+                return HotkeyOutcome {
+                    action: HotkeyAction::None,
+                    matched_hotkey: false,
+                };
+            }
+        } else if is_key_down && spec.is_bare_modifier() && self.active.load(Ordering::Acquire) {
+            // Another key was pressed while holding a bare modifier hotkey (for example
+            // Right-Ctrl+C): cancel push-to-talk immediately and suppress `hotkey_up` on release.
+            if !self.chorded.swap(true, Ordering::AcqRel) {
+                return HotkeyOutcome {
+                    action: HotkeyAction::CancelChord,
+                    matched_hotkey: false,
+                };
+            }
+        }
+
+        HotkeyOutcome {
+            action: HotkeyAction::None,
+            matched_hotkey: false,
+        }
+    }
 }
 
 struct HookContext {
     guard: Arc<InputGuard>,
     emit: EventEmitter,
-    hotkey_bits: AtomicU32,
-    hotkey_active: AtomicBool,
+    hotkey: HotkeyState,
     last_esc_ms: AtomicU64,
-    hotkey_label_vk: AtomicU16,
     swallow_next_lbutton_up: AtomicBool,
 }
 
@@ -118,18 +278,13 @@ impl HookHandle {
                 Arc::new(HookContext {
                     guard,
                     emit,
-                    hotkey_bits: AtomicU32::new(default_spec.encode()),
-                    hotkey_active: AtomicBool::new(false),
+                    hotkey: HotkeyState::new(default_spec),
                     last_esc_ms: AtomicU64::new(0),
-                    hotkey_label_vk: AtomicU16::new(default_spec.vk),
                     swallow_next_lbutton_up: AtomicBool::new(false),
                 })
             })
             .clone();
-        ctx.hotkey_bits
-            .store(default_spec.encode(), Ordering::Release);
-        ctx.hotkey_label_vk
-            .store(default_spec.vk, Ordering::Release);
+        ctx.hotkey.set_spec(default_spec);
 
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         let join = thread::Builder::new()
@@ -167,16 +322,11 @@ impl HookHandle {
 
     pub fn set_hotkey(&self, raw: &str) -> Result<(), String> {
         if raw.trim().is_empty() || raw.eq_ignore_ascii_case("none") {
-            self.ctx.hotkey_bits.store(0, Ordering::Release);
-            self.ctx.hotkey_active.store(false, Ordering::Release);
+            self.ctx.hotkey.clear();
             return Ok(());
         }
         let spec = HotkeySpec::parse(raw).ok_or_else(|| format!("invalid hotkey '{raw}'"))?;
-        self.ctx.hotkey_bits.store(spec.encode(), Ordering::Release);
-        self.ctx
-            .hotkey_label_vk
-            .store(spec.vk, Ordering::Release);
-        self.ctx.hotkey_active.store(false, Ordering::Release);
+        self.ctx.hotkey.set_spec(spec);
         Ok(())
     }
 
@@ -225,28 +375,27 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                     }
                 }
 
-                // 2. Live push-to-talk hotkey.
-                let bits = ctx.hotkey_bits.load(Ordering::Acquire);
-                let mut matched_hotkey = false;
-                if bits != 0 {
-                    let spec = HotkeySpec::decode(bits);
-                    if vk == spec.vk {
-                        if is_key_down {
-                            let mods_ok = (!spec.ctrl || is_down(0x11))
-                                && (!spec.alt || is_down(0x12))
-                                && (!spec.shift || is_down(0x10));
-                            if mods_ok {
-                                matched_hotkey = true;
-                                if !ctx.hotkey_active.swap(true, Ordering::AcqRel) {
-                                    (ctx.emit)(json!({ "event": "hotkey_down", "ts_ms": ts }));
-                                }
-                            }
-                        } else if is_key_up && ctx.hotkey_active.swap(false, Ordering::AcqRel) {
-                            matched_hotkey = true;
-                            (ctx.emit)(json!({ "event": "hotkey_up", "ts_ms": ts }));
-                        }
+                // 2. Live push-to-talk hotkey (with bare-modifier chord cancellation).
+                let outcome = ctx
+                    .hotkey
+                    .handle_key(vk, is_key_down, is_key_up, |m| is_down(m as i32));
+                match outcome.action {
+                    HotkeyAction::Down => {
+                        (ctx.emit)(json!({ "event": "hotkey_down", "ts_ms": ts }));
                     }
+                    HotkeyAction::Up => {
+                        (ctx.emit)(json!({ "event": "hotkey_up", "ts_ms": ts }));
+                    }
+                    HotkeyAction::CancelChord => {
+                        (ctx.emit)(json!({
+                            "event": "hotkey_cancel",
+                            "reason": "chord",
+                            "ts_ms": ts
+                        }));
+                    }
+                    HotkeyAction::None => {}
                 }
+                let matched_hotkey = outcome.matched_hotkey;
 
                 // 3. Any other physical key while Dudan is actively operating yields control immediately.
                 if is_key_down
@@ -337,5 +486,86 @@ mod tests {
         let decoded = HotkeySpec::decode(chord.encode());
         assert_eq!(decoded.vk, 0x20);
         assert!(decoded.ctrl && decoded.shift && !decoded.alt);
+        assert!(single.is_bare_modifier());
+        assert!(!chord.is_bare_modifier());
+        assert!(!HotkeySpec::parse("f9").unwrap().is_bare_modifier());
+    }
+
+    #[test]
+    fn bare_right_ctrl_hold_and_release_emits_down_then_up() {
+        let state = HotkeyState::new(HotkeySpec::parse("rctrl").unwrap());
+        let no_mods = |_vk: u16| false;
+
+        let down = state.handle_key(0xA3, true, false, no_mods);
+        assert_eq!(down, HotkeyOutcome { action: HotkeyAction::Down, matched_hotkey: true });
+
+        // Key repeat while held must not re-emit `Down`.
+        let repeat = state.handle_key(0xA3, true, false, no_mods);
+        assert_eq!(repeat, HotkeyOutcome { action: HotkeyAction::None, matched_hotkey: true });
+
+        let up = state.handle_key(0xA3, false, true, no_mods);
+        assert_eq!(up, HotkeyOutcome { action: HotkeyAction::Up, matched_hotkey: true });
+    }
+
+    #[test]
+    fn right_ctrl_chord_cancels_ptt_and_suppresses_hotkey_up() {
+        let state = HotkeyState::new(HotkeySpec::parse("rctrl").unwrap());
+        let no_mods = |_vk: u16| false;
+
+        assert_eq!(
+            state.handle_key(0xA3, true, false, no_mods).action,
+            HotkeyAction::Down
+        );
+        // Pressing 'C' while Right Ctrl is held cancels push-to-talk once.
+        let c_down = state.handle_key(0x43, true, false, no_mods);
+        assert_eq!(
+            c_down,
+            HotkeyOutcome {
+                action: HotkeyAction::CancelChord,
+                matched_hotkey: false,
+            }
+        );
+        // Pressing 'V' or Right Ctrl key-repeat while still held does not re-cancel or re-arm.
+        assert_eq!(state.handle_key(0x56, true, false, no_mods).action, HotkeyAction::None);
+        assert_eq!(state.handle_key(0xA3, true, false, no_mods).action, HotkeyAction::None);
+        // Releasing Right Ctrl after a chord MUST suppress `Up`.
+        assert_eq!(
+            state.handle_key(0xA3, false, true, no_mods),
+            HotkeyOutcome {
+                action: HotkeyAction::None,
+                matched_hotkey: true,
+            }
+        );
+
+        // Next standalone Right Ctrl press works normally.
+        assert_eq!(state.handle_key(0xA3, true, false, no_mods).action, HotkeyAction::Down);
+        assert_eq!(state.handle_key(0xA3, false, true, no_mods).action, HotkeyAction::Up);
+    }
+
+    #[test]
+    fn right_ctrl_while_other_modifier_held_does_not_start_ptt() {
+        let state = HotkeyState::new(HotkeySpec::parse("rctrl").unwrap());
+        let shift_down = |vk: u16| vk == 0xA0;
+
+        let down = state.handle_key(0xA3, true, false, shift_down);
+        assert_eq!(down, HotkeyOutcome { action: HotkeyAction::None, matched_hotkey: false });
+
+        let up = state.handle_key(0xA3, false, true, shift_down);
+        assert_eq!(up, HotkeyOutcome { action: HotkeyAction::None, matched_hotkey: false });
+    }
+
+    #[test]
+    fn non_modifier_and_chord_hotkeys_are_not_cancelled_by_other_keys() {
+        let f9 = HotkeyState::new(HotkeySpec::parse("f9").unwrap());
+        let no_mods = |_vk: u16| false;
+        assert_eq!(f9.handle_key(0x78, true, false, no_mods).action, HotkeyAction::Down);
+        assert_eq!(f9.handle_key(0x43, true, false, no_mods).action, HotkeyAction::None);
+        assert_eq!(f9.handle_key(0x78, false, true, no_mods).action, HotkeyAction::Up);
+
+        let chord = HotkeyState::new(HotkeySpec::parse("Ctrl+Shift+Space").unwrap());
+        let ctrl_shift = |vk: u16| vk == 0x11 || vk == 0x10;
+        assert_eq!(chord.handle_key(0x20, true, false, ctrl_shift).action, HotkeyAction::Down);
+        assert_eq!(chord.handle_key(0x43, true, false, ctrl_shift).action, HotkeyAction::None);
+        assert_eq!(chord.handle_key(0x20, false, true, ctrl_shift).action, HotkeyAction::Up);
     }
 }

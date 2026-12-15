@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -227,11 +228,14 @@ class ChatGptOAuth(
      * Returns a valid access token, transparently refreshing via `refresh_token` if the token
      * expires within 60 seconds. Reads [currentProvider] inside [refreshLock] so consecutive or
      * concurrent planner turns never reuse a stale pre-refresh token snapshot. Calls [onPersisted]
-     * before returning whenever tokens rotate.
+     * with `(previous, refreshed)` before returning whenever tokens rotate; if [onPersisted] returns
+     * `false` (for example, the user signed out or switched accounts while refresh was in flight),
+     * the newly rotated token is revoked and an exception is thrown instead of resurrecting the
+     * session.
      */
     suspend fun ensureFreshToken(
         currentProvider: () -> ChatGptAuth,
-        onPersisted: suspend (ChatGptAuth) -> Unit,
+        onPersisted: suspend (previous: ChatGptAuth, refreshed: ChatGptAuth) -> Boolean,
     ): ChatGptAuth = refreshLock.withLock {
         val current = currentProvider()
         if (!current.isConnected) error("Sign in with ChatGPT to use your plan.")
@@ -241,7 +245,13 @@ class ChatGptOAuth(
             error("Your ChatGPT sign-in expired. Sign in again.")
         }
         val refreshed = refresh(current)
-        onPersisted(refreshed)
+        val persisted = onPersisted(current, refreshed)
+        if (!persisted) {
+            withContext(NonCancellable) {
+                runCatching { revoke(refreshed) }
+            }
+            error("Your ChatGPT session changed while refreshing. Sign in again.")
+        }
         refreshed
     }
 
@@ -530,5 +540,14 @@ class ChatGptOAuth(
             }
             ProcessBuilder(cmd).start()
         }
+
+        /**
+         * Returns true only when [stored] still represents the same active ChatGPT session as
+         * [expected] (not signed out or replaced by another sign-in while a refresh was in flight).
+         */
+        fun matchesSessionForRefresh(stored: ChatGptAuth, expected: ChatGptAuth): Boolean =
+            stored.isConnected &&
+                stored.refreshToken == expected.refreshToken &&
+                stored.subject == expected.subject
     }
 }

@@ -433,8 +433,14 @@ class DudanLiveTest {
 
             // Expired token must refresh once via live supplier and reuse the persisted rotated token on iteration 2.
             var storedAuth = signedIn.copy(expiresAtMs = System.currentTimeMillis() - 5_000L)
-            val fresh1 = oauth.ensureFreshToken(currentProvider = { storedAuth }) { storedAuth = it }
-            val fresh2 = oauth.ensureFreshToken(currentProvider = { storedAuth }) { storedAuth = it }
+            val fresh1 = oauth.ensureFreshToken(currentProvider = { storedAuth }) { _, updated ->
+                storedAuth = updated
+                true
+            }
+            val fresh2 = oauth.ensureFreshToken(currentProvider = { storedAuth }) { _, updated ->
+                storedAuth = updated
+                true
+            }
             assertEquals("Second iteration must reuse rotated token without refreshing again", 1, refreshCalls.get())
             assertEquals("tok_access_2", fresh1.accessToken)
             assertEquals("tok_refresh_2", fresh1.refreshToken)
@@ -1998,6 +2004,246 @@ class DudanLiveTest {
                 sseGuardServer.shutdown()
             }
         } finally {
+            scope.cancel()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun concurrentSignOutOrAccountSwitchDuringRefreshNeverResurrectsTokensAndRevokesRotatedToken() = runBlocking {
+        val kp = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        val pub = kp.public as RSAPublicKey
+        fun b64u(bytes: ByteArray) = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        fun unsignedBytes(bi: java.math.BigInteger): ByteArray {
+            val raw = bi.toByteArray()
+            return if (raw.size > 1 && raw[0] == 0.toByte()) raw.copyOfRange(1, raw.size) else raw
+        }
+        fun signJwt(issuer: String, aud: String, sub: String): String {
+            val now = System.currentTimeMillis() / 1000L
+            val header = """{"alg":"RS256","kid":"k1","typ":"JWT"}"""
+            val payload = """{"iss":"$issuer","aud":"$aud","sub":"$sub","email":"$sub@example.test","name":"Demo","iat":$now,"exp":${now + 3600}}"""
+            val signingInput = "${b64u(header.toByteArray())}.${b64u(payload.toByteArray())}"
+            val sig = Signature.getInstance("SHA256withRSA").apply {
+                initSign(kp.private)
+                update(signingInput.toByteArray(Charsets.US_ASCII))
+            }.sign()
+            return "$signingInput.${b64u(sig)}"
+        }
+
+        val refreshEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val refreshRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val refreshCount = AtomicInteger(0)
+        val revokedTokens = CopyOnWriteArrayList<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val base = server.url("/").toString().trimEnd('/')
+                return when (request.requestUrl!!.encodedPath) {
+                    "/.well-known/openid-configuration" -> MockResponse().setBody(
+                        """{"issuer":"$base","authorization_endpoint":"$base/oauth/authorize","token_endpoint":"$base/oauth/token","jwks_uri":"$base/jwks","revocation_endpoint":"$base/oauth/revoke"}""",
+                    )
+                    "/jwks" -> MockResponse().setBody(
+                        """{"keys":[{"kty":"RSA","kid":"k1","n":"${b64u(unsignedBytes(pub.modulus))}","e":"${b64u(unsignedBytes(pub.publicExponent))}"}]}""",
+                    )
+                    "/oauth/token" -> {
+                        val form = parseForm(request.body.readUtf8())
+                        val n = refreshCount.incrementAndGet()
+                        if (n == 1) {
+                            refreshEntered.complete(Unit)
+                            runBlocking { refreshRelease.await() }
+                        }
+                        val idTok = signJwt(base, form["client_id"]!!, "user_old")
+                        MockResponse().setBody(
+                            """{"access_token":"tok_access_rotated_$n","refresh_token":"tok_refresh_rotated_$n","token_type":"Bearer","expires_in":3600,"id_token":"$idTok"}""",
+                        )
+                    }
+                    "/oauth/revoke" -> {
+                        val form = parseForm(request.body.readUtf8())
+                        form["token"]?.let { revokedTokens.add(it) }
+                        MockResponse().setResponseCode(200)
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val root = Files.createTempDirectory("dudan-live-signout-race").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            val issuer = server.url("/").toString().trimEnd('/')
+            val http = OkHttpClient()
+            val oauth = ChatGptOAuth(http = http, issuer = issuer)
+            val store = DesktopSettings(root)
+
+            val expiredAuth = ChatGptAuth(
+                clientId = "app_race",
+                subject = "user_old",
+                email = "user_old@example.test",
+                accessToken = "tok_access_old",
+                refreshToken = "tok_refresh_old",
+                expiresAtMs = System.currentTimeMillis() - 10_000L,
+                scopes = listOf(ChatGptOAuth.SHARING_SCOPE),
+            )
+            store.setLivePrefs { it.copy(chatGpt = expiredAuth) }
+
+            // 1. Concurrent sign-out while token refresh is in flight.
+            val refreshJob = kotlinx.coroutines.CompletableDeferred<Result<ChatGptAuth>>()
+            scope.launch {
+                val res = runCatching {
+                    oauth.ensureFreshToken(currentProvider = { store.prefs.value.live.chatGpt }) { previous, updated ->
+                        var persisted = false
+                        store.setLivePrefs { live ->
+                            if (ChatGptOAuth.matchesSessionForRefresh(stored = live.chatGpt, expected = previous)) {
+                                persisted = true
+                                live.copy(chatGpt = updated)
+                            } else {
+                                persisted = false
+                                live
+                            }
+                        }
+                        persisted
+                    }
+                }
+                refreshJob.complete(res)
+            }
+
+            refreshEntered.await()
+            // Simulate signOutChatGpt clearing the stored session (keeping only clientId) before revoking.
+            var cleared = ChatGptAuth()
+            store.setLivePrefs { live ->
+                cleared = live.chatGpt
+                live.copy(chatGpt = ChatGptAuth(clientId = live.chatGpt.clientId))
+            }
+            oauth.revoke(cleared)
+            refreshRelease.complete(Unit)
+
+            val result = refreshJob.await()
+            assertTrue("Refresh that completed after sign-out must fail", result.isFailure)
+            val storedAfter = store.prefs.value.live.chatGpt
+            assertFalse("Signed-out session must NOT be resurrected", storedAfter.isConnected)
+            assertEquals("clientId must remain preserved", "app_race", storedAfter.clientId)
+            assertEquals("", storedAfter.accessToken)
+            assertEquals("", storedAfter.refreshToken)
+            assertTrue(
+                "Both the signed-out token and the newly rotated token must be revoked",
+                revokedTokens.contains("tok_refresh_old") && revokedTokens.contains("tok_refresh_rotated_1"),
+            )
+
+            // 2. Concurrent account switch mid-refresh must leave the new account intact and revoke the stale rotated token.
+            val newAccountAuth = ChatGptAuth(
+                clientId = "app_race",
+                subject = "user_new",
+                email = "user_new@example.test",
+                accessToken = "tok_access_new",
+                refreshToken = "tok_refresh_new",
+                expiresAtMs = System.currentTimeMillis() + 3_600_000L,
+                scopes = listOf(ChatGptOAuth.SHARING_SCOPE),
+            )
+            store.setLivePrefs { it.copy(chatGpt = newAccountAuth) }
+            val switchRes = runCatching {
+                oauth.ensureFreshToken(currentProvider = { expiredAuth }) { previous, updated ->
+                    var persisted = false
+                    store.setLivePrefs { live ->
+                        if (ChatGptOAuth.matchesSessionForRefresh(stored = live.chatGpt, expected = previous)) {
+                            persisted = true
+                            live.copy(chatGpt = updated)
+                        } else {
+                            persisted = false
+                            live
+                        }
+                    }
+                    persisted
+                }
+            }
+            assertTrue("Refresh from superseded account must fail", switchRes.isFailure)
+            assertEquals("New account tokens must stay untouched", newAccountAuth, store.prefs.value.live.chatGpt)
+            assertTrue("Superseded rotated token must be revoked", revokedTokens.contains("tok_refresh_rotated_2"))
+        } finally {
+            scope.cancel()
+            server.shutdown()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun hotkeyCancelAbortsPushToTalkWithoutSttAndLeavesAlwaysOnUnpaused() = runBlocking {
+        val server = MockWebServer()
+        val sttCalls = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.requestUrl!!.encodedPath.endsWith("/audio/transcriptions")) {
+                    sttCalls.incrementAndGet()
+                    return MockResponse().setBody("""{"text":"should never transcribe"}""")
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val pttPcm = FakePcmSource()
+        val alwaysOnPcm = FakePcmSource()
+        val mic = MicRecorder(pcmSourceFactory = { pttPcm })
+        val alwaysOn = AlwaysOnListener(
+            vad = VoiceActivityDetector(frameMs = 40L, preRollFrames = 4, onsetFramesNeeded = 2, silenceEndMs = 160L, minSpeechMs = 160L),
+            pcmSourceFactory = { alwaysOnPcm },
+        )
+        try {
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            val baseUrl = server.url("/v1").toString().trimEnd('/')
+            val http = OkHttpClient()
+            val helper = FakeLiveHelper()
+            var prefs = LivePrefs(
+                enabled = true,
+                activationMode = LiveActivationMode.PushToTalk,
+                openAiApiKey = "sk-test",
+                plannerBaseUrl = baseUrl,
+                decisionProvider = DecisionProvider.LocalOnly,
+            )
+            val controller = LiveSessionController(
+                scope = scope,
+                helper = helper,
+                decisionGate = DecisionGate(http),
+                planner = StreamingPlanner(http = http, preferWebSocket = false),
+                transcriber = SpeechTranscriber(http),
+                mic = mic,
+                alwaysOn = alwaysOn,
+                prefsProvider = { prefs },
+                readDelayMsProvider = { 0L },
+            )
+
+            // 1. Push-to-talk: Right Ctrl down starts mic, then Right-Ctrl+C emits HotkeyCancel -> mic stops, overlay clears, zero STT.
+            controller.applyPrefs(prefs)
+            waitUntil { helper.isRunning }
+
+            helper._events.emit(HelperEvent.HotkeyDown(System.currentTimeMillis()))
+            waitUntil { mic.isRecording() && controller.state.value.phase == LivePhase.Listening }
+            pttPcm.pushFrame(amplitude = 6000, count = 4) // 160 ms of loud audio that WOULD trigger STT on HotkeyUp
+            delay(60)
+
+            helper._events.emit(HelperEvent.HotkeyCancel("chord", System.currentTimeMillis()))
+            waitUntil { !mic.isRecording() && controller.state.value.phase == LivePhase.Idle }
+            delay(150)
+
+            assertEquals("Chord-cancelled PTT must never call STT", 0, sttCalls.get())
+            assertEquals("clear", helper.overlays.lastOrNull())
+
+            // 2. Always-on unmuted: Right Ctrl down + HotkeyCancel (chord) must leave Always-on unpaused and running.
+            prefs = prefs.copy(activationMode = LiveActivationMode.AlwaysOn)
+            controller.applyPrefs(prefs)
+            waitUntil { alwaysOn.isRunning() && controller.state.value.phase == LivePhase.Waiting }
+
+            helper._events.emit(HelperEvent.HotkeyDown(System.currentTimeMillis()))
+            delay(40)
+            helper._events.emit(HelperEvent.HotkeyCancel("chord", System.currentTimeMillis()))
+            delay(100)
+
+            assertTrue("Always-on must keep running after Right-Ctrl chord", alwaysOn.isRunning())
+            assertFalse("Always-on must not pause on Right-Ctrl chord", controller.state.value.alwaysOnPaused)
+            assertEquals(LivePhase.Waiting, controller.state.value.phase)
+            assertEquals("Chord in Always-on must not call STT", 0, sttCalls.get())
+        } finally {
+            alwaysOn.stop()
+            mic.cancel()
             scope.cancel()
             server.shutdown()
         }
