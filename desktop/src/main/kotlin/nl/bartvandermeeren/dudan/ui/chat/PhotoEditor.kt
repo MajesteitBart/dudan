@@ -134,43 +134,37 @@ private fun render(image: Image, edit: Edit): Image {
     val r = edit.bounds
     val width = r.width.roundToInt().coerceAtLeast(1)
     val height = r.height.roundToInt().coerceAtLeast(1)
-    val surface = Surface.makeRasterN32Premul(width, height)
-    val canvas = surface.canvas
-    canvas.save()
-    canvas.translate(-r.left, -r.top)
-    canvas.drawImageRect(
-        image,
-        SkiaRect.makeWH(image.width.toFloat(), image.height.toFloat()),
-        SkiaRect.makeWH(image.width.toFloat(), image.height.toFloat()),
-        FilterMipmap(FilterMode.LINEAR, MipmapMode.LINEAR),
-        null,
-        true,
-    )
-    val paint = Paint().apply {
-        isAntiAlias = true
-        mode = PaintMode.STROKE
-        strokeCap = PaintStrokeCap.ROUND
-    }
-    val dotPaint = Paint().apply {
-        isAntiAlias = true
-        mode = PaintMode.FILL
-    }
-    for (mark in edit.marks) {
-        val argb = mark.color.toArgb()
-        paint.color = argb
-        paint.strokeWidth = mark.thickness
-        dotPaint.color = argb
-        val first = mark.points.firstOrNull() ?: continue
-        canvas.drawCircle(first.x, first.y, mark.thickness / 2f, dotPaint)
-        var prev = first
-        for (i in 1 until mark.points.size) {
-            val next = mark.points[i]
-            canvas.drawLine(prev.x, prev.y, next.x, next.y, paint)
-            prev = next
+    return Surface.makeRasterN32Premul(width, height).use { surface ->
+        val canvas = surface.canvas
+        canvas.translate(-r.left, -r.top)
+        canvas.drawImageRect(
+            image,
+            SkiaRect.makeWH(image.width.toFloat(), image.height.toFloat()),
+            SkiaRect.makeWH(image.width.toFloat(), image.height.toFloat()),
+            FilterMipmap(FilterMode.LINEAR, MipmapMode.LINEAR),
+            null,
+            true,
+        )
+        Paint().use { paint ->
+            paint.isAntiAlias = true
+            paint.strokeCap = PaintStrokeCap.ROUND
+            for (mark in edit.marks) {
+                val first = mark.points.firstOrNull() ?: continue
+                paint.color = mark.color.toArgb()
+                paint.mode = PaintMode.FILL
+                canvas.drawCircle(first.x, first.y, mark.thickness / 2f, paint)
+                paint.mode = PaintMode.STROKE
+                paint.strokeWidth = mark.thickness
+                var prev = first
+                for (i in 1 until mark.points.size) {
+                    val next = mark.points[i]
+                    canvas.drawLine(prev.x, prev.y, next.x, next.y, paint)
+                    prev = next
+                }
+            }
         }
+        surface.makeImageSnapshot()
     }
-    canvas.restore()
-    return surface.makeImageSnapshot()
 }
 
 @Composable
