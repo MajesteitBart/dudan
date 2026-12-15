@@ -18,17 +18,30 @@ object SkillTags {
     /** How [name] is written after the `$`. */
     fun slug(name: String): String = name.trim().lowercase().replace(WHITESPACE, "-").replace(NOT_TAG_CHAR, "")
 
+    /** Browsing skills inserts a tag into the current draft. It never submits or starts another chat. */
+    fun insert(text: String, skill: SkillInfo): String {
+        val tag = slug(skill.name)
+        if (tag.isEmpty() || find(text, listOf(skill)).isNotEmpty()) return text
+        return "\$$tag " + text
+    }
+
+    // A quoted example isn't a request to load a skill. Keep offsets intact for highlighting,
+    // including when queued messages are joined into a single turn.
+    private fun tags(text: String) = TAG.findAll(text).filterNot {
+        text.startsWith("> ", text.lastIndexOf('\n', it.range.first) + 1)
+    }
+
     /** Names of the known [skills] tagged in [text], in order and without repeats. Unknown tags are plain text. */
     fun find(text: String, skills: Collection<SkillInfo>): List<String> {
         if ('$' !in text || skills.isEmpty()) return emptyList()
         val bySlug = skills.associateBy { slug(it.name) }
-        return TAG.findAll(text).mapNotNull { resolve(it.groupValues[1], bySlug.keys)?.let(bySlug::get)?.name }.distinct().toList()
+        return tags(text).mapNotNull { resolve(it.groupValues[1], bySlug.keys)?.let(bySlug::get)?.name }.distinct().toList()
     }
 
     /** Where the known tags in [text] sit, `$` included, for highlighting. */
     fun ranges(text: String, slugs: Set<String>): List<IntRange> {
         if ('$' !in text || slugs.isEmpty()) return emptyList()
-        return TAG.findAll(text).mapNotNull { match ->
+        return tags(text).mapNotNull { match ->
             resolve(match.groupValues[1], slugs)?.let { slug -> match.range.first..match.range.first + slug.length }
         }.toList()
     }

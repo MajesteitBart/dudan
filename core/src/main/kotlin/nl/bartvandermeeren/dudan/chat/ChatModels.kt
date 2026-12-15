@@ -31,7 +31,7 @@ data class ImageRef(val source: String)
  * Marks an answer as a scheduled task's result, which arrives without a question. [title] names the task (its name,
  * else its id), [atMs] when Clark delivered it.
  */
-data class ScheduledLabel(val title: String?, val atMs: Long?)
+data class ScheduledLabel(val title: String?, val atMs: Long?, val jobId: String? = null)
 
 data class UiMessage(
     val id: String,

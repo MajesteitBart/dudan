@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import org.jetbrains.compose.resources.stringResource
@@ -147,7 +148,9 @@ private fun MarkdownBlock(node: Node, style: TextStyle, depth: Int) {
 @Composable
 private fun InlineText(node: Node, style: TextStyle, modifier: Modifier = Modifier) {
     val link = LocalAccent.current.soft
-    val annotated = remember(node, link) { inlineString(node, link) }
+    val inlineCode = Palette.InlineCode
+    val titles = LocalThreadTitles.current
+    val annotated = remember(node, link, inlineCode, titles) { inlineString(node, link, inlineCode, titles) }
     Text(annotated, style = style, color = style.color.takeIf { it != Color.Unspecified } ?: Palette.TextPrimary, modifier = modifier)
 }
 
@@ -175,37 +178,39 @@ private fun ListBlock(node: Node, ordered: Boolean, start: Int, style: TextStyle
     }
 }
 
-private fun inlineString(node: Node, link: Color): AnnotatedString = buildAnnotatedString { appendChildren(node, link) }
+private fun inlineString(node: Node, link: Color, inlineCode: Color, titles: Map<String, String>): AnnotatedString =
+    buildAnnotatedString { appendChildren(node, link, inlineCode, titles) }
 
-private fun AnnotatedString.Builder.appendChildren(parent: Node, link: Color) {
+private fun AnnotatedString.Builder.appendChildren(parent: Node, link: Color, inlineCode: Color, titles: Map<String, String>) {
     var child = parent.firstChild
     while (child != null) {
-        appendInline(child, link)
+        appendInline(child, link, inlineCode, titles)
         child = child.next
     }
 }
 
-private fun AnnotatedString.Builder.appendInline(node: Node, link: Color) {
+private fun AnnotatedString.Builder.appendInline(node: Node, link: Color, inlineCode: Color, titles: Map<String, String>) {
     when (node) {
-        is MdText -> append(node.literal)
-        is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { appendChildren(node, link) }
-        is StrongEmphasis -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { appendChildren(node, link) }
-        is Strikethrough -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { appendChildren(node, link) }
-        is Code -> withStyle(SpanStyle(fontFamily = GoogleSansCode, fontSize = 0.88.em, background = Palette.InlineCode)) {
+        is MdText -> if (node.parent is Link || node.parent is Image) append(node.literal)
+            else append(threadText(node.literal, link, titles))
+        is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { appendChildren(node, link, inlineCode, titles) }
+        is StrongEmphasis -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { appendChildren(node, link, inlineCode, titles) }
+        is Strikethrough -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { appendChildren(node, link, inlineCode, titles) }
+        is Code -> withStyle(SpanStyle(fontFamily = GoogleSansCode, fontSize = 0.88.em, background = inlineCode)) {
             append(" ")
             append(node.literal)
             append(" ")
         }
         is Link -> withLink(
             LinkAnnotation.Url(node.destination, TextLinkStyles(SpanStyle(color = link, textDecoration = TextDecoration.Underline))),
-        ) { if (node.firstChild != null) appendChildren(node, link) else append(node.destination) }
+        ) { if (node.firstChild != null) appendChildren(node, link, inlineCode, titles) else append(node.destination) }
         is Image -> withLink(
             LinkAnnotation.Url(node.destination, TextLinkStyles(SpanStyle(color = link, textDecoration = TextDecoration.Underline))),
-        ) { if (node.firstChild != null) appendChildren(node, link) else append(node.destination) }
+        ) { if (node.firstChild != null) appendChildren(node, link, inlineCode, titles) else append(node.destination) }
         is SoftLineBreak -> append(" ")
         is HardLineBreak -> append("\n")
         is HtmlInline -> append(node.literal)
-        else -> appendChildren(node, link)
+        else -> appendChildren(node, link, inlineCode, titles)
     }
 }
 
@@ -269,24 +274,24 @@ private class TableRowData(val header: Boolean, val cells: List<AnnotatedString>
 @Composable
 private fun TableView(node: TableBlock, style: TextStyle) {
     val link = LocalAccent.current.soft
-    val rows = remember(node, link) {
+    val inlineCode = Palette.InlineCode
+    val titles = LocalThreadTitles.current
+    val rows = remember(node, link, inlineCode, titles) {
         node.children().flatMap { section ->
             section.children().map { row ->
-                TableRowData(section is TableHead, row.children().filterIsInstance<TableCell>().map { inlineString(it, link) })
+                TableRowData(section is TableHead, row.children().filterIsInstance<TableCell>().map { inlineString(it, link, inlineCode, titles) })
             }
         }
     }
     val columns = rows.maxOfOrNull { it.cells.size } ?: 0
     val cellStyle = style.copy(fontSize = 15.sp, lineHeight = 22.sp)
-    TableGrid(rows.size, columns) { r, col ->
+    TableGrid(rows.size, columns, headerRows = rows.takeWhile { it.header }.size) { r, col ->
         val row = rows[r]
         Text(
             row.cells.getOrElse(col) { AnnotatedString("") },
             style = if (row.header) cellStyle.copy(fontWeight = FontWeight.SemiBold) else cellStyle,
             color = Palette.TextPrimary,
-            modifier = Modifier
-                .background(if (row.header) Palette.Surface else Color.Transparent)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
         )
     }
 }
@@ -297,13 +302,18 @@ private fun TableView(node: TableBlock, style: TextStyle) {
  * Cells are measured once because OpenUI components such as LazyRow cannot answer intrinsic queries.
  */
 @Composable
-fun TableGrid(rowCount: Int, columnCount: Int, alignRight: List<Boolean> = emptyList(), cell: @Composable (row: Int, column: Int) -> Unit) {
+fun TableGrid(
+    rowCount: Int, columnCount: Int, alignRight: List<Boolean> = emptyList(), headerRows: Int = 1,
+    cell: @Composable (row: Int, column: Int) -> Unit,
+) {
     if (rowCount == 0 || columnCount == 0) return
+    val headerColor = Palette.Surface
+    val hairline = Palette.Hairline
     val rowBottoms = remember(rowCount) { IntArray(rowCount) }
     Box(
         Modifier
             .horizontalScroll(rememberScrollState())
-            .pane(RoundedCornerShape(16.dp), Color.Transparent, outline = Palette.Hairline),
+            .pane(RoundedCornerShape(16.dp), Color.Transparent, outline = hairline),
     ) {
         Layout(
             content = {
@@ -315,10 +325,14 @@ fun TableGrid(rowCount: Int, columnCount: Int, alignRight: List<Boolean> = empty
                 }
             },
             modifier = Modifier.drawWithContent {
+                // A short label occupies only part of its column. Paint the entire measured header once.
+                if (headerRows > 0) {
+                    drawRect(headerColor, size = Size(size.width, rowBottoms[headerRows - 1].toFloat()))
+                }
                 drawContent()
                 val stroke = 1.dp.toPx()
                 rowBottoms.dropLast(1).forEach { y ->
-                    drawLine(Palette.Hairline, Offset(0f, y.toFloat()), Offset(size.width, y.toFloat()), stroke)
+                    drawLine(hairline, Offset(0f, y.toFloat()), Offset(size.width, y.toFloat()), stroke)
                 }
             },
         ) { measurables, _ ->
@@ -343,7 +357,8 @@ fun TableGrid(rowCount: Int, columnCount: Int, alignRight: List<Boolean> = empty
                     repeat(columnCount) { c ->
                         val measured = placeables[r * columnCount + c]
                         val inset = if (alignRight.getOrElse(c) { false }) widths[c] - measured.width else 0
-                        measured.placeRelative(left + inset, top)
+                        val verticalInset = if (r < headerRows) (heights[r] - measured.height) / 2 else 0
+                        measured.placeRelative(left + inset, top + verticalInset)
                         left += widths[c]
                     }
                     top += heights[r]

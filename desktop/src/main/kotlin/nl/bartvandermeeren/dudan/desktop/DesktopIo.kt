@@ -77,6 +77,102 @@ object DesktopFiles {
         return dialog.files.orEmpty().filter(::isImage)
     }
 
+    /** Windows' own file dialog for any attachment (PDF, video, archive, image, etc.); empty when cancelled. */
+    fun pickFiles(owner: Frame?, title: String): List<File> {
+        val dialog = FileDialog(owner, title, FileDialog.LOAD).apply {
+            isMultipleMode = true
+        }
+        dialog.isVisible = true
+        return dialog.files.orEmpty().filter(File::isFile)
+    }
+
+    /** Best-effort MIME type for an uploaded file. */
+    fun mimeTypeOf(file: File): String {
+        val ext = file.extension.lowercase()
+        val mapped = when (ext) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
+            "svg" -> "image/svg+xml"
+            "pdf" -> "application/pdf"
+            "mp4", "m4v" -> "video/mp4"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "mkv" -> "video/x-matroska"
+            "avi" -> "video/x-msvideo"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "ogg" -> "audio/ogg"
+            "m4a" -> "audio/mp4"
+            "flac" -> "audio/flac"
+            "txt", "log" -> "text/plain"
+            "md", "markdown" -> "text/markdown"
+            "csv" -> "text/csv"
+            "json" -> "application/json"
+            "xml" -> "application/xml"
+            "zip" -> "application/zip"
+            "gz", "tgz" -> "application/gzip"
+            "tar" -> "application/x-tar"
+            "7z" -> "application/x-7z-compressed"
+            "doc" -> "application/msword"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "xls" -> "application/vnd.ms-excel"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "ppt" -> "application/vnd.ms-powerpoint"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            else -> runCatching { java.nio.file.Files.probeContentType(file.toPath()) }.getOrNull()
+        }
+        return mapped?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+    }
+
+    /** Video MIME types that Windows media players may safely open. Executables and scripts are never allowed. */
+    private val SAFE_VIDEO_MIME_EXT = mapOf(
+        "video/mp4" to "mp4",
+        "video/x-m4v" to "m4v",
+        "video/webm" to "webm",
+        "video/quicktime" to "mov",
+        "video/x-matroska" to "mkv",
+        "video/x-msvideo" to "avi",
+    )
+
+    private val SAFE_IMAGE_MIME_EXT = mapOf(
+        "image/png" to "png",
+        "image/jpeg" to "jpg",
+        "image/webp" to "webp",
+        "image/gif" to "gif",
+        "image/bmp" to "bmp",
+    )
+
+    private val SAFE_VIDEO_EXTENSIONS = SAFE_VIDEO_MIME_EXT.values.toSet()
+
+    /** Returns a safe extension when [mime] is an allowed video MIME type, or null otherwise. */
+    fun safeVideoExtension(mime: String): String? =
+        SAFE_VIDEO_MIME_EXT[mime.substringBefore(';').trim().lowercase()]
+
+    /** Derives a safe temp suffix purely from [mime], never from untrusted server file names. */
+    fun safeTempExtension(mime: String): String {
+        val clean = mime.substringBefore(';').trim().lowercase()
+        return SAFE_VIDEO_MIME_EXT[clean] ?: SAFE_IMAGE_MIME_EXT[clean] ?: "bin"
+    }
+
+    /** Writes Windows Mark-of-the-Web (ZoneId=3) onto a downloaded temporary file on NTFS. */
+    fun markFromWeb(file: File) {
+        runCatching {
+            File(file.absolutePath + ":Zone.Identifier").writeText("[ZoneTransfer]\r\nZoneId=3\r\n")
+        }
+    }
+
+    /** Opens a video file with Windows' default player only when its extension is in [SAFE_VIDEO_EXTENSIONS]. */
+    fun openMedia(file: File): Boolean = runCatching {
+        if (!file.isFile) return false
+        val ext = file.extension.lowercase()
+        if (ext !in SAFE_VIDEO_EXTENSIONS) return false
+        java.awt.Desktop.getDesktop().open(file)
+        true
+    }.getOrDefault(false)
+
     /**
      * Windows' own save dialog, over the dudan window that has the focus, starting at [name]; null when
      * cancelled. The dialog asks before replacing a file.
@@ -104,10 +200,13 @@ object DesktopFiles {
     }.getOrNull()
 
     /** Image files copied in Explorer, for Ctrl+V. */
-    fun clipboardFiles(): List<File> = runCatching {
+    fun clipboardFiles(): List<File> = clipboardAllFiles().filter(::isImage)
+
+    /** Any files copied in Explorer, for Ctrl+V (images go to the model, other files upload). */
+    fun clipboardAllFiles(): List<File> = runCatching {
         val clipboard = Toolkit.getDefaultToolkit().systemClipboard
         if (!clipboard.isDataFlavorAvailable(DataFlavor.javaFileListFlavor)) return emptyList()
-        (clipboard.getData(DataFlavor.javaFileListFlavor) as? List<*>).orEmpty().filterIsInstance<File>().filter(::isImage)
+        (clipboard.getData(DataFlavor.javaFileListFlavor) as? List<*>).orEmpty().filterIsInstance<File>().filter(File::isFile)
     }.getOrDefault(emptyList())
 }
 
@@ -129,11 +228,11 @@ class SingleInstance(
      * True when this dudan should run: it's the only one, or the port belongs to some other program.
      * False when a running dudan answered and will show itself.
      */
-    fun claim(): Boolean {
+    fun claim(showExisting: Boolean = true): Boolean {
         val socket = try {
             ServerSocket(port, 4, InetAddress.getLoopbackAddress())
         } catch (_: IOException) {
-            return !otherDudanShowed()
+            return showExisting && !otherDudanShowed()
         }
         server = socket
         thread(isDaemon = true, name = "dudan-instance") {

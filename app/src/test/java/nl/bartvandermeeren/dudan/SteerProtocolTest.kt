@@ -3,6 +3,7 @@ package nl.bartvandermeeren.dudan
 import kotlinx.coroutines.runBlocking
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.WakeTarget
+import nl.bartvandermeeren.dudan.data.receivePrivateWake
 import nl.bartvandermeeren.dudan.data.wakeChannelEnabled
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -79,6 +80,39 @@ class SteerProtocolTest {
             assertTrue(runCatching { at(wrong).verify() }.exceptionOrNull() is HermesApi.HermesException)
         }
         assertEquals(1, attempts)
+    }
+
+    @Test
+    fun aPrivateWakeNeedsAnOpaqueIdAndAnExplicitAcknowledgement() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(204))
+        server.enqueue(MockResponse().setBody("""{"v":"1","w":"opaque_test_wake","text":"reject"}"""))
+        server.enqueue(MockResponse().setBody("""{"v":"1","w":"opaque_test_wake"}"""))
+        server.enqueue(MockResponse().setResponseCode(204))
+        val client = api()
+        assertEquals(null, client.nextPrivateWake())
+        assertTrue(runCatching { client.nextPrivateWake() }.isFailure)
+        val wake = requireNotNull(client.nextPrivateWake())
+        repeat(3) { assertEquals("/v1/push/next", server.takeRequest().path) }
+        client.acknowledgePrivateWake(wake)
+        val ack = server.takeRequest()
+        assertEquals("DELETE", ack.method)
+        assertEquals("/v1/push/wakes/opaque_test_wake", ack.path)
+    }
+
+    @Test
+    fun onlyAnExpiredTargetIsSkippedWhileTransientErrorsLeaveTheWakePending() = runBlocking {
+        val client = api()
+        for (error in listOf(503, 404)) {
+            server.enqueue(MockResponse().setBody("""{"v":"1","w":"opaque_test_wake"}"""))
+            server.enqueue(MockResponse().setResponseCode(error))
+            if (error == 404) server.enqueue(MockResponse().setResponseCode(204))
+            val result = runCatching { client.receivePrivateWake { client.runStatus("test-run") } }
+            assertEquals(error == 404, result.isSuccess)
+            assertEquals("/v1/push/next", server.takeRequest().path)
+            assertEquals("/v1/runs/test-run", server.takeRequest().path)
+            if (error == 404) assertEquals("DELETE", server.takeRequest().method)
+            else assertEquals(2, server.requestCount)
+        }
     }
 
     @Test

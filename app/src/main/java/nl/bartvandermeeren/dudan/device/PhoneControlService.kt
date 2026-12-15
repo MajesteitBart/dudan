@@ -16,6 +16,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import java.io.IOException
+import java.net.BindException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -66,6 +67,7 @@ class PhoneControlService : Service() {
     private suspend fun startServer() {
         val container = appContainer
         val control = container.phoneControl
+        control.setState(PhoneControl.State.Off)
         val settings = container.settings.current()
         if (!settings.phoneControl) {
             stopSelf()
@@ -76,17 +78,22 @@ class PhoneControlService : Service() {
         val handler = McpHandler(control.tools, BuildConfig.VERSION_NAME)
         // No token while the setting is off, so a connection still open from before turns useless.
         val token = { container.settingsSnapshot.value.let { if (it.phoneControl) it.phoneToken else "" } }
+        val useAlternate = container.settings.phonePort() == PhoneControl.ALTERNATE_PORT
+        val preferred = if (useAlternate) PhoneControl.ALTERNATE_PORT else PhoneControl.PORT
+        val fallback = if (useAlternate) PhoneControl.PORT else PhoneControl.ALTERNATE_PORT
         // Debug builds also answer on loopback, for `adb forward` during development.
-        val candidate = McpHttpServer(PhoneControl.PORT, token, handler, acceptsLocal = { local ->
+        val candidate = McpHttpServer(preferred, token, handler, acceptsLocal = { local ->
             Tailnet.isOwnAddress(local) || (BuildConfig.DEBUG && local.isLoopbackAddress)
         })
         try {
-            withContext(Dispatchers.IO) { candidate.start() }
+            withContext(Dispatchers.IO) { candidate.startWithFallback(fallback) }
+            if (candidate.localPort != preferred) container.settings.rememberPhonePort(candidate.localPort)
             server = candidate
             control.setState(PhoneControl.State.Running(candidate.localPort))
         } catch (e: IOException) {
-            Log.w(TAG, "Could not listen on port ${PhoneControl.PORT}", e)
-            control.setState(PhoneControl.State.Failed(e.message ?: e.javaClass.simpleName))
+            candidate.stop()
+            Log.w(TAG, "Could not start phone control", e)
+            control.setState(PhoneControl.State.Failed(portsBusy = e is BindException))
             stopSelf()
         } catch (e: CancellationException) {
             // Turned off while the socket was opening: onDestroy has run and won't see this server.

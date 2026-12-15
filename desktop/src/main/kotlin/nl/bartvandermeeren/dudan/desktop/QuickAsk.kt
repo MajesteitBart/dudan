@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.CompositionLocalProvider
@@ -205,11 +206,10 @@ class QuickAsk(
 fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpenInApp: () -> Unit) {
     val settings by vm.settings.collectAsState()
     val prefs by vm.prefs.collectAsState()
-    DudanTheme(settings.reduceTransparency, Accent.from(settings.accent), Sky.from(settings.sky), prefs.textScale, settings.harness) {
+    DudanTheme(settings.reduceTransparency, Accent.from(settings.accent), Sky.from(settings.sky), prefs.textScale, settings.harness, settings.themeMode) {
         CompositionLocalProvider(LocalOverlayHost provides overlay) {
             val shape = RoundedCornerShape(28.dp)
-            Box(Modifier.fillMaxWidth().clip(shape).border(GlassDefaults.Border, shape)) {
-                GlassBackdrop(Modifier.matchParentSize(), dim = true)
+            Box(Modifier.fillMaxWidth().clip(shape).background(Palette.SheetSolid).border(GlassDefaults.Border, shape)) {
                 QuickAskPanel(quick, vm, onOpenInApp)
             }
             overlay.Layers()

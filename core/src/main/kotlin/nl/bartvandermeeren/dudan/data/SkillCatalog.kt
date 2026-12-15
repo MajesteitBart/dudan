@@ -23,6 +23,7 @@ class SkillCatalog(private val api: HermesApi, private val scope: CoroutineScope
         val error: String? = null,
         val errorStatus: Int? = null,
         val readsSkills: Boolean = false,
+        val readsSkillFiles: Boolean = false,
     )
 
     private val _state = MutableStateFlow(State())
@@ -65,14 +66,15 @@ class SkillCatalog(private val api: HermesApi, private val scope: CoroutineScope
         return try {
             val skills = api.skills()
             // Without the capability the Skills screen shows what the list has, and no SKILL.md.
-            val readsSkills = try {
-                api.capabilities().readsSkills
+            val caps = try {
+                api.capabilities()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                false
+                null
             }
-            if (started == generation) _state.value = State(skills, readsSkills = readsSkills)
+            if (started == generation) _state.value = State(skills, readsSkills = caps?.readsSkills == true,
+                readsSkillFiles = caps?.endpoints?.contains("skill_file") == true)
             skills
         } catch (e: CancellationException) {
             throw e

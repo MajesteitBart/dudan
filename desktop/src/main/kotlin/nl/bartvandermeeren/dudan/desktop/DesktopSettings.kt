@@ -76,7 +76,12 @@ class DesktopSettings(val dir: File = defaultDir()) {
     )
 
     @Serializable
-    private data class StoredConnection(val url: String, val encryptedKey: String, val assistant: String)
+    private data class StoredConnection(
+        val url: String,
+        val encryptedKey: String,
+        val assistant: String,
+        val uploadUrl: String = "",
+    )
 
     @Serializable
     private data class StoredChatGpt(
@@ -100,6 +105,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val chatGpt: StoredChatGpt = StoredChatGpt(),
         /** DPAPI-encrypted, Base64. */
         val openAiApiKey: String = "",
+        /** DPAPI-encrypted, Base64. */
+        val geminiApiKey: String = "",
         val decisionProvider: String = DecisionProvider.OpenAiDecisions.id,
         val decisionEndpoint: String = "",
         /** DPAPI-encrypted, Base64. */
@@ -116,6 +123,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val overlayAccentHex: String = "#0285FF",
         val overlayBgHex: String = "#12151C",
         val overlayInkHex: String = "#F3F5F8",
+        val rollingContextDir: String = "",
     )
 
     @Serializable
@@ -128,8 +136,10 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val userName: String = "",
         val assistantName: String = AppSettings.DEFAULT_ASSISTANT_NAME,
         val reduceTransparency: Boolean = false,
-        val accent: String = "Moon",
+        val accent: String = "Blue",
+        val themeMode: String = "dark",
         val sky: String = "Dusk",
+        val uploadUrl: String = "",
         val showAllChannels: Boolean = false,
         // Rich replies, on as on the phone. A new key: versions before OpenUI was drawn here stored
         // richReplies = false without the user choosing it, and that stays ignored.
@@ -178,16 +188,21 @@ class DesktopSettings(val dir: File = defaultDir()) {
         _prefs.value = next.toPrefs()
     }
 
-    /** Saves the setup form in one go. Models picked on another server may not exist on this one. */
+    /** Saves the setup form in one go. Models and explicit upload URLs picked on another server never carry over. */
     suspend fun saveSetup(serverUrl: String, apiKey: String, userName: String, assistantName: String, harness: Harness = Harness.Default) = edit {
         val url = HermesApi.normalizeBaseUrl(serverUrl)
         val previous = it.activeHarness()
         val sameServer = previous == harness && url == it.serverUrl
         val others = it.otherConnections.toMutableMap()
         if (previous != harness && it.serverUrl.isNotBlank()) {
-            others[previous.name] = StoredConnection(it.serverUrl, it.apiKey, it.assistantName)
+            others[previous.name] = StoredConnection(it.serverUrl, it.apiKey, it.assistantName, it.uploadUrl)
         }
-        others.remove(harness.name)
+        val restored = others.remove(harness.name)
+        val nextUploadUrl = when {
+            sameServer -> it.uploadUrl
+            restored != null && restored.url == url -> restored.uploadUrl
+            else -> ""
+        }
         it.copy(
             serverUrl = url,
             harness = harness.name,
@@ -195,6 +210,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
             apiKey = protect(apiKey.trim()),
             userName = userName.trim(),
             assistantName = assistantName.trim().ifBlank { harness.defaultAssistantName },
+            uploadUrl = nextUploadUrl,
             model = if (sameServer) it.model else StoredModel(),
             assistantModel = if (sameServer) it.assistantModel else StoredModel(),
         )
@@ -209,7 +225,9 @@ class DesktopSettings(val dir: File = defaultDir()) {
     }
 
     suspend fun setAccent(name: String) = edit { it.copy(accent = name) }
+    suspend fun setThemeMode(mode: String) = edit { it.copy(themeMode = mode) }
     suspend fun setSky(name: String) = edit { it.copy(sky = name) }
+    suspend fun setUploadUrl(url: String) = edit { it.copy(uploadUrl = url.trim()) }
     suspend fun setReduceTransparency(value: Boolean) = edit { it.copy(reduceTransparency = value) }
     suspend fun setShowAllChannels(value: Boolean) = edit { it.copy(showAllChannels = value) }
     /** Sets [action]'s combo; null is none. The default isn't saved, so a later version can change it. */
@@ -252,7 +270,9 @@ class DesktopSettings(val dir: File = defaultDir()) {
         assistantName = assistantName.ifBlank { AppSettings.DEFAULT_ASSISTANT_NAME },
         reduceTransparency = reduceTransparency,
         accent = accent,
+        themeMode = themeMode,
         sky = sky,
+        uploadUrl = uploadUrl,
         showAllChannels = showAllChannels,
         richReplies = openUiReplies,
         model = model.toChoice(null),
@@ -291,6 +311,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
             scopes = chatGpt.scopes,
         ),
         openAiApiKey = unprotect(openAiApiKey),
+        geminiApiKey = unprotect(geminiApiKey),
         decisionProvider = DecisionProvider.fromId(decisionProvider),
         decisionEndpoint = decisionEndpoint,
         decisionApiKey = unprotect(decisionApiKey),
@@ -305,6 +326,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         overlayAccentHex = overlayAccentHex.ifBlank { "#0285FF" },
         overlayBgHex = overlayBgHex.ifBlank { "#12151C" },
         overlayInkHex = overlayInkHex.ifBlank { "#F3F5F8" },
+        rollingContextDir = rollingContextDir,
     )
 
     private fun LivePrefs.toStored() = StoredLive(
@@ -322,6 +344,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
             scopes = chatGpt.scopes,
         ),
         openAiApiKey = protect(openAiApiKey.trim()),
+        geminiApiKey = protect(geminiApiKey.trim()),
         decisionProvider = decisionProvider.id,
         decisionEndpoint = decisionEndpoint.trim(),
         decisionApiKey = protect(decisionApiKey.trim()),
@@ -336,6 +359,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         overlayAccentHex = overlayAccentHex.trim().ifBlank { "#0285FF" },
         overlayBgHex = overlayBgHex.trim().ifBlank { "#12151C" },
         overlayInkHex = overlayInkHex.trim().ifBlank { "#F3F5F8" },
+        rollingContextDir = rollingContextDir.trim(),
     )
 
     private fun StoredModel.toChoice(defaultEffort: ReasoningEffort?) = ModelChoice(

@@ -1,0 +1,13 @@
+<resources>
+    <string name="chat_draft_hint">Message %1$s</string>
+    <string name="chat_followup_hint">Follow-up</string>
+    <string name="chat_view_library">Browse earlier conversations</string>
+    <string name="chat_use_skill">Use a skill</string>
+    <string name="chat_voice">Talk live</string>
+    <string name="chat_choose_model">Choose a model</string>
+    <string name="chat_stop_title">Stop the current reply?</string>
+    <string name="chat_stop_detail">Your follow-ups will stay in the queue.</string>
+    <string name="chat_continue">Continue</string>
+    <string name="chat_image_label">Photo %1$d of %2$d</string>
+    <string name="chat_steer">Steer now</string>
+</resources>

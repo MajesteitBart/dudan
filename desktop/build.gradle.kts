@@ -29,8 +29,18 @@ kotlin {
 val sharedResources by tasks.registering(Sync::class) {
     from(rootProject.file("app/src/main/res")) {
         include(
-            "values/strings.xml", "values-nl/strings.xml", "values/agent_screen.xml", "values-nl/agent_screen.xml",
+            "values/strings.xml", "values-nl/strings.xml",
+            "values/agent_screen.xml", "values-nl/agent_screen.xml",
+            "values/browse.xml", "values-nl/browse.xml",
+            "values/browse_refresh.xml", "values-nl/browse_refresh.xml",
+            "values/chat_refresh.xml", "values-nl/chat_refresh.xml",
+            "values/inbox.xml", "values-nl/inbox.xml",
+            "values/media.xml", "values-nl/media.xml",
             "values/outbound_attachments.xml", "values-nl/outbound_attachments.xml",
+            "values/skill_reader.xml", "values-nl/skill_reader.xml",
+            "values/task_details.xml", "values-nl/task_details.xml",
+            "values/today.xml", "values-nl/today.xml",
+            "values/voice_refresh.xml", "values-nl/voice_refresh.xml",
         )
     }
     // Compose resources have no nodpi qualifier; these PNGs are drawn at their own size anyway.
@@ -139,6 +149,7 @@ tasks.test {
     //   MOCK_LANG=en node tools/mock-hermes/server.mjs 8650
     //   ./gradlew :desktop:test -Pdudan.mock=http://127.0.0.1:8650
     providers.gradleProperty("dudan.mock").orNull?.let { systemProperty("dudan.mock", it) }
+    providers.gradleProperty("dudan.uploadMock").orNull?.let { systemProperty("dudan.uploadMock", it) }
     // LiveServerTest asks a real server one question through a saved profile; see its comment.
     providers.gradleProperty("dudan.live").orNull?.let { systemProperty("dudan.live", it) }
     // VoiceLiveTest downloads the voices into this folder and reads aloud through the sound output.

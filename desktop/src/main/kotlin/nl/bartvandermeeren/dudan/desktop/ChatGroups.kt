@@ -8,14 +8,38 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 import nl.bartvandermeeren.dudan.chat.ChatEngine
+import nl.bartvandermeeren.dudan.chat.matchesWords
 import nl.bartvandermeeren.dudan.data.SessionSummary
 
-/**
- * The chat list's groups, after T3 Code's sidebar: the open chats on top, then Working (a turn or
- * background work running here), Snoozed (out of sight until a time) and Settled (done, until something
- * new comes in). A chat is in one group: working beats snoozed, snoozed beats settled.
- */
-enum class ChatGroup { Open, Working, Snoozed, Settled }
+/** A running turn stays in Active, even if the chat was previously put away. */
+enum class ChatGroup { Active, Snoozed, Settled }
+
+// Some older generated names included the language instruction. Only strip a leading
+// label for display, never rename the server chat or replace a meaningful custom title.
+private val titleInstruction = Regex("""^(?:Dutch title|English title|Nederlandse titel|Engelse titel)\s*:\s*""", RegexOption.IGNORE_CASE)
+private val trailingAttachmentNote = Regex("""\s*\[The user(?:\s+attached)?[^\]]*\]?$""", RegexOption.IGNORE_CASE)
+private val whitespace = Regex("""\s+""")
+
+private fun String.withoutInstruction(): String {
+    val cleaned = trim().replace(whitespace, " ").replace(trailingAttachmentNote, "").trim()
+    if (!titleInstruction.containsMatchIn(cleaned)) return cleaned
+    return cleaned.replaceFirst(titleInstruction, "").trim().removeSurrounding("\"").removeSurrounding("“", "”")
+}
+
+val SessionSummary.chatTitle: String
+    get() {
+        val label = displayTitle.withoutInstruction()
+        // Legacy servers use the first 40 characters of the question as an automatic title.
+        // Complete a word split at that boundary, without replacing an independent server title.
+        if (label.length == 40 && label.last().isLetterOrDigit() && preview?.startsWith(label) == true &&
+            preview?.getOrNull(40)?.isLetterOrDigit() == true) {
+            return copy(title = null).displayTitle.withoutInstruction()
+        }
+        return label.ifBlank { copy(title = null).displayTitle.withoutInstruction() }
+    }
+
+val SessionSummary.chatPreview: String?
+    get() = displayPreview?.withoutInstruction()?.takeIf { it.isNotBlank() && !it.equals(chatTitle, ignoreCase = true) }
 
 data class ChatRow(
     val session: SessionSummary,
@@ -26,14 +50,12 @@ data class ChatRow(
 )
 
 data class ChatGroups(
-    val open: List<ChatRow> = emptyList(),
-    val working: List<ChatRow> = emptyList(),
+    val active: List<ChatRow> = emptyList(),
     val snoozed: List<ChatRow> = emptyList(),
     val settled: List<ChatRow> = emptyList(),
 ) {
     fun rows(group: ChatGroup): List<ChatRow> = when (group) {
-        ChatGroup.Open -> open
-        ChatGroup.Working -> working
+        ChatGroup.Active -> active
         ChatGroup.Snoozed -> snoozed
         ChatGroup.Settled -> settled
     }
@@ -45,14 +67,12 @@ data class ChatGroups(
     fun matching(query: String): ChatGroups {
         val needle = query.trim()
         if (needle.isEmpty()) return this
-        fun List<ChatRow>.keep() = filter {
-            it.session.displayTitle.contains(needle, ignoreCase = true) || it.session.preview?.contains(needle, ignoreCase = true) == true
-        }
-        return ChatGroups(open.keep(), working.keep(), snoozed.keep(), settled.keep())
+        fun List<ChatRow>.keep() = filter { matchesWords(needle, it.session.chatTitle, it.session.chatPreview) }
+        return ChatGroups(active.keep(), snoozed.keep(), settled.keep())
     }
 
-    /** The rows in the order the list shows them, skipping [collapsed] groups; Alt+Up and Alt+Down walk it. */
-    fun visible(collapsed: Set<ChatGroup>): List<ChatRow> = ChatGroup.entries.filterNot { it in collapsed }.flatMap(::rows)
+    /** The rows in the order the list shows them, including only [shown] groups; Alt+Up and Alt+Down walk it. */
+    fun visible(shown: Set<ChatGroup>): List<ChatRow> = ChatGroup.entries.filter { it in shown }.flatMap(::rows)
 
     companion object {
         /** Sorts [sessions] into groups. Pinned chats lead every group; the rest follow [sort]. */
@@ -67,19 +87,18 @@ data class ChatGroups(
                 .map { session ->
                     val mark = marks.of(session.id)
                     val running = activity[session.id]
-                    val snoozed = mark.snoozedUntil?.takeIf { it > nowMs }
+                    val snoozed = mark.snoozedUntil?.takeIf { running == null && it > nowMs }
                     val group = when {
-                        running != null -> ChatGroup.Working
+                        running != null -> ChatGroup.Active
                         snoozed != null -> ChatGroup.Snoozed
                         isSettled(session, mark) -> ChatGroup.Settled
-                        else -> ChatGroup.Open
+                        else -> ChatGroup.Active
                     }
                     ChatRow(session, group, isUnread(session, mark, marks.baseline), running, snoozed)
                 }
                 .sortedWith(comparator(sort))
             return ChatGroups(
-                open = rows.filter { it.group == ChatGroup.Open },
-                working = rows.filter { it.group == ChatGroup.Working },
+                active = rows.filter { it.group == ChatGroup.Active },
                 // Soonest back first, as a list of reminders reads.
                 snoozed = rows.filter { it.group == ChatGroup.Snoozed }.sortedBy { it.snoozedUntil },
                 settled = rows.filter { it.group == ChatGroup.Settled },
@@ -100,7 +119,10 @@ data class ChatGroups(
 
         /** Settled, and nothing new since. */
         fun isSettled(session: SessionSummary, mark: ChatMark): Boolean {
+            if (mark.remoteSettled) return session.local || mark.settledCount == null || session.messageCount <= mark.settledCount
             val settled = mark.settled ?: return false
+            // Second-resolution servers can receive two turns within one second.
+            if (!session.local && mark.settledCount != null && session.messageCount > mark.settledCount) return false
             return (session.lastActive ?: 0.0) <= settled + CLOCK_SLACK_S
         }
 
@@ -109,7 +131,7 @@ data class ChatGroups(
             return when (sort) {
                 ThreadSort.Activity -> pinnedFirst.thenByDescending { it.session.lastActive ?: 0.0 }
                 ThreadSort.Created -> pinnedFirst.thenByDescending { it.session.startedAt ?: it.session.lastActive ?: 0.0 }
-                ThreadSort.Title -> pinnedFirst.thenBy(String.CASE_INSENSITIVE_ORDER) { it.session.displayTitle }
+                ThreadSort.Title -> pinnedFirst.thenBy(String.CASE_INSENSITIVE_ORDER) { it.session.chatTitle }
             }
         }
 

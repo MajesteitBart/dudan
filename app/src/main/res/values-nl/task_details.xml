@@ -1,0 +1,31 @@
+<resources>
+    <string name="task_edit_chat">Bewerken in nieuwe chat</string>
+    <string name="task_edit_hint">Tik op het potlood om een wijziging voor te stellen in een nieuwe chat.</string>
+    <string name="task_edit_draft">"Ik wil de geplande taak %1$s als volgt aanpassen: "</string>
+    <string name="task_edit_replace">Niet-opgeslagen tekst en bijlagen weggooien om een nieuwe chat te starten?</string>
+    <string name="task_edit_wait">Wacht tot je bericht is verstuurd en probeer het opnieuw.</string>
+    <string name="task_details">Taakdetails</string>
+    <string name="task_missing_id">Dit resultaat heeft geen taak-ID. De opdracht is niet beschikbaar.</string>
+    <string name="task_prompt_unavailable">De opdracht is via deze verbinding niet beschikbaar.</string>
+    <string name="task_recent_results">Recente resultaten</string>
+    <string name="task_empty_history">Geen recente chatresultaten voor deze taak.</string>
+    <string name="task_open_message">Bekijk bericht in chat</string>
+    <string name="task_open_chat">Open chat met resultaten</string>
+    <string name="task_settings">Taakinstellingen</string>
+    <string name="task_profile">Profiel</string>
+    <string name="task_default_profile">%1$s (standaard)</string>
+    <string name="task_provider">Aanbieder</string>
+    <string name="task_type">Taaktype</string>
+    <string name="task_script">Alleen script</string>
+    <string name="task_gated">Agent na controle</string>
+    <string name="task_agent">Agent</string>
+    <string name="task_calls">Max. modelaanroepen</string>
+    <string name="task_timeout">Tijdslimiet</string>
+    <string name="task_zone">Tijdzone</string>
+    <string name="task_think_off">Uit</string>
+    <string name="task_think_minimal">Minimaal</string>
+    <string name="task_think_low">Laag</string>
+    <string name="task_think_medium">Gemiddeld</string>
+    <string name="task_think_high">Hoog</string>
+    <string name="task_think_xhigh">Extra hoog</string>
+</resources>

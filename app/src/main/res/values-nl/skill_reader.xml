@@ -1,0 +1,6 @@
+<resources>
+    <string name="skill_files_limited">Deze verbinding toont alleen bestandsnamen. Je kunt SKILL.md wel lezen.</string>
+    <string name="skill_file_unavailable">Dit bestand is niet beschikbaar of kan niet als tekst worden weergegeven.</string>
+    <string name="skill_file_empty">Dit bestand is leeg.</string>
+    <string name="skill_scroll">Leespositie</string>
+</resources>

@@ -613,8 +613,11 @@ class ChatEngine(
 
     // ---- Session list ---------------------------------------------------------------------------
 
+    private var sessionRefresh: Job? = null
+
     fun refreshSessions() {
-        scope.launch {
+        sessionRefresh?.cancel()
+        sessionRefresh = scope.launch {
             _sessions.update { it.copy(loading = true) }
             try {
                 val s = currentSettings()
@@ -622,17 +625,43 @@ class ChatEngine(
                     _sessions.value = SessionsState(loadedOnce = true)
                     return@launch
                 }
-                val items = api.listSessions(source = if (s.showAllChannels) null else "api_server")
-                val sorted = items.sortedWith(
+                val source = if (s.showAllChannels) null else "api_server"
+                val listing = api.sessionListing(source)
+                val sorted = listing.sessions.sortedWith(
                     compareByDescending<SessionSummary> { it.pinned }.thenByDescending { it.lastActive ?: 0.0 },
                 )
                 _sessions.value = SessionsState(sorted, loading = false, error = null, loadedOnce = true)
+                if (listing.titlesPending) refreshTitles(api.forServer(s.server), source)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 val message = e.userMessage(currentSettings().harness)
                 _sessions.update { it.copy(loading = false, error = message, loadedOnce = true) }
             }
+        }
+    }
+
+    /** Names arrive after the initial list. Avoid a spinner, a reorder, or overwriting a manual rename. */
+    private suspend fun refreshTitles(client: HermesApi, source: String?) {
+        for (pause in listOf(2_000L, 4_000L, 8_000L, 16_000L, 30_000L)) {
+            delay(pause)
+            val page = try {
+                client.sessionListing(source)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return // Titles are optional. Keep the current chat list on a network failure.
+            }
+            val named = page.sessions.filter { !it.title.isNullOrBlank() }.associateBy { it.id }
+            _sessions.update { state ->
+                state.copy(items = state.items.map { chat ->
+                    val match = named[chat.id]
+                    if (chat.title.isNullOrBlank() && match != null && !chat.local &&
+                        chat.startedAt == match.startedAt && chat.preview == match.preview) chat.copy(title = match.title)
+                    else chat
+                })
+            }
+            if (!page.titlesPending) return
         }
     }
 

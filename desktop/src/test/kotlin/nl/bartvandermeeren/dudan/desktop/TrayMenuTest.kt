@@ -27,7 +27,7 @@ class TrayMenuTest {
     }
 
     @Test
-    fun eachItemDoesWhatItSays() = runDesktopComposeUiTest(width = 410, height = 230) {
+    fun eachItemDoesWhatItSays() = runDesktopComposeUiTest(width = 410, height = 300) {
         val chosen = mutableListOf<String>()
         setContent {
             DudanTheme {
@@ -37,6 +37,10 @@ class TrayMenuTest {
                         quickKeys = "Ctrl+Alt+Space",
                         onOpen = { chosen += "open" },
                         onQuickAsk = { chosen += "quick" },
+                        liveStatus = "On",
+                        onLive = { chosen += "live" },
+                        alwaysOnStatus = "Off",
+                        onToggleAlwaysOn = { chosen += "always_on" },
                         onQuit = { chosen += "quit" },
                         modifier = Modifier.align(Alignment.BottomEnd).padding(14.dp).width(336.dp),
                     )
@@ -46,7 +50,9 @@ class TrayMenuTest {
         shot("tray-menu")
         onNodeWithText("Open dudan").performClick()
         onNodeWithText("Ask a quick question").performClick()
+        onNodeWithText("Dudan Live").performClick()
+        onNodeWithText("Always-on listening").performClick()
         onNodeWithText("Quit dudan").performClick()
-        assertEquals(listOf("open", "quick", "quit"), chosen)
+        assertEquals(listOf("open", "quick", "live", "always_on", "quit"), chosen)
     }
 }

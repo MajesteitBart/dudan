@@ -10,19 +10,21 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.io.File
 import java.io.IOException
@@ -45,6 +47,7 @@ import nl.bartvandermeeren.dudan.ui.components.pane
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
 private const val PREVIEW_MAX_DIMENSION = 1600
+internal const val LIBRARY_THUMBNAIL_DIMENSION = 512
 
 /** Decoded previews by SHA-256, so scrolling back to an image doesn't download it again. */
 private val previewCache = object : LruCache<String, ImageBitmap>(24 * 1024 * 1024) {
@@ -60,14 +63,14 @@ private val previewDecodes = Semaphore(1)
 /**
  * Files the agent returned with an answer; see docs/outbound-attachments.md. Images show at their own
  * aspect ratio, and every file has Save file, which asks Android's document picker where it goes.
- * Nothing is opened or installed. A preview stops downloading when its row scrolls away; a save runs in
+ * Media opens inside the app. A preview stops downloading when its row scrolls away; a save runs in
  * [saves], so it keeps going until the chat closes.
  */
 @Composable
-fun OutboundAttachments(api: HermesApi, sessionId: String, attachments: List<OutboundAttachment>, saves: AttachmentSaves) {
+internal fun OutboundAttachments(api: HermesApi, sessionId: String, attachments: List<OutboundAttachment>, saves: AttachmentSaves, onUse: AcceptPhoto? = null) {
     // Metadata names its chat; a file listed under another chat doesn't show in this one.
     attachments.filter { it.sessionId == sessionId }.forEach { file ->
-        key(file.inputId, file.index, file.sha256) { OutboundAttachmentItem(api, file, saves) }
+        key(file.inputId, file.index, file.sha256) { OutboundAttachmentItem(api, file, saves, onUse) }
     }
 }
 
@@ -120,7 +123,9 @@ class AttachmentSaves(private val scope: CoroutineScope) {
 }
 
 @Composable
-private fun OutboundAttachmentItem(api: HermesApi, file: OutboundAttachment, saves: AttachmentSaves) {
+private fun OutboundAttachmentItem(api: HermesApi, file: OutboundAttachment, saves: AttachmentSaves, onUse: AcceptPhoto?) {
+    var expanded by remember { mutableStateOf<Media?>(null) }
+    expanded?.let { MediaViewer(it, onClose = { expanded = null }, onUse = onUse) }
     val context = LocalContext.current
     val wantsPreview = file.previewable && file.sha256 !in noPreview
     var preview by remember { mutableStateOf(if (wantsPreview) previewCache.get(file.sha256) else null) }
@@ -157,45 +162,52 @@ private fun OutboundAttachmentItem(api: HermesApi, file: OutboundAttachment, sav
     }
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        preview?.let { bitmap ->
-            Image(
-                bitmap,
-                contentDescription = file.name,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .heightIn(max = 320.dp)
-                    .aspectRatio(bitmap.width.toFloat() / bitmap.height)
-                    .clip(RoundedCornerShape(18.dp)),
-            )
-        }
-        Row(
-            Modifier
-                .widthIn(max = 360.dp)
-                .fillMaxWidth()
-                .pane(RoundedCornerShape(18.dp), Palette.Card)
-                .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            FileKind(file.mime, file.name)
-            Column(Modifier.weight(1f)) {
-                Text(file.name, style = MaterialTheme.typography.labelLarge, color = Palette.TextPrimary, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                Text(formatBytes(file.size), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
-            }
-            TextButton(
-                onClick = {
-                    if (!picking) {
-                        picking = true
-                        save.launch(file.name)
+        Column(
+            Modifier.widthIn(max = 420.dp).fillMaxWidth().pane(RoundedCornerShape(20.dp), Palette.ChromeSolid)
+                .then(when {
+                    preview != null -> Modifier.clickable(onClickLabel = stringResource(R.string.media_view)) {
+                        expanded = Media.Photo { preview?.asAndroidBitmap() }
                     }
-                },
-                enabled = !saving && !picking,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.attachment_save))
+                    file.mime.startsWith("video/") -> Modifier.clickable(onClickLabel = stringResource(R.string.media_play)) {
+                        expanded = Media.ReturnedVideo(api, file)
+                    }
+                    else -> Modifier
+                }),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            preview?.let { bitmap ->
+                Image(
+                    bitmap,
+                    contentDescription = file.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.heightIn(max = 320.dp).aspectRatio(bitmap.width.toFloat() / bitmap.height),
+                )
             }
+            Row(
+                Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                FileKind(file.mime, file.name)
+                Column(Modifier.weight(1f)) {
+                    Text(file.name, style = MaterialTheme.typography.labelLarge, color = Palette.TextPrimary)
+                    Text(formatBytes(file.size), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
+                }
+                IconButton(
+                    onClick = {
+                        if (!picking) {
+                            picking = true
+                            save.launch(file.name)
+                        }
+                    },
+                    enabled = !saving && !picking,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(Icons.Outlined.Download, stringResource(R.string.attachment_save), modifier = Modifier.size(21.dp))
+                }
+            }
+            if (loading || saving) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
-        if (loading || saving) LinearProgressIndicator(Modifier.widthIn(max = 360.dp).fillMaxWidth())
         previewProblem?.let { message ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(message), style = MaterialTheme.typography.bodySmall, color = Palette.Danger, modifier = Modifier.weight(1f, fill = false))
@@ -262,13 +274,21 @@ private fun documentSize(resolver: ContentResolver, uri: Uri): Long? = runCatchi
  * Downloads [file] into a private temporary file, runs [use] on the verified copy off the main thread
  * and deletes it again, also when anything fails or the caller leaves.
  */
-private suspend fun <T> withVerifiedFile(context: Context, api: HermesApi, file: OutboundAttachment, use: suspend (File) -> T): T {
+internal suspend fun <T> withVerifiedFile(context: Context, api: HermesApi, file: OutboundAttachment, use: suspend (File) -> T): T {
     val temp = withContext(Dispatchers.IO) { AttachmentTemp.create(context) }
     try {
         api.downloadAttachment(file, temp)
         return withContext(Dispatchers.IO) { use(temp) }
     } finally {
         temp.delete()
+    }
+}
+
+/** Grid previews use the same size, digest and pixel checks as the chat, with a tighter data budget. */
+internal suspend fun libraryThumbnail(context: Context, api: HermesApi, file: OutboundAttachment): ImageBitmap? {
+    if (!file.previewable || file.size > 2L * 1024 * 1024) return null
+    return withVerifiedFile(context, api, file) { temp ->
+        previewDecodes.withPermit { decodePreview(temp, LIBRARY_THUMBNAIL_DIMENSION) }
     }
 }
 
@@ -294,13 +314,13 @@ private class NoPreview(message: String) : IOException(message)
  * Decodes a verified image at most [PREVIEW_MAX_DIMENSION] on its longest side. An image past
  * [ImageLimits] for its format is refused before decoding.
  */
-private fun decodePreview(file: File): ImageBitmap {
+private fun decodePreview(file: File, maxDimension: Int = PREVIEW_MAX_DIMENSION): ImageBitmap {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, bounds)
     val maxPixels = file.inputStream().buffered().use(ImageLimits::maxPixels)
     if (!ImageLimits.allows(bounds.outWidth, bounds.outHeight, maxPixels)) throw NoPreview("Unsupported image size")
     var sample = 1
-    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > PREVIEW_MAX_DIMENSION) sample *= 2
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxDimension) sample *= 2
     val options = BitmapFactory.Options().apply { inSampleSize = sample }
     return BitmapFactory.decodeFile(file.path, options)?.asImageBitmap() ?: throw NoPreview("Invalid image")
 }

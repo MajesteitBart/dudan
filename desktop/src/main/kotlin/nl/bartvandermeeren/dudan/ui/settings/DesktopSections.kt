@@ -126,7 +126,7 @@ fun ShortcutsSection(vm: MainViewModel, settings: AppSettings, shortcutTaken: Bo
     val prefs by vm.prefs.collectAsState()
     // Leaving Settings mid-recording mustn't leave the window swallowing keys.
     DisposableEffect(Unit) { onDispose { vm.stopRecording() } }
-    Section(stringResource(Res.string.desktop_section_shortcuts)) {
+    Section {
         Text(stringResource(Res.string.desktop_shortcuts_intro), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
         ShortcutAction.entries.forEach { action ->
             val combo = prefs.shortcut(action)
@@ -217,7 +217,7 @@ private fun RecordingHint(vm: MainViewModel, action: ShortcutAction) {
 @Composable
 fun ReadAloudSection(vm: MainViewModel, settings: AppSettings) {
     val prefs by vm.prefs.collectAsState()
-    Section(stringResource(Res.string.desktop_section_read_aloud)) {
+    Section {
         Text(stringResource(Res.string.desktop_read_aloud_intro), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
         Toggle(stringResource(Res.string.desktop_read_aloud_auto), stringResource(Res.string.desktop_read_aloud_auto_detail), prefs.readAloud) { on ->
             vm.update { setReadAloud(on) }

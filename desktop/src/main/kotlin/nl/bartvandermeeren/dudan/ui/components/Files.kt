@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Slideshow
 import androidx.compose.material.icons.outlined.TableChart
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -32,17 +33,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
-import org.jetbrains.compose.resources.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.util.Locale
-import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.data.FileRef
+import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
+import org.jetbrains.compose.resources.stringResource
 
 /** A picked file that isn't a photo: it goes to the upload service on the Hermes host. */
 data class PickedFile(val name: String, val mime: String, val size: Long, val upload: UploadState = UploadState.Uploading(0))
@@ -103,20 +103,27 @@ fun FileBadge(file: FileRef, modifier: Modifier = Modifier) {
 @Composable
 internal fun FileKind(mime: String, name: String) {
     Box(Modifier.size(40.dp).pane(RoundedCornerShape(12.dp), Palette.Surface, outline = Palette.Hairline), contentAlignment = Alignment.Center) {
-        Icon(fileIcon(mime, name), contentDescription = null, tint = Palette.Icon, modifier = Modifier.size(22.dp))
+        if (mime.startsWith("video/")) Icon(Icons.Rounded.PlayArrow, null, tint = LocalAccent.current.soft, modifier = Modifier.size(26.dp))
+        else Icon(fileIcon(mime, name), contentDescription = null, tint = Palette.Icon, modifier = Modifier.size(22.dp))
     }
 }
 
 /** A file in the prompt bar: its name, the upload's progress, and a retry when it failed. */
 @Composable
-fun FileChip(file: PickedFile, onRemove: () -> Unit, onRetry: () -> Unit) {
+fun FileChip(file: PickedFile, onRemove: () -> Unit, onRetry: () -> Unit, onPreview: (() -> Unit)? = null) {
     val failed = file.upload as? UploadState.Failed
-    Box(Modifier.size(width = 232.dp, height = 72.dp)) {
+    Box(Modifier.size(width = 232.dp, height = 80.dp)) {
         Row(
             Modifier
                 .fillMaxSize()
                 .pane(RoundedCornerShape(16.dp), Palette.Card, outline = if (failed != null) Palette.Danger.copy(alpha = 0.5f) else null)
-                .then(if (failed != null) Modifier.clickable(onClick = onRetry) else Modifier)
+                .then(
+                    when {
+                        onPreview != null -> Modifier.clickable(onClickLabel = stringResource(Res.string.media_play), onClick = onPreview)
+                        failed != null -> Modifier.clickable(onClick = onRetry)
+                        else -> Modifier
+                    },
+                )
                 .padding(start = 10.dp, end = 30.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -144,7 +151,7 @@ fun FileChip(file: PickedFile, onRemove: () -> Unit, onRetry: () -> Unit) {
                         )
                     }
                     is UploadState.Done -> Text(formatBytes(file.size), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
-                    is UploadState.Failed -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    is UploadState.Failed -> Row(Modifier.clickable(onClick = onRetry), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null, tint = Palette.Danger, modifier = Modifier.size(14.dp))
                         Text(stringResource(Res.string.upload_failed_retry), style = MaterialTheme.typography.bodySmall, color = Palette.Danger, maxLines = 1)
                     }
@@ -160,7 +167,7 @@ fun FileChip(file: PickedFile, onRemove: () -> Unit, onRetry: () -> Unit) {
                 .clickable(onClick = onRemove),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Outlined.Close, contentDescription = stringResource(Res.string.action_remove), tint = Color.White, modifier = Modifier.size(14.dp))
+            Icon(Icons.Outlined.Close, contentDescription = stringResource(Res.string.action_remove), tint = Palette.Icon, modifier = Modifier.size(14.dp))
         }
     }
 }

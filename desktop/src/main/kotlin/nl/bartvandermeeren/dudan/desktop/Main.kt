@@ -35,40 +35,56 @@ import java.awt.dnd.DropTargetAdapter
 import java.awt.dnd.DropTargetDropEvent
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
+import java.awt.event.WindowStateListener
 import java.io.File
+import java.util.concurrent.TimeUnit
 import javax.swing.SwingUtilities
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.chat.BackgroundStatus
-import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
+import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.DudanRoot
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
+import nl.bartvandermeeren.dudan.ui.components.LocalWindowChrome
 import nl.bartvandermeeren.dudan.ui.components.LocalWindowShown
 import nl.bartvandermeeren.dudan.ui.components.OverlayHost
+import nl.bartvandermeeren.dudan.ui.components.WindowChromeState
+import nl.bartvandermeeren.dudan.ui.components.WindowControlsTotalWidth
 import nl.bartvandermeeren.dudan.ui.settings.label
-import nl.bartvandermeeren.dudan.ui.theme.Palette
-import nl.bartvandermeeren.dudan.ui.theme.Sky
+import nl.bartvandermeeren.dudan.ui.theme.rememberSystemDarkTheme
+import androidx.compose.ui.graphics.Color
 import nl.bartvandermeeren.dudan.voice.SpeechText
 import org.jetbrains.compose.resources.getString
-import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 
-fun main() {
+fun main(args: Array<String>) {
     var showFromOutside: () -> Unit = {}
     val instance = SingleInstance { SwingUtilities.invokeLater { showFromOutside() } }
-    if (!instance.claim()) return
+    if (!instance.claim(showExisting = true)) return
+
+    val store = DesktopSettings()
+    val inboxScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val askReady = CompletableDeferred<(String, PreparedImage) -> Boolean>()
+    inboxScope.launch {
+        VoiceInbox.listen { prompt, image ->
+            val handler = askReady.await()
+            withContext(Dispatchers.Main.immediate) { handler(prompt, image) }
+        }
+    }
 
     // The Swing event thread, so the chat engine's state changes where Compose reads it.
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    val store = DesktopSettings()
     val vm = MainViewModel(store, appScope)
     val quick = QuickAsk(vm, appScope)
 
@@ -90,6 +106,21 @@ fun main() {
         }
         showFromOutside = ::showMain
         vm.onLiveBringToFront = ::showMain
+        LaunchedEffect(vm) {
+            askReady.complete { prompt, image ->
+                val quickDraft = quick.visible && (quick.text.isNotBlank() || quick.attachScreen)
+                if (quickDraft || overlay.hasModal || overlay.hasDarkFullBleed || !vm.askFromVoice(prompt, image)) {
+                    false
+                } else {
+                    if (quick.visible) quick.close()
+                    notifiedSession = null
+                    trayMenuAt = null
+                    showMain()
+                    SwingUtilities.invokeLater { showMain() }
+                    true
+                }
+            }
+        }
 
         // A click on the icon or on a reply's notification: open dudan on the chat that answered.
         fun openFromTray() {
@@ -97,8 +128,7 @@ fun main() {
             notifiedSession = null
             showMain()
         }
-        val icon = painterResource(Res.drawable.dudan_app_icon)
-        val tray = remember { DesktopTray(DesktopTray.image(icon), "dudan", onOpen = ::openFromTray, onMenu = { trayMenuAt = it }) }
+        val tray = remember { DesktopTray(DesktopIcons.trayImage(), "dudan", onOpen = ::openFromTray, onMenu = { trayMenuAt = it }) }
         DisposableEffect(tray) { onDispose { tray.remove() } }
 
         // The quick question's keys (Ctrl+Alt+Space unless changed), unless removed or another app holds them.
@@ -116,6 +146,7 @@ fun main() {
         // A reply that comes in while dudan isn't looking at that chat gets a notification; the tray icon opens it.
         LaunchedEffect(Unit) {
             vm.engine.completedTurns.filterNotNull().collect { turn ->
+                if (vm.marks.current.value.of(turn.sessionId).muted) return@collect
                 val onScreen = (mainFocused && vm.screen == Screen.Chat && vm.currentId.value == turn.sessionId) ||
                     (quick.visible && quick.sessionId == turn.sessionId)
                 if (onScreen) return@collect
@@ -130,6 +161,7 @@ fun main() {
             vm.engine.backgroundResults.collect { arrival ->
                 val result = arrival.result
                 if (result.interim) return@collect
+                if (vm.marks.current.value.of(arrival.sessionId).muted) return@collect
                 val onScreen = (mainFocused && vm.screen == Screen.Chat && vm.currentId.value == arrival.sessionId) ||
                     (quick.visible && quick.sessionId == arrival.sessionId)
                 if (onScreen) return@collect
@@ -155,17 +187,20 @@ fun main() {
                 onToggleAlwaysOn = {
                     val livePrefs = vm.prefs.value.live
                     when {
-                        livePrefs.activationMode != LiveActivationMode.AlwaysOn -> {
+                        livePrefs.activationMode != nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode.AlwaysOn -> {
                             vm.live.setAlwaysOnPaused(false)
-                            vm.update { setLivePrefs { it.copy(activationMode = LiveActivationMode.AlwaysOn) } }
+                            vm.update { setLivePrefs { it.copy(activationMode = nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode.AlwaysOn) } }
                         }
                         vm.live.state.value.alwaysOnPaused -> vm.live.setAlwaysOnPaused(false)
-                        else -> vm.update { setLivePrefs { it.copy(activationMode = LiveActivationMode.PushToTalk) } }
+                        else -> vm.update { setLivePrefs { it.copy(activationMode = nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode.PushToTalk) } }
                     }
                 },
                 onQuit = {
                     vm.live.stopService()
+                    inboxScope.cancel()
                     tray.remove()
+                    vm.flushDrafts()
+                    kotlinx.coroutines.runBlocking { vm.marks.flush() }
                     instance.release()
                     exitApplication()
                 },
@@ -176,24 +211,29 @@ fun main() {
         val mainState = rememberWindowState(size = DpSize(1180.dp, 820.dp), position = WindowPosition(Alignment.Center))
         val trayRunning = quickKeys?.let { stringResource(Res.string.desktop_tray_running, it.label()) } ?: stringResource(Res.string.desktop_tray_running_plain)
         val pickTitle = stringResource(Res.string.desktop_pick_images)
+        val pickFilesTitle = stringResource(Res.string.desktop_pick_files)
+        fun hideToTray() {
+            // Closing keeps dudan in the tray, where the shortcut and replies still reach it.
+            mainVisible = false
+            if (!toldAboutTray) {
+                toldAboutTray = true
+                tray.notify("dudan", trayRunning)
+            }
+        }
         Window(
-            onCloseRequest = {
-                // Closing keeps dudan in the tray, where the shortcut and replies still reach it.
-                mainVisible = false
-                if (!toldAboutTray) {
-                    toldAboutTray = true
-                    tray.notify("dudan", trayRunning)
-                }
-            },
+            onCloseRequest = ::hideToTray,
             visible = mainVisible,
             state = mainState,
             title = "dudan",
-            icon = icon,
+            icon = null,
             onPreviewKeyEvent = { event -> mainWindowKeys(event, vm, overlay) },
         ) {
+            var frameless by remember(window) { mutableStateOf(false) }
+            var maximized by remember(window) { mutableStateOf(WindowChrome.isMaximized(window)) }
             DisposableEffect(window) {
                 mainWindow = window
-                window.minimumSize = Dimension(720, 540)
+                window.iconImages = DesktopIcons.windowImages
+                window.minimumSize = Dimension(480, 520)
                 val focus = object : WindowAdapter() {
                     override fun windowGainedFocus(e: WindowEvent) {
                         mainFocused = true
@@ -205,24 +245,74 @@ fun main() {
                         vm.onWindowBlurred()
                     }
                 }
+                val stateListener = WindowStateListener {
+                    maximized = WindowChrome.isMaximized(window)
+                }
                 window.addWindowFocusListener(focus)
-                // Pictures dragged from Explorer go into the prompt bar.
+                window.addWindowStateListener(stateListener)
+                // Files and pictures dragged from Explorer go into the prompt bar.
                 window.dropTarget = DropTarget(window, DnDConstants.ACTION_COPY, object : DropTargetAdapter() {
                     override fun drop(event: DropTargetDropEvent) {
                         event.acceptDrop(DnDConstants.ACTION_COPY)
                         val files = runCatching { event.transferable.getTransferData(DataFlavor.javaFileListFlavor) as List<*> }.getOrDefault(emptyList<File>())
-                        vm.addImageFiles(files.filterIsInstance<File>().filter(DesktopFiles::isImage))
+                        val dropped = files.filterIsInstance<File>().filter(File::isFile)
+                        if (dropped.isNotEmpty() && vm.settings.value.isConfigured) {
+                            if (vm.screen != Screen.Chat) vm.screen = Screen.Chat
+                            vm.addFiles(dropped)
+                        }
                         event.dropComplete(true)
                     }
                 }, true)
-                onDispose { window.removeWindowFocusListener(focus) }
+                onDispose {
+                    window.removeWindowFocusListener(focus)
+                    window.removeWindowStateListener(stateListener)
+                    WindowChrome.uninstall(window)
+                }
             }
-            // The title bar in the sky's top color, also after the sky changes in Settings.
-            val sky = Sky.from(vm.settings.collectAsState().value.sky)
-            LaunchedEffect(window, sky, mainVisible) { if (mainVisible) WindowChrome.apply(window, sky.top, Palette.TextPrimary) }
+            // The window chrome follows Light / Dark / System mode live, including Windows theme changes.
+            val themeMode = vm.settings.collectAsState().value.themeMode
+            val systemDark = rememberSystemDarkTheme(themeMode == "system")
+            val dark = when (themeMode) {
+                "light" -> false
+                "system" -> systemDark
+                else -> true
+            }
+            LaunchedEffect(window, dark, mainVisible) {
+                if (mainVisible) {
+                    window.iconImages = DesktopIcons.windowImages
+                    val caption = if (dark) Color(0xFF000000) else Color(0xFFF6F6F8)
+                    val text = if (dark) Color(0xFFECEFF4) else Color(0xFF141820)
+                    WindowChrome.apply(window, caption, text, dark = dark)
+                    frameless = WindowChrome.installFrameless(window)
+                    maximized = WindowChrome.isMaximized(window)
+                }
+            }
+            val hasModal = overlay.hasModal
+            LaunchedEffect(window, frameless, hasModal) {
+                if (frameless) WindowChrome.setDragEnabled(window, !hasModal)
+            }
+            val chromeState = remember(window, frameless, maximized) {
+                if (!frameless) WindowChromeState()
+                else WindowChromeState(
+                    active = true,
+                    controlsWidth = WindowControlsTotalWidth,
+                    isMaximized = maximized,
+                    onMinimize = { WindowChrome.minimize(window) },
+                    onToggleMaximize = {
+                        WindowChrome.toggleMaximize(window)
+                        maximized = WindowChrome.isMaximized(window)
+                    },
+                    onClose = ::hideToTray,
+                    onSetDragRect = { token, rect -> WindowChrome.setDragRect(window, token, rect) },
+                    onRemoveDragRect = { token -> WindowChrome.removeDragRect(window, token) },
+                    onSetExcludeRect = { token, rect -> WindowChrome.setExcludeRect(window, token, rect) },
+                    onRemoveExcludeRect = { token -> WindowChrome.removeExcludeRect(window, token) },
+                )
+            }
             val actions = remember(window) {
                 ChatHostActions(
                     onPickImages = { vm.addImageFiles(DesktopFiles.pickImages(window, pickTitle)) },
+                    onPickFiles = { vm.addFiles(DesktopFiles.pickFiles(window, pickFilesTitle)) },
                     onScreenshot = {
                         vm.attachLater {
                             // Out of the way first, so the picture shows what's behind dudan.
@@ -235,7 +325,10 @@ fun main() {
                     },
                 )
             }
-            CompositionLocalProvider(LocalWindowShown provides (mainVisible && !mainState.isMinimized)) {
+            CompositionLocalProvider(
+                LocalWindowShown provides (mainVisible && !mainState.isMinimized),
+                LocalWindowChrome provides chromeState,
+            ) {
                 DudanRoot(vm, overlay, actions, shortcutTaken)
             }
         }
@@ -244,6 +337,7 @@ fun main() {
         }
     } finally {
         vm.live.stopService()
+        inboxScope.cancel()
     }
 }
 
@@ -261,17 +355,31 @@ internal fun mainWindowKeys(event: KeyEvent, vm: MainViewModel, overlay: Overlay
     val shortcut = vm.shortcutFor(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed)
     return when {
         event.key == Key.Escape -> overlay.dismissTop() ||
-            (vm.screen == Screen.Settings).also { if (it) vm.screen = Screen.Chat } ||
-            vm.searchQuery.value.isNotEmpty().also { if (it) vm.searchQuery.value = "" } ||
+            (vm.screen != Screen.Chat).also {
+                if (it) vm.screen = if (vm.browseTargets.returnToResults) Screen.Search else Screen.Chat
+            } ||
+            (vm.screen == Screen.Chat && vm.canReturnToThread).also { if (it) vm.returnToThread() } ||
+            vm.closeSearch() ||
             vm.stopSpeaking()
+        event.isAltPressed && event.key == Key.DirectionLeft -> when {
+            vm.screen != Screen.Chat -> {
+                vm.screen = if (vm.browseTargets.returnToResults) Screen.Search else Screen.Chat
+                true
+            }
+            vm.canReturnToThread -> {
+                vm.returnToThread()
+                true
+            }
+            else -> false
+        }
         shortcut != null -> {
             vm.perform(shortcut)
             true
         }
         event.isCtrlPressed && event.key == Key.V && vm.screen == Screen.Chat -> {
-            val files = DesktopFiles.clipboardFiles()
+            val files = DesktopFiles.clipboardAllFiles()
             if (files.isNotEmpty()) {
-                vm.addImageFiles(files)
+                vm.addFiles(files)
                 return true
             }
             // Text pastes go on to the prompt bar; only a picture is taken here.
@@ -304,10 +412,11 @@ private fun QuickAskWindow(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -
         transparent = true,
         alwaysOnTop = true,
         resizable = false,
-        icon = painterResource(Res.drawable.dudan_app_icon),
+        icon = null,
         onPreviewKeyEvent = { event -> quickWindowKeys(event, quick, vm, overlay) },
     ) {
         DisposableEffect(window) {
+            window.iconImages = DesktopIcons.windowImages
             val focus = object : WindowAdapter() {
                 override fun windowLostFocus(e: WindowEvent) {
                     // Clicking elsewhere puts it away, as tapping outside the phone's overlay does.

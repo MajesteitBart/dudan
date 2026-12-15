@@ -1,0 +1,13 @@
+<resources>
+    <string name="chat_draft_hint">Bericht aan %1$s</string>
+    <string name="chat_followup_hint">Vervolgbericht</string>
+    <string name="chat_view_library">Bekijk eerdere gesprekken</string>
+    <string name="chat_use_skill">Skill gebruiken</string>
+    <string name="chat_voice">Live praten</string>
+    <string name="chat_choose_model">Model kiezen</string>
+    <string name="chat_stop_title">Dit antwoord stoppen?</string>
+    <string name="chat_stop_detail">Je vervolgberichten blijven in de wachtrij.</string>
+    <string name="chat_continue">Doorgaan</string>
+    <string name="chat_image_label">Foto %1$d van %2$d</string>
+    <string name="chat_steer">Nu bijsturen</string>
+</resources>

@@ -1,0 +1,21 @@
+<resources>
+    <string name="media_view">Foto openen</string>
+    <string name="media_play">Video afspelen</string>
+    <string name="media_pause">Video pauzeren</string>
+    <string name="media_missing">Deze video is niet meer beschikbaar op dit apparaat. Deel het origineel opnieuw om de video af te spelen.</string>
+    <string name="media_error">Deze bijlage kan niet worden geopend.</string>
+    <string name="media_crop">Bijsnijden</string>
+    <string name="media_draw">Tekenen</string>
+    <string name="media_cover">Afdekken</string>
+    <string name="media_ask">Vraag</string>
+    <string name="media_hint">Beschrijf een bewerking voor de chat</string>
+    <string name="media_drop">Verwerpen</string>
+    <string name="media_discard">Wijzigingen verwerpen?</string>
+    <string name="media_redo">Opnieuw</string>
+    <string name="media_add">In chat</string>
+    <string name="media_apply">Klaar</string>
+    <string name="media_apply_crop">Bijsnijden toepassen</string>
+    <string name="media_reset">Herstel</string>
+    <string name="media_move">Sleep om te verplaatsen. Knijp om te schalen.</string>
+    <string name="media_brush">Penseeldikte</string>
+</resources>

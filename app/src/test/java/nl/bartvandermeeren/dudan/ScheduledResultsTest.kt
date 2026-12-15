@@ -50,7 +50,7 @@ class ScheduledHistoryTest {
         assertEquals(Role.Assistant, item.role)
         assertEquals("h_41", item.id)
         assertEquals("Three meetings today.", item.text)
-        assertEquals(ScheduledLabel("Morning brief", 1_000_500), item.scheduled)
+        assertEquals(ScheduledLabel("Morning brief", 1_000_500, "brief"), item.scheduled)
         assertEquals(1_000_500L, item.finishedAtMs)
         assertEquals("agenda.pdf", item.attachments.single().name)
         assertTrue(item.steps.isEmpty())
@@ -58,7 +58,7 @@ class ScheduledHistoryTest {
         // Only files, and a task without a name: the label falls back to the id.
         val bare = row("""{"id":"42","role":"assistant","content":"","display_kind":"scheduled_result","scheduled":{"job_id":"brief","title":null},"attachments":[${ScheduledRows.file.replace("result-41", "result-42")}]}""")
         val files = HistoryMapper.map(listOf(bare)).single()
-        assertEquals(ScheduledLabel("brief", null), files.scheduled)
+        assertEquals(ScheduledLabel("brief", null, "brief"), files.scheduled)
         assertEquals("", files.text)
         // A plain answer, or Hermes, has no label.
         assertNull(HistoryMapper.map(listOf(row("""{"id":"1","role":"assistant","content":"Hi"}"""))).single().scheduled)
@@ -201,7 +201,7 @@ class ScheduledHistoryTest {
         val transcript = listOf(user("h_1", "Vraag"), answer("h_2", "OK"), scheduled(3, "OK"))
         val merged = HistoryMapper.reconcile(shown, transcript).messages
         assertEquals(listOf("h_1", "l_2", "h_3"), merged.map { it.id })
-        assertEquals(ScheduledLabel("Morning brief", 500_000), merged[2].scheduled)
+        assertEquals(ScheduledLabel("Morning brief", 500_000, "brief"), merged[2].scheduled)
     }
 
     @Test

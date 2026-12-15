@@ -1,0 +1,31 @@
+<resources>
+    <string name="task_edit_chat">Edit in new chat</string>
+    <string name="task_edit_hint">Tap the pencil to draft a change in a new chat.</string>
+    <string name="task_edit_draft">"I’d like to change scheduled task %1$s as follows: "</string>
+    <string name="task_edit_replace">Discard unsaved text and attachments to start a new chat?</string>
+    <string name="task_edit_wait">Wait for your message to finish sending, then try again.</string>
+    <string name="task_details">Task details</string>
+    <string name="task_missing_id">This result has no task ID. The instruction is unavailable.</string>
+    <string name="task_prompt_unavailable">The instruction is unavailable on this connection.</string>
+    <string name="task_recent_results">Recent results</string>
+    <string name="task_empty_history">No recent results for this task in chat.</string>
+    <string name="task_open_message">View message in chat</string>
+    <string name="task_open_chat">Open result chat</string>
+    <string name="task_settings">Task settings</string>
+    <string name="task_profile">Profile</string>
+    <string name="task_default_profile">%1$s (default)</string>
+    <string name="task_provider">Provider</string>
+    <string name="task_type">Task type</string>
+    <string name="task_script">Script only</string>
+    <string name="task_gated">Agent after a check</string>
+    <string name="task_agent">Agent</string>
+    <string name="task_calls">Max. model calls</string>
+    <string name="task_timeout">Time limit</string>
+    <string name="task_zone">Time zone</string>
+    <string name="task_think_off">Off</string>
+    <string name="task_think_minimal">Minimal</string>
+    <string name="task_think_low">Low</string>
+    <string name="task_think_medium">Medium</string>
+    <string name="task_think_high">High</string>
+    <string name="task_think_xhigh">Extra high</string>
+</resources>

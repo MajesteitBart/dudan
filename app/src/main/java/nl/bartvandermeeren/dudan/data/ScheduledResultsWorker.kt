@@ -24,8 +24,8 @@ import okhttp3.OkHttpClient
 private val Context.scheduledStore by preferencesDataStore(name = "scheduled_results")
 
 /**
- * Tells the user about scheduled task results that came in while dudan wasn't looking. Clark has no push to the phone,
- * so [ScheduledResultsWorker] asks every 15 minutes: it lists the chats, reads the latest rows of each task chat with
+ * Tells the user about scheduled task results that came in while dudan wasn't looking. [ScheduledResultsWorker] also checks
+ * every 15 minutes in case a wake was missed: it lists the chats, reads the latest rows of each task chat with
  * activity after its mark, and posts one notification per new result. The decisions are in [ScheduledCatchUp]; this
  * keeps the marks and posts. The chat on screen while the app is in front gets no notification: the drawer and the chat
  * are brought up to date instead. A chat behind another screen, such as Scheduled tasks, still gets one.
@@ -95,7 +95,8 @@ class ScheduledResultsCheck(private val context: Context) {
             if (files.isEmpty()) "" else context.resources.getQuantityString(R.plurals.attachment_notification, files.size, files.size, files.joinToString(", "))
         }
         val id = (row.id ?: row.timestamp?.toString() ?: body).hashCode()
-        postChatNotification(context, sessionId, CHANNEL, R.string.notification_channel_scheduled, title, body, tagFor(sessionId), id, account)
+        postChatNotification(context, sessionId, CHANNEL, R.string.notification_channel_scheduled, title, body, tagFor(sessionId), id, account,
+            Arrival.Scheduled, messageId = row.id?.let { "h_$it" })
     }
 
     private fun cancelNotifications(sessionId: String) {

@@ -34,11 +34,19 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by vm.settings.collectAsStateWithLifecycle()
             DudanTheme(
+                themeMode = settings?.themeMode,
                 reduceTransparency = settings?.reduceTransparency == true,
                 accent = Accent.from(settings?.accent),
                 harness = settings?.harness ?: Harness.Default,
                 sky = Sky.from(settings?.sky),
             ) {
+                val light = !nl.bartvandermeeren.dudan.ui.theme.LocalDark.current
+                androidx.compose.runtime.SideEffect {
+                    androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+                        isAppearanceLightStatusBars = light
+                        isAppearanceLightNavigationBars = light
+                    }
+                }
                 DudanRoot(vm)
             }
         }

@@ -1,5 +1,7 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
+import nl.bartvandermeeren.dudan.ui.components.threadText
+import nl.bartvandermeeren.dudan.ui.components.LocalThreadTitles
 import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -16,20 +18,18 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -44,10 +44,12 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -65,6 +67,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role as SemanticRole
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,48 +88,66 @@ import nl.bartvandermeeren.dudan.chat.UiMessage
 import nl.bartvandermeeren.dudan.data.ApprovalRequest
 import nl.bartvandermeeren.dudan.data.ScheduleText
 import nl.bartvandermeeren.dudan.openui.OpenUiText
+import nl.bartvandermeeren.dudan.ui.components.DudanMark
 import nl.bartvandermeeren.dudan.ui.components.FileBadge
 import nl.bartvandermeeren.dudan.ui.components.Markdown
-import nl.bartvandermeeren.dudan.ui.openui.LocalStreaming
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
-import nl.bartvandermeeren.dudan.ui.components.DudanMark
 import nl.bartvandermeeren.dudan.ui.components.copyToClipboard
 import nl.bartvandermeeren.dudan.ui.components.highlightSkillTags
 import nl.bartvandermeeren.dudan.ui.components.outlined
 import nl.bartvandermeeren.dudan.ui.components.pane
 import nl.bartvandermeeren.dudan.ui.components.rememberImageBitmap
+import nl.bartvandermeeren.dudan.ui.openui.LocalFormReply
+import nl.bartvandermeeren.dudan.ui.openui.LocalStreaming
 import nl.bartvandermeeren.dudan.ui.theme.GoogleSansCode
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
+import nl.bartvandermeeren.dudan.ui.theme.LocalDark
 import nl.bartvandermeeren.dudan.ui.theme.LocalHarness
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import nl.bartvandermeeren.dudan.voice.SpeechText
 
-/** A bubble like Superhuman's "yes!", tinted with the user's accent, its tail toward the edge they write from. */
-private val UserBubbleShape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomEnd = 6.dp, bottomStart = 22.dp)
+private val UserBubbleShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomEnd = 6.dp, bottomStart = 20.dp)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlugs: Set<String> = emptySet()) {
+fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlugs: Set<String> = emptySet(),
+                    sourceId: String = message.id,
+                    onPhoto: ((ImageRef) -> Unit)? = null,
+                    onVideo: ((nl.bartvandermeeren.dudan.data.FileRef) -> Unit)? = null) {
     Column(
         modifier
             .fillMaxWidth()
-            .padding(start = 56.dp, end = 12.dp),
+            .padding(start = 56.dp, end = 24.dp),
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (message.images.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                message.images.take(4).forEach { MessageImage(it) }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                message.images.forEachIndexed { index, image ->
+                    MessageImage(image, index, message.images.size, onPhoto)
+                }
             }
         }
-        message.files.forEach { FileBadge(it) }
+        message.files.forEach { file ->
+            FileBadge(file, if (onVideo != null && file.mime.startsWith("video/"))
+                Modifier.clickable(onClickLabel = stringResource(R.string.media_play)) { onVideo(file) } else Modifier)
+        }
         if (message.text.isNotBlank()) {
             var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
             val long = message.text.length > 420 || message.text.count { it == '\n' } > 6
             val accent = LocalAccent.current
-            val styled = remember(message.text, skillSlugs, accent) { highlightSkillTags(message.text, skillSlugs, accent.soft) }
-            Box(Modifier.pane(UserBubbleShape, accent.bubble)) {
+            val link = accent.soft
+            val titles = LocalThreadTitles.current
+            val styled = remember(message.text, skillSlugs, link, titles) {
+                highlightSkillTags(threadText(message.text, link, titles), skillSlugs, link)
+            }
+            val bubble = if (LocalDark.current) accent.color.copy(alpha = 0.37f) else accent.soft.copy(alpha = 0.12f)
+            Box(Modifier.pane(UserBubbleShape, bubble)) {
                 Box(Modifier.animateContentSize()) {
-                    SelectionContainer {
+                    QuoteSelection(sourceId, styled.text, markdown = false) {
                         Text(
                             styled,
                             style = MaterialTheme.typography.bodyLarge,
@@ -134,7 +155,7 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
                             maxLines = if (long && !expanded) 6 else Int.MAX_VALUE,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(
-                                start = 22.dp, end = if (long) 52.dp else 22.dp, top = 14.dp, bottom = 14.dp,
+                                start = 16.dp, end = if (long) 52.dp else 16.dp, top = 11.dp, bottom = 11.dp,
                             ),
                         )
                     }
@@ -142,10 +163,11 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
                         Box(
                             Modifier
                                 .align(Alignment.BottomEnd)
-                                .padding(8.dp)
-                                .size(36.dp)
-                                .pane(CircleShape, Palette.Card)
-                                .clickable { expanded = !expanded },
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable { expanded = !expanded }
+                                .padding(7.dp)
+                                .pane(CircleShape, Palette.Card),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -162,15 +184,15 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
 }
 
 @Composable
-private fun MessageImage(ref: ImageRef) {
+private fun MessageImage(ref: ImageRef, index: Int, count: Int, onPhoto: ((ImageRef) -> Unit)?) {
     val image by rememberImageBitmap(ref.source, maxDimension = 720)
     Box(
         Modifier
-            .sizeIn(maxWidth = 200.dp, maxHeight = 200.dp)
-            .size(168.dp)
-            .pane(RoundedCornerShape(24.dp), Palette.Card),
+            .size(if (count == 1) 168.dp else 110.dp)
+            .pane(RoundedCornerShape(18.dp), Palette.Card)
+            .then(if (onPhoto == null) Modifier else Modifier.clickable(onClickLabel = stringResource(R.string.media_view)) { onPhoto(ref) }),
     ) {
-        image?.let { Image(it, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(168.dp)) }
+        image?.let { Image(it, contentDescription = stringResource(R.string.chat_image_label, index + 1, count), contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
     }
 }
 
@@ -193,16 +215,22 @@ fun AssistantMessageItem(
     onApproval: (String) -> Unit,
     modifier: Modifier = Modifier,
     showDisclaimer: Boolean = true,
+    onModel: (() -> Unit)? = null,
     chatTitle: String? = null,
+    onTask: (() -> Unit)? = null,
+    formReply: String? = null,
     attachments: @Composable () -> Unit = {},
 ) {
     Column(
         modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp),
+            .padding(horizontal = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        message.scheduled?.let { ScheduledLabelRow(it, chatTitle) }
+        if (onModel != null && message.text.isNotBlank()) {
+            AssistantByline(assistantName, message.finishedAtMs ?: message.startedAtMs, onModel)
+        }
+        message.scheduled?.let { ScheduledLabelRow(it, chatTitle, onTask) }
         val hasWork = message.steps.isNotEmpty() || message.reasoning.isNotBlank()
         if (message.isStreaming && message.approval == null && message.text.isEmpty() && !hasWork) {
             WorkingRow(
@@ -221,8 +249,8 @@ fun AssistantMessageItem(
         }
         message.approval?.let { ApprovalCard(it, onApproval) }
         if (message.text.isNotBlank()) {
-            CompositionLocalProvider(LocalStreaming provides message.isStreaming) {
-                SelectionContainer { Markdown(message.text) }
+            CompositionLocalProvider(LocalStreaming provides message.isStreaming, LocalFormReply provides formReply) {
+                QuoteSelection(message.id, message.text) { Markdown(message.text) }
             }
         }
         attachments()
@@ -257,12 +285,36 @@ fun AssistantMessageItem(
     }
 }
 
+@Composable
+private fun AssistantByline(name: String, time: Long?, onModel: () -> Unit) {
+    val context = LocalContext.current
+    val locale = LocalConfiguration.current.locales[0]
+    val clock = remember(context, locale, time) {
+        time?.let { android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(it)) }
+    }
+    val action = stringResource(R.string.chat_choose_model)
+    Row(
+        Modifier.clip(RoundedCornerShape(16.dp))
+            .clickable(role = SemanticRole.Button, onClickLabel = action, onClick = onModel)
+            .heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        DudanMark(size = 18.dp)
+        Text(name, style = MaterialTheme.typography.labelLarge, color = Palette.TextPrimary,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+        Icon(Icons.Rounded.KeyboardArrowDown, null, tint = Palette.TextSecondary, modifier = Modifier.size(16.dp))
+        if (clock != null) Text(clock, style = MaterialTheme.typography.labelSmall,
+            color = Palette.TextSecondary, modifier = Modifier.padding(horizontal = 4.dp))
+    }
+}
+
 /**
  * "Scheduled task · 07:30" on the phone's clock, with the date when it isn't today. The task's name goes in
  * when the chat has another title, such as the chat a task was scheduled from.
  */
 @Composable
-private fun ScheduledLabelRow(label: ScheduledLabel, chatTitle: String?) {
+private fun ScheduledLabelRow(label: ScheduledLabel, chatTitle: String?, onTask: (() -> Unit)?) {
     val locale = LocalConfiguration.current.locales[0]
     val text = remember(locale) { ScheduleText(locale) }
     val at = remember(label.atMs, text) {
@@ -277,9 +329,15 @@ private fun ScheduledLabelRow(label: ScheduledLabel, chatTitle: String?) {
         title != null || at != null -> stringResource(R.string.scheduled_result, title ?: at.orEmpty())
         else -> stringResource(R.string.session_scheduled_task)
     }
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Icon(Icons.Outlined.Schedule, contentDescription = null, tint = Palette.TextSecondary, modifier = Modifier.size(16.dp))
-        Text(line, style = MaterialTheme.typography.labelLarge, color = Palette.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val tint = if (onTask != null) LocalAccent.current.soft else Palette.TextSecondary
+    Row(
+        if (onTask == null) Modifier else Modifier.heightIn(min = 48.dp)
+            .clickable(role = SemanticRole.Button, onClickLabel = stringResource(R.string.task_details), onClick = onTask),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(Icons.Outlined.Schedule, contentDescription = null, tint = tint, modifier = Modifier.size(16.dp))
+        Text(line, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, color = tint, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (onTask != null) Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = tint, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -313,7 +371,7 @@ fun BackgroundResultItem(
             stringResource(R.string.background_partly_failed, result.failedCount, taskCount)
         else -> stringResource(R.string.background_failed)
     }
-    Column(modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
+    Column(modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
         Box(Modifier.fillMaxWidth().pane(RoundedCornerShape(20.dp), Palette.Code, outline = Palette.Hairline)) {
             Column(Modifier.padding(horizontal = 18.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -327,7 +385,7 @@ fun BackgroundResultItem(
                     var longer by remember(message.id) { mutableStateOf(false) }
                     Box(Modifier.animateContentSize()) {
                         if (expanded) {
-                            SelectionContainer { Markdown(message.text, style = MaterialTheme.typography.bodyMedium) }
+                            QuoteSelection(message.id, message.text) { Markdown(message.text, style = MaterialTheme.typography.bodyMedium) }
                         } else {
                             val preview = remember(message.text) { SpeechText.fromMarkdown(message.text).trim() }
                             Text(
@@ -552,9 +610,8 @@ private fun StepRow(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ApprovalCard(request: ApprovalRequest, onChoice: (String) -> Unit) {
-    // beautifului.dev's approval card: a darker card inside the chat card, one white primary choice.
-    val shape = RoundedCornerShape(20.dp)
-    Box(Modifier.fillMaxWidth().pane(shape, Palette.Code, outline = Palette.SparkAmber.copy(alpha = 0.4f))) {
+    val shape = RoundedCornerShape(24.dp)
+    Box(Modifier.fillMaxWidth().pane(shape, Palette.ChromeSolid)) {
         Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(Icons.Outlined.Shield, contentDescription = null, tint = Palette.SparkAmber, modifier = Modifier.size(22.dp))
@@ -571,8 +628,6 @@ private fun ApprovalCard(request: ApprovalRequest, onChoice: (String) -> Unit) {
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         color = Palette.TextPrimary,
-                        maxLines = 8,
-                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(14.dp),
                     )
                 }
@@ -639,7 +694,7 @@ private fun ErrorRow(message: String, onRetry: (() -> Unit)?) {
             Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = Palette.Danger, modifier = Modifier.size(20.dp))
             Text(message, style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary, modifier = Modifier.weight(1f))
             if (onRetry != null) {
-                PlainIconButton(Icons.Rounded.Refresh, stringResource(R.string.action_retry), onClick = onRetry, size = 40.dp, iconSize = 22.dp)
+                PlainIconButton(Icons.Rounded.Refresh, stringResource(R.string.action_retry), onClick = onRetry, size = 48.dp, iconSize = 22.dp)
             }
         }
     }
@@ -657,12 +712,12 @@ private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit) {
             copied = false
         }
     }
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().height(44.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().height(48.dp)) {
         PlainIconButton(
             if (copied) Icons.Rounded.Check else Icons.Outlined.ContentCopy,
             stringResource(R.string.action_copy),
             onClick = { copyToClipboard(context, text); copied = true },
-            size = 44.dp, iconSize = 22.dp,
+            size = 48.dp, iconSize = 20.dp,
         )
         PlainIconButton(
             Icons.Outlined.Share,
@@ -671,14 +726,14 @@ private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit) {
                 val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
                 context.startActivity(Intent.createChooser(send, null))
             },
-            size = 44.dp, iconSize = 22.dp,
+            size = 48.dp, iconSize = 20.dp,
         )
         Spacer(Modifier.weight(1f))
         PlainIconButton(
             if (speaking) Icons.Outlined.Stop else Icons.AutoMirrored.Outlined.VolumeUp,
             stringResource(if (speaking) R.string.action_stop_reading else R.string.action_read_aloud),
             onClick = onSpeak,
-            size = 44.dp, iconSize = 22.dp,
+            size = 48.dp, iconSize = 20.dp,
             tint = if (speaking) LocalAccent.current.soft else Palette.Icon,
         )
     }

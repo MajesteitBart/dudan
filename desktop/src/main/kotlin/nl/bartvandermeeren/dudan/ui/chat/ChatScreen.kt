@@ -5,6 +5,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.VerticalScrollbar
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,19 +19,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AutoAwesome
-import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.Screenshot
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -63,23 +65,32 @@ import androidx.compose.ui.unit.sp
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.SkillTags
+import nl.bartvandermeeren.dudan.chat.UiMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.DesktopState
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SkillInfo
+import nl.bartvandermeeren.dudan.desktop.WorkState
+import nl.bartvandermeeren.dudan.desktop.chatTitle
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
+import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.components.Composer
 import nl.bartvandermeeren.dudan.ui.components.DudanIcons
-import nl.bartvandermeeren.dudan.ui.components.DudanMark
-import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
-import nl.bartvandermeeren.dudan.ui.components.GlassMenuItem
-import nl.bartvandermeeren.dudan.ui.components.ModelPickerButton
+import nl.bartvandermeeren.dudan.ui.components.GlassDialog
+import nl.bartvandermeeren.dudan.ui.components.LocalThreadTitles
+import nl.bartvandermeeren.dudan.ui.components.LocalWindowChrome
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
+import nl.bartvandermeeren.dudan.ui.components.ThreadLinks
 import nl.bartvandermeeren.dudan.ui.components.pane
+import nl.bartvandermeeren.dudan.ui.components.windowDragRegion
+import nl.bartvandermeeren.dudan.ui.extras.TaskDetails
 import nl.bartvandermeeren.dudan.ui.openui.LocalOpenUiHost
 import nl.bartvandermeeren.dudan.ui.openui.OpenUiHost
 import nl.bartvandermeeren.dudan.ui.openui.openExternalUrl
+import nl.bartvandermeeren.dudan.ui.theme.Accent
+import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
+import nl.bartvandermeeren.dudan.ui.theme.LocalDark
 import nl.bartvandermeeren.dudan.ui.theme.LocalHarness
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import org.jetbrains.compose.resources.stringResource
@@ -88,60 +99,95 @@ import org.jetbrains.compose.resources.stringResource
 class ChatHostActions(
     val onPickImages: () -> Unit,
     val onScreenshot: () -> Unit,
+    val onPickFiles: () -> Unit = {},
 )
 
-/**
- * The phone's chat on the sky, in a window: a title bar, the conversation straight on the sky (which
- * deepens while it is open, see GlassBackdrop) and the prompt bar as a glass card at the foot. An empty
- * chat shows a large greeting above the prompt bar instead.
- */
+/** Today and active conversations share a single draft field, attachments, quote, and follow-up queue. */
 @Composable
 fun ChatPane(
     vm: MainViewModel,
     settings: AppSettings,
+    dockedPanel: Boolean?,
+    onMenu: () -> Unit,
     actions: ChatHostActions,
     modifier: Modifier = Modifier,
-    /** Shown while the docked chat list is closed, to open it again. */
-    onOpenSidebar: (() -> Unit)? = null,
+    today: @Composable (Modifier, () -> Unit) -> Unit,
 ) {
     val conversation by vm.conversation.collectAsState()
+    var preview by remember(settings.server, conversation.sessionId) { mutableStateOf<Media?>(null) }
+    preview?.let { MediaViewer(it, onClose = { preview = null }, onUse = vm::usePhoto) }
+
     val sessions by vm.sessions.collectAsState()
+    val allChats by vm.allChats.collectAsState()
+    val work by vm.work.collectAsState()
+    val speakingId by vm.speaker.speakingId.collectAsState()
     val catalog by vm.modelCatalog.collectAsState()
     val skillState by vm.skillCatalog.state.collectAsState()
     val skills = skillState.skills.orEmpty()
-    // The list loads at start; if Hermes was out of reach then, a typed `$` tries again.
     val typingTag = '$' in vm.composerText
     LaunchedEffect(typingTag) { if (typingTag) vm.skillCatalog.ensureLoaded() }
+
     val composerFocus = remember { FocusRequester() }
     LaunchedEffect(vm.focusComposer) {
-        if (vm.focusComposer) runCatching { composerFocus.requestFocus() }
-        vm.focusComposer = false
+        if (vm.focusComposer) {
+            runCatching { composerFocus.requestFocus() }
+            vm.focusComposer = false
+        }
     }
+
+    val chatId = conversation.sessionId
+    var quoteTarget by remember(chatId) { mutableStateOf<String?>(null) }
+    val quote = vm.quoteFor(chatId)
+    var showQuote by remember(chatId) { mutableStateOf(false) }
+    if (showQuote && quote != null) {
+        QuoteSheet(
+            quote = quote,
+            onDismiss = { showQuote = false },
+            onComment = { vm.updateQuote(chatId, quote.copy(comment = it)) },
+            onRemove = { vm.updateQuote(chatId, null) },
+            onGo = { quoteTarget = quote.messageId }.takeIf { conversation.messages.any { it.id == quote.messageId } },
+        )
+    }
+
     val messages = conversation.messages
     val empty = conversation.showGreeting
-    var showModelPicker by remember { mutableStateOf(false) }
-    var showAddMenu by remember { mutableStateOf(false) }
+    var confirmStop by remember(conversation.sessionId, messages.lastOrNull()?.id, conversation.isBusy) { mutableStateOf(false) }
+    var showModelPicker by remember(conversation.sessionId) { mutableStateOf(false) }
+    var showAddMenu by remember(conversation.sessionId) { mutableStateOf(false) }
     val profile = ChatEngine.profileOf(conversation.sessionId)
     val session = sessions.items.firstOrNull { it.id == conversation.sessionId }
 
-    // Quick questions run on the quick model; everything else on the normal one.
     val activeModel = settings.modelFor(profile)
     val modelTitle = activeModel.label?.takeIf { it != activeModel.model }
         ?: (activeModel.model ?: catalog?.currentModel)?.let(::prettyModelName)
         ?: stringResource(Res.string.model_default, LocalHarness.current.name)
     val modelSubtitle = modelModeLabel(activeModel)
+    val chooseModel = {
+        vm.loadModels()
+        showModelPicker = true
+    }
 
-    Column(modifier.fillMaxSize()) {
-        TopBar(title = if (empty) null else session?.displayTitle?.takeIf { it.isNotBlank() } ?: settings.assistantName, onMenu = onOpenSidebar) {
-            if (!empty) {
-                PlainIconButton(DudanIcons.NewChat, stringResource(Res.string.new_chat), onClick = { vm.newChat() }, size = 44.dp, iconSize = 24.dp)
-                ConversationMenu(vm, session)
-            }
-        }
-
+    ChatColumn(modifier.fillMaxSize(), newChat = empty) {
         if (empty) {
-            Greeting(settings.userName, Modifier.weight(1f).fillMaxWidth())
+            today(Modifier.weight(1f).fillMaxWidth(), chooseModel)
         } else {
+            val hasUpdates = allChats.active.any { it.unread && it.session.id != conversation.sessionId } ||
+                work.any { (id, task) -> id != conversation.sessionId && task.state == WorkState.Approval }
+            TopBar(
+                dockedPanel = dockedPanel,
+                hasUpdates = hasUpdates,
+                canReturnToThread = vm.canReturnToThread,
+                onReturnToThread = vm::returnToThread,
+                onMenu = onMenu,
+                title = session?.chatTitle?.takeIf { it.isNotBlank() } ?: settings.assistantName,
+            ) {
+                if (dockedPanel == false) {
+                    PlainIconButton(DudanIcons.NewChat, stringResource(Res.string.new_chat), onClick = { vm.newChat() }, size = 44.dp, iconSize = 23.dp)
+                }
+                key(conversation.sessionId) {
+                    ConversationMenu(vm, session, conversation.sessionId)
+                }
+            }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                 when {
                     conversation.loading && messages.isEmpty() -> CircularProgressIndicator(
@@ -150,59 +196,124 @@ fun ChatPane(
                         modifier = Modifier.align(Alignment.Center).size(28.dp),
                     )
                     conversation.loadError != null && messages.isEmpty() -> LoadError(conversation.loadError!!, onRetry = vm::reloadCurrent)
-                    else -> key(settings.serverUrl, settings.apiKey) { MessageList(vm, settings, skills, session?.displayTitle) }
+                    else -> key(settings.serverUrl, settings.apiKey, conversation.sessionId) {
+                        CompositionLocalProvider(
+                            LocalCite provides { selection ->
+                                vm.updateQuote(chatId, selection)
+                                if (chatId == vm.currentId.value) vm.focusComposer = true
+                            },
+                        ) {
+                            MessageList(
+                                vm = vm,
+                                settings = settings,
+                                speakingId = speakingId,
+                                skills = skills,
+                                chatTitle = session?.chatTitle,
+                                chatJobId = session?.jobId,
+                                onModel = chooseModel,
+                                quoteTarget = quoteTarget,
+                                onJumped = { quoteTarget = null },
+                                preview = { preview = it },
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        Composer(
-            text = vm.composerText,
-            onTextChange = { vm.composerText = it },
-            placeholder = stringResource(Res.string.composer_hint, settings.assistantName),
-            attachments = vm.attachments,
-            onRemoveAttachment = vm::removeAttachment,
-            listening = false,
-            voiceLevel = 0f,
-            busy = conversation.isBusy || vm.preparingSend,
-            onAddClick = { showAddMenu = true },
-            onMicClick = null,
-            onStopListening = {},
-            onSend = vm::send,
-            onStop = vm::stop,
-            onLiveClick = null,
-            modifier = Modifier
-                .align(Alignment.CenterHorizontally)
-                .widthIn(max = 880.dp)
-                .padding(start = 16.dp, end = 16.dp, bottom = 16.dp, top = 6.dp),
-            focusRequester = composerFocus,
-            modelPicker = {
-                ModelPickerButton(modelTitle, modelSubtitle, onClick = {
-                    vm.loadModels()
-                    showModelPicker = true
-                })
+        key(conversation.sessionId) {
+            FollowUpStrip(
+                queue = conversation.followUps,
+                busy = conversation.isBusy,
+                canSteer = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true,
+                onDismissFailed = vm::dismissFailedBatch,
+                error = conversation.followUpError,
+                checking = conversation.checkingQueue,
+                onSteer = vm::steerFollowUp,
+                onCancel = vm::cancelFollowUp,
+                onSendAll = vm::sendFollowUps,
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .widthIn(max = 760.dp)
+                    .padding(horizontal = 24.dp),
+            )
+            val titles = LocalThreadTitles.current
+            val draft = vm.composerText
+            val threadPreview = remember(draft, titles) {
+                ThreadLinks.matches(draft).mapNotNull { titles[it.groupValues[1]]?.takeIf(String::isNotBlank) }
+                    .joinToString("  ·  ", limit = 3)
+            }
+            if (threadPreview.isNotEmpty()) Text(
+                threadPreview,
+                color = LocalAccent.current.soft,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 28.dp, vertical = 4.dp),
+            )
+            Composer(
+                text = vm.composerText,
+                quote = quote?.let { selected -> { QuoteChip(selected) { showQuote = true } } },
+                iris = LocalDark.current && LocalAccent.current == Accent.Blue,
+                onTextChange = { vm.composerText = it },
+                placeholder = if (conversation.isBusy) stringResource(Res.string.chat_followup_hint)
+                else stringResource(Res.string.chat_draft_hint, settings.assistantName),
+                attachments = vm.attachments,
+                onRemoveAttachment = vm::removeAttachment,
+                listening = false,
+                voiceLevel = 0f,
+                busy = conversation.isBusy || vm.preparingSend,
+                queueEnabled = conversation.isBusy || !conversation.followUps.isEmpty,
+                onAddClick = { showAddMenu = true },
+                onMicClick = null,
+                onStopListening = {},
+                onSend = vm::send,
+                onStop = { if (conversation.isBusy) confirmStop = true else vm.stop() },
+                onLiveClick = null,
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .widthIn(max = 760.dp)
+                    .padding(horizontal = 24.dp, vertical = 14.dp),
+                focusRequester = composerFocus,
+                onRetryAttachment = vm::retryUpload,
+                onPreview = { preview = it.media() },
+                skills = skills,
+            )
+        }
+    }
+
+    if (confirmStop) {
+        GlassDialog(
+            onDismissRequest = { confirmStop = false },
+            title = { Text(stringResource(Res.string.chat_stop_title)) },
+            text = { if (!conversation.followUps.isEmpty) Text(stringResource(Res.string.chat_stop_detail)) },
+            dismissButton = { TextButton(onClick = { confirmStop = false }) { Text(stringResource(Res.string.chat_continue)) } },
+            confirmButton = {
+                TextButton(onClick = { confirmStop = false; vm.stop() }) { Text(stringResource(Res.string.action_stop)) }
             },
-            addMenu = {
-                GlassDropdownMenu(expanded = showAddMenu, onDismissRequest = { showAddMenu = false }) {
-                    GlassMenuItem(Icons.Outlined.Image, stringResource(Res.string.desktop_attach_images), stringResource(Res.string.desktop_attach_images_detail)) {
-                        showAddMenu = false
-                        actions.onPickImages()
-                    }
-                    GlassMenuItem(Icons.Outlined.Screenshot, stringResource(Res.string.desktop_attach_screenshot), stringResource(Res.string.desktop_attach_screenshot_detail)) {
-                        showAddMenu = false
-                        actions.onScreenshot()
-                    }
-                    if (skills.isNotEmpty()) {
-                        GlassMenuItem(Icons.Outlined.AutoAwesome, stringResource(Res.string.attach_skill), stringResource(Res.string.attach_skill_detail)) {
-                            showAddMenu = false
-                            // A `$` at the end opens the skill list, the same as typing it.
-                            val draft = vm.composerText
-                            vm.composerText = if (draft.isEmpty() || draft.last().isWhitespace()) "$draft\$" else "$draft \$"
-                            vm.focusComposer = true
-                        }
-                    }
+        )
+    }
+
+    if (showAddMenu) {
+        ChatAddSheet(
+            onDismiss = { showAddMenu = false },
+            actions = actions,
+            onLibrary = { vm.screen = Screen.Library },
+            onSkill = {
+                if (skills.isEmpty()) {
+                    vm.screen = Screen.Skills
+                } else {
+                    val draft = vm.composerText
+                    vm.composerText = if (draft.isEmpty() || draft.last().isWhitespace()) "$draft\$" else "$draft \$"
+                    vm.focusComposer = true
                 }
             },
-            skills = skills,
+            modelName = listOf(modelTitle, modelSubtitle).filter { it.isNotBlank() }.joinToString(" · "),
+            onModel = chooseModel,
         )
     }
 
@@ -211,54 +322,65 @@ fun ChatPane(
     }
 }
 
-/** The bar on the sky: the chat's title and [actions], plain like Superhuman's nav. */
 @Composable
-private fun TopBar(title: String?, onMenu: (() -> Unit)?, modifier: Modifier = Modifier, actions: @Composable RowScope.() -> Unit) {
+private fun TopBar(
+    dockedPanel: Boolean?,
+    hasUpdates: Boolean,
+    canReturnToThread: Boolean,
+    onReturnToThread: () -> Unit,
+    onMenu: () -> Unit,
+    title: String,
+    modifier: Modifier = Modifier,
+    actions: @Composable RowScope.() -> Unit,
+) {
+    val chromeEnd = LocalWindowChrome.current.controlsWidth
     Row(
         modifier
             .fillMaxWidth()
-            .height(60.dp)
-            .padding(start = 12.dp, end = 12.dp),
+            .heightIn(min = 52.dp)
+            .padding(start = 8.dp, end = 8.dp + chromeEnd, top = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (onMenu != null) {
-            PlainIconButton(DudanIcons.SidePanel, stringResource(Res.string.action_open_sidebar), onClick = onMenu, size = 44.dp, iconSize = 24.dp)
+        Box {
+            val label = when (dockedPanel) {
+                true -> Res.string.today_hide
+                false -> Res.string.today_show
+                null -> if (hasUpdates) Res.string.activity_menu else Res.string.inbox_title
+            }
+            PlainIconButton(
+                if (dockedPanel == null) Icons.AutoMirrored.Rounded.ArrowBack else DudanIcons.SidePanel,
+                stringResource(label),
+                onClick = onMenu,
+                size = 44.dp,
+                iconSize = 22.dp,
+            )
+            if (hasUpdates) Box(
+                Modifier.align(Alignment.TopEnd).padding(top = 5.dp, end = 5.dp)
+                    .size(8.dp).background(LocalAccent.current.fill, CircleShape),
+            )
         }
-        Text(
-            title.orEmpty(),
-            style = MaterialTheme.typography.titleMedium.copy(lineHeight = 21.sp),
-            color = Palette.TextPrimary,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-        )
+        if (canReturnToThread) {
+            PlainIconButton(
+                Icons.AutoMirrored.Rounded.ArrowBack,
+                stringResource(Res.string.desktop_back_to_chat),
+                onClick = onReturnToThread,
+                size = 44.dp,
+                iconSize = 22.dp,
+            )
+        }
+        Box(
+            Modifier.weight(1f).heightIn(min = 48.dp).windowDragRegion().padding(horizontal = 8.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleMedium.copy(lineHeight = 21.sp),
+                color = Palette.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         actions()
-    }
-}
-
-/** Superhuman's hero on the sky: the mark, a large greeting and a quieter line under it. */
-@Composable
-private fun Greeting(userName: String, modifier: Modifier = Modifier) {
-    Column(
-        modifier.padding(horizontal = 32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        DudanMark(size = 56.dp, halo = true)
-        Spacer(Modifier.height(26.dp))
-        Text(
-            if (userName.isNotBlank()) stringResource(Res.string.greeting_named, userName) else stringResource(Res.string.greeting_anonymous),
-            style = MaterialTheme.typography.displayMedium,
-            color = Palette.TextPrimary,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(Modifier.height(10.dp))
-        Text(
-            stringResource(Res.string.greeting_subtitle),
-            style = MaterialTheme.typography.titleLarge,
-            color = Palette.TextPrimary,
-            textAlign = TextAlign.Center,
-        )
     }
 }
 
@@ -280,35 +402,92 @@ private fun LoadError(message: String, onRetry: () -> Unit) {
 }
 
 @Composable
-private fun MessageList(vm: MainViewModel, settings: AppSettings, skills: List<SkillInfo>, chatTitle: String?) {
+private fun MessageList(
+    vm: MainViewModel,
+    settings: AppSettings,
+    speakingId: String?,
+    skills: List<SkillInfo>,
+    chatTitle: String?,
+    chatJobId: String?,
+    onModel: () -> Unit,
+    quoteTarget: String?,
+    onJumped: () -> Unit,
+    preview: (Media) -> Unit,
+) {
     val conversation by vm.conversation.collectAsState()
-    val speakingId by vm.speaker.speakingId.collectAsState()
-    val saves = rememberAttachmentSaves()
     val desktops = rememberConversationDesktops(vm.api, conversation.sessionId)
-    // A desktop shows while it works; a stopped one leaves the conversation.
     val working = remember(desktops.sessions) { desktops.sessions.filter { it.state != DesktopState.Stopped } }
     val screens = desktops.client?.let { client -> remember(client, conversation.sessionId) { AgentScreens(client) } }
     val skillSlugs = remember(skills) { skills.mapTo(HashSet()) { SkillTags.slug(it.name) } }
     val messages = conversation.messages
-    val retryId = conversation.retryId
+    val retryId = conversation.retryId.takeIf { conversation.followUps.isEmpty && conversation.followUps.runId == null }
     val reviewId = conversation.reviewId
     val listState = rememberLazyListState()
-    var follow by remember { mutableStateOf(true) }
+    val saves = rememberAttachmentSaves()
+
+    var selectedResult by remember(conversation.sessionId) { mutableStateOf<String?>(null) }
+    selectedResult?.let { id ->
+        val result = messages.firstOrNull { it.id == id }
+        result?.scheduled?.let { label ->
+            TaskDetails(
+                vm = vm,
+                settings = settings,
+                jobId = label.jobId ?: chatJobId,
+                title = label.title ?: chatTitle,
+                chatId = conversation.sessionId,
+                chatJobId = chatJobId,
+                transcript = messages,
+                selected = id,
+                onDismiss = { selectedResult = null },
+            )
+        }
+    }
+
+    var follow by remember(conversation.sessionId) { mutableStateOf(vm.fileTarget == null && vm.taskResultTarget == null) }
     var previousCount by remember(conversation.sessionId) { mutableIntStateOf(0) }
 
     LaunchedEffect(listState.isScrollInProgress) {
-        if (!listState.isScrollInProgress) follow = !listState.canScrollForward
+        if (!listState.isScrollInProgress && vm.fileTarget == null && vm.taskResultTarget == null) follow = !listState.canScrollForward
     }
-    LaunchedEffect(conversation.sessionId, messages.size) {
+    LaunchedEffect(quoteTarget) {
+        if (quoteTarget != null) {
+            val index = messages.indexOfFirst { it.id == quoteTarget }
+            if (index >= 0) {
+                follow = false
+                listState.scrollToItem(index)
+            }
+            onJumped()
+        }
+    }
+    val taskTarget = vm.taskResultTarget?.takeIf { it.first == conversation.sessionId }
+    val taskIndex = taskTarget?.let { target -> messages.indexOfFirst { it.id == target.second && it.scheduled != null } }
+    LaunchedEffect(conversation.sessionId, messages.size, taskTarget, taskIndex) {
         if (messages.isEmpty()) return@LaunchedEffect
+        if (taskIndex != null && taskIndex >= 0) {
+            previousCount = messages.size
+            follow = false
+            listState.scrollToItem(taskIndex)
+            vm.taskResultTarget = null
+            return@LaunchedEffect
+        }
+        val file = vm.fileTarget
+        if (file != null && file.chat == conversation.sessionId) {
+            val at = messages.indexOfFirst(file::belongsTo)
+            if (at >= 0) {
+                vm.fileTarget = null
+                previousCount = messages.size
+                follow = false
+                listState.scrollToItem(at)
+                return@LaunchedEffect
+            }
+        }
+        if (previousCount == messages.size && !follow) return@LaunchedEffect
         if (previousCount == 0) listState.requestScrollToItem(messages.size) else listState.animateScrollToItem(messages.size)
         previousCount = messages.size
         follow = true
     }
     val last = messages.lastOrNull()
     LaunchedEffect(last?.text?.length, last?.steps?.size, last?.state, last?.approval) {
-        // Requested for the next layout rather than run now: a reply with OpenUI lists in it can still be
-        // composing, and scrolling in the middle of that is a Compose runtime error.
         if (follow && messages.isNotEmpty()) listState.requestScrollToItem(messages.size)
     }
     LaunchedEffect(follow) {
@@ -320,46 +499,71 @@ private fun MessageList(vm: MainViewModel, settings: AppSettings, skills: List<S
 
     val openUiHost = remember(vm) { OpenUiHost(send = vm::sendFromReply, openUrl = ::openExternalUrl, onBusy = vm::replyBusy) }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-      CompositionLocalProvider(LocalOpenUiHost provides openUiHost) {
-        LazyColumn(
-            state = listState,
-            contentPadding = PaddingValues(top = 12.dp, bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(24.dp),
-            modifier = Modifier.fillMaxSize().widthIn(max = 880.dp).fadeEdges(top = 18.dp, bottom = 14.dp),
-        ) {
-            itemsIndexed(messages, key = { _, m -> m.id }) { index, message ->
-                when (message.role) {
-                    Role.User -> UserMessageItem(message, skillSlugs = skillSlugs)
-                    Role.Background -> BackgroundResultItem(
-                        message = message,
-                        assistantName = settings.assistantName,
-                        reviewing = conversation.reviewing,
-                        reviewError = conversation.reviewError,
-                        onReview = vm::reviewBackground.takeIf { message.id == reviewId },
-                    )
-                    Role.Assistant -> AssistantMessageItem(
-                        message = message,
-                        isLast = index == messages.lastIndex,
-                        canRetry = message.id == retryId,
-                        assistantName = settings.assistantName,
-                        speaking = speakingId == message.id,
-                        onSpeak = { vm.toggleSpeak(message.id, message.text) },
-                        onRetry = vm::retry,
-                        onApproval = vm::resolveApproval,
-                        chatTitle = chatTitle,
-                        attachments = { OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves) },
-                    )
+        CompositionLocalProvider(LocalOpenUiHost provides openUiHost) {
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(top = 12.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(22.dp),
+                modifier = Modifier.widthIn(max = 760.dp).fillMaxSize().fadeEdges(top = 14.dp, bottom = 12.dp),
+            ) {
+                itemsIndexed(messages, key = { _, m -> m.id }) { index, message ->
+                    when (message.role) {
+                        Role.User -> UserMessageItem(
+                            message = message,
+                            skillSlugs = skillSlugs,
+                            onPhoto = { preview(historyPhoto(it.source)) },
+                        )
+                        Role.Background -> BackgroundResultItem(
+                            message = message,
+                            assistantName = settings.assistantName,
+                            reviewing = conversation.reviewing,
+                            reviewError = conversation.reviewError,
+                            onReview = vm::reviewBackground.takeIf { message.id == reviewId },
+                        )
+                        Role.Assistant -> {
+                            message.steeringInputs.forEach { (id, text) ->
+                                Text(
+                                    stringResource(Res.string.followup_sent),
+                                    color = Palette.TextSecondary,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
+                                    textAlign = TextAlign.End,
+                                )
+                                UserMessageItem(
+                                    UiMessage(id, Role.User, text),
+                                    skillSlugs = skillSlugs,
+                                    sourceId = message.id,
+                                )
+                            }
+                            AssistantMessageItem(
+                                message = message,
+                                isLast = index == messages.lastIndex,
+                                formReply = messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
+                                canRetry = message.id == retryId,
+                                assistantName = settings.assistantName,
+                                speaking = speakingId == message.id,
+                                onModel = onModel,
+                                onSpeak = { vm.toggleSpeak(message.id, message.text) },
+                                onRetry = vm::retry,
+                                onApproval = vm::resolveApproval,
+                                chatTitle = chatTitle,
+                                onTask = { selectedResult = message.id },
+                                attachments = {
+                                    OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves, onUse = vm::usePhoto)
+                                },
+                            )
+                        }
+                    }
                 }
-            }
-            if (screens != null && desktops.capability != null) {
-                working.forEach { desktop ->
-                    item(key = "desktop:${desktop.id}") { AgentScreenCard(screens.controller(desktop), onOpen = { screens.open = desktop.id }) }
+                if (screens != null && desktops.capability != null) {
+                    working.forEach { desktop ->
+                        item(key = "desktop:${desktop.id}") { AgentScreenCard(screens.controller(desktop), onOpen = { screens.open = desktop.id }) }
+                    }
                 }
+                item(key = "bottom") { Spacer(Modifier.height(1.dp)) }
             }
-            item(key = "bottom") { Spacer(Modifier.height(1.dp)) }
         }
-      }
-        // Beside the list, not in it: a card that scrolls away must not take an open Agent screen window with it.
+        VerticalScrollbar(rememberScrollbarAdapter(listState), Modifier.align(Alignment.CenterEnd))
         val capability = desktops.capability
         if (screens != null && capability != null) {
             AgentScreenWindows(screens, working, capability, settings.assistantName) { id ->
@@ -374,7 +578,7 @@ private fun MessageList(vm: MainViewModel, settings: AppSettings, skills: List<S
         ) {
             Box(
                 Modifier
-                    .size(40.dp)
+                    .size(44.dp)
                     .pane(CircleShape, Palette.MenuSolid)
                     .border(1.dp, Palette.Outline, CircleShape)
                     .clickable { follow = true },
@@ -386,7 +590,6 @@ private fun MessageList(vm: MainViewModel, settings: AppSettings, skills: List<S
     }
 }
 
-/** Fades a scrolling list out at its top and bottom edges, instead of cutting it off. */
 internal fun Modifier.fadeEdges(top: Dp, bottom: Dp): Modifier = graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
     .drawWithContent {
         drawContent()
@@ -400,13 +603,18 @@ internal fun Modifier.fadeEdges(top: Dp, bottom: Dp): Modifier = graphicsLayer {
         )
     }
 
-/** The chat's ⋯: the same menu as its row in the chat list, which a chat not saved yet can only delete. */
 @Composable
-private fun ConversationMenu(vm: MainViewModel, session: SessionSummary?) {
+private fun ConversationMenu(vm: MainViewModel, session: SessionSummary?, sessionId: String) {
     var open by remember { mutableStateOf(false) }
-    val currentId by vm.currentId.collectAsState()
     Box {
-        PlainIconButton(Icons.Rounded.MoreHoriz, stringResource(Res.string.action_more), onClick = { open = true }, size = 44.dp, iconSize = 24.dp)
-        ChatMenu(vm, session, expanded = open, onDismiss = { open = false }, deleteId = currentId)
+        PlainIconButton(Icons.Rounded.MoreVert, stringResource(Res.string.action_more), onClick = { open = true }, size = 44.dp, iconSize = 24.dp)
+        ChatMenu(
+            vm = vm,
+            session = session,
+            expanded = open,
+            onDismiss = { open = false },
+            deleteId = sessionId,
+            onChatFiles = { vm.screen = Screen.ChatFiles },
+        )
     }
 }

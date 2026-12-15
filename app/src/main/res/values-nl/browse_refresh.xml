@@ -1,0 +1,31 @@
+<resources>
+    <string name="refresh_search">Zoeken in Dudan</string>
+    <string name="refresh_search_recent">Recente zoekopdrachten</string>
+    <string name="refresh_clear_recent">Geschiedenis wissen</string>
+    <string name="refresh_conversations">Gesprekken</string>
+    <string name="refresh_preferences">Persoonlijk</string>
+    <string name="refresh_voice">Assistent en spraak</string>
+    <string name="refresh_services">Verbindingen en gegevens</string>
+    <string name="refresh_theme">Thema</string>
+    <string name="refresh_light">Licht</string>
+    <string name="refresh_dark">Donker</string>
+    <string name="refresh_system">Systeem</string>
+    <string name="refresh_settings_search">Instellingen zoeken</string>
+    <string name="refresh_connection">Server, toegangssleutel en namen</string>
+    <string name="refresh_models">Model per modus</string>
+    <string name="refresh_voices">Talen en stemmen voor antwoorden</string>
+    <string name="refresh_speech">Dicteertaal en pauzes</string>
+    <string name="refresh_assistant">Direct luisteren, activeringswoord en microfoon</string>
+    <string name="refresh_files">Meldingen, rijke antwoorden en uploads</string>
+    <string name="refresh_phone">Telefoon bedienen via Tailscale</string>
+    <string name="refresh_appearance">Thema, achtergrond en accentkleur</string>
+    <string name="refresh_history">Gespreksbronnen</string>
+    <string name="refresh_show_key">Toegangssleutel tonen</string>
+    <string name="refresh_hide_key">Toegangssleutel verbergen</string>
+    <string name="refresh_cached">Recente bestanden en foto’s</string>
+    <string name="refresh_shortcuts">Snelkoppelingen</string>
+    <string name="refresh_see_all">Alle %1$d bekijken</string>
+    <string name="refresh_fewer">Minder tonen</string>
+    <string name="pref_on">Aan</string>
+    <string name="pref_off">Uit</string>
+</resources>

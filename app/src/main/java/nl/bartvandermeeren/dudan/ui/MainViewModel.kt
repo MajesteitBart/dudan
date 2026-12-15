@@ -9,12 +9,16 @@ import android.webkit.MimeTypeMap
 import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import java.io.File
 import java.io.IOException
+import nl.bartvandermeeren.dudan.ui.chat.DraftQuote
+import nl.bartvandermeeren.dudan.ui.chat.VideoCache
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -26,7 +30,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -42,9 +49,14 @@ import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.Conversation
 import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.chat.SkillTags
+import nl.bartvandermeeren.dudan.chat.LibraryFile
 import nl.bartvandermeeren.dudan.chat.userMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.AppVisibility
+import nl.bartvandermeeren.dudan.data.ChatInbox
+import nl.bartvandermeeren.dudan.data.ChatMark
+import nl.bartvandermeeren.dudan.data.Marks
+import nl.bartvandermeeren.dudan.data.PushWakes
 import nl.bartvandermeeren.dudan.data.FileRef
 import nl.bartvandermeeren.dudan.data.MAX_ATTACHMENT_BYTES
 import nl.bartvandermeeren.dudan.data.ModelCatalog
@@ -57,7 +69,7 @@ import nl.bartvandermeeren.dudan.ui.components.ImageCodec
 import nl.bartvandermeeren.dudan.ui.components.PickedFile
 import nl.bartvandermeeren.dudan.ui.components.UploadState
 
-enum class Screen { Chat, Settings, Search, Live, Skills, Jobs }
+enum class Screen { Chat, Activity, Settings, Search, Live, Skills, Jobs, Library, ChatFiles }
 
 /** A short message for a toast: a string resource and its format arguments. */
 data class Notice(@param:StringRes val text: Int, val args: List<Any> = emptyList())
@@ -72,6 +84,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val settings: StateFlow<AppSettings?> = container.chatSettings
 
     val sessions = engine.sessions
+    internal val work = container.work
+    private val inbox = ChatInbox(app)
+    private var inboxAccount by mutableStateOf<String?>(null)
+    internal val inboxKey get() = inboxAccount?.takeIf { it == container.followUps.account }
+    internal val browseTargets = nl.bartvandermeeren.dudan.ui.extras.BrowseTargets()
+    private var storedMarks by mutableStateOf<Marks>(emptyMap())
+    internal val marks: Marks get() = if (container.followUps.account == inboxAccount) storedMarks else emptyMap()
+
+    internal fun changeMark(id: String, title: String, change: (ChatMark) -> ChatMark) {
+        val account = container.followUps.account ?: return
+        viewModelScope.launch {
+            try {
+                inbox.update(account, id, title, change)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _notices.trySend(Notice(R.string.activity_save_failed))
+            }
+        }
+    }
+
+    internal fun markRead(id: String, revision: Long) = changeMark(id, "") { it.read(revision) }
+
+    internal fun coverChat(covered: Boolean) {
+        AppVisibility.drawerCoversChat = covered
+        if (!covered) markVisibleChatRead()
+    }
+
+    private fun markVisibleChatRead() {
+        val c = conversation.value
+        if (c.sessionId != _currentId.value || !AppVisibility.shows(c.sessionId)) return
+        val mark = marks[c.sessionId] ?: return
+        if (mark.visibleIn(c)) markRead(c.sessionId, mark.changed)
+    }
 
     private val _currentId = MutableStateFlow(engine.startNew())
     val currentId: StateFlow<String> = _currentId
@@ -81,7 +127,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         .flatMapLatest { engine.conversation(it) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, Conversation(_currentId.value, isNew = true))
 
-    var screen by mutableStateOf(Screen.Chat)
+    private var destination by mutableStateOf(Screen.Chat)
+    var screen: Screen
+        get() = destination
+        set(value) {
+            browseTargets.returnToResults = false
+            destination = value
+        }
+
+    private val quotes = mutableStateMapOf<String, DraftQuote>()
+    internal fun quoteFor(sessionId: String) = quotes[sessionId]
+
+    internal fun updateQuote(sessionId: String, quote: DraftQuote?) {
+        if (sessionId != _currentId.value) return
+        if (quote == null) quotes.remove(sessionId) else quotes[sessionId] = quote
+    }
+
     private var draftText by mutableStateOf("")
     private var draftSave: Job? = null
     private var draftSaveKey: String? = null
@@ -118,6 +179,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var pendingPickerCount = 0
     private var pendingPickerUris = 0
     private val uploadSlots = Semaphore(2)
+    internal val videos = VideoCache(File(app.cacheDir, "sent-videos"))
+    private val captures = mutableMapOf<Long, VideoCache.Capture>()
+
+    /** An edit replaces only the selected draft image. An edit of a sent image starts a new copy. */
+    internal fun usePhoto(id: Long?, bitmap: Bitmap, prompt: String): Boolean {
+        if (preparingSend) return false
+        if (id == null) {
+            if (attachments.size >= MAX_DRAFT_ATTACHMENTS) {
+                _notices.trySend(Notice(R.string.too_many_attachments, listOf(MAX_DRAFT_ATTACHMENTS)))
+                return false
+            }
+            addImage(bitmap)
+        } else {
+            val index = attachments.indexOfFirst { it.id == id && it.file == null }
+            if (index < 0) return false
+            attachments[index] = Attachment(id, bitmap = bitmap)
+        }
+        if (prompt.isNotBlank()) composerText = listOf(composerText.trimEnd(), prompt.trim()).filter { it.isNotBlank() }.joinToString("\n")
+        return true
+    }
 
     /** One-shot requests from intents (assist gesture, "open this chat") that the UI must act on. */
     private val _voiceRequests = Channel<Boolean>(Channel.CONFLATED)
@@ -127,6 +208,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val modelCatalogError = MutableStateFlow<String?>(null)
 
     init {
+        viewModelScope.launch {
+            var lastSeq = engine.completedTurns.value?.seq ?: 0L
+            engine.completedTurns.collect { turn ->
+                if (turn != null && turn.seq > lastSeq) {
+                    lastSeq = turn.seq
+                    if (marks[turn.sessionId]?.placement?.settled == true) {
+                        changeMark(turn.sessionId, "") { it.wakeSettled() }
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            settings.map { it?.server }.distinctUntilChanged().collectLatest { server ->
+                storedMarks = emptyMap()
+                val account = server?.let(PushWakes::accountOf) ?: return@collectLatest
+                inboxAccount = account
+                inbox.observe(account).flowOn(Dispatchers.IO).catch {
+                    _notices.trySend(Notice(R.string.activity_load_failed))
+                }.collect {
+                    storedMarks = it
+                    markVisibleChatRead()
+                }
+            }
+        }
+        viewModelScope.launch {
+            conversation.collect { if (!it.isBusy) markVisibleChatRead() }
+        }
         viewModelScope.launch {
             settings.collect { s ->
                 if (s?.isConfigured != true) return@collect
@@ -139,8 +247,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             // Back on the chat from another screen, what it shows now counts as seen.
-            snapshotFlow { screen == Screen.Chat }.collect {
-                AppVisibility.chatOnScreen = it
+            snapshotFlow { screen }.collect {
+                AppVisibility.chatOnScreen = it == Screen.Chat
+                AppVisibility.liveOnScreen = it == Screen.Live
+                markVisibleChatRead()
                 markScheduledSeen()
             }
         }
@@ -156,8 +266,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (previousServer != null && previousServer != server) {
                     modelCatalog.value = null
                     draftSave?.cancel()
+                    threadTrail.clear()
                     _currentId.value = engine.startNew()
+                    quotes.clear()
                     draftText = ""
+                    fileTarget = null
+                    taskResultTarget = null
+                    library = null
+                    browseTargets.clear()
                     clearAttachments()
                     engine.refreshSessions()
                     loadModels()
@@ -170,6 +286,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Starts a chat; [profile] Assistant marks chats started by the assistant gesture so they use the fast model. */
     fun newChat(profile: ModelProfile = ModelProfile.Chats) {
+        threadTrail.clear()
+        chatOpened++
+        fileTarget = null
+        taskResultTarget = null
         val current = conversation.value
         val reusable = current.isNew && current.messages.isEmpty() && ChatEngine.profileOf(current.sessionId) == profile
         if (!reusable) switchDraft(engine.startNew(profile))
@@ -180,13 +300,56 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         screen = Screen.Chat
     }
 
+    internal var chatOpened by mutableStateOf(0L)
+        private set
+
     fun openNotification(id: String, account: String) {
         viewModelScope.launch {
-            if (nl.bartvandermeeren.dudan.data.PushWakes.accountOf(container.settings.current().server) == account) openSession(id)
+            if (PushWakes.accountOf(container.settings.current().server) == account) {
+                openSession(id)
+            }
         }
     }
 
+    internal var library: nl.bartvandermeeren.dudan.ui.extras.LibraryCache? = null
+    internal var fileTarget by mutableStateOf<LibraryFile?>(null)
+
+    internal var taskResultTarget by mutableStateOf<Pair<String, String>?>(null)
+
+    internal fun openTaskResult(sessionId: String, messageId: String) {
+        if (screen != Screen.Chat || currentId.value != sessionId) openSession(sessionId)
+        fileTarget = null
+        taskResultTarget = sessionId to messageId
+    }
+
+    internal fun openFileChat(file: LibraryFile) {
+        openSession(file.chat)
+        fileTarget = file
+    }
+
+    private val threadTrail = mutableStateListOf<String>()
+    internal val canReturnToThread get() = threadTrail.isNotEmpty()
+
+    internal fun followThreadLink(id: String) {
+        val current = _currentId.value
+        if (id == current) return
+        threadTrail.add(current)
+        showThread(id)
+    }
+
+    internal fun returnToThread() {
+        if (threadTrail.isNotEmpty()) showThread(threadTrail.removeAt(threadTrail.lastIndex))
+    }
+
     fun openSession(id: String) {
+        threadTrail.clear()
+        showThread(id)
+    }
+
+    private fun showThread(id: String) {
+        chatOpened++
+        fileTarget = null
+        taskResultTarget = null
         switchDraft(id)
         engine.load(id)
         screen = Screen.Chat
@@ -196,7 +359,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The app is back in front: show what arrived while it was away, such as background results. */
     fun onAppResumed() {
+        ChatInbox.sync.refresh()
         container.syncPush()
+        markVisibleChatRead()
         engine.load(_currentId.value)
         if (engine.sessions.value.loadedOnce) engine.refreshSessions()
         markScheduledSeen()
@@ -205,7 +370,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun newestScheduledMs(c: Conversation): Long? = c.messages.mapNotNull { if (it.scheduled != null) it.finishedAtMs else null }.maxOrNull()
 
     private fun markScheduledSeen() {
-        if (!AppVisibility.activityResumed || screen != Screen.Chat) return
+        if (!AppVisibility.shows(_currentId.value) || screen != Screen.Chat) return
         val c = conversation.value
         val newest = newestScheduledMs(c) ?: return
         val server = settings.value?.server?.let(nl.bartvandermeeren.dudan.data.PushWakes::accountOf) ?: return
@@ -235,21 +400,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _notices.trySend(Notice(R.string.file_metadata_pending))
             return
         }
-        val text = (textOverride ?: composerText).trim()
+        val sessionId = _currentId.value
+        val quote = quotes[sessionId]
+        val draft = composerText
+        val reply = (textOverride ?: draft).trim()
+        val app = getApplication<Application>()
+        val text = quote?.withReply(reply, app.getString(R.string.quote_note), app.getString(R.string.quote_reply)) ?: reply
+        fun accepted() {
+            if (quotes[sessionId] == quote) quotes.remove(sessionId)
+            if (_currentId.value == sessionId && composerText == draft) composerText = ""
+        }
         val picked = attachments.toList()
         if (text.isEmpty() && picked.isEmpty()) return
         if (preparingSend) return
-        val sessionId = _currentId.value
         if (conversation.value.isBusy || !conversation.value.followUps.isEmpty) {
             // Text waits in the chat's queue; the draft clears only once it is in line. Photos and files keep
             // the draft as it is, since a steer carries text only.
             if (picked.isNotEmpty()) _notices.trySend(Notice(R.string.followup_files_wait))
-            else if (engine.queueFollowUp(sessionId, text)) composerText = ""
+            else if (engine.queueFollowUp(sessionId, text)) accepted()
             return
         }
         speaker.stop()
         if (picked.isEmpty()) {
-            if (engine.send(sessionId, text)) composerText = ""
+            if (engine.send(sessionId, text)) accepted()
             return
         }
         if (picked.any { it.file?.upload is UploadState.Failed }) {
@@ -266,7 +439,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 for (attachment in picked.filter { it.file == null }) {
                     val prepared = try {
                         when {
-                            attachment.bitmap != null -> ImageCodec.prepare(attachment.bitmap)
+                            attachment.bitmap != null -> withContext(Dispatchers.Default) { ImageCodec.prepare(attachment.bitmap) }
                             attachment.uri != null -> ImageCodec.prepare(getApplication(), attachment.uri)
                             else -> null
                         }
@@ -292,8 +465,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (engine.send(sessionId, text, images, files)) {
                     val sent = picked.map { it.id }.toSet()
                     sent.forEach { uploadIds.remove(it) }
+                    val server = settings.value?.server
+                    picked.filter { it.file != null }.zip(files).forEach { (item, ref) ->
+                        captures.remove(item.id)?.let { capture ->
+                            container.appScope.launch(Dispatchers.IO) {
+                                if (server == null) capture.discard()
+                                else capture.commit(PushWakes.accountOf(server), sessionId, ref.path)
+                            }
+                        }
+                    }
                     if (_currentId.value == sessionId) {
-                        composerText = ""
+                        accepted()
                         attachments.removeAll { it.id in sent }
                     }
                 }
@@ -384,7 +566,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     if (isModelPhoto(info.mime, mimeHint)) {
                         addImage(uri)
                     } else {
-                        addFile(uri, info)
+                        val video = info.mime == "application/octet-stream" && mimeHint?.startsWith("video/") == true
+                        addFile(uri, if (video) FileInfo(info.name, "video/*", info.size) else info)
                     }
                 }
             } finally {
@@ -430,11 +613,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val attachment = attachments.firstOrNull { it.id == id } ?: return
         val uri = attachment.uri ?: return
         val picked = attachment.file ?: return
+        val uploader = settings.value?.uploads?.let(container.uploads::forServer) ?: container.uploads
         updateFile(id) { it.copy(upload = UploadState.Uploading(0)) }
         uploadJobs.remove(id)?.cancel()
         // A retry starts a new upload; the failed one's partial file isn't needed any more.
         uploadIds.remove(id)?.let(::deleteFromHost)
         uploadJobs[id] = viewModelScope.launch {
+            var capture: VideoCache.Capture? = null
             try {
                 // Some providers don't report a size; count the bytes once instead.
                 val size = if (picked.size > 0) picked.size else withContext(Dispatchers.IO) { FileInfo.countBytes(getApplication(), uri) }
@@ -445,9 +630,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 val source = UriSource(getApplication(), uri, picked.name, picked.mime, size)
+                if (picked.mime.startsWith("video/")) capture = videos.Capture(source)
                 val ref = uploadSlots.withPermit {
-                    container.uploads.upload(
-                        source,
+                    uploader.upload(
+                        capture ?: source,
                         onCreated = { handle -> uploadIds[id] = handle },
                         onProgress = { sent ->
                             viewModelScope.launch {
@@ -455,6 +641,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             }
                         },
                     )
+                }
+                if (attachments.any { it.id == id }) {
+                    capture?.let { captures[id] = it }
+                    capture = null
                 }
                 updateFile(id) { it.copy(upload = UploadState.Done(ref)) }
             } catch (e: CancellationException) {
@@ -464,6 +654,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 updateFile(id) { it.copy(upload = UploadState.Failed(reason)) }
                 _notices.trySend(Notice(R.string.upload_failed, listOf(picked.name, reason)))
             } finally {
+                capture?.let { container.appScope.launch(Dispatchers.IO) { it.discard() } }
                 if (uploadJobs[id] == coroutineContext[Job]) uploadJobs.remove(id)
                 // Removed while the upload was being created: forgetUpload had no id to delete then.
                 if (attachments.none { it.id == id }) uploadIds.remove(id)?.let(::deleteFromHost)
@@ -475,6 +666,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val app = getApplication<Application>()
         return when {
             e is UploadClient.UploadException && e.status in setOf(401, 403) -> app.getString(R.string.upload_rejected_key)
+            container.settingsSnapshot.value.pairedRelay && e is UploadClient.UploadException -> when {
+                e.status == 404 || e.code == UploadClient.NOT_UPLOAD_SERVICE -> app.getString(R.string.upload_relay_disabled)
+                e.status == 507 -> app.getString(R.string.upload_relay_full)
+                e.status == 429 -> app.getString(R.string.upload_relay_busy)
+                e.status == 413 -> app.getString(R.string.upload_relay_large)
+                e.code == "checksum_mismatch" -> app.getString(R.string.upload_relay_damaged)
+                e.code == "changed" -> app.getString(R.string.upload_relay_changed)
+                e.status == 0 -> e.message ?: app.getString(R.string.file_read_failed)
+                else -> app.getString(R.string.upload_relay_failed)
+            }
+            container.settingsSnapshot.value.pairedRelay && e is java.io.IOException ->
+                app.getString(R.string.upload_relay_failed)
             e is UploadClient.UploadException && e.code == UploadClient.NOT_UPLOAD_SERVICE -> app.getString(R.string.upload_not_service)
             e is java.net.ConnectException || e is java.net.UnknownHostException || e is java.net.SocketTimeoutException ->
                 app.getString(R.string.upload_unreachable, container.settingsSnapshot.value.harness.name)
@@ -490,8 +693,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         forgetUpload(attachment.id)
     }
 
+    override fun onCleared() {
+        captures.values.forEach { container.appScope.launch(Dispatchers.IO) { it.discard() } }
+        super.onCleared()
+    }
+
     /** Stops an upload and deletes what already reached the Hermes host; the file was never sent. */
     private fun forgetUpload(id: Long) {
+        captures.remove(id)?.let { container.appScope.launch(Dispatchers.IO) { it.discard() } }
         uploadJobs.remove(id)?.cancel()
         uploadIds.remove(id)?.let(::deleteFromHost)
     }
@@ -512,11 +721,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Set when the prompt bar should take the focus and show the keyboard; the chat screen clears it. */
     var focusComposer by mutableStateOf(false)
 
-    /** Starts a chat with [skill]'s tag in the prompt bar, ready for the rest of the message. */
     fun useSkill(skill: SkillInfo) {
-        newChat()
-        composerText = "\$" + SkillTags.slug(skill.name) + " "
+        chatOpened++
+        composerText = SkillTags.insert(composerText, skill)
+        screen = Screen.Chat
         focusComposer = true
+    }
+
+    // Existing chats save their text on switch. New drafts and picked files only live in this composer.
+    internal fun wouldLoseDraft(): Boolean =
+        pendingPickerCount > 0 || attachments.isNotEmpty() ||
+            (composerText.isNotBlank() && engine.conversation(_currentId.value).value.isNew)
+
+    internal fun startTaskEdit(draft: String): Boolean {
+        if (preparingSend) {
+            _notices.trySend(Notice(R.string.task_edit_wait))
+            return false
+        }
+        // A reused empty chat can restore its saved cursor ahead of the new prompt.
+        openSession(engine.startNew())
+        composerText = draft
+        focusComposer = true
+        return true
     }
 
     fun acceptSharedText(text: String) {
@@ -571,15 +797,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteSession(id: String) {
         val key = container.followUps.draftKey(id)
+        val server = settings.value?.server
         engine.deleteSession(id) {
+            if (server != null) container.appScope.launch(Dispatchers.IO) { videos.forget(PushWakes.accountOf(server), id) }
+            threadTrail.removeAll { it == id }
+            quotes.remove(id)
             if (_currentId.value == id) newChat()
             if (key != null) container.followUps.writeDraft(key, "")
+            changeMark(id, "") { ChatMark() }
         }
     }
 
     fun renameSession(id: String, title: String) = engine.renameSession(id, title)
     fun setPinned(id: String, pinned: Boolean) = engine.setPinned(id, pinned)
-    fun refreshSessions() = engine.refreshSessions()
+    fun refreshSessions() {
+        ChatInbox.sync.refresh()
+        engine.refreshSessions()
+    }
 
     val settingsRepository get() = container.settings
 

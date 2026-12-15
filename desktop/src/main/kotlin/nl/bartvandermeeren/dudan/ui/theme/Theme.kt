@@ -1,9 +1,12 @@
 package nl.bartvandermeeren.dudan.ui.theme
 
+import com.sun.jna.platform.win32.Advapi32Util
+import com.sun.jna.platform.win32.WinReg
 import java.awt.Toolkit
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -18,72 +21,52 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.platform.Font
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.text.platform.Font
 import kotlinx.coroutines.delay
 import nl.bartvandermeeren.dudan.data.Harness
 
-/**
- * Dusk glass, after Superhuman's frosted panels over a twilight sky and beautifului.dev's quiet
- * components. The default sky (GlassBackdrop) runs from deep blue at the top to a lavender horizon. Glass
- * cards frost it into slate-lavender that keeps white text above 7:1; Superhuman's own panels over bright sky
- * measure 3.3 to 4.3:1, too low for reading replies all day. Inside a card, elements are outlined or
- * flat. The accent the user picks lives in Accent.kt, the sky in Sky.kt: the colors below that read
- * [LocalSky] follow it, so they only resolve inside a composition. Every translucent color has a solid
- * counterpart for Reduce transparency.
- */
+val LocalDark = staticCompositionLocalOf { true }
+
+@Composable
+@ReadOnlyComposable
+private fun tone(dark: Long, light: Long) = Color(if (LocalDark.current) dark else light)
+
+/** Neutral reading surfaces matching the Android app. Only the greeting uses the selected sky. */
 object Palette {
-    // The sky, top to horizon, and the dark it fades to at the corners.
-    val SkyTop: Color @Composable @ReadOnlyComposable get() = LocalSky.current.top
-    val SkyHigh: Color @Composable @ReadOnlyComposable get() = LocalSky.current.high
-    val SkyMid: Color @Composable @ReadOnlyComposable get() = LocalSky.current.mid
-    val SkyHorizon: Color @Composable @ReadOnlyComposable get() = LocalSky.current.horizon
-    val SkyDeep: Color @Composable @ReadOnlyComposable get() = LocalSky.current.deep
-    /** The sky's average; what glass and fallbacks blend toward. */
-    val Background: Color @Composable @ReadOnlyComposable get() = LocalSky.current.background
-    val BackdropEdge: Color @Composable @ReadOnlyComposable get() = LocalSky.current.deep
-
-    // Glass cards: a dark wash in the sky's hue and a little white over the blurred sky, under a light edge.
-    val GlassWash: Color @Composable @ReadOnlyComposable get() = LocalSky.current.wash.copy(alpha = 0.71f)
-    val Chrome = Color(0x0FFFFFFF)
-    val Composer = Color(0x0FFFFFFF)
-    val ChromeSolid: Color @Composable @ReadOnlyComposable get() = LocalSky.current.chromeSolid
-    // The phone's full-screen sidebar: darker, so its list reads over the blurred chat.
-    val SidebarGlass: Color @Composable @ReadOnlyComposable get() = LocalSky.current.wash.copy(alpha = 0.45f)
-
-    // Inside a card: outlined chips and fields, flat bubbles and code.
-    val Surface = Color(0x0FFFFFFF) // selected rows, fields, quiet fills
-    val Card = Color(0x1AFFFFFF)
-    val Hairline = Color(0x1FFFFFFF)
-    val Outline = Color(0x38FFFFFF) // chip and field borders
-    val Code = Color(0x38000010) // code blocks: darker than the card
-
-    // Window glass: popups, dialogs and sheets live in their own window, where the app's blur can't
-    // reach. The system blurs behind dialogs and sheets; menus and phones without that blur get the
-    // solid versions.
-    val Menu: Color @Composable @ReadOnlyComposable get() = LocalSky.current.menu.copy(alpha = 0.96f)
-    val MenuSolid: Color @Composable @ReadOnlyComposable get() = LocalSky.current.menu
-    val Sheet: Color @Composable @ReadOnlyComposable get() = LocalSky.current.sheet.copy(alpha = 0.92f)
-    val SheetSolid: Color @Composable @ReadOnlyComposable get() = LocalSky.current.sheet
-    // The assistant overlay floats over other apps, so its glass is darker still.
-    val OverlayGlass: Color @Composable @ReadOnlyComposable get() = LocalSky.current.overlay.copy(alpha = 0.85f)
-    val OverlaySolid: Color @Composable @ReadOnlyComposable get() = LocalSky.current.overlay.copy(alpha = 0.98f)
-
-    val TextPrimary = Color(0xFFF7F7FC)
-    val TextSecondary = Color(0xFFCBCDE2)
-    val TextTertiary = Color(0xFFBCBFDA)
-    val Icon = Color(0xFFEDEEF8)
-    val Send = Color(0xFF6A62F2)
-    val Live = Color(0x1FFFFFFF)
-    val Button = Color(0x2EFFFFFF)
-    val ButtonText = Color(0xFFF7F7FC)
-    val Disabled = Color(0x14FFFFFF)
-    val InlineCode = Color(0x29000010)
-    val Danger = Color(0xFFFFB0B3)
-    val DangerPane = Color(0x33FF5A6A)
+    val Background: Color @Composable @ReadOnlyComposable get() = tone(0xFF000000, 0xFFF4F4F6)
+    val ChromeSolid: Color @Composable @ReadOnlyComposable get() = tone(0xFF1B1B1D, 0xFFFFFFFF)
+    val Surface: Color @Composable @ReadOnlyComposable get() = tone(0xFF28282C, 0xFFEAEAEE)
+    val Card: Color @Composable @ReadOnlyComposable get() = tone(0xFF323237, 0xFFE1E5EB)
+    val Code: Color @Composable @ReadOnlyComposable get() = tone(0xFF17171A, 0xFFECEEF2)
+    val TextPrimary: Color @Composable @ReadOnlyComposable get() = tone(0xFFF8F8FA, 0xFF131316)
+    val TextSecondary: Color @Composable @ReadOnlyComposable get() = tone(0xFFBFC0C6, 0xFF52545C)
+    val TextTertiary: Color @Composable @ReadOnlyComposable get() = tone(0xFFAFB1BB, 0xFF5F616C)
+    val Danger: Color @Composable @ReadOnlyComposable get() = tone(0xFFFFABAC, 0xFFA1272B)
+    val Success: Color @Composable @ReadOnlyComposable get() = tone(0xFF83DEAC, 0xFF126438)
+    val Send: Color @Composable @ReadOnlyComposable get() = tone(0xFF479AFF, 0xFF0068CC)
+    val SidebarGlass: Color @Composable @ReadOnlyComposable get() = tone(0xFF09090A, 0xFFF4F4F6)
+    val MenuSolid: Color @Composable @ReadOnlyComposable get() = tone(0xFF28282B, 0xFFFFFFFF)
+    val SheetSolid: Color @Composable @ReadOnlyComposable get() = tone(0xFF1C1C1F, 0xFFFFFFFF)
+    val OverlaySolid: Color @Composable @ReadOnlyComposable get() = tone(0xFF17171B, 0xFFFAFAFC)
+    val Icon: Color @Composable @ReadOnlyComposable get() = TextPrimary
+    val ButtonText: Color @Composable @ReadOnlyComposable get() = TextPrimary
+    val Menu: Color @Composable @ReadOnlyComposable get() = MenuSolid
+    val Sheet: Color @Composable @ReadOnlyComposable get() = SheetSolid
+    val OverlayGlass: Color @Composable @ReadOnlyComposable get() = OverlaySolid.copy(alpha = 0.96f)
+    val GlassWash: Color @Composable @ReadOnlyComposable get() = ChromeSolid
+    val Composer: Color @Composable @ReadOnlyComposable get() = Surface
+    val Chrome: Color @Composable @ReadOnlyComposable get() = ChromeSolid
+    val Live: Color @Composable @ReadOnlyComposable get() = Surface
+    val Button: Color @Composable @ReadOnlyComposable get() = Card
+    val Disabled: Color @Composable @ReadOnlyComposable get() = Card
+    val BackdropEdge = Color.Black
+    val Hairline = Color(0x40808289)
+    val Outline = Color(0x80808289)
+    val InlineCode = Color(0x28808090)
+    val DangerPane = Color(0x29FF5A6A)
     val WarningPane = Color(0x26F5B84A)
-    val Success = Color(0xFF86E3AE)
 
     // The orb's gradient stops and glows, used for accents and the backdrop.
     val OrbViolet = Color(0xFFB867F7)
@@ -126,79 +109,112 @@ val DudanTypography = Typography(
     headlineLarge = style(30, 38),
     headlineMedium = style(26, 34),
     headlineSmall = style(23, 30),
-    titleLarge = style(21, 28),
+    titleLarge = style(21, 28, FontWeight.SemiBold),
     titleMedium = style(17, 24, FontWeight.Medium),
     titleSmall = style(15, 20, FontWeight.Medium),
-    bodyLarge = style(17, 27),
+    bodyLarge = style(16, 24),
     bodyMedium = style(15, 22),
-    bodySmall = style(13, 18),
+    bodySmall = style(14, 20),
     labelLarge = style(15, 20, FontWeight.Medium),
     labelMedium = style(13, 16, FontWeight.Medium),
     labelSmall = style(12, 16, FontWeight.Medium),
 )
 
-/**
- * Material components (dialog buttons, text fields) take the accent's soft tone as their primary color
- * and their surfaces from the sky.
- */
-private fun dudanColors(accent: Accent, sky: Sky) = darkColorScheme(
+@Composable
+private fun dudanColors(accent: Accent) = (if (LocalDark.current) darkColorScheme() else lightColorScheme()).copy(
     primary = accent.soft,
-    onPrimary = accent.on,
+    onPrimary = if (LocalDark.current) Color.Black else Color.White,
     primaryContainer = Palette.Send,
-    onPrimaryContainer = Color.White,
+    onPrimaryContainer = if (LocalDark.current) Color.Black else Color.White,
     secondary = Palette.TextSecondary,
-    onSecondary = Color.Black,
+    onSecondary = Palette.Background,
     secondaryContainer = Palette.Card,
     onSecondaryContainer = Palette.TextPrimary,
-    background = sky.background,
+    background = Palette.Background,
     onBackground = Palette.TextPrimary,
-    surface = sky.background,
+    surface = Palette.ChromeSolid,
     onSurface = Palette.TextPrimary,
     surfaceVariant = Palette.Surface,
     onSurfaceVariant = Palette.TextSecondary,
-    surfaceContainerLowest = sky.background,
-    surfaceContainerLow = sky.mid,
-    surfaceContainer = sky.sheet.copy(alpha = 0.92f),
-    surfaceContainerHigh = sky.menu.copy(alpha = 0.96f),
-    surfaceContainerHighest = sky.menu.copy(alpha = 0.96f),
+    surfaceContainerLowest = Palette.Background,
+    surfaceContainerLow = Palette.ChromeSolid,
+    surfaceContainer = Palette.ChromeSolid,
+    surfaceContainerHigh = Palette.MenuSolid,
+    surfaceContainerHighest = Palette.Card,
     inverseSurface = Palette.TextPrimary,
-    inverseOnSurface = sky.background,
-    outline = Palette.Outline,
-    outlineVariant = Color(0x14FFFFFF),
+    inverseOnSurface = Palette.Background,
+    outline = Palette.TextSecondary,
+    outlineVariant = Palette.Hairline,
     error = Palette.Danger,
-    onError = Color(0xFF601410),
-    scrim = sky.deep,
+    onError = Palette.Background,
+    scrim = Color.Black,
 )
 
 /**
- * True when glass should turn into solid panels: the user asked for less transparency, or the phone's
- * color contrast is raised. Like iOS's Reduce Transparency, this trades the look for legibility.
+ * True when translucent effects should turn into solid panels: the user asked for less transparency,
+ * or Windows' contrast theme is active.
  */
 val LocalReduceTransparency = staticCompositionLocalOf { false }
 val LocalHarness = staticCompositionLocalOf { Harness.Default }
 
-/** [textScale] is Settings' text size: it scales every text, as Windows' own text size does, and leaves the layout be. */
+/** [textScale] is Settings' text size: it scales every text, as Windows' own text size does. */
 @Composable
 fun DudanTheme(
     reduceTransparency: Boolean = false,
-    accent: Accent = Accent.Moon,
+    accent: Accent = Accent.Blue,
     sky: Sky = Sky.Dusk,
     textScale: Float = 1f,
     harness: Harness = Harness.Default,
+    themeMode: String = "dark",
     content: @Composable () -> Unit,
 ) {
     val reduced = reduceTransparency || rememberSystemHighContrast()
-    val colors = remember(accent, sky) { dudanColors(accent, sky) }
+    val systemDark = rememberSystemDarkTheme(themeMode == "system")
+    val dark = when (themeMode) {
+        "light" -> false
+        "system" -> systemDark
+        else -> true
+    }
     val density = LocalDensity.current
     CompositionLocalProvider(
-        LocalHarness provides harness, LocalReduceTransparency provides reduced,
+        LocalDark provides dark,
+        LocalHarness provides harness,
+        LocalReduceTransparency provides reduced,
         LocalAccent provides accent,
         LocalSky provides sky,
         LocalDensity provides Density(density.density, density.fontScale * textScale),
     ) {
-        MaterialTheme(colorScheme = colors, typography = DudanTypography, content = content)
+        MaterialTheme(colorScheme = dudanColors(accent), typography = DudanTypography, content = content)
     }
 }
+
+/** Resolves dark/light for window chrome without needing an inner composition. */
+fun resolveDarkTheme(themeMode: String?): Boolean = when (themeMode) {
+    "light" -> false
+    "system" -> windowsDarkTheme()
+    else -> true
+}
+
+@Composable
+internal fun rememberSystemDarkTheme(watch: Boolean): Boolean {
+    var dark by remember { mutableStateOf(windowsDarkTheme()) }
+    LaunchedEffect(watch) {
+        if (!watch) return@LaunchedEffect
+        dark = windowsDarkTheme()
+        while (true) {
+            delay(5_000)
+            dark = windowsDarkTheme()
+        }
+    }
+    return dark
+}
+
+private fun windowsDarkTheme(): Boolean = runCatching {
+    val key = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+    if (Advapi32Util.registryValueExists(WinReg.HKEY_CURRENT_USER, key, "AppsUseLightTheme")) {
+        Advapi32Util.registryGetIntValue(WinReg.HKEY_CURRENT_USER, key, "AppsUseLightTheme") == 0
+    } else true
+}.getOrDefault(true)
 
 /**
  * Windows' contrast themes (Settings > Accessibility > Contrast themes). AWT reports the setting but

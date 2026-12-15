@@ -1,16 +1,10 @@
 package nl.bartvandermeeren.dudan.assist
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -34,6 +28,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -43,16 +39,17 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -62,6 +59,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.MutableStateFlow
 import nl.bartvandermeeren.dudan.R
@@ -77,7 +78,7 @@ import nl.bartvandermeeren.dudan.ui.components.Composer
 import nl.bartvandermeeren.dudan.ui.components.pane
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
-import nl.bartvandermeeren.dudan.ui.components.glass
+import nl.bartvandermeeren.dudan.ui.components.VoiceWaveform
 import nl.bartvandermeeren.dudan.ui.components.windowGlass
 import nl.bartvandermeeren.dudan.ui.openui.LocalOpenUiHost
 import nl.bartvandermeeren.dudan.ui.openui.OpenUiHost
@@ -116,41 +117,49 @@ fun AssistOverlay(state: AssistState) {
     LaunchedEffect(reduced) { state.setBackdropBlur(!reduced) }
     val panel = windowGlass(Palette.OverlayGlass, Palette.OverlaySolid)
 
+    var confirming by remember(state.shown, state.screenshot) { mutableStateOf(false) }
+    fun requestScreen() {
+        keyboard?.hide()
+        state.cancelListening()
+        confirming = true
+    }
+    LaunchedEffect(listening) { if (listening) keyboard?.hide() }
     Box(Modifier.fillMaxSize()) {
-        // Scrim: tap anywhere outside the panel to dismiss, like Gemini's overlay.
+        // The entire area outside the assistant dismisses it, including during dictation.
         Box(
             Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color.Transparent,
-                        0.45f to Palette.BackdropEdge.copy(alpha = if (hasChat) 0.45f else 0.15f),
-                        1f to Palette.BackdropEdge.copy(alpha = 0.8f),
-                    ),
-                )
+                .background(Palette.BackdropEdge.copy(alpha = if (hasChat || confirming) 0.52f else 0.32f))
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { state.dismiss() },
         )
-        EdgeGlow(intensity = when {
-            listening -> 0.55f + level * 0.45f
-            conversation.isBusy -> 0.6f
-            else -> 0.4f
-        })
 
         AnimatedVisibility(
             visible = state.shown,
-            enter = slideInVertically { it / 4 } + fadeIn(tween(180)),
+            enter = slideInVertically(tween(200)) { it / 4 } + fadeIn(tween(180)),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
             Column(
                 Modifier
-                    .widthIn(max = 760.dp)
+                    .widthIn(max = 600.dp)
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .imePadding()
-                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                val shot = state.screenshot
+                if (confirming && shot != null) {
+                    ScreenConfirmation(
+                        settings.assistantName,
+                        onCancel = { confirming = false },
+                        onAttach = {
+                            state.attachScreenshot = true
+                            confirming = false
+                        },
+                    )
+                    return@Column
+                }
                 if (!settings.isConfigured && state.settings != null) {
                     NotConfiguredCard(panel, onOpen = state::openFullChat)
                 }
@@ -160,50 +169,68 @@ fun AssistOverlay(state: AssistState) {
                         ResponsePanel(state, conversation, settings, speakingId, panel, skills)
                     }
                 }
-                val shot = state.screenshot
-                if (shot != null && !state.attachScreenshot && !conversation.isBusy) {
+                if (shot != null && !state.attachScreenshot && !conversation.isBusy && !listening) {
                     Chip(
                         panel,
                         icon = { Icon(Icons.Outlined.ScreenshotMonitor, null, tint = Palette.Icon, modifier = Modifier.size(20.dp)) },
                         label = stringResource(R.string.ask_about_screen),
-                        onClick = {
-                            state.speech.cancel()
-                            state.attachScreenshot = true
-                        },
+                        onClick = ::requestScreen,
                     )
                 }
                 if (shot != null && state.attachScreenshot) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.pane(RoundedCornerShape(22.dp), panel).padding(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         Box(Modifier.size(64.dp).pane(RoundedCornerShape(14.dp), Palette.OverlaySolid, outline = Palette.Hairline)) {
                             Image(shot.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                         }
-                        Text(stringResource(R.string.screen_attached), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
-                        PlainIconButton(Icons.Rounded.Close, stringResource(R.string.action_remove), onClick = { state.attachScreenshot = false }, size = 36.dp, iconSize = 18.dp)
+                        Text(stringResource(R.string.screen_attached), modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+                        PlainIconButton(Icons.Rounded.Close, stringResource(R.string.action_remove), onClick = { state.attachScreenshot = false }, size = 48.dp, iconSize = 20.dp)
                     }
+                }
+                if (!listening && state.text.isBlank() && !conversation.isBusy) {
+                    state.voiceNotice?.let { notice ->
+                        Text(
+                            stringResource(notice),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Palette.TextPrimary,
+                            modifier = Modifier
+                                .pane(RoundedCornerShape(18.dp), Palette.OverlaySolid, outline = Palette.Hairline)
+                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+                }
+                if (listening) {
+                    VoicePanel(
+                        state, settings.assistantName, phase, level, heard,
+                        onScreen = if (shot != null && !state.attachScreenshot && !conversation.isBusy) ::requestScreen else null,
+                    )
+                    return@Column
                 }
                 Composer(
                     text = state.text,
-                    onTextChange = { state.text = it },
+                    onTextChange = {
+                        if (it.isNotBlank()) state.cancelListening()
+                        state.text = it
+                    },
                     placeholder = stringResource(R.string.composer_hint, settings.assistantName),
                     attachments = emptyList(),
                     onRemoveAttachment = {},
-                    listening = listening,
-                    voiceLevel = level,
-                    voiceText = heard,
+                    listening = false,
+                    voiceLevel = 0f,
                     busy = conversation.isBusy,
                     onAddClick = {
-                        state.speech.cancel()
-                        if (state.screenshot != null) state.attachScreenshot = true else state.openFullChat()
+                        state.cancelListening()
+                        if (state.screenshot != null && !state.attachScreenshot) requestScreen() else state.openFullChat()
                     },
                     onMicClick = state::startListening,
                     onStopListening = state::stopListening,
                     onSend = {
-                        if (listening) {
-                            state.stopListening()
-                        } else {
-                            keyboard?.hide()
-                            state.send()
-                        }
+                        keyboard?.hide()
+                        state.send()
                     },
                     onStop = state::stop,
                     onLiveClick = state::openLive,
@@ -235,15 +262,14 @@ private fun ResponsePanel(
     LaunchedEffect(conversation.messages.size, last?.text?.length, last?.steps?.size) {
         listState.scrollToItem(conversation.messages.size)
     }
-    Box(Modifier.fillMaxWidth().glass(RoundedCornerShape(28.dp), panel, solid = Palette.OverlaySolid, wash = Color.Transparent)) {
+    Box(Modifier.fillMaxWidth().pane(RoundedCornerShape(28.dp), panel)) {
         Column {
             Row(Modifier.padding(start = 20.dp, end = 6.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 DudanMark(size = 18.dp, working = conversation.isBusy)
                 Spacer(Modifier.size(10.dp))
-                Text(settings.assistantName, style = MaterialTheme.typography.titleSmall, color = Palette.TextSecondary)
-                Spacer(Modifier.weight(1f))
-                PlainIconButton(Icons.Outlined.OpenInFull, stringResource(R.string.open_full_chat), onClick = state::openFullChat, size = 44.dp, iconSize = 20.dp)
-                PlainIconButton(Icons.Rounded.Close, stringResource(R.string.action_close), onClick = state.dismiss, size = 44.dp, iconSize = 22.dp)
+                Text(settings.assistantName, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = Palette.TextSecondary)
+                PlainIconButton(Icons.Outlined.OpenInFull, stringResource(R.string.open_full_chat), onClick = state::openFullChat, size = 48.dp, iconSize = 20.dp)
+                PlainIconButton(Icons.Rounded.Close, stringResource(R.string.action_close), onClick = state.dismiss, size = 48.dp, iconSize = 22.dp)
             }
             val context = LocalContext.current
             val openUiHost = remember(state) { OpenUiHost(send = state::sendFromReply, openUrl = { openExternalUrl(context, it) }) }
@@ -267,6 +293,7 @@ private fun ResponsePanel(
                             Role.Assistant -> AssistantMessageItem(
                                 message = message,
                                 isLast = index == conversation.messages.lastIndex,
+                                formReply = conversation.messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
                                 canRetry = message.id == retryId,
                                 assistantName = settings.assistantName,
                                 speaking = speakingId == message.id,
@@ -289,7 +316,7 @@ private fun ResponsePanel(
 
 @Composable
 private fun NotConfiguredCard(panel: Color, onOpen: () -> Unit) {
-    Box(Modifier.fillMaxWidth().glass(RoundedCornerShape(26.dp), panel, solid = Palette.OverlaySolid, wash = Color.Transparent).clickable(onClick = onOpen)) {
+    Box(Modifier.fillMaxWidth().pane(RoundedCornerShape(26.dp), panel).clickable(onClick = onOpen)) {
         Text(
             stringResource(R.string.assist_not_configured, LocalHarness.current.name),
             style = MaterialTheme.typography.bodyLarge,
@@ -303,9 +330,9 @@ private fun NotConfiguredCard(panel: Color, onOpen: () -> Unit) {
 private fun Chip(panel: Color, icon: @Composable () -> Unit, label: String, onClick: () -> Unit) {
     Row(
         Modifier
-            .padding(start = 6.dp)
-            .glass(CircleShape, panel, solid = Palette.OverlaySolid, wash = Color.Transparent)
+            .pane(CircleShape, panel)
             .clickable(onClick = onClick)
+            .heightIn(min = 48.dp)
             .padding(horizontal = 18.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -315,42 +342,97 @@ private fun Chip(panel: Color, icon: @Composable () -> Unit, label: String, onCl
     }
 }
 
-/** Soft colored light along the bottom and side edges, breathing with the voice level. */
 @Composable
-private fun EdgeGlow(intensity: Float) {
-    val transition = rememberInfiniteTransition(label = "edge")
-    val drift by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(3600), RepeatMode.Reverse), label = "drift")
-    val strength by animateFloatAsState(intensity, tween(200), label = "strength")
-    Canvas(Modifier.fillMaxSize()) {
-        val w = size.width
-        val h = size.height
-        drawRect(
-            Brush.radialGradient(
-                listOf(Palette.SparkViolet.copy(alpha = 0.55f * strength), Palette.GlowViolet.copy(alpha = 0.3f * strength), Color.Transparent),
-                center = Offset(w * (0.1f + 0.15f * drift), h * 1.02f),
-                radius = w * 0.75f,
-            ),
+private fun VoicePanel(
+    state: AssistState,
+    assistantName: String,
+    phase: SpeechInput.Phase,
+    level: Float,
+    heard: String,
+    onScreen: (() -> Unit)?,
+) {
+    val status = stringResource(
+        when (phase) {
+            SpeechInput.Phase.Starting -> R.string.assist_mic_starting
+            SpeechInput.Phase.Processing -> R.string.assist_mic_processing
+            else -> R.string.voice_now_listening
+        },
+    )
+    Column(
+        Modifier.fillMaxWidth().pane(RoundedCornerShape(28.dp), Palette.OverlaySolid)
+            .verticalScroll(rememberScrollState()).padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            DudanMark(size = 20.dp)
+            Spacer(Modifier.size(10.dp))
+            Text(assistantName, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = Palette.TextPrimary)
+            PlainIconButton(
+                Icons.Rounded.Close,
+                stringResource(R.string.voice_cancel),
+                onClick = state::cancelListening,
+                iconSize = 22.dp,
+            )
+        }
+        VoiceWaveform(level, Modifier.size(112.dp, 52.dp), pulsing = phase == SpeechInput.Phase.Processing)
+        Text(
+            status,
+            style = MaterialTheme.typography.headlineSmall,
+            color = Palette.TextPrimary,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
-        drawRect(
-            Brush.radialGradient(
-                listOf(Palette.SparkBlue.copy(alpha = 0.45f * strength), Color.Transparent),
-                center = Offset(w * (0.55f - 0.1f * drift), h * 1.06f),
-                radius = w * 0.6f,
-            ),
+        if (heard.isNotBlank()) {
+            val scroll = rememberScrollState()
+            LaunchedEffect(heard, scroll.maxValue) { scroll.scrollTo(scroll.maxValue) }
+            Text(
+                heard, Modifier.heightIn(max = 110.dp).verticalScroll(scroll).padding(horizontal = 8.dp),
+                style = MaterialTheme.typography.bodyLarge, color = Palette.TextSecondary, textAlign = TextAlign.Center,
+            )
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            if (onScreen != null) {
+                TextButton(onClick = onScreen, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.ask_about_screen), textAlign = TextAlign.Center)
+                }
+            }
+            TextButton(
+                onClick = state::stopListening,
+                enabled = phase == SpeechInput.Phase.Listening,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(stringResource(R.string.action_send), textAlign = TextAlign.Center)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScreenConfirmation(assistantName: String, onCancel: () -> Unit, onAttach: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().pane(RoundedCornerShape(28.dp), Palette.OverlaySolid)
+            .verticalScroll(rememberScrollState()).padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            stringResource(R.string.voice_add_screen),
+            style = MaterialTheme.typography.titleLarge,
+            color = Palette.TextPrimary,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
-        drawRect(
-            Brush.radialGradient(
-                listOf(Palette.SparkAmber.copy(alpha = 0.5f * strength), Palette.SparkRose.copy(alpha = 0.18f * strength), Color.Transparent),
-                center = Offset(w * 1.04f, h * (0.35f + 0.1f * drift)),
-                radius = h * 0.35f,
-            ),
+        Text(
+            stringResource(R.string.voice_screen_explainer, assistantName),
+            style = MaterialTheme.typography.bodyLarge,
+            color = Palette.TextSecondary,
         )
-        drawRect(
-            Brush.radialGradient(
-                listOf(Palette.SparkBlue.copy(alpha = 0.35f * strength), Color.Transparent),
-                center = Offset(-w * 0.04f, h * (0.6f - 0.1f * drift)),
-                radius = h * 0.3f,
-            ),
-        )
+        Row(Modifier.fillMaxWidth()) {
+            TextButton(onClick = onCancel, modifier = Modifier.weight(1f)) {
+                Text(stringResource(R.string.voice_cancel), textAlign = TextAlign.Center)
+            }
+            TextButton(onClick = onAttach, modifier = Modifier.weight(1f)) {
+                Text(stringResource(R.string.voice_attach_screen), textAlign = TextAlign.Center)
+            }
+        }
     }
 }

@@ -67,17 +67,22 @@ import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -86,6 +91,7 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 import kotlin.math.roundToInt
 import nl.bartvandermeeren.dudan.R
+import nl.bartvandermeeren.dudan.openui.ActionStep
 import nl.bartvandermeeren.dudan.openui.Bound
 import nl.bartvandermeeren.dudan.openui.UiNode
 import nl.bartvandermeeren.dudan.openui.displayText
@@ -103,7 +109,8 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 internal data class FieldError(val code: String, val arg: String? = null)
 
 /** One Form: its fields and the errors found the last time a button tried to send it. */
-internal class FormScope(val name: String) {
+internal class FormScope(val name: String, receipt: MutableState<String?> = mutableStateOf(null)) {
+    var submitted by receipt
     var node: UiNode? = null
     val errors = mutableStateMapOf<String, FieldError>()
 
@@ -127,6 +134,44 @@ internal class FormScope(val name: String) {
     fun summary(scope: OpenUiScope): String = controls().mapNotNull { (label, input) ->
         displayValue(input, fieldValue(scope, this, input))?.let { "$label: $it" }
     }.joinToString("\n")
+
+    // History contains plain chat text. Only recognize this form's action and labelled answers.
+    // A standalone "Submit", an unrelated reply or another form's fields are not a receipt.
+    fun previousAnswer(scope: OpenUiScope, reply: String): String? {
+        val buttons = formButtons(node ?: return null) ?: return null
+        val choices = if (buttons.type == "Button") listOf(buttons) else buttons.nodes("buttons")
+        for (button in choices) {
+            val label = button.string("label") ?: continue
+            val action = scope.stepsFor(button["action"], label).filterIsInstance<ActionStep.ToAssistant>().firstOrNull() ?: continue
+            val prefix = action.prompt(label).trimStart() + "\n\n"
+            if (!reply.startsWith(prefix)) continue
+            val answer = reply.removePrefix(prefix)
+            if (matchesFields(answer)) return answer
+        }
+        return null
+    }
+
+    private fun matchesFields(answer: String): Boolean {
+        val fields = controls()
+        var next = 0
+        var multiline = false
+        for (line in answer.lineSequence()) {
+            val index = (next until fields.size).firstOrNull { line.startsWith("${fields[it].first}: ") }
+            if (index == null) {
+                if (multiline) continue
+                return false
+            }
+            val (field, input) = fields[index]
+            val value = line.removePrefix("$field: ")
+            if (value.isBlank()) return false
+            if (input.type == "RadioGroup" || input.type == "Select") {
+                if (input.nodes("items").none { (it.string("label") ?: it.string("value")) == value }) return false
+            }
+            multiline = input.type == "TextArea"
+            next = index + 1
+        }
+        return next > 0
+    }
 }
 
 internal val LocalFormScope = compositionLocalOf<FormScope?> { null }
@@ -142,15 +187,31 @@ private fun formButtons(n: UiNode): UiNode? = (n["buttons"] as? UiNode) ?: (n["f
 @Composable
 internal fun FormView(n: UiNode, modifier: Modifier = Modifier) {
     val name = n.string("name").orEmpty()
-    val form = remember(name) { FormScope(name) }
+    val receipt = rememberSaveable(name) { mutableStateOf<String?>(null) }
+    val form = remember(name) { FormScope(name, receipt) }
     form.node = n
+    val scope = LocalOpenUiScope.current ?: return
+    val answer = form.submitted ?: LocalFormReply.current?.let { form.previousAnswer(scope, it) }
     CompositionLocalProvider(LocalFormScope provides form) {
         Column(
             modifier.fillMaxWidth().pane(RoundedCornerShape(20.dp), Palette.Surface, outline = Palette.Hairline).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            formFields(n).forEach { Render(it) }
-            formButtons(n)?.let { Render(it) }
+            if (answer == null) {
+                formFields(n).forEach { Render(it) }
+                formButtons(n)?.let { Render(it) }
+            } else {
+                Column(
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Outlined.Check, null, Modifier.size(20.dp), tint = LocalAccent.current.soft)
+                        Text(stringResource(R.string.openui_submitted), style = MaterialTheme.typography.labelLarge, color = Palette.TextSecondary)
+                    }
+                    Text(answer, style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary)
+                }
+            }
         }
     }
 }

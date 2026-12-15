@@ -12,8 +12,19 @@
 {$DUDAN_RELAY_HOST} {
     @browser header Origin *
     respond @browser 403
-    request_body {
-        max_size 1MB
+    @images {
+        method POST
+        path_regexp photos ^/api/sessions/[a-zA-Z0-9_-]+/chat/stream$
+    }
+    @ordinary not {
+        method POST
+        path_regexp photos ^/api/sessions/[a-zA-Z0-9_-]+/chat/stream$
+    }
+    request_body @images {
+        max_size 8388608
+    }
+    request_body @ordinary {
+        max_size 2097152
     }
     reverse_proxy 127.0.0.1:18701 {
         flush_interval -1

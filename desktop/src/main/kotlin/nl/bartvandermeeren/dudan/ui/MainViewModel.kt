@@ -3,10 +3,15 @@ package nl.bartvandermeeren.dudan.ui
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -14,36 +19,53 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.Conversation
+import nl.bartvandermeeren.dudan.chat.LibraryFile
 import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.chat.Role
+import nl.bartvandermeeren.dudan.chat.SessionsState
+import nl.bartvandermeeren.dudan.chat.SkillTags
 import nl.bartvandermeeren.dudan.chat.TurnOrigin
+import nl.bartvandermeeren.dudan.chat.libraryChats
 import nl.bartvandermeeren.dudan.chat.userMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.data.FileRef
 import nl.bartvandermeeren.dudan.data.HermesApi
+import nl.bartvandermeeren.dudan.data.MAX_ATTACHMENT_BYTES
 import nl.bartvandermeeren.dudan.data.ModelCatalog
 import nl.bartvandermeeren.dudan.data.ModelChoice
 import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SkillCatalog
+import nl.bartvandermeeren.dudan.data.SkillInfo
+import nl.bartvandermeeren.dudan.data.UploadClient
+import nl.bartvandermeeren.dudan.data.placementAccount
 import nl.bartvandermeeren.dudan.desktop.ChatGroup
 import nl.bartvandermeeren.dudan.desktop.ChatGroups
 import nl.bartvandermeeren.dudan.desktop.ChatMarks
+import nl.bartvandermeeren.dudan.desktop.ChatWork
+import nl.bartvandermeeren.dudan.desktop.DesktopFiles
+import nl.bartvandermeeren.dudan.desktop.DesktopFollowUpStore
 import nl.bartvandermeeren.dudan.desktop.DesktopPrefs
 import nl.bartvandermeeren.dudan.desktop.DesktopSettings
 import nl.bartvandermeeren.dudan.desktop.KeyCombo
@@ -60,19 +82,16 @@ import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
 import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
 import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
-import nl.bartvandermeeren.dudan.desktop.res.Res
-import nl.bartvandermeeren.dudan.desktop.res.background_review_prompt
-import nl.bartvandermeeren.dudan.desktop.res.desktop_action_download
-import nl.bartvandermeeren.dudan.desktop.res.desktop_voice_failed
-import nl.bartvandermeeren.dudan.desktop.res.desktop_voice_missing_english
-import nl.bartvandermeeren.dudan.desktop.res.desktop_voice_missing_other
-import nl.bartvandermeeren.dudan.desktop.res.desktop_voice_unsupported
-import nl.bartvandermeeren.dudan.desktop.res.image_prepare_failed
-import nl.bartvandermeeren.dudan.desktop.res.images_too_large
-import nl.bartvandermeeren.dudan.desktop.res.openui_busy
-import nl.bartvandermeeren.dudan.desktop.res.too_many_attachments
+import nl.bartvandermeeren.dudan.desktop.liveWork
+import nl.bartvandermeeren.dudan.desktop.res.*
+import nl.bartvandermeeren.dudan.ui.extras.PreferencePage
+import nl.bartvandermeeren.dudan.ui.chat.DraftQuote
 import nl.bartvandermeeren.dudan.ui.components.Attachment
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
+import nl.bartvandermeeren.dudan.ui.components.PickedFile
+import nl.bartvandermeeren.dudan.ui.components.UploadState
+import nl.bartvandermeeren.dudan.ui.extras.BrowseTargets
+import nl.bartvandermeeren.dudan.ui.extras.LibraryCache
 import nl.bartvandermeeren.dudan.voice.DesktopSpeaker
 import nl.bartvandermeeren.dudan.voice.Kokoro
 import nl.bartvandermeeren.dudan.voice.ModelStore
@@ -80,8 +99,7 @@ import nl.bartvandermeeren.dudan.voice.Supertonic
 import okhttp3.OkHttpClient
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
-
-enum class Screen { Chat, Settings }
+import org.jetbrains.skia.Image as SkiaImage
 
 /** A short message for the window's snackbar: a string resource, its format arguments and an optional button. */
 data class Notice(val text: StringResource, val args: List<Any> = emptyList(), val action: NoticeAction? = null)
@@ -89,9 +107,8 @@ data class Notice(val text: StringResource, val args: List<Any> = emptyList(), v
 class NoticeAction(val label: StringResource, val run: () -> Unit)
 
 /**
- * The Windows app's counterpart of the phone's MainViewModel, under the same name so the screens
- * ported from Android read the same. It lives as long as the app, in the tray too, and owns the one
- * chat engine the main window and the quick question share.
+ * The Windows app's counterpart of the phone's MainViewModel. It lives as long as the app,
+ * in the tray too, and owns the one chat engine the main window and Quick Ask share.
  */
 class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScope) {
     private val http = OkHttpClient.Builder()
@@ -104,16 +121,66 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     val api = HermesApi(http) { store.current().server }
 
+    val uploads = UploadClient(http) { store.current().uploads }
+
     /** A client bound to unsaved credentials, for the connection test in setup. */
     fun apiFor(config: HermesApi.ServerConfig) = HermesApi(http) { config }
 
     val skillCatalog = SkillCatalog(api, scope) { store.current().harness }
 
-    val engine = ChatEngine(api, scope, skills = skillCatalog::skills, device = TurnOrigin.Device.Desktop) { store.current() }
+    private val followUps = DesktopFollowUpStore(store.dir)
+
+    val engine = ChatEngine(
+        api = api,
+        scope = scope,
+        skills = skillCatalog::skills,
+        device = TurnOrigin.Device.Desktop,
+        store = followUps,
+    ) { store.current() }
 
     val settings: StateFlow<AppSettings> = store.flow
 
-    val sessions = engine.sessions
+    val work: StateFlow<Map<String, ChatWork>> = engine.liveWork()
+        .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    internal val browseTargets = BrowseTargets()
+    internal var library: LibraryCache? = null
+    internal var fileTarget by mutableStateOf<LibraryFile?>(null)
+    internal var taskResultTarget by mutableStateOf<Pair<String, String>?>(null)
+
+    private val older = MutableStateFlow(SessionsState())
+    private var libraryLoad: Job? = null
+    val history = older.asStateFlow()
+    val sessions = combine(engine.sessions, older) { recent, history ->
+        recent.copy(
+            items = (recent.items + history.items).distinctBy { it.id },
+            loading = recent.loading || history.loading,
+            error = recent.error ?: history.error,
+        )
+    }.stateIn(scope, SharingStarted.Eagerly, SessionsState())
+
+    fun browseHistory() {
+        if (older.value.loading) return
+        val config = settings.value
+        val client = api.forServer(config.server)
+        older.value = older.value.copy(loading = true, error = null)
+        libraryLoad = scope.launch {
+            try {
+                val rows = client.libraryChats(if (config.showAllChannels) null else "api_server")
+                val recent = engine.sessions.value.items.mapTo(hashSetOf()) { it.id }
+                older.value = SessionsState(items = rows.filterNot { it.id in recent }, loadedOnce = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                older.value = older.value.copy(loading = false, error = e.userMessage(config.harness))
+            }
+        }
+    }
+
+    private fun clearHistory() {
+        libraryLoad?.cancel()
+        older.value = SessionsState()
+    }
 
     private val _currentId = MutableStateFlow(engine.startNew())
     val currentId: StateFlow<String> = _currentId
@@ -123,21 +190,70 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         .flatMapLatest { engine.conversation(it) }
         .stateIn(scope, SharingStarted.Eagerly, Conversation(_currentId.value, isNew = true))
 
-    var screen by mutableStateOf(Screen.Chat)
-    var composerText by mutableStateOf("")
-    val attachments = mutableStateListOf<Attachment>()
-    private var attachmentIds = 0L
-    /** Bumped whenever the draft is thrown away, so a picture still being encoded doesn't land in the next one. */
-    private var draftGeneration = 0L
-    private var encoding by mutableIntStateOf(0)
+    private var destination by mutableStateOf(Screen.Chat)
+    var screen: Screen
+        get() = destination
+        set(value) {
+            browseTargets.returnToResults = false
+            destination = value
+        }
 
-    /** Set to move the keyboard focus to the prompt bar, for instance after New chat. */
-    var focusComposer by mutableStateOf(false)
+    private val quotes = mutableStateMapOf<String, DraftQuote>()
+    internal fun quoteFor(sessionId: String): DraftQuote? = quotes[sessionId]
 
-    /** True while pictures are being encoded; the composer counts as busy so a send doesn't leave them behind. */
-    val preparingSend: Boolean get() = encoding > 0
+    internal fun updateQuote(sessionId: String, quote: DraftQuote?) {
+        if (sessionId != _currentId.value) return
+        if (quote == null) quotes.remove(sessionId) else quotes[sessionId] = quote
+    }
 
-    val prefs: StateFlow<DesktopPrefs> = store.prefs
+    private var draftText by mutableStateOf("")
+    private var draftSave: Job? = null
+    private var draftSaveKey: String? = null
+    var composerText: String
+        get() = draftText
+        set(value) {
+            draftText = value
+            draftSave?.cancel()
+            val id = _currentId.value
+            if (engine.conversation(id).value.isNew) return
+            val key = followUps.draftKey(id) ?: return
+            draftSaveKey = key
+            // Stage in memory immediately so fast A->B->A switching never reads a stale draft.
+            followUps.stageDraft(key, value)
+            draftSave = scope.launch {
+                if (value.isNotBlank()) delay(250)
+                withContext(Dispatchers.IO) { followUps.flush() }
+            }
+        }
+
+    fun flushDrafts() {
+        draftSave?.cancel()
+        followUps.flush()
+    }
+
+    // A Voice turn can arrive in the middle of an unsent draft, including a
+    // brand new chat without a server ID. Back returns to that exact composer.
+    private data class ParkedDraft(val text: String, val attachments: List<Attachment>)
+    private val parked = mutableMapOf<String, ParkedDraft>()
+    private var voicePanel by mutableStateOf<Boolean?>(null)
+
+    internal fun askFromVoice(prompt: String, image: PreparedImage): Boolean {
+        if (!settings.value.isConfigured || prompt.isBlank() || preparingSend || uploadJobs.isNotEmpty()) return false
+        val id = engine.startNew(ModelProfile.Assistant)
+        val origin = TurnOrigin(TurnOrigin.Surface.Assistant, screenshot = true, device = TurnOrigin.Device.Desktop)
+        if (!engine.send(id, prompt, listOf(image), origin = origin)) return false
+        val previous = _currentId.value
+        if (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous)) {
+            parked[previous] = ParkedDraft(composerText, attachments.toList())
+            attachments.clear() // Keep uploaded files owned by the parked draft.
+        }
+        closeSearch()
+        chatFilter = null
+        followThreadLink(id)
+        voicePanel = false
+        focusComposer = true
+        return true
+    }
 
     internal var onLiveBringToFront: (() -> Unit)? = null
 
@@ -147,16 +263,17 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         val origin = TurnOrigin(TurnOrigin.Surface.Live, screenshot = image != null, device = TurnOrigin.Device.Desktop)
         val images = listOfNotNull(image)
         if (engine.send(id, prompt, images, origin = origin)) {
-            searchQuery.value = ""
-            clearDraft()
-            _currentId.value = id
+            closeSearch()
+            chatFilter = null
             screen = Screen.Chat
+            followThreadLink(id)
             focusComposer = true
             onLiveBringToFront?.invoke()
         }
     }
 
     internal fun openLiveSettings() {
+        browseTargets.preference = PreferencePage.Live
         screen = Screen.Settings
         onLiveBringToFront?.invoke()
     }
@@ -268,32 +385,79 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         }
     }
 
+    private fun switchDraft(id: String) {
+        if (_currentId.value == id) return
+        if (draftSave?.isActive == true) {
+            draftSave?.cancel()
+            scope.launch(Dispatchers.IO) { followUps.flush() }
+        }
+        voicePanel = null
+        _currentId.value = id
+        val previous = parked.remove(id)
+        draftText = previous?.text ?: followUps.draftKey(id)?.let(followUps::readDraft).orEmpty()
+        clearAttachments()
+        if (previous != null) attachments.addAll(previous.attachments)
+    }
+
+    val attachments = mutableStateListOf<Attachment>()
+    private var attachmentIds = 0L
+    private var draftGeneration = 0L
+    private var encoding by mutableIntStateOf(0)
+    private var sendingPending by mutableStateOf(false)
+    private var pendingSend: Job? = null
+    private val uploadSlots = Semaphore(2)
+    private val uploadJobs = mutableMapOf<Long, Job>()
+    private val uploadIds = ConcurrentHashMap<Long, UploadClient.UploadHandle>()
+
+    /** Set to move the keyboard focus to the prompt bar, for instance after New chat or Cite. */
+    var focusComposer by mutableStateOf(false)
+
+    /** True while pictures are being encoded or uploads are being finalized for send. */
+    val preparingSend: Boolean get() = encoding > 0 || sendingPending
+
+    val prefs: StateFlow<DesktopPrefs> = store.prefs
+
     /** The chat list stays open beside the chat unless the user closes it. */
-    var sidebarOpen by mutableStateOf(true)
-    /** Set to move the keyboard focus to the chat list's search field. */
+    private var normalSidebar by mutableStateOf(true)
+    var sidebarOpen: Boolean
+        get() = voicePanel ?: normalSidebar
+        set(value) {
+            if (voicePanel == null) normalSidebar = value else voicePanel = value
+        }
     var focusSearch by mutableStateOf(false)
     val searchQuery = MutableStateFlow("")
-    /** Groups folded shut in the chat list; Settled starts that way, as in T3 Code. */
-    var collapsedGroups by mutableStateOf(setOf(ChatGroup.Settled))
+    var searchOpen by mutableStateOf(false)
+    var chatFilter by mutableStateOf<ChatGroup?>(null)
+    var expandedFolder by mutableStateOf<ChatGroup?>(null)
+
+    fun visibleGroups(query: String): Set<ChatGroup> = when {
+        chatFilter != null -> setOfNotNull(chatFilter)
+        query.isNotBlank() -> ChatGroup.entries.toSet()
+        else -> setOfNotNull(ChatGroup.Active, expandedFolder)
+    }
+
+    fun closeSearch(): Boolean {
+        if (!searchOpen) return false
+        searchOpen = false
+        focusSearch = false
+        searchQuery.value = ""
+        focusComposer = true
+        return true
+    }
 
     val marks = ChatMarks(store.dir, scope)
 
-    /** The clock the chat list's times and snoozes go by, a tick a minute. */
     private val _now = MutableStateFlow(System.currentTimeMillis())
     val now: StateFlow<Long> = _now.asStateFlow()
 
-    /** Every chat in its group. What a chat is (settled, snoozed, unread) is read here, whatever the search. */
-    val allChats: StateFlow<ChatGroups> = combine(engine.sessions, marks.current, engine.activity, prefs.map { it.threadSort }, _now) { sessions, marks, activity, sort, now ->
+    val allChats: StateFlow<ChatGroups> = combine(sessions, marks.current, engine.activity, prefs.map { it.threadSort }, _now) { sessions, marks, activity, sort, now ->
         ChatGroups.arrange(sessions.items, marks, activity, now, sort)
     }.stateIn(scope, SharingStarted.Eagerly, ChatGroups())
 
-    /** The chats the list shows: all of them, or those the search finds. */
     val chatGroups: StateFlow<ChatGroups> = combine(allChats, searchQuery) { groups, query -> groups.matching(query) }
         .stateIn(scope, SharingStarted.Eagerly, ChatGroups())
 
-    /** Whether the main window has the focus; a chat only counts as read while someone can see it. */
     private val windowFocused = MutableStateFlow(false)
-    /** The quick question's chat while its window is up. */
     val quickOnScreen = MutableStateFlow<String?>(null)
 
     val speaker = DesktopSpeaker(
@@ -302,18 +466,15 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         englishVoice = { prefs.value.englishVoice },
         otherVoice = { prefs.value.otherVoice },
     )
-    /** A reply waiting for [engine]'s download, read as soon as it's in, unless reading stops or moves on first. */
+
     private data class PendingSpeech(val id: String, val text: String, val engine: DesktopSpeaker.Engine, val quick: Boolean)
 
     private var pendingSpeech: PendingSpeech? = null
-    /** Whether the reading now playing was asked for in the quick question's window, where its errors show. */
     private var speakingQuick = false
     private var toldMissingVoice = false
 
-    /** A notice for the quick question's window, which has no snackbar of the main window's. */
     val quickNotice = MutableStateFlow<Notice?>(null)
 
-    /** The shortcut Settings is waiting for, and why the last keys pressed for it didn't take. */
     var recording by mutableStateOf<ShortcutAction?>(null)
         private set
     var recordingProblem by mutableStateOf<Pair<ShortcutProblem, KeyCombo>?>(null)
@@ -325,27 +486,78 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     private val _notices = Channel<Notice>(Channel.BUFFERED)
     val notices = _notices.receiveAsFlow()
 
+    fun notify(text: StringResource, vararg args: Any) {
+        _notices.trySend(Notice(text, args.toList()))
+    }
+
+    private val threadTrail = mutableStateListOf<String>()
+    internal val canReturnToThread: Boolean get() = threadTrail.isNotEmpty()
+
+    internal fun followThreadLink(id: String) {
+        val current = _currentId.value
+        if (id == current) return
+        threadTrail.add(current)
+        showThread(id)
+    }
+
+    internal fun returnToThread() {
+        if (threadTrail.isNotEmpty()) showThread(threadTrail.removeAt(threadTrail.lastIndex))
+    }
+
     init {
         scope.launch {
-            // Chats, runs and models belong to one server; switching servers starts clean.
-            var previousServer: String? = null
+            var previousServer: HermesApi.ServerConfig? = null
+            var allChannels = false
             settings.collect { s ->
-                if (!s.isConfigured) return@collect
-                if (previousServer != null && previousServer != s.serverUrl) {
+                val account = if (s.isConfigured) s.server.placementAccount() else null
+                followUps.account = account
+                if (previousServer != s.server) marks.use(s.server.placementAccount(), s.pairedRelay)
+                if (!s.isConfigured) {
+                    if (previousServer != null) engine.reset()
+                    previousServer = null
+                    return@collect
+                }
+                if (previousServer != s.server || allChannels != s.showAllChannels) clearHistory()
+                allChannels = s.showAllChannels
+                if (previousServer != null && previousServer != s.server) {
                     engine.reset()
+                    closeSearch()
+                    expandedFolder = null
+                    chatFilter = null
                     skillCatalog.reset()
                     modelCatalog.value = null
+                    threadTrail.clear()
+                    parked.clear()
+                    voicePanel = null
+                    quotes.clear()
+                    fileTarget = null
+                    taskResultTarget = null
+                    library = null
+                    browseTargets.clear()
+                    flushDrafts()
                     _currentId.value = engine.startNew()
-                    clearDraft()
+                    draftText = ""
+                    clearAttachments()
                 }
-                if (previousServer != s.serverUrl || !engine.sessions.value.loadedOnce) {
+                if (previousServer != s.server || !engine.sessions.value.loadedOnce) {
                     engine.refreshSessions()
                     skillCatalog.ensureLoaded()
                     loadModels()
                 }
-                if (previousServer != s.serverUrl) marks.use(s.serverUrl)
-                previousServer = s.serverUrl
+                previousServer = s.server
             }
+        }
+        scope.launch {
+            settings.map { it.takeIf { config -> config.pairedRelay }?.server }
+                .distinctUntilChanged().collectLatest { server ->
+                    if (server == null) return@collectLatest
+                    val account = server.placementAccount()
+                    val api = apiFor(server)
+                    marks.sync.run({ windowFocused.value || quickOnScreen.value != null }) {
+                        marks.exchange(account, api::placements)
+                        if (settings.value.server == server) marks.newActivity(engine.sessions.value.items)
+                    }
+                }
         }
         scope.launch {
             while (true) {
@@ -355,18 +567,15 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             }
         }
         scope.launch {
-            // Chats before the first list stay read; only what comes in after counts as new. The line is drawn at
-            // Hermes' latest time, never this PC's clock, so a clock that runs ahead hides nothing.
             engine.sessions.collect { state ->
                 if (state.loadedOnce && state.error == null && !state.loading) {
+                    marks.newActivity(state.items)
                     state.items.filterNot { it.local }.mapNotNull { it.lastActive }.maxOrNull()?.let(marks::startUnreadFrom)
                 }
             }
         }
         scope.launch {
-            // A chat on screen is read up to its latest activity, also when that arrives while it's open, and when
-            // the chat comes back from Settings.
-            combine(engine.sessions, _currentId, windowFocused, quickOnScreen, snapshotFlow { screen }) { sessions, current, focused, quick, shown ->
+            combine(sessions, _currentId, windowFocused, quickOnScreen, snapshotFlow { screen }) { sessions, current, focused, quick, shown ->
                 buildList {
                     if (focused && shown == Screen.Chat) add(current)
                     quick?.let(::add)
@@ -374,11 +583,11 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             }.collect { shown -> shown.forEach(::markSeen) }
         }
         scope.launch {
-            // A result moves its chat; the list learns how far only from Hermes, so a settled chat comes back new.
             engine.backgroundResults.collect { engine.refreshSessions() }
         }
         scope.launch {
             engine.completedTurns.filterNotNull().collect { turn ->
+                if (marks.current.value.of(turn.sessionId).remoteSettled) marks.unsettle(turn.sessionId)
                 if (prefs.value.readAloud) speak(turn.messageId, turn.text, quiet = true, quick = quickOnScreen.value == turn.sessionId)
             }
         }
@@ -392,8 +601,6 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         }
         DesktopSpeaker.Engine.entries.forEach { engine ->
             scope.launch {
-                // A reply that waited for this voice's download is read once it's in; a stopped or failed download
-                // drops it. The other voice's download has no say over it.
                 speaker.store(engine).state.collect { state ->
                     val pending = pendingSpeech?.takeIf { it.engine == engine } ?: return@collect
                     when (state) {
@@ -409,39 +616,66 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         }
     }
 
-    /** Starts a chat; [profile] Assistant marks quick questions, so they use the quick model. */
     fun newChat(profile: ModelProfile = ModelProfile.Chats) {
+        threadTrail.clear()
+        fileTarget = null
+        taskResultTarget = null
         val current = conversation.value
         val reusable = current.isNew && current.messages.isEmpty() && ChatEngine.profileOf(current.sessionId) == profile
-        if (!reusable) _currentId.value = engine.startNew(profile)
-        clearDraft()
+        closeSearch()
+        chatFilter = null
+        // A new, unsent chat has no sidebar entry. Keep it reachable even if the
+        // user navigated away from the voice thread instead of pressing Back.
+        val interrupted = parked.keys.lastOrNull { ChatEngine.profileOf(it) == profile && engine.conversation(it).value.isNew }
+        if (interrupted != null) switchDraft(interrupted)
+        else if (!reusable) switchDraft(engine.startNew(profile))
+        else {
+            composerText = ""
+            clearAttachments()
+        }
         screen = Screen.Chat
         focusComposer = true
     }
 
+    internal fun openTaskResult(sessionId: String, messageId: String) {
+        if (screen != Screen.Chat || currentId.value != sessionId) openSession(sessionId)
+        fileTarget = null
+        taskResultTarget = sessionId to messageId
+    }
+
+    internal fun openFileChat(file: LibraryFile) {
+        openSession(file.chat)
+        fileTarget = file
+    }
+
     fun openSession(id: String) {
-        clearDraft()
-        _currentId.value = id
+        threadTrail.clear()
+        showThread(id)
+    }
+
+    private fun showThread(id: String) {
+        fileTarget = null
+        taskResultTarget = null
+        switchDraft(id)
         engine.load(id)
         screen = Screen.Chat
-        // Opening it reads it, also when the window has no focus yet (from a notification).
         sessions.value.items.firstOrNull { it.id == id }?.let(::markSeen)
     }
 
-    /** Read up to the chat's latest activity; a chat only this app knows yet has no Hermes time to go by. */
     private fun markSeen(session: SessionSummary) = marks.seen(session.id, session.lastActive.takeUnless { session.local })
 
-    private fun clearDraft() {
-        composerText = ""
-        attachments.clear()
+    private fun clearAttachments() {
         draftGeneration++
+        pendingSend?.cancel()
+        attachments.forEach { forgetUpload(it.id) }
+        attachments.clear()
     }
 
     fun reloadCurrent() = engine.load(_currentId.value, force = true)
 
-    /** The window is back in front: show what arrived while it was away, such as background results. */
     fun onWindowFocused() {
         windowFocused.value = true
+        marks.sync.refresh()
         engine.load(_currentId.value)
         if (engine.sessions.value.loadedOnce) engine.refreshSessions()
     }
@@ -456,46 +690,266 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         scope.launch { engine.reviewBackground(sessionId, getString(Res.string.background_review_prompt)) }
     }
 
-    fun send() {
-        val text = composerText.trim()
+    fun send(textOverride: String? = null) {
+        val sessionId = _currentId.value
+        val quote = quotes[sessionId]
+        val draft = composerText
+        val reply = (textOverride ?: draft).trim()
         val picked = attachments.toList()
-        if (text.isEmpty() && picked.isEmpty()) return
-        if (conversation.value.isBusy || preparingSend) return
-        val images = picked.mapNotNull { it.image }
-        stopReading()
-        if (engine.send(_currentId.value, text, images)) {
-            composerText = ""
-            attachments.removeAll { it in picked }
+        if (reply.isEmpty() && quote == null && picked.isEmpty()) return
+        if (preparingSend) return
+
+        scope.launch {
+            val text = if (quote != null) {
+                quote.withReply(reply, getString(Res.string.quote_note), getString(Res.string.quote_reply))
+            } else {
+                reply
+            }
+            fun accepted() {
+                if (quotes[sessionId] == quote) quotes.remove(sessionId)
+                if (_currentId.value == sessionId && composerText == draft) composerText = ""
+            }
+            val target = engine.conversation(sessionId).value
+            if (target.isBusy || !target.followUps.isEmpty) {
+                if (picked.isNotEmpty()) _notices.trySend(Notice(Res.string.followup_files_wait))
+                else if (engine.queueFollowUp(sessionId, text)) accepted()
+                return@launch
+            }
+            stopReading()
+            if (picked.isEmpty()) {
+                if (engine.send(sessionId, text)) accepted()
+                return@launch
+            }
+            if (picked.any { it.file?.upload is UploadState.Failed }) {
+                _notices.trySend(Notice(Res.string.upload_fix_first))
+                return@launch
+            }
+            val fileAttachments = picked.filter { it.file != null }
+            val imageAttachments = picked.filter { it.file == null }
+            if (fileAttachments.isEmpty() && imageAttachments.all { it.image != null }) {
+                val images = imageAttachments.mapNotNull { it.image }
+                if (engine.send(sessionId, text, images)) {
+                    accepted()
+                    attachments.removeAll { it in picked }
+                }
+                return@launch
+            }
+            sendingPending = true
+            pendingSend = scope.launch {
+                try {
+                    val files = awaitUploads(fileAttachments.map { it.id }) ?: return@launch
+                    val images = mutableListOf<PreparedImage>()
+                    var imageBytes = 0L
+                    for (attachment in imageAttachments) {
+                        val prepared = attachment.image ?: attachment.skiaImage?.let { skia ->
+                            withContext(Dispatchers.Default) { runCatching { ImageCodec.prepare(skia) }.getOrNull() }
+                        } ?: attachment.sourceFile?.let { file -> ImageCodec.prepare(file) }
+                        if (prepared == null) {
+                            _notices.trySend(Notice(Res.string.image_prepare_failed))
+                            return@launch
+                        }
+                        imageBytes += prepared.bytes.size
+                        if (imageBytes > MAX_IMAGE_BYTES_PER_TURN) {
+                            _notices.trySend(Notice(Res.string.images_too_large))
+                            return@launch
+                        }
+                        images += prepared
+                    }
+                    ensureActive()
+                    if (engine.send(sessionId, text, images, files)) {
+                        val sent = picked.map { it.id }.toSet()
+                        sent.forEach { uploadIds.remove(it) }
+                        if (_currentId.value == sessionId) {
+                            accepted()
+                            attachments.removeAll { it.id in sent }
+                        }
+                    }
+                } finally {
+                    sendingPending = false
+                    pendingSend = null
+                }
+            }
         }
     }
 
-    /** Sends what an OpenUI button or follow-up in a reply asks for. The draft in the composer stays. */
+    private suspend fun awaitUploads(ids: List<Long>): List<FileRef>? {
+        if (ids.isEmpty()) return emptyList()
+        val states = snapshotFlow { ids.map { id -> attachments.firstOrNull { it.id == id }?.file?.upload } }
+            .first { list -> list.all { it is UploadState.Done } || list.any { it == null || it is UploadState.Failed } }
+        return states.takeIf { list -> list.all { it is UploadState.Done } }?.map { (it as UploadState.Done).ref }
+    }
+
+    fun steerFollowUp(id: String) = engine.steerFollowUp(_currentId.value, id)
+    fun cancelFollowUp(id: String) = engine.cancelFollowUp(_currentId.value, id)
+    fun dismissFailedBatch() = engine.dismissFailedBatch(_currentId.value)
+    fun sendFollowUps() = engine.sendFollowUps(_currentId.value)
+
     fun sendFromReply(text: String): Boolean {
         if (preparingSend) return false
+        stopReading()
         return engine.send(_currentId.value, text)
     }
 
-    /** A button in a reply was pressed while the reply is still coming in. */
     fun replyBusy() {
         _notices.trySend(Notice(Res.string.openui_busy))
     }
 
-    fun stop() = engine.stop(_currentId.value)
+    fun stop() {
+        val waiting = pendingSend
+        if (waiting != null && waiting.isActive) {
+            waiting.cancel()
+            return
+        }
+        engine.stop(_currentId.value)
+    }
+
     fun retry() = engine.retry(_currentId.value)
     fun resolveApproval(choice: String) = engine.resolveApproval(_currentId.value, choice)
+
+    /** Adds any files (picked, dropped, or pasted): images go to the model; other files upload to the server. */
+    fun addFiles(files: List<File>) {
+        if (files.isEmpty()) return
+        val room = (MAX_DRAFT_ATTACHMENTS - attachments.size).coerceAtLeast(0)
+        if (files.size > room) _notices.trySend(Notice(Res.string.too_many_attachments, listOf(MAX_DRAFT_ATTACHMENTS)))
+        files.take(room).forEach { file ->
+            if (DesktopFiles.isImage(file)) {
+                attachLater(sourceFile = file) { ImageCodec.prepare(file) }
+            } else {
+                addUploadedFile(file)
+            }
+        }
+    }
 
     /** Adds picked or dropped image files; files that aren't images Skia can read are refused with a notice. */
     fun addImageFiles(files: List<File>) {
         val room = MAX_DRAFT_ATTACHMENTS - attachments.size
         if (room <= 0 || files.size > room) _notices.trySend(Notice(Res.string.too_many_attachments, listOf(MAX_DRAFT_ATTACHMENTS)))
-        files.take(room.coerceAtLeast(0)).forEach { file -> attachLater { ImageCodec.prepare(file) } }
+        files.take(room.coerceAtLeast(0)).forEach { file -> attachLater(sourceFile = file) { ImageCodec.prepare(file) } }
     }
 
-    /**
-     * Adds a picture that takes a moment to encode: a file, one from the clipboard, a screenshot. It goes into the
-     * draft that was open when the user asked for it, and is dropped when that draft is gone by the time it's ready.
-     */
-    fun attachLater(encode: suspend () -> PreparedImage?) {
+    private fun addUploadedFile(file: File) {
+        if (attachments.size >= MAX_DRAFT_ATTACHMENTS) {
+            _notices.trySend(Notice(Res.string.too_many_attachments, listOf(MAX_DRAFT_ATTACHMENTS)))
+            return
+        }
+        val size = file.length()
+        if (size > MAX_ATTACHMENT_BYTES) {
+            _notices.trySend(Notice(Res.string.file_too_large, listOf(file.name, MAX_ATTACHMENT_BYTES / (1024 * 1024))))
+            return
+        }
+        val mime = DesktopFiles.mimeTypeOf(file)
+        val attachment = Attachment(++attachmentIds, sourceFile = file, file = PickedFile(file.name, mime, size))
+        attachments += attachment
+        startUpload(attachment.id)
+    }
+
+    private fun updateFile(id: Long, transform: (PickedFile) -> PickedFile) {
+        val index = attachments.indexOfFirst { it.id == id }
+        if (index < 0) return
+        val attachment = attachments[index]
+        val file = attachment.file ?: return
+        attachments[index] = attachment.copy(file = transform(file))
+    }
+
+    private fun startUpload(id: Long) {
+        val attachment = attachments.firstOrNull { it.id == id } ?: return
+        val file = attachment.sourceFile ?: return
+        val picked = attachment.file ?: return
+        val uploader = uploads.forServer(settings.value.uploads)
+        updateFile(id) { it.copy(upload = UploadState.Uploading(0)) }
+        uploadJobs.remove(id)?.cancel()
+        uploadIds.remove(id)?.let(::deleteFromHost)
+        uploadJobs[id] = scope.launch {
+            try {
+                val size = file.length()
+                if (size != picked.size) updateFile(id) { it.copy(size = size) }
+                if (size > MAX_ATTACHMENT_BYTES) {
+                    throw UploadClient.UploadException(getString(Res.string.file_too_large, picked.name, MAX_ATTACHMENT_BYTES / (1024 * 1024)))
+                }
+                val source = object : UploadClient.Source {
+                    override val name = picked.name
+                    override val mime = picked.mime
+                    override val size = size
+                    override fun open(offset: Long): InputStream = FileInputStream(file).apply {
+                        if (offset > 0) {
+                            var skipped = 0L
+                            while (skipped < offset) {
+                                val n = skip(offset - skipped)
+                                if (n <= 0) break
+                                skipped += n
+                            }
+                        }
+                    }
+                }
+                val ref = uploadSlots.withPermit {
+                    uploader.upload(
+                        source,
+                        onCreated = { handle -> uploadIds[id] = handle },
+                        onProgress = { sent ->
+                            scope.launch {
+                                updateFile(id) { f -> if (f.upload is UploadState.Uploading) f.copy(upload = UploadState.Uploading(sent)) else f }
+                            }
+                        },
+                    )
+                }
+                updateFile(id) { it.copy(upload = UploadState.Done(ref)) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val reason = uploadFailure(e)
+                updateFile(id) { it.copy(upload = UploadState.Failed(reason)) }
+                _notices.trySend(Notice(Res.string.upload_failed, listOf(picked.name, reason)))
+            } finally {
+                if (uploadJobs[id] == coroutineContext[Job]) uploadJobs.remove(id)
+                if (attachments.none { it.id == id }) uploadIds.remove(id)?.let(::deleteFromHost)
+            }
+        }
+    }
+
+    private suspend fun uploadFailure(e: Exception): String {
+        val current = settings.value
+        return when {
+            e is UploadClient.UploadException && e.status in setOf(401, 403) -> getString(Res.string.upload_rejected_key)
+            current.pairedRelay && e is UploadClient.UploadException -> when {
+                e.status == 404 || e.code == UploadClient.NOT_UPLOAD_SERVICE -> getString(Res.string.upload_relay_disabled)
+                e.status == 507 -> getString(Res.string.upload_relay_full)
+                e.status == 429 -> getString(Res.string.upload_relay_busy)
+                e.status == 413 -> getString(Res.string.upload_relay_large)
+                e.code == "checksum_mismatch" -> getString(Res.string.upload_relay_damaged)
+                e.code == "changed" -> getString(Res.string.upload_relay_changed)
+                e.status == 0 -> e.message ?: getString(Res.string.file_read_failed)
+                else -> getString(Res.string.upload_relay_failed)
+            }
+            current.pairedRelay && e is java.io.IOException -> getString(Res.string.upload_relay_failed)
+            e is UploadClient.UploadException && e.code == UploadClient.NOT_UPLOAD_SERVICE -> getString(Res.string.upload_not_service)
+            e is java.net.ConnectException || e is java.net.UnknownHostException || e is java.net.SocketTimeoutException ->
+                getString(Res.string.upload_unreachable, current.harness.name)
+            else -> e.message ?: e.toString()
+        }
+    }
+
+    fun retryUpload(attachment: Attachment) = startUpload(attachment.id)
+
+    private fun forgetUpload(id: Long) {
+        uploadJobs.remove(id)?.cancel()
+        uploadIds.remove(id)?.let(::deleteFromHost)
+    }
+
+    private fun deleteFromHost(handle: UploadClient.UploadHandle) {
+        scope.launch { uploads.deleteEventually(handle) }
+    }
+
+    /** Checks that the upload service answers with this API key; null when it does, else what went wrong. */
+    suspend fun checkUploads(): String? = try {
+        uploads.health()
+        null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        uploadFailure(e)
+    }
+
+    fun attachLater(sourceFile: File? = null, encode: suspend () -> PreparedImage?) {
         val draft = draftGeneration
         encoding++
         scope.launch {
@@ -508,14 +962,14 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
                     null
                 }
                 if (draft != draftGeneration) return@launch
-                if (image == null) _notices.trySend(Notice(Res.string.image_prepare_failed)) else addPrepared(image)
+                if (image == null) _notices.trySend(Notice(Res.string.image_prepare_failed)) else addPrepared(image, sourceFile)
             } finally {
                 encoding--
             }
         }
     }
 
-    private fun addPrepared(image: PreparedImage) {
+    private fun addPrepared(image: PreparedImage, sourceFile: File? = null) {
         if (attachments.size >= MAX_DRAFT_ATTACHMENTS) {
             _notices.trySend(Notice(Res.string.too_many_attachments, listOf(MAX_DRAFT_ATTACHMENTS)))
             return
@@ -524,11 +978,86 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             _notices.trySend(Notice(Res.string.images_too_large))
             return
         }
-        attachments += Attachment(++attachmentIds, image = image)
+        attachments += Attachment(++attachmentIds, image = image, sourceFile = sourceFile)
+    }
+
+    /** Applies an edited photo from PhotoEditor to a draft thumbnail or adds a new copy from a sent/returned photo. */
+    internal fun usePhoto(id: Long?, image: SkiaImage, prompt: String): Boolean {
+        if (preparingSend) {
+            _notices.trySend(Notice(Res.string.openui_busy))
+            return false
+        }
+        if (id == null && attachments.size >= MAX_DRAFT_ATTACHMENTS) {
+            _notices.trySend(Notice(Res.string.too_many_attachments, listOf(MAX_DRAFT_ATTACHMENTS)))
+            return false
+        }
+        if (id != null && attachments.none { it.id == id && it.file == null }) return false
+        if (prompt.isNotBlank()) {
+            composerText = listOf(composerText.trimEnd(), prompt.trim()).filter { it.isNotBlank() }.joinToString("\n")
+        }
+        val draft = draftGeneration
+        val preview = runCatching { image.toComposeImageBitmap() }.getOrNull()
+        encoding++
+        scope.launch {
+            try {
+                val prepared = withContext(Dispatchers.Default) {
+                    runCatching { ImageCodec.prepare(image) }.getOrNull()
+                }
+                if (draft != draftGeneration) return@launch
+                if (prepared == null) {
+                    _notices.trySend(Notice(Res.string.image_prepare_failed))
+                    return@launch
+                }
+                if (id == null) {
+                    if (attachments.size >= MAX_DRAFT_ATTACHMENTS) {
+                        _notices.trySend(Notice(Res.string.too_many_attachments, listOf(MAX_DRAFT_ATTACHMENTS)))
+                    } else if (attachments.sumOf { it.image?.bytes?.size?.toLong() ?: 0L } + prepared.bytes.size > MAX_IMAGE_BYTES_PER_TURN) {
+                        _notices.trySend(Notice(Res.string.images_too_large))
+                    } else {
+                        attachments += Attachment(++attachmentIds, image = prepared, preview = preview, skiaImage = image)
+                    }
+                } else {
+                    val index = attachments.indexOfFirst { it.id == id && it.file == null }
+                    if (index >= 0) {
+                        val otherBytes = attachments.filterIndexed { i, _ -> i != index }.sumOf { it.image?.bytes?.size?.toLong() ?: 0L }
+                        if (otherBytes + prepared.bytes.size > MAX_IMAGE_BYTES_PER_TURN) {
+                            _notices.trySend(Notice(Res.string.images_too_large))
+                        } else {
+                            attachments[index] = Attachment(id, image = prepared, preview = preview, skiaImage = image)
+                        }
+                    }
+                }
+            } finally {
+                encoding--
+            }
+        }
+        return true
     }
 
     fun removeAttachment(attachment: Attachment) {
-        attachments.remove(attachment)
+        pendingSend?.cancel()
+        attachments.removeAll { it.id == attachment.id }
+        forgetUpload(attachment.id)
+    }
+
+    fun useSkill(skill: SkillInfo) {
+        composerText = SkillTags.insert(composerText, skill)
+        screen = Screen.Chat
+        focusComposer = true
+    }
+
+    internal fun wouldLoseDraft(): Boolean =
+        attachments.isNotEmpty() || (composerText.isNotBlank() && engine.conversation(_currentId.value).value.isNew)
+
+    internal fun startTaskEdit(draft: String): Boolean {
+        if (preparingSend) {
+            _notices.trySend(Notice(Res.string.task_edit_wait))
+            return false
+        }
+        openSession(engine.startNew())
+        composerText = draft
+        focusComposer = true
+        return true
     }
 
     fun loadModels() {
@@ -537,7 +1066,6 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             try {
                 val catalog = api.modelOptions()
                 modelCatalog.value = catalog
-                // Drop a thinking level or fast mode the model doesn't take, so what the app shows is what it sends.
                 val current = settings.value
                 ModelProfile.entries.forEach { profile ->
                     val choice = current.modelFor(profile)
@@ -558,7 +1086,10 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     fun deleteSession(id: String) {
         engine.deleteSession(id) {
+            older.value = older.value.copy(items = older.value.items.filterNot { it.id == id })
             marks.forget(id)
+            quotes.remove(id)
+            scope.launch(Dispatchers.IO) { followUps.forget(id) }
             if (_currentId.value == id) newChat()
         }
     }
@@ -567,20 +1098,22 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     private fun summary(id: String): SessionSummary? = sessions.value.items.firstOrNull { it.id == id }
 
-    fun settle(id: String) = marks.settle(id, summary(id)?.lastActive)
+    fun settle(id: String) {
+        val chat = summary(id) ?: return
+        if (id !in engine.activity.value) marks.settle(id, chat.lastActive, chat.messageCount.takeUnless { chat.local })
+    }
+
     fun unsettle(id: String) = marks.unsettle(id)
     fun snooze(id: String, option: SnoozeOption) = marks.snooze(id, option.until(System.currentTimeMillis()))
     fun unsnooze(id: String) = marks.unsnooze(id)
-    fun markUnread(id: String) = marks.markUnread(id)
+    fun markUnread(id: String, title: String = "") = marks.markUnread(id, title)
     fun markRead(id: String) {
         summary(id)?.let(::markSeen)
     }
 
-    fun toggleGroup(group: ChatGroup) {
-        collapsedGroups = if (group in collapsedGroups) collapsedGroups - group else collapsedGroups + group
-    }
+    fun toggleSaved(id: String, title: String = "") = marks.toggleSaved(id, title)
+    fun toggleMuted(id: String, title: String = "") = marks.toggleMuted(id, title)
 
-    /** Settles the open chat, or brings it back when it's settled already. */
     fun toggleSettledCurrent() {
         val id = _currentId.value
         when {
@@ -589,9 +1122,8 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         }
     }
 
-    /** Opens the chat [step] rows up or down the list as it shows; from a new chat, the first or the last one. */
     fun openNearby(step: Int) {
-        val rows = chatGroups.value.visible(collapsedGroups)
+        val rows = chatGroups.value.visible(visibleGroups(searchQuery.value))
         if (rows.isEmpty()) return
         val index = rows.indexOfFirst { it.session.id == _currentId.value }
         val next = if (index < 0) (if (step > 0) 0 else rows.lastIndex) else (index + step).coerceIn(0, rows.lastIndex)
@@ -600,12 +1132,10 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     // ---- Reading aloud --------------------------------------------------------------------------
 
-    /** Reads a reply aloud, or stops when it's the one being read. [quick] is a reply in the quick question's window. */
     fun toggleSpeak(messageId: String, text: String, quick: Boolean = false) {
         if (speaker.speakingId.value == messageId) stopReading() else speak(messageId, text, quick = quick)
     }
 
-    /** Stops reading, or reads [sessionId]'s latest reply aloud. */
     fun toggleSpeakLatest(sessionId: String = _currentId.value, quick: Boolean = false) {
         if (speaker.speakingId.value != null || pendingSpeech != null) {
             stopReading()
@@ -615,28 +1145,20 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         speak(reply.id, reply.text, quick = quick)
     }
 
-    /** Stops what's being read, and a reply still waiting for its voice's download. */
     fun stopReading() {
         pendingSpeech = null
         speaker.stop()
     }
 
-    /** True when something was being read or waiting to be; Esc stops it once nothing else is open. */
     fun stopSpeaking(): Boolean = (speaker.speakingId.value != null || pendingSpeech != null).also { stopReading() }
 
-    /** Settings' sample of a voice, which takes over from any reply being read. */
     fun previewVoice(engine: DesktopSpeaker.Engine, voice: String) {
         pendingSpeech = null
         speaker.preview(engine, voice, settings.value.userName)
     }
 
-    /**
-     * [quiet]: a new reply read by itself; then a missing voice is mentioned once per run, not at every reply.
-     * [quick]: asked from the quick question's window, which shows the notice itself.
-     */
     private fun speak(id: String, text: String, quiet: Boolean = false, quick: Boolean = false) {
         when (val result = speaker.speak(id, text)) {
-            // A newer reading replaces the one waiting for a download.
             DesktopSpeaker.Result.Started -> {
                 pendingSpeech = null
                 speakingQuick = quick
@@ -655,10 +1177,14 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
                 toldMissingVoice = true
                 val message = if (result.engine == DesktopSpeaker.Engine.Kokoro) Res.string.desktop_voice_missing_english else Res.string.desktop_voice_missing_other
                 tell(
-                    Notice(message, listOf(sizeInMb(model.spec.sizeBytes)), NoticeAction(Res.string.desktop_action_download) {
-                        pendingSpeech = waiting
-                        model.download()
-                    }),
+                    Notice(
+                        message,
+                        listOf(sizeInMb(model.spec.sizeBytes)),
+                        NoticeAction(Res.string.desktop_action_download) {
+                            pendingSpeech = waiting
+                            model.download()
+                        },
+                    ),
                     quick,
                 )
             }
@@ -680,16 +1206,11 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     fun resetTextSize() = update { setTextScale(1f) }
 
-    /** Runs a window shortcut; the quick question's is Windows' to deliver, see GlobalShortcut. */
     fun perform(action: ShortcutAction) {
         when (action) {
             ShortcutAction.QuickAsk -> Unit
             ShortcutAction.NewChat -> newChat()
-            ShortcutAction.SearchChats -> {
-                screen = Screen.Chat
-                sidebarOpen = true
-                focusSearch = true
-            }
+            ShortcutAction.SearchChats -> screen = Screen.Search
             ShortcutAction.ToggleSidebar -> sidebarOpen = !sidebarOpen
             ShortcutAction.PreviousChat -> openNearby(-1)
             ShortcutAction.NextChat -> openNearby(1)
@@ -702,7 +1223,6 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         }
     }
 
-    /** The window shortcut these keys make, if any. The quick question's is Windows' to deliver. */
     fun shortcutFor(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean): ShortcutAction? =
         prefs.value.shortcuts.entries.firstOrNull { (action, combo) -> !action.global && combo?.matches(awtCode, ctrl, alt, shift) == true }?.key
 
@@ -716,10 +1236,6 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         recordingProblem = null
     }
 
-    /**
-     * A key pressed while Settings waits for [recording]'s keys. Esc cancels, Backspace or Delete on its own
-     * leaves the action without a shortcut, and a modifier alone waits for the rest.
-     */
     fun record(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean) {
         val action = recording ?: return
         if (awtCode == java.awt.event.KeyEvent.VK_ESCAPE) return stopRecording()
@@ -738,9 +1254,46 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         stopRecording()
     }
 
-    fun renameSession(id: String, title: String) = engine.renameSession(id, title)
-    fun setPinned(id: String, pinned: Boolean) = engine.setPinned(id, pinned)
-    fun refreshSessions() = engine.refreshSessions()
+    fun renameSession(id: String, title: String) {
+        if (engine.sessions.value.items.any { it.id == id }) engine.renameSession(id, title)
+        else updateOlder(id, title = title)
+    }
+
+    fun setPinned(id: String, pinned: Boolean) {
+        if (engine.sessions.value.items.any { it.id == id }) engine.setPinned(id, pinned)
+        else updateOlder(id, pinned = pinned)
+    }
+
+    private fun updateOlder(id: String, title: String? = null, pinned: Boolean? = null) {
+        val config = settings.value
+        val client = api.forServer(config.server)
+        scope.launch {
+            try {
+                client.updateSession(id, title, pinned)
+                if (config.server == settings.value.server) {
+                    older.value = older.value.copy(items = older.value.items.map {
+                        if (it.id == id) it.copy(title = title ?: it.title, pinned = pinned ?: it.pinned) else it
+                    })
+                    engine.refreshSessions()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (config.server == settings.value.server) older.value = older.value.copy(error = e.userMessage(config.harness))
+            }
+        }
+    }
+
+    fun refreshSessions() {
+        marks.sync.refresh()
+        engine.refreshSessions()
+        if (older.value.error != null) browseHistory()
+    }
+
+    fun refreshChats() {
+        engine.load(_currentId.value)
+        refreshSessions()
+    }
 
     fun update(change: suspend DesktopSettings.() -> Unit) {
         scope.launch { store.change() }

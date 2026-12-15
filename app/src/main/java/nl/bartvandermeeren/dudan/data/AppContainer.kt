@@ -5,6 +5,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,10 +63,13 @@ class AppContainer(context: Context) {
     internal val followUps = AndroidFollowUpStore(appContext)
     val engine = ChatEngine(api, appScope, skills = skillCatalog::skills, store = followUps) { settings.current() }
 
+    internal val work = engine.liveWork().stateIn(appScope, SharingStarted.Eagerly, emptyMap())
+
     val pushWakes = PushWakes(appContext, api, settings)
 
     fun syncPush() {
         if (pushProvider !== PushTransport.None) PushWorker.enqueue(appContext)
+        else appScope.launch { PrivateNotifications.sync(appContext, settings.current(), pushWakes.allowed()) }
     }
 
     val kokoroModel = ModelPackage(appContext, http, appScope, ModelPackage.KOKORO)
@@ -108,17 +112,27 @@ class AppContainer(context: Context) {
                     engine.reset()
                     skillCatalog.reset()
                     val manager = appContext.getSystemService(android.app.NotificationManager::class.java)
-                    manager?.activeNotifications?.filter { it.notification.channelId in setOf("scheduled", "replies") }
+                    manager?.activeNotifications?.filter { it.notification.channelId in setOf("scheduled", "replies", "background", "approvals") }
                         ?.forEach { manager.cancel(it.tag, it.id) }
                 }
-                if (followUps.account != account) {
+                if (followUps.account != account || current.privateNotifications != chatSettings.value?.privateNotifications) {
                     followUps.account = account
                     syncPush()
                 }
                 chatSettings.value = current
             }
         }
-        ReplyNotifier(appContext, engine, settings, appScope, pushWakes)
+        appScope.launch(Dispatchers.IO) {
+            val inbox = ChatInbox(appContext)
+            chatSettings.map { it?.takeIf { config -> config.pairedRelay }?.server }
+                .distinctUntilChanged().collectLatest { server ->
+                    if (server == null) return@collectLatest
+                    val api = apiFor(server)
+                    val account = PushWakes.accountOf(server)
+                    ChatInbox.sync.run({ AppVisibility.anyVisible }) { inbox.exchange(account, api) }
+                }
+        }
+        ReplyNotifier(appContext, engine, chatSettings, appScope, pushWakes, work)
         appScope.launch {
             settings.flow.map { WakeWordService.listens(it) }.distinctUntilChanged().collect { on ->
                 if (on) {

@@ -1,35 +1,60 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
-import androidx.compose.foundation.ExperimentalFoundationApi
+import android.os.Build
+import android.text.format.DateFormat
+import android.view.HapticFeedbackConstants
+import android.view.View
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Schedule
-import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
@@ -39,6 +64,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TooltipAnchorPosition
@@ -46,162 +75,381 @@ import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.time.ZonedDateTime
+import java.util.Date
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.chat.SessionsState
+import nl.bartvandermeeren.dudan.data.InboxGroup
+import nl.bartvandermeeren.dudan.data.InboxPlacement
+import nl.bartvandermeeren.dudan.data.InboxRow
 import nl.bartvandermeeren.dudan.data.SessionSummary
-import nl.bartvandermeeren.dudan.ui.components.Avatar
-import nl.bartvandermeeren.dudan.ui.components.DudanIcons
-import nl.bartvandermeeren.dudan.ui.components.GlassDefaults
+import nl.bartvandermeeren.dudan.data.SnoozeFor
+import nl.bartvandermeeren.dudan.data.WorkState
+import nl.bartvandermeeren.dudan.data.inboxRows
+import nl.bartvandermeeren.dudan.ui.Destination
+import nl.bartvandermeeren.dudan.ui.Screen
+import nl.bartvandermeeren.dudan.ui.MainViewModel
+import nl.bartvandermeeren.dudan.ui.components.DudanMark
 import nl.bartvandermeeren.dudan.ui.components.GlassDialog
 import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
+import nl.bartvandermeeren.dudan.ui.components.GlassSheet
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
-import nl.bartvandermeeren.dudan.ui.components.glass
-import nl.bartvandermeeren.dudan.ui.components.pane
+import nl.bartvandermeeren.dudan.ui.components.RefreshList
+import nl.bartvandermeeren.dudan.ui.components.SheetChoice
+import nl.bartvandermeeren.dudan.ui.extras.ChatMarkMenu
+import nl.bartvandermeeren.dudan.ui.extras.MarkIcons
+import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.LocalHarness
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
-enum class SidebarMode { Docked, Overlay }
-
 @Composable
 fun Sidebar(
-    mode: SidebarMode,
-    assistantName: String,
-    userName: String,
+    docked: Boolean,
+    vm: MainViewModel,
+    onActivity: () -> Unit,
     sessions: SessionsState,
     currentSessionId: String,
-    onClose: () -> Unit,
+    onChats: () -> Unit,
     onSearch: () -> Unit,
-    onSkills: () -> Unit,
-    onJobs: () -> Unit,
+    navigate: (Screen) -> Unit,
     onOpenSession: (String) -> Unit,
     onRename: (String, String) -> Unit,
     onDelete: (String) -> Unit,
     onTogglePin: (SessionSummary) -> Unit,
-    onSettings: () -> Unit,
     modifier: Modifier = Modifier,
+    onNewChat: () -> Unit,
 ) {
-    val frame = when (mode) {
-        // A glass card on the sky beside the chat, like the panels in Superhuman's hero.
-        SidebarMode.Docked -> Modifier
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(start = 10.dp, top = 8.dp, bottom = 10.dp)
-            .glass(GlassDefaults.CardShape)
-        // A sheet of frosted sky over the whole chat on the cover screen.
-        SidebarMode.Overlay -> Modifier
-            .glass(RectangleShape, Palette.SidebarGlass, blurRadius = GlassDefaults.SheetBlur, border = false, solid = Palette.SheetSolid)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-    }
-    Column(modifier.fillMaxHeight().then(frame)) {
-        Row(
-            Modifier.fillMaxWidth().height(64.dp).padding(start = 24.dp, end = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(assistantName, style = MaterialTheme.typography.titleLarge.copy(fontSize = 24.sp), color = Palette.TextPrimary)
-            Spacer(Modifier.weight(1f))
-            PlainIconButton(
-                if (mode == SidebarMode.Docked) DudanIcons.SidePanel else Icons.Rounded.Close,
-                stringResource(R.string.action_close_sidebar),
-                onClick = onClose,
-            )
-        }
-        Row(Modifier.padding(start = 32.dp, end = 20.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.recent), style = MaterialTheme.typography.labelLarge, color = Palette.TextSecondary)
-            Spacer(Modifier.weight(1f))
-            if (sessions.loading) CircularProgressIndicator(strokeWidth = 2.dp, color = Palette.TextSecondary, modifier = Modifier.size(14.dp))
-        }
-        LazyColumn(
-            // The top fade stays within the top padding, so a selected first row is never faded at rest.
-            Modifier.weight(1f).fillMaxWidth().fadeEdges(top = 12.dp, bottom = 16.dp),
-            contentPadding = PaddingValues(top = 12.dp, bottom = 12.dp),
-        ) {
-            if (sessions.items.isEmpty() && sessions.loadedOnce && !sessions.loading) {
-                item {
-                    Text(
-                        sessions.error ?: stringResource(R.string.no_chats),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Palette.TextTertiary,
-                        modifier = Modifier.padding(horizontal = 32.dp, vertical = 8.dp),
-                    )
+    val work by vm.work.collectAsStateWithLifecycle()
+    val marks = vm.marks
+    val groups = remember(sessions.items, marks, work) { inboxRows(sessions.items, marks, work) }
+    val account = vm.inboxKey
+    key(account) {
+        val list = rememberLazyListState()
+        var folder by rememberSaveable { mutableStateOf<InboxGroup?>(null) }
+        var filter by rememberSaveable { mutableStateOf<InboxGroup?>(null) }
+        var revealed by remember { mutableStateOf<String?>(null) }
+        var showFilters by remember { mutableStateOf(false) }
+        val host = remember { SnackbarHostState() }
+        var change by remember { mutableStateOf<Move?>(null) }
+        val context = LocalContext.current
+
+        LaunchedEffect(groups) {
+            groups[InboxGroup.Settled].orEmpty().filter { it.hasNewMessages }.forEach { row ->
+                vm.changeMark(row.id, row.title) { mark ->
+                    if (mark.placement == row.mark.placement) mark.wakeSettled() else mark
                 }
             }
-            items(sessions.items, key = { it.id }) { session ->
-                SessionItem(
-                    session = session,
-                    selected = session.id == currentSessionId,
-                    onClick = { onOpenSession(session.id) },
-                    onRename = { onRename(session.id, it) },
-                    onDelete = { onDelete(session.id) },
-                    onTogglePin = { onTogglePin(session) },
+        }
+
+        // Wait for the encrypted write before showing a success message.
+        val move = change
+        val confirmed = move != null && marks[move.id]?.placement == move.destination
+        LaunchedEffect(move, confirmed) {
+            if (move == null || !confirmed) return@LaunchedEffect
+            val until = move.destination?.wakeAt
+            val message = when {
+                until != null -> context.getString(R.string.inbox_later_feedback, displayDeadline(context, until))
+                move.destination == null -> context.getString(R.string.inbox_restore)
+                else -> context.getString(R.string.inbox_settled)
+            }
+            val result = host.showSnackbar(message, context.getString(R.string.inbox_undo), duration = SnackbarDuration.Long)
+            if (result == SnackbarResult.ActionPerformed && account == vm.inboxKey) {
+                vm.changeMark(move.id, move.title) { mark ->
+                    if (mark.placement == move.destination) mark.copy(placement = move.previous) else mark
+                }
+            }
+            change = null
+        }
+        fun moveTo(row: InboxRow, placement: InboxPlacement?) {
+            revealed = null
+            if (account == null || account != vm.inboxKey || row.id in vm.work.value) return
+            change = Move(row.id, row.title, row.mark.placement, placement)
+            vm.changeMark(row.id, row.title) { mark ->
+                // Keep a reply that landed between opening the menu and tapping Settle visible.
+                if (mark.placement != row.mark.placement ||
+                    placement?.settled == true && mark.unread != null && mark.changed != row.mark.changed
+                ) mark else mark.copy(placement = placement)
+            }
+        }
+        LaunchedEffect(filter) {
+            if (filter != null) list.scrollToItem(0)
+            revealed = null
+        }
+
+        fun LazyListScope.chats(visibleGroup: InboxGroup) {
+            val visibleRows = groups[visibleGroup].orEmpty()
+            if (visibleRows.isEmpty() && !sessions.loading && sessions.error == null) item {
+                Text(stringResource(if (visibleGroup == InboxGroup.Inbox) R.string.inbox_empty else R.string.inbox_empty_folder),
+                    Modifier.padding(horizontal = 12.dp, vertical = 16.dp),
+                    style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+            }
+            items(visibleRows, key = { row -> "chat:" + row.id }) { row ->
+                SessionItem(vm, row, row.id == currentSessionId && (!docked || vm.screen == Screen.Chat), revealed == row.id,
+                    onReveal = { revealed = if (it) row.id else null },
+                    onSwipeStart = { if (revealed != null && revealed != row.id) revealed = null },
+                    onClick = { revealed = null; onOpenSession(row.id) },
+                    onMove = { moveTo(row, it) },
+                    onRename = { onRename(row.id, it) },
+                    onDelete = { onDelete(row.id) },
+                    onTogglePin = { row.session?.let(onTogglePin) },
                 )
             }
         }
-        // The tools sit along the bottom edge, where a thumb reaches them on the Fold and on a phone.
-        // New chat lives in the chat's top bar. The avatar opens settings, as it does on the empty chat.
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ToolButton(Icons.Rounded.Search, stringResource(R.string.search_chats), onClick = onSearch)
-            ToolButton(Icons.Outlined.AutoAwesome, stringResource(R.string.skills), onClick = onSkills)
-            ToolButton(Icons.Outlined.Schedule, stringResource(R.string.scheduled_tasks), onClick = onJobs)
-            Spacer(Modifier.weight(1f))
-            val settingsLabel = stringResource(R.string.settings)
-            LongPressLabel(settingsLabel) {
-                Box(
-                    Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable(role = Role.Button, onClick = onSettings)
-                        .semantics { contentDescription = settingsLabel },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Avatar(userName.ifBlank { "?" }, size = 40.dp, modifier = Modifier.clearAndSetSemantics { })
+        val folderHeader: @Composable (InboxGroup) -> Unit = { group ->
+            Folder(group, groups[group].orEmpty().size, folder == group) {
+                folder = if (folder == group) null else group
+                revealed = null
+            }
+        }
+
+        val filterMenu: @Composable () -> Unit = {
+            if (sessions.loading && !sessions.loadedOnce) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            Box {
+                val description = stringResource(R.string.inbox_filter)
+                val activity = vm.screen == Screen.Activity
+                PlainIconButton(Icons.Outlined.FilterList, description, { showFilters = true }, iconSize = 21.dp,
+                    tint = if (activity || filter != null) LocalAccent.current.soft else Palette.Icon)
+                GlassDropdownMenu(showFilters, { showFilters = false }) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.activity)) },
+                        onClick = { showFilters = false; onActivity() },
+                    )
+                    listOf(null, InboxGroup.Inbox, InboxGroup.Snoozed, InboxGroup.Settled).forEach { target ->
+                        DropdownMenuItem(
+                            text = { Text(stringResource(target?.label ?: R.string.inbox_open_all)) },
+                            trailingIcon = { if (filter == target) Icon(Icons.Rounded.Check, null) },
+                            onClick = { showFilters = false; filter = target; folder = null },
+                        )
+                    }
                 }
+            }
+        }
+        Column(modifier.fillMaxHeight().background(Palette.Background)) {
+            SidebarHeader(docked, onChats = { filter = null; folder = null; onChats() },
+                onSearch = onSearch, onNewChat = onNewChat, filterMenu = filterMenu)
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                // In short windows keep everything reachable in one list, even with the keyboard up.
+                val pinFolders = maxHeight >= 240.dp && filter == null
+                // Leave both folder headers and at least one inbox row visible when expanded.
+                val folderLimit = minOf(maxHeight * .5f, (maxHeight - 192.dp).coerceAtLeast(0.dp))
+                Column(Modifier.fillMaxSize()) {
+                    RefreshList(sessions.loading, vm::refreshSessions, Modifier.weight(1f).fillMaxWidth()) {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(), state = list,
+                            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp),
+                        ) {
+                            if (sessions.error != null) item {
+                                Column(Modifier.padding(horizontal = 10.dp)) {
+                                    Text(stringResource(R.string.activity_offline), color = Palette.Danger,
+                                        style = MaterialTheme.typography.bodyMedium)
+                                    TextButton(onClick = vm::refreshSessions, enabled = !sessions.loading) {
+                                        Text(stringResource(R.string.action_retry))
+                                    }
+                                }
+                            }
+                            InboxGroup.entries.forEach { group ->
+                                val rows = groups[group].orEmpty()
+                                val archive = group == InboxGroup.Settled || group == InboxGroup.Snoozed
+                                if (group == InboxGroup.Active && rows.isEmpty()) return@forEach
+                                if (archive && (pinFolders || filter != null)) return@forEach
+                                val visibleGroup = if (group == InboxGroup.Inbox) filter ?: group else group
+                                // With the filter in the toolbar, a lone inbox needs no heading.
+                                val loneInbox = group == InboxGroup.Inbox && filter == null &&
+                                    groups[InboxGroup.Active].isNullOrEmpty()
+                                if (!loneInbox) item(key = "group:$group") {
+                                    if (archive) {
+                                        folderHeader(group)
+                                    } else Row(
+                                        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        val active = group == InboxGroup.Active
+                                        Text(stringResource(visibleGroup.label), Modifier.weight(1f).semantics { heading() },
+                                            color = Palette.TextSecondary, style = MaterialTheme.typography.labelLarge)
+                                        if (active) {
+                                            TextButton(onClick = onActivity) {
+                                                Text(rows.size.toString(), Modifier.semantics {
+                                                    contentDescription = context.getString(R.string.activity_active_count, rows.size)
+                                                })
+                                            }
+                                        }
+                                    }
+                                }
+                                if (archive && folder != group) return@forEach
+                                chats(visibleGroup)
+                            }
+                        }
+                        SnackbarHost(host, Modifier.align(Alignment.BottomCenter))
+                    }
+                    if (pinFolders) {
+                        Column(Modifier.padding(horizontal = 12.dp)) {
+                            for (group in listOf(InboxGroup.Snoozed, InboxGroup.Settled)) {
+                                folderHeader(group)
+                                key(group) {
+                                    AnimatedVisibility(
+                                        visible = folder == group,
+                                        enter = expandVertically(tween(230), expandFrom = Alignment.Top) + fadeIn(tween(180)),
+                                        exit = shrinkVertically(tween(190), shrinkTowards = Alignment.Top) + fadeOut(tween(145)),
+                                    ) {
+                                        LazyColumn(Modifier.fillMaxWidth().heightIn(max = folderLimit)) { chats(group) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (docked) SidebarTools(vm.screen, navigate)
+        }
+    }
+}
+
+private data class Move(val id: String, val title: String, val previous: InboxPlacement?, val destination: InboxPlacement?)
+
+private val InboxGroup.label get() = when (this) {
+    InboxGroup.Active -> R.string.inbox_active
+    InboxGroup.Inbox -> R.string.inbox_name
+    InboxGroup.Snoozed -> R.string.inbox_snoozed
+    InboxGroup.Settled -> R.string.inbox_settled
+}
+
+private fun displayDeadline(context: android.content.Context, millis: Long): String {
+    val date = Date(millis)
+    return DateFormat.getMediumDateFormat(context).format(date) + " · " + DateFormat.getTimeFormat(context).format(date)
+}
+
+@Composable
+private fun Folder(group: InboxGroup, count: Int, open: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(role = Role.Button, onClick = onClick).semantics { selected = open }
+            .heightIn(min = 54.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(if (group == InboxGroup.Snoozed) Icons.Outlined.Schedule else Icons.Rounded.Check,
+            null, Modifier.size(19.dp), tint = Palette.Icon)
+        Text(stringResource(group.label), Modifier.weight(1f), color = Palette.TextPrimary, style = MaterialTheme.typography.titleSmall)
+        Text(count.toString(), color = LocalAccent.current.soft, style = MaterialTheme.typography.bodyMedium)
+        val direction = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
+        val angle by animateFloatAsState(if (open) direction * 90f else 0f, tween(200), label = "Folder arrow")
+        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            null, Modifier.size(18.dp).rotate(angle), tint = Palette.TextSecondary)
+    }
+}
+
+@Composable
+internal fun SidebarHeader(
+    docked: Boolean,
+    onChats: () -> Unit,
+    onSearch: (() -> Unit)?,
+    onNewChat: () -> Unit,
+    filterMenu: (@Composable () -> Unit)? = null,
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = if (docked) 12.dp else 20.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val chats = stringResource(R.string.inbox_title)
+        if (docked) {
+            LongPressLabel(chats) {
+                Box(Modifier.size(48.dp).clip(CircleShape)
+                    .clickable(role = Role.Button) { onChats() }
+                    .semantics { contentDescription = chats }, contentAlignment = Alignment.Center) {
+                    DudanMark(32.dp)
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            filterMenu?.invoke()
+        } else {
+            Text(chats, Modifier.weight(1f).semantics { heading() },
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = Palette.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (onSearch != null) ToolButton(Icons.Rounded.Search, stringResource(R.string.search_chats), onClick = onSearch)
+        if (docked) ToolButton(Icons.Outlined.Edit, stringResource(R.string.new_chat), onClick = onNewChat)
+        else filterMenu?.invoke()
+    }
+}
+
+@Composable
+internal fun SidebarTools(screen: Screen, navigate: (Screen) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (dest in Destination.entries) {
+            if (dest == Destination.Chats) continue
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                ToolButton(dest.icon, stringResource(dest.label), active = dest.matches(screen)) { navigate(dest.screen) }
             }
         }
     }
 }
 
-/** Selected rows sit on a quiet pane; the rest are bare text on the sidebar's glass. */
-private fun Modifier.selectedPane(selected: Boolean, shape: Shape): Modifier =
-    if (selected) pane(shape, Palette.Surface, outline = Palette.Hairline) else clip(shape)
-
 @Composable
-private fun ToolButton(icon: ImageVector, label: String, onClick: () -> Unit) {
-    LongPressLabel(label) { PlainIconButton(icon, label, onClick = onClick) }
+private fun ToolButton(icon: ImageVector, label: String, active: Boolean? = null, onClick: () -> Unit) {
+    LongPressLabel(label) {
+        PlainIconButton(icon, label, onClick = onClick, iconSize = 22.dp,
+            modifier = Modifier.semantics { if (active != null) selected = active },
+            tint = animateColorAsState(when (active) {
+                true -> LocalAccent.current.soft
+                false -> Palette.TextSecondary
+                null -> Palette.Icon
+            }, tween(160), label = "Navigation icon").value)
+    }
 }
 
 /** Icon-only buttons say what they are on a long press. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun LongPressLabel(label: String, content: @Composable () -> Unit) {
+internal fun LongPressLabel(label: String, content: @Composable () -> Unit) {
     TooltipBox(
         positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
         tooltip = { PlainTooltip { Text(label) } },
@@ -210,93 +458,583 @@ private fun LongPressLabel(label: String, content: @Composable () -> Unit) {
     )
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SessionItem(
-    session: SessionSummary,
-    selected: Boolean,
+    vm: MainViewModel,
+    row: InboxRow,
+    current: Boolean,
+    revealed: Boolean,
+    onReveal: (Boolean) -> Unit,
+    onSwipeStart: () -> Unit,
     onClick: () -> Unit,
+    onMove: (InboxPlacement?) -> Unit,
     onRename: (String) -> Unit,
     onDelete: () -> Unit,
     onTogglePin: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
+    var snoozing by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
-    Box {
+    val canMove = row.group == InboxGroup.Inbox
+    val session = row.session
+    val title = row.title.ifBlank { stringResource(R.string.untitled_chat) }
+    val unreadLabel = stringResource(R.string.activity_new)
+    val options = stringResource(R.string.activity_options, title)
+    val open = canMove && revealed
+    val settle = { onMove(InboxPlacement(messageCount = session?.takeUnless { it.local }?.messageCount)) }
+    val snooze = {
+        onReveal(false)
+        snoozing = true
+    }
+    val status = when (row.work?.state) {
+        WorkState.Approval -> stringResource(R.string.activity_approval)
+        WorkState.Reconnecting -> stringResource(R.string.activity_reconnecting)
+        WorkState.Stopping -> stringResource(R.string.status_stopping)
+        WorkState.Running -> stringResource(R.string.activity_running)
+        WorkState.Background -> stringResource(R.string.activity_background)
+        null -> row.mark.placement?.wakeAt?.let {
+            stringResource(R.string.inbox_until, displayDeadline(LocalContext.current, it))
+        } ?: row.preview
+    }
+
+    SwipeableThread(canMove, open, onReveal, onSwipeStart, settle, snooze) { stack ->
+        val accent = LocalAccent.current.soft
         Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp)
-                .heightIn(min = 48.dp)
-                .selectedPane(selected, RoundedCornerShape(22.dp))
+            Modifier.fillMaxWidth()
+                .background(if (current) accent.copy(alpha = .14f) else Color.Transparent)
                 .combinedClickable(
-                    onClick = onClick,
+                    role = Role.Button, onClick = { if (open) onReveal(false) else onClick() },
+                    onLongClickLabel = options,
                     onLongClick = {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onReveal(false)
                         menu = true
                     },
                 )
-                .padding(start = 8.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+                .semantics { selected = current }
+                .heightIn(min = 70.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Superhuman's selection mark: a short bar in the accent at the start of the row.
-            Box(
-                Modifier
-                    .width(3.dp)
-                    .height(20.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(if (selected) LocalAccent.current.color else Color.Transparent),
-            )
-            Spacer(Modifier.width(9.dp))
-            // Two lines with tight leading, so a long title still reads as one row of the list.
-            Text(
-                session.displayTitle.ifBlank { stringResource(R.string.untitled_chat) },
-                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 23.sp),
-                color = if (selected) Palette.TextPrimary else Palette.TextSecondary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            // A chat Clark keeps for a scheduled task's results.
-            if (session.jobId != null) {
-                Icon(Icons.Outlined.Schedule, contentDescription = stringResource(R.string.session_scheduled_task), tint = Palette.TextSecondary, modifier = Modifier.size(20.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp, lineHeight = 22.sp,
+                    fontWeight = if (row.mark.unread != null) FontWeight.SemiBold else FontWeight.Medium),
+                    color = if (current) accent else Palette.TextPrimary,
+                    maxLines = if (status == null || stack) 2 else 1, overflow = TextOverflow.Ellipsis)
+                if (status != null) Text(
+                    status, style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                    color = when {
+                        row.work?.state == WorkState.Approval -> Accent.Amber.soft
+                        row.work != null || row.mark.unread != null -> accent
+                        else -> Palette.TextSecondary
+                    },
+                    maxLines = if (stack || row.mark.placement != null) 2 else 1, overflow = TextOverflow.Ellipsis,
+                )
             }
-            if (session.pinned) {
-                if (session.jobId != null) Spacer(Modifier.width(4.dp))
-                Icon(Icons.Outlined.PushPin, contentDescription = null, tint = Palette.TextSecondary, modifier = Modifier.size(20.dp))
-            }
+            if (row.mark.unread != null) Box(Modifier.size(8.dp).clip(CircleShape).background(accent)
+                .semantics { contentDescription = unreadLabel })
+            MarkIcons(row.mark)
+            if (session?.jobId != null) Icon(Icons.Outlined.Schedule, stringResource(R.string.session_scheduled_task),
+                Modifier.size(16.dp), tint = Palette.TextSecondary)
+            if (session?.pinned == true) Icon(Icons.Outlined.PushPin, stringResource(R.string.pin),
+                Modifier.size(16.dp), tint = Palette.TextSecondary)
         }
         GlassDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(
-                text = { Text(stringResource(if (session.pinned) R.string.unpin else R.string.pin)) },
-                leadingIcon = { Icon(Icons.Outlined.PushPin, null) },
-                onClick = { menu = false; onTogglePin() },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.rename)) },
-                leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) },
-                onClick = { menu = false; renaming = true },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.delete)) },
-                leadingIcon = { Icon(Icons.Outlined.Delete, null) },
-                onClick = { menu = false; confirmDelete = true },
-            )
+            if (canMove) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.inbox_settle)) },
+                    leadingIcon = { Icon(Icons.Rounded.Check, null) },
+                    onClick = { menu = false; settle() },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.inbox_snooze)) },
+                    leadingIcon = { Icon(Icons.Outlined.Schedule, null) },
+                    onClick = { menu = false; snooze() },
+                )
+            } else if (row.work == null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.inbox_restore)) },
+                    leadingIcon = { Icon(Icons.Rounded.Restore, null) },
+                    onClick = { menu = false; onMove(null) },
+                )
+            }
+            ChatMarkMenu(vm, row.id, row.title) { menu = false }
+            if (session != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(if (session.pinned) R.string.unpin else R.string.pin)) },
+                    leadingIcon = { Icon(Icons.Outlined.PushPin, null) },
+                    onClick = { menu = false; onTogglePin() },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.rename)) },
+                    leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) },
+                    onClick = { menu = false; renaming = true },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.delete)) },
+                    leadingIcon = { Icon(Icons.Outlined.Delete, null) },
+                    onClick = { menu = false; confirmDelete = true },
+                )
+            }
+        }
+    }
+    if (snoozing && canMove) GlassSheet(onDismiss = { snoozing = false }) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
+            Text(title, Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.titleLarge, color = Palette.TextPrimary)
+            Text(stringResource(R.string.inbox_timing), Modifier.padding(horizontal = 24.dp, vertical = 10.dp),
+                style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+            SnoozeFor.entries.forEach { period ->
+                val label = when (period) {
+                    SnoozeFor.Hour -> R.string.inbox_hour
+                    SnoozeFor.Tomorrow -> R.string.inbox_tomorrow
+                    SnoozeFor.Monday -> R.string.inbox_monday
+                }
+                SheetChoice(stringResource(label), null, false, onClick = {
+                    snoozing = false
+                    onMove(InboxPlacement(wakeAt = period.deadline(ZonedDateTime.now())))
+                })
+            }
         }
     }
     if (renaming) {
-        RenameDialog(session.displayTitle, onDismiss = { renaming = false }, onConfirm = { renaming = false; onRename(it) })
+        RenameDialog(row.title, onDismiss = { renaming = false }, onConfirm = { renaming = false; onRename(it) })
     }
     if (confirmDelete) {
         GlassDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text(stringResource(R.string.delete_chat_title)) },
-            text = { Text(stringResource(R.string.delete_chat_body, session.displayTitle, LocalHarness.current.name)) },
+            text = { Text(stringResource(R.string.delete_chat_body, title, LocalHarness.current.name)) },
             confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete() }) { Text(stringResource(R.string.delete)) } },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(stringResource(R.string.cancel)) } },
         )
+    }
+}
+
+internal data class SwipeMetrics(
+    val actionWidthPx: Float,
+    val revealThresholdPx: Float,
+    val fullSwipeThresholdPx: Float,
+    val maxRevealPx: Float,
+)
+
+internal enum class SwipeOutcome { Close, Reveal, Settle }
+
+internal data class SwipeVisuals(
+    val snoozeEntry: Float,
+    val settleEntry: Float,
+    val stretchPx: Float,
+    val fullSwipeProgress: Float,
+    val snoozeAlpha: Float,
+    val settleLabelFade: Float,
+)
+
+internal fun swipeMetrics(rowWidthPx: Float, density: Float, fontScale: Float): SwipeMetrics {
+    val safeRow = rowWidthPx.coerceAtLeast(1f)
+    val scale = fontScale.coerceAtLeast(1f)
+    val maxAction = (safeRow - 48f * density).coerceAtLeast(safeRow * 0.45f)
+    val targetAction = minOf(safeRow * 0.52f, 148f * density * scale)
+    val actionWidth = targetAction.coerceIn(minOf(112f * density, maxAction), maxAction).coerceAtLeast(1f)
+    val revealThreshold = actionWidth * 0.42f
+    val rawFull = maxOf(actionWidth + 44f * density, safeRow * 0.58f)
+    val maxFull = (safeRow - 28f * density).coerceAtLeast(actionWidth + 16f * density)
+    val fullSwipeThreshold = minOf(rawFull, maxFull).coerceAtMost(safeRow)
+    return SwipeMetrics(
+        actionWidthPx = actionWidth,
+        revealThresholdPx = revealThreshold,
+        fullSwipeThresholdPx = fullSwipeThreshold,
+        maxRevealPx = safeRow,
+    )
+}
+
+/**
+ * Only distance past the full-swipe threshold auto-settles; a quick short flick reveals the buttons
+ * instead of settling by accident. Flicking back toward closed cancels even near the threshold.
+ */
+internal fun resolveSwipeRelease(
+    revealPx: Float,
+    openVelocityPxPerSec: Float,
+    flingPxPerSec: Float,
+    metrics: SwipeMetrics,
+): SwipeOutcome = when {
+    revealPx >= metrics.fullSwipeThresholdPx && openVelocityPxPerSec > -flingPxPerSec -> SwipeOutcome.Settle
+    openVelocityPxPerSec < -flingPxPerSec -> SwipeOutcome.Close
+    openVelocityPxPerSec > flingPxPerSec -> SwipeOutcome.Reveal
+    revealPx >= metrics.revealThresholdPx -> SwipeOutcome.Reveal
+    else -> SwipeOutcome.Close
+}
+
+internal fun swipeVisuals(revealPx: Float, metrics: SwipeMetrics, density: Float): SwipeVisuals {
+    val reveal = revealPx.coerceAtLeast(0f)
+    val itemWidth = metrics.actionWidthPx / 2f
+    val snoozeStart = 8f * density
+    val snoozeEnd = maxOf(itemWidth * 0.72f, snoozeStart + 1f)
+    val snoozeEntry = ((reveal - snoozeStart) / (snoozeEnd - snoozeStart)).coerceIn(0f, 1f)
+    val settleStart = itemWidth * 0.78f
+    val settleEnd = maxOf(metrics.actionWidthPx * 0.94f, settleStart + 1f)
+    val settleEntry = ((reveal - settleStart) / (settleEnd - settleStart)).coerceIn(0f, 1f)
+    val stretch = (reveal - metrics.actionWidthPx).coerceAtLeast(0f)
+    val thresholdGap = (metrics.fullSwipeThresholdPx - metrics.actionWidthPx).coerceAtLeast(1f)
+    val armRamp = (thresholdGap + 20f * density).coerceAtLeast(1f)
+    val fullSwipeProgress = (stretch / armRamp).coerceIn(0f, 1f)
+    val snoozeFade = (1f - stretch / (thresholdGap * 0.55f).coerceAtLeast(1f)).coerceIn(0f, 1f)
+    val fadeWindow = minOf(24f * density, thresholdGap)
+    val settleLabelFade = ((metrics.fullSwipeThresholdPx - reveal) / fadeWindow).coerceIn(0f, 1f)
+    return SwipeVisuals(
+        snoozeEntry = snoozeEntry,
+        settleEntry = settleEntry,
+        stretchPx = stretch,
+        fullSwipeProgress = fullSwipeProgress,
+        snoozeAlpha = snoozeEntry * snoozeFade,
+        settleLabelFade = settleLabelFade,
+    )
+}
+
+private val SwipeSnapSpring = spring<Float>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = 460f,
+)
+private val SwipeExitEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+
+private fun performThresholdHaptic(view: View, haptics: HapticFeedback, armed: Boolean) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        view.performHapticFeedback(
+            if (armed) HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE
+            else HapticFeedbackConstants.GESTURE_THRESHOLD_DEACTIVATE,
+        )
+    } else if (armed) {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
+}
+
+@Composable
+private fun SwipeableThread(
+    enabled: Boolean,
+    open: Boolean,
+    onReveal: (Boolean) -> Unit,
+    onSwipeStart: () -> Unit,
+    settle: () -> Unit,
+    snooze: () -> Unit,
+    content: @Composable (Boolean) -> Unit,
+) {
+    BoxWithConstraints(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        val density = LocalDensity.current
+        val view = LocalView.current
+        val haptics = LocalHapticFeedback.current
+        val scope = rememberCoroutineScope()
+        val wrapText = maxWidth < 254.dp || density.fontScale > 1.15f
+        val rowWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val metrics = swipeMetrics(rowWidthPx, density.density, density.fontScale)
+        val fling = with(density) { 400.dp.toPx() }
+        val currentMetrics by rememberUpdatedState(metrics)
+        val currentOnReveal by rememberUpdatedState(onReveal)
+        val currentOnSwipeStart by rememberUpdatedState(onSwipeStart)
+        val currentSettle by rememberUpdatedState(settle)
+
+        val reveal = remember { Animatable(if (open) metrics.actionWidthPx else 0f) }
+        val dismissAlpha = remember { Animatable(1f) }
+        var dragging by remember { mutableStateOf(false) }
+        var armed by remember { mutableStateOf(false) }
+        var dismissing by remember { mutableStateOf(false) }
+        var lastHandledOpen by remember { mutableStateOf(open) }
+        var activeAnim by remember { mutableStateOf<Job?>(null) }
+
+        val drag = rememberDraggableState { delta ->
+            if (dismissing) return@rememberDraggableState
+            val m = currentMetrics
+            val next = (reveal.value - delta).coerceIn(0f, m.maxRevealPx)
+            scope.launch(start = CoroutineStart.UNDISPATCHED) { reveal.snapTo(next) }
+            val nextArmed = next >= m.fullSwipeThresholdPx
+            if (nextArmed != armed) {
+                armed = nextArmed
+                performThresholdHaptic(view, haptics, nextArmed)
+            }
+        }
+
+        LaunchedEffect(open, enabled, metrics.actionWidthPx) {
+            if (!enabled) {
+                activeAnim?.cancel()
+                dragging = false
+                armed = false
+                dismissing = false
+                lastHandledOpen = false
+                dismissAlpha.snapTo(1f)
+                reveal.snapTo(0f)
+            } else if (!dragging && !dismissing) {
+                val target = if (open) metrics.actionWidthPx else 0f
+                if (open != lastHandledOpen) {
+                    lastHandledOpen = open
+                    activeAnim?.cancel()
+                    activeAnim = launch { reveal.animateTo(target, SwipeSnapSpring) }
+                } else if (open && abs(reveal.value - target) > 1f && activeAnim?.isActive != true) {
+                    reveal.snapTo(target)
+                }
+            }
+        }
+
+        // Move both surfaces together without rewrapping the title or preview during a swipe.
+        Box(
+            Modifier.fillMaxWidth().draggable(
+                drag,
+                Orientation.Horizontal,
+                enabled = enabled && !dismissing,
+                reverseDirection = LocalLayoutDirection.current == LayoutDirection.Rtl,
+                onDragStarted = {
+                    activeAnim?.cancel()
+                    dragging = true
+                    armed = reveal.value >= currentMetrics.fullSwipeThresholdPx
+                    currentOnSwipeStart()
+                },
+                onDragStopped = { velocity ->
+                    dragging = false
+                    val m = currentMetrics
+                    val openVelocity = -velocity
+                    val outcome = resolveSwipeRelease(reveal.value, openVelocity, fling, m)
+                    armed = false
+                    activeAnim?.cancel()
+                    when (outcome) {
+                        SwipeOutcome.Settle -> {
+                            dismissing = true
+                            lastHandledOpen = false
+                            currentOnReveal(false)
+                            activeAnim = scope.launch {
+                                val exitSpec = tween<Float>(durationMillis = 180, easing = SwipeExitEasing)
+                                launch { dismissAlpha.animateTo(0f, exitSpec) }
+                                reveal.animateTo(
+                                    m.maxRevealPx,
+                                    exitSpec,
+                                    initialVelocity = openVelocity.coerceAtLeast(0f),
+                                )
+                                currentSettle()
+                                // If a concurrent reply kept the chat in Inbox, restore the row cleanly.
+                                delay(300)
+                                dismissing = false
+                                dismissAlpha.snapTo(1f)
+                                reveal.animateTo(0f, SwipeSnapSpring)
+                            }
+                        }
+                        SwipeOutcome.Reveal -> {
+                            lastHandledOpen = true
+                            currentOnReveal(true)
+                            activeAnim = scope.launch {
+                                reveal.animateTo(m.actionWidthPx, SwipeSnapSpring, initialVelocity = openVelocity)
+                            }
+                        }
+                        SwipeOutcome.Close -> {
+                            lastHandledOpen = false
+                            currentOnReveal(false)
+                            activeAnim = scope.launch {
+                                reveal.animateTo(0f, SwipeSnapSpring, initialVelocity = openVelocity)
+                            }
+                        }
+                    }
+                },
+            ),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(Modifier.offset { IntOffset(-reveal.value.roundToInt(), 0) }) {
+                content(wrapText)
+            }
+            val revealPx = reveal.value.coerceAtLeast(0f)
+            if (enabled && revealPx > 0.5f) {
+                val revealDp = with(density) { revealPx.coerceAtMost(metrics.maxRevealPx).toDp() }
+                Box(Modifier.matchParentSize()) {
+                    QuickActions(
+                        revealPx = revealPx,
+                        metrics = metrics,
+                        armed = armed || dismissing,
+                        dismissAlpha = dismissAlpha.value,
+                        open = open && !dismissing,
+                        settle = settle,
+                        snooze = snooze,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .width(revealDp)
+                            .fillMaxHeight()
+                            .clipToBounds()
+                            .then(if (open && !dismissing) Modifier else Modifier.clearAndSetSemantics { }),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickActions(
+    revealPx: Float,
+    metrics: SwipeMetrics,
+    armed: Boolean,
+    dismissAlpha: Float,
+    open: Boolean,
+    settle: () -> Unit,
+    snooze: () -> Unit,
+    modifier: Modifier,
+) {
+    val density = LocalDensity.current
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val rtlSign = if (rtl) -1f else 1f
+    val accent = LocalAccent.current
+    val visuals = swipeVisuals(revealPx, metrics, density.density)
+    val itemWidthPx = metrics.actionWidthPx / 2f
+    val itemWidthDp = with(density) { itemWidthPx.toDp() }
+    val circleSize = 34.dp
+    val circleSizePx = with(density) { circleSize.toPx() }
+    val gapPx = with(density) { 3.dp.toPx() }
+    val labelHeightPx = with(density) { 16.sp.toPx() }
+    val labelHeightDp = with(density) { labelHeightPx.toDp() }
+    val edgePadPx = minOf(with(density) { 12.dp.toPx() }, ((itemWidthPx - circleSizePx) / 2f).coerceAtLeast(0f))
+    val baseLeftPx = ((itemWidthPx - circleSizePx) / 2f).coerceAtLeast(0f)
+    val baseRightPx = baseLeftPx + circleSizePx
+    val settleStartPx = if (visuals.stretchPx > 0f) {
+        baseLeftPx + (edgePadPx - baseLeftPx) * visuals.fullSwipeProgress
+    } else {
+        revealPx * 0.25f - circleSizePx / 2f
+    }
+    val settleEndPx = if (visuals.stretchPx > 0f) {
+        val expandedRight = (revealPx - edgePadPx).coerceAtLeast(settleStartPx + circleSizePx)
+        baseRightPx + (expandedRight - baseRightPx) * visuals.fullSwipeProgress
+    } else {
+        settleStartPx + circleSizePx
+    }
+    val pillWidthPx = (settleEndPx - settleStartPx).coerceAtLeast(circleSizePx)
+    val pillWidthDp = with(density) { pillWidthPx.toDp() }
+    val armedBias by animateFloatAsState(
+        targetValue = if (armed) 1f else 0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
+        label = "Swipe armed icon",
+    )
+    val iconScale by animateFloatAsState(
+        targetValue = if (armed) 1.14f else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 560f),
+        label = "Swipe armed scale",
+    )
+    val labelLiftPx = (gapPx + labelHeightPx) / 2f
+    val labelOffsetYPx = (circleSizePx + gapPx) / 2f
+    val settleVerticalOffsetPx = -labelLiftPx * visuals.settleLabelFade
+    val iconRestX = settleStartPx + (pillWidthPx - circleSizePx) / 2f
+    val iconArmedX = settleStartPx + minOf(with(density) { 6.dp.toPx() }, (pillWidthPx - circleSizePx) / 2f)
+    val iconX = iconRestX + (iconArmedX - iconRestX) * armedBias
+    val settleLabel = stringResource(R.string.inbox_settle)
+
+    Box(modifier) {
+        // Secondary Snooze action sits at the outer edge and fades away as Settle stretches across.
+        val snoozeScale = 0.78f + 0.22f * visuals.snoozeEntry
+        val snoozeSlidePx = if (visuals.stretchPx > 0f) {
+            -visuals.stretchPx * 0.3f * rtlSign
+        } else {
+            (metrics.actionWidthPx - revealPx) * 0.25f * rtlSign
+        }
+        Column(
+            Modifier
+                .align(Alignment.CenterEnd)
+                .width(itemWidthDp)
+                .fillMaxHeight()
+                .zIndex(1f)
+                .graphicsLayer {
+                    alpha = visuals.snoozeAlpha * dismissAlpha
+                    scaleX = snoozeScale
+                    scaleY = snoozeScale
+                    translationX = snoozeSlidePx
+                }
+                .clickable(enabled = open, role = Role.Button, onClick = snooze)
+                .padding(vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Box(
+                Modifier.size(circleSize).clip(CircleShape).background(Palette.Surface),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Outlined.Schedule, null, Modifier.size(18.dp), tint = accent.soft)
+            }
+            Spacer(Modifier.size(3.dp))
+            Box(Modifier.heightIn(min = labelHeightDp), contentAlignment = Alignment.Center) {
+                Text(
+                    stringResource(R.string.inbox_snooze),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        // Primary Settle action stretches into an accent pill past the action buttons.
+        val settleScale = 0.78f + 0.22f * visuals.settleEntry
+        val settleAlpha = visuals.settleEntry * dismissAlpha
+        val labelCenterX = if (visuals.stretchPx > 0f) {
+            (settleStartPx + settleEndPx) / 2f - itemWidthPx / 2f
+        } else {
+            revealPx * 0.25f - itemWidthPx / 2f
+        }
+        Box(
+            Modifier
+                .align(Alignment.CenterStart)
+                .width(itemWidthDp)
+                .fillMaxHeight()
+                .zIndex(2f)
+                .semantics { contentDescription = settleLabel }
+                .clickable(enabled = open, role = Role.Button, onClick = settle),
+        )
+        Box(
+            Modifier
+                .align(Alignment.CenterStart)
+                .zIndex(2f)
+                .offset { IntOffset(settleStartPx.roundToInt(), settleVerticalOffsetPx.roundToInt()) }
+                .size(width = pillWidthDp, height = circleSize)
+                .graphicsLayer {
+                    alpha = settleAlpha
+                    scaleX = settleScale
+                    scaleY = settleScale
+                }
+                .clip(CircleShape)
+                .background(accent.color),
+        )
+        Box(
+            Modifier
+                .align(Alignment.CenterStart)
+                .zIndex(3f)
+                .offset { IntOffset(iconX.roundToInt(), settleVerticalOffsetPx.roundToInt()) }
+                .size(circleSize)
+                .graphicsLayer {
+                    alpha = settleAlpha
+                    scaleX = settleScale * iconScale
+                    scaleY = settleScale * iconScale
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = accent.on)
+        }
+        if (visuals.settleLabelFade > 0.01f) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .zIndex(2f)
+                    .offset { IntOffset(labelCenterX.roundToInt(), labelOffsetYPx.roundToInt()) }
+                    .width(itemWidthDp)
+                    .heightIn(min = labelHeightDp)
+                    .clearAndSetSemantics {}
+                    .graphicsLayer {
+                        alpha = settleAlpha * visuals.settleLabelFade
+                        scaleX = settleScale
+                        scaleY = settleScale
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    settleLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 

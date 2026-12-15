@@ -3,6 +3,9 @@ package nl.bartvandermeeren.dudan.desktop
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -86,10 +89,10 @@ class DesktopJourneyTest {
             // Setup
             field("Server URL").performTextReplacement(mock!!)
             field("API key").performTextInput("dev-key-dudan-0000000000")
-            field("Your name").performTextInput("Bart")
+            field("Your name").performTextInput("Alex")
             shot("journey-01-setup")
             onNodeWithText("Connect").performClick()
-            waitForText("Hello, Bart")
+            waitForText(", Alex")
             waitForText("Autumn school break")
             shot("journey-02-empty-chat")
             assertTrue("the key is stored encrypted", File(profile, "settings.json").readText().let { "dev-key-dudan" !in it && "127.0.0.1" in it })
@@ -98,6 +101,7 @@ class DesktopJourneyTest {
             composer().performTextInput("What should I focus on this quarter?")
             onNodeWithContentDescription("Send").performClick()
             waitForText("three priorities", timeout = 20_000)
+            waitUntil(timeoutMillis = 20_000) { !vm.conversation.value.isBusy }
             shot("journey-03-answer")
 
             // An approval before a dangerous command
@@ -109,8 +113,10 @@ class DesktopJourneyTest {
             waitForText("freed 2.1 GB", timeout = 20_000)
             shot("journey-05-approved")
 
-            // The model picker, closed again the way Esc does
-            modelButton().performClick()
+            // The model picker via the + add sheet, closed again the way Esc does
+            onNodeWithContentDescription("Add").performClick()
+            waitForText("Model")
+            onNodeWithText("Model").performClick()
             waitForText("Chats")
             shot("journey-06-model-picker")
             runOnIdle { overlay.dismissTop() }
@@ -122,15 +128,14 @@ class DesktopJourneyTest {
             waitForText("Shall I put it in your calendar?", substring = true, timeout = 15_000)
             shot("journey-07-older-chat")
 
-            // Settings: the accent sticks
+            // Settings: Appearance opens on wide windows; accent sticks
             onNodeWithContentDescription("Settings").performClick()
             waitForText("Appearance")
             onNodeWithContentDescription("Teal").performScrollTo().performClick()
             waitUntil(timeoutMillis = 5_000) { vm.settings.value.accent == "Teal" }
-            waitForText("you're doing")
             shot("journey-08-settings")
             assertEquals("Teal", DesktopSettings(profile).current().accent)
-            onNodeWithContentDescription("Back").performScrollTo().performClick()
+            onNodeWithContentDescription("Back").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Chat }
             shot("journey-09-teal-chat")
             waitForText("Shall I put it in your calendar?")
@@ -150,7 +155,7 @@ class DesktopJourneyTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         try {
             val store = DesktopSettings(profile)
-            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Bart", "") }
+            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Alex", "") }
             val vm = MainViewModel(store, scope)
             setContent { DudanRoot(vm, OverlayHost(), ChatHostActions(onPickImages = {}, onScreenshot = {}), shortcutTaken = false) }
             waitUntil(timeoutMillis = 10_000) { vm.sessions.value.loadedOnce }
@@ -160,6 +165,11 @@ class DesktopJourneyTest {
             waitForText("Energy contracts", timeout = 20_000)
             waitForText("Supplier A is the cheapest", timeout = 20_000)
             shot("journey-12-rich-reply")
+            // A long block opens at its follow-ups. Scroll back to read the table and chart.
+            val transcript = onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("Which one is greenest?")))
+            transcript.performScrollToIndex(0)
+            shot("windows-comparison")
+            transcript.performScrollToIndex(2)
             // A follow-up in the block sends its text as the next question.
             scrollListTo(hasText("Which one is greenest?"))
             onNodeWithText("Which one is greenest?").performClick()
@@ -191,7 +201,7 @@ class DesktopJourneyTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         try {
             val store = DesktopSettings(profile)
-            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Bart", "") }
+            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Alex", "") }
             val vm = MainViewModel(store, scope)
             val (client, capability, live) = kotlinx.coroutines.runBlocking {
                 val client = vm.api.desktopClient()
@@ -233,7 +243,7 @@ class DesktopJourneyTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         try {
             val store = DesktopSettings(profile)
-            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Bart", "") }
+            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Alex", "") }
             val vm = MainViewModel(store, scope)
             val chat = kotlinx.coroutines.runBlocking { vm.api.listSessions(null) }.firstOrNull { it.displayTitle == "Office space in Amsterdam" }
             assumeTrue("Start the mock with MOCK_DESKTOP=1 for the Agent screen", chat != null)
@@ -267,7 +277,7 @@ class DesktopJourneyTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         try {
             val store = DesktopSettings(profile)
-            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Bart", "") }
+            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Alex", "") }
             val vm = MainViewModel(store, scope)
             // newQuestion, not open: open grabs the real screen, which a test has no business sending.
             val quick = QuickAsk(vm, scope).apply { newQuestion() }
@@ -296,7 +306,7 @@ class DesktopJourneyTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         try {
             val store = DesktopSettings(profile)
-            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Bart", "") }
+            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Alex", "") }
             val vm = MainViewModel(store, scope)
             val overlay = OverlayHost()
             setContent {
@@ -323,21 +333,27 @@ class DesktopJourneyTest {
             shot("journey-15-chat-list")
             assertTrue(vm.chatGroups.value.snoozed.any { it.session.displayTitle == "Autumn school break" })
 
-            // Search narrows every group.
+            // Unified search narrows conversations across groups.
+            onNodeWithContentDescription("Search chats").performClick()
+            waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Search }
             chatSearch().performTextInput("office")
-            waitUntil(timeoutMillis = 5_000) { vm.chatGroups.value.open.all { it.session.displayTitle.contains("Office", ignoreCase = true) } }
+            waitForText("Office space in Amsterdam")
             shot("journey-16-chat-search")
-            chatSearch().performKeyInput { pressKey(Key.Escape) }
-            waitUntil(timeoutMillis = 5_000) { vm.searchQuery.value.isEmpty() }
+            onNodeWithContentDescription("Back").performClick()
+            waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Chat }
 
-            // Settings: read aloud, then a new shortcut for New chat, and one that's refused.
+            // Settings: Read aloud, Keyboard shortcuts, and Text size (Appearance).
             onNodeWithContentDescription("Settings").performClick()
             waitForText("Read aloud")
-            // Off the avatar, whose label would show over the picture.
+            onNodeWithText("Read aloud").performClick()
+            waitForText("Read new replies aloud")
             onNodeWithText("Dutch and other languages").performScrollTo()
             onNodeWithText("Read new replies aloud").performMouseInput { moveTo(center) }
             waitUntil(timeoutMillis = 5_000) { onAllNodes(isRoot()).fetchSemanticsNodes().size == 1 }
             shot("journey-17-read-aloud")
+
+            onNodeWithText("Keyboard shortcuts").performClick()
+            waitForText("Reset all")
             onNodeWithContentDescription("New chat: Ctrl+N").performScrollTo().performClick()
             waitUntil(timeoutMillis = 5_000) { vm.recording == ShortcutAction.NewChat }
             onNodeWithContentDescription("New chat: Press keys").performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.C) } }
@@ -349,13 +365,15 @@ class DesktopJourneyTest {
             assertEquals(null, vm.recording)
             assertEquals(KeyCombo(ShortcutKey.T, ctrl = true), DesktopSettings(profile).prefs.value.shortcut(ShortcutAction.NewChat))
 
-            // Bigger text from Settings, then back in the chat from the keyboard.
+            // Bigger text from Appearance, then back in the chat from the keyboard.
+            onNodeWithText("Appearance").performClick()
+            waitForText("Text size")
             onNodeWithContentDescription("Bigger text").performScrollTo().performClick()
             onNodeWithContentDescription("Bigger text").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.prefs.value.textScale == 1.2f }
             onNodeWithText("Text size").performScrollTo()
             shot("journey-19-text-size")
-            onNodeWithContentDescription("Back").performScrollTo().performClick()
+            onNodeWithContentDescription("Back").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Chat }
             scrollListTo(hasText("Office space in Amsterdam"))
             onNodeWithText("Office space in Amsterdam").performClick()
@@ -368,7 +386,7 @@ class DesktopJourneyTest {
             waitUntil(timeoutMillis = 5_000) { vm.prefs.value.textScale == 1f }
             // The new shortcut starts a chat; the old one types on.
             composer().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.T) } }
-            waitForText("Hello, Bart")
+            waitForText(", Alex")
         } finally {
             scope.cancel()
             profile.deleteRecursively()
@@ -385,7 +403,7 @@ class DesktopJourneyTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         try {
             val store = DesktopSettings(profile)
-            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Bart", "") }
+            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Alex", "") }
             val vm = MainViewModel(store, scope)
             val chat = kotlinx.coroutines.runBlocking { vm.api.listSessions(null) }.firstOrNull { it.jobId != null }
             assumeTrue("Start the mock with MOCK_CLARK_JOBS=1 for a returned file", chat != null)

@@ -113,6 +113,7 @@ class SettingsRepository(private val context: Context) {
         val speakReplies = booleanPreferencesKey("speak_replies")
         val showAllChannels = booleanPreferencesKey("show_all_channels")
         val reduceTransparency = booleanPreferencesKey("reduce_transparency")
+        val themeMode = stringPreferencesKey("theme_mode")
         val accent = stringPreferencesKey("accent")
         val sky = stringPreferencesKey("sky")
         val speechLanguage = stringPreferencesKey("speech_language")
@@ -125,7 +126,9 @@ class SettingsRepository(private val context: Context) {
         val legacySupertonicVoice = stringPreferencesKey("supertonic_voice")
         val sttEngine = stringPreferencesKey("stt_engine")
         val speechPauseMs = intPreferencesKey("speech_pause_ms")
+        val privateNotifications = booleanPreferencesKey("private_notifications")
         val phoneControl = booleanPreferencesKey("phone_control")
+        val phonePort = intPreferencesKey("phone_port")
         val phoneToken = stringPreferencesKey("phone_token_enc")
         val richReplies = booleanPreferencesKey("rich_replies")
     }
@@ -175,7 +178,8 @@ class SettingsRepository(private val context: Context) {
             speakReplies = this[Keys.speakReplies] ?: true,
             showAllChannels = this[Keys.showAllChannels] ?: false,
             reduceTransparency = this[Keys.reduceTransparency] ?: false,
-            accent = this[Keys.accent] ?: "Moon",
+            accent = this[Keys.accent] ?: "Blue",
+            themeMode = this[Keys.themeMode] ?: "dark",
             sky = this[Keys.sky] ?: "Dusk",
             speechLanguage = this[Keys.speechLanguage].orEmpty(),
             model = readModel(Keys.chatsModel, null),
@@ -183,6 +187,7 @@ class SettingsRepository(private val context: Context) {
             voices = readVoices(),
             sttEngine = this[Keys.sttEngine]?.let { runCatching { SttEngine.valueOf(it) }.getOrNull() } ?: SttEngine.Orukeet,
             speechPauseMs = this[Keys.speechPauseMs]?.coerceIn(Endpointer.END_SILENCE_RANGE_MS) ?: Endpointer.DEFAULT_END_SILENCE_MS,
+            privateNotifications = this[Keys.privateNotifications] ?: true,
             phoneControl = this[Keys.phoneControl] ?: false,
             phoneToken = this[Keys.phoneToken]?.let(SecretBox::decrypt).orEmpty(),
             richReplies = this[Keys.richReplies] ?: true,
@@ -229,6 +234,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun setSpeakReplies(value: Boolean) = context.dataStore.edit { it[Keys.speakReplies] = value }
     suspend fun setShowAllChannels(value: Boolean) = context.dataStore.edit { it[Keys.showAllChannels] = value }
     suspend fun setReduceTransparency(value: Boolean) = context.dataStore.edit { it[Keys.reduceTransparency] = value }
+    suspend fun setThemeMode(mode: String) = context.dataStore.edit { it[Keys.themeMode] = mode }
     suspend fun setAccent(name: String) = context.dataStore.edit { it[Keys.accent] = name }
     suspend fun setSky(name: String) = context.dataStore.edit { it[Keys.sky] = name }
     suspend fun setSpeechLanguage(value: String) = context.dataStore.edit { it[Keys.speechLanguage] = value.trim() }
@@ -252,9 +258,19 @@ class SettingsRepository(private val context: Context) {
         if (url.isEmpty()) it.remove(upload) else it[upload] = HermesApi.normalizeBaseUrl(url)
     }
 
+    suspend fun setPrivateNotifications(value: Boolean) = context.dataStore.edit { it[Keys.privateNotifications] = value }
+
     suspend fun setPhoneControl(enabled: Boolean) = context.dataStore.edit {
         it[Keys.phoneControl] = enabled
+        if (!enabled) it.remove(Keys.phonePort)
         if (enabled && it[Keys.phoneToken]?.let(SecretBox::decrypt).isNullOrBlank()) it[Keys.phoneToken] = SecretBox.encrypt(newToken())
+    }
+
+    /** Keep the host URL stable across service restarts. An explicit off/on retries the default. */
+    suspend fun phonePort(): Int? = context.dataStore.data.first()[Keys.phonePort]
+
+    suspend fun rememberPhonePort(port: Int) = context.dataStore.edit {
+        if (it[Keys.phoneControl] == true) it[Keys.phonePort] = port
     }
 
     /** Replaces the token; Hermes can't reach the phone until it has the new one. */

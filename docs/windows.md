@@ -6,8 +6,11 @@ dudan for Windows brings the same Hermes chats to a PC. It talks to Hermes the w
 
 ## What it does
 
-- The chat list sits beside the chat and works like T3 Code's sidebar. Search, sort (last activity, date started or title) and New chat are at the top. Open chats come first, and three groups fold along the bottom: Working holds chats with a turn or background work running in this app, Snoozed holds chats put away until a time, and Settled holds chats you're done with. A settled chat comes back when something new arrives in it, and a snoozed one comes back unread when its time is up. Chats with something new since you last looked are unread: a dot and a heavier title. Each row shows how long ago the chat moved ("5m", "4h", "3d") and its first question.
-- A chat's menu, from a right click on its row or from the chat's ⋯, pins, marks read or unread, snoozes (an hour, 3 hours, tomorrow or next week, at 9:00), settles or reopens, renames and deletes. Snoozed, settled and read state stay on this PC, in `chats.json` beside the settings; pins and titles live on Hermes, so the phone shows those.
+- Today shows a place to start a chat. Open the sidebar for active, snoozed and settled chats. Running chats stay visible. A new message brings a settled chat back. Snoozed chats return when their time is up.
+- Right-click a chat to settle, reopen or snooze it. [Sync chat status](placement-sync.md) with Android through a paired relay. Read state stays on this PC.
+- Select text in a message to cite it in a reply. Copy a thread link to refer to another chat, then use Back to return to the draft. Queue a follow-up while a reply is still streaming.
+- Search across chats, skills and settings. Open Activity for ongoing work, Library for attachments and Scheduled tasks for the schedules your server shares.
+- Attach files from the picker, clipboard or a drop. Edit a draft image before sending and open photos or videos in the viewer.
 - Replies stream in with the agent's steps, and approval requests show Hermes' choices, the same cards as on the phone.
 - Rich replies: tables, charts, steps, tabs, forms and follow-ups are drawn as on the phone, from the same [OpenUI](reference.md#rich-replies) blocks. Buttons, follow-ups and form submits send the next message, and links open in Windows' own apps. Settings > Replies turns them off.
 - With a Clark server that has an [Agent screen](agent-screen.md), the chat shows the task's desktop as a card, live. Open shows it in a window of its own, beside the chat. Take control pauses the agent: click on the screen and your keyboard, mouse and wheel work on the agent's desktop, and a field takes longer text to paste. Return control hands it back. The card stops polling while dudan sits in the tray. An open Agent screen window keeps watching, also with the main window in the tray, until it's minimized: then it lets go of control, as a phone does when the viewer leaves the screen.
@@ -33,12 +36,11 @@ Settings live in `%APPDATA%\dudan\settings.json`. The API key in it is encrypted
 
 When another app already holds the quick question's keys, Settings > Keyboard shortcuts says so; pick other keys there, or ask from the tray icon's menu. Backspace while recording removes a shortcut. The voices go to `%LOCALAPPDATA%\dudan-voices`, outside the installed app and the roaming profile.
 
-## Not on Windows yet
+## Voice and screen controls
 
-- Voice input: no dictation, Live mode or wake word. Replies are read aloud, see above.
-- Sending files other than pictures, and previews of pictures the agent returns.
-- The Search, Skills and Scheduled tasks screens.
-- Phone control has no counterpart: turns from the PC never mention phone tools.
+Dudan Live uses the local keyboard, mouse and screen. Enable it in Settings when you want to control this PC. Agent screen controls a remote desktop. Phone control stays on Android.
+
+A local voice app can send a one-shot question and image through the [Windows voice inbox](../desktop/src/main/kotlin/nl/bartvandermeeren/dudan/desktop/VoiceInbox.kt). The sender encrypts the packet for the current Windows user with DPAPI. The default protocol label is `dudan-voice/ask-dudan/v1`. To match an existing sender, put its label in a UTF-8 `protocol.txt` file in `%LOCALAPPDATA%\dudan-voice` or the test profile's `voice-inbox` directory. Only use senders you trust with your agent. Accepted questions start a separate chat.
 
 ## Build
 

@@ -44,6 +44,7 @@ import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.data.ReasoningEffort
 import nl.bartvandermeeren.dudan.data.SkillInfo
 import nl.bartvandermeeren.dudan.device.PhoneControl
+import nl.bartvandermeeren.dudan.ui.chat.DraftQuote
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -90,6 +91,20 @@ class ChatEngineTest {
         server.shutdown()
     }
 
+    @Test fun delayedTitlesOnlyReplaceMatchingUntitledChats() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"titles_pending":true,"data":[
+          {"id":"a","preview":"first"}, {"id":"b","preview":"other","title":"Mine"}, {"id":"c","preview":"old"}
+        ]}"""))
+        server.enqueue(MockResponse().setBody("""{"data":[
+          {"id":"c","preview":"changed","title":"Wrong"}, {"id":"a","preview":"first","title":"A short name"},
+          {"id":"b","preview":"other","title":"Wrong"}
+        ]}"""))
+        engine.refreshSessions()
+        val updated = withTimeout(8_000) { engine.sessions.first { it.items.firstOrNull()?.title == "A short name" } }
+        assertEquals(listOf("A short name", "Mine", null), updated.items.map { it.title })
+        assertEquals(2, server.requestCount)
+    }
+
     /** Scripts Hermes. The handler sees transcript requests first; other session calls get empty defaults. */
     private fun script(handler: (RecordedRequest) -> MockResponse) {
         server.dispatcher = object : Dispatcher() {
@@ -133,6 +148,9 @@ class ChatEngineTest {
     @Test
     fun completionWaitsForSteerAndAMissingReceiptReplaysOnlyTheOriginalInput() = runBlocking {
         val finish = CountDownLatch(1)
+        val steerText = DraftQuote("original", "first\nsecond").withReply("check", "Comment", "Reply")
+        val queuedText = DraftQuote("original", "later").withReply("explain", "Comment", "Reply")
+        val steers = CopyOnWriteArrayList<String>()
         val admission = AtomicInteger()
         val keys = CopyOnWriteArrayList<String>()
         val inputs = CopyOnWriteArrayList<String>()
@@ -148,6 +166,7 @@ class ChatEngineTest {
                 }
                 "/v1/runs/r1/steer" -> {
                     keys += req.getHeader("Idempotency-Key")!!
+                    steers += json(req).getValue("input").jsonPrimitive.content
                     finish.countDown()
                     if (keys.size == 1) MockResponse().setResponseCode(503).setBodyDelay(200, TimeUnit.MILLISECONDS).setBody("{}")
                     else MockResponse().setBody("""{"accepted":true,"run_id":"r1","input_id":"input","replayed":true}""")
@@ -161,12 +180,13 @@ class ChatEngineTest {
         val flow = withContext(dispatcher) { engine.conversation(id) }
         withTimeout(8000) { flow.first { it.activeRunId == "r1" } }
         withContext(dispatcher) {
-            assertTrue(engine.queueFollowUp(id, "steer"))
-            assertTrue(engine.queueFollowUp(id, "later"))
+            assertTrue(engine.queueFollowUp(id, steerText))
+            assertTrue(engine.queueFollowUp(id, queuedText))
             engine.steerFollowUp(id, flow.value.followUps.items.first().id)
         }
         withTimeout(8000) { flow.first { it.messages.last().text == "second" && !it.isBusy } }
-        assertEquals(listOf("question", "later"), inputs)
+        assertEquals(listOf("question", queuedText), inputs)
+        assertEquals(listOf(steerText, steerText), steers)
         assertEquals(2, keys.size)
         assertEquals(keys.first(), keys.last())
         assertTrue(flow.value.followUps.isEmpty)
@@ -407,6 +427,11 @@ class ChatEngineTest {
         settings = settings.copy(richReplies = false)
         sendAndSettle("\$todoist-task-operator zet brood op de lijst")
         sendAndSettle("Zet eieren op de lijst")
+        val cited = DraftQuote("original", "Use \$todoist-task-operator", comment = "Example")
+            .withReply("What does this mean?", "Comment", "Reply")
+        sendAndSettle(cited)
+        assertEquals(cited, runs[4]["input"]!!.jsonPrimitive.content)
+        assertEquals(base(rich = false), runs[4]["instructions"]!!.jsonPrimitive.content)
 
         assertEquals("\$todoist-task-operator zet melk op de lijst", runs[0]["input"]!!.jsonPrimitive.content)
         assertEquals(base() + "\n\n" + todoistHint, runs[0]["instructions"]!!.jsonPrimitive.content)

@@ -71,6 +71,16 @@ object ImageCodec {
             ?.also { synchronized(thumbnailCache) { thumbnailCache[key] = it } }
     }
 
+    /** Decodes a data:image or http(s) URL as a Skia Image for full-screen viewing/editing. */
+    fun decodeSkiaImage(source: String, maxDimension: Int = 2048): Image? =
+        runCatching { scaled(Image.makeFromEncoded(bytesOf(source)), maxDimension) }.getOrNull()
+
+    fun decodeSkiaImage(bytes: ByteArray, maxDimension: Int = 2048): Image? =
+        runCatching { scaled(Image.makeFromEncoded(bytes), maxDimension) }.getOrNull()
+
+    fun decodeSkiaImage(file: File, maxDimension: Int = 2048): Image? =
+        runCatching { scaled(Image.makeFromEncoded(file.readBytes()), maxDimension) }.getOrNull()
+
     /**
      * Only pictures carried in the source itself or on the web. Sources also come from replies, such as an
      * OpenUI image, so a file path or share never counts as one: reading it would let a reply look at this
@@ -129,6 +139,50 @@ object ImageCodec {
 
     /** JPEG-encodes encoded image [bytes] for upload, capped at 1600 px so a turn stays well under Hermes' 10 MB limit. */
     fun prepare(bytes: ByteArray): PreparedImage = prepare(Image.makeFromEncoded(bytes))
+
+    /**
+     * Fast path for already-encoded JPEGs: validates SOI, EOI, and SOF
+     * dimensions within [MAX_UPLOAD_DIMENSION] without Skia decode/re-encode, falling back to [prepare] otherwise.
+     */
+    fun prepareFast(bytes: ByteArray, rawBase64: String? = null): PreparedImage {
+        val dims = jpegDimensions(bytes)
+        if (dims != null && bytes.size <= 2 * 1024 * 1024) {
+            val encoded = rawBase64?.takeIf { it.isNotBlank() && it.all { ch -> ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '+' || ch == '/' || ch == '=' } }
+                ?: Base64.getEncoder().encodeToString(bytes)
+            return PreparedImage(bytes, "data:image/jpeg;base64,$encoded")
+        }
+        return prepare(bytes)
+    }
+
+    /** Returns `(width, height)` for a plain baseline/progressive JPEG within [MAX_UPLOAD_DIMENSION] and without EXIF rotation. */
+    internal fun jpegDimensions(bytes: ByteArray): Pair<Int, Int>? {
+        if (bytes.size < 4 || (bytes[0].toInt() and 0xFF) != 0xFF || (bytes[1].toInt() and 0xFF) != 0xD8) return null
+        var end = bytes.size
+        while (end >= 2 && bytes[end - 1].toInt() == 0) end--
+        if (end < 4 || (bytes[end - 2].toInt() and 0xFF) != 0xFF || (bytes[end - 1].toInt() and 0xFF) != 0xD9) return null
+        var i = 2
+        while (i + 1 < end) {
+            if ((bytes[i].toInt() and 0xFF) != 0xFF) return null
+            while (i < end && (bytes[i].toInt() and 0xFF) == 0xFF) i++
+            if (i >= end) return null
+            val marker = bytes[i++].toInt() and 0xFF
+            if (marker == 0xD9 || marker == 0xDA) return null // EOI or SOS before SOF
+            if (marker == 0x01 || marker in 0xD0..0xD7) continue // standalone markers
+            if (i + 1 >= end) return null
+            val len = ((bytes[i].toInt() and 0xFF) shl 8) or (bytes[i + 1].toInt() and 0xFF)
+            if (len < 2 || i + len > end) return null
+            if (marker == 0xE1) return null // EXIF may carry orientation; let Skia normalize it.
+            val isSof = marker in 0xC0..0xCF && marker !in setOf(0xC4, 0xC8, 0xCC)
+            if (isSof) {
+                if (len < 7) return null
+                val height = ((bytes[i + 3].toInt() and 0xFF) shl 8) or (bytes[i + 4].toInt() and 0xFF)
+                val width = ((bytes[i + 5].toInt() and 0xFF) shl 8) or (bytes[i + 6].toInt() and 0xFF)
+                return if (width in 1..MAX_UPLOAD_DIMENSION && height in 1..MAX_UPLOAD_DIMENSION) width to height else null
+            }
+            i += len
+        }
+        return null
+    }
 
     fun prepare(image: Image): PreparedImage {
         val jpeg = scaled(image, MAX_UPLOAD_DIMENSION).encodeToData(EncodedImageFormat.JPEG, 85)?.bytes

@@ -11,7 +11,15 @@ import android.content.pm.PackageManager
 import android.os.PersistableBundle
 import android.provider.Settings
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalFocusManager
+import nl.bartvandermeeren.dudan.ui.Horizon
+import nl.bartvandermeeren.dudan.ui.theme.LocalDark
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.text.style.TextAlign
+import nl.bartvandermeeren.dudan.ui.extras.BrowseSearch
+import nl.bartvandermeeren.dudan.ui.extras.PreferencePage
+import nl.bartvandermeeren.dudan.ui.extras.ScreenFrame
+import nl.bartvandermeeren.dudan.ui.extras.SettingsDirectory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
@@ -29,11 +37,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -43,13 +49,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -61,6 +67,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -73,12 +80,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -100,6 +107,8 @@ import java.util.Locale
 import kotlin.math.roundToInt
 import nl.bartvandermeeren.dudan.BuildConfig
 import nl.bartvandermeeren.dudan.R
+import nl.bartvandermeeren.dudan.ui.LocalChatPanel
+import nl.bartvandermeeren.dudan.data.PrivateNotifications
 import nl.bartvandermeeren.dudan.appContainer
 import nl.bartvandermeeren.dudan.assist.ListenActivity
 import nl.bartvandermeeren.dudan.chat.userMessage
@@ -113,6 +122,7 @@ import nl.bartvandermeeren.dudan.data.UploadClient
 import nl.bartvandermeeren.dudan.data.VoiceEngine
 import nl.bartvandermeeren.dudan.device.PhoneControl
 import nl.bartvandermeeren.dudan.device.Tailnet
+import nl.bartvandermeeren.dudan.device.setup
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.chat.ModelPickerSheet
 import nl.bartvandermeeren.dudan.ui.chat.modelModeLabel
@@ -123,10 +133,8 @@ import nl.bartvandermeeren.dudan.ui.components.Segmented
 import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
 import nl.bartvandermeeren.dudan.ui.components.GlassSheet
 import nl.bartvandermeeren.dudan.ui.components.SheetChoice
-import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.components.Toggle
 import nl.bartvandermeeren.dudan.ui.components.glass
-import nl.bartvandermeeren.dudan.ui.components.outlined
 import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.LocalHarness
@@ -152,7 +160,8 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, setupMode: Boolean,
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var harness by rememberSaveable { mutableStateOf(settings.harness) }
-    var url by rememberSaveable { mutableStateOf(settings.connectionFor(settings.harness).url) }
+    // Restore the URL and credential as a pair when the form is recreated.
+    var url by remember { mutableStateOf(settings.connectionFor(harness).url) }
     // Not rememberSaveable: the decrypted key must not end up in the saved-state Bundle.
     var key by remember { mutableStateOf(settings.connectionFor(harness).key) }
     var name by rememberSaveable { mutableStateOf(settings.userName) }
@@ -161,7 +170,16 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, setupMode: Boolean,
     var showKey by remember { mutableStateOf(false) }
     var test by remember { mutableStateOf<TestState>(TestState.Idle) }
 
-    if (onBack != null) BackHandler(onBack = onBack)
+    var page by rememberSaveable(setupMode) {
+        mutableStateOf(if (setupMode) PreferencePage.Connection else vm.browseTargets.preference)
+    }
+    LaunchedEffect(Unit) {
+        if (!setupMode) vm.browseTargets.preference?.let { page = it }
+        vm.browseTargets.preference = null
+    }
+    var query by rememberSaveable { mutableStateOf("") }
+    val directoryScroll = rememberScrollState()
+    val focus = LocalFocusManager.current
 
     var attempt by remember { mutableStateOf(0) }
     fun editedConnection() {
@@ -192,141 +210,156 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, setupMode: Boolean,
         }
     }
 
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        Column(
-            Modifier
-                .widthIn(max = 720.dp)
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(64.dp)) {
-                if (onBack != null) {
-                    PlainIconButton(
-                        Icons.AutoMirrored.Rounded.ArrowBack,
-                        stringResource(R.string.action_back),
-                        onClick = onBack,
-                        modifier = Modifier.outlined(CircleShape),
-                        size = 44.dp,
-                        iconSize = 24.dp,
-                    )
-                    Spacer(Modifier.size(14.dp))
-                } else {
-                    Spacer(Modifier.size(4.dp))
-                }
-                Text(
-                    if (setupMode) stringResource(R.string.setup_title, harness.name) else stringResource(R.string.settings),
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = Palette.TextPrimary,
-                )
+    val wide = !setupMode && LocalChatPanel.current != null
+    val selected = page ?: PreferencePage.Appearance.takeIf { wide }
+    fun pick(target: PreferencePage) {
+        focus.clearFocus()
+        showKey = false
+        page = target
+    }
+    val title = when {
+        setupMode -> stringResource(R.string.setup_title, harness.name)
+        selected == null -> stringResource(R.string.settings)
+        else -> stringResource(selected.title)
+    }
+    val directory: @Composable () -> Unit = {
+        Column(Modifier.fillMaxSize()) {
+            BrowseSearch(query, stringResource(R.string.refresh_settings_search)) { query = it }
+            Column(Modifier.verticalScroll(directoryScroll).padding(bottom = 24.dp)) {
+                SettingsDirectory(query, settings, selected, ::pick)
+                Text("Dudan " + BuildConfig.VERSION_NAME, modifier = Modifier.padding(24.dp),
+                    style = MaterialTheme.typography.bodySmall, color = Palette.TextTertiary)
             }
-            if (setupMode) {
-                Row(
-                    Modifier.padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    DudanMark(size = 40.dp, halo = true)
-                    Text(stringResource(R.string.setup_intro, harness.name), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
-                }
-            }
-
-            Section(stringResource(R.string.section_connection)) {
-                Text(stringResource(R.string.harness), style = MaterialTheme.typography.labelMedium, color = Palette.TextSecondary)
-                Segmented(Harness.entries.map { it to it.name }, harness, { selected ->
-                    if (selected != harness) {
-                        val profile = settings.connectionFor(selected)
-                        url = profile.url
-                        key = profile.key
-                        assistant = profile.assistant
-                        harness = selected
-                        editedConnection()
-                    }
-                })
-                Field(url, { url = it; editedConnection() }, stringResource(R.string.server_url), placeholder = harness.exampleUrl, keyboard = KeyboardType.Uri)
-                if (isInsecureRemote(url)) Notice(stringResource(R.string.insecure_url_warning), Palette.SparkAmber)
-                Field(
-                    key, { key = it; editedConnection() }, stringResource(R.string.api_key),
-                    keyboard = KeyboardType.Password,
-                    visual = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailing = {
-                        IconButton(onClick = { showKey = !showKey }) {
-                            Icon(if (showKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, null, tint = Palette.TextSecondary)
+        }
+    }
+    ScreenFrame(title, sidebar = directory, onBack = if (setupMode || selected == null || wide) onBack else ({
+        focus.clearFocus()
+        showKey = false
+        if (vm.browseTargets.returnToResults) onBack?.invoke() else page = null
+        Unit
+    })) {
+        Box(Modifier.fillMaxSize()) {
+            if (selected == null) directory()
+            if (selected != null) androidx.compose.runtime.key(selected) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                    Column(
+                        Modifier.widthIn(max = 720.dp).fillMaxSize().verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        if (setupMode) {
+                            Row(
+                                Modifier.padding(horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                DudanMark(size = 40.dp, halo = true)
+                                Text(stringResource(R.string.setup_intro, harness.name), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+                            }
                         }
-                    },
-                )
-                Field(name, { name = it }, stringResource(R.string.your_name))
-                Field(assistant, { assistant = it }, stringResource(R.string.assistant_name))
 
-                val canConnect = url.isNotBlank() && key.isNotBlank()
-                CtaButton(
-                    stringResource(if (setupMode) R.string.connect else R.string.save_and_test),
-                    onClick = ::connect,
-                    enabled = canConnect && test != TestState.Testing,
-                    modifier = Modifier.padding(top = 4.dp),
-                    busy = if (test == TestState.Testing) {
-                        { CircularProgressIndicator(strokeWidth = 2.dp, color = Color.White, modifier = Modifier.size(16.dp)) }
-                    } else {
-                        null
-                    },
-                )
-                when (val t = test) {
-                    is TestState.Ok -> Notice(stringResource(R.string.connection_ok, t.model ?: harness.name), Palette.Success, ok = true)
-                    is TestState.Failed -> Notice(stringResource(R.string.connection_failed, t.message), Palette.Danger, error = true)
-                    else -> Unit
-                }
-            }
+                        if (selected == PreferencePage.Connection) Section {
+                            Text(stringResource(R.string.harness), style = MaterialTheme.typography.labelMedium, color = Palette.TextSecondary)
+                            Segmented(Harness.entries.map { it to it.name }, harness, { selected ->
+                                if (selected != harness) {
+                                    val profile = settings.connectionFor(selected)
+                                    url = profile.url
+                                    key = profile.key
+                                    assistant = profile.assistant
+                                    harness = selected
+                                    editedConnection()
+                                }
+                            })
+                            Field(url, { url = it; editedConnection() }, stringResource(R.string.server_url), placeholder = harness.exampleUrl, keyboard = KeyboardType.Uri)
+                            if (isInsecureRemote(url)) Notice(stringResource(R.string.insecure_url_warning), Palette.SparkAmber)
+                            Field(
+                                key, { key = it; editedConnection() }, stringResource(R.string.api_key),
+                                keyboard = KeyboardType.Password,
+                                visual = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailing = {
+                                    IconButton(onClick = { showKey = !showKey }) {
+                                        Icon(if (showKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            stringResource(if (showKey) R.string.refresh_hide_key else R.string.refresh_show_key), tint = Palette.TextSecondary)
+                                    }
+                                },
+                            )
+                            Field(name, { name = it }, stringResource(R.string.your_name))
+                            Field(assistant, { assistant = it }, stringResource(R.string.assistant_name))
 
-            if (!setupMode) {
-                Section(stringResource(R.string.section_models)) {
-                    ModelProfile.entries.forEach { profile -> ModelDefaultRow(vm, settings, profile) }
-                }
-                Section(stringResource(R.string.section_voices)) { VoicesSettings(vm, settings) }
-                Section(stringResource(R.string.section_speech_input)) {
-                    SpeechInputSettings(vm, settings, language) { language = it; scope.launch { vm.settingsRepository.setSpeechLanguage(it) } }
-                }
+                            val canConnect = url.isNotBlank() && key.isNotBlank()
+                            CtaButton(
+                                stringResource(if (setupMode) R.string.connect else R.string.save_and_test),
+                                onClick = ::connect,
+                                enabled = canConnect && test != TestState.Testing,
+                                modifier = Modifier.padding(top = 4.dp),
+                                busy = if (test == TestState.Testing) {
+                                    { CircularProgressIndicator(strokeWidth = 2.dp, color = Color.White, modifier = Modifier.size(16.dp)) }
+                                } else {
+                                    null
+                                },
+                            )
+                            when (val t = test) {
+                                is TestState.Ok -> Notice(stringResource(R.string.connection_ok, t.model ?: harness.name), Palette.Success, ok = true)
+                                is TestState.Failed -> Notice(stringResource(R.string.connection_failed, t.message), Palette.Danger, error = true)
+                                else -> Unit
+                            }
+                        }
 
-                Section(stringResource(R.string.section_assistant)) {
-                    DefaultAssistantStatus()
-                    Toggle(stringResource(R.string.listen_on_invoke), stringResource(R.string.listen_on_invoke_detail), settings.listenOnInvoke) {
-                        scope.launch { vm.settingsRepository.setListenOnInvoke(it) }
-                    }
-                    WakeWordSettings(vm, settings)
-                    ListenEntrySetting()
-                    Toggle(stringResource(R.string.speak_replies), stringResource(R.string.speak_replies_detail), settings.speakReplies) {
-                        scope.launch { vm.settingsRepository.setSpeakReplies(it) }
-                    }
-                }
+                        if (!setupMode) {
+                            if (selected == PreferencePage.Models) Section {
+                                ModelProfile.entries.forEach { profile -> ModelDefaultRow(vm, settings, profile) }
+                            }
+                            if (selected == PreferencePage.Voices) Section { VoicesSettings(vm, settings) }
+                            if (selected == PreferencePage.Speech) Section {
+                                SpeechInputSettings(vm, settings, language) { language = it; scope.launch { vm.settingsRepository.setSpeechLanguage(it) } }
+                            }
 
-                Section(stringResource(R.string.section_replies_files)) {
-                    androidx.compose.runtime.key(settings.harness, settings.serverUrl) { RepliesAndFilesSettings(vm, settings) }
-                }
+                            if (selected == PreferencePage.Assistant) Section {
+                                DefaultAssistantStatus()
+                                Toggle(stringResource(R.string.listen_on_invoke), stringResource(R.string.listen_on_invoke_detail), settings.listenOnInvoke) {
+                                    scope.launch { vm.settingsRepository.setListenOnInvoke(it) }
+                                }
+                                if (settings.listenOnInvoke) AssistantMicrophoneAccess()
+                                WakeWordSettings(vm, settings)
+                                ListenEntrySetting()
+                                Toggle(stringResource(R.string.speak_replies), stringResource(R.string.speak_replies_detail), settings.speakReplies) {
+                                    scope.launch { vm.settingsRepository.setSpeakReplies(it) }
+                                }
+                            }
 
-                Section(stringResource(R.string.section_phone_control)) { PhoneControlSettings(vm, settings) }
+                            if (selected == PreferencePage.Replies) Section {
+                                androidx.compose.runtime.key(settings.harness, settings.server) { RepliesAndFilesSettings(vm, settings) }
+                            }
 
-                Section(stringResource(R.string.section_appearance)) {
-                    SkyPicker(Sky.from(settings.sky)) { scope.launch { vm.settingsRepository.setSky(it.name) } }
-                    AccentPicker(Accent.from(settings.accent)) { scope.launch { vm.settingsRepository.setAccent(it.name) } }
-                    Toggle(stringResource(R.string.reduce_transparency), stringResource(R.string.reduce_transparency_detail), settings.reduceTransparency) {
-                        scope.launch { vm.settingsRepository.setReduceTransparency(it) }
-                    }
-                }
+                            if (selected == PreferencePage.Phone) Section { PhoneControlSettings(vm, settings) }
 
-                Section(stringResource(R.string.section_history)) {
-                    Toggle(stringResource(R.string.show_all_channels), stringResource(R.string.show_all_channels_detail, LocalHarness.current.name), settings.showAllChannels) {
-                        scope.launch {
-                            vm.settingsRepository.setShowAllChannels(it)
-                            vm.refreshSessions()
+                            if (selected == PreferencePage.Appearance) Section {
+                                Text(stringResource(R.string.refresh_theme), style = MaterialTheme.typography.titleMedium, color = Palette.TextPrimary)
+                                val modes = listOf("system", "light", "dark")
+                                ModePicker(modes.indexOf(settings.themeMode).coerceAtLeast(0)) { index ->
+                                    scope.launch { vm.settingsRepository.setThemeMode(modes[index]) }
+                                }
+                            }
+                            if (selected == PreferencePage.Appearance) Section {
+                                SkyPicker(Sky.from(settings.sky)) { scope.launch { vm.settingsRepository.setSky(it.name) } }
+                                AccentPicker(Accent.from(settings.accent)) { scope.launch { vm.settingsRepository.setAccent(it.name) } }
+                                Toggle(stringResource(R.string.reduce_transparency), stringResource(R.string.reduce_transparency_detail), settings.reduceTransparency) {
+                                    scope.launch { vm.settingsRepository.setReduceTransparency(it) }
+                                }
+                            }
+
+                            if (selected == PreferencePage.History) Section {
+                                Toggle(stringResource(R.string.show_all_channels), stringResource(R.string.show_all_channels_detail, LocalHarness.current.name), settings.showAllChannels) {
+                                    scope.launch {
+                                        vm.settingsRepository.setShowAllChannels(it)
+                                        vm.refreshSessions()
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(16.dp))
                         }
                     }
-                    // Inside the card: on the bare lower sky this small print measured 1.7:1.
-                    Text("dudan ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = Palette.TextTertiary)
                 }
-                Spacer(Modifier.height(16.dp))
             }
         }
     }
@@ -720,6 +753,12 @@ private fun LinkAction(text: String, onClick: () -> Unit) {
 private fun DefaultAssistantStatus() {
     val context = LocalContext.current
     val isDefault = rememberIsDefaultAssistant()
+    val roles = context.getSystemService(RoleManager::class.java)
+    var showPicker by remember { mutableStateOf(false) }
+    val requestAssistant = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        // Some devices only allow selection through the system settings picker.
+        showPicker = !isDefaultAssistant(context)
+    }
     // Plain content in the Assistant section: a card inside the section's pane stacked two tints
     // under this text and brought it down to 4.5:1.
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -736,30 +775,55 @@ private fun DefaultAssistantStatus() {
                 color = Palette.TextPrimary,
             )
         }
-        Text(stringResource(R.string.default_assistant_detail), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
-        Text(
-            stringResource(R.string.open_assistant_settings),
-            style = MaterialTheme.typography.labelLarge,
-            color = LocalAccent.current.soft,
-            modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .clickable {
-                    val intents = listOf(
-                        Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
-                        Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
-                        Intent(Settings.ACTION_SETTINGS),
-                    )
-                    for (intent in intents) {
-                        try {
-                            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                            break
-                        } catch (_: ActivityNotFoundException) {
-                            continue
-                        }
+        if (!isDefault && !showPicker && roles?.isRoleAvailable(RoleManager.ROLE_ASSISTANT) == true) {
+            // Request the role for this package, even when two installations share the same label.
+            TextButton(onClick = {
+                try {
+                    requestAssistant.launch(roles.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT))
+                } catch (_: ActivityNotFoundException) {
+                    showPicker = true
+                }
+            }) { Text(stringResource(R.string.use_this_assistant)) }
+        } else {
+            if (!isDefault) Text(stringResource(R.string.default_assistant_detail), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+            TextButton(onClick = {
+                for (action in listOf(Settings.ACTION_VOICE_INPUT_SETTINGS, Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS, Settings.ACTION_SETTINGS)) {
+                    try {
+                        context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        break
+                    } catch (_: ActivityNotFoundException) {
+                        continue
                     }
                 }
-                .padding(vertical = 6.dp),
-        )
+            }) { Text(stringResource(R.string.open_assistant_settings)) }
+        }
+    }
+}
+
+/** Show what blocks Listen right away, even if permission was revoked outside the app. */
+@Composable
+private fun AssistantMicrophoneAccess() {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    fun granted() = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    var hasMic by remember { mutableStateOf(granted()) }
+    var denied by rememberSaveable { mutableStateOf(false) }
+    val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        hasMic = allowed
+        denied = !allowed
+    }
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { hasMic = granted() }
+    }
+    if (!hasMic) {
+        Notice(stringResource(R.string.mic_permission_needed), Palette.SparkAmber)
+        TextButton(onClick = {
+            if (denied) {
+                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri()))
+            } else {
+                request.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }) { Text(stringResource(if (denied) R.string.assist_app_settings else R.string.assist_allow_mic)) }
     }
 }
 
@@ -853,51 +917,71 @@ private fun PickerLabel(label: String, value: String) {
     }
 }
 
-/**
- * A small sky per background, like a wallpaper picker, as a radio group of two rows of three. The
- * chosen one wears a ring and a check.
- */
+@Composable
+private fun ModePicker(selected: Int, onSelect: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf(R.string.refresh_system, R.string.refresh_light, R.string.refresh_dark).forEachIndexed { index, label ->
+            val chosen = index == selected
+            Column(Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
+                .selectable(selected = chosen, role = Role.RadioButton) { onSelect(index) },
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.fillMaxWidth().height(78.dp)
+                    .border(if (chosen) 2.dp else 1.dp, if (chosen) LocalAccent.current.soft else Palette.Outline, RoundedCornerShape(16.dp))
+                    .padding(4.dp).clip(RoundedCornerShape(12.dp))) {
+                    val variants = if (index == 0) listOf(false, true) else listOf(index == 2)
+                    variants.forEach { dark ->
+                        CompositionLocalProvider(LocalDark provides dark) {
+                            val accent = LocalAccent.current
+                            Column(Modifier.weight(1f).fillMaxSize().background(Palette.Background).padding(8.dp),
+                                verticalArrangement = Arrangement.SpaceEvenly) {
+                                Box(Modifier.align(Alignment.End).fillMaxWidth(.65f).height(14.dp)
+                                    .background(if (dark) accent.color.copy(alpha = .37f) else accent.soft.copy(alpha = .12f),
+                                        RoundedCornerShape(8.dp, 8.dp, 2.dp, 8.dp)))
+                                Box(Modifier.fillMaxWidth(.83f).height(3.dp).background(Palette.TextPrimary, CircleShape))
+                                Box(Modifier.fillMaxWidth(.54f).height(3.dp).background(Palette.TextSecondary, CircleShape))
+                                Box(Modifier.fillMaxWidth().height(14.dp).background(Palette.Composer, CircleShape).padding(2.dp)) {
+                                    Box(Modifier.align(Alignment.CenterEnd).size(10.dp).background(accent.color, CircleShape))
+                                }
+                            }
+                        }
+                    }
+                }
+                Text(stringResource(label), style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center,
+                    color = if (chosen) LocalAccent.current.soft else Palette.TextSecondary)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SkyPicker(selected: Sky, onSelect: (Sky) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         PickerLabel(stringResource(R.string.background), stringResource(selected.label))
-        FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp), maxItemsInEachRow = 3) {
+        FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp), maxItemsInEachRow = 3) {
             Sky.entries.forEach { sky ->
                 val chosen = sky == selected
-                val name = stringResource(sky.label)
-                val shape = RoundedCornerShape(16.dp)
-                Column(
-                    Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(18.dp))
-                        .selectable(selected = chosen, role = Role.RadioButton) { onSelect(sky) }
-                        .semantics(mergeDescendants = true) {},
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(60.dp)
-                            .then(if (chosen) Modifier.border(2.dp, Palette.TextPrimary, RoundedCornerShape(18.dp)) else Modifier)
-                            .padding(4.dp)
-                            .clip(shape)
-                            .background(Brush.verticalGradient(0f to sky.top, 0.45f to sky.mid, 1f to sky.horizon))
-                            .background(Brush.radialGradient(listOf(sky.glow.copy(alpha = 0.45f), Color.Transparent), center = Offset(0f, Float.POSITIVE_INFINITY)))
-                            .border(1.dp, Palette.Hairline, shape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (chosen) Icon(Icons.Rounded.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+                Column(Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
+                    .selectable(selected = chosen, role = Role.RadioButton) { onSelect(sky) },
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Box(Modifier.fillMaxWidth().height(62.dp)
+                        .then(if (chosen) Modifier.border(2.dp, LocalAccent.current.soft, RoundedCornerShape(16.dp)) else Modifier)
+                        .padding(4.dp).clip(RoundedCornerShape(12.dp))) {
+                        Horizon(Modifier.matchParentSize(), sky, preview = true)
+                        if (chosen) Icon(Icons.Rounded.Check, null, tint = Color.White,
+                            modifier = Modifier.padding(6.dp).size(20.dp).background(Color.Black.copy(alpha = .65f), CircleShape).padding(2.dp))
                     }
-                    Text(name, style = MaterialTheme.typography.bodySmall, color = if (chosen) Palette.TextPrimary else Palette.TextSecondary, maxLines = 1)
+                    Text(stringResource(sky.label), style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
+                        color = if (chosen) LocalAccent.current.soft else Palette.TextSecondary)
                 }
             }
         }
     }
 }
 
-/** Whether Hermes may act on this phone, where it can reach it, and the setup to paste on the Hermes host. */
+/** Keep the local listener state separate from the host's network connection. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PhoneControlSettings(vm: MainViewModel, settings: AppSettings) {
     val context = LocalContext.current
@@ -921,36 +1005,96 @@ private fun PhoneControlSettings(vm: MainViewModel, settings: AppSettings) {
         scope.launch { vm.settingsRepository.setPhoneControl(it) }
     }
     if (!settings.phoneControl) return
-    when (val s = state) {
-        is PhoneControl.State.Running -> address?.let {
-            Notice(stringResource(R.string.phone_control_reachable, "http://$it:${s.port}/mcp", settings.harness.name), Palette.Success, ok = true)
-        } ?: Notice(stringResource(R.string.phone_control_no_tailscale, LocalHarness.current.name), Palette.SparkAmber)
-        is PhoneControl.State.Failed -> Notice(stringResource(R.string.phone_control_failed, s.message), Palette.Danger, error = true)
-        PhoneControl.State.Off -> Notice(stringResource(R.string.phone_control_starting), Palette.TextSecondary)
+    val running = when (val s = state) {
+        is PhoneControl.State.Running -> s
+        is PhoneControl.State.Failed -> {
+            val problem = if (s.portsBusy) {
+                stringResource(R.string.phone_control_ports_busy, PhoneControl.PORT, PhoneControl.ALTERNATE_PORT)
+            } else stringResource(R.string.phone_control_failed)
+            Notice(problem, Palette.Danger, error = true)
+            TextButton(onClick = control::ensureRunning) { Text(stringResource(R.string.action_retry)) }
+            return
+        }
+        PhoneControl.State.Off -> {
+            Notice(stringResource(R.string.phone_control_starting), Palette.TextSecondary)
+            return
+        }
+    }
+    val host = address
+    if (host == null) {
+        Notice(stringResource(R.string.phone_control_no_tailscale, settings.harness.name, running.port), Palette.SparkAmber)
+    } else {
+        Notice(stringResource(R.string.phone_control_reachable, "http://$host:${running.port}/mcp"), Palette.Success, ok = true)
+    }
+    if (running.port != PhoneControl.PORT) {
+        Notice(stringResource(R.string.phone_control_alternate, settings.harness.name, running.port, PhoneControl.PORT), Palette.SparkAmber)
     }
     if (!opensFromBackground) {
         Notice(stringResource(R.string.phone_control_background, LocalHarness.current.name), Palette.SparkAmber)
-        LinkAction(stringResource(R.string.phone_control_background_allow)) {
+        TextButton(onClick = {
             val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:${context.packageName}".toUri())
             runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-        }
+        }) { Text(stringResource(R.string.phone_control_background_allow)) }
     }
     val copied = stringResource(R.string.phone_control_copied, LocalHarness.current.name)
     val renewed = stringResource(R.string.phone_control_renewed, LocalHarness.current.name)
-    Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-        LinkAction(stringResource(R.string.phone_control_copy, LocalHarness.current.name)) {
-            val clip = ClipData.newPlainText("${settings.harness} setup", control.setup(settings.harness, address, settings.phoneToken))
-            // Keeps the token out of the clipboard preview and keyboard suggestions.
-            clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
-            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
-            Toast.makeText(context, copied, Toast.LENGTH_LONG).show()
+    var confirmRenew by remember { mutableStateOf(false) }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (host != null && settings.phoneToken.isNotBlank()) {
+            TextButton(onClick = {
+                val clip = ClipData.newPlainText("${settings.harness} setup", running.setup(settings.harness, host, settings.phoneToken))
+                // Keeps the token out of the clipboard preview and keyboard suggestions.
+                clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+                context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+                Toast.makeText(context, copied, Toast.LENGTH_LONG).show()
+            }) { Text(stringResource(R.string.phone_control_copy, settings.harness.name)) }
         }
-        LinkAction(stringResource(R.string.phone_control_renew)) {
-            scope.launch {
-                vm.settingsRepository.renewPhoneToken()
-                Toast.makeText(context, renewed, Toast.LENGTH_LONG).show()
-            }
-        }
+        TextButton(onClick = { confirmRenew = true }) { Text(stringResource(R.string.phone_control_renew)) }
+    }
+    if (confirmRenew) {
+        AlertDialog(
+            onDismissRequest = { confirmRenew = false },
+            title = { Text(stringResource(R.string.phone_control_renew)) },
+            text = { Text(stringResource(R.string.phone_control_renew_confirm, settings.harness.name)) },
+            dismissButton = { TextButton(onClick = { confirmRenew = false }) { Text(stringResource(R.string.cancel)) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRenew = false
+                    scope.launch {
+                        vm.settingsRepository.renewPhoneToken()
+                        Toast.makeText(context, renewed, Toast.LENGTH_LONG).show()
+                    }
+                }) { Text(stringResource(R.string.phone_control_renew)) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun LiveNotificationStatus() {
+    val context = LocalContext.current
+    val app = context.appContainer
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val status by PrivateNotifications.status.collectAsStateWithLifecycle()
+    var allowed by remember { mutableStateOf(app.pushWakes.allowed()) }
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { allowed = app.pushWakes.allowed() }
+    }
+    val message = when {
+        !allowed -> R.string.private_blocked
+        status == PrivateNotifications.Status.Stopped -> R.string.private_stopped
+        status == PrivateNotifications.Status.Checking -> R.string.private_checking
+        status == PrivateNotifications.Status.Retrying -> R.string.private_retry
+        else -> R.string.private_connected
+    }
+    val connected = allowed && status == PrivateNotifications.Status.Listening
+    Notice(stringResource(message), if (connected) Palette.Success else Palette.SparkAmber, ok = connected)
+    if (!allowed) {
+        TextButton(onClick = {
+            context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+        }) { Text(stringResource(R.string.notification_settings)) }
+    } else if (status == PrivateNotifications.Status.Stopped) {
+        TextButton(onClick = app::syncPush) { Text(stringResource(R.string.action_retry)) }
     }
 }
 
@@ -958,40 +1102,56 @@ private fun PhoneControlSettings(vm: MainViewModel, settings: AppSettings) {
 @Composable
 private fun RepliesAndFilesSettings(vm: MainViewModel, settings: AppSettings) {
     val scope = rememberCoroutineScope()
+    if (settings.pairedRelay && nl.bartvandermeeren.dudan.data.pushProvider === nl.bartvandermeeren.dudan.data.PushTransport.None) {
+        Toggle(stringResource(R.string.private_notifications), stringResource(R.string.private_notifications_detail), settings.privateNotifications) {
+            scope.launch { vm.settingsRepository.setPrivateNotifications(it) }
+        }
+        if (settings.privateNotifications) LiveNotificationStatus()
+    }
     Toggle(stringResource(R.string.rich_replies), stringResource(R.string.rich_replies_detail), settings.richReplies) {
         scope.launch { vm.settingsRepository.setRichReplies(it) }
     }
-    var address by rememberSaveable { mutableStateOf(settings.uploadUrl) }
     var result by remember { mutableStateOf<String?>(null) }
     var failed by remember { mutableStateOf(false) }
     var checking by remember { mutableStateOf(false) }
-    Field(
-        address,
-        {
-            address = it
-            result = null
-            scope.launch { vm.settingsRepository.setUploadUrl(it) }
-        },
-        stringResource(R.string.upload_server),
-        placeholder = UploadClient.baseUrlFor(settings.serverUrl, "", settings.harness).ifBlank { null },
-        keyboard = KeyboardType.Uri,
-    )
-    if (address.isNotBlank() && isInsecureRemote(address)) {
-        Notice(stringResource(R.string.insecure_url_warning), Palette.SparkAmber)
+    if (settings.pairedRelay) {
+        Text(stringResource(R.string.upload_relay_detail), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+    } else {
+        var address by rememberSaveable { mutableStateOf(settings.uploadUrl) }
+        Field(
+            address,
+            {
+                address = it
+                result = null
+                scope.launch { vm.settingsRepository.setUploadUrl(it) }
+            },
+            stringResource(R.string.upload_server),
+            placeholder = UploadClient.baseUrlFor(settings.serverUrl, "", settings.harness).ifBlank { null },
+            keyboard = KeyboardType.Uri,
+        )
+        if (address.isNotBlank() && isInsecureRemote(address)) {
+            Notice(stringResource(R.string.insecure_url_warning), Palette.SparkAmber)
+        }
+        val detail = if (settings.harness == Harness.Booper) R.string.upload_builtin_detail else R.string.upload_server_detail
+        Text(stringResource(detail, settings.harness.name), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
     }
-    val detail = if (settings.harness == Harness.Booper) R.string.upload_builtin_detail else R.string.upload_server_detail
-    Text(stringResource(detail, settings.harness.name), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
-    result?.let { Notice(it, if (failed) Palette.Danger else Palette.Success, ok = !failed, error = failed) }
+    result?.let {
+        Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+            Notice(it, if (failed) Palette.Danger else Palette.Success, ok = !failed, error = failed)
+        }
+    }
     val ok = stringResource(R.string.upload_ok)
-    LinkAction(stringResource(if (checking) R.string.upload_checking else R.string.upload_check)) {
-        if (checking) return@LinkAction
+    androidx.compose.material3.TextButton(enabled = !checking, onClick = {
         scope.launch {
             checking = true
+            result = null
             val problem = vm.checkUploads()
             failed = problem != null
             result = problem ?: ok
             checking = false
         }
+    }) {
+        Text(stringResource(if (checking) R.string.upload_checking else R.string.upload_check), color = LocalAccent.current.soft)
     }
 }
 
@@ -1001,33 +1161,27 @@ private fun RepliesAndFilesSettings(vm: MainViewModel, settings: AppSettings) {
 private fun AccentPicker(selected: Accent, onSelect: (Accent) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         PickerLabel(stringResource(R.string.accent_color), stringResource(selected.label))
-        // Two rows of four, so the eight swatches never break unevenly on the narrow cover screen.
-        FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp), maxItemsInEachRow = 4) {
+        FlowRow(Modifier.fillMaxWidth().selectableGroup(), maxItemsInEachRow = 4) {
             Accent.entries.forEach { accent ->
                 val chosen = accent == selected
                 val name = stringResource(accent.label)
-                Box(
-                    Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .selectable(selected = chosen, role = Role.RadioButton) { onSelect(accent) }
-                        .semantics { contentDescription = name }
-                        .then(if (chosen) Modifier.border(2.dp, accent.color, CircleShape) else Modifier)
-                        .padding(5.dp)
-                        .clip(CircleShape)
-                        .background(accent.color),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (chosen) Icon(Icons.Rounded.Check, contentDescription = null, tint = accent.on, modifier = Modifier.size(20.dp))
+                Box(Modifier.weight(1f).height(54.dp).clip(CircleShape)
+                    .selectable(selected = chosen, role = Role.RadioButton) { onSelect(accent) }
+                    .semantics { contentDescription = name }, contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(46.dp)
+                        .then(if (chosen) Modifier.border(2.dp, accent.soft, CircleShape) else Modifier)
+                        .padding(5.dp).background(accent.color, CircleShape).border(1.dp, Palette.Hairline, CircleShape),
+                        contentAlignment = Alignment.Center) {
+                        if (chosen) Icon(Icons.Rounded.Check, null, tint = accent.on, modifier = Modifier.size(20.dp))
+                    }
                 }
             }
         }
     }
 }
 
-/** A glass card on the sky holding one group of settings. */
 @Composable
-private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {
+private fun Section(content: @Composable ColumnScope.() -> Unit) {
     Column(
         Modifier
             .padding(top = 4.dp)
@@ -1036,8 +1190,6 @@ private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) 
             .padding(horizontal = 18.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // The title sits inside the card, like "Team workspace" on Superhuman's document panel.
-        Text(title, style = MaterialTheme.typography.titleSmall, color = Palette.TextPrimary)
         content()
     }
 }
