@@ -1891,6 +1891,62 @@ class DudanLiveTest {
             delay(150)
             assertEquals("Killed PTT transcription must never reach planner", 1, seenPlannerAuth.size)
             assertTrue("Killed PTT transcription must execute zero clicks", helper.actions.none { it.startsWith("click:") })
+
+            // 4. Mistral STT MUST NOT fall back to OpenAI API key.
+            val mistralNoKey = LivePrefs(
+                enabled = true,
+                sttProvider = SttProvider.Mistral,
+                openAiApiKey = "sk-openai-secret-must-not-leak-to-mistral",
+                sttApiKey = "",
+            )
+            assertEquals("", mistralNoKey.effectiveSttKey)
+            val sttErr = runCatching { SpeechTranscriber(http).transcribe(wav, mistralNoKey) }
+            assertTrue("Mistral without sttApiKey must fail before sending a request", sttErr.isFailure)
+            assertTrue(sttErr.exceptionOrNull()?.message.orEmpty().contains("Mistral"))
+
+            // 5. WebSocket disconnect AFTER emitting a command MUST NOT transparently replay via SSE.
+            val sseCallsAfterPartialWs = AtomicInteger(0)
+            val wsServer = MockWebServer()
+            wsServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.getHeader("Upgrade")?.equals("websocket", ignoreCase = true) == true) {
+                        return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                            override fun onMessage(webSocket: WebSocket, text: String) {
+                                webSocket.send("""{"type":"response.output_text.delta","delta":"click 320 180 \"Search\"\n"}""")
+                                // Close mid-turn after flushing the first command frame, before response.completed!
+                                webSocket.close(1001, "mid-turn disconnect")
+                            }
+                        })
+                    }
+                    sseCallsAfterPartialWs.incrementAndGet()
+                    return MockResponse()
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody("data: {\"type\":\"response.output_text.delta\",\"delta\":\"click 320 180 \\\"Duplicate\\\"\\n\"}\n\ndata: [DONE]\n\n")
+                }
+            }
+            try {
+                wsServer.start(InetAddress.getByName("127.0.0.1"), 0)
+                val wsBase = wsServer.url("/v1").toString().trimEnd('/')
+                val wsPlanner = StreamingPlanner(http = http, preferWebSocket = true)
+                val wsPrefs = LivePrefs(
+                    enabled = true,
+                    openAiApiKey = "sk-ws-test",
+                    plannerBaseUrl = wsBase,
+                )
+                val emittedBeforeDrop = CopyOnWriteArrayList<PlannerEvent>()
+                val partialResult = runCatching {
+                    wsPlanner.streamPlan(req, wsPrefs).collect { emittedBeforeDrop.add(it) }
+                }
+                wsPlanner.close()
+                assertTrue("Mid-turn WS drop after emitting a command must fail", partialResult.isFailure)
+                assertTrue(
+                    "First command must have been emitted before drop",
+                    emittedBeforeDrop.any { it is PlannerEvent.Command },
+                )
+                assertEquals("Must NOT fall back to SSE after emitting a command", 0, sseCallsAfterPartialWs.get())
+            } finally {
+                wsServer.shutdown()
+            }
         } finally {
             scope.cancel()
             server.shutdown()

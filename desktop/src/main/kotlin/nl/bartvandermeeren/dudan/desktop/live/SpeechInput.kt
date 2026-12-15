@@ -377,7 +377,12 @@ class SpeechTranscriber(http: OkHttpClient) {
     suspend fun transcribe(wavBytes: ByteArray, prefs: LivePrefs): TranscriptResult = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
         val key = prefs.effectiveSttKey.trim()
-        require(key.isNotBlank()) { "Add your OpenAI (or Mistral) API key in Dudan Live settings for voice commands." }
+        require(key.isNotBlank()) {
+            when (prefs.sttProvider) {
+                SttProvider.Mistral -> "Add your Mistral API key in Dudan Live settings for voice commands."
+                SttProvider.OpenAi -> "Add your OpenAI API key in Dudan Live settings for voice commands."
+            }
+        }
 
         val (url, models) = when (prefs.sttProvider) {
             SttProvider.Mistral -> "https://api.mistral.ai/v1/audio/transcriptions" to listOf("voxtral-mini-latest")

@@ -106,13 +106,19 @@ class StreamingPlanner(
             base.endsWith("/chat/completions", ignoreCase = true)
 
         if (preferWebSocket && !useChatCompletions) {
+            var emittedCommand = false
             val wsResult = runCatching {
-                streamViaWebSocket(base, bearer, request, prefs, started) { emit(it) }
+                streamViaWebSocket(base, bearer, request, prefs, started) { ev ->
+                    if (ev is PlannerEvent.Command) emittedCommand = true
+                    emit(ev)
+                }
             }
             if (wsResult.isSuccess) return@flow
-            // If WebSocket upgrade is rejected by a custom proxy/SSE-only server, fall back seamlessly to SSE.
+            // Only fall back to SSE when the WebSocket failed before emitting any command.
+            // Once a command has been emitted, LiveSessionController executes it immediately,
+            // so replaying the original screenshot over SSE would duplicate actions.
             val err = wsResult.exceptionOrNull()
-            if (err !is WebSocketFallbackException) throw err!!
+            if (err !is WebSocketFallbackException || emittedCommand) throw err!!
         }
 
         streamViaSse(base, bearer, useChatCompletions, request, prefs, started) { emit(it) }
@@ -157,7 +163,14 @@ class StreamingPlanner(
 
             while (currentCoroutineContext().isActive) {
                 val frame = withTimeout(30_000L) { turnChannel.receiveCatching() }.getOrNull()
-                    ?: throw WebSocketFallbackException("WebSocket closed mid-turn")
+                    ?: if (commandCount == 0) {
+                        sock.close()
+                        activeSocket = null
+                        activeWsKey = null
+                        throw WebSocketFallbackException("WebSocket closed before emitting any commands")
+                    } else {
+                        throw java.io.IOException("WebSocket closed after emitting $commandCount command(s)")
+                    }
                 val obj = runCatching { json.parseToJsonElement(frame).jsonObject }.getOrNull() ?: continue
                 val type = obj["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
 
@@ -225,6 +238,11 @@ class StreamingPlanner(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 holder.onMessage(text)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+                holder.markClosed()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {

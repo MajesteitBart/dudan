@@ -573,8 +573,9 @@ pub fn type_text(text: &str, guard: &InputGuard) -> Result<(), String> {
         }
         match ch {
             '\n' => {
-                batch.push(key_input(0x0D, 0, Default::default()));
-                batch.push(key_input(0x0D, 0, KEYEVENTF_KEYUP));
+                // Insert a soft line break (Shift+Enter) rather than bare Return so typing
+                // multiline text into chat composers never submits unconfirmed messages.
+                batch.extend_from_slice(&line_break_inputs());
                 shown.push(' ');
             }
             '\r' => {}
@@ -613,6 +614,15 @@ pub fn type_text(text: &str, guard: &InputGuard) -> Result<(), String> {
         guard.set_typing_progress(format_typing_tail(&shown, 42), false);
     }
     Ok(())
+}
+
+fn line_break_inputs() -> [INPUT; 4] {
+    [
+        key_input(0x10, 0, Default::default()), // VK_SHIFT down
+        key_input(0x0D, 0, Default::default()), // VK_RETURN down
+        key_input(0x0D, 0, KEYEVENTF_KEYUP),    // VK_RETURN up
+        key_input(0x10, 0, KEYEVENTF_KEYUP),    // VK_SHIFT up
+    ]
 }
 
 fn format_typing_tail(raw: &str, max_chars: usize) -> String {
@@ -1023,5 +1033,20 @@ mod tests {
         // Advancing cancel to gen 3 blocks gen 2 actions immediately.
         assert_eq!(guard.cancel_for_generation(Some(3)), 3);
         assert!(guard.check_action_allowed(Some(2)).is_err());
+    }
+
+    #[test]
+    fn multiline_type_newline_uses_shift_enter_not_bare_return() {
+        let seq = line_break_inputs();
+        unsafe {
+            assert_eq!(seq[0].Anonymous.ki.wVk.0, 0x10); // VK_SHIFT down
+            assert_eq!(seq[0].Anonymous.ki.dwFlags.0, 0);
+            assert_eq!(seq[1].Anonymous.ki.wVk.0, 0x0D); // VK_RETURN down
+            assert_eq!(seq[1].Anonymous.ki.dwFlags.0, 0);
+            assert_eq!(seq[2].Anonymous.ki.wVk.0, 0x0D); // VK_RETURN up
+            assert_eq!(seq[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(seq[3].Anonymous.ki.wVk.0, 0x10); // VK_SHIFT up
+            assert_eq!(seq[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        }
     }
 }

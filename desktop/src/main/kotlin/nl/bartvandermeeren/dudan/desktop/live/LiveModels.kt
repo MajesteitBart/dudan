@@ -75,7 +75,7 @@ data class LivePrefs(
     val hasPlannerKey: Boolean get() = hasPlannerCredentials
     val effectiveSttKey: String get() = when (sttProvider) {
         SttProvider.OpenAi -> openAiApiKey
-        SttProvider.Mistral -> sttApiKey.ifBlank { openAiApiKey }
+        SttProvider.Mistral -> sttApiKey
     }
     val effectiveDecisionKey: String get() = when (decisionProvider) {
         DecisionProvider.OpenAiDecisions -> openAiApiKey

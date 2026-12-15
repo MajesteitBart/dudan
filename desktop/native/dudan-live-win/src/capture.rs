@@ -15,6 +15,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
@@ -191,9 +194,17 @@ impl DxgiMonitor {
                         let d = dupl.GetDesc();
                         let w = d.ModeDesc.Width.max(1);
                         let h = d.ModeDesc.Height.max(1);
-                        // If a rotated display reports unrotated mode dims that disagree with
-                        // physical desktop dims, return None so capture falls back to upright GDI.
-                        if w != mon.width as u32 || h != mon.height as u32 {
+                        // DXGI duplication returns unrotated surfaces. For any non-identity
+                        // display rotation (90, 180, or 270 deg) or dimension mismatch, return
+                        // None so capture falls back cleanly to upright GDI.
+                        if !is_dxgi_surface_upright(
+                            desc.Rotation,
+                            d.Rotation,
+                            w,
+                            h,
+                            mon.width,
+                            mon.height,
+                        ) {
                             return None;
                         }
                         let tex_desc = D3D11_TEXTURE2D_DESC {
@@ -725,9 +736,85 @@ impl CaptureService {
     }
 }
 
+fn is_dxgi_surface_upright(
+    out_rotation: DXGI_MODE_ROTATION,
+    dupl_rotation: DXGI_MODE_ROTATION,
+    mode_w: u32,
+    mode_h: u32,
+    mon_w: i32,
+    mon_h: i32,
+) -> bool {
+    let upright_rot = |rot: DXGI_MODE_ROTATION| {
+        rot == DXGI_MODE_ROTATION_IDENTITY || rot == DXGI_MODE_ROTATION_UNSPECIFIED
+    };
+    upright_rot(out_rotation)
+        && upright_rot(dupl_rotation)
+        && mon_w > 0
+        && mon_h > 0
+        && mode_w == mon_w as u32
+        && mode_h == mon_h as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
+    };
+
+    #[test]
+    fn dxgi_rejects_rotated_displays_including_180_degree_same_dimensions() {
+        assert!(is_dxgi_surface_upright(
+            DXGI_MODE_ROTATION_IDENTITY,
+            DXGI_MODE_ROTATION_IDENTITY,
+            2560,
+            1440,
+            2560,
+            1440
+        ));
+        assert!(is_dxgi_surface_upright(
+            DXGI_MODE_ROTATION_UNSPECIFIED,
+            DXGI_MODE_ROTATION_IDENTITY,
+            2560,
+            1440,
+            2560,
+            1440
+        ));
+        // 180-degree rotated display keeps identical width/height but produces upside-down DXGI frames.
+        assert!(!is_dxgi_surface_upright(
+            DXGI_MODE_ROTATION_ROTATE180,
+            DXGI_MODE_ROTATION_IDENTITY,
+            2560,
+            1440,
+            2560,
+            1440
+        ));
+        assert!(!is_dxgi_surface_upright(
+            DXGI_MODE_ROTATION_IDENTITY,
+            DXGI_MODE_ROTATION_ROTATE180,
+            2560,
+            1440,
+            2560,
+            1440
+        ));
+        // 90 and 270 degree rotations must also fall back to GDI.
+        assert!(!is_dxgi_surface_upright(
+            DXGI_MODE_ROTATION_ROTATE90,
+            DXGI_MODE_ROTATION_ROTATE90,
+            2560,
+            1440,
+            1440,
+            2560
+        ));
+        assert!(!is_dxgi_surface_upright(
+            DXGI_MODE_ROTATION_ROTATE270,
+            DXGI_MODE_ROTATION_IDENTITY,
+            1440,
+            2560,
+            1440,
+            2560
+        ));
+    }
 
     #[test]
     fn downscales_and_encodes_synthetic_bgra() {

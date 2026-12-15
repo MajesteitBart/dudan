@@ -1,5 +1,6 @@
 import java.net.URI
 import java.security.MessageDigest
+import org.gradle.internal.os.OperatingSystem
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -54,10 +55,26 @@ val sharedResources by tasks.registering(Sync::class) {
 }
 
 // The Android app's Google Sans files and Dudan Live's native Windows helper binary, on the classpath.
-val liveHelperBinary = layout.projectDirectory.file("native/dudan-live-win/target/release/dudan-live-helper.exe")
+val liveHelperDir = layout.projectDirectory.dir("native/dudan-live-win")
+val liveHelperBinary = liveHelperDir.file("target/release/dudan-live-helper.exe")
+val buildLiveHelper by tasks.registering(Exec::class) {
+    workingDir = liveHelperDir.asFile
+    inputs.file(liveHelperDir.file("Cargo.toml"))
+    inputs.file(liveHelperDir.file("Cargo.lock"))
+    inputs.dir(liveHelperDir.dir("src"))
+    outputs.file(liveHelperBinary)
+    onlyIf { OperatingSystem.current().isWindows }
+    commandLine("cargo", "build", "--release")
+    doLast {
+        check(liveHelperBinary.asFile.isFile) {
+            "Expected native helper at ${liveHelperBinary.asFile} after cargo build --release"
+        }
+    }
+}
 tasks.processResources {
     from(rootProject.file("app/src/main/res/font")) { into("fonts") }
-    if (liveHelperBinary.asFile.isFile) {
+    if (OperatingSystem.current().isWindows) {
+        dependsOn(buildLiveHelper)
         from(liveHelperBinary) { into("native") }
     }
 }
