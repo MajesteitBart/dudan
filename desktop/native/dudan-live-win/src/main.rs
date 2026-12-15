@@ -4,9 +4,10 @@ mod input;
 mod overlay;
 mod protocol;
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use serde_json::json;
@@ -24,72 +25,162 @@ use crate::input::{
 use crate::overlay::{OverlayHandle, OverlaySpec, OverlayTheme};
 use crate::protocol::{Command, Envelope, Response};
 
-const STDOUT_CHANNEL_CAPACITY: usize = 256;
+const RPC_QUEUE_CAPACITY: usize = 256;
+const CONTROL_EVENT_CAPACITY: usize = 256;
 
-enum OutboundMsg {
-    Line(serde_json::Value),
-    Shutdown,
+fn is_protected_control_event(val: &serde_json::Value) -> bool {
+    matches!(
+        val.get("event").and_then(|v| v.as_str()),
+        Some("hotkey_up" | "hotkey_cancel" | "kill_esc_twice")
+    )
 }
 
-fn send_json_line(tx: &mpsc::SyncSender<OutboundMsg>, value: serde_json::Value) {
-    let _ = tx.send(OutboundMsg::Line(value));
+struct WriterState {
+    rpcs: VecDeque<serde_json::Value>,
+    control_events: VecDeque<serde_json::Value>,
+    latest_frame: Option<serde_json::Value>,
+    shutdown: bool,
+    closed: bool,
+}
+
+struct WriterQueue {
+    lock: Mutex<WriterState>,
+    data_cv: Condvar,
+    space_cv: Condvar,
+    rpc_capacity: usize,
+    control_capacity: usize,
+}
+
+impl WriterQueue {
+    fn new(rpc_capacity: usize, control_capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            lock: Mutex::new(WriterState {
+                rpcs: VecDeque::new(),
+                control_events: VecDeque::new(),
+                latest_frame: None,
+                shutdown: false,
+                closed: false,
+            }),
+            data_cv: Condvar::new(),
+            space_cv: Condvar::new(),
+            rpc_capacity: rpc_capacity.max(1),
+            control_capacity: control_capacity.max(1),
+        })
+    }
+
+    fn send_rpc(&self, value: serde_json::Value) {
+        let mut st = self.lock.lock().unwrap();
+        while st.rpcs.len() >= self.rpc_capacity && !st.closed && !st.shutdown {
+            st = self.space_cv.wait(st).unwrap();
+        }
+        if st.closed || st.shutdown {
+            return;
+        }
+        st.rpcs.push_back(value);
+        self.data_cv.notify_one();
+    }
+
+    /// Strictly non-blocking enqueue for Win32 hook events. Never waits on I/O, never competes
+    /// with streamed frames or RPC responses, and preserves terminal hotkey events (`hotkey_up`,
+    /// `hotkey_cancel`) when saturated so push-to-talk never gets stuck recording.
+    fn push_control_event(&self, value: serde_json::Value) {
+        let mut st = self.lock.lock().unwrap();
+        if st.closed || st.shutdown {
+            return;
+        }
+        if st.control_events.len() >= self.control_capacity {
+            if let Some(evict_idx) = st
+                .control_events
+                .iter()
+                .position(|v| !is_protected_control_event(v))
+            {
+                st.control_events.remove(evict_idx);
+            } else {
+                st.control_events.pop_front();
+            }
+        }
+        st.control_events.push_back(value);
+        self.data_cv.notify_one();
+    }
+
+    /// Coalesces streamed `frame_changed` events to the newest frame only so frames never fill
+    /// memory or evict keyboard/mouse control events.
+    fn push_frame_event(&self, value: serde_json::Value) {
+        let mut st = self.lock.lock().unwrap();
+        if st.closed || st.shutdown {
+            return;
+        }
+        st.latest_frame = Some(value);
+        self.data_cv.notify_one();
+    }
 }
 
 struct StdoutWriter {
-    tx: Option<mpsc::SyncSender<OutboundMsg>>,
+    queue: Arc<WriterQueue>,
     join: Option<thread::JoinHandle<()>>,
 }
 
 impl StdoutWriter {
     fn spawn_stdout() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<OutboundMsg>(STDOUT_CHANNEL_CAPACITY);
+        let queue = WriterQueue::new(RPC_QUEUE_CAPACITY, CONTROL_EVENT_CAPACITY);
+        let q = Arc::clone(&queue);
         let join = thread::Builder::new()
             .name("dudan-live-stdout".to_string())
             .spawn(move || {
                 let stdout = io::stdout();
-                run_stdout_writer(rx, stdout.lock());
+                run_stdout_writer(q, stdout.lock());
             })
             .expect("spawn stdout writer");
         Self {
-            tx: Some(tx),
+            queue,
             join: Some(join),
         }
     }
 
     #[cfg(test)]
-    fn spawn_with_writer<W: Write + Send + 'static>(out: W, capacity: usize) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<OutboundMsg>(capacity);
+    fn spawn_with_writer<W: Write + Send + 'static>(
+        out: W,
+        rpc_capacity: usize,
+        control_capacity: usize,
+    ) -> Self {
+        let queue = WriterQueue::new(rpc_capacity, control_capacity);
+        let q = Arc::clone(&queue);
         let join = thread::Builder::new()
             .name("dudan-live-stdout-test".to_string())
-            .spawn(move || run_stdout_writer(rx, out))
+            .spawn(move || run_stdout_writer(q, out))
             .expect("spawn test stdout writer");
         Self {
-            tx: Some(tx),
+            queue,
             join: Some(join),
         }
     }
 
-    fn sender(&self) -> mpsc::SyncSender<OutboundMsg> {
-        self.tx.as_ref().expect("stdout writer active").clone()
+    fn rpc_queue(&self) -> Arc<WriterQueue> {
+        Arc::clone(&self.queue)
     }
 
     fn send(&self, value: serde_json::Value) {
-        if let Some(tx) = self.tx.as_ref() {
-            send_json_line(tx, value);
-        }
+        self.queue.send_rpc(value);
     }
 
-    /// Returns a strictly non-blocking emitter safe for Windows WH_KEYBOARD_LL / WH_MOUSE_LL hooks.
-    fn non_blocking_emitter(&self) -> EventEmitter {
-        let tx = self.sender();
-        Arc::new(move |val: serde_json::Value| {
-            let _ = tx.try_send(OutboundMsg::Line(val));
-        })
+    /// Strictly non-blocking emitter for Windows WH_KEYBOARD_LL / WH_MOUSE_LL hooks.
+    fn hook_emitter(&self) -> EventEmitter {
+        let q = Arc::clone(&self.queue);
+        Arc::new(move |val: serde_json::Value| q.push_control_event(val))
+    }
+
+    /// Coalesced latest-frame emitter for optional `start_stream` frame notifications.
+    fn frame_emitter(&self) -> EventEmitter {
+        let q = Arc::clone(&self.queue);
+        Arc::new(move |val: serde_json::Value| q.push_frame_event(val))
     }
 
     fn shutdown(mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(OutboundMsg::Shutdown);
+        {
+            let mut st = self.queue.lock.lock().unwrap();
+            st.shutdown = true;
+            self.queue.data_cv.notify_all();
+            self.queue.space_cv.notify_all();
         }
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -97,19 +188,47 @@ impl StdoutWriter {
     }
 }
 
-fn run_stdout_writer<W: Write>(rx: mpsc::Receiver<OutboundMsg>, out: W) {
+fn run_stdout_writer<W: Write>(queue: Arc<WriterQueue>, out: W) {
     let mut buf = BufWriter::new(out);
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            OutboundMsg::Line(value) => {
-                if serde_json::to_writer(&mut buf, &value).is_err()
-                    || buf.write_all(b"\n").is_err()
-                    || buf.flush().is_err()
-                {
-                    break;
+    loop {
+        let next = {
+            let mut st = queue.lock.lock().unwrap();
+            loop {
+                if let Some(val) = st.control_events.pop_front() {
+                    break Some(val);
                 }
+                if let Some(val) = st.rpcs.pop_front() {
+                    queue.space_cv.notify_all();
+                    break Some(val);
+                }
+                if st.shutdown {
+                    st.latest_frame = None;
+                    st.closed = true;
+                    queue.space_cv.notify_all();
+                    break None;
+                }
+                if let Some(val) = st.latest_frame.take() {
+                    break Some(val);
+                }
+                st = queue.data_cv.wait(st).unwrap();
             }
-            OutboundMsg::Shutdown => break,
+        };
+
+        let Some(value) = next else {
+            break;
+        };
+
+        if serde_json::to_writer(&mut buf, &value).is_err()
+            || buf.write_all(b"\n").is_err()
+            || buf.flush().is_err()
+        {
+            let mut st = queue.lock.lock().unwrap();
+            st.closed = true;
+            st.rpcs.clear();
+            st.control_events.clear();
+            st.latest_frame = None;
+            queue.space_cv.notify_all();
+            break;
         }
     }
 }
@@ -120,11 +239,12 @@ fn main() {
     }
 
     let stdout = StdoutWriter::spawn_stdout();
-    let emit: EventEmitter = stdout.non_blocking_emitter();
+    let hook_emit: EventEmitter = stdout.hook_emitter();
+    let frame_emit: EventEmitter = stdout.frame_emitter();
 
     let guard = Arc::new(InputGuard::new());
     let capture = CaptureService::new();
-    let hooks = HookHandle::start(Arc::clone(&guard), Arc::clone(&emit), "rctrl");
+    let hooks = HookHandle::start(Arc::clone(&guard), hook_emit, "rctrl");
     let overlay = OverlayHandle::start(Arc::clone(&guard));
     let mut theme = OverlayTheme::default();
 
@@ -133,7 +253,7 @@ fn main() {
     let (input_tx, input_rx) = mpsc::channel::<(Option<u64>, Option<u64>, Command)>();
     let input_worker = {
         let guard = Arc::clone(&guard);
-        let out_tx = stdout.sender();
+        let out_queue = stdout.rpc_queue();
         let nudger = overlay.nudger();
         thread::Builder::new()
             .name("dudan-live-input".to_string())
@@ -255,7 +375,7 @@ fn main() {
                         },
                         _ => Response::err(id, "unsupported worker command"),
                     };
-                    send_json_line(&out_tx, json!(response));
+                    out_queue.send_rpc(json!(response));
                 }
             })
             .expect("spawn input worker")
@@ -358,7 +478,7 @@ fn main() {
                 interval_ms,
                 ring_seconds,
             } => {
-                capture.start_stream(max_width, quality, interval_ms, ring_seconds, Arc::clone(&emit));
+                capture.start_stream(max_width, quality, interval_ms, ring_seconds, Arc::clone(&frame_emit));
                 Response::ok(id, json!({ "streaming": true }))
             }
             Command::StopStream => {
@@ -461,7 +581,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     struct BlockingWriter {
@@ -505,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn non_blocking_emitter_never_blocks_when_writer_is_stalled_and_drains_cleanly() {
+    fn non_blocking_emitter_preserves_terminal_hotkey_events_when_stalled_and_isolated_from_frames() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let entered = Arc::new((Mutex::new(false), Condvar::new()));
         let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -516,11 +635,13 @@ mod tests {
                 buf: Arc::clone(&buf),
             },
             2,
+            2,
         );
-        let emit = writer.non_blocking_emitter();
+        let hook_emit = writer.hook_emitter();
+        let frame_emit = writer.frame_emitter();
 
-        // First event enters the stalled writer thread and blocks inside `write`.
-        emit(json!({ "event": "first" }));
+        // `hotkey_down` enters the stalled writer thread and blocks inside `write`.
+        hook_emit(json!({ "event": "hotkey_down", "ts_ms": 1 }));
         {
             let (lock, cv) = &*entered;
             let mut flag = lock.lock().unwrap();
@@ -531,36 +652,53 @@ mod tests {
             }
         }
 
-        // Fill the bounded queue and overflow it; hook emitter MUST return immediately.
+        // Saturate both the frame slot and the bounded control queue, emit `hotkey_cancel`,
+        // then emit more non-terminal events afterwards: hook emitter MUST return immediately
+        // and MUST preserve `hotkey_cancel` across overflow.
         let started = Instant::now();
         for idx in 0..32 {
-            emit(json!({ "event": "burst", "i": idx }));
+            frame_emit(json!({ "event": "frame_changed", "frame_id": idx }));
+        }
+        for idx in 0..16 {
+            hook_emit(json!({ "event": "user_takeover", "seq": idx }));
+        }
+        hook_emit(json!({ "event": "hotkey_cancel", "reason": "chord", "ts_ms": 2 }));
+        for idx in 16..32 {
+            hook_emit(json!({ "event": "user_takeover", "seq": idx }));
         }
         assert!(
             started.elapsed() < Duration::from_millis(50),
             "hook event emitter must never block on stalled stdout"
         );
 
-        // Unblock the writer and shut down cleanly even though `emit` is still alive (like static CTX).
+        // Unblock the writer and shut down cleanly even though `hook_emit` is still alive (like static CTX).
         {
             let (lock, cv) = &*gate;
             *lock.lock().unwrap() = true;
             cv.notify_all();
         }
         writer.shutdown();
-        drop(emit);
+        drop(hook_emit);
+        drop(frame_emit);
 
         let output = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-        let lines: Vec<&str> = output.lines().collect();
-        assert_eq!(lines.len(), 3, "expected 1 in-flight + 2 buffered events");
-        assert!(lines[0].contains("\"first\""));
-        assert!(lines[1].contains("\"i\":0"));
-        assert!(lines[2].contains("\"i\":1"));
+        let lines: Vec<serde_json::Value> = output
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["event"], "hotkey_down");
+        let cancel_idx = lines
+            .iter()
+            .position(|v| v["event"] == "hotkey_cancel")
+            .expect("terminal hotkey_cancel must be delivered after queue saturation");
+        assert!(cancel_idx >= 1, "hotkey_cancel must arrive after hotkey_down");
+        assert_eq!(lines.last().unwrap()["event"], "user_takeover");
+        assert_eq!(lines.last().unwrap()["seq"], 31);
     }
 
     #[test]
     fn writer_exits_cleanly_on_broken_pipe() {
-        let writer = StdoutWriter::spawn_with_writer(FailingWriter, 4);
+        let writer = StdoutWriter::spawn_with_writer(FailingWriter, 4, 4);
         writer.send(json!({ "ok": true }));
         writer.shutdown();
     }
