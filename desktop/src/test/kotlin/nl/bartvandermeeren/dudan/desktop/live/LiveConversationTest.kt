@@ -6,6 +6,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LiveConversationTest {
+    @Test fun directAddressCannotLeakToDesktopWhenPunctuationChanges() {
+        val ctx = ConversationContext("", false, false, listOf("job" to "Investigate the deployment"))
+        val two = "Clark, investigate that deployment; meanwhile, open the second pull request."
+        assertEquals(setOf("Ignore", "Both"), conversationChoices(two, ctx).keys)
+        assertEquals("open the second pull request.", splitAssignment(two)?.second)
+        val follow = "Clark kwam het door de migratie van gisteren?"
+        assertEquals(setOf("Ignore", "Assign", "FollowUp", "FollowUp0"), conversationChoices(follow, ctx).keys)
+        assertEquals(setOf("Ignore"), conversationChoices(follow, ctx.copy(partial = true)).keys)
+        val draft = conversationChoices("Type Clark reviewed the proposal", ctx)
+        assertTrue("Start" in draft)
+        assertFalse("Assign" in draft || "FollowUp0" in draft)
+    }
+
     @Test fun noCaptureWithoutConsentAndTakeoverFencesDelayedDecisions() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val helper = FakeLiveHelper().apply { start() }

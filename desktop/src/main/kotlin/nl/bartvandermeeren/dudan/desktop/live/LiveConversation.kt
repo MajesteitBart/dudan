@@ -28,7 +28,6 @@ private val focusPrefix = Regex(
 private val continuation = Regex("""(?i)^[,.\s]*(?:and(?: then)?|en(?: dan)?|daarna|then)\s+""")
 private val approvalResponse = Regex("""(?i)(?:approve|bevestig)[,\s]+(\d(?:\s*\d){3})[.!]?""")
 private val shareResponse = Regex("""(?i)(?:share screen|deel scherm)[,\s]+(\d(?:\s*\d){3})[.!]?""")
-private val addressed = Regex("""(?i)^(?:(?:hey|hi|hé|hoi|hallo)[,\s]+)?clark\b""")
 
 /** Serialized on the desktop UI scope. The socket callback only posts events.
  * Decisions may overlap desktop work and one another. Only accepted steering supersedes work. */
@@ -257,7 +256,7 @@ internal class LiveConversation(
             return
         }
         // Throttle probes, but never block the recognizer or the running operator.
-        if (!acting() || turn.probe?.isActive == true || text.length < 6 ||
+        if (addressed.containsMatchIn(text) || !acting() || turn.probe?.isActive == true || text.length < 6 ||
             (text.length - turn.tested.length < 12 && clause.isBlank()) || turn.tested == text) return
         turn.tested = text
         turn.probe = launchRoute {

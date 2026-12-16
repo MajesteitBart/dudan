@@ -34,6 +34,29 @@ data class ConversationContext(
     val assignments: List<Pair<String, String>> = emptyList(),
 )
 
+internal val addressed = Regex("""(?i)^(?:(?:hey|hi|hé|hoi|hallo)[,\s]+)?clark\b""")
+
+// A Clark request must never become a local instruction in its entirety, even when
+// transcription drops the comma after the name. Keep an explicit opt-out for asides.
+internal fun conversationChoices(text: String, ctx: ConversationContext): Map<String, String> = buildMap {
+    val toClark = addressed.containsMatchIn(text)
+    val split = toClark && splitAssignment(text) != null
+    for (intent in ConversationIntent.entries) {
+        val allowed = when {
+            intent == ConversationIntent.Ignore -> true
+            ctx.partial -> !toClark && intent in listOf(ConversationIntent.Cancel, ConversationIntent.Correct)
+            split -> intent == ConversationIntent.Both
+            toClark -> intent == ConversationIntent.Assign || intent == ConversationIntent.FollowUp
+            intent == ConversationIntent.Decline -> ctx.pending
+            else -> intent !in listOf(ConversationIntent.Assign, ConversationIntent.FollowUp, ConversationIntent.Both)
+        }
+        if (allowed) put(intent.name, intent.description)
+    }
+    if (toClark && !split && !ctx.partial) ctx.assignments.forEachIndexed { index, (_, title) ->
+        put("FollowUp$index", "Clark question or refinement about this assignment only: " + title.take(110))
+    }
+}
+
 /** Unlike hotkey routing, a missing or malformed decision has no local execution fallback. */
 internal class ConversationDecisions(http: OkHttpClient) {
     private val client = http.newBuilder().retryOnConnectionFailure(false).followRedirects(false)
@@ -41,17 +64,7 @@ internal class ConversationDecisions(http: OkHttpClient) {
 
     suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput = withContext(Dispatchers.IO) {
         val ctx = requireNotNull(input.conversation)
-        val choices = buildMap {
-            for (intent in ConversationIntent.entries) {
-                if (ctx.partial && intent !in listOf(ConversationIntent.Ignore, ConversationIntent.Cancel, ConversationIntent.Correct)) continue
-                if (intent == ConversationIntent.Decline && !ctx.pending) continue
-                if (intent == ConversationIntent.Both && splitAssignment(input.utterance) == null) continue
-                put(intent.name, intent.description)
-            }
-            if (!ctx.partial) ctx.assignments.forEachIndexed { index, (_, title) ->
-                put("FollowUp$index", "Explicit follow-up for Clark about this assignment only: " + title.take(110))
-            }
-        }
+        val choices = conversationChoices(input.utterance, ctx)
         val payload = buildJsonObject {
             put("model", LivePrefs.DEFAULT_DECISION_MODEL)
             put("input", buildString {
@@ -60,7 +73,13 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 appendLine(ctx.memory)
                 input.recentActions.takeLast(6).forEach { appendLine(it) }
                 if (ctx.partial) appendLine("Only interrupt on unmistakable redirection. If in doubt choose Ignore.")
-                splitAssignment(input.utterance)?.let { appendLine("Candidate local clause: " + it.second) }
+                if (addressed.containsMatchIn(input.utterance)) {
+                    appendLine("The speaker starts with Clark. A direct question in either language is a request even without punctuation. Ignore third-person remarks.")
+                    splitAssignment(input.utterance)?.let {
+                        appendLine("Choose Both for two independent instructions. Clark assignment: " + it.first)
+                        appendLine("Candidate local clause: " + it.second)
+                    }
+                }
                 append("Latest utterance: ").append(input.utterance)
             })
             put("questions", buildJsonArray {

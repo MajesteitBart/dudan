@@ -141,7 +141,7 @@ data class RealtimeSpeechConfig(
     companion object {
         const val DEFAULT_BILINGUAL_PROMPT =
             "Bilingual English and Dutch Windows desktop commands and dictation. Keep the spoken language without translating."
-        val DEFAULT_KEYWORDS = listOf("Dudan", "Clark", "GitHub", "Excalidraw", "Windows")
+        val DEFAULT_KEYWORDS = listOf("Dudan", "Clark", "GitHub", "Excalidraw", "Windows", "Kladblok", "Notepad")
 
         /** Matches the original 14933d3 behavior for deterministic local benchmark comparisons. */
         val LEGACY_BASELINE = RealtimeSpeechConfig(
