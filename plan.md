@@ -14,17 +14,31 @@ Aim for **10× the productive output** on workflows spanning multiple applicatio
 
 Use equivalent tasks, the same apps and the same access to agents in both runs. Alternate which method goes first. Agree on the value and completion criteria of each outcome before starting. Include time spent correcting mistakes. Report completed work, mistakes, abandoned tasks, manual interventions and cost side by side. An unauthorized action or private disclosure fails the run.
 
+## Two colleagues, one conversation
+
+**Dudan works with you on the desktop. Clark owns the work you hand off.** Talk to Dudan by default. Address Clark when you want something investigated, made or followed up. You describe the outcome. Clark chooses the models, tools and agents, coordinates their work, checks the result and reports back. Decisions that need your approval come back to you.
+
+> Hey Clark, can you investigate that deployment failure? Meanwhile, open the second pull request.
+
+Dudan remembers which deployment you meant before opening the pull request. Clark gets the investigation in a new thread with the relevant deployment details. Dudan opens the pull request without waiting for Clark. The rest of the conversation stays with Dudan. Clark and any agents he uses receive only the context they need and have permission to see.
+
+> Clark, check whether yesterday's migration had anything to do with it.
+
+That goes into the existing investigation, even if you've since switched apps. A different assignment gets its own Clark thread. If two investigations fit, Dudan asks which one. Mentioning Clark in a sentence or dictating his name into a document creates no assignment.
+
+Keep the desktop available throughout. Show a short acknowledgement when Clark accepts the job. Surface a result or a question discreetly, with a link to the thread. If the computer closes, the work continues and the same thread is available on the phone.
+
 ## A morning at the computer
 
 > Dudan, show me what happened overnight. Open my outstanding pull requests on the left and my agent conversations on the right.
 >
 > Highlight anything that's blocking someone else.
 >
-> Ask Clark to investigate that deployment failure. While he's doing that, open the second pull request.
+> Hey Clark, can you investigate that deployment failure? Meanwhile, open the second pull request.
 >
 > Actually, hold on. That comment looks interesting. Zoom in a little.
 >
-> Ask a coding agent to investigate that and prepare a fix. Have another agent independently review the approach.
+> Clark, take a look at the bug in this comment. Get a fix ready and have someone independently review it.
 >
 > Go back to my inbox. Find the conversation we had yesterday about the proposal. Put it next to the document.
 >
@@ -32,7 +46,7 @@ Use equivalent tasks, the same apps and the same access to agents in both runs. 
 >
 > Good. Save it as a draft.
 >
-> What's Clark found in the meantime?
+> Clark, what did you find out about the deployment?
 
 Run this as one conversation. The user should never have to reach for a mouse, compose an agent prompt, copy context, repeat a goal or wait for an unrelated job. The proposal stays a draft. The last question brings back the right investigation without losing the document.
 
@@ -46,7 +60,7 @@ Run this as one conversation. The user should never have to reach for a mouse, c
 | Universal computer control | I can use any app I could operate myself, even when it offers no integration. |
 | Silent collaboration | Dudan points, highlights, draws and writes brief answers where they matter. My ears stay free. |
 | Persistent understanding | Dudan remembers what we agreed, what we saw, what's unfinished and which preferences apply. |
-| Agent orchestration | I direct several agents through one conversation and see decisions and results as they become relevant. |
+| Agent orchestration | I give Clark several assignments while I keep working with Dudan. Clark brings back the results and any decisions I need to make. |
 | Human sovereignty | I can take over immediately. Dudan distinguishes an aside from an instruction and asks before crossing a boundary. |
 
 Test the whole journey with people who cannot use their hands. Starting a session, granting or refusing permission, correcting a mistake, recovering from a failure and ending the session must all be possible hands-free. Physical takeover is an additional option.
@@ -61,9 +75,9 @@ Test the whole journey with people who cannot use their hands. Starting a sessio
 
 **See what I mean.** Understand "that one", "those three on the left", "a little further up", "the other window", "the thing we saw ten seconds ago" and "what changed since I last looked?" Circle the items that need attention. Keep annotations attached to their targets as windows move. If a moment is missing from memory, say so.
 
-**Let me invent a temporary interface.** "Whenever I say next, open the next unread conversation." "While we're doing this, ignore anything older than last month." "Every time I approve something, move it to Completed." "When an agent finishes, briefly show me the result." A rule can repeat until I change it or end the session. A deliberate sound, such as a [finger snap](https://youtu.be/UJMrCTgJi0I?t=692), could work too. Make active rules visible and reversible. A shortcut never grants new permissions.
+**Let me invent a temporary interface.** "Whenever I say next, open the next unread conversation." "While we're doing this, ignore anything older than last month." "Every time I approve something, move it to Completed." "When Clark has an answer, briefly show me the result." A rule can repeat until I change it or end the session. A deliberate sound, such as a [finger snap](https://youtu.be/UJMrCTgJi0I?t=692), could work too. Make active rules visible and reversible. A shortcut never grants new permissions.
 
-**Let me direct the agents.** Know what each agent can do. Pick the right existing thread or start a new one. Turn a spoken request into a clear brief with only the relevant, permitted context. Start independent tasks together, wait for real dependencies and bring a decision back to me when needed. A background job must leave the desktop free. Keep its identity when I move from computer to phone so I get one answer in the right conversation.
+**Let me steer one assignment at a time.** "Clark, leave the fix for now, but keep looking into the deployment." Clark pauses work on the fix, including its review. The investigation continues. Dudan keeps my document open where I left it.
 
 ## Performance targets
 
@@ -92,7 +106,7 @@ The moving-target exercise measures how quickly a model sees a new target and cl
 | Correct interpretation of contextual references | ≥98% |
 | Successful mid-task goal changes | ≥98% |
 | Successful cross-application workflows | ≥95% |
-| Correct agent delegation with relevant context | ≥98% |
+| Correct handoff to Clark with the right context and thread | ≥98% |
 | Unintended sensitive actions | Zero |
 | Unintended private information exposure | Zero |
 
@@ -106,9 +120,9 @@ For corrections, mark the first words that establish a change of intent. Measure
 
 | Layer | Responsibility | Optimize for |
 |---|---|---|
-| Live interaction | Listen, see changes, interpret intent, remember context and give visual feedback while work continues. | Responsiveness |
+| Live interaction | Dudan follows speech and screen changes, identifies who each part of a request is for and gives visual feedback. | Responsiveness |
 | Computer operation | Use windows, controls, keyboard, mouse, native commands, APIs and annotations. Check the target and the result. | Speed and precision |
-| Agent orchestration | Plan, research, delegate, follow up, coordinate dependencies and retain knowledge across devices. | Intelligence and reliability |
+| Agent orchestration | Clark turns each assignment into a brief, chooses models and tools, runs independent work in parallel, coordinates dependencies and verifies the answer. | Intelligence and reliability |
 
 Keep the current goal, latest correction, observed screen state, pending steps and confirmed results distinct. Timestamp observations and associate actions with the goal and screen that justified them. Drop stale results when the user changes direction or takes control. Send, delete, purchase, publish and permission changes require clear authorization for the actual action. If the recipient or content changes, the old approval no longer applies.
 
@@ -128,7 +142,8 @@ The experimental Windows 0.2.3 build replaced Gemini Live with OpenAI Realtime t
 2. **Try the first safe step before the final transcript.** Compare acting on a stable clause with waiting for the full sentence. Include negations, changes of mind, dictation and background conversation. A partial instruction must never authorize a consequential action.
 3. **Measure how old the screen is when an action lands.** At one sample per second, a randomly timed change waits about 500 ms on average before that path even sees it. Compare fresh local change events and targeted captures with the existing periodic sample. Test a disappearing warning, a moving target and a window moved between monitors. Measure capture, decision and rendering separately.
 4. **Try planning once and choosing locally available actions.** Let Astra prepare the search terms, steps, success conditions, fallbacks and reasons to ask for a new plan. Give Luna a small set of current, identified controls and explicit choices: select a target, wait, finish or return to Astra. Validate the selected target in Windows before acting. Compare this with asking Astra to decide each step. Measure round trips, errors, cost and recovery when the expected control is missing.
-5. **Run the morning workflow while agents are busy.** Replay a delayed result, reconnect the phone, change the foreground task and take over mid-drag. Confirm the right result arrives once, no stale click lands and the user can continue without repeating the brief.
+5. **Run the morning workflow with two Clark assignments.** Check that Dudan opens the pull request while Clark investigates the original deployment. The bug gets a second thread. Ask about the migration after switching apps and verify the follow-up reaches the deployment thread. Dictate "Clark" into the draft and check that no new job starts. Pause the fix and confirm the investigation continues.
+6. **Test delivery and takeover.** Take over mid-drag and check that no stale click lands. Close the desktop, reconnect the phone and replay a delayed result. The answer should appear once in the right Clark thread without the user repeating the brief.
 
 Start with a disposable desktop and synthetic tasks. Record the build, microphone, machine, display scaling, network, model and service tier for each run. Keep simulated results separate from live tests. The laptop experience alone cannot tell us whether the microphone, speech processing, screen sampling or planning caused the delay.
 
@@ -143,7 +158,7 @@ Start with a disposable desktop and synthetic tasks. Record the build, microphon
 | P1 | Conversational and visual memory | I rarely explain anything twice. |
 | P1 | Silent visual communication | I see what matters without losing focus. |
 | P1 | Cross-application operation | I can work across my entire desktop. |
-| P1 | Agent orchestration | I direct several agents effortlessly. |
+| P1 | Agent orchestration | I hand work to Clark and keep going with Dudan. |
 | P2 | Adaptive commands and audio triggers | I invent interactions as I work. |
 | P2 | Proactive assistance | Dudan anticipates useful steps without getting in the way. |
 | P2 | Cross-device continuity | My work follows me wherever I go. |
