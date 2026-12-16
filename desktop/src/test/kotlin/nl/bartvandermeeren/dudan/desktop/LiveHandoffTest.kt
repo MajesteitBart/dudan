@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -28,6 +29,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import nl.bartvandermeeren.dudan.chat.ChatEngine
+import nl.bartvandermeeren.dudan.chat.FollowUpQueue
+import nl.bartvandermeeren.dudan.chat.FollowUpStore
 import nl.bartvandermeeren.dudan.chat.TurnOrigin
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.Harness
@@ -63,9 +66,13 @@ class LiveHandoffTest {
         val keys = CopyOnWriteArrayList<String>()
         val release = CountDownLatch(1)
         @Volatile var firstRunDrops = false
+        @Volatile var activeRun: String? = null
         @Volatile var receipt: MockResponse? = null
         @Volatile var lateResult: String? = null
-        @Volatile var conflict = false
+        val allowCreation = CountDownLatch(1)
+        @Volatile var holdCreation = false
+        @Volatile var creationReply: MockResponse? = null
+        val eventPaths = CopyOnWriteArrayList<String>()
 
         override fun dispatch(request: RecordedRequest): MockResponse {
             val path = request.requestUrl!!.encodedPath
@@ -75,7 +82,8 @@ class LiveHandoffTest {
                 path == "/api/sessions" && request.method == "POST" -> {
                     val id = body().getValue("id").jsonPrimitive.content
                     created += id
-                    if (conflict) MockResponse().setResponseCode(409) else json("""{"id":"$id"}""")
+                    if (holdCreation) allowCreation.await(5, TimeUnit.SECONDS)
+                    creationReply ?: json("""{"session":{"id":"$id"}}""")
                 }
                 path == "/api/sessions" -> {
                     val chats = created.joinToString { id ->
@@ -102,9 +110,11 @@ class LiveHandoffTest {
                 }
                 path == "/v1/runs/job1" -> {
                     val id = created.first()
-                    json("""{"session_id":"$id","status":"completed","output":"Answer 1"}""")
+                    if (activeRun == "job1") json("""{"session_id":"$id","status":"running"}""")
+                    else json("""{"session_id":"$id","status":"completed","output":"Answer 1"}""")
                 }
                 path.endsWith("/events") -> {
+                    eventPaths += path
                     val number = path.substringAfter("/job").substringBefore('/')
                     MockResponse().setHeader("Content-Type", "text/event-stream")
                         .setBody("event: run.completed\ndata: {\"output\":\"Answer $number\"}\n\n")
@@ -119,7 +129,7 @@ class LiveHandoffTest {
                                 put("role", "user")
                                 put("content", run.getValue("input"))
                             }
-                            rows += buildJsonObject {
+                            if (activeRun == null) rows += buildJsonObject {
                                 put("id", "a$index")
                                 put("role", "assistant")
                                 put("content", "Answer " + (index + 1))
@@ -132,7 +142,8 @@ class LiveHandoffTest {
                         put("display_kind", "scheduled_result")
                         put("content", "Deployment recovered")
                     }
-                    json("""{"session_id":"$id","data":$rows}""")
+                    if (activeRun == null) json("""{"session_id":"$id","data":$rows}""")
+                    else json("""{"session_id":"$id","data":$rows,"active_run_id":"$activeRun"}""")
                 }
                 else -> json("""{"data":[]}""")
             }
@@ -147,6 +158,7 @@ class LiveHandoffTest {
                 test(server.url("/").toString())
             } finally {
                 mock.release.countDown()
+                mock.allowCreation.countDown()
             }
         }
     }
@@ -225,12 +237,20 @@ class LiveHandoffTest {
         }
     }
 
+    private class PhoneStore : FollowUpStore {
+        private val saved = mutableMapOf<String, FollowUpQueue>()
+        override fun read(sessionId: String) = saved[sessionId]
+        override fun write(sessionId: String, queue: FollowUpQueue) {
+            saved[sessionId] = queue
+        }
+    }
+
     private fun checkPhone(settings: AppSettings, mock: Booper) = runBlocking {
         val scope = CoroutineScope(coroutineContext + Job())
         try {
             withTimeout(5_000) {
                 val api = HermesApi(OkHttpClient()) { settings.server }
-                val phone = ChatEngine(api, scope) { settings }
+                val phone = ChatEngine(api, scope, store = PhoneStore()) { settings }
                 phone.refreshSessions()
                 val sessions = phone.sessions.first { it.loadedOnce }.items
                 assertEquals(mock.created.toSet(), sessions.map { it.id }.toSet())
@@ -300,18 +320,71 @@ class LiveHandoffTest {
         }
     }
 
+    @Test fun freshPhoneAttachesToRunningAssignmentAfterWindowsExitsWithoutReposting() {
+        val mock = Booper().apply { firstRunDrops = true }
+        exercise(mock) {
+            val id = requireNotNull(deliver(deployment).assignmentId)
+            assertEquals("job1", engine.conversation(id).value.activeRunId)
+            engine.reset()
+            mock.firstRunDrops = false
+            mock.activeRun = "job1"
+            mock.release.countDown()
+            val phone = ChatEngine(api, scope, store = PhoneStore()) { settings }
+            phone.load(id)
+            val chat = phone.conversation(id).first { it.messages.lastOrNull()?.text == "Answer 1" && !it.isBusy }
+            assertEquals(listOf(brief, "Answer 1"), chat.messages.map { it.text })
+            assertTrue("/v1/runs/job1/events" in mock.eventPaths)
+            mock.activeRun = null
+            phone.load(id, force = true)
+            assertEquals(chat.messages.map { it.text }, phone.conversation(id).first { !it.loading }.messages.map { it.text })
+            assertEquals(1, mock.runs.size)
+        }
+    }
+
     @Test fun blankReceiptAndSessionCollisionNeverFallBackToAnotherChat() {
-        val mock = Booper().apply { conflict = true }
+        val mock = Booper().apply { creationReply = MockResponse().setResponseCode(409) }
         exercise(mock) {
             val visible = engine.startNew()
             assertEquals(LiveStatus.Unavailable, deliver(deployment).status)
             assertTrue(binding.assignments().isEmpty())
             assertTrue(mock.runs.isEmpty())
-            mock.conflict = false
+            assertFalse(engine.conversation(mock.created.single()).value.isNew)
+            mock.creationReply = null
             mock.receipt = MockResponse().setBody("""{"run_id":"  "}""")
             assertEquals(LiveStatus.Uncertain, deliver(bug).status)
             assertTrue(engine.conversation(visible).value.messages.isEmpty())
             assertEquals(1, mock.runs.size)
+        }
+    }
+
+    @Test fun mismatchedSessionIdsCannotSendTheBriefOrAttachToAnUnrelatedRun() {
+        val mock = Booper()
+        exercise(mock) {
+            mock.creationReply = MockResponse().setBody("""{"session":{"id":"other"}}""")
+            assertEquals(LiveStatus.Unavailable, deliver(deployment).status)
+            assertTrue(mock.runs.isEmpty())
+            mock.creationReply = null
+            mock.receipt = MockResponse().setBody("""{"session_id":"other","run_id":"wrong"}""")
+            assertEquals(LiveStatus.Uncertain, deliver(bug).status)
+            assertTrue(mock.eventPaths.isEmpty())
+            assertEquals(1, mock.runs.size)
+        }
+    }
+
+    @Test fun switchingAccountsDuringCreationCancelsTheBriefEvenAfterSwitchingBack() {
+        val mock = Booper().apply { holdCreation = true }
+        exercise(mock) {
+            val result = CompletableDeferred<LiveReceipt>()
+            binding.submit(deployment) { result.complete(it) }
+            while (mock.created.isEmpty()) delay(5)
+            val original = settings
+            settings = settings.copy(apiKey = "other")
+            binding.reset()
+            settings = original
+            mock.allowCreation.countDown()
+            assertEquals(LiveStatus.Unavailable, result.await().status)
+            assertTrue(binding.assignments().isEmpty())
+            assertTrue(mock.runs.isEmpty())
         }
     }
 
@@ -333,8 +406,12 @@ class LiveHandoffTest {
             val accepted = deliver(bug.copy(context = "Look at \$untrusted"))
             assertEquals(LiveStatus.Accepted, accepted.status)
             assertEquals(accepted, deliver(migration))
+            settings = initial.copy(apiKey = "other")
+            assertEquals(LiveReceipt(LiveStatus.Unavailable), binding.submit(migration))
             binding.reset()
-            assertEquals(LiveStatus.Unavailable, binding.submit(migration.copy(assignmentId = accepted.assignmentId)).status)
+            assertEquals(LiveReceipt(LiveStatus.Unavailable), binding.submit(bug))
+            assertEquals(LiveStatus.Unavailable,
+                binding.submit(migration.copy(requestId = "new", assignmentId = accepted.assignmentId)).status)
             assertEquals(1, mock.created.size)
             assertEquals(2, mock.runs.size)
         }

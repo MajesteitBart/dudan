@@ -57,7 +57,9 @@ internal class LiveHandoffBinding(
     @Synchronized
     fun reset() {
         targets.clear()
-        receipts.clear()
+        // A delayed duplicate decision must not turn into a new assignment on another account.
+        // Keep only the opaque request IDs, without old thread IDs, titles or delivery details.
+        receipts.replaceAll { _, _ -> LiveReceipt(LiveStatus.Unavailable) }
     }
 
     @Synchronized
@@ -75,7 +77,9 @@ internal class LiveHandoffBinding(
         val account = currentAccount() ?: return refused
         if (!scope.isActive || request.requestId.isBlank() || request.brief.isBlank() ||
             request.brief.length > 4096 || request.context.orEmpty().length > 2048) return refused
-        receipts[request.requestId]?.let { return it }
+        receipts[request.requestId]?.let { receipt ->
+            return receipt.takeIf { targets[it.assignmentId]?.account == account } ?: refused
+        }
         val target = when {
             !request.followUp -> {
                 if (request.assignmentId != null) return refused
