@@ -41,6 +41,18 @@ When another app already holds the quick question's keys, Settings > Keyboard sh
 
 Dudan Live uses the local keyboard, mouse and screen. Enable it in Settings when you want to control this PC. Agent screen controls a remote desktop. Phone control stays on Android.
 
+### Hands-free conversation
+
+In **Settings > Dudan Live**, enable Live and save your OpenAI API key. Sign in with ChatGPT for desktop planning or opt in to using your API key for Astra for this session. OpenAI bills transcription and speech routing to the API key. **Start microphone** opens a silent conversation in English and Dutch. A floating panel shows the words as they arrive. Your screen starts private.
+
+Choose **Share screen** or say the command and number shown beside it. This lets Dudan control Windows and send screen images to OpenAI for desktop tasks and visual questions. Changed frames stay in local memory for up to five minutes. **Look back** previews an earlier frame locally. You can ask about it, but Dudan always uses a fresh view for input. **Stop sharing** clears that history and leaves the microphone on.
+
+Try “Dudan, open Mail and find the proposal.” If a single matching Mail window is already open, Dudan can switch to it while you finish speaking. Correct it in either language, for example “Nee, het andere voorstel.” You can ask a question or make an aside while a task runs. Address [Clark assignments](windows-live-handoff.md) to Clark directly. “Hey Clark, investigate failed build 42. Meanwhile open the second pull request” sends only the first part to Booper. Include the relevant detail in your words. Live does not forward the screen to Clark.
+
+For a sensitive step, check the exact action and screen. Choose **Allow once** or speak the approval and number shown. A change of task or screen invalidates approval. Silence cancels the request after a minute. Physical takeover cancels desktop work. To close the microphone and screen together, ask Dudan to end the session, press Esc twice, or choose **End session** in the panel or tray.
+
+The separate push-to-talk and always-on shortcuts have their own settings. The conversation panel takes over microphone input until the session ends.
+
 A local voice app can send a one-shot question and image through the [Windows voice inbox](../desktop/src/main/kotlin/nl/bartvandermeeren/dudan/desktop/VoiceInbox.kt). The sender encrypts the packet for the current Windows user with DPAPI. The default protocol label is `dudan-voice/ask-dudan/v1`. To match an existing sender, put its label in a UTF-8 `protocol.txt` file in `%LOCALAPPDATA%\dudan-voice` or the test profile's `voice-inbox` directory. Only use senders you trust with your agent. Accepted questions start a separate chat.
 
 ## Build

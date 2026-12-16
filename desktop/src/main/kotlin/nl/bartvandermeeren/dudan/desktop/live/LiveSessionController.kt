@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import nl.bartvandermeeren.dudan.chat.PreparedImage
+import nl.bartvandermeeren.dudan.desktop.liveText
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
 
 /**
@@ -44,6 +45,8 @@ class LiveSessionController(
     private val onUpdateSpeed: (CursorSpeed) -> Unit = {},
     private val onAskAgent: (prompt: String, screen: PreparedImage?) -> Unit = { _, _ -> },
     private val confirmCountdownMs: Long = 3_000L,
+    private val handoff: LiveHandoff? = null,
+    speechFactory: (String, (SpeechEvent) -> Unit) -> RealtimeSpeech = ::OpenAiRealtimeSpeech,
     private val readDelayMsProvider: (String) -> Long = ::computeReadDelayMs,
 ) {
     val grammar = LocalCommandGrammar()
@@ -75,7 +78,107 @@ class LiveSessionController(
     private var eventCollectorJob: Job? = null
     private var idleWatchdogJob: Job? = null
 
+    private val memory = LiveMemory()
+    private val approvals = LiveApprovals()
+    val approval = approvals.pending
+    fun respond(id: Long, allow: Boolean) = approvals.respond(id, allow)
+
+    internal val conversation = LiveConversation(
+        scope, helper, memory, speechFactory, decisionGate, approvals,
+        acting = { activeJob?.isActive == true },
+        release = ::releaseOperator,
+        execute = { goal, decision -> startExecution(goal, 0, false, decision) },
+        focus = ::focusEarly,
+        answer = ::answerQuestion,
+        handoff = handoff,
+    )
+
+    private fun releaseOperator() {
+        cancelActive("changed_plan")
+        planner.close()
+        if (!conversation.state.value.sharing) {
+            lastActiveGoal = ""
+            pendingClarificationGoal = null
+            lastCapturedMonitor = null
+            rejectedMonitors = emptySet()
+            budget.resetAll()
+            _state.update { it.copy(lastTranscript = "", lastTelemetry = null, recentLogs = emptyList(), sessionUsage = budget.snapshot()) }
+        }
+    }
+
+    private fun sessionPrefs() = prefsProvider().copy(
+        plannerBaseUrl = LivePrefs.DEFAULT_OPENAI_BASE_URL,
+        plannerModel = LivePrefs.DEFAULT_PLANNER_MODEL,
+        plannerServiceTier = LivePrefs.DEFAULT_PLANNER_TIER,
+        decisionProvider = DecisionProvider.OpenAiDecisions,
+        confirmIrreversible = true,
+    )
+
+    fun startConversation(allowApiPlanning: Boolean = false) {
+        val prefs = prefsProvider()
+        if (!prefs.enabled || conversation.active || !helper.isRunning) return
+        if (!prefs.chatGpt.hasDirectTokenSharing && !allowApiPlanning) {
+            conversation.notice(ConversationState.Notice.Funding)
+            return
+        }
+        releaseOperator()
+        hotkeyGeneration.incrementAndGet()
+        hotkeyOverlayJob?.cancel()
+        hotkeyStartedPttMic = false
+        alwaysOnPaused = true
+        alwaysOn.stop()
+        mic.cancel()
+        idleWatchdogJob?.cancel()
+        _state.update { it.copy(alwaysOnPaused = true) }
+        conversation.start(sessionPrefs())
+    }
+
+    fun stopConversation() = conversation.stop()
+
+    private suspend fun focusEarly(target: HelperWindow, query: String) {
+        val exec = executionGeneration.incrementAndGet()
+        val gen = actionGeneration.incrementAndGet()
+        cancelledReason = null
+        try {
+            helper.setActing(true, gen)
+            checkExecutionCurrent(exec)
+            val window = helper.guardedInput(null, gen) {
+                checkExecutionCurrent(exec)
+                helper.focusWindow(query, gen)
+            }
+            checkExecutionCurrent(exec)
+            check(window.hwnd == target.hwnd) { "Focus target changed" }
+            lastCapturedMonitor = window.monitorIndex
+        } finally {
+            if (isExecutionCurrent(exec)) runCatching { helper.setActing(false, gen) }
+        }
+    }
+
+    private suspend fun answerQuestion(text: String, image: String?): String {
+        val request = PlannerRequest(
+            goal = text, frame = HelperFrame(jpegB64 = image.orEmpty()),
+            windows = emptyList(), history = memory.recent(), iteration = 0,
+            sessionSummary = memory.context(), readOnly = true,
+        )
+        var answer = ""
+        planner.readOnlyPlanner().streamPlan(request, sessionPrefs()).collect { event ->
+            when (event) {
+                is PlannerEvent.Command -> when (val cmd = event.command) {
+                    is LiveCommand.Done -> answer = cmd.summary
+                    is LiveCommand.Say -> answer = cmd.text
+                    is LiveCommand.AskUser -> answer = cmd.question
+                    else -> Unit
+                }
+                is PlannerEvent.Complete -> budget.recordPlannerTurn("", event.inputTokens, event.outputTokens, if (image == null) 0 else 1)
+                else -> Unit
+            }
+        }
+        return answer.also { check(it.isNotBlank()) }
+    }
+
     fun applyPrefs(prefs: LivePrefs) {
+        if (conversation.active && !conversation.matches(prefs)) stopConversation()
+        if (conversation.active) return
         if (!prefs.enabled) {
             stopService()
             return
@@ -128,6 +231,7 @@ class LiveSessionController(
     }
 
     fun setAlwaysOnPaused(paused: Boolean, reasonCaption: String? = null) {
+        if (conversation.active) return
         alwaysOnPaused = paused
         _state.update { it.copy(alwaysOnPaused = paused) }
         val prefs = prefsProvider()
@@ -163,6 +267,7 @@ class LiveSessionController(
     }
 
     fun resetSessionContext() {
+        stopConversation()
         budget.resetAll()
         planner.close()
         lastActiveGoal = ""
@@ -174,6 +279,7 @@ class LiveSessionController(
     }
 
     fun stopService() {
+        stopConversation()
         serviceGeneration.incrementAndGet()
         executionGeneration.incrementAndGet()
         sttGeneration.incrementAndGet()
@@ -223,6 +329,8 @@ class LiveSessionController(
 
     /** Stops any running command sequence immediately and yields control back to the user. */
     fun cancelActive(reason: String = "manual") {
+        if (reason != "changed_plan" && conversation.active) conversation.invalidatePending()
+        approvals.invalidate()
         val cancelExecGen = executionGeneration.incrementAndGet()
         sttGeneration.incrementAndGet()
         val cancelActionGen = actionGeneration.incrementAndGet()
@@ -259,6 +367,7 @@ class LiveSessionController(
 
     /** Runs a typed or already-transcribed command through the full 3-tier Live pipeline. */
     fun submitTextCommand(utterance: String, sttMs: Long = 0L): Job {
+        if (conversation.active) return scope.launch { conversation.speech(utterance, final = true) }
         sttGeneration.incrementAndGet()
         transcriptionJob?.cancel()
         transcriptionJob = null
@@ -272,6 +381,7 @@ class LiveSessionController(
         fromAlwaysOn: Boolean,
         precomputedDecision: DecisionOutput? = null,
     ): Job {
+        approvals.invalidate()
         val execGen = executionGeneration.incrementAndGet()
         val cancelPrevGen = actionGeneration.incrementAndGet()
         cancelledReason = null
@@ -304,6 +414,7 @@ class LiveSessionController(
     }
 
     private suspend fun syncAlwaysOnState(prefs: LivePrefs) {
+        if (conversation.active) return
         val wantAlwaysOn = prefs.enabled && prefs.activationMode == LiveActivationMode.AlwaysOn && !alwaysOnPaused
         if (wantAlwaysOn) {
             mic.cancel()
@@ -415,6 +526,7 @@ class LiveSessionController(
             is HelperEvent.HotkeyUp -> onHotkeyUp()
             is HelperEvent.HotkeyCancel -> onHotkeyCancel()
             is HelperEvent.KillEscTwice -> {
+                if (conversation.active) { stopConversation(); return }
                 hotkeyGeneration.incrementAndGet()
                 hotkeyOverlayJob?.cancel()
                 hotkeyOverlayJob = null
@@ -428,6 +540,7 @@ class LiveSessionController(
                 }
             }
             is HelperEvent.OverlayStopClick -> {
+                if (conversation.active) { stopConversation(); return }
                 hotkeyGeneration.incrementAndGet()
                 hotkeyOverlayJob?.cancel()
                 hotkeyOverlayJob = null
@@ -442,8 +555,11 @@ class LiveSessionController(
                     scope.launch { runCatching { helper.overlayClear() } }
                 }
             }
-            is HelperEvent.UserTakeover -> cancelActive(event.reason)
+            is HelperEvent.UserTakeover -> if (conversation.active && event.reason == "capture_blocked") {
+                conversation.stop(ConversationState.Notice.Protected)
+            } else cancelActive(event.reason)
             is HelperEvent.Disconnected -> {
+                conversation.stop(ConversationState.Notice.Protected)
                 alwaysOn.stop()
                 _state.update { it.copy(helperRunning = false, phase = LivePhase.Error, statusText = "Helper disconnected") }
             }
@@ -490,6 +606,7 @@ class LiveSessionController(
     }
 
     private fun onAlwaysOnSpeechStart() {
+        if (conversation.active) return
         val prefs = prefsProvider()
         if (!prefs.enabled || prefs.activationMode != LiveActivationMode.AlwaysOn || alwaysOnPaused) return
         speechActive.set(true)
@@ -526,6 +643,7 @@ class LiveSessionController(
     }
 
     private fun onAlwaysOnSpeechDiscarded() {
+        if (conversation.active) return
         speechActive.set(false)
         if (transcriptionInFlight.get()) {
             // Keep execution frozen while a previously captured real utterance is still being transcribed.
@@ -544,6 +662,7 @@ class LiveSessionController(
     }
 
     private fun onAlwaysOnUtterance(audio: RecordedAudio) {
+        if (conversation.active) return
         speechActive.set(false)
         val prefs = prefsProvider()
         if (!prefs.enabled || prefs.activationMode != LiveActivationMode.AlwaysOn || alwaysOnPaused) return
@@ -562,6 +681,7 @@ class LiveSessionController(
     }
 
     private fun onHotkeyDown() {
+        if (conversation.active) return
         val prefs = prefsProvider()
         if (!prefs.enabled) return
         hotkeyDownAtMs = System.currentTimeMillis()
@@ -619,6 +739,7 @@ class LiveSessionController(
     }
 
     private fun onHotkeyCancel() {
+        if (conversation.active) return
         val wasPttMic = hotkeyStartedPttMic
         val cancelHkGen = hotkeyGeneration.incrementAndGet()
         val prevOverlayJob = hotkeyOverlayJob
@@ -644,6 +765,7 @@ class LiveSessionController(
     }
 
     private fun onHotkeyUp() {
+        if (conversation.active) return
         val prefs = prefsProvider()
         val heldMs = (System.currentTimeMillis() - hotkeyDownAtMs).coerceAtLeast(0L)
         val upHkGen = hotkeyGeneration.incrementAndGet()
@@ -851,6 +973,7 @@ class LiveSessionController(
         var consecutiveFocusErrors = 0
         var sawAnyActionInTurn = false
         var discardRemainingInTurn = false
+        var lastInput: Pair<LiveCommand, HelperFrame>? = null
         var unusedPlanningFrame: HelperFrame? = null
         var unusedPlanningGen = 0L
         var unusedPlanningAtMs = 0L
@@ -932,7 +1055,9 @@ class LiveSessionController(
         execGen: Long = executionGeneration.incrementAndGet(),
         precomputedDecision: DecisionOutput? = null,
     ) {
-        val prefs = prefsProvider()
+        val handsFree = precomputedDecision?.intent != null
+        if (handsFree && !conversation.state.value.sharing) return
+        val prefs = if (handsFree) sessionPrefs() else prefsProvider()
         val turnStarted = System.nanoTime()
         if (utterance.isBlank()) return
         checkExecutionCurrent(execGen)
@@ -947,7 +1072,7 @@ class LiveSessionController(
         }
 
         // ==================== TIER 0: Immediate Stop & Multi-Monitor Corrections ====================
-        val earlyLocal = grammar.match(utterance)
+        val earlyLocal = if (handsFree) null else grammar.match(utterance)
         if (earlyLocal != null && earlyLocal.all { it is LiveCommand.Stop || it is LiveCommand.PauseAlwaysOn }) {
             for (cmd in earlyLocal) {
                 when (cmd) {
@@ -964,7 +1089,8 @@ class LiveSessionController(
             }
         }
 
-        val step = resolveCorrectionStep(utterance, taskTitle, sttMs, turnStarted)
+        val step = if (handsFree) CorrectionStepResult(effectiveGoal = utterance)
+            else resolveCorrectionStep(utterance, taskTitle, sttMs, turnStarted)
         if (step.handled) return
         checkExecutionCurrent(execGen)
 
@@ -1281,6 +1407,11 @@ class LiveSessionController(
         sttMs: Long,
         turnStarted: Long,
     ) {
+        if (handoff != null) {
+            val result = handoff.submit(LiveAssignmentRequest(java.util.UUID.randomUUID().toString(), effectiveGoal))
+            safeOverlay("done", result.caption())
+            return
+        }
         val screen = if (decision.attachScreenForAgent) {
             runCatching {
                 val mon = cursor.activeWindowMonitor.takeIf { knownMonitors.any { m -> m.index == it } }
@@ -1347,6 +1478,9 @@ class LiveSessionController(
             if (execGen == executionGeneration.get()) {
                 runCatching { helper.setActing(false, gen = run.actionGen) }
                 if (cancelledReason == null) {
+                    if (conversation.active && !run.finished) {
+                        run.finalCaption = liveText("I couldn't verify completion.", "Ik kon de uitkomst niet controleren.")
+                    }
                     finishTier3Overlay(run, prefs)
                 }
             }
@@ -1356,7 +1490,8 @@ class LiveSessionController(
             }
         } catch (e: Exception) {
             if (execGen == executionGeneration.get()) {
-                val msg = e.message?.take(100) ?: "Couldn't complete that action. Try again."
+                if (conversation.active) conversation.notice(ConversationState.Notice.Routing)
+                val msg = if (conversation.active) liveText("Action interrupted.", "Actie onderbroken.") else e.message?.take(100) ?: "Couldn't complete that action. Try again."
                 _state.update { it.copy(phase = LivePhase.Error, statusText = msg) }
                 appendLog("Error: $msg")
                 safeOverlayIfCurrent(execGen, "error", msg, monitor = lastCapturedMonitor)
@@ -1415,7 +1550,10 @@ class LiveSessionController(
             windows = frame.windows.orEmpty(),
             history = run.history.toList(),
             iteration = iteration,
-            sessionSummary = budget.boundedContextSummary(),
+            sessionSummary = if (conversation.active) {
+                "Hands-free conversation. " + memory.plannerContext(budget.boundedContextSummary()) +
+                    "\nRecent conversation for reference only: " + memory.recent().takeLast(5).joinToString("\n")
+            } else budget.boundedContextSummary(),
             monitors = knownMonitors,
             excludedMonitors = rejectedMonitors,
             checkedMonitors = run.checkedMonitors.toSet(),
@@ -1466,6 +1604,18 @@ class LiveSessionController(
             run.actionGen = it
         }
         val cmd = event.command
+        if (conversation.active && isNativeInput(cmd)) {
+            val previous = run.lastInput
+            if (previous?.first == cmd && previous.second.sameApprovalTarget(frame)) {
+                run.finished = true
+                run.discardRemainingInTurn = true
+                run.askedQuestion = liveText(
+                    "The screen hasn't changed. Should I try again?",
+                    "Het scherm is niet veranderd. Zal ik het opnieuw proberen?",
+                )
+                return
+            }
+        }
         if (run.firstActionMs == 0L) run.firstActionMs = elapsedMs(run.turnStarted)
 
         when (cmd) {
@@ -1478,6 +1628,7 @@ class LiveSessionController(
             is LiveCommand.Done -> {
                 run.finished = true
                 run.finalCaption = cmd.summary
+                run.discardRemainingInTurn = true
             }
             is LiveCommand.AskUser -> {
                 run.askedQuestion = cmd.question
@@ -1508,6 +1659,11 @@ class LiveSessionController(
                 run.escalatedToAgent = true
                 run.finished = true
                 run.discardRemainingInTurn = true
+                if (conversation.active || handoff != null) {
+                    if (conversation.active) conversation.notice(ConversationState.Notice.Handoff)
+                    run.finalCaption = liveText("Ask Clark directly.", "Vraag het Clark rechtstreeks.")
+                    return
+                }
                 val screen = if (cmd.attachScreen) {
                     runCatching {
                         val bytes = Base64.getDecoder().decode(frame.jpegB64)
@@ -1594,7 +1750,11 @@ class LiveSessionController(
             run.sawAnyActionInTurn = true
             run.commandsRun++
             safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = focused.monitorIndex)
-            if (movedMonitor || changedActive) {
+            if (conversation.active) {
+                run.lastInput = cmd to frame
+                memory.operator("Focused " + focused.title.take(120))
+            }
+            if (movedMonitor || changedActive || conversation.active) {
                 run.discardRemainingInTurn = true
                 run.history.add(
                     "$rawLine -> focused '${focused.title}' on Monitor ${focused.monitorIndex} " +
@@ -1663,26 +1823,35 @@ class LiveSessionController(
 
         run.sawAnyActionInTurn = true
         when (cmd) {
-            is LiveCommand.TypeText -> run.lastMessageText = cmd.text
+            is LiveCommand.TypeText -> if (!conversation.active) run.lastMessageText = cmd.text
             is LiveCommand.Say -> run.lastMessageText = cmd.text
             else -> Unit
         }
         try {
-            val inputFrame = if (isNativeInput(cmd)) {
-                inputFrameFor(run, frame) ?: return replanAfterTargetChange(run, rawLine)
-            } else {
-                null
+            val risky = run.decisionRisk == ActionRisk.Irreversible
+            val inputFrame = when {
+                !isNativeInput(cmd) -> null
+                conversation.active && cmd.requiresLiveApproval(risky) -> approvedFrame(run, frame, cmd)
+                else -> inputFrameFor(run, frame) ?: return replanAfterTargetChange(run, rawLine)
             }
             executeSingleCommand(
                 cmd = cmd,
                 frame = frame,
                 prefs = prefs,
-                forceRisky = run.decisionRisk == ActionRisk.Irreversible && isActionCommand(cmd),
+                forceRisky = risky && isActionCommand(cmd),
                 taskTitle = run.taskTitle,
                 execGen = run.execGen,
                 actionGen = run.actionGen,
                 inputFrame = inputFrame,
             )
+            checkExecutionCurrent(run.execGen)
+            if (conversation.active) {
+                memory.operator(rawLine.take(220))
+                if (isNativeInput(cmd)) {
+                    run.lastInput = cmd to frame
+                    run.discardRemainingInTurn = true
+                }
+            }
             run.commandsRun++
             run.history.add(rawLine)
         } catch (t: Throwable) {
@@ -1734,6 +1903,12 @@ class LiveSessionController(
         if (!isExecutionCurrent(run.execGen)) return
         val question = run.askedQuestion
         val msgToRead = run.lastMessageText
+        if (conversation.active) {
+            val result = question ?: msgToRead ?: run.finalCaption
+            memory.operator(result)
+            memory.add("Dudan", result)
+            conversation.reply(result)
+        }
         when {
             question != null -> {
                 _state.update { it.copy(phase = LivePhase.Idle, statusText = question) }
@@ -1775,6 +1950,32 @@ class LiveSessionController(
         }
     }
 
+    /** Yield the mouse while the person reviews the target. An ended native generation
+     * cannot be rearmed. A one-use grant therefore gets a new generation and frame. */
+    private suspend fun approvedFrame(run: PlannerRunState, frame: HelperFrame, cmd: LiveCommand): HelperFrame {
+        val target = (cmd as? LiveCommand.Click)?.let { it.x to it.y }
+        val detail = listOf(cmd.approvalLabel(), frame.activeWindow, run.effectiveGoal).joinToString("\n")
+        helper.setActing(false, gen = run.actionGen)
+        checkExecutionCurrent(run.execGen)
+        _state.update { it.copy(phase = LivePhase.Confirming) }
+        val allowed = approvals.ask(detail, frame, 60_000, target)
+        checkExecutionCurrent(run.execGen)
+        if (!allowed) {
+            conversation.reply(liveText("Action cancelled.", "Actie geannuleerd."))
+            throw CancellationException("Action not approved")
+        }
+        run.actionGen = actionGeneration.incrementAndGet()
+        helper.setActing(true, gen = run.actionGen)
+        checkExecutionCurrent(run.execGen)
+        val current = helper.guardedSnapshot(run.actionGen, 1280, 78, true, frame.monitorIndex)
+        checkExecutionCurrent(run.execGen)
+        if (!frame.sameApprovalTarget(current)) {
+            conversation.reply(liveText("The screen changed. Action cancelled.", "Het scherm is veranderd. Actie geannuleerd."))
+            throw CancellationException("Approval expired")
+        }
+        return current
+    }
+
     private suspend fun executeSingleCommand(
         cmd: LiveCommand,
         frame: HelperFrame?,
@@ -1792,7 +1993,7 @@ class LiveSessionController(
         val speed = prefs.cursorSpeed
         fun mapPoint(x: Int, y: Int): Pair<Int, Int> = frame?.toScreenPoint(x, y) ?: (x to y)
 
-        val needsConfirm = prefs.confirmIrreversible && when (cmd) {
+        val needsConfirm = !conversation.active && prefs.confirmIrreversible && when (cmd) {
             is LiveCommand.Click -> cmd.risky || forceRisky
             is LiveCommand.Press -> cmd.risky || (forceRisky && cmd.chord.equals("enter", ignoreCase = true))
             else -> false

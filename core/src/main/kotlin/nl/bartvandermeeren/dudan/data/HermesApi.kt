@@ -30,6 +30,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
@@ -218,16 +219,20 @@ class HermesApi(
             page.bool("has_more") == true, page.bool("titles_pending") == true)
     }
 
-    suspend fun createSession(id: String, title: String? = null) {
+    suspend fun createSession(id: String, title: String? = null, requireFresh: Boolean = false) {
         val body = buildJsonObject {
             put("id", id)
             put("source", "api_server")
             if (!title.isNullOrBlank()) put("title", title)
         }
         try {
-            send(request("api", "sessions").post(body.toBody()).build())
+            val response = sendJson(request("api", "sessions").post(body.toBody(requireFresh)).build()).asObject()
+            if (requireFresh) {
+                val created = response?.get("session").asObject()?.str("id") ?: response?.str("session_id") ?: response?.str("id")
+                if (created != null && created != id) throw IOException("Unexpected session")
+            }
         } catch (e: HermesException) {
-            if (e.status != 409) throw e // already exists: fine
+            if (requireFresh || e.status != 409) throw e
         }
     }
 
@@ -386,11 +391,15 @@ class HermesApi(
             if (!instructions.isNullOrBlank()) put("instructions", instructions)
         }
 
-    internal suspend fun admitRun(body: JsonObject, idempotencyKey: String?): RunAdmission {
-        val request = request("v1", "runs").post(body.toBody())
+    internal suspend fun admitRun(body: JsonObject, idempotencyKey: String?, oneShot: Boolean = false): RunAdmission {
+        val request = request("v1", "runs").post(body.toBody(oneShot))
         if (idempotencyKey != null) request.header("Idempotency-Key", idempotencyKey)
         val root = sendJson(request.build()).asObject()
         val runId = root?.str("run_id") ?: throw HermesException(500, "The server did not return a run id")
+        if (oneShot && (runId.isBlank() || (root["run_id"] as? JsonPrimitive)?.isString != true ||
+                root.str("session_id")?.let { it != body.str("session_id") } == true)) {
+            throw IOException("Unexpected run receipt")
+        }
         return RunAdmission(runId, root.str("status"), root.bool("replayed") ?: false)
     }
 
@@ -602,7 +611,18 @@ class HermesApi(
     companion object {
         private val JSON = "application/json; charset=utf-8".toMediaType()
 
-        private fun JsonObject.toBody() = toString().toRequestBody(JSON)
+        // A lost Live receipt is ambiguous even on servers that ignore Idempotency-Key.
+        // Mark the body one-shot so OkHttp cannot replay it, including on 503 Retry-After: 0.
+        private fun JsonObject.toBody(oneShot: Boolean = false): RequestBody {
+            val body = toString().toRequestBody(JSON)
+            if (!oneShot) return body
+            return object : RequestBody() {
+                override fun contentType() = body.contentType()
+                override fun contentLength() = body.contentLength()
+                override fun writeTo(sink: okio.BufferedSink) = body.writeTo(sink)
+                override fun isOneShot() = true
+            }
+        }
 
         /** Both clients must verify the paired origin before sending any credential or file bytes. */
         internal fun authorization(base: HttpUrl, apiKey: String): String {

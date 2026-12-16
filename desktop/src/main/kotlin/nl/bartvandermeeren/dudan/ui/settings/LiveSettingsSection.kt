@@ -128,6 +128,11 @@ fun LiveSettingsSection(vm: MainViewModel) {
             vm.update { setLivePrefs { it.copy(enabled = on) } }
         }
 
+        val session by vm.live.conversation.state.collectAsState()
+        LiveSessionControls(session, live, liveState.helperRunning, keysDirty, vm.live::startConversation, vm.live::stopConversation)
+
+        if (session.active) return@Section
+
         val hotkeyLabel = LivePrefs.HOTKEY_PRESETS
             .firstOrNull { it.first.equals(live.hotkey, ignoreCase = true) }?.second
             ?: live.hotkey

@@ -190,4 +190,13 @@
     <string name="desktop_live_state_acting">Working on screen…</string>
     <string name="desktop_live_state_confirming">Waiting to confirm…</string>
     <string name="desktop_live_state_error">Couldn\'t start Dudan Live. Restart dudan and try again.</string>
+    <string name="desktop_live_session_title">Hands-free conversation</string>
+    <string name="desktop_live_session_detail">Start to send microphone audio and spoken requests to OpenAI in English or Dutch. API charges apply. Screen sharing starts off. Only requests addressed to Clark go to Booper.</string>
+    <string name="desktop_live_session_enable">Enable Dudan Live above to start.</string>
+    <string name="desktop_live_session_key">Save your OpenAI API key and settings below first.</string>
+    <string name="desktop_live_session_wait">Waiting for the Windows helper…</string>
+    <string name="desktop_live_session_start">Start microphone</string>
+    <string name="desktop_live_session_stop">End session</string>
+    <string name="desktop_live_session_metered">Use my API key for Astra this session</string>
+    <string name="desktop_live_session_metered_detail">This also bills screen planning and answers to your API account. Otherwise sign in with ChatGPT below.</string>
 </resources>

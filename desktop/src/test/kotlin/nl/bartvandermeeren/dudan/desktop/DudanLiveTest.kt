@@ -54,7 +54,7 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
-private class FakeLiveHelper(
+internal class FakeLiveHelper(
     private val frame: HelperFrame = HelperFrame(
         frameId = 1,
         tsMs = 1000,
@@ -93,6 +93,7 @@ private class FakeLiveHelper(
     private val helperActing = java.util.concurrent.atomic.AtomicBoolean(false)
 
     val isHelperActing: Boolean get() = helperActing.get()
+    var strictGenerations = false
 
     private fun checkHelperGen(gen: Long?) {
         if (gen != null) {
@@ -114,6 +115,7 @@ private class FakeLiveHelper(
     override suspend fun setActing(acting: Boolean, gen: Long?) {
         if (gen != null) {
             val cur = helperMinGen.get()
+            if (acting && strictGenerations) check(gen > cur) { "Cannot rearm generation $gen" }
             if (gen < cur) {
                 if (acting) error("stale action generation ($gen < $cur)")
                 return

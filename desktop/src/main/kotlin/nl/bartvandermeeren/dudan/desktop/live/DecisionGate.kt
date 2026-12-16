@@ -39,6 +39,7 @@ data class DecisionInput(
     val acting: Boolean = false,
     val alwaysOn: Boolean = false,
     val assistantName: String = "",
+    val conversation: ConversationContext? = null,
 )
 
 data class DecisionOutput(
@@ -48,6 +49,8 @@ data class DecisionOutput(
     val attachScreenForAgent: Boolean = false,
     val latencyMs: Long = 0,
     val provider: String = "local",
+    val intent: ConversationIntent? = null,
+    val assignmentId: String? = null,
 )
 
 interface DecisionBackend {
@@ -64,10 +67,12 @@ class DecisionGate(
     private val http: OkHttpClient,
     private val local: LocalHeuristicDecisionBackend = LocalHeuristicDecisionBackend(),
 ) : DecisionBackend {
+    private val session = ConversationDecisions(http)
     private val openAi = OpenAiDecisionsBackend(http, local)
     private val jevClef = JevClefDecisionBackend(http, local)
 
     override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+        if (input.conversation != null) return session.evaluate(input, prefs)
         return when (prefs.decisionProvider) {
             DecisionProvider.OpenAiDecisions -> {
                 if (prefs.openAiApiKey.isBlank()) local.evaluate(input, prefs)
