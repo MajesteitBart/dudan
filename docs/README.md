@@ -4,7 +4,11 @@
 
 - [Setup](setup.md): connect Hermes, configure the assistant, enable phone control, send files and fix Hermes' skill list.
 - [Windows](windows.md): the PC app, its chat list, shortcuts and read-aloud, what it doesn't do yet, and how to build it.
+- [Dudan Live plan](../plan.md): the hands-free workflow, responsiveness targets and what to measure first.
 - [Development](development.md): build and sign an APK, use the mock server and find your way around the code.
+- [Agent screen](agent-screen.md): view a remote agent's desktop and take or return control.
+- [Returned files](outbound-attachments.md): how to receive, verify and save files from Clark.
+- [Chat status sync](placement-sync.md): share settled, snoozed and reopened chats between Android and Windows.
 - [Reference](reference.md): appearance, voice behavior, rich replies, known limits and model credits.
 - [Chat over mobile data](mobile-relay.md): queue follow-ups, enroll an Android phone on the HTTPS relay and configure optional push.
 - [Upgrading](upgrading.md): keep an existing installation, credentials and server configuration working.
