@@ -215,6 +215,14 @@ private class FakeLiveHelper(
         actions.add("press:$chord")
     }
 
+    override suspend fun <T> guardedInput(frame: HelperFrame?, gen: Long, block: suspend () -> T): T =
+        try {
+            block()
+        } catch (failure: Throwable) {
+            cancel(gen)
+            throw failure
+        }
+
     override suspend fun focusWindow(query: String, gen: Long?): HelperWindow {
         checkHelperGen(gen)
         actions.add("focus:$query")
@@ -1363,6 +1371,23 @@ class DudanLiveTest {
             assertEquals(listOf<Int?>(0, 1), helper.snapshotMonitors.toList())
             assertFalse("Stale click after monitor switch must be DISCARDED", helper.actions.contains("click:240,240:left:1"))
             assertTrue("Verified click on Monitor 1 must execute", helper.actions.contains("click:-720,855:left:1"))
+
+            // A lookup miss must consume the turn without disarming the next observation.
+            helper.actions.clear()
+            helper.snapshotMonitors.clear()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val delta = """focus \"MissingApp\"\nclick 120 120 \"Stale\"\n"""
+                    val sse = "event: response.output_text.delta\n" +
+                        """data: {"type":"response.output_text.delta","delta":"$delta"}""" +
+                        "\n\ndata: [DONE]\n\n"
+                    return MockResponse().setHeader("Content-Type", "text/event-stream").setBody(sse)
+                }
+            }
+            controller.runCommandPipeline("find my pending diagram edits", sttMs = 15)
+            assertEquals(3, helper.actions.count { it == "focus:MissingApp" })
+            assertEquals(3, helper.snapshotMonitors.size)
+            assertFalse(helper.actions.any { it.startsWith("click:") })
         } finally {
             scope.cancel()
             server.shutdown()

@@ -1570,12 +1570,23 @@ class LiveSessionController(
         checkExecutionCurrent(run.execGen)
         safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = frame.monitorIndex)
         val inputFrame = inputFrameFor(run, frame) ?: return replanAfterTargetChange(run, rawLine)
-        val focusRes = runCatching {
-            helper.guardedInput(inputFrame, run.actionGen) { helper.focusWindow(cmd.query, gen = run.actionGen) }
+        val focused = try {
+            helper.guardedInput(inputFrame, run.actionGen) {
+                try {
+                    helper.focusWindow(cmd.query, gen = run.actionGen)
+                } catch (e: IllegalStateException) {
+                    // A lookup miss sends no input. Consume the frame but keep the generation
+                    // for a fresh observation. Any other failure still disarms guardedInput.
+                    if (e.message != "no window matching \"${cmd.query}\"") throw e
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            if (recoverFromFreezeAbort(run, frame.monitorIndex, rawLine, e)) return
+            throw e
         }
-        if (focusRes.isSuccess) {
+        if (focused != null) {
             run.consecutiveFocusErrors = 0
-            val focused = focusRes.getOrThrow()
             val movedMonitor = focused.monitorIndex != frame.monitorIndex
             val changedActive = !focused.title.equals(frame.activeWindow, ignoreCase = true)
             run.targetMonitor = focused.monitorIndex
@@ -1595,14 +1606,8 @@ class LiveSessionController(
             return
         }
 
-        val errObj = focusRes.exceptionOrNull()
-        if (errObj != null && recoverFromFreezeAbort(run, frame.monitorIndex, rawLine, errObj)) {
-            return
-        }
-
         run.consecutiveFocusErrors++
-        val err = errObj?.message ?: "window not found"
-        run.history.add("$rawLine failed ($err)")
+        run.history.add("$rawLine failed (window not found)")
         run.discardRemainingInTurn = true
         if (run.consecutiveFocusErrors <= 2) {
             run.sawAnyActionInTurn = true
