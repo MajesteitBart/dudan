@@ -9,6 +9,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import java.net.InetAddress
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -36,10 +37,16 @@ import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.placementAccount
+import nl.bartvandermeeren.dudan.desktop.live.AssignmentMatch
+import nl.bartvandermeeren.dudan.desktop.live.LIVE_CONTEXT_HEADER
+import nl.bartvandermeeren.dudan.desktop.live.LiveAssignment
 import nl.bartvandermeeren.dudan.desktop.live.LiveAssignmentRequest
+import nl.bartvandermeeren.dudan.desktop.live.LiveAssignmentState
+import nl.bartvandermeeren.dudan.desktop.live.LiveClarkNotificationKind
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LiveReceipt
 import nl.bartvandermeeren.dudan.desktop.live.LiveStatus
+import nl.bartvandermeeren.dudan.desktop.live.matchAssignment
 import nl.bartvandermeeren.dudan.ui.DudanRoot
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
@@ -57,15 +64,19 @@ class LiveHandoffTest {
     private val deployment = LiveAssignmentRequest("speech-1", "Investigate the deployment", context = "Build 42 failed")
     private val bug = LiveAssignmentRequest("speech-2", "Check the editor bug")
     private val migration = LiveAssignmentRequest("speech-3", "Was it the migration?", followUp = true)
-    private val brief = "Investigate the deployment\n\nBuild 42 failed"
+    private val brief = "Investigate the deployment\n\n$LIVE_CONTEXT_HEADER\nBuild 42 failed"
     private val expected = listOf(brief, "Answer 1", migration.brief, "Answer 3")
 
     internal class Booper : Dispatcher() {
         val created = CopyOnWriteArrayList<String>()
         val runs = CopyOnWriteArrayList<JsonObject>()
         val keys = CopyOnWriteArrayList<String>()
+        val steers = CopyOnWriteArrayList<Triple<String, String, String>>()
+        val stoppedRuns = CopyOnWriteArrayList<String>()
+        val resolvedApprovals = CopyOnWriteArrayList<Pair<String, String>>()
         val release = CountDownLatch(1)
         @Volatile var firstRunDrops = false
+        @Volatile var supportsSteer = false
         @Volatile var activeRun: String? = null
         @Volatile var receipt: MockResponse? = null
         @Volatile var lateResult: String? = null
@@ -73,6 +84,8 @@ class LiveHandoffTest {
         @Volatile var holdCreation = false
         @Volatile var creationReply: MockResponse? = null
         val eventPaths = CopyOnWriteArrayList<String>()
+        val runEventOverrides = ConcurrentHashMap<String, () -> MockResponse>()
+        val runStatusOverrides = ConcurrentHashMap<String, () -> MockResponse>()
 
         override fun dispatch(request: RecordedRequest): MockResponse {
             val path = request.requestUrl!!.encodedPath
@@ -103,21 +116,60 @@ class LiveHandoffTest {
                     val number = runs.size
                     receipt ?: json("""{"run_id":"job$number"}""")
                 }
-                path == "/v1/runs/job1/events" && firstRunDrops -> {
-                    release.await(15, TimeUnit.SECONDS)
-                    MockResponse().setHeader("Content-Type", "text/event-stream")
-                        .setBody("event: assistant.delta\ndata: {\"delta\":\"Part\"}\n\n")
+                path.startsWith("/v1/runs/") && path.endsWith("/steer") -> {
+                    val runId = path.removePrefix("/v1/runs/").removeSuffix("/steer")
+                    if (!supportsSteer) {
+                        MockResponse().setResponseCode(404).setBody("""{"error":{"message":"Steer not supported"}}""")
+                    } else {
+                        val input = body()["input"]?.jsonPrimitive?.content.orEmpty()
+                        val key = request.getHeader("Idempotency-Key").orEmpty()
+                        steers += Triple(runId, input, key)
+                        json("""{"run_id":"$runId","accepted":true,"input_id":"steer-${steers.size}"}""")
+                    }
                 }
-                path == "/v1/runs/job1" -> {
-                    val id = created.first()
-                    if (activeRun == "job1") json("""{"session_id":"$id","status":"running"}""")
-                    else json("""{"session_id":"$id","status":"completed","output":"Answer 1"}""")
+                path.startsWith("/v1/runs/") && path.endsWith("/stop") -> {
+                    val runId = path.removePrefix("/v1/runs/").removeSuffix("/stop")
+                    stoppedRuns += runId
+                    json("""{"run_id":"$runId","status":"cancelled"}""")
                 }
-                path.endsWith("/events") -> {
-                    eventPaths += path
-                    val number = path.substringAfter("/job").substringBefore('/')
-                    MockResponse().setHeader("Content-Type", "text/event-stream")
-                        .setBody("event: run.completed\ndata: {\"output\":\"Answer $number\"}\n\n")
+                path.startsWith("/v1/runs/") && path.endsWith("/approval") -> {
+                    val runId = path.removePrefix("/v1/runs/").removeSuffix("/approval")
+                    val choice = body()["choice"]?.jsonPrimitive?.content.orEmpty()
+                    resolvedApprovals += runId to choice
+                    json("""{"ok":true}""")
+                }
+                path.startsWith("/v1/runs/") && path.endsWith("/events") -> {
+                    val runId = path.removePrefix("/v1/runs/").removeSuffix("/events")
+                    val custom = runEventOverrides[runId]
+                    if (custom != null) {
+                        eventPaths += path
+                        custom()
+                    } else if (runId == "job1" && firstRunDrops) {
+                        release.await(15, TimeUnit.SECONDS)
+                        MockResponse().setHeader("Content-Type", "text/event-stream")
+                            .setBody("event: assistant.delta\ndata: {\"delta\":\"Part\"}\n\n")
+                    } else {
+                        eventPaths += path
+                        val number = path.substringAfter("/job").substringBefore('/')
+                        MockResponse().setHeader("Content-Type", "text/event-stream")
+                            .setBody("event: run.completed\ndata: {\"output\":\"Answer $number\"}\n\n")
+                    }
+                }
+                path.startsWith("/v1/runs/") && path.count { it == '/' } == 3 -> {
+                    val runId = path.removePrefix("/v1/runs/")
+                    val custom = runStatusOverrides[runId]
+                    if (custom != null) {
+                        custom()
+                    } else if (runId == "job1") {
+                        val id = created.first()
+                        if (activeRun == "job1") json("""{"session_id":"$id","status":"running"}""")
+                        else json("""{"session_id":"$id","status":"completed","output":"Answer 1"}""")
+                    } else {
+                        val index = runId.removePrefix("job").toIntOrNull()?.minus(1)
+                        val sessionId = index?.let { runs.getOrNull(it)?.get("session_id")?.jsonPrimitive?.content }
+                        if (runId in stoppedRuns) json("""{"session_id":"$sessionId","status":"cancelled"}""")
+                        else json("""{"session_id":"$sessionId","status":"completed","output":"Answer ${index?.plus(1) ?: 1}"}""")
+                    }
                 }
                 path.endsWith("/messages") -> {
                     val id = path.split('/')[3]
@@ -415,5 +467,325 @@ class LiveHandoffTest {
             assertEquals(1, mock.created.size)
             assertEquals(2, mock.runs.size)
         }
+    }
+
+    @Test fun pauseStopsOnlyTheTargetAssignmentWhileConcurrentAssignmentContinuesAndCompletes() {
+        val deployLatch = CountDownLatch(1)
+        val fixLatch = CountDownLatch(1)
+        val mock = Booper().apply {
+            runEventOverrides["job1"] = {
+                deployLatch.await(10, TimeUnit.SECONDS)
+                MockResponse().setHeader("Content-Type", "text/event-stream")
+                    .setBody("event: run.completed\ndata: {\"output\":\"Deployment failed on missing env var\"}\n\n")
+            }
+            runEventOverrides["job2"] = {
+                fixLatch.await(10, TimeUnit.SECONDS)
+                MockResponse().setHeader("Content-Type", "text/event-stream")
+                    .setBody("event: run.completed\ndata: {\"output\":\"Should not finish\"}\n\n")
+            }
+        }
+        exercise(mock) {
+            try {
+                val deployId = requireNotNull(
+                    deliver(LiveAssignmentRequest("req-deploy", "Investigate the deployment failure")).assignmentId,
+                )
+                val fixId = requireNotNull(
+                    deliver(LiveAssignmentRequest("req-fix", "Fix the editor bug and get a review")).assignmentId,
+                )
+                assertEquals(LiveAssignmentState.Active, binding.assignments().first { it.id == deployId }.status)
+                assertEquals(LiveAssignmentState.Active, binding.assignments().first { it.id == fixId }.status)
+                assertTrue(deployId in engine.activity.value && fixId in engine.activity.value)
+
+                val matched = binding.resolveAssignment("Clark, leave the fix for now, but keep looking into the deployment")
+                assertTrue(matched is AssignmentMatch.Single)
+                assertEquals(fixId, (matched as AssignmentMatch.Single).assignment.id)
+
+                val paused = binding.pause(fixId)
+                assertEquals(LiveReceipt(LiveStatus.Accepted, fixId), paused)
+                assertEquals(LiveAssignmentState.Paused, binding.assignments().first { it.id == fixId }.status)
+                assertEquals(LiveAssignmentState.Active, binding.assignments().first { it.id == deployId }.status)
+
+                while ("job2" !in mock.stoppedRuns || fixId in engine.activity.value) delay(5)
+                assertEquals(listOf("job2"), mock.stoppedRuns.toList())
+                assertTrue(deployId in engine.activity.value)
+                assertTrue(
+                    binding.notifications.value.any {
+                        it.assignmentId == fixId && it.kind == LiveClarkNotificationKind.Paused
+                    },
+                )
+
+                // Deployment keeps running and finishes cleanly while fix stays paused.
+                deployLatch.countDown()
+                while (binding.assignments().first { it.id == deployId }.status != LiveAssignmentState.Completed) delay(5)
+                val completedDeploy = binding.assignments().first { it.id == deployId }
+                assertEquals("Deployment failed on missing env var", completedDeploy.latestReply)
+                assertTrue(completedDeploy.summary.contains("missing env var"))
+                assertEquals(LiveAssignmentState.Paused, binding.assignments().first { it.id == fixId }.status)
+                assertTrue(
+                    binding.notifications.value.any {
+                        it.assignmentId == deployId &&
+                            it.kind == LiveClarkNotificationKind.Reply &&
+                            it.previewText.contains("missing env var")
+                    },
+                )
+
+                // User can resume the paused fix later with a new follow-up.
+                val resumed = deliver(LiveAssignmentRequest("req-resume-fix", "Continue fixing the editor bug", followUp = true, assignmentId = fixId))
+                assertEquals(LiveReceipt(LiveStatus.Accepted, fixId), resumed)
+                while (binding.assignments().first { it.id == fixId }.status != LiveAssignmentState.Completed) delay(5)
+                assertEquals("Answer 3", binding.assignments().first { it.id == fixId }.latestReply)
+            } finally {
+                deployLatch.countDown()
+                fixLatch.countDown()
+            }
+        }
+    }
+
+    @Test fun nonBlockingFollowUpsSteerActiveRunInOrderWithoutBlockingOrDuplicating() {
+        val deployLatch = CountDownLatch(1)
+        val mock = Booper().apply {
+            supportsSteer = true
+            runEventOverrides["job1"] = {
+                deployLatch.await(10, TimeUnit.SECONDS)
+                MockResponse().setHeader("Content-Type", "text/event-stream")
+                    .setBody("event: run.completed\ndata: {\"output\":\"Deployment checked with migration and rollback\"}\n\n")
+            }
+            runStatusOverrides["job1"] = {
+                val sessionId = created.first()
+                MockResponse().setBody(
+                    """{"session_id":"$sessionId","status":"completed","output":"Deployment checked with migration and rollback","steers":[{"input_id":"steer-1","taken":true},{"input_id":"steer-2","taken":true}]}""",
+                )
+            }
+        }
+        exercise(mock) {
+            try {
+                val deployId = requireNotNull(
+                    deliver(LiveAssignmentRequest("s-deploy", "Investigate the deployment failure")).assignmentId,
+                )
+                val bugId = requireNotNull(
+                    deliver(LiveAssignmentRequest("s-bug", "Check the editor bug")).assignmentId,
+                )
+                while (binding.assignments().first { it.id == bugId }.status != LiveAssignmentState.Completed) delay(5)
+                assertTrue(deployId in engine.activity.value)
+
+                // Follow-up without assignmentId resolves unambiguously to deployment and steers while job1 is STILL active!
+                val fu1 = LiveAssignmentRequest(
+                    "s-fu-1",
+                    "Check whether yesterday's migration affected the deployment",
+                    followUp = true,
+                )
+                val r1 = deliver(fu1)
+                assertEquals(LiveReceipt(LiveStatus.Accepted, deployId), r1)
+                // Re-submitting the exact same requestId returns cached receipt without duplicating the steer.
+                assertEquals(r1, binding.submit(fu1))
+
+                // Second follow-up also steers immediately in order without waiting for job1 to end.
+                val fu2 = LiveAssignmentRequest(
+                    "s-fu-2",
+                    "Also inspect the rollback logs",
+                    followUp = true,
+                    assignmentId = deployId,
+                )
+                val r2 = deliver(fu2)
+                assertEquals(LiveReceipt(LiveStatus.Accepted, deployId), r2)
+
+                // job1 is STILL running — neither follow-up blocked on turns[id]?.job?.join()!
+                assertTrue(deployId in engine.activity.value)
+                assertEquals(2, mock.runs.size)
+                assertEquals(
+                    listOf(
+                        "job1" to fu1.brief,
+                        "job1" to fu2.brief,
+                    ),
+                    mock.steers.map { it.first to it.second },
+                )
+                assertEquals(2, mock.steers.map { it.third }.filter { it.startsWith("live-") }.distinct().size)
+
+                deployLatch.countDown()
+                while (binding.assignments().first { it.id == deployId }.status != LiveAssignmentState.Completed) delay(5)
+                while (engine.activity.value.isNotEmpty()) delay(5)
+                // Because Booper took both steers, no duplicate /v1/runs POST was sent.
+                assertEquals(2, mock.runs.size)
+            } finally {
+                deployLatch.countDown()
+            }
+        }
+    }
+
+    @Test fun discreetNotificationQueuePreservesMultipleThreadsAndApprovalsWithoutOverwritingOrDuplicating() {
+        val approvalLatch = CountDownLatch(1)
+        val mock = Booper().apply {
+            runEventOverrides["job1"] = {
+                MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+                    "event: approval.request\n" +
+                        "data: {\"run_id\":\"job1\",\"request_id\":\"apr-42\",\"command\":\"kubectl rollout restart\",\"description\":\"Restart staging deployment\",\"choices\":[\"once\",\"deny\"]}\n\n" +
+                        "event: assistant.delta\ndata: {\"delta\":\"Waiting\"}\n\n",
+                )
+            }
+            runStatusOverrides["job1"] = {
+                val sessionId = created.first()
+                if (approvalLatch.count > 0) {
+                    MockResponse().setBody(
+                        """{"session_id":"$sessionId","status":"running","approval":{"run_id":"job1","request_id":"apr-42","command":"kubectl rollout restart","description":"Restart staging deployment","choices":["once","deny"]}}""",
+                    )
+                } else {
+                    MockResponse().setBody(
+                        """{"session_id":"$sessionId","status":"completed","output":"Staging deployment restarted"}""",
+                    )
+                }
+            }
+            runEventOverrides["job2"] = {
+                MockResponse().setHeader("Content-Type", "text/event-stream")
+                    .setBody("event: run.completed\ndata: {\"output\":\"Editor patch ready\"}\n\n")
+            }
+        }
+        exercise(mock) {
+            try {
+                val deployId = requireNotNull(
+                    deliver(LiveAssignmentRequest("n-deploy", "Investigate staging deployment")).assignmentId,
+                )
+                val bugId = requireNotNull(
+                    deliver(LiveAssignmentRequest("n-bug", "Fix the editor bug")).assignmentId,
+                )
+
+                // Wait for both bug reply and deploy approval notification.
+                while (
+                    binding.notifications.value.none { it.assignmentId == bugId && it.kind == LiveClarkNotificationKind.Reply } ||
+                    binding.notifications.value.none { it.assignmentId == deployId && it.kind == LiveClarkNotificationKind.ApprovalNeeded }
+                ) delay(10)
+
+                assertEquals(LiveAssignmentState.NeedsApproval, binding.assignments().first { it.id == deployId }.status)
+                assertEquals(LiveAssignmentState.Completed, binding.assignments().first { it.id == bugId }.status)
+
+                // Approval query routes directly to the approval-waiting task.
+                val approvalMatch = binding.resolveAssignment("Clark, what needs my approval?")
+                assertTrue(approvalMatch is AssignmentMatch.Single)
+                assertEquals(deployId, (approvalMatch as AssignmentMatch.Single).assignment.id)
+
+                // Exactly one ApprovalNeeded notification for apr-42 (deduped across recovery polls).
+                val approvals = binding.notifications.value.filter { it.kind == LiveClarkNotificationKind.ApprovalNeeded }
+                assertEquals(1, approvals.size)
+                assertEquals("Restart staging deployment", approvals.single().previewText)
+                assertEquals(deployId, approvals.single().sessionId)
+
+                // Resolve approval and let job1 complete.
+                engine.resolveApproval(deployId, "once")
+                approvalLatch.countDown()
+                while (
+                    binding.notifications.value.none { it.assignmentId == deployId && it.kind == LiveClarkNotificationKind.Reply }
+                ) delay(10)
+
+                val all = binding.notifications.value
+                // Both Accepted, both Reply, and the ApprovalNeeded coexist without overwriting each other!
+                assertEquals(2, all.count { it.kind == LiveClarkNotificationKind.Accepted })
+                assertEquals(2, all.count { it.kind == LiveClarkNotificationKind.Reply })
+                assertEquals(1, all.count { it.kind == LiveClarkNotificationKind.ApprovalNeeded })
+                assertEquals(setOf(deployId, bugId), all.filter { it.kind == LiveClarkNotificationKind.Reply }.map { it.sessionId }.toSet())
+
+                // Dismissing one notification leaves the others intact and never re-emits it.
+                val dismissed = approvals.single().id
+                binding.dismissNotification(dismissed)
+                assertTrue(binding.notifications.value.none { it.id == dismissed })
+                assertEquals(2, binding.notifications.value.count { it.kind == LiveClarkNotificationKind.Reply })
+            } finally {
+                approvalLatch.countDown()
+            }
+        }
+    }
+
+    @Test fun permittedContextIsFormattedAndBoundedWhileRawScreenshotsAndOversizeContextAreExcluded() {
+        val mock = Booper()
+        exercise(mock) {
+            // Oversize context (>2048 chars) is refused.
+            val oversize = LiveAssignmentRequest("ctx-too-big", "Check build", context = "x".repeat(2049))
+            assertEquals(LiveStatus.Unavailable, binding.submit(oversize).status)
+            assertTrue(mock.runs.isEmpty())
+
+            // Raw inline data:image screenshot payload is stripped while permitted text stays cleanly bounded.
+            val req = LiveAssignmentRequest(
+                requestId = "ctx-1",
+                brief = "Investigate the deployment failure",
+                context = "Build #42 failed in staging\ndata:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB\nCommit abc1234",
+            )
+            val accepted = deliver(req)
+            assertEquals(LiveStatus.Accepted, accepted.status)
+            val id = requireNotNull(accepted.assignmentId)
+
+            val assignment = binding.assignments().single()
+            assertEquals("Investigate the deployment failure", assignment.title)
+            assertFalse("Title must exclude context", assignment.title.contains("Build #42"))
+
+            val run = mock.runs.single()
+            val input = run["input"]!!.jsonPrimitive.content
+            assertEquals(
+                "Investigate the deployment failure\n\n$LIVE_CONTEXT_HEADER\nBuild #42 failed in staging\n\nCommit abc1234",
+                input,
+            )
+            assertFalse("Raw screenshot data URL must never reach Booper", input.contains("data:image"))
+            assertFalse("No images array in run payload", "images" in run)
+            assertFalse("No files array in run payload", "files" in run)
+            assertTrue("Idempotency key must be live-prefixed", mock.keys.single().startsWith("live-"))
+            val instructions = run["instructions"]!!.jsonPrimitive.content
+            assertTrue("TurnOrigin Desktop must be sent", instructions.contains("Windows PC"))
+            assertTrue("TurnOrigin Live must be sent", instructions.contains("Live mode"))
+            assertEquals(id, run["session_id"]!!.jsonPrimitive.content)
+        }
+    }
+
+    @Test fun resolveAssignmentMatchesKeywordsSynonymsOrdinalsContextAndDetectsAmbiguity() {
+        val deploy = LiveAssignment(
+            id = "dudan_assist_deploy01",
+            title = "Investigate the deployment failure",
+            status = LiveAssignmentState.Active,
+            summary = "Checking staging OAuth token",
+            latestReply = "Found an expired OAuth token in staging",
+        )
+        val bug = LiveAssignment(
+            id = "dudan_assist_editor02",
+            title = "Check the editor bug",
+            status = LiveAssignmentState.Active,
+        )
+        val list = listOf(deploy, bug)
+
+        assertEquals(AssignmentMatch.None, matchAssignment("", list))
+        assertEquals(AssignmentMatch.None, matchAssignment("deployment", emptyList()))
+        assertEquals(AssignmentMatch.Single(deploy), matchAssignment(deploy.id, list))
+        assertEquals(AssignmentMatch.None, matchAssignment("dudan_assist_unknown99", list))
+
+        // Unambiguous keyword, synonym, contrast pause, and Dutch routing.
+        assertEquals(AssignmentMatch.Single(deploy), matchAssignment("Clark, what did you find out about the deployment?", list))
+        assertEquals(AssignmentMatch.Single(bug), matchAssignment("Clark, leave the fix for now, but keep looking into the deployment", list))
+        assertEquals(AssignmentMatch.Single(bug), matchAssignment("Clark, keep looking into the deployment, but leave the fix for now", list))
+        assertEquals(AssignmentMatch.Single(deploy), matchAssignment("Clark, stop de deployment taak", list))
+        assertEquals(AssignmentMatch.Single(bug), matchAssignment("Clark, laat de fout maar even zitten", list))
+
+        // Reply/summary context matching.
+        assertEquals(AssignmentMatch.Single(deploy), matchAssignment("Tell me more about the OAuth token", list))
+
+        // Ordinals & recency.
+        assertEquals(AssignmentMatch.Single(deploy), matchAssignment("Pause the first task", list))
+        assertEquals(AssignmentMatch.Single(bug), matchAssignment("Check the second one", list))
+        assertEquals(AssignmentMatch.Single(bug), matchAssignment("Stop de laatste taak", list))
+        assertEquals(AssignmentMatch.None, matchAssignment("Pause the third one", list))
+
+        // Ambiguous queries ask which task.
+        assertEquals(AssignmentMatch.Ambiguous(list), matchAssignment("Was it the migration?", list))
+        val twoDeploys = listOf(
+            LiveAssignment("dudan_assist_s1", "Investigate staging deployment"),
+            LiveAssignment("dudan_assist_p2", "Investigate production deployment"),
+        )
+        assertEquals(AssignmentMatch.Ambiguous(twoDeploys), matchAssignment("Check the deployment", twoDeploys))
+        assertEquals(AssignmentMatch.Single(twoDeploys[1]), matchAssignment("Check the production deployment", twoDeploys))
+
+        // Status cues.
+        val withStatus = listOf(
+            deploy.copy(status = LiveAssignmentState.NeedsApproval),
+            bug.copy(status = LiveAssignmentState.Paused),
+        )
+        assertEquals(AssignmentMatch.Single(withStatus[0]), matchAssignment("What needs my approval?", withStatus))
+        assertEquals(AssignmentMatch.Single(withStatus[1]), matchAssignment("Resume the paused one", withStatus))
+
+        // Single assignment fallback for generic follow-up.
+        assertEquals(AssignmentMatch.Single(deploy), matchAssignment("Was it the migration?", listOf(deploy)))
     }
 }

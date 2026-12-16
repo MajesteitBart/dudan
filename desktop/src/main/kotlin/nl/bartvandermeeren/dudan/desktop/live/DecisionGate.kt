@@ -1,7 +1,9 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -12,6 +14,8 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -40,6 +44,9 @@ data class DecisionInput(
     val alwaysOn: Boolean = false,
     val assistantName: String = "",
     val conversation: ConversationContext? = null,
+    val recentVisualChanges: List<String> = emptyList(),
+    val openWindows: List<String> = emptyList(),
+    val activeRules: List<String> = emptyList(),
 )
 
 data class DecisionOutput(
@@ -51,6 +58,12 @@ data class DecisionOutput(
     val provider: String = "local",
     val intent: ConversationIntent? = null,
     val assignmentId: String? = null,
+    val clarkPart: String? = null,
+    val desktopPart: String? = null,
+    val pauseAssignment: Boolean = false,
+    val ruleUtterance: String? = null,
+    val isAside: Boolean = false,
+    val confidence: Double? = null,
 )
 
 interface DecisionBackend {
@@ -92,13 +105,14 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
         val started = System.nanoTime()
         val text = input.utterance.trim()
         val lower = text.lowercase()
-        if (text.isEmpty() || (input.alwaysOn && lower in ALWAYS_ON_NOISE_WORDS)) {
+        if (text.isEmpty() || (input.alwaysOn && (lower in ALWAYS_ON_NOISE_WORDS || isLikelyAside(text)))) {
             return DecisionOutput(
                 forMe = false,
                 route = LiveRoute.Ignore,
                 risk = ActionRisk.Safe,
                 latencyMs = elapsedMs(started),
                 provider = "local",
+                isAside = text.isNotEmpty() && isLikelyAside(text),
             )
         }
 
@@ -126,7 +140,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
         }
 
         // Direct on-screen imperative action verbs stay in the fast live loop.
-        val looksLikeScreenAction = SCREEN_ACTION_HINTS.any { lower.contains(it) }
+        val looksLikeScreenAction = SCREEN_ACTION_HINTS.any { matchesHint(lower, it) }
         val looksLikeAgentKnowledge = !looksLikeScreenAction && AGENT_KNOWLEDGE_HINTS.any { lower.contains(it) }
 
         // In always-on mode, ambient side conversations that do not match an action or assistant hint must be ignored.
@@ -157,12 +171,21 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             "hey assistant", "vraag assistent", "vraag de assistent", "not for me",
         )
         private val SCREEN_ACTION_HINTS = listOf(
+            // English imperatives & desktop controls
             "click", "tap", "press", "type", "scroll", "drag", "open ", "close ", "switch to",
             "select ", "check ", "uncheck ", "highlight", "search for", "search ", "go to ",
-            "navigate", "submit", "reply", "focus", "minimize", "maximize", "zoom", "copy", "paste",
-            "klik", "druk", "typ ", "open ", "sluit ", "selecteer", "zoek ", "ga naar", "vul ",
-            "verstuur", "beantwoord", "scroll", "verkeerde scherm", "verkeerd scherm", "ander scherm",
-            "andere scherm", "andere monitor", "nog een scherm", "linker scherm", "rechter scherm",
+            "go back", "navigate", "submit", "reply", "focus", "minimize", "maximize", "zoom",
+            "copy", "paste", "bookmarks", "look at", "show me", "find", "tile", "circle",
+            "next tab", "previous tab", "new tab", "close tab", "other window", "move ",
+            // Dutch imperatives & desktop controls
+            "klik", "druk", "typ ", "sluit ", "selecteer", "zoek ", "ga naar", "vul ",
+            "verstuur", "beantwoord", "kijk", "kijkt", "kijken", "favorieten", "bekijk",
+            "toon", "laat zien", "vind", "links", "rechts", "zet naast", "terug", "cirkel",
+            "markeer", "volgend tabblad", "vorig tabblad", "nieuw tabblad", "sluit tabblad",
+            "maximaliseer", "minimaliseer", "ander venster", "zet links", "zet rechts",
+            // Multi-monitor corrections (EN & NL)
+            "verkeerde scherm", "verkeerd scherm", "ander scherm", "andere scherm",
+            "andere monitor", "nog een scherm", "linker scherm", "rechter scherm",
             "hoofdscherm", "wrong screen", "wrong monitor", "other screen", "other monitor",
             "another screen", "left screen", "right screen", "left monitor", "right monitor",
         )
@@ -173,11 +196,24 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             "my tasks", "mijn taken", "my invoices", "mijn facturen", "research ", "onderzoek ",
             "who is ", "what is ", "wat is ", "wie is ", "why does ", "waarom ", "how do i ", "hoe werkt ",
         )
+
+        private fun matchesHint(lower: String, hint: String): Boolean {
+            val trimmed = hint.trim()
+            if (hint.endsWith(" ") || trimmed.contains(' ')) return lower.contains(hint)
+            val idx = lower.indexOf(trimmed)
+            if (idx < 0) return false
+            val startOk = idx == 0 || !lower[idx - 1].isLetterOrDigit()
+            val endIdx = idx + trimmed.length
+            val endOk = endIdx == lower.length || !lower[endIdx].isLetterOrDigit()
+            return startOk && endOk
+        }
+
         private fun startsWithWord(text: String, prefix: String): Boolean {
             if (!text.startsWith(prefix)) return false
             if (text.length == prefix.length) return true
             return !text[prefix.length].isLetterOrDigit()
         }
+
         private val SCREEN_REF_HINTS = listOf(
             "this", "here", "screen", "chart", "page", "window", "error", "email", "message",
             "dit", "deze", "hier", "scherm", "grafiek", "pagina", "venster", "foutmelding",
@@ -191,8 +227,9 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
 }
 
 /**
- * Calls OpenAI's Decisions API (`POST /v1/decisions` with `gpt-6-luna`) to evaluate
- * `route` (screen_action vs chat_agent) and `risk` (safe vs irreversible) in a single batched call.
+ * Calls OpenAI's Decisions API (`POST /v1/decisions` with `gpt-6-luna`) using the official
+ * `questions` (`choice` / `predicate`) schema and parses `answers`, evaluating `route`,
+ * `irreversible`, and `needs_screen_context` in a single batched call.
  * Automatically falls back to [LocalHeuristicDecisionBackend] if the endpoint is unreachable or unavailable.
  */
 class OpenAiDecisionsBackend(
@@ -211,50 +248,68 @@ class OpenAiDecisionsBackend(
         val base = prefs.plannerBaseUrl.trimEnd('/')
         val bodyJson = buildJsonObject {
             put("model", prefs.decisionModel.ifBlank { LivePrefs.DEFAULT_DECISION_MODEL })
-            put("store", false)
             put("input", buildString {
+                append("English and Dutch desktop voice interaction.\n")
                 append("Utterance: ").append(input.utterance)
                 if (input.activeWindow.isNotBlank()) {
                     append("\nActive window: ").append(input.activeWindow)
                     if (input.activeProcess.isNotBlank()) append(" (").append(input.activeProcess).append(")")
                 }
+                if (input.openWindows.isNotEmpty()) {
+                    append("\nOpen windows: ").append(input.openWindows.take(10).joinToString(", "))
+                }
                 if (input.recentActions.isNotEmpty()) {
                     append("\nRecent actions: ").append(input.recentActions.takeLast(4).joinToString("; "))
+                }
+                if (input.recentVisualChanges.isNotEmpty()) {
+                    append("\nRecent visual changes: ").append(input.recentVisualChanges.takeLast(4).joinToString("; "))
+                }
+                if (input.activeRules.isNotEmpty()) {
+                    append("\nActive rules: ").append(input.activeRules.take(6).joinToString("; "))
                 }
                 if (input.assistantName.isNotBlank()) {
                     append("\nAssistant name: ").append(input.assistantName.trim().take(32))
                 }
                 if (input.alwaysOn) {
-                    append("\nMode: always_on (hands-free ambient mic; return ignore for casual speech, side conversations, or non-commands)")
+                    append("\nMode: always_on (hands-free ambient mic; choose ignore for casual speech, side conversations, acknowledgements like 'no, that's fine' / 'nee, dat is prima', venting, or non-commands)")
                 }
             })
-            put("decisions", buildJsonArray {
+            put("questions", buildJsonArray {
                 add(buildJsonObject {
-                    put("name", "route")
                     put("type", "choice")
-                    put("options", buildJsonArray {
-                        add(JsonPrimitive("screen_action"))
-                        add(JsonPrimitive("chat_agent"))
-                        add(JsonPrimitive("ignore"))
-                    })
+                    put("name", "route")
                     put(
-                        "description",
+                        "instructions",
                         if (input.alwaysOn) {
-                            "screen_action if the user is giving a desktop command; chat_agent if asking the chat assistant a direct question/research/tool request; ignore if casual ambient speech, side conversation, incomplete chatter, or background noise."
+                            "Choose how to route this English/Dutch utterance in hands-free mode. Casual speech, side-talk, venting, and acknowledgements must be ignore."
                         } else {
-                            "screen_action if the user wants to click, type, navigate, or manipulate the current Windows desktop; chat_agent if asking a general question, research, calendar/email/tool query, or long writing task; ignore if accidental noise."
+                            "Choose how to route this English/Dutch utterance between direct Windows desktop control, the chat assistant, or ignore."
                         },
                     )
+                    put("choices", buildJsonArray {
+                        add(buildJsonObject {
+                            put("value", "screen_action")
+                            put("description", "User wants to click, type, navigate, tile, inspect, highlight, or manipulate Windows apps/screens.")
+                        })
+                        add(buildJsonObject {
+                            put("value", "chat_agent")
+                            put("description", "User asks the chat assistant/Clark a direct question, research, calendar/email/tool query, or delegated task.")
+                        })
+                        add(buildJsonObject {
+                            put("value", "ignore")
+                            put("description", "Casual ambient speech, side conversation, venting, acknowledgement ('no, that's fine', 'nee, dat is prima'), or accidental noise.")
+                        })
+                    })
                 })
                 add(buildJsonObject {
+                    put("type", "predicate")
                     put("name", "irreversible")
-                    put("type", "boolean")
-                    put("description", "True only if the request sends a message/email, deletes data, pays/purchases, publishes, or merges.")
+                    put("instructions", "True only if the request sends a message/email, deletes data, pays/purchases, publishes, merges, or changes permissions.")
                 })
                 add(buildJsonObject {
+                    put("type", "predicate")
                     put("name", "needs_screen_context")
-                    put("type", "boolean")
-                    put("description", "True if chat_agent needs a screenshot of the current window to answer.")
+                    put("instructions", "True if chat_agent needs a screenshot of the current window to answer accurately.")
                 })
             })
         }
@@ -266,13 +321,16 @@ class OpenAiDecisionsBackend(
             .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        runCatching {
+        try {
+            ensureActive()
             shortClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
                 val raw = resp.body?.string().orEmpty()
                 parseDecisionResponse(json.parseToJsonElement(raw), elapsedMs(started), "openai-decisions")
             }
-        }.getOrElse {
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
             fallback.evaluate(input, prefs)
         }
     }
@@ -281,7 +339,7 @@ class OpenAiDecisionsBackend(
 /**
  * Pluggable backend for TypeSafe Jev or Cloudflare Workers AI Clef-Omni HTTP endpoints.
  * Expects JSON response with `route` ("screen_action"|"chat_agent"|"ignore"), `irreversible` (bool),
- * and optional `needs_screen_context` (bool), or a `decisions` / `results` map/array.
+ * and optional `needs_screen_context` (bool), or an `answers` / `decisions` / `results` map/array.
  */
 class JevClefDecisionBackend(
     private val http: OkHttpClient,
@@ -309,31 +367,228 @@ class JevClefDecisionBackend(
         if (prefs.decisionApiKey.isNotBlank()) {
             builder.header("Authorization", "Bearer ${prefs.decisionApiKey.trim()}")
         }
-        runCatching {
+        try {
+            ensureActive()
             shortClient.newCall(builder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
                 val raw = resp.body?.string().orEmpty()
                 parseDecisionResponse(json.parseToJsonElement(raw), elapsedMs(started), "jev-clef")
             }
-        }.getOrElse {
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
             fallback.evaluate(input, prefs)
         }
+    }
+}
+
+/** Compact live Windows UI Automation control candidate passed to [LunaTargetSelector]. */
+data class UiControlCandidate(
+    val id: String,
+    val name: String,
+    val role: String = "",
+    val bounds: String = "",
+    val state: String = "",
+) {
+    fun compactDescription(): String = buildString {
+        if (role.isNotBlank()) append("[").append(role.trim().take(24)).append("] ")
+        append(name.trim().take(80))
+        if (state.isNotBlank()) append(" (").append(state.trim().take(32)).append(")")
+        if (bounds.isNotBlank()) append(" @").append(bounds.trim().take(32))
+    }.trim()
+}
+
+enum class TargetSelectionOutcome {
+    Control,
+    Wait,
+    Done,
+    Replan,
+    Unavailable,
+}
+
+data class TargetSelectionResult(
+    val outcome: TargetSelectionOutcome,
+    val controlId: String? = null,
+    val confidence: Double = 0.0,
+    val latencyMs: Long = 0L,
+    val provider: String = "openai-decisions",
+)
+
+/**
+ * Fast target selector backed by OpenAI Decisions API (`gpt-6-luna`, ~135 ms) implementing
+ * `plan.md`: "plan once with Astra, give Luna a compact numbered list of current Windows UIA
+ * controls plus explicit wait/done/replan choices, then validate the selected control in Windows
+ * before acting."
+ */
+class LunaTargetSelector(http: OkHttpClient) {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val client = http.newBuilder()
+        .retryOnConnectionFailure(false)
+        .followRedirects(false)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .writeTimeout(3, TimeUnit.SECONDS)
+        .build()
+
+    suspend fun select(
+        goal: String,
+        subStep: String = "",
+        controls: List<UiControlCandidate>,
+        prefs: LivePrefs,
+        activeWindow: String = "",
+        recentActions: List<String> = emptyList(),
+    ): TargetSelectionResult = withContext(Dispatchers.IO) {
+        val started = System.nanoTime()
+        if (prefs.openAiApiKey.isBlank()) {
+            return@withContext TargetSelectionResult(
+                outcome = TargetSelectionOutcome.Unavailable,
+                latencyMs = elapsedMs(started),
+                provider = "unavailable",
+            )
+        }
+
+        val bounded = controls.take(MAX_CONTROLS)
+        val idByChoice = LinkedHashMap<String, String>(bounded.size)
+        bounded.forEachIndexed { idx, ctrl ->
+            idByChoice["c${idx + 1}"] = ctrl.id
+        }
+
+        val payload = buildJsonObject {
+            put("model", prefs.decisionModel.ifBlank { LivePrefs.DEFAULT_DECISION_MODEL })
+            put("input", buildString {
+                append("Goal: ").append(goal.trim().take(300))
+                if (subStep.isNotBlank()) append("\nCurrent sub-step: ").append(subStep.trim().take(240))
+                if (activeWindow.isNotBlank()) append("\nActive window: ").append(activeWindow.trim().take(120))
+                if (recentActions.isNotEmpty()) {
+                    append("\nRecent actions: ").append(recentActions.takeLast(4).joinToString("; "))
+                }
+                append("\nLive UI controls:")
+                if (bounded.isEmpty()) {
+                    append("\n(none)")
+                } else {
+                    bounded.forEachIndexed { idx, ctrl ->
+                        append("\n").append(idx + 1).append(" (c").append(idx + 1).append("): ")
+                            .append(ctrl.compactDescription())
+                    }
+                }
+            })
+            put("questions", buildJsonArray {
+                add(buildJsonObject {
+                    put("type", "choice")
+                    put("name", "target")
+                    put(
+                        "instructions",
+                        "Pick the exact UI control (c1..cN) that completes the current sub-step, or wait if the UI is loading, done if already achieved, or replan if no listed control fits.",
+                    )
+                    put("choices", buildJsonArray {
+                        bounded.forEachIndexed { idx, ctrl ->
+                            add(buildJsonObject {
+                                put("value", "c${idx + 1}")
+                                put("description", ctrl.compactDescription().ifBlank { ctrl.id })
+                            })
+                        }
+                        add(buildJsonObject {
+                            put("value", "wait")
+                            put("description", "UI is still loading or transitioning; wait briefly before acting.")
+                        })
+                        add(buildJsonObject {
+                            put("value", "done")
+                            put("description", "The goal or current sub-step is already satisfied on screen.")
+                        })
+                        add(buildJsonObject {
+                            put("value", "replan")
+                            put("description", "No listed control clearly matches; return to full vision planning.")
+                        })
+                    })
+                })
+            })
+        }
+
+        val base = prefs.plannerBaseUrl.trimEnd('/')
+        val req = Request.Builder()
+            .url("$base/decisions")
+            .header("Authorization", "Bearer ${prefs.openAiApiKey.trim()}")
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        try {
+            ensureActive()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val raw = resp.body?.string().orEmpty()
+                val root = json.parseToJsonElement(raw).jsonObject
+                val answers = root["answers"]?.jsonArray ?: error("Missing answers")
+                val answer = answers.firstOrNull {
+                    (it as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull == "target"
+                }?.jsonObject ?: answers.first().jsonObject
+                val choice = answer["choice"]?.jsonPrimitive?.contentOrNull
+                    ?: answer["value"]?.jsonPrimitive?.contentOrNull
+                    ?: error("Missing choice")
+                val confidence = answer["probability"]?.jsonPrimitive?.doubleOrNull
+                    ?: answer["confidence"]?.jsonPrimitive?.doubleOrNull
+                    ?: 1.0
+                val latency = elapsedMs(started)
+                when (choice) {
+                    "wait" -> TargetSelectionResult(TargetSelectionOutcome.Wait, null, confidence, latency)
+                    "done" -> TargetSelectionResult(TargetSelectionOutcome.Done, null, confidence, latency)
+                    "replan" -> TargetSelectionResult(TargetSelectionOutcome.Replan, null, confidence, latency)
+                    else -> {
+                        val controlId = idByChoice[choice] ?: error("Unknown target choice: $choice")
+                        TargetSelectionResult(TargetSelectionOutcome.Control, controlId, confidence, latency)
+                    }
+                }
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            TargetSelectionResult(
+                outcome = TargetSelectionOutcome.Unavailable,
+                latencyMs = elapsedMs(started),
+                provider = "unavailable",
+            )
+        }
+    }
+
+    companion object {
+        const val MAX_CONTROLS = 24
     }
 }
 
 internal fun parseDecisionResponse(root: JsonElement, latencyMs: Long, provider: String): DecisionOutput {
     val obj = root.jsonObject
     val map = mutableMapOf<String, JsonElement>()
+    var routeConfidence: Double? = null
 
-    // Support flat JSON, `decisions` object/array, or `results` object/array.
+    // Support flat JSON, OpenAI `answers` array (`choice` / `predicate` + `probability`),
+    // and custom Jev/Clef `decisions` / `results` / `output` objects or arrays.
     obj.forEach { (k, v) -> map[k] = v }
-    for (containerKey in listOf("decisions", "results", "output")) {
+    for (containerKey in listOf("decisions", "results", "output", "answers")) {
         when (val node = obj[containerKey]) {
             is JsonObject -> node.forEach { (k, v) -> map[k] = v }
             is JsonArray -> node.forEach { item ->
                 val itemObj = item as? JsonObject ?: return@forEach
                 val name = itemObj["name"]?.jsonPrimitive?.contentOrNull ?: return@forEach
-                val value = itemObj["value"] ?: itemObj["result"] ?: itemObj["choice"] ?: return@forEach
+                val type = itemObj["type"]?.jsonPrimitive?.contentOrNull?.lowercase()
+                val value: JsonElement = when (type) {
+                    "choice" -> {
+                        if (name == "route") {
+                            routeConfidence = itemObj["probability"]?.jsonPrimitive?.doubleOrNull
+                                ?: itemObj["confidence"]?.jsonPrimitive?.doubleOrNull
+                        }
+                        itemObj["choice"] ?: itemObj["value"] ?: itemObj["result"] ?: return@forEach
+                    }
+                    "predicate" -> {
+                        val prob = itemObj["probability"]?.jsonPrimitive?.doubleOrNull
+                        if (prob != null) JsonPrimitive(prob >= 0.5)
+                        else itemObj["value"] ?: itemObj["result"] ?: itemObj["answer"] ?: return@forEach
+                    }
+                    else -> {
+                        itemObj["value"] ?: itemObj["result"] ?: itemObj["choice"]
+                            ?: itemObj["probability"]?.jsonPrimitive?.doubleOrNull?.let { JsonPrimitive(it >= 0.5) }
+                            ?: return@forEach
+                    }
+                }
                 map[name] = value
             }
             else -> Unit
@@ -343,7 +598,7 @@ internal fun parseDecisionResponse(root: JsonElement, latencyMs: Long, provider:
     val routeRaw = extractString(map["route"])?.lowercase() ?: "screen_action"
     val route = when (routeRaw) {
         "chat_agent", "assistant", "assistant_agent", "agent", "not_for_me" -> LiveRoute.ChatAgent
-        "ignore", "noise", "none" -> LiveRoute.Ignore
+        "ignore", "noise", "none", "aside" -> LiveRoute.Ignore
         else -> LiveRoute.ScreenAction
     }
     val irreversible = extractBool(map["irreversible"]) == true
@@ -357,18 +612,22 @@ internal fun parseDecisionResponse(root: JsonElement, latencyMs: Long, provider:
         attachScreenForAgent = needsScreen,
         latencyMs = latencyMs,
         provider = provider,
+        confidence = routeConfidence,
     )
 }
 
 private fun extractString(el: JsonElement?): String? = when (el) {
     is JsonPrimitive -> el.contentOrNull
-    is JsonObject -> el["value"]?.jsonPrimitive?.contentOrNull ?: el["choice"]?.jsonPrimitive?.contentOrNull
+    is JsonObject -> el["choice"]?.jsonPrimitive?.contentOrNull ?: el["value"]?.jsonPrimitive?.contentOrNull
     else -> null
 }
 
 private fun extractBool(el: JsonElement?): Boolean? = when (el) {
-    is JsonPrimitive -> el.booleanOrNull ?: el.contentOrNull?.equals("true", ignoreCase = true)
-    is JsonObject -> el["value"]?.jsonPrimitive?.booleanOrNull
+    is JsonPrimitive -> el.booleanOrNull
+        ?: el.doubleOrNull?.let { it >= 0.5 }
+        ?: el.contentOrNull?.equals("true", ignoreCase = true)
+    is JsonObject -> el["probability"]?.jsonPrimitive?.doubleOrNull?.let { it >= 0.5 }
+        ?: el["value"]?.jsonPrimitive?.booleanOrNull
     else -> null
 }
 

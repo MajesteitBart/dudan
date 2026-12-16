@@ -457,6 +457,39 @@ class LiveVisualObserver internal constructor(
     }
 
     /**
+     * Returns the newest observed [HelperFrame] when it is still actionable, uninterrupted, and
+     * at most [maxAgeMs] old so the acting loop can skip a redundant snapshot RPC.
+     */
+    fun freshFrameIfRecent(
+        maxAgeMs: Long = 120L,
+        targetMonitor: Int? = null,
+        requireWindows: Boolean = false,
+    ): HelperFrame? = synchronized(lock) {
+        if (!isActivelyConsentedLocked()) return null
+        val obs = latestObservation ?: return null
+        val frame = latestHelperFrame ?: return null
+        if (frame.jpegB64.isBlank()) return null
+        if (!obs.actionable ||
+            obs.source == ObservationSource.Recall ||
+            obs.source == ObservationSource.NativeRing
+        ) {
+            return null
+        }
+        if (obs.sessionGen != sessionGen || obs.actionEpoch != actionEpoch) return null
+        if (openGapSinceMs != null || gaps.any { it.endMs > obs.observedAtMs }) return null
+        val now = nowMs()
+        if (obs.ageMs(now) > maxAgeMs.coerceAtLeast(0L)) return null
+        if (targetMonitor != null && obs.monitorIndex != targetMonitor) return null
+        if (requireWindows && frame.windows == null) return null
+        val cursorIsNewer = latestCursorAtMs > obs.observedAtMs
+        if (cursorIsNewer) {
+            if (latestCursorActiveMonitor != null && latestCursorActiveMonitor != obs.monitorIndex) return null
+            if (latestCursorActiveWindow != null && latestCursorActiveWindow != obs.activeWindow) return null
+        }
+        frame
+    }
+
+    /**
      * Returns fresh visual context for decisions, contextual questions, or planning.
      *
      * Reuses sub-150 ms changed-frame events (or confirmed unchanged stream state) with zero extra
@@ -888,6 +921,88 @@ class LiveVisualObserver internal constructor(
     }
 
     /**
+     * Summarizes what visually changed over the last [sinceSeconds] seconds for questions like
+     * "What changed since I last looked?", explicitly naming any unshared or missing observation
+     * intervals rather than guessing across gaps.
+     */
+    fun describeWhatChanged(sinceSeconds: Int = 15): String = synchronized(lock) {
+        val requestedSecs = sinceSeconds.coerceAtLeast(1)
+        if (!isActivelyConsentedLocked()) {
+            return "Screen sharing is inactive, so I cannot tell what changed in the last ${requestedSecs}s."
+        }
+        val now = nowMs()
+        pruneLocked(now)
+        val maxWindowSecs = (config.retentionMs / 1_000L).toInt().coerceAtLeast(1)
+        val clampedSecs = requestedSecs.coerceAtMost(maxWindowSecs)
+        val windowStart = now - clampedSecs * 1_000L
+
+        val changes = recentChangesLocked(sinceMs = windowStart, limit = 10)
+            .filter { it.kind != VisualChangeKind.GapDetected && it.kind != VisualChangeKind.GapRecovered }
+        val notableChanges = changes.filter { it.kind != VisualChangeKind.Initial }
+        val missingNotes = mutableListOf<String>()
+
+        if (requestedSecs > maxWindowSecs) {
+            missingNotes += "local recall only covers the last ${maxWindowSecs}s"
+        }
+
+        val firstObsAt = metadataTimeline.firstOrNull()?.observedAtMs
+        if (firstObsAt == null) {
+            missingNotes += "no screen frame has been observed yet in the last ${clampedSecs}s"
+        } else if (firstObsAt > windowStart + config.gapThresholdMs) {
+            val unobservedMs = (firstObsAt - windowStart).coerceAtLeast(0L)
+            val observedMs = (now - firstObsAt).coerceAtLeast(0L)
+            missingNotes += "first ${formatDurationShort(unobservedMs)} unshared/unobserved (observation started ${formatDurationShort(observedMs)} ago)"
+        }
+
+        val windowGaps = recordedGapsLocked(sinceMs = windowStart, includeOpenAtNow = now)
+        for (gap in windowGaps) {
+            val clippedStart = maxOf(gap.startMs, windowStart)
+            val clippedDur = (gap.endMs - clippedStart).coerceAtLeast(0L)
+            if (clippedDur <= 0L && gap.durationMs <= 0L) continue
+            val durLabel = formatDurationShort(maxOf(clippedDur, gap.durationMs))
+            val endedAgo = (now - gap.endMs).coerceAtLeast(0L)
+            val tail = if (openGapSinceMs != null && gap.startMs == openGapSinceMs) {
+                "ongoing"
+            } else {
+                "ended ${formatDurationShort(endedAgo)} ago"
+            }
+            missingNotes += "$durLabel missing (${gap.reason}, $tail)"
+        }
+
+        val lastConfirmed = lastConfirmedAtMs
+        if (openGapSinceMs == null && lastConfirmed != null && now - lastConfirmed > config.gapThresholdMs) {
+            val silentMs = (now - lastConfirmed).coerceAtLeast(0L)
+            missingNotes += "last ${formatDurationShort(silentMs)} unobserved (stream_gap, ongoing)"
+        }
+
+        val latest = latestObservation
+        buildString {
+            when {
+                notableChanges.isNotEmpty() -> {
+                    append("Changes in the last ${clampedSecs}s: ")
+                    append(notableChanges.takeLast(6).joinToString("; ") { ev ->
+                        val ago = formatDurationShort((now - ev.tsMs).coerceAtLeast(0L))
+                        "$ago ago: ${ev.detail}"
+                    })
+                    append(".")
+                }
+                latest != null -> {
+                    val winLabel = latest.activeWindow.ifBlank { latest.activeProcess.ifBlank { "desktop" } }
+                    append("No visible changes observed in the last ${clampedSecs}s on Monitor ${latest.monitorIndex} ('$winLabel').")
+                }
+                else -> {
+                    append("No screen activity observed in the last ${clampedSecs}s.")
+                }
+            }
+            if (missingNotes.isNotEmpty()) {
+                append(" Missing/unobserved interval(s): ")
+                append(missingNotes.joinToString("; "))
+                append(".")
+            }
+        }.take(520)
+    }
+
+    /**
      * Validates that [observation] is still fresh, belongs to the active consented session, has not
      * been invalidated by user takeover or control changes, and is not a historical recall frame.
      */
@@ -997,6 +1112,23 @@ class LiveVisualObserver internal constructor(
     fun remainingDelayMs(requestedDelayMs: Long, observation: VisualObservation): Long {
         if (requestedDelayMs <= 0L) return 0L
         return (requestedDelayMs - observation.totalVisualAgeMs(nowMs())).coerceAtLeast(0L)
+    }
+
+    /**
+     * Subtracts time already elapsed since [frameCapturedAtMs] from [requestedMs] so
+     * `LiveCommand.Wait` does not double-count capture, network, and planner latency.
+     * Supports both observer monotonic timestamps and Unix epoch timestamps (`HelperFrame.tsMs`).
+     */
+    fun remainingDelayMs(requestedMs: Long, frameCapturedAtMs: Long): Long {
+        if (requestedMs <= 0L) return 0L
+        if (frameCapturedAtMs <= 0L) return requestedMs
+        val observerNow = nowMs()
+        val effectiveNow = if (frameCapturedAtMs >= EPOCH_MS_THRESHOLD && observerNow < EPOCH_MS_THRESHOLD) {
+            System.currentTimeMillis()
+        } else {
+            observerNow
+        }
+        return Companion.remainingDelayMs(requestedMs, frameCapturedAtMs, effectiveNow)
     }
 
     /**
@@ -1750,6 +1882,30 @@ class LiveVisualObserver internal constructor(
     )
 
     companion object {
+        private const val EPOCH_MS_THRESHOLD = 1_000_000_000_000L
+
+        /** Computes remaining wait time after subtracting elapsed time since [frameCapturedAtMs]. */
+        fun remainingDelayMs(
+            requestedMs: Long,
+            frameCapturedAtMs: Long,
+            nowMs: Long = System.currentTimeMillis(),
+        ): Long {
+            if (requestedMs <= 0L) return 0L
+            if (frameCapturedAtMs <= 0L) return requestedMs
+            val elapsed = (nowMs - frameCapturedAtMs).coerceAtLeast(0L)
+            return (requestedMs - elapsed).coerceAtLeast(0L)
+        }
+
+        private fun formatDurationShort(durationMs: Long): String {
+            val ms = durationMs.coerceAtLeast(0L)
+            return when {
+                ms < 1_000L -> "${ms}ms"
+                ms % 1_000L == 0L -> "${ms / 1_000L}s"
+                ms < 10_000L -> String.format(java.util.Locale.US, "%.1fs", ms / 1_000.0)
+                else -> "${ms / 1_000L}s"
+            }
+        }
+
         private fun decodeValidJpeg(jpegB64: String, maxBytes: Int): ByteArray? {
             val trimmed = jpegB64.trim()
             if (trimmed.isEmpty()) return null

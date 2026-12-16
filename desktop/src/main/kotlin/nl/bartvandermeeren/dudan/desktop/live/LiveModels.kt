@@ -1,5 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import kotlinx.serialization.Serializable
+
 /** How Dudan Live listens for voice commands. */
 enum class LiveActivationMode(val id: String) {
     PushToTalk("push_to_talk"),
@@ -44,9 +46,29 @@ enum class SttProvider(val id: String) {
 }
 
 /**
+ * Compact UI Automation control metadata supplied to the planner so it can target controls by ID
+ * via `click_el <id>` with exact pixel coordinates.
+ */
+@Serializable
+data class UiElementSummary(
+    val id: Int,
+    val name: String,
+    val controlType: String,
+    val x: Int,
+    val y: Int,
+    val w: Int,
+    val h: Int,
+    val centerX: Int = x + w / 2,
+    val centerY: Int = y + h / 2,
+    val focused: Boolean = false,
+)
+
+/**
  * All Dudan Live preferences, Sign in with ChatGPT credentials, and DPAPI-protected API keys.
- * The live screen planner connects directly via Sign in with ChatGPT (Astra 6.3 Low, priority tier,
- * persistent WebSocket), while Decisions API and voice transcription use the OpenAI API key.
+ * Default live screen planner: Terra (`gpt-6.1-terra`) with Fast (`service_tier: "priority"`)
+ * over a persistent WebSocket (`wss://api.openai.com/v1/responses`), while Astra 6.3
+ * (`gpt-6.3-astra`) remains supported when selected. Decisions API and voice transcription use
+ * the OpenAI API key.
  */
 data class LivePrefs(
     val enabled: Boolean = false,
@@ -54,6 +76,7 @@ data class LivePrefs(
     val hotkey: String = DEFAULT_HOTKEY,
     val chatGpt: ChatGptAuth = ChatGptAuth(),
     val openAiApiKey: String = "",
+    /** Legacy field retained with empty default for backward-compatible settings.json loading. */
     val geminiApiKey: String = "",
     val decisionProvider: DecisionProvider = DecisionProvider.OpenAiDecisions,
     val decisionEndpoint: String = "",
@@ -70,6 +93,9 @@ data class LivePrefs(
     val overlayBgHex: String = "#12151C",
     val overlayInkHex: String = "#F3F5F8",
     val rollingContextDir: String = "",
+    val plannerReasoningEffort: String = DEFAULT_PLANNER_REASONING_EFFORT,
+    val microphoneDevice: String = "",
+    val shareScreenOnStart: Boolean = true,
 ) {
     val hasPlannerCredentials: Boolean
         get() = (chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(plannerBaseUrl)) ||
@@ -87,8 +113,9 @@ data class LivePrefs(
 
     companion object {
         const val DEFAULT_HOTKEY = "rctrl"
-        const val DEFAULT_PLANNER_MODEL = "gpt-6.3-astra"
+        const val DEFAULT_PLANNER_MODEL = "gpt-6.1-terra"
         const val DEFAULT_PLANNER_TIER = "priority"
+        const val DEFAULT_PLANNER_REASONING_EFFORT = "auto"
         const val DEFAULT_DECISION_MODEL = "gpt-6-luna"
         const val DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
@@ -146,6 +173,34 @@ sealed interface LiveCommand {
     data class AskUser(val question: String) : LiveCommand
 
     data class Wait(val ms: Long) : LiveCommand
+
+    data class ClickElement(
+        val elementId: Int,
+        val button: String = "left",
+        val count: Int = 1,
+        val label: String = "",
+        val risky: Boolean = false,
+    ) : LiveCommand
+
+    data class Annotate(
+        val kind: String,
+        val x: Int,
+        val y: Int,
+        val w: Int = 0,
+        val h: Int = 0,
+        val label: String = "",
+        val colorHex: String = "",
+    ) : LiveCommand
+
+    data object ClearAnnotations : LiveCommand
+
+    data class ArrangeWindow(
+        val layout: String,
+        val target: String = "",
+        val monitorIndex: Int? = null,
+    ) : LiveCommand
+
+    data class LaunchApp(val target: String) : LiveCommand
 
     data class Highlight(val x: Int, val y: Int, val width: Int, val height: Int, val label: String = "") : LiveCommand
 

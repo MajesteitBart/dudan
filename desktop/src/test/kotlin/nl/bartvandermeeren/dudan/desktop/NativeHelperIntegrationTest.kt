@@ -84,6 +84,7 @@ class NativeHelperIntegrationTest {
                 previousId = next.frameId
             }
             assertTrue(rpc("ring_list").getValue("frames").jsonArray.isEmpty())
+            assertTrue(rpc("ring_clear").getValue("cleared").jsonPrimitive.boolean)
             assertEquals("frame not found", rpc("ring_get", false) {
                 put("frame_id", frame.frameId)
             }.getValue("error").jsonPrimitive.content)
@@ -104,6 +105,10 @@ class NativeHelperIntegrationTest {
         assertTrue(frame.foregroundHwnd != 0L)
         assertTrue(frame.activeWindow.isEmpty() && frame.activeProcess.isEmpty())
         assertNull(frame.windows)
+        assertValidDecodedJpeg(frame)
+    }
+
+    private fun assertValidDecodedJpeg(frame: HelperFrame) {
         val jpeg = Base64.getDecoder().decode(frame.jpegB64)
         val image = ImageIO.read(MemoryCacheImageInputStream(jpeg.inputStream()))
         assertEquals(frame.imageWidth, image.width)
@@ -120,7 +125,9 @@ class NativeHelperIntegrationTest {
             assertTrue(client.start())
             for (includeWindows in listOf(true, false)) {
                 val frame = client.snapshot(maxWidth = 1280, quality = 78, includeWindows = includeWindows)
-                assertForegroundFrame(frame)
+                assertTrue("Unexpected backend: ${frame.backend}", frame.backend in setOf("dxgi", "gdi", "foreground"))
+                assertTrue(frame.foregroundHwnd != 0L)
+                assertValidDecodedJpeg(frame)
                 assertTrue(frame.imageWidth in 1..1280 && frame.imageHeight in 1..1280)
                 if (includeWindows) {
                     val monitor = frame.monitors!!.single { it.index == frame.monitorIndex }
@@ -128,13 +135,63 @@ class NativeHelperIntegrationTest {
                     assertEquals(monitor.y, frame.originY)
                     assertEquals(monitor.width, frame.screenWidth)
                     assertEquals(monitor.height, frame.screenHeight)
+                    assertNotNull(frame.windows)
                 } else {
                     assertNull(frame.monitors)
+                    assertNull(frame.windows)
                 }
                 assertTrue(client.ringList().isEmpty())
                 val failure = runCatching { client.ringGet(frame.frameId) }.exceptionOrNull()
                 assertTrue(failure?.message.orEmpty().contains("frame not found"))
             }
+        } finally {
+            client.close()
+            assertFalse(client.isRunning)
+        }
+    }
+
+    /** Requires an isolated Windows session. Verifies turn leases, UIA, ring_clear, and overlay annotations. */
+    @Test
+    fun realHelperSupportsTurnLeaseUiaAndOverlayAnnotations() = runBlocking {
+        assumeTrue(System.getenv("DUDAN_REAL_DESKTOP_TEST") == "1")
+        val exe = releaseExe()
+        val client = NativeHelperClient(exeResolver = { exe })
+        try {
+            assertTrue(client.start())
+            assertTrue("Expected authorize_turn capability", client.supportsLease)
+            assertTrue("Expected uia capability", "uia" in client.capabilities)
+            assertTrue("Expected overlay_annotations capability", "overlay_annotations" in client.capabilities)
+
+            assertTrue(client.ringClear())
+
+            client.setActing(true, gen = 1L)
+            val lease = client.authorizeTurn(gen = 1L, maxSteps = 4, ttlMs = 5_000L, allowHwndChange = false)
+            assertTrue(lease.leaseId > 0L)
+            assertEquals(1L, lease.gen)
+            assertEquals(4, lease.maxSteps)
+            client.setActing(false, gen = 1L)
+
+            val uia = client.listUiElements(maxElements = 20, timeoutMs = 100L)
+            assertTrue("Expected valid HWND from UIA", uia.hwnd != 0L)
+            assertTrue(uia.uiaMs <= 500L)
+
+            client.overlayAnnotations(
+                listOf(
+                    nl.bartvandermeeren.dudan.desktop.live.LiveOverlayAnnotation(
+                        id = "smoke_1",
+                        kind = "box",
+                        x = 100,
+                        y = 100,
+                        w = 80,
+                        h = 40,
+                        label = "Smoke",
+                        ttlMs = 1_500L,
+                    ),
+                ),
+                mode = "replace",
+            )
+            client.overlayAnnotations(emptyList(), mode = "clear")
+            client.overlayClear()
         } finally {
             client.close()
             assertFalse(client.isRunning)

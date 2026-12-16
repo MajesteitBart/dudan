@@ -1,31 +1,40 @@
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::{BOOL, PWSTR};
+use serde_json::json;
+use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+    GetKeyState, GetKeyboardLayout, MapVirtualKeyExW, SendInput, VkKeyScanExW, HKL, INPUT,
+    INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetForegroundWindow, ShowWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_RESTORE,
+    BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
 };
 
-use crate::capture::{enumerate_monitors, monitor_for_rect, Ticket};
+use crate::capture::{
+    enumerate_monitor_layouts, enumerate_monitors, monitor_for_rect, Ticket, WorkRect,
+};
 use crate::privacy;
-use crate::protocol::{MonitorInfo, WindowInfo};
+use crate::protocol::{MonitorInfo, RectDto, WindowInfo};
 
 /// Magic `dwExtraInfo` tag stamped on every event Dudan injects so our low-level hooks
 /// ignore Dudan's own input and only trip on real physical user mouse/keyboard input.
@@ -49,28 +58,29 @@ impl CursorSpeed {
         }
     }
 
-    fn steps_and_delay(self, dist: f64) -> (u32, u64) {
+    pub fn steps_and_delay(self, dist: f64) -> (u32, u64) {
         match self {
             Self::Instant => (1, 0),
             Self::Fast => {
                 if dist < 24.0 {
                     (1, 0)
                 } else {
-                    (((dist / 65.0).clamp(4.0, 14.0)) as u32, 4)
+                    // With 1ms timer resolution, 3–8 steps at 2ms/step yields a crisp ~10–22ms move.
+                    (((dist / 160.0).round().clamp(3.0, 8.0)) as u32, 2)
                 }
             }
             Self::Normal => {
                 if dist < 16.0 {
                     (1, 0)
                 } else {
-                    (((dist / 35.0).clamp(8.0, 24.0)) as u32, 6)
+                    (((dist / 55.0).round().clamp(6.0, 16.0)) as u32, 4)
                 }
             }
             Self::Slow => {
                 if dist < 12.0 {
                     (1, 0)
                 } else {
-                    (((dist / 20.0).clamp(14.0, 38.0)) as u32, 8)
+                    (((dist / 30.0).round().clamp(12.0, 28.0)) as u32, 6)
                 }
             }
         }
@@ -315,6 +325,7 @@ impl InputGuard {
         self.revoked.fetch_add(1, Ordering::AcqRel);
         self.aborted.store(true, Ordering::Release);
         self.acting.store(false, Ordering::Release);
+        privacy::invalidate_unlock_cache();
     }
 
     pub fn is_aborted(&self) -> bool {
@@ -371,7 +382,9 @@ impl std::ops::Deref for Action<'_> {
 }
 
 impl Action<'_> {
-    fn check(&self) -> Result<(), String> {
+    /// Authoritative check at action start: always verifies desktop unlock live (priming the
+    /// 100ms foreground-bound cache for intermediate steps).
+    pub fn check_start(&self) -> Result<(), String> {
         self.check_action_allowed(Some(self.ticket.gen))?;
         if !self.ticket.fresh() {
             return Err("stale frame".into());
@@ -382,12 +395,25 @@ impl Action<'_> {
         Ok(())
     }
 
+    /// Fast per-step check: ALWAYS verifies `guard` revocation/generation/freshness, and uses
+    /// the 100ms foreground-bound unlock cache (which re-checks live on desktop/HWND change).
+    fn check_step(&self) -> Result<(), String> {
+        self.check_action_allowed(Some(self.ticket.gen))?;
+        if !self.ticket.fresh() {
+            return Err("stale frame".into());
+        }
+        if !privacy::unlocked_cached() {
+            return Err(privacy::BLOCKED.into());
+        }
+        Ok(())
+    }
+
     fn commit<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         self.with_ownership(self.ticket.gen, || {
             if !self.ticket.fresh() {
                 return Err("stale frame".into());
             }
-            if !privacy::unlocked() {
+            if !privacy::unlocked_cached() {
                 return Err(privacy::BLOCKED.into());
             }
             self.injecting.store(self.ticket.gen, Ordering::Release);
@@ -408,7 +434,7 @@ impl Action<'_> {
         if inputs.is_empty() {
             return Ok(());
         }
-        self.check()?;
+        self.check_step()?;
         self.commit(|| deliver(inputs, raw_send))
     }
 }
@@ -499,13 +525,12 @@ fn key_input(
 }
 
 pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<(), String> {
-    if guard.is_aborted() {
-        return Err("aborted".to_string());
-    }
+    guard.check_start()?;
     let (sx, sy) = checked_cursor()?;
     guard.record_trail(sx, sy);
     let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
     let (steps, delay_ms) = speed.steps_and_delay(dist);
+    let (vx, vy, vw, vh) = virtual_desktop_bounds();
     for i in 1..=steps {
         if guard.is_aborted() {
             return Err("aborted".to_string());
@@ -516,7 +541,7 @@ pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Re
         let cx = sx + ((x - sx) as f64 * eased).round() as i32;
         let cy = sy + ((y - sy) as f64 * eased).round() as i32;
         guard.record_trail(cx, cy);
-        let (ax, ay) = to_abs_virtual(cx, cy);
+        let (ax, ay) = to_abs_virtual_in_bounds(cx, cy, vx, vy, vw, vh);
         guard.send(
             &[mouse_input(
                 ax,
@@ -670,7 +695,7 @@ pub fn drag(
     };
     with_release(
         || {
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(15));
             move_cursor(x2, y2, drag_speed, guard)
         },
         || !guard.ticket.fresh() || guard.check_action_allowed(Some(guard.ticket.gen)).is_err(),
@@ -688,9 +713,7 @@ pub fn scroll(
     dy: i32,
     guard: &Action<'_>,
 ) -> Result<(), String> {
-    if guard.is_aborted() {
-        return Err("aborted".to_string());
-    }
+    guard.check_start()?;
     if let (Some(tx), Some(ty)) = (x, y) {
         move_cursor(tx, ty, CursorSpeed::Fast, guard)?;
     }
@@ -711,10 +734,177 @@ pub fn scroll(
     guard.send(&events, Some(point), true)
 }
 
-pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
-    if guard.is_aborted() {
-        return Err("aborted".to_string());
+const VK_HOLD_MS: u64 = 6;
+const VK_GAP_MS: u64 = 8;
+const SHIFT_SETTLE_MS: u64 = 10;
+const UNICODE_TYPE_PAUSE_MS: u64 = 22;
+
+fn foreground_keyboard_layout() -> HKL {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let hkl = GetKeyboardLayout(tid);
+        if !hkl.0.is_null() {
+            hkl
+        } else {
+            GetKeyboardLayout(0)
+        }
     }
+}
+
+/// Maps a printable BMP character to native virtual-key `INPUT` events (with hardware scan codes)
+/// for the foreground window's keyboard layout (`hkl`).
+///
+/// Returns `None` for non-BMP chars, control chars, chords requiring Ctrl/Alt/AltGr, and dead keys
+/// (both via `MAPVK_VK_TO_CHAR` dead-key bit and an explicit guard for US-International dead-key
+/// punctuation `' " ` ~ ^`), so `type_text` falls back safely to `KEYEVENTF_UNICODE`.
+fn try_vk_inputs(ch: char, hkl: HKL) -> Option<Vec<INPUT>> {
+    if hkl.0.is_null() {
+        return None;
+    }
+    let code = ch as u32;
+    if code < 0x20 || code > 0xFFFF || ch.is_control() {
+        return None;
+    }
+    // Defense-in-depth guard against US-International / European dead keys, including shifted
+    // dead keys like `^` (Shift+6) whose unshifted MAPVK_VK_TO_CHAR lookup does not set bit 31.
+    if matches!(ch, '\'' | '"' | '`' | '~' | '^') {
+        return None;
+    }
+
+    let res = unsafe { VkKeyScanExW(code as u16, hkl) };
+    if res == -1 {
+        return None;
+    }
+    let vk = (res as u16) & 0xFF;
+    let shift_state = ((res as u16) >> 8) & 0xFF;
+    if vk == 0 || vk == 0xFF || shift_state > 1 {
+        return None;
+    }
+
+    // Reject dead keys on the active layout (bit 31 set) or unmapped virtual keys.
+    let mapped = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_CHAR, Some(hkl)) };
+    if mapped == 0 || (mapped & 0x8000_0000) != 0 {
+        return None;
+    }
+
+    let scan = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, Some(hkl)) } as u16;
+    let need_shift = shift_state == 1;
+    let mut inputs = Vec::with_capacity(if need_shift { 4 } else { 2 });
+    let shift_scan = if need_shift {
+        unsafe { MapVirtualKeyExW(0x10, MAPVK_VK_TO_VSC, Some(hkl)) as u16 }
+    } else {
+        0
+    };
+    if need_shift {
+        inputs.push(key_input(0x10, shift_scan, Default::default()));
+    }
+    inputs.push(key_input(vk, scan, Default::default()));
+    inputs.push(key_input(vk, scan, KEYEVENTF_KEYUP));
+    if need_shift {
+        inputs.push(key_input(0x10, shift_scan, KEYEVENTF_KEYUP));
+    }
+    Some(inputs)
+}
+
+/// Dispatches a single character's virtual-key sequence (`[down, up]` or
+/// `[shift_down, down, up, shift_up]`) with realistic key-hold and Shift-settle gaps so WinUI 3 /
+/// RichEditD2DPT never loses Shift state or drops zero-duration pulses, while guaranteeing
+/// reverse-order `KEYEVENTF_KEYUP` release of any held key if aborted mid-character.
+fn deliver_paced_vk_sequence(
+    inputs: &[INPUT],
+    is_aborted: impl Fn() -> bool,
+    mut send_checked: impl FnMut(&[INPUT]) -> Result<(), String>,
+    mut send_release: impl FnMut(&[INPUT]),
+    mut sleep_ms: impl FnMut(u64),
+) -> Result<(), String> {
+    let mut held: Vec<INPUT> = Vec::with_capacity(2);
+    let len = inputs.len();
+
+    let release_all = |held: &mut Vec<INPUT>, send_release: &mut dyn FnMut(&[INPUT])| {
+        while let Some(rel) = held.pop() {
+            send_release(std::slice::from_ref(&rel));
+        }
+    };
+
+    for (idx, input) in inputs.iter().enumerate() {
+        let ki = unsafe { input.Anonymous.ki };
+        let is_up = ki.dwFlags.contains(KEYEVENTF_KEYUP);
+
+        if idx > 0 {
+            let prev_ki = unsafe { inputs[idx - 1].Anonymous.ki };
+            let prev_is_up = prev_ki.dwFlags.contains(KEYEVENTF_KEYUP);
+            let delay = if len == 4 && idx == 1 {
+                // Shift down -> key down: let WinUI / TSF latch Shift before key press.
+                SHIFT_SETTLE_MS
+            } else if len == 4 && idx == 3 {
+                // Key up -> Shift up: keep Shift latched until key release settles.
+                SHIFT_SETTLE_MS
+            } else if !prev_is_up && is_up {
+                // Key down -> key up: realistic hold pulse so WinUI never drops 0ms taps.
+                VK_HOLD_MS
+            } else {
+                0
+            };
+            if delay > 0 {
+                sleep_ms(delay);
+            }
+        }
+
+        if !is_up {
+            if is_aborted() {
+                release_all(&mut held, &mut send_release);
+                return Err("aborted".to_string());
+            }
+            if let Err(err) = send_checked(std::slice::from_ref(input)) {
+                release_all(&mut held, &mut send_release);
+                return Err(err);
+            }
+            held.push(key_input(
+                ki.wVk.0,
+                ki.wScan,
+                ki.dwFlags | KEYEVENTF_KEYUP,
+            ));
+        } else {
+            match send_checked(std::slice::from_ref(input)) {
+                Ok(()) => {
+                    let _ = held.pop();
+                }
+                Err(err) => {
+                    // Always release held keys (including this key-up) even after takeover/abort.
+                    release_all(&mut held, &mut send_release);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn send_paced_vk_sequence(inputs: &[INPUT], guard: &Action<'_>) -> Result<(), String> {
+    deliver_paced_vk_sequence(
+        inputs,
+        || guard.is_aborted(),
+        |slice| guard.send(slice, None, false),
+        |slice| {
+            let _ = raw_send(slice);
+        },
+        |ms| thread::sleep(Duration::from_millis(ms)),
+    )
+}
+
+/// Lossless per-character typing with native virtual-key injection for standard layout characters
+/// (paced key-hold + Shift-settle with 1ms timer resolution) and paced `KEYEVENTF_UNICODE`
+/// fallback (22ms/code-unit) for dead keys, accented/non-ASCII characters, and surrogate pairs so
+/// Windows 11 WinUI 3 / RichEditD2DPT editors (such as Notepad) never drop, shift-corrupt, or
+/// coalesce `VK_PACKET` bursts.
+pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
+    guard.check_start()?;
     let visible: String = text
         .chars()
         .map(|c| {
@@ -726,58 +916,108 @@ pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
         })
         .collect();
     let show_bubble = visible.trim().chars().count() >= 1;
-    let total_chars = text.chars().count();
-    let smooth_pacing = show_bubble && total_chars <= 56;
+    let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
+    let total_chars = chars.len();
+    let hkl = foreground_keyboard_layout();
+    let caps_lock_on = unsafe { (GetKeyState(0x14) & 1) != 0 };
     let mut shown = String::with_capacity(visible.len().min(64));
 
     if show_bubble {
         guard.set_typing_progress(String::new(), true);
     }
 
-    let mut batch = Vec::with_capacity(64);
-    for ch in text.chars() {
+    let mut prev_was_vk = false;
+    for (idx, &ch) in chars.iter().enumerate() {
         if guard.is_aborted() {
             guard.clear_typing_progress();
             return Err("aborted".to_string());
         }
+        let is_last = idx + 1 == total_chars;
         match ch {
             '\n' => {
                 // Insert a soft line break (Shift+Enter) rather than bare Return so typing
                 // multiline text into chat composers never submits unconfirmed messages.
-                batch.extend_from_slice(&line_break_inputs());
+                let inputs = line_break_inputs();
+                send_paced_vk_sequence(&inputs, guard)?;
+                prev_was_vk = true;
                 shown.push(' ');
+                if show_bubble {
+                    guard.set_typing_progress(format_typing_tail(&shown, 42), !is_last);
+                }
+                if !is_last {
+                    thread::sleep(Duration::from_millis(VK_GAP_MS));
+                }
             }
-            '\r' => {}
             '\t' => {
-                batch.push(key_input(0x09, 0, Default::default()));
-                batch.push(key_input(0x09, 0, KEYEVENTF_KEYUP));
+                let tab_scan =
+                    unsafe { MapVirtualKeyExW(0x09, MAPVK_VK_TO_VSC, Some(hkl)) as u16 };
+                let inputs = [
+                    key_input(0x09, tab_scan, Default::default()),
+                    key_input(0x09, tab_scan, KEYEVENTF_KEYUP),
+                ];
+                send_paced_vk_sequence(&inputs, guard)?;
+                prev_was_vk = true;
                 shown.push(' ');
+                if show_bubble {
+                    guard.set_typing_progress(format_typing_tail(&shown, 42), !is_last);
+                }
+                if !is_last {
+                    thread::sleep(Duration::from_millis(VK_GAP_MS));
+                }
             }
             _ => {
-                let mut buf = [0u16; 2];
-                for unit in ch.encode_utf16(&mut buf).iter().copied() {
-                    batch.push(key_input(0, unit, KEYEVENTF_UNICODE));
-                    batch.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                let vk_inputs = if caps_lock_on && ch.is_alphabetic() {
+                    None
+                } else {
+                    try_vk_inputs(ch, hkl)
+                };
+                if let Some(char_inputs) = vk_inputs {
+                    send_paced_vk_sequence(&char_inputs, guard)?;
+                    prev_was_vk = true;
+                    shown.push(ch);
+                    if show_bubble {
+                        guard.set_typing_progress(format_typing_tail(&shown, 42), !is_last);
+                    }
+                    if !is_last {
+                        thread::sleep(Duration::from_millis(VK_GAP_MS));
+                    }
+                } else {
+                    // When transitioning from a VK key to a VK_PACKET Unicode event, give WinUI 3
+                    // an extra settle margin so the preceding VK key-up finishes draining first.
+                    if prev_was_vk {
+                        thread::sleep(Duration::from_millis(VK_GAP_MS));
+                        if guard.is_aborted() {
+                            guard.clear_typing_progress();
+                            return Err("aborted".to_string());
+                        }
+                    }
+                    let mut buf = [0u16; 2];
+                    let units = ch.encode_utf16(&mut buf);
+                    for (u_idx, &unit) in units.iter().enumerate() {
+                        if u_idx > 0 && guard.is_aborted() {
+                            guard.clear_typing_progress();
+                            return Err("aborted".to_string());
+                        }
+                        let unit_inputs = [
+                            key_input(0, unit, KEYEVENTF_UNICODE),
+                            key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+                        ];
+                        send_paced_vk_sequence(&unit_inputs, guard)?;
+                        if u_idx + 1 == units.len() {
+                            shown.push(ch);
+                            if show_bubble {
+                                guard.set_typing_progress(
+                                    format_typing_tail(&shown, 42),
+                                    !is_last,
+                                );
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(UNICODE_TYPE_PAUSE_MS));
+                    }
+                    prev_was_vk = false;
                 }
-                shown.push(ch);
             }
         }
-        if smooth_pacing {
-            guard.send(&batch, None, false)?;
-            batch.clear();
-            guard.set_typing_progress(format_typing_tail(&shown, 42), true);
-            thread::sleep(Duration::from_millis(12));
-        } else if !batch.is_empty() {
-            guard.send(&batch, None, false)?;
-            batch.clear();
-            if show_bubble {
-                guard.set_typing_progress(format_typing_tail(&shown, 42), true);
-            }
-            thread::sleep(Duration::from_millis(6));
-        }
-    }
-    if !batch.is_empty() {
-        guard.send(&batch, None, false)?;
     }
     if show_bubble {
         guard.set_typing_progress(format_typing_tail(&shown, 42), false);
@@ -897,9 +1137,7 @@ pub fn parse_vk(token: &str) -> Option<(u16, bool)> {
 }
 
 pub fn press_chord(chord: &str, guard: &Action<'_>) -> Result<(), String> {
-    if guard.is_aborted() {
-        return Err("aborted".to_string());
-    }
+    guard.check_start()?;
     let parts: Vec<&str> = chord
         .split('+')
         .map(str::trim)
@@ -1076,34 +1314,566 @@ pub fn list_windows() -> Vec<WindowInfo> {
     state.items
 }
 
-pub fn focus_window(query: &str, guard: &Action<'_>) -> Result<WindowInfo, String> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return Err("empty window query".into());
+fn window_info_from_hwnd(hwnd: HWND) -> Result<WindowInfo, String> {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return Err("window not found".into());
     }
-    let mut matches: Vec<WindowInfo> = list_windows()
-        .into_iter()
-        .filter(|w| {
-            w.title.to_lowercase().contains(&needle) || w.process.to_lowercase().contains(&needle)
-        })
-        .collect();
-    if matches.is_empty() {
-        return Err(format!("no window matching \"{query}\""));
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
-    matches.sort_by_key(|w| (w.minimized, !w.focused));
-    let mut target = matches.remove(0);
-    let hwnd = HWND(target.hwnd as _);
-    guard.check()?;
-    guard.commit(|| unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+    let title = window_title(hwnd);
+    let process = process_name_for_hwnd(hwnd);
+    if !privacy::permitted(&title, &process) || !privacy::shareable(hwnd) {
+        return Err(privacy::BLOCKED.into());
+    }
+    let mut rect = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
+    let w = (rect.right - rect.left).max(0);
+    let h = (rect.bottom - rect.top).max(0);
+    let monitors = enumerate_monitors();
+    let monitor_index = monitor_for_rect(&monitors, rect.left, rect.top, w, h);
+    let fg = unsafe { GetForegroundWindow() };
+    let minimized = unsafe { IsIconic(hwnd).as_bool() };
+    Ok(WindowInfo {
+        pid,
+        hwnd: hwnd.0 as usize as u64,
+        title,
+        process,
+        x: rect.left,
+        y: rect.top,
+        width: w,
+        height: h,
+        monitor_index,
+        focused: fg == hwnd,
+        minimized,
+    })
+}
+
+/// Brings `hwnd` reliably to the foreground, falling back to `AttachThreadInput` +
+/// `BringWindowToTop` + `SetForegroundWindow` when Windows' foreground lock resists.
+unsafe fn force_foreground_window(hwnd: HWND) -> bool {
+    if IsIconic(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    }
+    let _ = SetForegroundWindow(hwnd);
+    if GetForegroundWindow() == hwnd {
+        return true;
+    }
+
+    let fg = GetForegroundWindow();
+    let cur_tid = GetCurrentThreadId();
+    let fg_tid = if !fg.0.is_null() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+    let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+    let attached_target = target_tid != 0
+        && target_tid != cur_tid
+        && target_tid != fg_tid
+        && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+    let _ = BringWindowToTop(hwnd);
+    if !IsIconic(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    let _ = SetForegroundWindow(hwnd);
+
+    if attached_target {
+        let _ = AttachThreadInput(cur_tid, target_tid, false);
+    }
+    if attached_fg {
+        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+    }
+
+    GetForegroundWindow() == hwnd
+}
+
+pub fn focus_window(
+    query: Option<&str>,
+    hwnd_opt: Option<i64>,
+    guard: &Action<'_>,
+) -> Result<WindowInfo, String> {
+    guard.check_start()?;
+    let target_hwnd = if let Some(h) = hwnd_opt.filter(|&h| h > 0) {
+        let candidate = HWND(h as usize as *mut std::ffi::c_void);
+        let _ = window_info_from_hwnd(candidate)?;
+        candidate
+    } else if let Some(q) = query {
+        let needle = q.trim().to_lowercase();
+        if needle.is_empty() {
+            return Err("empty window query".into());
         }
-        let _ = SetForegroundWindow(hwnd);
+        let mut matches: Vec<WindowInfo> = list_windows()
+            .into_iter()
+            .filter(|w| {
+                w.title.to_lowercase().contains(&needle)
+                    || w.process.to_lowercase().contains(&needle)
+            })
+            .collect();
+        if matches.is_empty() {
+            return Err(format!("no window matching \"{q}\""));
+        }
+        matches.sort_by_key(|w| (w.minimized, !w.focused));
+        HWND(matches.remove(0).hwnd as usize as *mut std::ffi::c_void)
+    } else {
+        return Err("hwnd or query required".into());
+    };
+
+    let focused = guard.commit(|| unsafe { Ok(force_foreground_window(target_hwnd)) })?;
+    let mut info = window_info_from_hwnd(target_hwnd)?;
+    info.focused = focused || unsafe { GetForegroundWindow() == target_hwnd };
+    Ok(info)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowLayout {
+    Left,
+    Right,
+    TopHalf,
+    BottomHalf,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Center,
+    Maximize,
+    Minimize,
+    Restore,
+    MoveMonitor,
+}
+
+impl WindowLayout {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" | "left_half" => Ok(Self::Left),
+            "right" | "right_half" => Ok(Self::Right),
+            "top_half" | "top" => Ok(Self::TopHalf),
+            "bottom_half" | "bottom" => Ok(Self::BottomHalf),
+            "top_left" => Ok(Self::TopLeft),
+            "top_right" => Ok(Self::TopRight),
+            "bottom_left" => Ok(Self::BottomLeft),
+            "bottom_right" => Ok(Self::BottomRight),
+            "center" => Ok(Self::Center),
+            "maximize" | "max" => Ok(Self::Maximize),
+            "minimize" | "min" => Ok(Self::Minimize),
+            "restore" => Ok(Self::Restore),
+            "move_monitor" => Ok(Self::MoveMonitor),
+            other => Err(format!("unsupported window layout '{other}'")),
+        }
+    }
+}
+
+/// Computes the exact target window rect inside a monitor's work area (`rcWork`), respecting
+/// taskbars and negative multi-monitor coordinates. Returns `None` for show-state-only commands
+/// (`maximize`, `minimize`, `restore`).
+pub fn compute_arranged_rect(
+    layout: WindowLayout,
+    work: WorkRect,
+    current_rect: Option<WorkRect>,
+) -> Option<RectDto> {
+    let w = (work.right - work.left).max(1);
+    let h = (work.bottom - work.top).max(1);
+    let half_w = w / 2;
+    let half_h = h / 2;
+
+    match layout {
+        WindowLayout::Left => Some(RectDto {
+            x: work.left,
+            y: work.top,
+            width: half_w.max(1),
+            height: h,
+        }),
+        WindowLayout::Right => Some(RectDto {
+            x: work.left + half_w,
+            y: work.top,
+            width: (w - half_w).max(1),
+            height: h,
+        }),
+        WindowLayout::TopHalf => Some(RectDto {
+            x: work.left,
+            y: work.top,
+            width: w,
+            height: half_h.max(1),
+        }),
+        WindowLayout::BottomHalf => Some(RectDto {
+            x: work.left,
+            y: work.top + half_h,
+            width: w,
+            height: (h - half_h).max(1),
+        }),
+        WindowLayout::TopLeft => Some(RectDto {
+            x: work.left,
+            y: work.top,
+            width: half_w.max(1),
+            height: half_h.max(1),
+        }),
+        WindowLayout::TopRight => Some(RectDto {
+            x: work.left + half_w,
+            y: work.top,
+            width: (w - half_w).max(1),
+            height: half_h.max(1),
+        }),
+        WindowLayout::BottomLeft => Some(RectDto {
+            x: work.left,
+            y: work.top + half_h,
+            width: half_w.max(1),
+            height: (h - half_h).max(1),
+        }),
+        WindowLayout::BottomRight => Some(RectDto {
+            x: work.left + half_w,
+            y: work.top + half_h,
+            width: (w - half_w).max(1),
+            height: (h - half_h).max(1),
+        }),
+        WindowLayout::Center => {
+            let cw = ((w as i64 * 3) / 4).clamp(320.min(w as i64), w as i64) as i32;
+            let ch = ((h as i64 * 4) / 5).clamp(240.min(h as i64), h as i64) as i32;
+            Some(RectDto {
+                x: work.left + (w - cw) / 2,
+                y: work.top + (h - ch) / 2,
+                width: cw,
+                height: ch,
+            })
+        }
+        WindowLayout::MoveMonitor => {
+            let (cw, ch) = match current_rect {
+                Some(cur) => {
+                    let raw_w = (cur.right - cur.left).max(200);
+                    let raw_h = (cur.bottom - cur.top).max(160);
+                    (raw_w.min(w), raw_h.min(h))
+                }
+                None => (((w as i64 * 3) / 4) as i32, ((h as i64 * 4) / 5) as i32),
+            };
+            Some(RectDto {
+                x: work.left + (w - cw) / 2,
+                y: work.top + (h - ch) / 2,
+                width: cw.max(1),
+                height: ch.max(1),
+            })
+        }
+        WindowLayout::Maximize | WindowLayout::Minimize | WindowLayout::Restore => None,
+    }
+}
+
+pub fn arrange_window(
+    hwnd_opt: Option<i64>,
+    layout_str: &str,
+    monitor_index: Option<i32>,
+    guard: &Action<'_>,
+) -> Result<serde_json::Value, String> {
+    guard.check_start()?;
+    let layout = WindowLayout::parse(layout_str)?;
+    let target_hwnd = match hwnd_opt {
+        Some(h) if h > 0 => HWND(h as usize as *mut std::ffi::c_void),
+        _ => unsafe { GetForegroundWindow() },
+    };
+    let info = window_info_from_hwnd(target_hwnd)?;
+
+    let layouts = enumerate_monitor_layouts();
+    if layouts.is_empty() {
+        return Err("no monitors available".into());
+    }
+    let target_mon_idx = match monitor_index {
+        Some(idx) if idx >= 0 && (idx as usize) < layouts.len() => idx as usize,
+        Some(_) => return Err("monitor_index out of range".into()),
+        None => info.monitor_index.min(layouts.len() - 1),
+    };
+    let work = layouts[target_mon_idx].work;
+    let cur = WorkRect {
+        left: info.x,
+        top: info.y,
+        right: info.x.saturating_add(info.width),
+        bottom: info.y.saturating_add(info.height),
+    };
+    let desired_rect = compute_arranged_rect(layout, work, Some(cur));
+
+    guard.commit(|| unsafe {
+        match layout {
+            WindowLayout::Minimize => {
+                let _ = ShowWindow(target_hwnd, SW_MINIMIZE);
+            }
+            WindowLayout::Restore => {
+                let _ = ShowWindow(target_hwnd, SW_RESTORE);
+            }
+            WindowLayout::Maximize => {
+                if target_mon_idx != info.monitor_index {
+                    let _ = ShowWindow(target_hwnd, SW_RESTORE);
+                    let w = (work.right - work.left).max(1);
+                    let h = (work.bottom - work.top).max(1);
+                    let _ = SetWindowPos(
+                        target_hwnd,
+                        None,
+                        work.left,
+                        work.top,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+                let _ = ShowWindow(target_hwnd, SW_MAXIMIZE);
+            }
+            _ => {
+                if let Some(rect) = desired_rect {
+                    let _ = ShowWindow(target_hwnd, SW_RESTORE);
+                    SetWindowPos(
+                        target_hwnd,
+                        None,
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    )
+                    .map_err(|_| "SetWindowPos failed".to_string())?;
+                }
+            }
+        }
         Ok(())
     })?;
-    target.focused = true;
-    target.minimized = false;
-    Ok(target)
+
+    // Crossing monitors with different DPI scales can trigger Per-Monitor DPI v2 WM_DPICHANGED
+    // rescaling right after the first SetWindowPos. Wait ~15ms and re-apply the exact target rect.
+    if target_mon_idx != info.monitor_index {
+        if let Some(rect) = desired_rect {
+            thread::sleep(Duration::from_millis(15));
+            guard.commit(|| unsafe {
+                SetWindowPos(
+                    target_hwnd,
+                    None,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+                .map_err(|_| "SetWindowPos failed".to_string())
+            })?;
+        }
+    }
+
+    let updated = window_info_from_hwnd(target_hwnd).unwrap_or(info);
+    let final_rect = desired_rect.unwrap_or(RectDto {
+        x: updated.x,
+        y: updated.y,
+        width: updated.width,
+        height: updated.height,
+    });
+    Ok(json!({
+        "arranged": true,
+        "hwnd": updated.hwnd,
+        "layout": layout_str.trim().to_ascii_lowercase(),
+        "monitor_index": target_mon_idx,
+        "rect": final_rect,
+        "title": updated.title,
+        "process": updated.process,
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedLaunch {
+    pub normalized_target: String,
+    pub shell_target: String,
+    pub kind: &'static str,
+}
+
+fn find_first_existing(paths: &[String]) -> Option<String> {
+    paths.iter().find(|p| Path::new(p).is_file()).cloned()
+}
+
+fn resolve_preferred_browser() -> String {
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let pf86 =
+        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+    let candidates = vec![
+        format!(r"{pf}\Zen Browser\zen.exe"),
+        format!(r"{local}\Programs\Zen Browser\zen.exe"),
+        format!(r"{pf}\Google\Chrome\Application\chrome.exe"),
+        format!(r"{pf86}\Google\Chrome\Application\chrome.exe"),
+        format!(r"{local}\Google\Chrome\Application\chrome.exe"),
+    ];
+    find_first_existing(&candidates).unwrap_or_else(|| "msedge.exe".to_string())
+}
+
+fn resolve_vscode() -> String {
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let candidates = vec![
+        format!(r"{local}\Programs\Microsoft VS Code\Code.exe"),
+        format!(r"{pf}\Microsoft VS Code\Code.exe"),
+    ];
+    find_first_existing(&candidates).unwrap_or_else(|| "code".to_string())
+}
+
+fn resolve_obsidian() -> String {
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let candidates = vec![
+        format!(r"{local}\Programs\obsidian\Obsidian.exe"),
+        format!(r"{local}\Obsidian\Obsidian.exe"),
+    ];
+    find_first_existing(&candidates).unwrap_or_else(|| "obsidian://".to_string())
+}
+
+/// Validates and maps a `launch_app` target to a safe `ShellExecuteW` target.
+/// Allows ONLY `https://` / `http://` URLs, `ms-settings:` URIs, and explicitly allowlisted
+/// safe desktop app aliases. Rejects shell metacharacters, script extensions, arbitrary paths,
+/// and dangerous URI schemes (`file:`, `javascript:`, `cmd:`, `powershell:`, `mshta:`, etc.).
+pub fn validate_launch_target(raw: &str) -> Result<ValidatedLaunch, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("invalid launch target".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("control characters forbidden in launch target".into());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 1. Safe HTTP / HTTPS URLs.
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        let rest = if lower.starts_with("https://") {
+            &trimmed[8..]
+        } else {
+            &trimmed[7..]
+        };
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if host.is_empty() || host.starts_with('.') {
+            return Err("invalid url host".into());
+        }
+        if trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(c, '"' | '\'' | '<' | '>' | '`' | '{' | '}' | '|' | '\\' | '^')
+        }) {
+            return Err("unsafe characters in url".into());
+        }
+        return Ok(ValidatedLaunch {
+            normalized_target: trimmed.to_string(),
+            shell_target: trimmed.to_string(),
+            kind: "url",
+        });
+    }
+
+    // 2. Windows Settings deep-links (`ms-settings:` or `ms-settings:display`, etc.).
+    if let Some(page) = lower.strip_prefix("ms-settings:") {
+        if page.len() <= 64
+            && page
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Ok(ValidatedLaunch {
+                normalized_target: lower.clone(),
+                shell_target: lower,
+                kind: "settings",
+            });
+        }
+        return Err("invalid ms-settings uri".into());
+    }
+
+    // 3. Reject any shell metacharacters, path separators, or arbitrary URI schemes for aliases.
+    if trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '&' | '|'
+                | ';'
+                | '`'
+                | '$'
+                | '<'
+                | '>'
+                | '"'
+                | '\''
+                | '\\'
+                | '/'
+                | ':'
+                | '%'
+                | '^'
+                | '!'
+                | '*'
+                | '?'
+                | '('
+                | ')'
+        )
+    }) {
+        return Err("unsupported or unsafe launch target".into());
+    }
+
+    let resolved: Option<String> = match lower.as_str() {
+        "chrome" | "google chrome" => Some("chrome.exe".into()),
+        "msedge" | "edge" | "microsoft edge" => Some("msedge.exe".into()),
+        "firefox" => Some("firefox.exe".into()),
+        "zen" | "zen browser" => Some("zen.exe".into()),
+        "brave" => Some("brave.exe".into()),
+        "browser" => Some(resolve_preferred_browser()),
+        "notepad" | "kladblok" => Some("notepad.exe".into()),
+        "explorer" | "verkenner" | "files" => Some("explorer.exe".into()),
+        "calc" | "calculator" | "rekenmachine" => Some("calc.exe".into()),
+        "wt" | "terminal" | "windows terminal" => Some("wt.exe".into()),
+        "code" | "vscode" | "vs code" => Some(resolve_vscode()),
+        "obsidian" => Some(resolve_obsidian()),
+        "settings" | "instellingen" => Some("ms-settings:".into()),
+        "spotify" => Some("spotify:".into()),
+        "slack" => Some("slack:".into()),
+        "teams" => Some("msteams:".into()),
+        "outlook" => Some("outlook.exe".into()),
+        "excel" => Some("excel.exe".into()),
+        "word" => Some("winword.exe".into()),
+        "powerpoint" => Some("powerpnt.exe".into()),
+        "paint" | "mspaint" => Some("mspaint.exe".into()),
+        "snip" | "snippingtool" => Some("ms-screenclip:".into()),
+        "taskmgr" | "task manager" => Some("taskmgr.exe".into()),
+        "whatsapp" => Some("whatsapp:".into()),
+        "notion" => Some("notion:".into()),
+        "linear" => Some("linear:".into()),
+        "figma" => Some("figma:".into()),
+        "discord" => Some("discord:".into()),
+        _ => None,
+    };
+
+    let Some(shell_target) = resolved else {
+        return Err(format!("app alias '{trimmed}' is not allowlisted"));
+    };
+
+    Ok(ValidatedLaunch {
+        normalized_target: lower,
+        shell_target,
+        kind: "app",
+    })
+}
+
+pub fn launch_app(target: &str, guard: &Action<'_>) -> Result<serde_json::Value, String> {
+    guard.check_start()?;
+    let spec = validate_launch_target(target)?;
+    let wide_target: Vec<u16> = spec
+        .shell_target
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    guard.commit(|| unsafe {
+        let res = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide_target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if (res.0 as isize) <= 32 {
+            return Err(format!("ShellExecuteW failed ({})", res.0 as isize));
+        }
+        Ok(())
+    })?;
+
+    Ok(json!({
+        "launched": true,
+        "target": spec.normalized_target,
+        "resolved": spec.shell_target,
+        "kind": spec.kind,
+    }))
 }
 
 #[cfg(test)]
@@ -1150,17 +1920,158 @@ mod tests {
     }
 
     #[test]
-    fn cursor_speed_parsing() {
+    fn cursor_speed_parsing_and_fast_budget() {
         assert_eq!(CursorSpeed::parse(Some("slow")), CursorSpeed::Slow);
         assert_eq!(CursorSpeed::parse(Some("normal")), CursorSpeed::Normal);
         assert_eq!(CursorSpeed::parse(Some("instant")), CursorSpeed::Instant);
         assert_eq!(CursorSpeed::parse(None), CursorSpeed::Fast);
+
+        let (steps, delay) = CursorSpeed::Fast.steps_and_delay(1200.0);
+        assert!((3..=8).contains(&steps));
+        assert!((2..=3).contains(&delay));
+        assert!(steps as u64 * delay <= 24);
+    }
+
+    #[test]
+    fn arrange_window_work_area_math_handles_taskbar_and_negative_monitors() {
+        // Secondary left monitor with negative X and bottom taskbar (40px)
+        let work = WorkRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        assert_eq!(
+            compute_arranged_rect(WindowLayout::Left, work, None),
+            Some(RectDto {
+                x: -1920,
+                y: 0,
+                width: 960,
+                height: 1040
+            })
+        );
+        assert_eq!(
+            compute_arranged_rect(WindowLayout::Right, work, None),
+            Some(RectDto {
+                x: -960,
+                y: 0,
+                width: 960,
+                height: 1040
+            })
+        );
+        assert_eq!(
+            compute_arranged_rect(WindowLayout::TopHalf, work, None),
+            Some(RectDto {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 520
+            })
+        );
+        assert_eq!(
+            compute_arranged_rect(WindowLayout::BottomHalf, work, None),
+            Some(RectDto {
+                x: -1920,
+                y: 520,
+                width: 1920,
+                height: 520
+            })
+        );
+        // Move oversized window to smaller monitor clamps dimensions and centers
+        let cur = WorkRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1400,
+        };
+        assert_eq!(
+            compute_arranged_rect(WindowLayout::MoveMonitor, work, Some(cur)),
+            Some(RectDto {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1040
+            })
+        );
+        // Move smaller window preserves size and centers inside work area
+        let small = WorkRect {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        assert_eq!(
+            compute_arranged_rect(WindowLayout::MoveMonitor, work, Some(small)),
+            Some(RectDto {
+                x: -1920 + (1920 - 800) / 2,
+                y: (1040 - 600) / 2,
+                width: 800,
+                height: 600
+            })
+        );
+        // ShowWindow-only layouts return None
+        assert_eq!(compute_arranged_rect(WindowLayout::Maximize, work, None), None);
+        assert_eq!(compute_arranged_rect(WindowLayout::Minimize, work, None), None);
+        assert_eq!(compute_arranged_rect(WindowLayout::Restore, work, None), None);
+        assert!(WindowLayout::parse("invalid_tile").is_err());
+    }
+
+    #[test]
+    fn launch_app_safety_validation_allows_safe_targets_and_rejects_injection() {
+        for safe in [
+            "https://github.com/MajesteitBart/dudan/pulls?state=open&sort=updated",
+            "http://localhost:3000/test",
+            "ms-settings:",
+            "ms-settings:display",
+            "chrome",
+            "msedge",
+            "browser",
+            "notepad",
+            "kladblok",
+            "explorer",
+            "calc",
+            "wt",
+            "code",
+            "obsidian",
+        ] {
+            assert!(
+                validate_launch_target(safe).is_ok(),
+                "expected '{safe}' to be allowed"
+            );
+        }
+
+        for dangerous in [
+            "",
+            "   ",
+            "cmd",
+            "cmd.exe",
+            "powershell",
+            "pwsh",
+            "notepad.exe & calc.exe",
+            "notepad; whoami",
+            "chrome | calc",
+            "C:\\Windows\\System32\\cmd.exe",
+            "\\\\evil-server\\share\\payload.exe",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "ms-settings:display & calc",
+            "https://example.com/\" --evil",
+            "https://example.com/a\ncalc",
+            "https://example.com/a`whoami`",
+            "https://",
+            "script.ps1",
+            "run.bat",
+            "mshta",
+        ] {
+            assert!(
+                validate_launch_target(dangerous).is_err(),
+                "expected '{dangerous}' to be rejected"
+            );
+        }
     }
 
     #[test]
     fn virtual_desktop_abs_mapping_exact_for_left_negative_and_mixed_dpi_monitors() {
-        // Setup 1: Primary 4K landscape + portrait side monitor:
-        // Left portrait (-1440,-425) 1440x2560 + Primary (0,0) 2560x1440 -> virtual (-1440,-425) 4000x2560.
         let (vx, vy, vw, vh) = (-1440, -425, 4000, 2560);
         for &(tx, ty) in &[
             (-1440, -425),
@@ -1177,7 +2088,6 @@ mod tests {
             assert_eq!((inv_x, inv_y), (tx, ty), "exact round-trip for ({tx},{ty})");
         }
 
-        // Setup 2: Three mixed-DPI monitors (Left 125% 1920x1080 at -1920,0; Primary 150% 2560x1440 at 0,0; Right 200% 3840x2160 at 2560,0).
         let (vx2, vy2, vw2, vh2) = (-1920, 0, 8320, 2160);
         for &(tx, ty) in &[
             (-1920, 0),
@@ -1343,5 +2253,187 @@ mod tests {
             assert_eq!(seq[3].Anonymous.ki.wVk.0, 0x10); // VK_SHIFT up
             assert_eq!(seq[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
         }
+    }
+
+    #[test]
+    fn try_vk_inputs_maps_ascii_and_falls_back_for_dead_keys_and_unicode() {
+        let hkl = unsafe { GetKeyboardLayout(0) };
+        assert!(!hkl.0.is_null(), "active keyboard layout must be non-null");
+
+        // Plain lowercase letters, digits, and space map to native VK down + up with scan codes.
+        for ch in ['a', 'h', 'z', '0', '3', ' '] {
+            let inputs = try_vk_inputs(ch, hkl)
+                .unwrap_or_else(|| panic!("expected VK mapping for '{ch}'"));
+            assert_eq!(inputs.len(), 2, "expected unshifted down+up for '{ch}'");
+            unsafe {
+                let down = inputs[0].Anonymous.ki;
+                let up = inputs[1].Anonymous.ki;
+                assert_ne!(down.wVk.0, 0);
+                assert_eq!(down.wVk.0, up.wVk.0);
+                assert_eq!(down.wScan, up.wScan);
+                assert_ne!(down.wScan, 0, "expected hardware scan code for '{ch}'");
+                assert!(!down.dwFlags.contains(KEYEVENTF_UNICODE));
+                assert!(!down.dwFlags.contains(KEYEVENTF_KEYUP));
+                assert!(up.dwFlags.contains(KEYEVENTF_KEYUP));
+                assert!(!up.dwFlags.contains(KEYEVENTF_UNICODE));
+                assert_eq!(down.dwExtraInfo, DUDAN_EXTRA_INFO);
+                assert_eq!(up.dwExtraInfo, DUDAN_EXTRA_INFO);
+            }
+        }
+
+        // Uppercase ASCII letters wrap key press in VK_SHIFT down/up.
+        for ch in ['A', 'D', 'Z'] {
+            let inputs = try_vk_inputs(ch, hkl)
+                .unwrap_or_else(|| panic!("expected shifted VK mapping for '{ch}'"));
+            assert_eq!(inputs.len(), 4, "expected Shift+key sequence for '{ch}'");
+            unsafe {
+                assert_eq!(inputs[0].Anonymous.ki.wVk.0, 0x10);
+                assert!(!inputs[0].Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP));
+                assert_ne!(inputs[1].Anonymous.ki.wVk.0, 0);
+                assert!(!inputs[1].Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP));
+                assert_eq!(inputs[2].Anonymous.ki.wVk.0, inputs[1].Anonymous.ki.wVk.0);
+                assert!(inputs[2].Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP));
+                assert_eq!(inputs[3].Anonymous.ki.wVk.0, 0x10);
+                assert!(inputs[3].Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP));
+            }
+        }
+
+        // US-International dead-key punctuation always falls back to KEYEVENTF_UNICODE.
+        for ch in ['\'', '"', '`', '~', '^'] {
+            assert!(
+                try_vk_inputs(ch, hkl).is_none(),
+                "dead-key punctuation '{ch}' must fall back to Unicode"
+            );
+        }
+
+        // Non-ASCII characters, surrogate-pair emoji, and control chars fall back to Unicode.
+        for ch in ['é', 'ë', '€', '😀', '中', '\n', '\t', '\0', '\x7f'] {
+            assert!(
+                try_vk_inputs(ch, hkl).is_none(),
+                "character {:?} must fall back to None",
+                ch
+            );
+        }
+
+        // Null HKL safely returns None.
+        assert!(try_vk_inputs('a', HKL(std::ptr::null_mut())).is_none());
+    }
+
+    #[test]
+    fn paced_vk_sequence_releases_held_keys_in_reverse_order_on_abort() {
+        let hkl = unsafe { GetKeyboardLayout(0) };
+        let shifted = try_vk_inputs('A', hkl).expect("expected shifted sequence for 'A'");
+        assert_eq!(shifted.len(), 4);
+
+        // Case 1: abort right after ShiftDown + KeyDown (before KeyUp).
+        let mut sent = 0usize;
+        let mut releases = Vec::new();
+        let mut delays = Vec::new();
+        let res = deliver_paced_vk_sequence(
+            &shifted,
+            || false,
+            |_slice| {
+                sent += 1;
+                if sent == 3 {
+                    Err("takeover".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |slice| {
+                let ki = unsafe { slice[0].Anonymous.ki };
+                assert!(ki.dwFlags.contains(KEYEVENTF_KEYUP));
+                releases.push(ki.wVk.0);
+            },
+            |ms| delays.push(ms),
+        );
+        assert!(res.is_err());
+        let expected_vk = unsafe { shifted[1].Anonymous.ki.wVk.0 };
+        assert_eq!(releases, vec![expected_vk, 0x10]);
+        assert_eq!(delays, vec![SHIFT_SETTLE_MS, VK_HOLD_MS]);
+
+        // Case 2: clean completion records expected Shift settle + hold delays and no emergency release.
+        let mut clean_delays = Vec::new();
+        let mut emergency_releases = 0usize;
+        deliver_paced_vk_sequence(
+            &shifted,
+            || false,
+            |_| Ok(()),
+            |_| emergency_releases += 1,
+            |ms| clean_delays.push(ms),
+        )
+        .unwrap();
+        assert_eq!(emergency_releases, 0);
+        assert_eq!(
+            clean_delays,
+            vec![SHIFT_SETTLE_MS, VK_HOLD_MS, SHIFT_SETTLE_MS]
+        );
+    }
+
+    #[test]
+    fn compute_arranged_rect_covers_quadrants_center_and_layout_aliases() {
+        let work = WorkRect {
+            left: -2560,
+            top: 40,
+            right: 0,
+            bottom: 1440,
+        };
+        assert_eq!(
+            compute_arranged_rect(WindowLayout::TopLeft, work, None),
+            Some(RectDto {
+                x: -2560,
+                y: 40,
+                width: 1280,
+                height: 700,
+            })
+        );
+        assert_eq!(
+            compute_arranged_rect(WindowLayout::TopRight, work, None),
+            Some(RectDto {
+                x: -1280,
+                y: 40,
+                width: 1280,
+                height: 700,
+            })
+        );
+        assert_eq!(
+            compute_arranged_rect(WindowLayout::BottomLeft, work, None),
+            Some(RectDto {
+                x: -2560,
+                y: 740,
+                width: 1280,
+                height: 700,
+            })
+        );
+        assert_eq!(
+            compute_arranged_rect(WindowLayout::BottomRight, work, None),
+            Some(RectDto {
+                x: -1280,
+                y: 740,
+                width: 1280,
+                height: 700,
+            })
+        );
+        assert_eq!(
+            compute_arranged_rect(WindowLayout::Center, work, None),
+            Some(RectDto {
+                x: -2560 + (2560 - 1920) / 2,
+                y: 40 + (1400 - 1120) / 2,
+                width: 1920,
+                height: 1120,
+            })
+        );
+        assert_eq!(WindowLayout::parse("left_half").unwrap(), WindowLayout::Left);
+        assert_eq!(WindowLayout::parse("right_half").unwrap(), WindowLayout::Right);
+        assert_eq!(WindowLayout::parse("top_left").unwrap(), WindowLayout::TopLeft);
+        assert_eq!(
+            WindowLayout::parse("bottom_right").unwrap(),
+            WindowLayout::BottomRight
+        );
+        assert_eq!(WindowLayout::parse("center").unwrap(), WindowLayout::Center);
+        assert_eq!(
+            WindowLayout::parse("move_monitor").unwrap(),
+            WindowLayout::MoveMonitor
+        );
     }
 }

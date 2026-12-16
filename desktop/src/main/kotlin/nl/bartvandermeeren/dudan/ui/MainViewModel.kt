@@ -272,6 +272,14 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         onLiveBringToFront?.invoke()
     }
 
+    fun openLiveClarkThread(sessionId: String) {
+        if (sessionId.isBlank()) return
+        closeSearch()
+        chatFilter = null
+        openSession(sessionId)
+        onLiveBringToFront?.invoke()
+    }
+
     val chatGptOAuth = ChatGptOAuth(http)
     var chatGptSigningIn by mutableStateOf(false)
         private set
@@ -335,7 +343,10 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             tokenResolver = { livePrefs ->
                 val latest = prefs.value.live
                 val base = livePrefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }
-                if (livePrefs.chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(base)) {
+                if (StreamingPlanner.shouldPreferApiKeyForPriority(livePrefs)) {
+                    check(latest.openAiApiKey == livePrefs.openAiApiKey) { "API key changed" }
+                    livePrefs.openAiApiKey.trim()
+                } else if (livePrefs.chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(base)) {
                     check(latest.chatGpt.hasDirectTokenSharing && latest.chatGpt.subject == livePrefs.chatGpt.subject) {
                         "ChatGPT session changed"
                     }

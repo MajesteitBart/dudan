@@ -104,7 +104,7 @@ class LiveMorningJourneyTest {
                 until { live.state.value.helperRunning }
                 live.startConversation()
                 assertFalse(session.active)
-                live.startConversation(allowApiPlanning = true)
+                live.startConversation(allowApiPlanning = true, shareImmediately = false)
                 until { session.state.value.connected }
                 assertFalse(session.state.value.sharing)
                 assertTrue(helper.snapshotMonitors.isEmpty())
@@ -132,11 +132,14 @@ class LiveMorningJourneyTest {
                 script.responses.add("click 300 220 \"Second pull request\"")
                 speech.finish("Hey Clark, investigate failed deployment 42. Meanwhile open the second pull request")
                 until { clicking.isCompleted && mock.runs.size == 1 }
-                assertEquals("Hey Clark, investigate failed deployment 42", mock.runs.single()["input"]!!.jsonPrimitive.content)
+                val firstRunInput = mock.runs.single()["input"]!!.jsonPrimitive.content
+                assertTrue(firstRunInput.startsWith("Hey Clark, investigate failed deployment 42"))
+                assertTrue(firstRunInput.contains(LIVE_CONTEXT_HEADER))
+                assertFalse("Must never leak raw base64 screenshots to Clark", firstRunInput.contains("data:image"))
                 val before = helper.actions.count { it == "cancel" }
                 speech.partial("No, that's fine with me")
-                until { script.prompts.any { it.contains("No, that's fine") } }
                 speech.finish("No, that's fine with me")
+                until { script.prompts.any { it.contains("No, that's fine") } }
                 speech.finish("Clark, investigate the editor bug")
                 until { mock.runs.size == 2 }
                 assertTrue(helper.isHelperActing)
@@ -194,6 +197,59 @@ class LiveMorningJourneyTest {
                 assertNull(session.visuals.latestObservation())
                 assertTrue(session.visuals.recallSecondsAgo(0) is VisualRecallResult.Missing)
                 assertTrue(script.responses.isEmpty())
+            } finally {
+                mock.release.countDown()
+                live.stopService()
+            }
+        }
+    }
+
+    @Test fun unifiedSessionAutoSharesOnReadyAndSupportsEscTaskCancelWhileStayingListening() {
+        val mock = LiveHandoffTest.Booper()
+        LiveHandoffTest().exercise(mock) {
+            val helper = FakeLiveHelper(
+                allWindows = listOf(
+                    HelperWindow(7, "Inbox - Mail", "Mail.exe", focused = true),
+                    HelperWindow(9, "Issue #42 - GitHub", "chrome.exe", focused = false),
+                ),
+                capabilities = setOf("authorize_turn", "uia", "arrange_window", "launch_app", "overlay_annotations"),
+            )
+            val script = Script()
+            val http = OkHttpClient.Builder().addInterceptor(script).build()
+            val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+            lateinit var speech: TranscriptReplay
+            val live = LiveSessionController(
+                scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+                prefsProvider = { prefs }, handoff = binding,
+                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } }, readDelayMsProvider = { 1L },
+            )
+            suspend fun until(condition: () -> Boolean) {
+                withTimeout(2500) { while (!condition()) delay(5) }
+            }
+            val session = live.conversation
+            try {
+                live.applyPrefs(prefs)
+                until { live.state.value.helperRunning }
+                // Default shareImmediately = true connects and immediately activates screen sharing!
+                live.startConversation(allowApiPlanning = true)
+                until { session.state.value.connected && session.state.value.sharing }
+
+                // Escx2 while acting cancels ONLY the active desktop task while keeping Live listening!
+                val clickStarted = CompletableDeferred<Unit>()
+                helper.onClickStarted = { clickStarted.complete(Unit) }
+                helper.clickDelayMs = 10_000L
+                script.responses.add("click 300 220 \"Slow item\"")
+                speech.finish("Open the slow item")
+                until { clickStarted.isCompleted }
+                helper._events.emit(HelperEvent.KillEscTwice(System.currentTimeMillis()))
+                until { !helper.isHelperActing }
+                assertTrue("Live session must stay active after Escx2 cancels a running task", session.active)
+                assertTrue("Screen sharing must remain active", session.state.value.sharing)
+
+                // Escx2 again while idle cleanly stops the Live session!
+                helper._events.emit(HelperEvent.KillEscTwice(System.currentTimeMillis()))
+                until { !session.active }
+                assertTrue(speech.closed)
             } finally {
                 mock.release.countDown()
                 live.stopService()

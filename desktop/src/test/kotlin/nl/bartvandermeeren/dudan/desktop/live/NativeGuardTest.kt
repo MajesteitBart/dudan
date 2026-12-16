@@ -86,4 +86,47 @@ class NativeGuardTest {
         }.forEach { it.join() }
         assertEquals(1, winners.get())
     }
+
+    @Test fun multiStepTurnLeaseEnforcesExactBudgetAndGeneration() {
+        val owner = Any()
+        val lease = TurnLease(
+            leaseId = 77L,
+            frameId = 77L,
+            gen = 15L,
+            foregroundHwnd = 999L,
+            activeWindow = "GitHub - Chrome",
+            activeProcess = "chrome.exe",
+            maxSteps = 4,
+            ttlMs = 8_000L,
+            allowHwndChange = false,
+            tsMs = System.currentTimeMillis(),
+        )
+        val permit = InputPermit(owner, 15L, lease)
+        assertTrue(permit.isLease)
+        assertThrows(IllegalStateException::class.java) { permit.claim(Any(), 15L) }
+        assertThrows(IllegalStateException::class.java) { permit.claim(owner, 14L) }
+
+        val winners = AtomicInteger()
+        List(10) {
+            thread {
+                if (runCatching { permit.claim(owner, 15L) }.getOrNull() == 77L) winners.incrementAndGet()
+            }
+        }.forEach { it.join() }
+        assertEquals("Multi-step lease must grant at most maxSteps atomic claims", 4, winners.get())
+    }
+
+    @Test fun newRustHelperDtosDeserializeExpectedWireSchema() {
+        val cursorJson = """{"x":10,"y":20,"monitor_index":0,"active_window_monitor":0,"foreground_hwnd":4444,"active_window":"Notepad","active_process":"notepad.exe","monitors":[]}"""
+        val cursor = json.decodeFromString(HelperCursorInfo.serializer(), cursorJson)
+        assertEquals(4444L, cursor.foregroundHwnd)
+        assertEquals("Notepad", cursor.activeWindow)
+
+        val uiaJson = """{"hwnd":4444,"active_window":"Notepad","active_process":"notepad.exe","window_rect":{"x":100,"y":50,"width":800,"height":600},"elements":[{"id":1,"name":"Search","control_type":"edit","rect":{"x":120,"y":80,"width":200,"height":28},"center_x":220,"center_y":94,"focused":true,"hwnd":4444}],"total":1,"truncated":false,"timed_out":false,"uia_ms":12,"capture_ms":12}"""
+        val uia = json.decodeFromString(UiElementListResult.serializer(), uiaJson)
+        assertEquals(4444L, uia.hwnd)
+        assertEquals(1, uia.elements.size)
+        assertEquals("Search", uia.elements.single().name)
+        assertEquals(220, uia.elements.single().centerX)
+        assertEquals(12L, uia.uiaMs)
+    }
 }

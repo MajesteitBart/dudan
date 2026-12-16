@@ -53,6 +53,8 @@ internal class RealtimeTranscripts {
     fun hasActivePartial(): Boolean =
         activeUncommittedId?.let { turns[it]?.partial?.isNotEmpty() == true } == true
 
+    fun hasPendingCommits(): Boolean = pending.isNotEmpty()
+
     fun activeEndpointHint(): EndpointHint {
         val id = activeUncommittedId ?: return EndpointHint.None
         val turn = turns[id] ?: return EndpointHint.None
@@ -168,6 +170,8 @@ internal class RealtimeTranscripts {
                 committedMs = 0L,
                 emittedMs = now,
             ),
+            earlyActionableClause = analysis.earlyActionableClause,
+            isLikelySensitive = analysis.isLikelySensitive,
         )
     }
 
@@ -358,6 +362,8 @@ internal class RealtimeTranscripts {
             turnSeq = turn.turnSeq,
             isSettling = false,
             timing = timing,
+            earlyActionableClause = analysis.earlyActionableClause,
+            isLikelySensitive = analysis.isLikelySensitive,
         )
     }
 

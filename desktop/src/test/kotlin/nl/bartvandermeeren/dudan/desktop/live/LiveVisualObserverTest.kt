@@ -1041,4 +1041,110 @@ class LiveVisualObserverTest {
         assertArrayEquals(byteArrayOf(3, 4), recall2.at(0)?.jpeg)
         observer.close()
     }
+
+    @Test
+    fun freshFrameIfRecentReusesSub120MsLiveFrameAndRejectsStaleDriftedOrInvalidatedFrames() = runTest {
+        var time = 1_000L
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(
+            helper = helper,
+            scope = backgroundScope,
+            config = VisualObserverConfig(heartbeatIntervalMs = 0L),
+            nowMs = { time },
+        )
+        assertNull(observer.freshFrameIfRecent())
+        assertTrue(observer.start(consent = true))
+
+        helper.emit(
+            HelperEvent.FrameChanged(
+                syntheticFrame(
+                    frameId = 10L,
+                    monitorIndex = 0,
+                    activeWindow = "GitHub - Issues",
+                    includeWindows = true,
+                    payload = byteArrayOf(1, 2, 3),
+                ),
+            ),
+        )
+        runCurrent()
+
+        // 80 ms later: reusable with zero duplicate snapshot RPC!
+        time = 1_080L
+        val reused = observer.freshFrameIfRecent(maxAgeMs = 120L, targetMonitor = 0, requireWindows = true)
+        assertNotNull(reused)
+        assertEquals(10L, reused?.frameId)
+        assertTrue(helper.snapshotCalls.isEmpty())
+
+        // Wrong monitor rejected.
+        assertNull(observer.freshFrameIfRecent(maxAgeMs = 120L, targetMonitor = 1))
+
+        // Past 120 ms rejected.
+        time = 1_125L
+        assertNull(observer.freshFrameIfRecent(maxAgeMs = 120L))
+
+        // Fresh frame invalidated by cursor window drift or takeover -> rejected.
+        time = 2_000L
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(frameId = 11L, monitorIndex = 0, activeWindow = "GitHub", payload = byteArrayOf(4, 5))))
+        runCurrent()
+        assertNotNull(observer.freshFrameIfRecent(maxAgeMs = 120L))
+        assertNull(observer.freshFrameIfRecent(maxAgeMs = 120L, requireWindows = true))
+
+        time = 2_020L
+        observer.ingestCursorInfo(HelperCursorInfo(x = 100, y = 100, monitorIndex = 0, activeWindowMonitor = 0, activeWindow = "Slack", activeProcess = "slack.exe"))
+        assertNull("Newer window switch must reject cached frame", observer.freshFrameIfRecent(maxAgeMs = 120L))
+
+        time = 2_100L
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(frameId = 12L, monitorIndex = 0, activeWindow = "Slack", payload = byteArrayOf(6, 7))))
+        runCurrent()
+        observer.invalidateActions("user_redirect")
+        assertNull("Invalidated actionEpoch must reject cached frame", observer.freshFrameIfRecent(maxAgeMs = 120L))
+        observer.close()
+    }
+
+    @Test
+    fun describeWhatChangedReportsObservedChangesAndHonestMissingIntervals() = runTest {
+        var time = 20_000L
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(
+            helper = helper,
+            scope = backgroundScope,
+            config = VisualObserverConfig(gapThresholdMs = 1_600L, heartbeatIntervalMs = 0L),
+            nowMs = { time },
+        )
+
+        // Without screen sharing consent -> honest refusal.
+        val inactive = observer.describeWhatChanged(15)
+        assertTrue(inactive.contains("inactive", ignoreCase = true))
+
+        assertTrue(observer.start(consent = true))
+
+        // First frame at t=20s (so for a 15s window at t=25s, the first 10s were unobserved!).
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(frameId = 1L, activeWindow = "Inbox", payload = byteArrayOf(1, 1))))
+        runCurrent()
+
+        time = 22_000L
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(frameId = 2L, activeWindow = "PR #42", payload = byteArrayOf(2, 2))))
+        runCurrent()
+
+        // Explicit disconnect gap from t=23s..25s.
+        time = 23_000L
+        helper.emit(HelperEvent.Disconnected(exitCode = 1))
+        runCurrent()
+
+        time = 25_000L
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(frameId = 3L, activeWindow = "PR #42", payload = byteArrayOf(3, 3))))
+        runCurrent()
+
+        val summary = observer.describeWhatChanged(sinceSeconds = 15)
+        assertTrue("Must summarize window change: $summary", summary.contains("PR #42"))
+        assertTrue("Must explicitly report missing/unobserved interval: $summary", summary.contains("Missing/unobserved"))
+        assertTrue("Must name disconnect gap honestly: $summary", summary.contains("helper_disconnected"))
+        assertTrue("Must note earlier unobserved start of window: $summary", summary.contains("unshared/unobserved"))
+
+        // Remaining delay overload using raw frameCapturedAtMs subtracts elapsed latency cleanly.
+        assertEquals(150L, observer.remainingDelayMs(requestedMs = 500L, frameCapturedAtMs = 24_650L))
+        assertEquals(0L, observer.remainingDelayMs(requestedMs = 200L, frameCapturedAtMs = 24_500L))
+        assertEquals(300L, LiveVisualObserver.remainingDelayMs(requestedMs = 500L, frameCapturedAtMs = 1_700_000_000_000L, nowMs = 1_700_000_000_200L))
+        observer.close()
+    }
 }

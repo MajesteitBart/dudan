@@ -6,17 +6,56 @@ pub struct Envelope {
     pub id: Option<u64>,
     #[serde(default)]
     pub gen: Option<u64>,
+    #[serde(default)]
     pub source_frame: Option<u64>,
+    #[serde(default)]
+    pub lease_id: Option<u64>,
     #[serde(flatten)]
     pub cmd: Command,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RectDto {
     pub x: i32,
     pub y: i32,
     pub width: i32,
     pub height: i32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AnnotationDto {
+    pub id: String,
+    pub kind: String, // "circle" | "box" | "arrow" | "callout" | "pin"
+    pub x: i32,
+    pub y: i32,
+    #[serde(default)]
+    pub w: i32,
+    #[serde(default)]
+    pub h: i32,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub color_hex: Option<String>,
+    #[serde(default)]
+    pub anchor_hwnd: Option<i64>,
+    #[serde(default)]
+    pub rel_x: Option<i32>,
+    #[serde(default)]
+    pub rel_y: Option<i32>,
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UiElementDto {
+    pub id: u32,
+    pub name: String,
+    pub control_type: String,
+    pub rect: RectDto,
+    pub center_x: i32,
+    pub center_y: i32,
+    pub focused: bool,
+    pub hwnd: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +77,17 @@ pub enum Command {
         acting: bool,
     },
     Cancel,
+    /// Fast lightweight action lease (~1ms foreground metadata check) authorizing a bounded
+    /// multi-step batch on `(gen, foreground_hwnd)` without forcing a full JPEG snapshot first.
+    #[serde(alias = "input_lease")]
+    AuthorizeTurn {
+        #[serde(default)]
+        max_steps: Option<u32>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        allow_hwnd_change: Option<bool>,
+    },
     StartStream {
         #[serde(default = "default_max_width")]
         max_width: u32,
@@ -58,6 +108,12 @@ pub enum Command {
         quality: u8,
         #[serde(default)]
         include_windows: bool,
+        #[serde(default)]
+        crop: Option<RectDto>,
+        #[serde(default)]
+        lease_steps: Option<u32>,
+        #[serde(default)]
+        allow_hwnd_change: Option<bool>,
     },
     RingList {
         #[serde(default)]
@@ -66,8 +122,42 @@ pub enum Command {
     RingGet {
         frame_id: u64,
     },
+    RingClear,
     ListWindows,
     CursorInfo,
+    ListUiElements {
+        #[serde(default)]
+        hwnd: Option<i64>,
+        #[serde(default)]
+        max_elements: Option<usize>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    FindUiElement {
+        #[serde(default)]
+        hwnd: Option<i64>,
+        query: String,
+        #[serde(default)]
+        control_type: Option<String>,
+        #[serde(default)]
+        max_elements: Option<usize>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    ValidateUiElement {
+        #[serde(default)]
+        hwnd: Option<i64>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        control_type: Option<String>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
     Move {
         x: i32,
         y: i32,
@@ -111,7 +201,20 @@ pub enum Command {
         chord: String,
     },
     FocusWindow {
-        query: String,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        hwnd: Option<i64>,
+    },
+    ArrangeWindow {
+        #[serde(default)]
+        hwnd: Option<i64>,
+        layout: String,
+        #[serde(default)]
+        monitor_index: Option<i32>,
+    },
+    LaunchApp {
+        target: String,
     },
     OverlayUpdate {
         state: String,
@@ -139,6 +242,24 @@ pub enum Command {
         bubble_text: Option<String>,
         #[serde(default)]
         bubble_typing: Option<bool>,
+        #[serde(default)]
+        annotations: Option<Vec<AnnotationDto>>,
+        #[serde(default)]
+        toast_title: Option<String>,
+        #[serde(default)]
+        toast_body: Option<String>,
+        #[serde(default)]
+        toast_badge: Option<String>,
+        #[serde(default)]
+        active_rules: Option<Vec<String>>,
+        #[serde(default)]
+        mic_paused: Option<bool>,
+    },
+    OverlayAnnotations {
+        #[serde(default)]
+        annotations: Vec<AnnotationDto>,
+        #[serde(default)]
+        mode: Option<String>,
     },
     OverlayAudio {
         level: f32,
@@ -263,6 +384,7 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn window_info_serializes_title_and_process_without_pid() {
         let window = WindowInfo {
@@ -282,5 +404,108 @@ mod tests {
         assert_eq!(wire["title"], "Zen Browser");
         assert_eq!(wire["process"], "zen.exe");
         assert!(wire.get("pid").is_none());
+    }
+
+    #[test]
+    fn ui_element_dto_round_trips_expected_json_shape() {
+        let el = UiElementDto {
+            id: 7,
+            name: "Submit".into(),
+            control_type: "button".into(),
+            rect: RectDto {
+                x: 100,
+                y: 200,
+                width: 80,
+                height: 32,
+            },
+            center_x: 140,
+            center_y: 216,
+            focused: true,
+            hwnd: 0x1234,
+        };
+        let wire = serde_json::to_value(&el).unwrap();
+        assert_eq!(wire["id"], 7);
+        assert_eq!(wire["name"], "Submit");
+        assert_eq!(wire["control_type"], "button");
+        assert_eq!(wire["rect"]["x"], 100);
+        assert_eq!(wire["rect"]["width"], 80);
+        assert_eq!(wire["center_x"], 140);
+        assert_eq!(wire["center_y"], 216);
+        assert_eq!(wire["focused"], true);
+        assert_eq!(wire["hwnd"], 0x1234);
+        let parsed: UiElementDto = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed, el);
+    }
+
+    #[test]
+    fn new_commands_deserialize_with_backward_compatible_defaults() {
+        let auth: Envelope = serde_json::from_str(
+            r#"{"id":1,"gen":5,"cmd":"authorize_turn","max_steps":8,"ttl_ms":6000}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            auth.cmd,
+            Command::AuthorizeTurn {
+                max_steps: Some(8),
+                ttl_ms: Some(6000),
+                allow_hwnd_change: None
+            }
+        ));
+
+        let lease_alias: Envelope =
+            serde_json::from_str(r#"{"id":2,"gen":5,"cmd":"input_lease"}"#).unwrap();
+        assert!(matches!(lease_alias.cmd, Command::AuthorizeTurn { .. }));
+
+        let focus_legacy: Envelope =
+            serde_json::from_str(r#"{"cmd":"focus_window","query":"chrome"}"#).unwrap();
+        assert!(matches!(
+            focus_legacy.cmd,
+            Command::FocusWindow {
+                query: Some(_),
+                hwnd: None
+            }
+        ));
+
+        let focus_hwnd: Envelope =
+            serde_json::from_str(r#"{"cmd":"focus_window","hwnd":999}"#).unwrap();
+        assert!(matches!(
+            focus_hwnd.cmd,
+            Command::FocusWindow {
+                query: None,
+                hwnd: Some(999)
+            }
+        ));
+
+        let arrange: Envelope = serde_json::from_str(
+            r#"{"cmd":"arrange_window","layout":"left","monitor_index":1}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            arrange.cmd,
+            Command::ArrangeWindow {
+                hwnd: None,
+                monitor_index: Some(1),
+                ..
+            }
+        ));
+
+        let launch: Envelope =
+            serde_json::from_str(r#"{"cmd":"launch_app","target":"https://github.com"}"#).unwrap();
+        assert!(matches!(launch.cmd, Command::LaunchApp { .. }));
+
+        let ann: Envelope = serde_json::from_str(
+            r#"{"cmd":"overlay_annotations","annotations":[{"id":"a1","kind":"circle","x":10,"y":20,"w":40,"h":40,"anchor_hwnd":123,"rel_x":5,"rel_y":6,"ttl_ms":5000}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(ann.cmd, Command::OverlayAnnotations { .. }));
+
+        let ring_clear: Envelope = serde_json::from_str(r#"{"cmd":"ring_clear"}"#).unwrap();
+        assert!(matches!(ring_clear.cmd, Command::RingClear));
+
+        let snap: Envelope = serde_json::from_str(
+            r#"{"cmd":"snapshot","crop":{"x":10,"y":20,"width":400,"height":300}}"#,
+        )
+        .unwrap();
+        assert!(matches!(snap.cmd, Command::Snapshot { crop: Some(_), .. }));
     }
 }

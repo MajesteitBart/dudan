@@ -4,6 +4,7 @@ import java.lang.reflect.Proxy
 import java.net.InetAddress
 import java.net.Proxy as NetworkProxy
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import javax.sound.sampled.AudioFormat
@@ -44,7 +45,7 @@ class RealtimeSpeechTest {
             this.capture = capture
             failure = failed
         }
-        fun phrase(speechFrames: Int = 8, silenceFrames: Int = 20, stepMs: () -> Unit = {}) {
+        fun phrase(speechFrames: Int = 8, silenceFrames: Int = 24, stepMs: () -> Unit = {}) {
             repeat(speechFrames) { capture(speech); stepMs() }
             repeat(silenceFrames) { capture(silence); stepMs() }
         }
@@ -110,10 +111,14 @@ class RealtimeSpeechTest {
         assertEquals(Json.parseToJsonElement("""{"type":"audio/pcm","rate":24000}"""), input["format"])
         val transcription = input.getValue("transcription").jsonObject
         assertEquals("gpt-live-transcribe", transcription.requiredText("model"))
-        assertEquals("minimal", transcription.requiredText("delay"))
-        assertEquals(Json.parseToJsonElement("""["en","nl"]"""), transcription["languages"])
-        assertTrue(transcription.requiredText("prompt").isNotBlank())
-        assertTrue(transcription.getValue("keywords").jsonArray.isNotEmpty())
+        assertEquals("low", transcription.requiredText("delay"))
+        val expectedLangs = RealtimeSpeechConfig.defaultBilingualLanguages().map { JsonPrimitive(it) }
+        assertEquals(JsonArray(expectedLangs), transcription["languages"])
+        assertTrue(transcription.requiredText("prompt").contains("Afrikaans"))
+        assertTrue(transcription.requiredText("prompt").contains("West Frisian"))
+        val sentKeywords = transcription.getValue("keywords").jsonArray.map { it.jsonPrimitive.content }
+        assertTrue(sentKeywords.containsAll(listOf("Dudan", "Clark", "Marktplaats", "favorieten", "pull request")))
+        assertEquals(Json.parseToJsonElement("""{"type":"near_field"}"""), input["noise_reduction"])
 
         s.receive("""{"type":"session.created"}""")
         assertFalse(s.sound.opened)
@@ -121,24 +126,59 @@ class RealtimeSpeechTest {
         s.feed(silence, 100)
         assertEquals(1, s.sent.size)
 
-        // 8 speech frames + 18 acoustic-only trailing silence frames -> 1 coalesced onset frame + 6 speech + 18 silence = 25 appends + 1 commit.
+        // 8 speech frames + 22 acoustic-only trailing silence frames -> 1 coalesced onset frame + 6 speech + 22 silence = 29 appends + 1 commit.
         s.feed(speech, 8)
         s.feed(silence, 30)
         val frames = s.sent.drop(1).dropLast(1)
-        assertEquals(25, frames.size)
+        assertEquals(29, frames.size)
         assertTrue(frames.all { it.requiredText("type") == "input_audio_buffer.append" })
-        // First append coalesces 6 pre-roll quiet frames + 2 voiced onset frames = 8 * 960 bytes.
+        // First append coalesces 15 pre-roll quiet frames + 2 voiced onset frames = 17 * 960 bytes.
         val firstPcm = Base64.getDecoder().decode(frames[0].requiredText("audio"))
-        assertEquals(8 * FRAME_BYTES, firstPcm.size)
-        assertArrayEquals(speech, firstPcm.copyOfRange(6 * FRAME_BYTES, 7 * FRAME_BYTES))
-        assertArrayEquals(speech, firstPcm.copyOfRange(7 * FRAME_BYTES, 8 * FRAME_BYTES))
+        assertEquals(17 * FRAME_BYTES, firstPcm.size)
+        assertArrayEquals(speech, firstPcm.copyOfRange(15 * FRAME_BYTES, 16 * FRAME_BYTES))
+        assertArrayEquals(speech, firstPcm.copyOfRange(16 * FRAME_BYTES, 17 * FRAME_BYTES))
         assertEquals("input_audio_buffer.commit", s.sent.last().requiredText("type"))
         assertEquals(listOf(SpeechEvent.Ready), s.events)
     }
 
-    @Test fun setupParameterRejectionFallsBackOnceToMinimalSessionUpdate() = Session().use { s ->
+    @Test fun setupParameterRejectionDropsOnlyRejectedParamAndPreservesPromptAndKeywords() = Session().use { s ->
         assertEquals(1, s.sent.size)
-        s.receive("""{"type":"error","error":{"type":"invalid_request_error","code":"unknown_parameter","param":"session.audio.input.transcription.delay","message":"Unknown parameter"}}""")
+        // Reject ONLY noise_reduction -> retry keeps delay, prompt, and keywords!
+        s.receive("""{"type":"error","error":{"type":"invalid_request_error","code":"unknown_parameter","param":"session.audio.input.noise_reduction","message":"Unknown parameter: noise_reduction"}}""")
+        assertFalse(s.cancelled)
+        assertEquals(2, s.sent.size)
+        val afterNoiseDrop = s.sent.last().getValue("session").jsonObject
+            .getValue("audio").jsonObject.getValue("input").jsonObject
+        assertNull(afterNoiseDrop["noise_reduction"])
+        val tr1 = afterNoiseDrop.getValue("transcription").jsonObject
+        assertEquals("low", tr1.requiredText("delay"))
+        assertTrue(tr1.requiredText("prompt").isNotBlank())
+        assertTrue(tr1.getValue("keywords").jsonArray.isNotEmpty())
+
+        // Reject ONLY delay -> retry STILL keeps prompt and keywords!
+        s.receive("""{"type":"error","error":{"type":"invalid_request_error","code":"unknown_parameter","param":"session.audio.input.transcription.delay","message":"Unknown parameter: delay"}}""")
+        assertFalse(s.cancelled)
+        assertEquals(3, s.sent.size)
+        val tr2 = s.sent.last().getValue("session").jsonObject
+            .getValue("audio").jsonObject.getValue("input").jsonObject
+            .getValue("transcription").jsonObject
+        assertNull(tr2["delay"])
+        assertTrue(tr2.requiredText("prompt").isNotBlank())
+        assertTrue(tr2.getValue("keywords").jsonArray.isNotEmpty())
+
+        s.ready()
+        assertTrue(s.sound.opened)
+        assertEquals(listOf(SpeechEvent.Ready), s.events)
+        // Mid-session updateContext STILL works for prompt & keywords since only noise_reduction and delay were dropped.
+        s.client.updateContext(prompt = "Custom", keywords = listOf("Slack"))
+        assertEquals(4, s.sent.size)
+    }
+
+    @Test fun genericSetupParameterRejectionFallsBackToMinimalSessionUpdate() = Session(
+        RealtimeSpeechConfig(languages = listOf("en", "nl")),
+    ).use { s ->
+        assertEquals(1, s.sent.size)
+        s.receive("""{"type":"error","error":{"type":"invalid_request_error","code":"unknown_parameter","message":"Unknown parameter"}}""")
         assertFalse(s.cancelled)
         assertEquals(2, s.sent.size)
         val fallback = s.sent.last().getValue("session").jsonObject
@@ -149,9 +189,93 @@ class RealtimeSpeechTest {
         s.ready()
         assertTrue(s.sound.opened)
         assertEquals(listOf(SpeechEvent.Ready), s.events)
-        // Mid-session updateContext becomes a safe no-op after optional config fallback.
+        // Mid-session updateContext becomes a safe no-op after all optional fields were dropped.
         s.client.updateContext(prompt = "Custom", keywords = listOf("Slack"))
         assertEquals(2, s.sent.size)
+    }
+
+    @Test fun bilingualLanguageOrderMatchesLocaleAndAlwaysIncludesBothLanguages() {
+        assertEquals(listOf("nl", "en"), RealtimeSpeechConfig.defaultBilingualLanguages(Locale.forLanguageTag("nl-NL")))
+        assertEquals(listOf("nl", "en"), RealtimeSpeechConfig.defaultBilingualLanguages(Locale.forLanguageTag("nl-BE")))
+        assertEquals(listOf("en", "nl"), RealtimeSpeechConfig.defaultBilingualLanguages(Locale.US))
+        assertEquals(listOf("en", "nl"), RealtimeSpeechConfig.defaultBilingualLanguages(Locale.GERMANY))
+    }
+
+    @Test fun updateSessionKeywordsDebouncesDefersWhileSpeakingAndDeduplicates() = Session().use { s ->
+        s.ready()
+        val initialSent = s.sent.size
+        s.client.updateSessionKeywords(
+            windowTitles = listOf("Pull Requests · MajesteitBart/dudan - Google Chrome", "Inbox - Outlook"),
+            extraKeywords = listOf("T3 Code"),
+        )
+        assertEquals(initialSent + 1, s.sent.size)
+        val firstKeywords = s.sent.last().getValue("session").jsonObject
+            .getValue("audio").jsonObject.getValue("input").jsonObject
+            .getValue("transcription").jsonObject.getValue("keywords").jsonArray.map { it.jsonPrimitive.content }
+        assertTrue(firstKeywords.contains("T3 Code"))
+        assertTrue(firstKeywords.contains("MajesteitBart/dudan"))
+        assertTrue(firstKeywords.contains("Dudan"))
+
+        // Second change within 10s is debounced (no spam).
+        s.time += 2_000L
+        s.client.updateSessionKeywords(windowTitles = listOf("Excalidraw - Architecture"), extraKeywords = listOf("Supabase"))
+        assertEquals(initialSent + 1, s.sent.size)
+
+        // Identical keywords after 10s also do not send.
+        s.time += 9_000L
+        s.client.updateSessionKeywords(
+            windowTitles = listOf("Pull Requests · MajesteitBart/dudan - Google Chrome", "Inbox - Outlook"),
+            extraKeywords = listOf("T3 Code"),
+        )
+        assertEquals(initialSent + 1, s.sent.size)
+
+        // While user is actively speaking, session.update MUST be deferred (never disrupts live audio buffer!).
+        s.feed(speech, 6)
+        val sentDuringSpeech = s.sent.size
+        s.client.updateSessionKeywords(windowTitles = listOf("Architecture - Excalidraw"), extraKeywords = listOf("Supabase"))
+        assertEquals(sentDuringSpeech, s.sent.size)
+
+        // Once speech commits & finalizes (idle), distinct keywords send cleanly.
+        s.feed(silence, 24)
+        s.receive(ack("item_kw"))
+        s.receive(final("item_kw", "Open Excalidraw"))
+        val sentAfterFinal = s.sent.size
+        s.client.updateSessionKeywords(windowTitles = listOf("Architecture - Excalidraw"), extraKeywords = listOf("Supabase"))
+        assertEquals(sentAfterFinal + 1, s.sent.size)
+        val secondKeywords = s.sent.last().getValue("session").jsonObject
+            .getValue("audio").jsonObject.getValue("input").jsonObject
+            .getValue("transcription").jsonObject.getValue("keywords").jsonArray.map { it.jsonPrimitive.content }
+        assertTrue(secondKeywords.contains("Supabase"))
+    }
+
+    @Test fun earlyActionableClauseEmitsForSafeBilingualMultiClauseAndBlocksSensitiveClauses() {
+        val safeMultiClauseCases = listOf(
+            "Open GitHub and " to "Open GitHub",
+            "Ga naar Marktplaats.nl en " to "Ga naar Marktplaats.nl",
+            "Open de browser en " to "Open de browser",
+            "Open mijn pull requests links en " to "Open mijn pull requests links",
+            "Open mijn pull requests links en mijn " to "Open mijn pull requests links",
+            "Dudan open Mail and " to "Dudan open Mail",
+        )
+        for ((partial, expectedClause) in safeMultiClauseCases) {
+            val analysis = BilingualClauseAnalyzer.analyze(partial, isSettling = false)
+            assertEquals("Failed stableClause for '$partial'", expectedClause, analysis.stableClause)
+            assertEquals("Failed earlyActionableClause for '$partial'", expectedClause, analysis.earlyActionableClause)
+            assertFalse("Unexpected sensitive flag for '$partial'", analysis.isLikelySensitive)
+        }
+
+        val sensitiveCases = listOf(
+            "Send that to Alex and ",
+            "Verstuur dit naar Alex en ",
+            "Delete all old drafts and ",
+            "Merge the pull request and ",
+            "Koop dit product en ",
+        )
+        for (partial in sensitiveCases) {
+            val analysis = BilingualClauseAnalyzer.analyze(partial, isSettling = false)
+            assertTrue("Expected sensitive flag for '$partial'", analysis.isLikelySensitive)
+            assertNull("Sensitive partial '$partial' must NEVER expose earlyActionableClause", analysis.earlyActionableClause)
+        }
     }
 
     @Test fun quietLaptopSpeechAndBackgroundHumUseDifferentOnsetLevels() {
@@ -160,7 +284,7 @@ class RealtimeSpeechTest {
         val detector = RealtimeVoiceDetector({}, { commits++ }, { fail("Unexpected clear") })
         repeat(70) { detector.capture(pcm(15)) }
         repeat(12) { detector.capture(pcm(110)) }
-        repeat(20) { detector.capture(pcm(15)) }
+        repeat(24) { detector.capture(pcm(15)) }
         assertEquals(1, commits)
 
         val fan = RealtimeVoiceDetector({}, { commits++ }, { fail("Unexpected clear") })
@@ -168,7 +292,7 @@ class RealtimeSpeechTest {
         repeat(10) { fan.capture(pcm(190)) }
         assertFalse(fan.speaking)
         repeat(10) { fan.capture(pcm(600)) }
-        repeat(20) { fan.capture(pcm(120)) }
+        repeat(24) { fan.capture(pcm(120)) }
         assertEquals(2, commits)
     }
 
@@ -185,7 +309,7 @@ class RealtimeSpeechTest {
 
         // Next real utterance still works immediately.
         s.feed(speech, 8)
-        s.feed(silence, 20)
+        s.feed(silence, 24)
         assertEquals(1, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
         s.receive(ack("a"))
         s.receive(final("a", "Open GitHub"))
@@ -211,7 +335,7 @@ class RealtimeSpeechTest {
         s.receive(final("noise", "Never submit"))
         s.feed(silence, 80)
         s.feed(speech, 8)
-        s.feed(silence, 20)
+        s.feed(silence, 24)
         s.receive(ack("b"))
         s.receive(final("b", "Fresh request"))
         val finals = s.events.filterIsInstance<SpeechEvent.Final>()
@@ -223,7 +347,7 @@ class RealtimeSpeechTest {
     @Test fun takeoverClearsUncommittedSpeechAndDoesNotBlockImmediateCorrection() = Session().use { s ->
         s.ready()
         s.feed(speech, 8)
-        s.feed(silence, 20) // commits turn "a"
+        s.feed(silence, 24) // commits turn "a"
         s.feed(speech, 5)   // starts turn "b"
         s.receive(delta("b", "Open Slack"))
 
@@ -289,7 +413,7 @@ class RealtimeSpeechTest {
         s.ready()
         // Turn "a" committed with zero pre-commit deltas (unknown server item_id).
         s.feed(speech, 8)
-        s.feed(silence, 18)
+        s.feed(silence, 22)
         s.client.discardPending()
 
         // User starts speaking correction "b" before ack("a") arrives.
@@ -354,9 +478,27 @@ class RealtimeSpeechTest {
         Session().use { s ->
             s.ready()
             s.feed(speech, 8)
-            s.feed(silence, 12) // 240 ms quiet, no delta yet (acoustic fallback is 360 ms)
+            s.feed(silence, 12) // 240 ms quiet, no delta yet (acoustic fallback is 440 ms)
             assertEquals(0, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
             s.receive(delta("p4", "Zoom in.")) // terminal punctuation target is 220 ms (11 frames <= 12)
+            assertEquals(1, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
+        }
+
+        // 5. Incomplete bilingual rule openers hold across a comma pause (720 ms = 36 frames) instead of splitting early!
+        for (lead in listOf("Whenever I say next", "Whenever I say next.", "Whenever I say next,", "Wanneer ik volgende zeg", "While we're doing this")) {
+            val analysis = BilingualClauseAnalyzer.analyze(lead, isSettling = true)
+            assertEquals("Expected Hesitation for incomplete rule lead '$lead'", EndpointHint.Hesitation, analysis.endpointHint)
+            assertNull("Incomplete rule lead '$lead' must not expose earlyActionableClause", analysis.earlyActionableClause)
+        }
+        Session().use { s ->
+            s.ready()
+            s.feed(speech, 8)
+            s.receive(delta("p5", "Whenever I say next,"))
+            s.feed(silence, 30) // 600 ms comma pause -> MUST NOT commit before 720 ms (36 frames)!
+            assertEquals(0, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
+            s.feed(speech, 8)
+            s.receive(delta("p5", " switch to the next tab."))
+            s.feed(silence, 11) // 220 ms after completed rule with terminal punctuation -> commits as ONE utterance!
             assertEquals(1, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
         }
     }
@@ -458,11 +600,11 @@ class RealtimeSpeechTest {
         s.ready()
         // Turn 1 committed & acked.
         s.feed(speech, 8)
-        s.feed(silence, 18)
+        s.feed(silence, 22)
         s.receive(ack("a"))
         // Turn 2 committed, and its `completed` arrives BEFORE `ack("b")`.
         s.feed(speech, 8)
-        s.feed(silence, 18)
+        s.feed(silence, 22)
         s.receive(final("b", "stale b"))
         // Turn 3 starts speaking, then user cancels!
         s.feed(speech, 5)
@@ -472,7 +614,7 @@ class RealtimeSpeechTest {
         // Delayed ack("b") MUST still advance `previous` to "b" so turn 4's ack("d", previous="b") succeeds!
         s.receive(ack("b", "\"a\""))
         s.feed(speech, 8)
-        s.feed(silence, 18)
+        s.feed(silence, 22)
         s.receive(ack("d", "\"b\""))
         s.receive(final("d", "Recovered correction"))
 
@@ -523,6 +665,18 @@ class RealtimeSpeechTest {
             assertEquals(0f, levels[0], 0.001f)
             assertTrue(levels[2] in 0.1f..1.0f)
         }
+        // Closing resets live level cleanly to 0f.
+        assertEquals(0f, levels.last(), 0.001f)
+
+        // Late-attached setAudioLevelListener also receives every 20ms frame.
+        val lateLevels = mutableListOf<Float>()
+        Session().use { s ->
+            s.client.setAudioLevelListener { lateLevels.add(it) }
+            s.ready()
+            s.feed(speech, 3)
+            assertEquals(3, lateLevels.size)
+            assertTrue(lateLevels.all { it in 0.1f..1.0f })
+        }
     }
 
     @Test fun cumulativePartialsAndOnlyAuthoritativeFinalsInCommitOrder() = Session().use { s ->
@@ -530,10 +684,10 @@ class RealtimeSpeechTest {
         s.feed(speech, 5)
         s.receive(delta("a", "Open"))
         s.receive(delta("a", " het"))
-        s.feed(silence, 30)
+        s.feed(silence, 36)
         s.receive(ack("a"))
         s.feed(speech, 8)
-        s.feed(silence, 20)
+        s.feed(silence, 24)
         s.receive(final("b", "Next"))
         s.receive(ack("b", "\"a\""))
         s.receive(final("b", "replayed"))
@@ -553,7 +707,7 @@ class RealtimeSpeechTest {
         assertEquals(listOf("a", "b"), finals.map { it.itemId })
 
         s.feed(speech, 8)
-        s.feed(silence, 20)
+        s.feed(silence, 24)
         s.receive(ack("c", "\"b\""))
         s.receive(final("c", "Next"))
         assertEquals(2, s.events.filterIsInstance<SpeechEvent.Final>().count { it.text == "Next" })
@@ -562,7 +716,7 @@ class RealtimeSpeechTest {
     @Test fun optionalDeltaFieldsAndRepeatTokensDoNotDuplicateEvents() = Session().use { s ->
         s.ready()
         s.feed(speech, 8)
-        s.feed(silence, 20)
+        s.feed(silence, 24)
         val metadata = """{"type":"conversation.item.input_audio_transcription.delta","item_id":"a"}"""
         s.receive(metadata)
         val token = metadata.dropLast(1) + ""","event_id":"one","delta":"ha"}"""
@@ -572,7 +726,7 @@ class RealtimeSpeechTest {
         s.receive(ack("a"))
         s.receive(final("a", " "))
         s.feed(speech, 8)
-        s.feed(silence, 20)
+        s.feed(silence, 24)
         s.receive(ack("b", "\"a\""))
         s.receive(final("b", "Hello"))
         assertEquals(listOf("ha", "haha"), s.events.filterIsInstance<SpeechEvent.Partial>().map { it.text })
@@ -582,9 +736,9 @@ class RealtimeSpeechTest {
     @Test fun takeoverInsideCallbackInvalidatesTheRestOfTheBatch() = Session().use { s ->
         s.ready()
         s.feed(speech, 8)
-        s.feed(silence, 20)
+        s.feed(silence, 24)
         s.feed(speech, 8)
-        s.feed(silence, 20)
+        s.feed(silence, 24)
         s.receive(ack("a"))
         s.receive(ack("b", "\"a\""))
         s.receive(final("b", "later"))
@@ -597,9 +751,9 @@ class RealtimeSpeechTest {
     @Test fun stopDropsOutstandingAndQueuedCallbacksAndCannotRestart() = Session().use { s ->
         s.ready()
         s.feed(speech, 8)
-        s.feed(silence, 20)
+        s.feed(silence, 24)
         s.feed(speech, 8)
-        s.feed(silence, 20)
+        s.feed(silence, 24)
         s.receive(ack("a"))
         s.receive(ack("b", "\"a\""))
         s.receive(final("b", "later"))
@@ -607,7 +761,7 @@ class RealtimeSpeechTest {
         s.receive(final("a", "first"))
         val sent = s.sent.size
         s.feed(speech, 8)
-        s.feed(silence, 20)
+        s.feed(silence, 24)
         s.receive(final("a", "after stop"))
         s.listener.onFailure(s, Exception("fixture"), null)
         s.client.start()

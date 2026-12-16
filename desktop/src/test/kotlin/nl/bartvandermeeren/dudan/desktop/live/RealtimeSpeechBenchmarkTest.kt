@@ -441,7 +441,7 @@ class RealtimeSpeechBenchmarkTest {
             }
             SyntheticHarness(RealtimeSpeechConfig()).use { h ->
                 repeat(8) { h.stepFrame(SPEECH_FRAME) }
-                repeat(18) { h.stepFrame(SILENCE_FRAME) } // commits "a"
+                repeat(22) { h.stepFrame(SILENCE_FRAME) } // commits "a"
                 h.listener.onMessage(h, ack("a"))
                 h.client.discardPending()
                 repeat(8) { h.stepFrame(SPEECH_FRAME) }

@@ -3,6 +3,9 @@ package nl.bartvandermeeren.dudan.desktop.live
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
+import javax.sound.sampled.DataLine
+import javax.sound.sampled.LineUnavailableException
+import javax.sound.sampled.Mixer
 import javax.sound.sampled.TargetDataLine
 import kotlin.concurrent.thread
 import kotlin.math.sqrt
@@ -10,6 +13,141 @@ import kotlin.math.sqrt
 internal const val REALTIME_RATE = 24_000
 internal const val REALTIME_FRAME_MS = 20
 internal const val FRAME_BYTES = REALTIME_RATE * 2 / (1_000 / REALTIME_FRAME_MS) // 20 ms of mono PCM16-LE (960 bytes)
+
+internal data class CaptureSpec(
+    val format: AudioFormat,
+    val decimation: Int,
+    val channels: Int,
+) {
+    fun rawFrameBytes(outputFrameBytes: Int): Int = outputFrameBytes * decimation * channels
+}
+
+internal fun downsampleToMonoPcm16(
+    raw: ByteArray,
+    rawBytes: Int,
+    decimation: Int,
+    channels: Int,
+    out: ByteArray,
+): Int {
+    val bytesPerOutputSample = decimation * channels * 2
+    val outSamples = minOf(rawBytes / bytesPerOutputSample, out.size / 2)
+    val sampleCount = decimation * channels
+    var inOffset = 0
+    var outOffset = 0
+    for (i in 0 until outSamples) {
+        var sum = 0
+        for (k in 0 until sampleCount) {
+            val sample = (raw[inOffset + 1].toInt() shl 8) or (raw[inOffset].toInt() and 0xFF)
+            sum += sample
+            inOffset += 2
+        }
+        val avg = sum / sampleCount
+        out[outOffset] = (avg and 0xFF).toByte()
+        out[outOffset + 1] = ((avg shr 8) and 0xFF).toByte()
+        outOffset += 2
+    }
+    return outOffset
+}
+
+/**
+ * Discovers Windows audio capture devices and resolves a [TargetDataLine] for Dudan Live without
+ * changing the OS default microphone. Honors the `DUDAN_LIVE_MIC` environment override when set.
+ */
+object LiveAudioDevices {
+    const val MIC_ENV_VAR = "DUDAN_LIVE_MIC"
+    internal const val NOT_FOUND_PREFIX = "Audio input device not found: "
+
+    private val PRIMARY_CAPTURE_NAMES = setOf(
+        "primary sound capture driver",
+        "primair stuurprogramma voor opnemen van geluid",
+    )
+
+    internal data class MixerCandidate<T>(
+        val name: String,
+        val supportsFormat: Boolean,
+        val value: T,
+    )
+
+    internal fun effectiveDeviceName(
+        preferredDevice: String,
+        envOverride: String? = System.getenv(MIC_ENV_VAR),
+    ): String = envOverride?.trim()?.takeIf { it.isNotEmpty() } ?: preferredDevice.trim()
+
+    internal fun isPortMixer(name: String, description: String): Boolean =
+        name.startsWith("Port ", ignoreCase = true) ||
+            description.contains("Port Mixer", ignoreCase = true)
+
+    internal fun filterDisplayDeviceNames(names: Iterable<String>): List<String> {
+        val seen = LinkedHashSet<String>()
+        val result = mutableListOf<String>()
+        for (raw in names) {
+            val clean = raw.trim()
+            if (clean.isEmpty()) continue
+            val key = clean.lowercase()
+            if (key in PRIMARY_CAPTURE_NAMES) continue
+            if (seen.add(key)) result.add(clean)
+        }
+        return result
+    }
+
+    internal fun <T> selectMixer(
+        candidates: List<MixerCandidate<T>>,
+        effectiveDevice: String,
+    ): T? {
+        val query = effectiveDevice.trim()
+        if (query.isEmpty()) return null
+        val exact = candidates.filter { it.name.equals(query, ignoreCase = true) }
+        if (exact.isNotEmpty()) {
+            return (exact.firstOrNull { it.supportsFormat } ?: exact.first()).value
+        }
+        val partial = candidates.filter { it.name.contains(query, ignoreCase = true) }
+        if (partial.isNotEmpty()) {
+            return (partial.firstOrNull { it.supportsFormat } ?: partial.first()).value
+        }
+        return null
+    }
+
+    private fun isCaptureMixer(info: Mixer.Info, mixer: Mixer): Boolean {
+        if (isPortMixer(info.name, info.description)) return false
+        return mixer.targetLineInfo.any { lineInfo ->
+            lineInfo is DataLine.Info && TargetDataLine::class.java.isAssignableFrom(lineInfo.lineClass)
+        }
+    }
+
+    /** Returns deduplicated non-Port audio input device names currently available in Java Sound. */
+    fun listInputDevices(): List<String> = runCatching {
+        val names = AudioSystem.getMixerInfo().mapNotNull { info ->
+            val mixer = runCatching { AudioSystem.getMixer(info) }.getOrNull() ?: return@mapNotNull null
+            if (!isCaptureMixer(info, mixer)) return@mapNotNull null
+            info.name
+        }
+        filterDisplayDeviceNames(names)
+    }.getOrDefault(emptyList())
+
+    /**
+     * Resolves a [TargetDataLine] for [format] using `DUDAN_LIVE_MIC` (if set) or [preferredDevice].
+     * When both are blank, falls back to [AudioSystem.getTargetDataLine].
+     */
+    fun resolveTargetDataLine(preferredDevice: String, format: AudioFormat): TargetDataLine {
+        val effective = effectiveDeviceName(preferredDevice)
+        if (effective.isEmpty()) {
+            return AudioSystem.getTargetDataLine(format)
+        }
+        val lineInfo = DataLine.Info(TargetDataLine::class.java, format)
+        val candidates = AudioSystem.getMixerInfo().mapNotNull { info ->
+            val mixer = runCatching { AudioSystem.getMixer(info) }.getOrNull() ?: return@mapNotNull null
+            if (!isCaptureMixer(info, mixer)) return@mapNotNull null
+            MixerCandidate(
+                name = info.name.trim(),
+                supportsFormat = runCatching { mixer.isLineSupported(lineInfo) }.getOrDefault(false),
+                value = mixer,
+            )
+        }
+        val matched = selectMixer(candidates, effective)
+            ?: throw IllegalArgumentException("$NOT_FOUND_PREFIX$effective")
+        return matched.getLine(lineInfo) as TargetDataLine
+    }
+}
 
 internal data class TurnAudioTiming(
     val speechStartMs: Long = 0L,
@@ -20,30 +158,108 @@ internal interface RealtimeMicrophone : AutoCloseable {
     fun start(capture: (ByteArray) -> Unit, failed: () -> Unit)
 }
 
-internal class RealtimeJavaSound(
-    private val input: TargetDataLine = AudioSystem.getTargetDataLine(format),
-    private val bufferFrames: Int = 5,
+internal class RealtimeJavaSound private constructor(
+    private val lineOpener: (AudioFormat, Int) -> TargetDataLine,
+    private val bufferFrames: Int,
+    private val preSuppliedLine: TargetDataLine?,
 ) : RealtimeMicrophone {
+    constructor(
+        preferredDevice: String = "",
+        bufferFrames: Int = 5,
+    ) : this(
+        lineOpener = { format, bufferBytes ->
+            val line = LiveAudioDevices.resolveTargetDataLine(preferredDevice, format)
+            try {
+                line.open(format, bufferBytes)
+                line
+            } catch (err: Throwable) {
+                try {
+                    line.close()
+                } catch (_: Throwable) {
+                }
+                throw err
+            }
+        },
+        bufferFrames = bufferFrames,
+        preSuppliedLine = null,
+    )
+
+    constructor(
+        input: TargetDataLine,
+        bufferFrames: Int = 5,
+    ) : this(
+        lineOpener = { format, bufferBytes ->
+            input.open(format, bufferBytes)
+            input
+        },
+        bufferFrames = bufferFrames,
+        preSuppliedLine = input,
+    )
+
     private companion object {
-        val format = AudioFormat(REALTIME_RATE.toFloat(), 16, 1, true, false)
+        val CAPTURE_SPECS = listOf(
+            CaptureSpec(AudioFormat(REALTIME_RATE.toFloat(), 16, 1, true, false), decimation = 1, channels = 1),
+            CaptureSpec(AudioFormat((REALTIME_RATE * 2).toFloat(), 16, 1, true, false), decimation = 2, channels = 1),
+            CaptureSpec(AudioFormat((REALTIME_RATE * 2).toFloat(), 16, 2, true, false), decimation = 2, channels = 2),
+            CaptureSpec(AudioFormat(REALTIME_RATE.toFloat(), 16, 2, true, false), decimation = 1, channels = 2),
+        )
     }
 
     private val stopped = AtomicBoolean()
+    private val lineLock = Any()
+    private var activeLine: TargetDataLine? = null
+
+    private fun openCaptureLine(): Pair<TargetDataLine, CaptureSpec> {
+        var lastFailure: Exception? = null
+        val frameCount = bufferFrames.coerceAtLeast(2)
+        for (spec in CAPTURE_SPECS) {
+            val bufferBytes = spec.rawFrameBytes(FRAME_BYTES) * frameCount
+            try {
+                return lineOpener(spec.format, bufferBytes) to spec
+            } catch (err: Exception) {
+                lastFailure = err
+                if (err is IllegalArgumentException && err.message?.startsWith(LiveAudioDevices.NOT_FOUND_PREFIX) == true) {
+                    throw err
+                }
+            }
+        }
+        throw lastFailure ?: LineUnavailableException("No supported capture format available for 24 kHz mono")
+    }
 
     override fun start(capture: (ByteArray) -> Unit, failed: () -> Unit) {
-        input.open(format, FRAME_BYTES * bufferFrames.coerceAtLeast(2))
-        input.start()
+        val (line, spec) = openCaptureLine()
+        synchronized(lineLock) {
+            if (stopped.get()) {
+                runCatching { line.close() }
+                return
+            }
+            activeLine = line
+        }
+        line.start()
         thread(name = "Realtime microphone", isDaemon = true) {
-            val frame = ByteArray(FRAME_BYTES)
+            val needsConversion = spec.decimation != 1 || spec.channels != 1
+            val raw = if (needsConversion) ByteArray(spec.rawFrameBytes(FRAME_BYTES)) else ByteArray(FRAME_BYTES)
+            val frame = if (needsConversion) ByteArray(FRAME_BYTES) else raw
             try {
                 while (!stopped.get()) {
                     var offset = 0
-                    while (offset < frame.size && !stopped.get()) {
-                        val read = input.read(frame, offset, frame.size - offset)
+                    while (offset < raw.size && !stopped.get()) {
+                        val read = line.read(raw, offset, raw.size - offset)
                         check(read > 0)
                         offset += read
                     }
-                    if (!stopped.get() && offset == frame.size) capture(frame)
+                    if (!stopped.get() && offset == raw.size) {
+                        if (needsConversion) {
+                            downsampleToMonoPcm16(
+                                raw = raw,
+                                rawBytes = raw.size,
+                                decimation = spec.decimation,
+                                channels = spec.channels,
+                                out = frame,
+                            )
+                        }
+                        capture(frame)
+                    }
                 }
             } catch (_: Exception) {
                 if (!stopped.get()) failed()
@@ -52,7 +268,13 @@ internal class RealtimeJavaSound(
     }
 
     override fun close() {
-        if (stopped.compareAndSet(false, true)) input.close()
+        if (!stopped.compareAndSet(false, true)) return
+        val toClose = synchronized(lineLock) {
+            val current = activeLine ?: preSuppliedLine
+            activeLine = null
+            current
+        }
+        toClose?.close()
     }
 }
 
@@ -64,7 +286,7 @@ internal class RealtimeJavaSound(
  * - Fast 40 ms onset on strong speech (60 ms on quiet speech) with single-message coalesced pre-roll.
  * - Early settling notification (~120 ms quiet) so complete phrases surface before commit.
  * - Transcript-aware commit silence (220 ms on terminal punctuation, 280 ms on complete phrase,
- *   360 ms acoustic fallback, 560 ms when partial ends mid-thought/dangling).
+ *   360 ms acoustic fallback, 720 ms when partial ends mid-thought/dangling or mid-rule).
  * - Transient click/cough rejection (`clear` instead of `commit` when voiced < 120 ms with zero deltas).
  * - Faster sustained background-noise recovery (6 s with zero deltas vs 60 s hard cap).
  */
@@ -169,9 +391,9 @@ internal class RealtimeVoiceDetector(
 
         // Let quiet rooms lower the onset threshold. Use hysteresis so softer syllables
         // inside a phrase survive. Only learn the ambient level between utterances.
-        val startThreshold = maxOf(70.0, noiseRms * 2.4)
-        val strongStartThreshold = maxOf(140.0, noiseRms * 3.5)
-        val keepThreshold = maxOf(44.0, noiseRms * 1.5)
+        val startThreshold = maxOf(42.0, noiseRms * 2.0)
+        val strongStartThreshold = maxOf(110.0, noiseRms * 3.0)
+        val keepThreshold = maxOf(30.0, noiseRms * 1.4)
         val speech = rms >= if (speaking) keepThreshold else startThreshold
 
         if (!speaking) {

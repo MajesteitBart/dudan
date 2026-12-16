@@ -1,5 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import java.util.Locale
+
 /**
  * Local timing measurements attached to speech events (milliseconds on the session's monotonic clock).
  * Captures client-side audio, endpointing, and wire dispatch timing only. On a live connection,
@@ -63,18 +65,18 @@ data class EndpointingConfig(
     val fastOnsetFrames: Int = 2,
     /** Consecutive soft-speech frames required to open a turn (3 = 60 ms). */
     val softOnsetFrames: Int = 3,
-    /** Quiet lead-in frames prepended before speech onset (6 = 120 ms). */
-    val preRollFrames: Int = 6,
+    /** Quiet lead-in frames prepended before speech onset (15 = 300 ms). */
+    val preRollFrames: Int = 15,
     /** Brief trailing quiet before marking an active partial as settling (6 = 120 ms). */
     val settlingSilenceFrames: Int = 6,
     /** Trailing silence before committing when partial ends in `.`, `?`, or `!` (11 = 220 ms). */
     val punctuationCommitSilenceFrames: Int = 11,
     /** Trailing silence before committing a complete non-dangling partial phrase (14 = 280 ms). */
     val completePhraseCommitSilenceFrames: Int = 14,
-    /** Trailing silence before committing when no partial deltas have arrived yet (18 = 360 ms). */
-    val acousticOnlyCommitSilenceFrames: Int = 18,
-    /** Trailing silence before committing when partial ends mid-thought/dangling (28 = 560 ms). */
-    val hesitationCommitSilenceFrames: Int = 28,
+    /** Trailing silence before committing when no partial deltas have arrived yet (22 = 440 ms). */
+    val acousticOnlyCommitSilenceFrames: Int = 22,
+    /** Trailing silence before committing when partial ends mid-thought/dangling (36 = 720 ms). */
+    val hesitationCommitSilenceFrames: Int = 36,
     /** Trailing silence after a tiny sub-speech transient before clearing instead of committing (8 = 160 ms). */
     val transientClearSilenceFrames: Int = 8,
     /** Minimum voiced frames required to commit when zero partial deltas arrived (6 = 120 ms). */
@@ -120,11 +122,11 @@ data class EndpointingConfig(
 
 /** Configuration for [OpenAiRealtimeSpeech]. All fields have fast bilingual English/Dutch defaults. */
 data class RealtimeSpeechConfig(
-    val delay: TranscriptionDelay = TranscriptionDelay.Minimal,
-    val languages: List<String> = listOf("en", "nl"),
+    val delay: TranscriptionDelay = TranscriptionDelay.Low,
+    val languages: List<String> = defaultBilingualLanguages(),
     val prompt: String = DEFAULT_BILINGUAL_PROMPT,
     val keywords: List<String> = DEFAULT_KEYWORDS,
-    val noiseReduction: NoiseReductionMode? = null,
+    val noiseReduction: NoiseReductionMode? = NoiseReductionMode.NearField,
     val endpointing: EndpointingConfig = EndpointingConfig(),
     /** Java Sound ring buffer size in 20 ms frames (5 = 100 ms; lower than 200 ms reduces capture lag). */
     val audioBufferFrames: Int = 5,
@@ -132,6 +134,8 @@ data class RealtimeSpeechConfig(
     val coalescePreRoll: Boolean = true,
     /** Optional normalized audio level callback (`0f..1f`) for visual feedback (e.g. Live overlay orb). */
     val onAudioLevel: ((Float) -> Unit)? = null,
+    /** Preferred Windows audio input device name (blank = system default; overridden by `DUDAN_LIVE_MIC`). */
+    val microphoneDevice: String = "",
 ) {
     init {
         require(languages.isNotEmpty() && languages.all { it.isNotBlank() })
@@ -140,12 +144,21 @@ data class RealtimeSpeechConfig(
 
     companion object {
         const val DEFAULT_BILINGUAL_PROMPT =
-            "Bilingual English and Dutch Windows desktop commands and dictation. Keep the spoken language without translating."
-        val DEFAULT_KEYWORDS = listOf("Dudan", "Clark", "GitHub", "Excalidraw", "Windows", "Kladblok", "Notepad")
+            "Strictly bilingual English and Dutch (Netherlands / Nederlands) Windows desktop commands and dictation ONLY. Keep whichever of English or Dutch is spoken without translating. Never output Afrikaans, West Frisian (Frysk), German, or any other language."
+        val DEFAULT_KEYWORDS = listOf(
+            "Dudan", "Clark", "Notepad", "Kladblok", "Excel", "Word", "GitHub", "Marktplaats",
+            "favorieten", "Chrome", "Zen", "Obsidian", "Excalidraw", "tldraw", "Windows",
+            "Documents", "Documenten", "instellingen", "tabblad", "pull request",
+        )
+
+        /** Orders bilingual languages with the user's locale first while always keeping both EN and NL. */
+        fun defaultBilingualLanguages(locale: Locale = Locale.getDefault()): List<String> =
+            if (locale.language.equals("nl", ignoreCase = true)) listOf("nl", "en") else listOf("en", "nl")
 
         /** Matches the original 14933d3 behavior for deterministic local benchmark comparisons. */
         val LEGACY_BASELINE = RealtimeSpeechConfig(
             delay = TranscriptionDelay.Low,
+            languages = listOf("en", "nl"),
             prompt = "",
             keywords = emptyList(),
             noiseReduction = null,
@@ -167,6 +180,10 @@ internal data class PartialAnalysis(
     val stableText: String,
     val stableClause: String,
     val endpointHint: EndpointHint,
+    /** Non-null only when [stableClause] is safe and ready for provisional early execution. */
+    val earlyActionableClause: String? = null,
+    /** True when the utterance touches sensitive/irreversible boundaries (send, delete, buy, publish, merge, permissions). */
+    val isLikelySensitive: Boolean = false,
 )
 
 /**
@@ -204,8 +221,32 @@ internal object BilingualClauseAnalyzer {
 
     // Coordinating / sequential connectors that separate independent clauses in EN & NL.
     private val CLAUSE_CONNECTORS = setOf(
-        "and", "then", "meanwhile",
-        "en", "dan", "daarna", "terwijl", "ondertussen",
+        "and", "then", "meanwhile", "while",
+        "en", "dan", "daarna", "terwijl", "ondertussen", "intussen",
+    )
+
+    // Provisional / negated clause openers that must never early-execute before completion.
+    private val PROVISIONAL_OPENERS = setOf(
+        "if", "unless", "maybe", "perhaps", "don't", "dont", "never",
+        "als", "tenzij", "misschien", "niet", "nooit",
+    )
+
+    // Bilingual temporary-rule lead-ins that should hold across a comma pause until the action clause arrives.
+    private val RULE_OPENER_PREFIX = Regex(
+        """(?i)^(?:(?:hey|hi|ok|okay|oké|ja|nou|dudan|please|alsjeblieft)[,:\s]+)*(?:whenever\s+i\s+say|when\s+i\s+say|every\s+time\s+i\b|whenever\s+i\b|while\s+we(?:'re| are)\b|during\s+this\s+session\b|when\s+clark\b|whenever\s+clark\b|wanneer\s+ik\b|elke\s+keer\s+als\s+ik\b|telkens\s+als\s+ik\b|tijdens\s+(?:dit|deze)\b|als\s+clark\b)""",
+    )
+
+    // Bare vocative openers ("Hey Clark,", "Clark.", "Hey Dudan") that should wait across the vocative pause (720 ms).
+    private val BARE_VOCATIVE_OPENER = Regex(
+        """(?i)^(?:(?:hey|hi|hé|hoi|hallo|actually|eigenlijk)[,:\s]+)?(?:clark|dudan)[,.:;!?]*$""",
+    )
+
+    private val SENSITIVE_CLAUSE_PATTERNS = listOf(
+        Regex("""(?i)\b(?:send|verstuur|verzenden|stuur|mailen)\b"""),
+        Regex("""(?i)\b(?:delete|verwijder|verwijderen|wis|wissen|erase|remove permanently)\b"""),
+        Regex("""(?i)\b(?:pay|betaal|betalen|buy|purchase|koop|kopen|bestel|bestellen|transfer|overmaken)\b"""),
+        Regex("""(?i)\b(?:publish|publiceer|publiceren|merge|deploy|release|shutdown|wipe|format)\b"""),
+        Regex("""(?i)\b(?:permission|permissions|toestemming|rechten|grant|revoke|approve|bevestig)\b"""),
     )
 
     // Discourse openers or vocatives that should not be emitted alone as a completed clause on a comma.
@@ -239,17 +280,38 @@ internal object BilingualClauseAnalyzer {
 
     fun analyze(rawText: String, isSettling: Boolean): PartialAnalysis {
         if (rawText.isBlank()) {
-            return PartialAnalysis("", "", EndpointHint.None)
+            return PartialAnalysis("", "", EndpointHint.None, earlyActionableClause = null, isLikelySensitive = false)
         }
         val trimmed = rawText.trim()
         val hint = classifyEndpointHint(trimmed)
         val stableText = extractStableText(rawText, isSettling)
         val stableClause = extractStableClause(stableText, hint, isSettling)
+        val sensitive = isSensitiveText(trimmed) || (stableClause.isNotEmpty() && isSensitiveText(stableClause))
+        val earlyActionable = if (stableClause.isNotEmpty() && !sensitive &&
+            !isProvisionalOrNegated(stableClause) && !isIncompleteRuleOpener(stableClause)
+        ) {
+            stableClause
+        } else {
+            null
+        }
         return PartialAnalysis(
             stableText = stableText,
             stableClause = stableClause,
             endpointHint = hint,
+            earlyActionableClause = earlyActionable,
+            isLikelySensitive = sensitive,
         )
+    }
+
+    private fun isSensitiveText(text: String): Boolean =
+        CommandDslParser.isRiskyLabel(text) || SENSITIVE_CLAUSE_PATTERNS.any { it.containsMatchIn(text) }
+
+    private fun isProvisionalOrNegated(clause: String): Boolean {
+        val words = clause.trim().split(WHITESPACE).map(::normalizeWord).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return true
+        if (words[0] in PROVISIONAL_OPENERS) return true
+        if (words.size >= 2 && words[0] == "do" && words[1] == "not") return true
+        return false
     }
 
     private fun extractStableText(rawText: String, isSettling: Boolean): String {
@@ -262,12 +324,24 @@ internal object BilingualClauseAnalyzer {
         return if (cut <= 0) "" else rawText.substring(0, cut).trim()
     }
 
+    internal fun isIncompleteRuleOpener(trimmed: String): Boolean {
+        if (trimmed.isEmpty() || trimmed.endsWith('?')) return false
+        if (!RULE_OPENER_PREFIX.containsMatchIn(trimmed)) return false
+        return !LiveRuleEngine.looksLikeRuleStatement(trimmed)
+    }
+
     private fun classifyEndpointHint(trimmed: String): EndpointHint {
         if (trimmed.isEmpty()) return EndpointHint.None
+        if (BARE_VOCATIVE_OPENER.matches(trimmed)) {
+            return EndpointHint.Hesitation
+        }
         if (trimmed.endsWith("...") || trimmed.endsWith("…") ||
             trimmed.endsWith(",") || trimmed.endsWith(";") || trimmed.endsWith(":") ||
             trimmed.endsWith("-") || trimmed.endsWith("—") || trimmed.endsWith("–")
         ) {
+            return EndpointHint.Hesitation
+        }
+        if (isIncompleteRuleOpener(trimmed)) {
             return EndpointHint.Hesitation
         }
         val lastChar = trimmed.last()
@@ -359,8 +433,9 @@ internal object BilingualClauseAnalyzer {
             if (prevWord in DANGLING_WORDS) continue
             if (prevWord in PAIRED_DIRECTION_WORDS) {
                 val nextWord = tokens.getOrNull(idx + 1)?.text?.let(::normalizeWord)
-                // Wait until we see a non-paired following word before splitting "scroll up and ..."
-                if (nextWord == null || nextWord in PAIRED_RIGHT_WORDS) continue
+                // Guard short paired idioms like "Scroll up and down" / "Move left and right" (idx <= 3),
+                // and always guard when the following word is an explicit antonym ("links en rechts").
+                if (nextWord in PAIRED_RIGHT_WORDS || (idx <= 3 && nextWord == null)) continue
             }
             val candidate = stableText.substring(0, tokens[idx].start).trimEnd(' ', ',', ';', ':')
             if (candidate.length > best.length && isValidStandaloneClause(candidate, allowSingleWord = false)) {
@@ -373,6 +448,7 @@ internal object BilingualClauseAnalyzer {
 
     private fun isValidStandaloneClause(candidate: String, allowSingleWord: Boolean): Boolean {
         val trimmed = candidate.trim()
+        if (BARE_VOCATIVE_OPENER.matches(trimmed)) return false
         val hasTerminalPunct = trimmed.endsWith('.') && !trimmed.endsWith("...") ||
             trimmed.endsWith('?') || trimmed.endsWith('!')
         val cleaned = trimmed.trimEnd('.', '?', '!', ';', ',', ':').trim()

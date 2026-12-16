@@ -188,18 +188,14 @@ internal fun startDesktop() {
                 at, vm,
                 onOpen = ::showMain,
                 onQuickAsk = quick::open,
-                onLive = { vm.openLiveSettings() },
-                onToggleAlwaysOn = {
-                    val livePrefs = vm.prefs.value.live
-                    when {
-                        livePrefs.activationMode != nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode.AlwaysOn -> {
-                            vm.live.setAlwaysOnPaused(false)
-                            vm.update { setLivePrefs { it.copy(activationMode = nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode.AlwaysOn) } }
-                        }
-                        vm.live.state.value.alwaysOnPaused -> vm.live.setAlwaysOnPaused(false)
-                        else -> vm.update { setLivePrefs { it.copy(activationMode = nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode.PushToTalk) } }
+                onToggleLive = {
+                    if (!vm.prefs.value.live.enabled) {
+                        vm.openLiveSettings()
+                    } else {
+                        vm.live.toggleLiveSession(true, vm.prefs.value.live.shareScreenOnStart)
                     }
                 },
+                onLiveSettings = { vm.openLiveSettings() },
                 onQuit = {
                     vm.live.stopService()
                     inboxScope.cancel()
@@ -338,7 +334,13 @@ internal fun startDesktop() {
             }
         }
 
-        LiveControlWindows(vm)
+        LiveControlWindows(
+            vm = vm,
+            onOpenClarkThread = { sessionId ->
+                vm.openLiveClarkThread(sessionId)
+                showMain()
+            },
+        )
         if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) })
         }
     } finally {

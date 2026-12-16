@@ -50,6 +50,7 @@ pub fn run() {
                 max_width,
                 quality,
                 include_windows,
+                ..
             } => {
                 frame_id += 1;
                 match frame(&monitor, frame_id, max_width, quality, include_windows) {
@@ -59,6 +60,7 @@ pub fn run() {
             }
             Command::RingList { .. } => Response::ok(id, json!({"frames": []})),
             Command::RingGet { .. } => Response::err(id, "frame not found"),
+            Command::RingClear => Response::ok(id, json!({"cleared": true})),
             Command::Shutdown => {
                 stdout.send(json!(Response::ok(id, json!({"bye": true}))));
                 break;

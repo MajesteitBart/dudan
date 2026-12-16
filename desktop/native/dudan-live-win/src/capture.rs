@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -32,23 +32,39 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use crate::hooks::EventEmitter;
 use crate::input::{active_window_info, cursor_pos, list_windows};
 use crate::privacy::{self, BLOCKED};
-use crate::protocol::{FramePayload, MonitorInfo, RingMeta};
+use crate::protocol::{FramePayload, MonitorInfo, RectDto, RingMeta};
 
 const MAX_RING_BYTES: usize = 64 * 1024 * 1024; // 64 MB RAM cap for 5-min rolling ring
 const MAX_RING_FRAMES: usize = 240;
+const STREAM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
-pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonitorLayout {
+    pub info: MonitorInfo,
+    pub work: WorkRect,
+}
+
+pub fn enumerate_monitor_layouts() -> Vec<MonitorLayout> {
     unsafe extern "system" fn mon_proc(
         hmon: HMONITOR,
         _hdc: HDC,
         _rect: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
-        let out = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
+        let out = &mut *(lparam.0 as *mut Vec<MonitorLayout>);
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() {
             let r = info.monitorInfo.rcMonitor;
+            let w = info.monitorInfo.rcWork;
             let nul = info
                 .szDevice
                 .iter()
@@ -65,46 +81,69 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
                 dpi_y = 96;
             }
             let scale_percent = ((dpi_x * 100 + 48) / 96).max(50);
-            out.push(MonitorInfo {
-                index: out.len(),
-                primary: (info.monitorInfo.dwFlags & 1) != 0,
-                x: r.left,
-                y: r.top,
-                width: (r.right - r.left).max(1),
-                height: (r.bottom - r.top).max(1),
-                name,
-                dpi_x,
-                dpi_y,
-                scale_percent,
+            out.push(MonitorLayout {
+                info: MonitorInfo {
+                    index: out.len(),
+                    primary: (info.monitorInfo.dwFlags & 1) != 0,
+                    x: r.left,
+                    y: r.top,
+                    width: (r.right - r.left).max(1),
+                    height: (r.bottom - r.top).max(1),
+                    name,
+                    dpi_x,
+                    dpi_y,
+                    scale_percent,
+                },
+                work: WorkRect {
+                    left: w.left,
+                    top: w.top,
+                    right: w.right.max(w.left + 1),
+                    bottom: w.bottom.max(w.top + 1),
+                },
             });
         }
         BOOL(1)
     }
 
-    let mut monitors = Vec::new();
+    let mut layouts = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
             None,
             Some(mon_proc),
-            LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
+            LPARAM(&mut layouts as *mut Vec<MonitorLayout> as isize),
         );
     }
-    if monitors.is_empty() {
-        monitors.push(MonitorInfo {
-            index: 0,
-            primary: true,
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            name: "DISPLAY1".to_string(),
-            dpi_x: 96,
-            dpi_y: 96,
-            scale_percent: 100,
+    if layouts.is_empty() {
+        layouts.push(MonitorLayout {
+            info: MonitorInfo {
+                index: 0,
+                primary: true,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                name: "DISPLAY1".to_string(),
+                dpi_x: 96,
+                dpi_y: 96,
+                scale_percent: 100,
+            },
+            work: WorkRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
         });
     }
-    monitors
+    layouts
+}
+
+pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+    enumerate_monitor_layouts()
+        .into_iter()
+        .map(|m| m.info)
+        .collect()
 }
 
 pub fn monitor_for_point(monitors: &[MonitorInfo], x: i32, y: i32) -> usize {
@@ -143,15 +182,55 @@ pub fn monitor_for_rect(monitors: &[MonitorInfo], x: i32, y: i32, w: i32, h: i32
     monitor_for_point(monitors, cx, cy)
 }
 
+#[derive(Debug, Clone)]
 pub struct Ticket {
     pub id: u64,
     pub gen: u64,
     pub started: Instant,
+    pub ttl: Duration,
+    pub remaining_steps: u32,
+    pub bound_hwnd: Option<u64>,
+    pub allow_hwnd_change: bool,
 }
 
 impl Ticket {
+    pub fn single_use(id: u64, gen: u64) -> Self {
+        Self {
+            id,
+            gen,
+            started: Instant::now(),
+            ttl: Duration::from_secs(15),
+            remaining_steps: 1,
+            bound_hwnd: None,
+            allow_hwnd_change: true,
+        }
+    }
+
+    pub fn lease(
+        id: u64,
+        gen: u64,
+        max_steps: u32,
+        ttl: Duration,
+        fg_hwnd: u64,
+        allow_hwnd_change: bool,
+    ) -> Self {
+        Self {
+            id,
+            gen,
+            started: Instant::now(),
+            ttl,
+            remaining_steps: max_steps.clamp(1, 64),
+            bound_hwnd: if allow_hwnd_change || fg_hwnd == 0 {
+                None
+            } else {
+                Some(fg_hwnd)
+            },
+            allow_hwnd_change,
+        }
+    }
+
     pub fn fresh(&self) -> bool {
-        self.started.elapsed() <= Duration::from_secs(15)
+        self.remaining_steps > 0 && self.started.elapsed() <= self.ttl
     }
 
     pub fn validate(&self, id: Option<u64>, gen: Option<u64>) -> Result<(), String> {
@@ -159,6 +238,25 @@ impl Ticket {
             return Err("stale frame".into());
         }
         Ok(())
+    }
+
+    pub fn validate_foreground(&self, current_fg_hwnd: u64) -> Result<(), String> {
+        if let Some(expected) = self.bound_hwnd {
+            if expected != 0 && current_fg_hwnd != expected {
+                return Err("foreground_changed".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Consumes one authorized step. Returns `Some(updated)` if steps remain.
+    pub fn consume_step(mut self) -> Option<Self> {
+        self.remaining_steps = self.remaining_steps.saturating_sub(1);
+        if self.remaining_steps > 0 && self.fresh() {
+            Some(self)
+        } else {
+            None
+        }
     }
 }
 
@@ -175,6 +273,13 @@ struct DxgiMonitor {
 }
 
 impl DxgiMonitor {
+    fn matches(&self, mon: &MonitorInfo) -> bool {
+        self.mon_x == mon.x
+            && self.mon_y == mon.y
+            && self.width == mon.width as u32
+            && self.height == mon.height as u32
+    }
+
     fn open(mon: &MonitorInfo) -> Option<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
@@ -193,6 +298,10 @@ impl DxgiMonitor {
                         && (r.right - r.left) == mon.width
                         && (r.bottom - r.top) == mon.height
                     {
+                        // Reject rotated displays BEFORE creating a D3D11 device or output duplication!
+                        if !is_dxgi_rotation_upright(desc.Rotation) {
+                            return None;
+                        }
                         let mut device: Option<ID3D11Device> = None;
                         let mut context: Option<ID3D11DeviceContext> = None;
                         D3D11CreateDevice(
@@ -303,10 +412,16 @@ impl DxgiMonitor {
     }
 }
 
-/// Fast GDI BitBlt capture for any monitor region (respects WDA_EXCLUDEFROMCAPTURE on Win10 2004+).
-fn capture_gdi_monitor(mon: &MonitorInfo, out_bgra: &mut Vec<u8>) -> Result<(u32, u32), String> {
-    let w = mon.width.max(1);
-    let h = mon.height.max(1);
+/// Fast GDI BitBlt capture for any virtual-desktop rectangle (respects WDA_EXCLUDEFROMCAPTURE on Win10 2004+).
+fn capture_gdi_rect(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    out_bgra: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    let w = width.max(1);
+    let h = height.max(1);
     unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.0.is_null() {
@@ -344,8 +459,8 @@ fn capture_gdi_monitor(mon: &MonitorInfo, out_bgra: &mut Vec<u8>) -> Result<(u32
             w,
             h,
             Some(screen_dc),
-            mon.x,
-            mon.y,
+            x,
+            y,
             SRCCOPY | CAPTUREBLT,
         )
         .is_ok();
@@ -365,52 +480,116 @@ fn capture_gdi_monitor(mon: &MonitorInfo, out_bgra: &mut Vec<u8>) -> Result<(u32
     }
 }
 
-/// Downscales BGRA top-down image to RGB (longest edge <= max_dim so portrait monitors also stay
-/// compact and crisp) and computes a 64-bit dHash plus a 32x18 luma fingerprint.
-fn downscale_bgra_to_rgb_and_fingerprints(
+fn capture_gdi_monitor(mon: &MonitorInfo, out_bgra: &mut Vec<u8>) -> Result<(u32, u32), String> {
+    capture_gdi_rect(mon.x, mon.y, mon.width, mon.height, out_bgra)
+}
+
+/// Computes a 32x18 luma fingerprint directly from a raw BGRA buffer (576 pixel samples, ~2us),
+/// letting `start_stream` skip full RGB downscale, JPEG encoding, and Base64 when unchanged.
+pub fn compute_luma_thumb_from_bgra(bgra: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
+    let mut thumb = Vec::with_capacity(32 * 18);
+    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize) * (src_h as usize) * 4 {
+        return thumb;
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    for gy in 0..18usize {
+        let py = ((gy * sh) / 18).min(sh - 1);
+        let row = py * sw * 4;
+        for gx in 0..32usize {
+            let px = ((gx * sw) / 32).min(sw - 1);
+            let idx = row + px * 4;
+            let b = bgra[idx] as u16;
+            let g = bgra[idx + 1] as u16;
+            let r = bgra[idx + 2] as u16;
+            thumb.push(((r * 77 + g * 150 + b * 29) >> 8) as u8);
+        }
+    }
+    thumb
+}
+
+/// Clamps a virtual-desktop crop rect into a monitor's bounds, returning
+/// `(screen_origin_x, screen_origin_y, rel_x, rel_y, width, height)`.
+pub fn clamp_crop_to_monitor(mon: &MonitorInfo, crop: &RectDto) -> (i32, i32, u32, u32, u32, u32) {
+    let mon_right = mon.x.saturating_add(mon.width.max(1));
+    let mon_bottom = mon.y.saturating_add(mon.height.max(1));
+    let x0 = crop.x.clamp(mon.x, mon_right - 1);
+    let y0 = crop.y.clamp(mon.y, mon_bottom - 1);
+    let x1 = crop
+        .x
+        .saturating_add(crop.width.max(1))
+        .clamp(x0 + 1, mon_right);
+    let y1 = crop
+        .y
+        .saturating_add(crop.height.max(1))
+        .clamp(y0 + 1, mon_bottom);
+    let rx = (x0 - mon.x) as u32;
+    let ry = (y0 - mon.y) as u32;
+    let rw = (x1 - x0).max(1) as u32;
+    let rh = (y1 - y0).max(1) as u32;
+    (x0, y0, rx, ry, rw, rh)
+}
+
+/// Downscales a sub-region `(reg_x, reg_y, reg_w, reg_h)` of a BGRA top-down image to RGB
+/// (longest edge <= max_dim) and computes a 64-bit dHash plus 32x18 luma thumb.
+fn downscale_bgra_region_to_rgb_and_fingerprints(
     bgra: &[u8],
     src_w: u32,
     src_h: u32,
+    reg_x: u32,
+    reg_y: u32,
+    reg_w: u32,
+    reg_h: u32,
     max_dim: u32,
 ) -> (Vec<u8>, u32, u32, u64, Vec<u8>) {
-    let (target_w, target_h) = if max_dim > 0 && src_w.max(src_h) > max_dim {
-        if src_w >= src_h {
+    let rx = reg_x.min(src_w.saturating_sub(1));
+    let ry = reg_y.min(src_h.saturating_sub(1));
+    let rw = reg_w.max(1).min(src_w.saturating_sub(rx).max(1));
+    let rh = reg_h.max(1).min(src_h.saturating_sub(ry).max(1));
+
+    let (target_w, target_h) = if max_dim > 0 && rw.max(rh) > max_dim {
+        if rw >= rh {
             let tw = max_dim.max(1);
-            let th = ((src_h as u64 * tw as u64 + (src_w as u64 / 2)) / src_w.max(1) as u64).max(1)
-                as u32;
+            let th = ((rh as u64 * tw as u64 + (rw as u64 / 2)) / rw.max(1) as u64).max(1) as u32;
             (tw, th)
         } else {
             let th = max_dim.max(1);
-            let tw = ((src_w as u64 * th as u64 + (src_h as u64 / 2)) / src_h.max(1) as u64).max(1)
-                as u32;
+            let tw = ((rw as u64 * th as u64 + (rh as u64 / 2)) / rh.max(1) as u64).max(1) as u32;
             (tw, th)
         }
     } else {
-        (src_w.max(1), src_h.max(1))
+        (rw, rh)
     };
 
     let mut rgb = vec![0u8; (target_w as usize) * (target_h as usize) * 3];
-    let scale_x = src_w as f32 / target_w as f32;
-    let scale_y = src_h as f32 / target_h as f32;
+    let stride = (src_w as usize) * 4;
 
-    if target_w == src_w && target_h == src_h {
-        for i in 0..(src_w as usize * src_h as usize) {
-            let si = i * 4;
-            let di = i * 3;
-            rgb[di] = bgra[si + 2];
-            rgb[di + 1] = bgra[si + 1];
-            rgb[di + 2] = bgra[si];
+    if target_w == rw && target_h == rh {
+        for y in 0..rh as usize {
+            let src_row = (ry as usize + y) * stride + (rx as usize) * 4;
+            let dst_row = y * (target_w as usize) * 3;
+            for x in 0..rw as usize {
+                let si = src_row + x * 4;
+                let di = dst_row + x * 3;
+                rgb[di] = bgra[si + 2];
+                rgb[di + 1] = bgra[si + 1];
+                rgb[di + 2] = bgra[si];
+            }
         }
     } else {
+        let scale_x = rw as f32 / target_w as f32;
+        let scale_y = rh as f32 / target_h as f32;
+        let max_sx = rx + rw - 1;
+        let max_sy = ry + rh - 1;
         for y in 0..target_h {
-            let sy0 = ((y as f32) * scale_y) as u32;
-            let sy1 = (((y as f32 + 0.5) * scale_y) as u32).min(src_h - 1);
-            let row0 = (sy0 as usize) * (src_w as usize) * 4;
-            let row1 = (sy1 as usize) * (src_w as usize) * 4;
+            let sy0 = (ry + ((y as f32) * scale_y) as u32).min(max_sy);
+            let sy1 = (ry + (((y as f32 + 0.5) * scale_y) as u32)).min(max_sy);
+            let row0 = (sy0 as usize) * stride;
+            let row1 = (sy1 as usize) * stride;
             let dst_row = (y as usize) * (target_w as usize) * 3;
             for x in 0..target_w {
-                let sx0 = ((x as f32) * scale_x) as u32;
-                let sx1 = (((x as f32 + 0.5) * scale_x) as u32).min(src_w - 1);
+                let sx0 = (rx + ((x as f32) * scale_x) as u32).min(max_sx);
+                let sx1 = (rx + (((x as f32 + 0.5) * scale_x) as u32)).min(max_sx);
                 let i00 = row0 + (sx0 as usize) * 4;
                 let i01 = row0 + (sx1 as usize) * 4;
                 let i10 = row1 + (sx0 as usize) * 4;
@@ -475,6 +654,16 @@ fn downscale_bgra_to_rgb_and_fingerprints(
     (rgb, target_w, target_h, hash, thumb)
 }
 
+#[cfg(test)]
+fn downscale_bgra_to_rgb_and_fingerprints(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_dim: u32,
+) -> (Vec<u8>, u32, u32, u64, Vec<u8>) {
+    downscale_bgra_region_to_rgb_and_fingerprints(bgra, src_w, src_h, 0, 0, src_w, src_h, max_dim)
+}
+
 fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(64 * 1024);
     let encoder = Encoder::new(&mut out, quality.clamp(35, 95));
@@ -484,7 +673,7 @@ fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u
     Ok(out)
 }
 
-fn thumb_changed(prev: &[u8], next: &[u8]) -> bool {
+pub fn thumb_changed(prev: &[u8], next: &[u8]) -> bool {
     if prev.len() != next.len() || prev.is_empty() {
         return true;
     }
@@ -500,7 +689,29 @@ fn thumb_changed(prev: &[u8], next: &[u8]) -> bool {
     changed_cells >= 3 || (total_diff as f64 / prev.len() as f64) >= 1.5
 }
 
-fn now_ms() -> u64 {
+pub fn should_encode_stream_frame(
+    last_monitor: usize,
+    monitor_index: usize,
+    last_window: &str,
+    active_window: &str,
+    last_thumb: &[u8],
+    next_thumb: &[u8],
+    since_last_emit: Option<Duration>,
+    heartbeat: Duration,
+) -> bool {
+    if last_monitor != monitor_index
+        || last_window != active_window
+        || thumb_changed(last_thumb, next_thumb)
+    {
+        return true;
+    }
+    match since_last_emit {
+        None => true,
+        Some(elapsed) => elapsed >= heartbeat,
+    }
+}
+
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -512,11 +723,43 @@ struct RingEntry {
     raw_bytes: usize,
 }
 
+enum DxgiSlot {
+    Ready(DxgiMonitor),
+    Unavailable {
+        mon_x: i32,
+        mon_y: i32,
+        width: i32,
+        height: i32,
+        retry_after: Instant,
+    },
+}
+
+impl DxgiSlot {
+    fn matches_and_valid(&self, mon: &MonitorInfo) -> bool {
+        match self {
+            Self::Ready(d) => d.matches(mon),
+            Self::Unavailable {
+                mon_x,
+                mon_y,
+                width,
+                height,
+                retry_after,
+            } => {
+                *mon_x == mon.x
+                    && *mon_y == mon.y
+                    && *width == mon.width
+                    && *height == mon.height
+                    && Instant::now() < *retry_after
+            }
+        }
+    }
+}
+
 pub struct CaptureService {
     frame_seq: AtomicU64,
     ring: Mutex<VecDeque<RingEntry>>,
     ring_bytes: Mutex<usize>,
-    dxgi: Mutex<Option<DxgiMonitor>>,
+    dxgi: Mutex<HashMap<usize, DxgiSlot>>,
     gdi_scratch: Mutex<Vec<u8>>,
     stream_running: Arc<AtomicBool>,
     stream_thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -528,11 +771,15 @@ impl CaptureService {
             frame_seq: AtomicU64::new(1),
             ring: Mutex::new(VecDeque::new()),
             ring_bytes: Mutex::new(0),
-            dxgi: Mutex::new(None),
+            dxgi: Mutex::new(HashMap::new()),
             gdi_scratch: Mutex::new(Vec::new()),
             stream_running: Arc::new(AtomicBool::new(false)),
             stream_thread: Mutex::new(None),
         })
+    }
+
+    pub fn next_frame_id(&self) -> u64 {
+        self.frame_seq.fetch_add(1, Ordering::Relaxed)
     }
 
     fn push_ring(&self, payload: FramePayload, ring_seconds: u64) {
@@ -586,13 +833,111 @@ impl CaptureService {
             .map(|e| e.payload.clone())
     }
 
+    /// Acquires raw BGRA for monitor `idx` (using the per-monitor DXGI cache with GDI fallback)
+    /// and invokes `f(&bgra, width, height, backend)` with zero extra full-frame copies.
+    /// When `gdi_crop` is provided and DXGI is unavailable, GDI BitBlts ONLY the cropped rect.
+    fn with_monitor_bgra<R>(
+        &self,
+        monitors: &[MonitorInfo],
+        idx: usize,
+        warm_timeout_ms: u32,
+        gdi_crop: Option<(i32, i32, u32, u32)>,
+        f: impl FnOnce(&[u8], u32, u32, bool, &'static str) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let mon = &monitors[idx];
+        let mut dxgi_map = self.dxgi.lock().unwrap();
+        dxgi_map.retain(|&k, _| k < monitors.len());
+
+        let needs_open = dxgi_map
+            .get(&idx)
+            .map(|slot| !slot.matches_and_valid(mon))
+            .unwrap_or(true);
+        if needs_open {
+            dxgi_map.remove(&idx);
+            match DxgiMonitor::open(mon) {
+                Some(opened) => {
+                    dxgi_map.insert(idx, DxgiSlot::Ready(opened));
+                }
+                None => {
+                    // Cache unavailable monitors (e.g. rotated portrait displays) so we never
+                    // burn 40-80ms probing D3D11/DXGI on every frame.
+                    dxgi_map.insert(
+                        idx,
+                        DxgiSlot::Unavailable {
+                            mon_x: mon.x,
+                            mon_y: mon.y,
+                            width: mon.width,
+                            height: mon.height,
+                            retry_after: Instant::now() + Duration::from_secs(30),
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut dxgi_failed = false;
+        let mut needs_cold_seed = false;
+        if let Some(DxgiSlot::Ready(d)) = dxgi_map.get_mut(&idx) {
+            let timeout = if d.last_bgra.is_empty() {
+                16
+            } else {
+                warm_timeout_ms
+            };
+            match d.grab(timeout) {
+                Ok(true) => {
+                    return f(&d.last_bgra, d.width, d.height, false, "dxgi");
+                }
+                Ok(false) if !d.last_bgra.is_empty() => {
+                    return f(&d.last_bgra, d.width, d.height, false, "dxgi");
+                }
+                Ok(false) => {
+                    // DXGI duplication opened cleanly, desktop is simply static right now.
+                    // Seed `d.last_bgra` once from GDI so subsequent frames are instant DXGI!
+                    needs_cold_seed = true;
+                }
+                Err(()) => {
+                    dxgi_failed = true;
+                }
+            }
+        }
+        if dxgi_failed {
+            dxgi_map.remove(&idx);
+        }
+
+        if needs_cold_seed {
+            let mut scratch = self.gdi_scratch.lock().unwrap();
+            let (w, h) = capture_gdi_monitor(mon, &mut scratch)?;
+            if let Some(DxgiSlot::Ready(d)) = dxgi_map.get_mut(&idx) {
+                if d.width == w && d.height == h {
+                    d.last_bgra.clone_from(&scratch);
+                    return f(&d.last_bgra, d.width, d.height, false, "dxgi");
+                }
+            }
+            drop(dxgi_map);
+            return f(&scratch, w, h, false, "gdi");
+        }
+
+        drop(dxgi_map);
+        let mut scratch = self.gdi_scratch.lock().unwrap();
+        if let Some((cx, cy, cw, ch)) = gdi_crop {
+            let (w, h) = capture_gdi_rect(cx, cy, cw as i32, ch as i32, &mut scratch)?;
+            f(&scratch, w, h, true, "gdi")
+        } else {
+            let (w, h) = capture_gdi_monitor(mon, &mut scratch)?;
+            f(&scratch, w, h, false, "gdi")
+        }
+    }
+
     pub fn snapshot(
         &self,
         monitor_idx: Option<usize>,
         max_width: u32,
         quality: u8,
         include_windows: bool,
+        crop: Option<&RectDto>,
         gen: Option<u64>,
+        lease_steps: Option<u32>,
+        allow_hwnd_change: Option<bool>,
     ) -> Result<(FramePayload, Vec<u8>, Ticket), String> {
         if !privacy::unlocked() {
             return Err(BLOCKED.into());
@@ -607,63 +952,36 @@ impl CaptureService {
         let (cx, cy) = cursor_pos();
         let idx = monitor_idx
             .filter(|&i| i < monitors.len())
+            .or_else(|| crop.map(|r| monitor_for_rect(&monitors, r.x, r.y, r.width, r.height)))
             .unwrap_or_else(|| {
                 crate::input::active_window_monitor(&monitors)
                     .unwrap_or_else(|| monitor_for_point(&monitors, cx, cy))
             });
         let mon = &monitors[idx];
 
-        let mut backend = "dxgi";
-        let (rgb, out_w, out_h, hash, thumb) = {
-            let mut dxgi_guard = self.dxgi.lock().unwrap();
-            let needs_open = match dxgi_guard.as_ref() {
-                Some(d) => {
-                    d.mon_x != mon.x
-                        || d.mon_y != mon.y
-                        || d.width != mon.width as u32
-                        || d.height != mon.height as u32
-                }
-                None => true,
-            };
-            if needs_open {
-                *dxgi_guard = DxgiMonitor::open(mon);
-            }
-
-            let dxgi_result = if let Some(d) = dxgi_guard.as_mut() {
-                match d.grab(16) {
-                    Ok(true) => Some(downscale_bgra_to_rgb_and_fingerprints(
-                        &d.last_bgra,
-                        d.width,
-                        d.height,
-                        max_width,
-                    )),
-                    Ok(false) if !d.last_bgra.is_empty() => {
-                        Some(downscale_bgra_to_rgb_and_fingerprints(
-                            &d.last_bgra,
-                            d.width,
-                            d.height,
-                            max_width,
-                        ))
-                    }
-                    Ok(false) => None,
-                    Err(()) => {
-                        *dxgi_guard = None;
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-            if let Some(res) = dxgi_result {
-                res
-            } else {
-                backend = "gdi";
-                let mut scratch = self.gdi_scratch.lock().unwrap();
-                let (w, h) = capture_gdi_monitor(mon, &mut scratch)?;
-                downscale_bgra_to_rgb_and_fingerprints(&scratch, w, h, max_width)
-            }
+        let (origin_x, origin_y, reg_x, reg_y, reg_w, reg_h) = match crop {
+            Some(r) => clamp_crop_to_monitor(mon, r),
+            None => (mon.x, mon.y, 0, 0, mon.width as u32, mon.height as u32),
         };
+
+        let gdi_crop = crop.map(|_| (origin_x, origin_y, reg_w, reg_h));
+        let (rgb, out_w, out_h, hash, thumb, backend) = self.with_monitor_bgra(
+            &monitors,
+            idx,
+            4,
+            gdi_crop,
+            |bgra, w, h, already_cropped, backend| {
+                let (rx, ry, rw, rh) = if already_cropped {
+                    (0, 0, w, h)
+                } else {
+                    (reg_x, reg_y, reg_w, reg_h)
+                };
+                let (rgb, ow, oh, hash, thumb) = downscale_bgra_region_to_rgb_and_fingerprints(
+                    bgra, w, h, rx, ry, rw, rh, max_width,
+                );
+                Ok((rgb, ow, oh, hash, thumb, backend))
+            },
+        )?;
 
         let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
         let windows = if include_windows {
@@ -671,7 +989,99 @@ impl CaptureService {
         } else {
             None
         };
-        let frame_id = self.frame_seq.fetch_add(1, Ordering::Relaxed);
+        let frame_id = self.next_frame_id();
+        let payload = FramePayload {
+            foreground_hwnd: active_hwnd,
+            frame_id,
+            ts_ms: now_ms(),
+            monitor_index: idx,
+            origin_x,
+            origin_y,
+            screen_width: reg_w as i32,
+            screen_height: reg_h as i32,
+            image_width: out_w,
+            image_height: out_h,
+            active_window,
+            active_process,
+            cursor_x: cx,
+            cursor_y: cy,
+            hash: format!("{hash:016x}"),
+            capture_ms: started.elapsed().as_millis() as u64,
+            backend: backend.to_string(),
+            jpeg_b64: BASE64.encode(&jpeg),
+            windows,
+            monitors: if include_windows {
+                Some(monitors.clone())
+            } else {
+                None
+            },
+        };
+        let ticket = match lease_steps {
+            Some(steps) if steps > 1 => Ticket::lease(
+                frame_id,
+                gen.unwrap_or(0),
+                steps,
+                Duration::from_secs(15),
+                active_hwnd,
+                allow_hwnd_change.unwrap_or(false),
+            ),
+            _ => Ticket::single_use(frame_id, gen.unwrap_or(0)),
+        };
+        Ok((payload, thumb, ticket))
+    }
+
+    /// Acquires raw BGRA for streaming, computes the 32x18 luma thumb FIRST, and completely skips
+    /// RGB downscaling, JPEG encoding, and Base64 encoding when the frame is unchanged and no
+    /// heartbeat is due.
+    fn poll_stream_frame(
+        &self,
+        max_width: u32,
+        quality: u8,
+        last_monitor: usize,
+        last_window: &str,
+        last_thumb: &[u8],
+        since_last_emit: Option<Duration>,
+    ) -> Result<Option<(FramePayload, Vec<u8>)>, String> {
+        if !privacy::unlocked() {
+            return Err(BLOCKED.into());
+        }
+        let started = Instant::now();
+        let (active_hwnd, active_window, active_process) = active_window_info();
+        if privacy::is_protected_process(&active_process) {
+            return Ok(None);
+        }
+
+        let monitors = enumerate_monitors();
+        let (cx, cy) = cursor_pos();
+        let idx = crate::input::active_window_monitor(&monitors)
+            .unwrap_or_else(|| monitor_for_point(&monitors, cx, cy));
+        let mon = &monitors[idx];
+
+        let encoded = self.with_monitor_bgra(&monitors, idx, 0, None, |bgra, w, h, _, backend| {
+            let thumb = compute_luma_thumb_from_bgra(bgra, w, h);
+            if !should_encode_stream_frame(
+                last_monitor,
+                idx,
+                last_window,
+                &active_window,
+                last_thumb,
+                &thumb,
+                since_last_emit,
+                STREAM_HEARTBEAT_INTERVAL,
+            ) {
+                return Ok(None);
+            }
+            let (rgb, out_w, out_h, hash, _) =
+                downscale_bgra_region_to_rgb_and_fingerprints(bgra, w, h, 0, 0, w, h, max_width);
+            let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
+            Ok(Some((jpeg, out_w, out_h, hash, thumb, backend)))
+        })?;
+
+        let Some((jpeg, out_w, out_h, hash, thumb, backend)) = encoded else {
+            return Ok(None);
+        };
+
+        let frame_id = self.next_frame_id();
         let payload = FramePayload {
             foreground_hwnd: active_hwnd,
             frame_id,
@@ -691,19 +1101,10 @@ impl CaptureService {
             capture_ms: started.elapsed().as_millis() as u64,
             backend: backend.to_string(),
             jpeg_b64: BASE64.encode(&jpeg),
-            windows,
-            monitors: if include_windows {
-                Some(monitors.clone())
-            } else {
-                None
-            },
+            windows: None,
+            monitors: None,
         };
-        let ticket = Ticket {
-            id: frame_id,
-            gen: gen.unwrap_or(0),
-            started: Instant::now(),
-        };
-        Ok((payload, thumb, ticket))
+        Ok(Some((payload, thumb)))
     }
 
     pub fn start_stream(
@@ -726,24 +1127,39 @@ impl CaptureService {
                 let mut last_thumb: Vec<u8> = Vec::new();
                 let mut last_window = String::new();
                 let mut last_monitor = usize::MAX;
+                let mut last_emit: Option<Instant> = None;
                 while running.load(Ordering::Acquire) {
                     let loop_start = Instant::now();
-                    if let Ok((payload, thumb, _)) =
-                        me.snapshot(None, max_width, quality, false, None)
-                    {
-                        let changed = last_monitor != payload.monitor_index
-                            || last_window != payload.active_window
-                            || thumb_changed(&last_thumb, &thumb);
-                        if changed {
+                    let since = last_emit.map(|t| t.elapsed());
+                    match me.poll_stream_frame(
+                        max_width,
+                        quality,
+                        last_monitor,
+                        &last_window,
+                        &last_thumb,
+                        since,
+                    ) {
+                        Ok(Some((payload, thumb))) => {
                             last_monitor = payload.monitor_index;
                             last_window = payload.active_window.clone();
                             last_thumb = thumb;
+                            last_emit = Some(Instant::now());
                             me.push_ring(payload.clone(), ring_seconds);
                             emit(json!({
                                 "event": "frame_changed",
                                 "frame": payload,
                             }));
                         }
+                        Ok(None) => {}
+                        Err(err) if err == BLOCKED => {
+                            running.store(false, Ordering::Release);
+                            emit(json!({
+                                "event": "user_takeover",
+                                "reason": BLOCKED,
+                            }));
+                            break;
+                        }
+                        Err(_) => {}
                     }
                     let elapsed = loop_start.elapsed();
                     if elapsed < step {
@@ -765,6 +1181,10 @@ impl CaptureService {
     }
 }
 
+fn is_dxgi_rotation_upright(rot: DXGI_MODE_ROTATION) -> bool {
+    rot == DXGI_MODE_ROTATION_IDENTITY || rot == DXGI_MODE_ROTATION_UNSPECIFIED
+}
+
 fn is_dxgi_surface_upright(
     out_rotation: DXGI_MODE_ROTATION,
     dupl_rotation: DXGI_MODE_ROTATION,
@@ -773,11 +1193,8 @@ fn is_dxgi_surface_upright(
     mon_w: i32,
     mon_h: i32,
 ) -> bool {
-    let upright_rot = |rot: DXGI_MODE_ROTATION| {
-        rot == DXGI_MODE_ROTATION_IDENTITY || rot == DXGI_MODE_ROTATION_UNSPECIFIED
-    };
-    upright_rot(out_rotation)
-        && upright_rot(dupl_rotation)
+    is_dxgi_rotation_upright(out_rotation)
+        && is_dxgi_rotation_upright(dupl_rotation)
         && mon_w > 0
         && mon_h > 0
         && mode_w == mon_w as u32
@@ -793,17 +1210,141 @@ mod tests {
 
     #[test]
     fn ticket_validates_id_generation_and_expiry() {
-        let mut t = Ticket {
-            id: 5,
-            gen: 7,
-            started: Instant::now(),
-        };
+        let mut t = Ticket::single_use(5, 7);
         assert!(t.validate(Some(5), Some(7)).is_ok());
         assert!(t.validate(None, Some(7)).is_err());
         assert!(t.validate(Some(6), Some(7)).is_err());
         assert!(t.validate(Some(5), Some(8)).is_err());
         t.started -= Duration::from_secs(16);
         assert!(t.validate(Some(5), Some(7)).is_err());
+    }
+
+    #[test]
+    fn multi_step_lease_enforces_steps_ttl_and_foreground_hwnd() {
+        let lease = Ticket::lease(10, 4, 3, Duration::from_secs(5), 0xABCD, false);
+        assert!(lease.validate(Some(10), Some(4)).is_ok());
+        assert!(lease.validate_foreground(0xABCD).is_ok());
+        assert!(lease.validate_foreground(0x9999).is_err());
+
+        let step2 = lease.consume_step().expect("2 steps left");
+        assert_eq!(step2.remaining_steps, 2);
+        let step3 = step2.consume_step().expect("1 step left");
+        assert_eq!(step3.remaining_steps, 1);
+        assert!(step3.consume_step().is_none());
+    }
+
+    #[test]
+    fn stream_skips_encode_when_thumb_window_and_monitor_unchanged_until_heartbeat() {
+        let w = 320u32;
+        let h = 180u32;
+        let bgra = vec![120u8; (w * h * 4) as usize];
+        let thumb_a = compute_luma_thumb_from_bgra(&bgra, w, h);
+        let thumb_b = compute_luma_thumb_from_bgra(&bgra, w, h);
+        assert_eq!(thumb_a.len(), 32 * 18);
+
+        // First frame (no prior emit) must encode
+        assert!(should_encode_stream_frame(
+            0,
+            0,
+            "Code",
+            "Code",
+            &thumb_a,
+            &thumb_b,
+            None,
+            Duration::from_secs(5)
+        ));
+        // Unchanged within heartbeat window -> SKIP JPEG/Base64 encode!
+        assert!(!should_encode_stream_frame(
+            0,
+            0,
+            "Code",
+            "Code",
+            &thumb_a,
+            &thumb_b,
+            Some(Duration::from_millis(500)),
+            Duration::from_secs(5)
+        ));
+        // Heartbeat elapsed -> encode
+        assert!(should_encode_stream_frame(
+            0,
+            0,
+            "Code",
+            "Code",
+            &thumb_a,
+            &thumb_b,
+            Some(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        ));
+        // Window title changed -> encode immediately
+        assert!(should_encode_stream_frame(
+            0,
+            0,
+            "Code",
+            "Chrome",
+            &thumb_a,
+            &thumb_b,
+            Some(Duration::from_millis(100)),
+            Duration::from_secs(5)
+        ));
+        // Monitor changed -> encode immediately
+        assert!(should_encode_stream_frame(
+            0,
+            1,
+            "Code",
+            "Code",
+            &thumb_a,
+            &thumb_b,
+            Some(Duration::from_millis(100)),
+            Duration::from_secs(5)
+        ));
+        // Pixels changed -> encode immediately
+        let mut changed_bgra = bgra.clone();
+        for px in changed_bgra.chunks_exact_mut(4).take(4000) {
+            px[0] = 250;
+            px[1] = 250;
+            px[2] = 250;
+        }
+        let thumb_c = compute_luma_thumb_from_bgra(&changed_bgra, w, h);
+        assert!(should_encode_stream_frame(
+            0,
+            0,
+            "Code",
+            "Code",
+            &thumb_a,
+            &thumb_c,
+            Some(Duration::from_millis(100)),
+            Duration::from_secs(5)
+        ));
+    }
+
+    #[test]
+    fn crop_clamps_to_negative_monitor_bounds_and_downscales_region() {
+        let mon = MonitorInfo {
+            index: 1,
+            primary: false,
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            name: "DISPLAY2".into(),
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_percent: 100,
+        };
+        let crop = RectDto {
+            x: -2000,
+            y: 100,
+            width: 500,
+            height: 400,
+        };
+        let (ox, oy, rx, ry, rw, rh) = clamp_crop_to_monitor(&mon, &crop);
+        assert_eq!((ox, oy, rx, ry, rw, rh), (-1920, 100, 0, 100, 420, 400));
+
+        let bgra = vec![200u8; 320 * 180 * 4];
+        let (rgb, ow, oh, _, _) =
+            downscale_bgra_region_to_rgb_and_fingerprints(&bgra, 320, 180, 40, 20, 160, 80, 80);
+        assert_eq!((ow, oh), (80, 40));
+        assert_eq!(rgb.len(), (80 * 40 * 3) as usize);
     }
 
     #[test]
