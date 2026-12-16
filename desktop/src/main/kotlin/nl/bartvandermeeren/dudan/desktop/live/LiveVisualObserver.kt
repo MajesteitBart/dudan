@@ -1,0 +1,1836 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import java.security.MessageDigest
+import java.util.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/**
+ * Local, opt-in Windows visual context observer and bounded recall coordinator for Dudan Live.
+ *
+ * Replaces 1 Hz periodic screen polling for decisions with:
+ * - Event-driven ingestion of [LiveHelper.startStream] / [HelperEvent.FrameChanged] updates
+ * - Targeted fresh [LiveHelper.snapshot] fallback when stale, on another monitor, or missing windows
+ * - Lightweight [LiveHelper.cursorInfo] liveness checks that keep static-screen recall continuous
+ *   without duplicating frames or uploading anything, while detecting window monitor moves and gaps
+ * - Strict local bounds, explicit gap recording, outbound image deduplication, no stale input grants,
+ *   and immediate wipe of local buffers and the bound [ScreenRecall] on stop, revocation, or close.
+ *
+ * Read-only by design: this class never invokes input or acting RPCs on [LiveHelper].
+ *
+ * Lifecycle notes:
+ * - [close] is terminal (matching [OpenAiRealtimeSpeech]): once closed, no late [start] call can
+ *   restart capture on this instance.
+ * - [revokeConsent] stops and clears immediately and latches revocation until [grantConsent] is
+ *   called again, preventing late [start] calls from restarting capture across consent revocation.
+ * - [stop] / [stopNow] stops and clears a session while allowing a subsequent [start] on the same
+ *   instance (pass `consentEpoch = grantConsent()` or `isConsentStillGranted` to also fence late
+ *   starts across rapid stop/start toggles).
+ * - Native helper ring note: [LiveHelper.stopStream] stops the Rust capture thread, but the current
+ *   native `CaptureService` does not expose a `ring_clear` RPC and only frees its in-process ring
+ *   when [LiveHelper.close] exits the helper process. This observer fences [recallFrameById] to
+ *   frame IDs strictly newer than the pre-session high-water mark so pre-close / pre-revocation
+ *   native ring frames cannot be recalled through it.
+ */
+class LiveVisualObserver internal constructor(
+    private val helper: LiveHelper,
+    private val scope: CoroutineScope,
+    recall: ScreenRecall,
+    private val config: VisualObserverConfig = VisualObserverConfig(),
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) : AutoCloseable {
+
+    constructor(
+        helper: LiveHelper,
+        scope: CoroutineScope,
+        config: VisualObserverConfig = VisualObserverConfig(),
+        nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    ) : this(
+        helper = helper,
+        scope = scope,
+        recall = ScreenRecall(nowMs),
+        config = config,
+        nowMs = nowMs,
+    )
+
+    private class SharedImage(val bytes: ByteArray)
+
+    private class LocalRecallEntry(
+        val observation: VisualObservation,
+        val image: SharedImage,
+        var confirmedUntilMs: Long = observation.observedAtMs,
+        var interruptedAtMs: Long? = null,
+    ) {
+        fun covers(timeMs: Long, toleranceMs: Long): Boolean {
+            if (timeMs < observation.observedAtMs) return false
+            if (interruptedAtMs != null && timeMs >= interruptedAtMs!!) return false
+            return timeMs <= confirmedUntilMs + toleranceMs
+        }
+    }
+
+    private val lock = Any()
+    private val streamMutex = Mutex()
+    private var recall: ScreenRecall = recall
+
+    private val _state = MutableStateFlow(VisualObserverState())
+    val state: StateFlow<VisualObserverState> = _state.asStateFlow()
+
+    val isObserving: Boolean get() = synchronized(lock) { isActivelyConsentedLocked() }
+    val hasConsent: Boolean get() = synchronized(lock) { consented && !revoked && !closed && consentPredicate() }
+    val isClosed: Boolean get() = synchronized(lock) { closed }
+    val consentEpoch: Long get() = synchronized(lock) { currentConsentEpoch }
+
+    private var closed: Boolean = false
+    private var revoked: Boolean = false
+    private var observing: Boolean = false
+    private var consented: Boolean = false
+    private var streamActive: Boolean = false
+    private var sessionGen: Long = 0L
+    private var currentConsentEpoch: Long = 0L
+    private var actionEpoch: Long = 0L
+    private var nextObservationId: Long = 0L
+
+    private var highestSeenFrameId: Long = 0L
+    private var sessionBaselineFrameId: Long = 0L
+    private var helperStreamStarted: Boolean = false
+    private var consentPredicate: () -> Boolean = { true }
+
+    private var collectorJob: Job? = null
+    private var heartbeatJob: Job? = null
+
+    private var latestObservation: VisualObservation? = null
+    private var latestHelperFrame: HelperFrame? = null
+    private var latestImage: SharedImage? = null
+    private var lastConfirmedAtMs: Long? = null
+    private var lastRecallSampleMs: Long = Long.MIN_VALUE
+
+    private var latestCursorActiveWindow: String? = null
+    private var latestCursorActiveMonitor: Int? = null
+    private var latestCursorAtMs: Long = Long.MIN_VALUE
+
+    private var openGapSinceMs: Long? = null
+    private var openGapReason: String? = null
+
+    private var knownMonitors: List<HelperMonitor> = emptyList()
+    private var framesObserved: Long = 0L
+    private var targetedSnapshots: Long = 0L
+    private var lastSharedFrameId: Long? = null
+    private var lastSharedHash: String? = null
+
+    private val metadataTimeline = ArrayDeque<VisualObservation>()
+    private val localSamples = ArrayDeque<LocalRecallEntry>()
+    private var localRecallImages: Int = 0
+    private var localRecallBytes: Int = 0
+    private val changeEvents = ArrayDeque<VisualChangeEvent>()
+    private val gaps = ArrayDeque<VisualGap>()
+
+    /**
+     * Explicitly grants (or re-grants after [revokeConsent]) screen consent and returns a monotonic
+     * token that can be passed to [start] (`consentEpoch = token`) so a late [start] coroutine can
+     * never restart capture across a later revocation, stop, or close.
+     */
+    fun grantConsent(): Long = synchronized(lock) {
+        if (closed) return@synchronized -1L
+        revoked = false
+        currentConsentEpoch++
+        publishStateLocked()
+        currentConsentEpoch
+    }
+
+    /**
+     * Binds a per-conversation [ScreenRecall]. If observation is currently active, it is stopped
+     * and the previous conversation's buffers and recall are cleared first so context never bleeds
+     * across conversations.
+     */
+    internal fun bindRecall(recall: ScreenRecall) {
+        var prevCollector: Job? = null
+        var prevHeartbeat: Job? = null
+        var stopHelperStream = false
+        synchronized(lock) {
+            if (observing || streamActive) {
+                prevCollector = collectorJob
+                prevHeartbeat = heartbeatJob
+                collectorJob = null
+                heartbeatJob = null
+                stopHelperStream = true
+                sessionGen++
+                currentConsentEpoch++
+                actionEpoch++
+                observing = false
+                consented = false
+                streamActive = false
+                consentPredicate = { false }
+                sessionBaselineFrameId = maxOf(sessionBaselineFrameId, highestSeenFrameId)
+                clearLocked(clearRecall = true)
+            } else {
+                actionEpoch++
+                clearLocked(clearRecall = false)
+            }
+            this.recall = recall
+            publishStateLocked()
+        }
+        prevCollector?.cancel()
+        prevHeartbeat?.cancel()
+        if (stopHelperStream) {
+            dispatchStopStreamLockedSafe()
+        }
+    }
+
+    /**
+     * Starts opt-in screen observation using [LiveHelper.startStream].
+     *
+     * Refuses to start (returning `false`) when:
+     * - [consent] is `false` or [isConsentStillGranted] returns `false`
+     * - this observer has been [close]d
+     * - consent was revoked via [revokeConsent] and has not been re-granted via [grantConsent]
+     * - [consentEpoch] does not match the current [LiveVisualObserver.consentEpoch]
+     * - [LiveHelper.isRunning] is `false`
+     */
+    suspend fun start(
+        consent: Boolean,
+        targetMonitor: Int? = null,
+        consentEpoch: Long? = null,
+        isConsentStillGranted: () -> Boolean = { consent },
+    ): Boolean {
+        if (!consent || !isConsentStillGranted()) {
+            stop(clearHistory = true)
+            return false
+        }
+        if (!helper.isRunning) {
+            return false
+        }
+
+        val myGen: Long
+        val myConsentEpoch: Long
+        val prevCollector: Job?
+        val prevHeartbeat: Job?
+        synchronized(lock) {
+            if (closed || revoked) return false
+            if (consentEpoch != null && consentEpoch != currentConsentEpoch) return false
+            if (!isConsentStillGranted()) return false
+            prevCollector = collectorJob
+            prevHeartbeat = heartbeatJob
+            collectorJob = null
+            heartbeatJob = null
+            sessionGen++
+            myGen = sessionGen
+            myConsentEpoch = currentConsentEpoch
+            actionEpoch++
+            consented = true
+            observing = true
+            streamActive = false
+            consentPredicate = isConsentStillGranted
+            openGapSinceMs = null
+            openGapReason = null
+            sessionBaselineFrameId = maxOf(sessionBaselineFrameId, highestSeenFrameId)
+            publishStateLocked()
+        }
+        prevCollector?.cancel()
+        prevHeartbeat?.cancel()
+
+        // Fence native helper ring against any frames captured before this consented session.
+        val ringHeadId = runCatching { helper.ringList(limit = 1).firstOrNull()?.frameId }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrNull()
+        if (ringHeadId != null) {
+            synchronized(lock) {
+                if (sessionGen == myGen) {
+                    sessionBaselineFrameId = maxOf(sessionBaselineFrameId, ringHeadId)
+                }
+            }
+        }
+
+        // Subscribe synchronously with UNDISPATCHED so the initial FrameChanged event is never missed.
+        val collector = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            helper.events.collect { event ->
+                onHelperEvent(event, myGen)
+            }
+        }
+        val registered = synchronized(lock) {
+            if (!isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted)) {
+                false
+            } else {
+                collectorJob = collector
+                true
+            }
+        }
+        if (!registered) {
+            collector.cancel()
+            return false
+        }
+
+        // Serialize stream start/stop so a concurrent close/revoke/stop can never be outrun by startStream().
+        val streamStarted = streamMutex.withLock {
+            val allowedBeforeStart = synchronized(lock) {
+                isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted) && helper.isRunning
+            }
+            if (!allowedBeforeStart) {
+                return@withLock false
+            }
+
+            val startRes = runCatching {
+                helper.startStream(
+                    maxWidth = config.streamMaxWidth,
+                    quality = config.streamQuality,
+                    intervalMs = config.streamIntervalMs,
+                    ringSeconds = config.ringSeconds,
+                )
+            }
+            if (startRes.isFailure) {
+                val err = startRes.exceptionOrNull()
+                if (err is CancellationException) {
+                    synchronized(lock) {
+                        if (sessionGen == myGen) {
+                            if (collectorJob === collector) collectorJob = null
+                            observing = false
+                            consented = false
+                            streamActive = false
+                            publishStateLocked()
+                        }
+                    }
+                    collector.cancel()
+                    throw err
+                }
+                synchronized(lock) {
+                    if (sessionGen == myGen) {
+                        if (collectorJob === collector) collectorJob = null
+                        observing = false
+                        consented = false
+                        streamActive = false
+                        recordGapLocked(nowMs(), "start_stream_failed")
+                        publishStateLocked()
+                    }
+                }
+                collector.cancel()
+                return@withLock false
+            }
+
+            val allowedAfterStart = synchronized(lock) {
+                helperStreamStarted = true
+                if (!isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted)) {
+                    false
+                } else {
+                    streamActive = true
+                    publishStateLocked()
+                    true
+                }
+            }
+            if (!allowedAfterStart) {
+                collector.cancel()
+                if (helper.isRunning) {
+                    runCatching { helper.stopStream() }
+                }
+                synchronized(lock) { helperStreamStarted = false }
+                return@withLock false
+            }
+            true
+        }
+
+        if (!streamStarted) {
+            collector.cancel()
+            return false
+        }
+
+        if (config.captureInitialSnapshot) {
+            val stillAllowed = synchronized(lock) {
+                isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted)
+            }
+            if (stillAllowed) {
+                captureTargetedSnapshot(
+                    monitor = targetMonitor,
+                    includeWindows = false,
+                    maxWidth = config.streamMaxWidth,
+                    quality = config.streamQuality,
+                )
+            }
+        }
+
+        if (config.heartbeatIntervalMs > 0L) {
+            val hb = scope.launch { runHeartbeatLoop(myGen, myConsentEpoch, isConsentStillGranted) }
+            synchronized(lock) {
+                if (isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted)) {
+                    heartbeatJob = hb
+                } else {
+                    hb.cancel()
+                }
+            }
+        }
+        return synchronized(lock) {
+            isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted) && streamActive
+        }
+    }
+
+    /**
+     * Stops screen observation, stops [LiveHelper] streaming, invalidates prior observations for
+     * input, bumps [consentEpoch], and clears local buffers + bound [ScreenRecall] by default.
+     * Unlike [close], the instance may be started again later once consent is active.
+     */
+    suspend fun stop(clearHistory: Boolean = true) {
+        val teardown = beginTeardown(
+            markClosed = false,
+            markRevoked = false,
+            clearHistory = clearHistory,
+        )
+        teardown.prevCollector?.cancel()
+        teardown.prevHeartbeat?.cancel()
+        if (teardown.shouldStopStream) {
+            stopStreamSerialized()
+        }
+    }
+
+    /** Non-suspending reusable stop+clear (use [close] for terminal teardown). */
+    fun stopNow(clearHistory: Boolean = true) {
+        val teardown = beginTeardown(
+            markClosed = false,
+            markRevoked = false,
+            clearHistory = clearHistory,
+        )
+        teardown.prevCollector?.cancel()
+        teardown.prevHeartbeat?.cancel()
+        if (teardown.shouldStopStream) {
+            dispatchStopStreamLockedSafe()
+        }
+    }
+
+    /**
+     * Revokes screen consent immediately, stops streaming, clears all local visual buffers and the
+     * bound [ScreenRecall], and latches revocation so no late [start] call can restart capture
+     * until [grantConsent] is explicitly called again.
+     */
+    suspend fun revokeConsent() {
+        val teardown = beginTeardown(
+            markClosed = false,
+            markRevoked = true,
+            clearHistory = true,
+        )
+        teardown.prevCollector?.cancel()
+        teardown.prevHeartbeat?.cancel()
+        if (teardown.shouldStopStream) {
+            stopStreamSerialized()
+        }
+    }
+
+    /** Clears local buffers, gaps, dedup markers and the bound [ScreenRecall]. */
+    fun clear() {
+        synchronized(lock) {
+            actionEpoch++
+            sessionBaselineFrameId = maxOf(sessionBaselineFrameId, highestSeenFrameId)
+            clearLocked(clearRecall = true)
+            publishStateLocked()
+        }
+    }
+
+    /**
+     * Terminal, non-suspending teardown for synchronous lifecycle paths (such as service shutdown
+     * or ending a live session).
+     *
+     * Immediately marks this observer closed (preventing any late [start] from restarting capture),
+     * invalidates all action grants, wipes local buffers + the bound [ScreenRecall], and dispatches
+     * a serialized [LiveHelper.stopStream] call.
+     */
+    override fun close() {
+        val teardown = beginTeardown(
+            markClosed = true,
+            markRevoked = true,
+            clearHistory = true,
+        )
+        teardown.prevCollector?.cancel()
+        teardown.prevHeartbeat?.cancel()
+        if (teardown.shouldStopStream) {
+            dispatchStopStreamLockedSafe()
+        }
+    }
+
+    /** Returns the newest local observation in O(1) without calling [LiveHelper]. */
+    fun latestObservation(): VisualObservation? = synchronized(lock) {
+        if (!isActivelyConsentedLocked()) null else latestObservation
+    }
+
+    /**
+     * Returns fresh visual context for decisions, contextual questions, or planning.
+     *
+     * Reuses sub-150 ms changed-frame events (or confirmed unchanged stream state) with zero extra
+     * capture latency, and triggers a targeted [LiveHelper.snapshot] only when stale, on a different
+     * monitor, missing window metadata, after an observation gap, or when explicitly required.
+     *
+     * Never uploads frames; image payloads are omitted unless [includeImage] is `true`.
+     */
+    suspend fun decisionContext(
+        freshness: VisualFreshnessPolicy = VisualFreshnessPolicy.PreferFreshStream(config.decisionMaxAgeMs),
+        targetMonitor: Int? = null,
+        includeImage: Boolean = false,
+        includeWindows: Boolean = false,
+    ): DecisionVisualContext {
+        val fetchStart = nowMs()
+        val pre = synchronized(lock) {
+            if (!isActivelyConsentedLocked()) {
+                return DecisionVisualContext(
+                    observing = false,
+                    observation = null,
+                    promptSummary = "Visual observation inactive (screen consent not granted).",
+                )
+            }
+            pruneLocked(fetchStart)
+            PreDecisionState(
+                sessionGen = sessionGen,
+                observation = latestObservation,
+                lastConfirmedAtMs = lastConfirmedAtMs,
+                openGap = openGapSinceMs != null,
+                streamHealthy = streamActive && helper.isRunning && openGapSinceMs == null,
+            )
+        }
+
+        val current = pre.observation
+        val monitorMatches = targetMonitor == null || current?.monitorIndex == targetMonitor
+        val windowsSatisfied = !includeWindows || current?.windows != null
+        val currentAge = current?.ageMs(fetchStart) ?: Long.MAX_VALUE
+        val confirmedAge = pre.lastConfirmedAtMs?.let { (fetchStart - it).coerceAtLeast(0L) } ?: Long.MAX_VALUE
+
+        val (canReuse, confirmedUnchanged) = when (freshness) {
+            VisualFreshnessPolicy.CachedOnly -> true to (current != null && pre.streamHealthy && currentAge > config.decisionMaxAgeMs)
+            VisualFreshnessPolicy.RequireSnapshot -> false to false
+            is VisualFreshnessPolicy.PreferFreshStream -> {
+                if (current == null || !monitorMatches || !windowsSatisfied || pre.openGap) {
+                    false to false
+                } else if (currentAge <= freshness.maxAgeMs.coerceAtLeast(0L)) {
+                    true to false
+                } else if (freshness.allowConfirmedUnchanged && pre.streamHealthy && confirmedAge <= config.gapThresholdMs) {
+                    true to true
+                } else {
+                    false to false
+                }
+            }
+        }
+
+        var freshCaptureSucceeded = false
+        val usedCached = if (canReuse) {
+            current != null
+        } else {
+            val captured = captureTargetedSnapshot(
+                monitor = targetMonitor,
+                includeWindows = includeWindows,
+                maxWidth = config.snapshotMaxWidth,
+                quality = config.snapshotQuality,
+            )
+            freshCaptureSucceeded = captured != null
+            false
+        }
+
+        val doneAt = nowMs()
+        return synchronized(lock) {
+            if (!isActivelyConsentedLocked() || sessionGen != pre.sessionGen) {
+                return DecisionVisualContext(
+                    observing = false,
+                    observation = null,
+                    promptSummary = "Visual observation stopped before context completed.",
+                )
+            }
+            pruneLocked(doneAt)
+            val candidate = latestObservation
+            val candidateMatchesRequest = candidate != null &&
+                (targetMonitor == null || candidate.monitorIndex == targetMonitor) &&
+                (!includeWindows || candidate.windows != null) &&
+                (usedCached || freshCaptureSucceeded)
+            val obs = if (candidateMatchesRequest) candidate else null
+            val helperFrameOut = if (includeImage && obs != null) latestHelperFrame else null
+            val recalledOut = if (includeImage && obs != null && latestImage != null) {
+                RecalledFrame(obs.observedAtMs, latestImage!!.bytes)
+            } else {
+                null
+            }
+            val recent = recentChangesLocked(sinceMs = doneAt - 30_000L, limit = 8)
+            val currentGaps = recordedGapsLocked(sinceMs = doneAt - config.retentionMs, includeOpenAtNow = doneAt)
+            val fetchElapsed = (doneAt - fetchStart).coerceAtLeast(0L)
+            val sourceAge = obs?.ageMs(doneAt) ?: 0L
+            val unchangedFlag = usedCached && confirmedUnchanged && obs != null
+            DecisionVisualContext(
+                observing = true,
+                observation = obs,
+                helperFrame = helperFrameOut,
+                recalledFrame = recalledOut,
+                changedSinceLastShared = obs != null && shouldShareImageLocked(obs),
+                confirmedUnchanged = unchangedFlag,
+                recentChanges = recent,
+                gaps = currentGaps,
+                timing = VisualTimingMetrics(
+                    captureMs = obs?.captureMs ?: 0L,
+                    sourceAgeMs = sourceAge,
+                    fetchMs = fetchElapsed,
+                    usedCachedStreamFrame = usedCached && obs != null,
+                ),
+                promptSummary = buildPromptSummary(
+                    obs = obs,
+                    now = doneAt,
+                    confirmedUnchanged = unchangedFlag,
+                    recentChanges = recent,
+                    gaps = currentGaps,
+                    openGapSince = openGapSinceMs,
+                ),
+            )
+        }
+    }
+
+    /**
+     * Captures a targeted fresh snapshot from [LiveHelper] (for example after a window moved
+     * monitors or when full window metadata is required), updates local timeline and [ScreenRecall],
+     * and returns `null` if consent is inactive or capture fails.
+     */
+    suspend fun captureTargetedSnapshot(
+        monitor: Int? = null,
+        includeWindows: Boolean = true,
+        maxWidth: Int = config.snapshotMaxWidth,
+        quality: Int = config.snapshotQuality,
+    ): HelperFrame? {
+        val myGen = synchronized(lock) {
+            if (!isActivelyConsentedLocked() || !helper.isRunning) return null
+            sessionGen
+        }
+        val result = runCatching {
+            helper.snapshot(
+                maxWidth = maxWidth,
+                quality = quality,
+                includeWindows = includeWindows,
+                monitor = monitor,
+            )
+        }
+        if (result.isFailure) {
+            val err = result.exceptionOrNull()
+            if (err is CancellationException) throw err
+            synchronized(lock) {
+                if (sessionGen == myGen && isActivelyConsentedLocked()) {
+                    recordGapLocked(nowMs(), "snapshot_failed")
+                    publishStateLocked()
+                }
+            }
+            return null
+        }
+        val frame = result.getOrThrow()
+        val obs = ingestFrameInternal(
+            frame = frame,
+            source = ObservationSource.TargetedSnapshot,
+            expectedSessionGen = myGen,
+            countAsTargeted = true,
+        )
+        return if (obs != null) synchronized(lock) {
+            if (sessionGen == myGen && isActivelyConsentedLocked()) latestHelperFrame else null
+        } else {
+            null
+        }
+    }
+
+    /** Marks [observation] as already sent externally so unchanged screens are not re-uploaded. */
+    fun markFrameShared(observation: VisualObservation) {
+        synchronized(lock) {
+            if (!isActivelyConsentedLocked() || observation.sessionGen != sessionGen) return
+            lastSharedFrameId = observation.frameId
+            lastSharedHash = observation.hash
+            publishStateLocked()
+        }
+    }
+
+    /** Returns `true` only when [observation] differs from the last externally shared frame. */
+    fun shouldShareImage(observation: VisualObservation?): Boolean = synchronized(lock) {
+        if (!isActivelyConsentedLocked() || observation == null) return false
+        shouldShareImageLocked(observation)
+    }
+
+    /**
+     * Recalls an earlier frame by integer [secondsAgo] using the bound [ScreenRecall].
+     * Always reports missing moments explicitly (including capture gaps) and never returns
+     * an actionable live input frame (`observation?.actionable == false`).
+     */
+    fun recallSecondsAgo(secondsAgo: Int): VisualRecallResult {
+        val now = nowMs()
+        val requestedAt = now - secondsAgo.toLong() * 1_000L
+        return synchronized(lock) {
+            if (!consented || revoked || closed || !consentPredicate()) {
+                return VisualRecallResult.Missing(
+                    requestedAtMs = requestedAt,
+                    reason = MissingRecallReason.NoConsent,
+                    message = "Screen recall is unavailable without active screen consent.",
+                )
+            }
+            if (!observing) {
+                return VisualRecallResult.Missing(
+                    requestedAtMs = requestedAt,
+                    reason = MissingRecallReason.NotObserving,
+                    message = "Screen observation is stopped.",
+                )
+            }
+            pruneLocked(now)
+            val maxSeconds = (config.retentionMs / 1_000L).toInt().coerceAtMost(300)
+            if (secondsAgo !in 0..maxSeconds) {
+                return VisualRecallResult.Missing(
+                    requestedAtMs = requestedAt,
+                    reason = MissingRecallReason.OutOfRange,
+                    message = "Requested moment (${secondsAgo}s ago) is outside the ${maxSeconds}s local recall window.",
+                )
+            }
+            val explicitGap = findCoveringGapLocked(requestedAt, now)
+            if (explicitGap != null) {
+                return VisualRecallResult.Missing(
+                    requestedAtMs = requestedAt,
+                    reason = MissingRecallReason.CaptureGap,
+                    gap = explicitGap,
+                    message = "That moment (${secondsAgo}s ago) fell inside a ${explicitGap.durationMs}ms observation gap (${explicitGap.reason}).",
+                )
+            }
+            val recalled = recall.at(secondsAgo)
+            if (recalled != null) {
+                val matched = findObservationForTimestampLocked(requestedAt)
+                return VisualRecallResult.Found(
+                    frame = recalled,
+                    observation = matched?.copy(actionable = false, source = ObservationSource.Recall),
+                    requestedAtMs = requestedAt,
+                    deltaMs = (requestedAt - recalled.capturedMs).coerceAtLeast(0L),
+                )
+            }
+            val inferredGap = inferMissingGapLocked(requestedAt, now, config.gapThresholdMs)
+            if (inferredGap != null) {
+                VisualRecallResult.Missing(
+                    requestedAtMs = requestedAt,
+                    reason = MissingRecallReason.CaptureGap,
+                    gap = inferredGap,
+                    message = "No screen frame covered ${secondsAgo}s ago because observation was interrupted (${inferredGap.reason}).",
+                )
+            } else {
+                VisualRecallResult.Missing(
+                    requestedAtMs = requestedAt,
+                    reason = MissingRecallReason.EvictedOrUnavailable,
+                    message = "No screen frame is stored for ${secondsAgo}s ago (not yet observed or evicted).",
+                )
+            }
+        }
+    }
+
+    /**
+     * Sub-second local recall at monotonic [timestampMs] for disappearing warnings and transient UI.
+     * Strictly refuses to bridge across explicit or inferred observation gaps.
+     */
+    fun recallAt(timestampMs: Long, toleranceMs: Long = config.gapThresholdMs): VisualRecallResult {
+        val now = nowMs()
+        val effectiveTolerance = toleranceMs.coerceIn(0L, config.gapThresholdMs)
+        return synchronized(lock) {
+            if (!consented || revoked || closed || !consentPredicate()) {
+                return VisualRecallResult.Missing(
+                    requestedAtMs = timestampMs,
+                    reason = MissingRecallReason.NoConsent,
+                    message = "Screen recall is unavailable without active screen consent.",
+                )
+            }
+            if (!observing) {
+                return VisualRecallResult.Missing(
+                    requestedAtMs = timestampMs,
+                    reason = MissingRecallReason.NotObserving,
+                    message = "Screen observation is stopped.",
+                )
+            }
+            pruneLocked(now)
+            if (timestampMs > now || now - timestampMs > config.retentionMs) {
+                return VisualRecallResult.Missing(
+                    requestedAtMs = timestampMs,
+                    reason = MissingRecallReason.OutOfRange,
+                    message = "Requested timestamp is outside the local recall window.",
+                )
+            }
+            val explicitGap = findCoveringGapLocked(timestampMs, now)
+            if (explicitGap != null) {
+                return VisualRecallResult.Missing(
+                    requestedAtMs = timestampMs,
+                    reason = MissingRecallReason.CaptureGap,
+                    gap = explicitGap,
+                    message = "That moment fell inside a ${explicitGap.durationMs}ms observation gap (${explicitGap.reason}).",
+                )
+            }
+            val entry = localSamples.lastOrNull { it.observation.observedAtMs <= timestampMs }
+            if (entry != null && entry.covers(timestampMs, effectiveTolerance)) {
+                return VisualRecallResult.Found(
+                    frame = RecalledFrame(entry.observation.observedAtMs, entry.image.bytes),
+                    observation = entry.observation.copy(actionable = false, source = ObservationSource.Recall),
+                    requestedAtMs = timestampMs,
+                    deltaMs = (timestampMs - entry.observation.observedAtMs).coerceAtLeast(0L),
+                )
+            }
+            val inferredGap = inferMissingGapLocked(timestampMs, now, effectiveTolerance)
+            if (inferredGap != null) {
+                VisualRecallResult.Missing(
+                    requestedAtMs = timestampMs,
+                    reason = MissingRecallReason.CaptureGap,
+                    gap = inferredGap,
+                    message = "That moment was not covered due to an observation gap (${inferredGap.reason}).",
+                )
+            } else {
+                VisualRecallResult.Missing(
+                    requestedAtMs = timestampMs,
+                    reason = MissingRecallReason.EvictedOrUnavailable,
+                    message = "No local frame is available for that timestamp (not yet observed or evicted).",
+                )
+            }
+        }
+    }
+
+    /**
+     * Recalls a specific [frameId] from the bounded local cache, with opt-in fallback to the
+     * native helper's local ring ([LiveHelper.ringGet]) strictly fenced to frames captured after
+     * this consented session started.
+     */
+    suspend fun recallFrameById(
+        frameId: Long,
+        allowHelperRingFallback: Boolean = false,
+    ): VisualRecallResult {
+        val now = nowMs()
+        val myGen: Long = synchronized(lock) {
+            if (!consented || revoked || closed || !consentPredicate()) {
+                return VisualRecallResult.Missing(
+                    requestedAtMs = now,
+                    reason = MissingRecallReason.NoConsent,
+                    message = "Screen recall is unavailable without active screen consent.",
+                )
+            }
+            if (!observing) {
+                return VisualRecallResult.Missing(
+                    requestedAtMs = now,
+                    reason = MissingRecallReason.NotObserving,
+                    message = "Screen observation is stopped.",
+                )
+            }
+            pruneLocked(now)
+            val local = localSamples.lastOrNull { it.observation.frameId == frameId }
+            if (local != null) {
+                return VisualRecallResult.Found(
+                    frame = RecalledFrame(local.observation.observedAtMs, local.image.bytes),
+                    observation = local.observation.copy(actionable = false, source = ObservationSource.Recall),
+                    requestedAtMs = local.observation.observedAtMs,
+                    deltaMs = 0L,
+                )
+            }
+            if (!allowHelperRingFallback || !helper.isRunning || frameId <= sessionBaselineFrameId) {
+                return VisualRecallResult.Missing(
+                    requestedAtMs = now,
+                    reason = MissingRecallReason.EvictedOrUnavailable,
+                    message = "Frame $frameId is not available in the active session recall.",
+                )
+            }
+            sessionGen
+        }
+
+        val ringResult = runCatching { helper.ringGet(frameId) }
+        if (ringResult.isFailure) {
+            val err = ringResult.exceptionOrNull()
+            if (err is CancellationException) throw err
+            return VisualRecallResult.Missing(
+                requestedAtMs = nowMs(),
+                reason = MissingRecallReason.EvictedOrUnavailable,
+                message = "Frame $frameId could not be retrieved from the helper ring.",
+            )
+        }
+        val ringFrame = ringResult.getOrThrow()
+        val jpeg = decodeValidJpeg(ringFrame.jpegB64, config.maxFrameBytes)
+            ?: return VisualRecallResult.Missing(
+                requestedAtMs = nowMs(),
+                reason = MissingRecallReason.EvictedOrUnavailable,
+                message = "Frame $frameId payload was empty or exceeded the size limit.",
+            )
+
+        return synchronized(lock) {
+            if (!isActivelyConsentedLocked() || sessionGen != myGen || frameId <= sessionBaselineFrameId) {
+                VisualRecallResult.Missing(
+                    requestedAtMs = nowMs(),
+                    reason = MissingRecallReason.NotObserving,
+                    message = "Observation ended before frame $frameId was returned.",
+                )
+            } else {
+                val matched = metadataTimeline.lastOrNull { it.frameId == frameId }
+                val effectiveTs = matched?.observedAtMs ?: ringFrame.tsMs
+                val obs = matched?.copy(actionable = false, source = ObservationSource.NativeRing)
+                    ?: buildObservation(
+                        frame = ringFrame,
+                        observationId = 0L,
+                        frameId = frameId,
+                        observedAtMs = effectiveTs,
+                        effectiveHash = ringFrame.hash.ifBlank { computeFastHash(jpeg) },
+                        source = ObservationSource.NativeRing,
+                        actionable = false,
+                    )
+                VisualRecallResult.Found(
+                    frame = RecalledFrame(effectiveTs, jpeg),
+                    observation = obs,
+                    requestedAtMs = effectiveTs,
+                    deltaMs = 0L,
+                )
+            }
+        }
+    }
+
+    /** Returns recent bounded change events (e.g., to answer "what changed since I last looked?"). */
+    fun recentChanges(sinceMs: Long? = null, limit: Int = 12): List<VisualChangeEvent> = synchronized(lock) {
+        if (!isActivelyConsentedLocked() || limit <= 0) return emptyList()
+        pruneLocked(nowMs())
+        recentChangesLocked(sinceMs, limit)
+    }
+
+    /** Returns explicit observation gaps recorded within the retention window. */
+    fun recordedGaps(sinceMs: Long? = null): List<VisualGap> = synchronized(lock) {
+        if (!isActivelyConsentedLocked()) return emptyList()
+        val now = nowMs()
+        pruneLocked(now)
+        recordedGapsLocked(sinceMs, includeOpenAtNow = now)
+    }
+
+    /**
+     * Validates that [observation] is still fresh, belongs to the active consented session, has not
+     * been invalidated by user takeover or control changes, and is not a historical recall frame.
+     */
+    fun validateForAction(
+        observation: VisualObservation,
+        maxAgeMs: Long = config.actionMaxAgeMs,
+        expectedMonitor: Int? = null,
+        expectedActiveWindow: String? = null,
+        rejectIfScreenChanged: Boolean = false,
+    ): ActionVisualValidation = synchronized(lock) {
+        if (!consented || revoked || closed || !consentPredicate()) {
+            return ActionVisualValidation.Stale(
+                StaleVisualReason.NoConsent,
+                "Screen consent is not active.",
+            )
+        }
+        if (!observing) {
+            return ActionVisualValidation.Stale(
+                StaleVisualReason.NotObserving,
+                "Visual observation is stopped.",
+            )
+        }
+        if (!observation.actionable ||
+            observation.source == ObservationSource.Recall ||
+            observation.source == ObservationSource.NativeRing
+        ) {
+            return ActionVisualValidation.Stale(
+                StaleVisualReason.HistoricalRecallNotActionable,
+                "Historical recalled frames cannot authorize desktop input.",
+            )
+        }
+        if (observation.sessionGen != sessionGen) {
+            return ActionVisualValidation.Stale(
+                StaleVisualReason.SessionMismatch,
+                "Observation belongs to a superseded session.",
+            )
+        }
+        if (observation.actionEpoch != actionEpoch) {
+            return ActionVisualValidation.Stale(
+                StaleVisualReason.InterruptedByControlChange,
+                "User takeover or control change invalidated earlier observations.",
+            )
+        }
+        if (openGapSinceMs != null || gaps.any { it.endMs > observation.observedAtMs }) {
+            return ActionVisualValidation.Stale(
+                StaleVisualReason.GapDetected,
+                "An observation gap occurred after this frame.",
+            )
+        }
+        val now = nowMs()
+        val age = observation.ageMs(now)
+        val totalAge = observation.totalVisualAgeMs(now)
+        val clampedMaxAge = maxAgeMs.coerceAtLeast(0L)
+        if (age > clampedMaxAge) {
+            return ActionVisualValidation.Stale(
+                StaleVisualReason.TooOld,
+                "Observation is ${age}ms old (limit ${clampedMaxAge}ms).",
+            )
+        }
+
+        val latest = latestObservation
+        val cursorIsNewer = latestCursorAtMs > (latest?.observedAtMs ?: Long.MIN_VALUE)
+        val currentMonitor = when {
+            cursorIsNewer && latestCursorActiveMonitor != null -> latestCursorActiveMonitor!!
+            latest != null -> latest.monitorIndex
+            else -> observation.monitorIndex
+        }
+        if (expectedMonitor != null && currentMonitor != expectedMonitor) {
+            return ActionVisualValidation.Stale(
+                StaleVisualReason.MonitorChanged,
+                "Expected monitor $expectedMonitor, but current monitor is $currentMonitor.",
+            )
+        }
+
+        if (!expectedActiveWindow.isNullOrBlank()) {
+            val currentWindow = when {
+                cursorIsNewer && latestCursorActiveWindow != null -> latestCursorActiveWindow!!
+                latest != null -> latest.activeWindow
+                else -> observation.activeWindow
+            }
+            if (!currentWindow.equals(expectedActiveWindow, ignoreCase = true)) {
+                return ActionVisualValidation.Stale(
+                    StaleVisualReason.WindowChanged,
+                    "Expected active window '$expectedActiveWindow', but saw '$currentWindow'.",
+                )
+            }
+        }
+
+        if (rejectIfScreenChanged &&
+            latest != null &&
+            latest.observationId != observation.observationId &&
+            latest.hash != observation.hash
+        ) {
+            return ActionVisualValidation.Stale(
+                StaleVisualReason.ScreenChanged,
+                "Screen pixels changed since observation ${observation.observationId}.",
+            )
+        }
+
+        ActionVisualValidation.Valid(ageMs = age, totalVisualAgeMs = totalAge)
+    }
+
+    /**
+     * Subtracts time already elapsed since [observation] was captured from [requestedDelayMs] so
+     * waiting does not double-count capture and decision latency.
+     */
+    fun remainingDelayMs(requestedDelayMs: Long, observation: VisualObservation): Long {
+        if (requestedDelayMs <= 0L) return 0L
+        return (requestedDelayMs - observation.totalVisualAgeMs(nowMs())).coerceAtLeast(0L)
+    }
+
+    /**
+     * Additive hook for native/external event lanes to push fresh frames directly into the
+     * observer without duplicating buffer/gap/recall logic. Ignored unless observing with consent.
+     */
+    fun ingestFrame(
+        frame: HelperFrame,
+        source: ObservationSource = ObservationSource.ExternalPush,
+    ): VisualObservation? = ingestFrameInternal(
+        frame = frame,
+        source = source,
+        expectedSessionGen = null,
+        countAsTargeted = false,
+    )
+
+    /**
+     * Additive hook for lightweight native cursor/window/monitor updates (zero JPEG overhead).
+     * Returns `true` when the active window or active window's monitor changed relative to the
+     * latest observed frame, signalling that a targeted snapshot is warranted.
+     */
+    fun ingestCursorInfo(cursor: HelperCursorInfo): Boolean = synchronized(lock) {
+        if (!isActivelyConsentedLocked()) return false
+        val now = nowMs()
+        if (cursor.monitors.isNotEmpty()) {
+            knownMonitors = cursor.monitors
+        }
+        latestCursorActiveWindow = cursor.activeWindow
+        latestCursorActiveMonitor = cursor.activeWindowMonitor
+        latestCursorAtMs = now
+        val latest = latestObservation ?: return true
+        val windowChanged = cursor.activeWindow != latest.activeWindow ||
+            cursor.activeProcess != latest.activeProcess
+        val movedMonitor = cursor.activeWindow.isNotBlank() &&
+            cursor.activeWindow == latest.activeWindow &&
+            cursor.activeWindowMonitor != latest.monitorIndex
+        if (movedMonitor) {
+            addChangeEventLocked(
+                VisualChangeEvent(
+                    tsMs = now,
+                    kind = VisualChangeKind.WindowMovedMonitor,
+                    monitorIndex = cursor.activeWindowMonitor,
+                    activeWindow = cursor.activeWindow,
+                    activeProcess = cursor.activeProcess,
+                    detail = "Active window moved from monitor ${latest.monitorIndex} to monitor ${cursor.activeWindowMonitor}",
+                ),
+            )
+            publishStateLocked()
+        } else if (windowChanged) {
+            addChangeEventLocked(
+                VisualChangeEvent(
+                    tsMs = now,
+                    kind = VisualChangeKind.ActiveWindowChanged,
+                    monitorIndex = cursor.activeWindowMonitor,
+                    activeWindow = cursor.activeWindow,
+                    activeProcess = cursor.activeProcess,
+                    detail = "Active window changed to '${cursor.activeWindow}' on monitor ${cursor.activeWindowMonitor}",
+                ),
+            )
+            publishStateLocked()
+        }
+        windowChanged || movedMonitor
+    }
+
+    /** Explicitly records an observation gap (e.g., DXGI ACCESS_LOST or secure desktop). */
+    fun recordGap(reason: String) {
+        synchronized(lock) {
+            if (!isActivelyConsentedLocked()) return
+            recordGapLocked(nowMs(), reason.ifBlank { "capture_gap" })
+            publishStateLocked()
+        }
+    }
+
+    /**
+     * Invalidates prior observations for live desktop input (e.g., user steering, goal change, or
+     * takeover) while preserving read-only visual recall for contextual questions.
+     */
+    fun invalidateActions(reason: String = "control_change") {
+        synchronized(lock) {
+            actionEpoch++
+            publishStateLocked()
+        }
+    }
+
+    private data class TeardownRefs(
+        val prevCollector: Job?,
+        val prevHeartbeat: Job?,
+        val shouldStopStream: Boolean,
+    )
+
+    private fun beginTeardown(
+        markClosed: Boolean,
+        markRevoked: Boolean,
+        clearHistory: Boolean,
+    ): TeardownRefs = synchronized(lock) {
+        val prevCollector = collectorJob
+        val prevHeartbeat = heartbeatJob
+        collectorJob = null
+        heartbeatJob = null
+        val shouldStopStream = streamActive || observing
+        if (markClosed) closed = true
+        if (markRevoked) revoked = true
+        sessionGen++
+        currentConsentEpoch++
+        actionEpoch++
+        observing = false
+        consented = false
+        streamActive = false
+        consentPredicate = { false }
+        sessionBaselineFrameId = maxOf(sessionBaselineFrameId, highestSeenFrameId)
+        if (clearHistory) {
+            clearLocked(clearRecall = true)
+        } else {
+            latestHelperFrame = null
+            openGapSinceMs = null
+            openGapReason = null
+        }
+        publishStateLocked()
+        TeardownRefs(prevCollector, prevHeartbeat, shouldStopStream)
+    }
+
+    private suspend fun stopStreamSerialized() {
+        streamMutex.withLock {
+            val shouldStop = synchronized(lock) { !observing && !streamActive && helperStreamStarted }
+            if (shouldStop && helper.isRunning) {
+                runCatching { helper.stopStream() }
+            }
+            if (shouldStop) {
+                synchronized(lock) { helperStreamStarted = false }
+            }
+        }
+    }
+
+    private fun dispatchStopStreamLockedSafe() {
+        scope.launch {
+            stopStreamSerialized()
+        }
+    }
+
+    private fun isActivelyConsentedLocked(): Boolean =
+        observing && consented && !revoked && !closed && consentPredicate()
+
+    private fun isStartStillCurrentLocked(
+        expectedGen: Long,
+        expectedConsentEpoch: Long,
+        isConsentStillGranted: () -> Boolean,
+    ): Boolean = !closed &&
+        !revoked &&
+        observing &&
+        consented &&
+        sessionGen == expectedGen &&
+        currentConsentEpoch == expectedConsentEpoch &&
+        isConsentStillGranted()
+
+    private fun onHelperEvent(event: HelperEvent, expectedGen: Long) {
+        when (event) {
+            is HelperEvent.FrameChanged -> {
+                ingestFrameInternal(
+                    frame = event.frame,
+                    source = ObservationSource.StreamEvent,
+                    expectedSessionGen = expectedGen,
+                    countAsTargeted = false,
+                )
+            }
+            is HelperEvent.Ready -> {
+                synchronized(lock) {
+                    if (sessionGen == expectedGen && event.monitors.isNotEmpty()) {
+                        knownMonitors = event.monitors
+                        publishStateLocked()
+                    }
+                }
+            }
+            is HelperEvent.UserTakeover,
+            is HelperEvent.KillEscTwice,
+            is HelperEvent.OverlayStopClick,
+            -> {
+                synchronized(lock) {
+                    if (sessionGen == expectedGen) {
+                        actionEpoch++
+                        publishStateLocked()
+                    }
+                }
+            }
+            is HelperEvent.Disconnected -> {
+                synchronized(lock) {
+                    if (sessionGen == expectedGen && isActivelyConsentedLocked()) {
+                        streamActive = false
+                        actionEpoch++
+                        recordGapLocked(nowMs(), "helper_disconnected")
+                        publishStateLocked()
+                    }
+                }
+            }
+            is HelperEvent.HotkeyDown,
+            is HelperEvent.HotkeyUp,
+            is HelperEvent.HotkeyCancel,
+            -> Unit
+        }
+    }
+
+    private suspend fun runHeartbeatLoop(
+        myGen: Long,
+        myConsentEpoch: Long,
+        isConsentStillGranted: () -> Boolean,
+    ) {
+        val interval = config.heartbeatIntervalMs
+        if (interval <= 0L) return
+        while (scope.isActive) {
+            val waitMs = synchronized(lock) {
+                if (!isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted)) return
+                val last = lastConfirmedAtMs
+                if (last == null) {
+                    interval
+                } else {
+                    val elapsed = (nowMs() - last).coerceAtLeast(0L)
+                    if (elapsed >= interval) 0L else (interval - elapsed)
+                }
+            }
+            if (waitMs > 0L) {
+                delay(waitMs)
+            }
+
+            val shouldProbe = synchronized(lock) {
+                if (!isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted)) return
+                val last = lastConfirmedAtMs
+                last == null || (nowMs() - last) >= interval
+            }
+            if (!shouldProbe) continue
+
+            if (!helper.isRunning) {
+                synchronized(lock) {
+                    if (isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted)) {
+                        streamActive = false
+                        recordGapLocked(nowMs(), "helper_not_running")
+                        publishStateLocked()
+                    }
+                }
+                delay(interval)
+                continue
+            }
+
+            val cursorRes = runCatching { helper.cursorInfo() }
+            if (cursorRes.isFailure) {
+                val err = cursorRes.exceptionOrNull()
+                if (err is CancellationException) throw err
+                synchronized(lock) {
+                    if (isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted)) {
+                        recordGapLocked(nowMs(), "heartbeat_failed")
+                        publishStateLocked()
+                    }
+                }
+                delay(interval)
+                continue
+            }
+
+            val cursor = cursorRes.getOrThrow()
+            val targetSnapshotMonitor = synchronized(lock) {
+                if (!isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted)) return
+                val now = nowMs()
+                if (cursor.monitors.isNotEmpty()) {
+                    knownMonitors = cursor.monitors
+                }
+                latestCursorActiveWindow = cursor.activeWindow
+                latestCursorActiveMonitor = cursor.activeWindowMonitor
+                latestCursorAtMs = now
+
+                val latest = latestObservation
+                val drifted = latest != null && (
+                    cursor.activeWindow != latest.activeWindow ||
+                        cursor.activeProcess != latest.activeProcess ||
+                        (cursor.activeWindow.isNotBlank() && cursor.activeWindowMonitor != latest.monitorIndex)
+                    )
+                if (drifted) {
+                    cursor.activeWindowMonitor
+                } else if (latest != null && streamActive && openGapSinceMs == null && latestImage != null) {
+                    confirmUnchangedLocked(now)
+                    publishStateLocked()
+                    null
+                } else {
+                    null
+                }
+            }
+
+            if (targetSnapshotMonitor != null) {
+                captureTargetedSnapshot(
+                    monitor = targetSnapshotMonitor,
+                    includeWindows = false,
+                    maxWidth = config.streamMaxWidth,
+                    quality = config.streamQuality,
+                )
+            }
+            delay(interval)
+        }
+    }
+
+    private fun ingestFrameInternal(
+        frame: HelperFrame,
+        source: ObservationSource,
+        expectedSessionGen: Long?,
+        countAsTargeted: Boolean,
+    ): VisualObservation? {
+        val jpeg = decodeValidJpeg(frame.jpegB64, config.maxFrameBytes)
+        val computedHash = if (jpeg != null) {
+            frame.hash.ifBlank { computeFastHash(jpeg) }
+        } else {
+            ""
+        }
+
+        return synchronized(lock) {
+            if (!isActivelyConsentedLocked()) return null
+            if (expectedSessionGen != null && expectedSessionGen != sessionGen) return null
+
+            val now = nowMs()
+            pruneLocked(now)
+
+            if (jpeg == null) {
+                recordGapLocked(now, "invalid_or_oversized_frame")
+                publishStateLocked()
+                return null
+            }
+
+            var recoveredFromGap = false
+            val openStart = openGapSinceMs
+            if (openStart != null) {
+                addGapLocked(
+                    VisualGap(
+                        startMs = openStart,
+                        endMs = now,
+                        reason = openGapReason ?: "capture_gap",
+                    ),
+                )
+                openGapSinceMs = null
+                openGapReason = null
+                recoveredFromGap = true
+            } else {
+                val prevConfirmed = lastConfirmedAtMs
+                if (prevConfirmed != null && now - prevConfirmed > config.gapThresholdMs) {
+                    val gapStart = (prevConfirmed + config.gapThresholdMs + 1L).coerceAtMost(now)
+                    addGapLocked(
+                        VisualGap(
+                            startMs = gapStart,
+                            endMs = now,
+                            reason = "stream_gap",
+                        ),
+                    )
+                    recoveredFromGap = true
+                }
+            }
+
+            frame.monitors?.takeIf { it.isNotEmpty() }?.let { knownMonitors = it }
+
+            val previous = latestObservation
+            val previousImage = latestImage
+            val samePixels = previousImage != null && previousImage.bytes.contentEquals(jpeg)
+            val sameContent = previous != null && computedHash == previous.hash && samePixels
+            val monitorChanged = previous != null && frame.monitorIndex != previous.monitorIndex
+            val windowChanged = previous != null && (
+                frame.activeWindow != previous.activeWindow ||
+                    frame.activeProcess != previous.activeProcess
+                )
+
+            val changeKind = when {
+                previous == null -> VisualChangeKind.Initial
+                monitorChanged && !windowChanged && frame.activeWindow.isNotBlank() -> VisualChangeKind.WindowMovedMonitor
+                monitorChanged -> VisualChangeKind.MonitorChanged
+                windowChanged -> VisualChangeKind.ActiveWindowChanged
+                !sameContent -> VisualChangeKind.PixelsChanged
+                else -> null
+            }
+
+            val obsId = ++nextObservationId
+            val effectiveFrameId = if (frame.frameId > 0L) frame.frameId else obsId
+            highestSeenFrameId = maxOf(highestSeenFrameId, effectiveFrameId)
+            val actionable = source != ObservationSource.Recall && source != ObservationSource.NativeRing
+            val obs = buildObservation(
+                frame = frame,
+                observationId = obsId,
+                frameId = effectiveFrameId,
+                observedAtMs = now,
+                effectiveHash = computedHash,
+                source = source,
+                actionable = actionable,
+            )
+
+            val sharedImg = if (samePixels && !recoveredFromGap) {
+                checkNotNull(previousImage)
+            } else {
+                SharedImage(jpeg)
+            }
+
+            recordLocalRecallLocked(obs, sharedImg, samePixels = samePixels && !recoveredFromGap, now = now)
+            recordScreenRecallLocked(
+                jpeg = jpeg,
+                now = now,
+                significantChange = recoveredFromGap ||
+                    changeKind == VisualChangeKind.Initial ||
+                    changeKind == VisualChangeKind.ActiveWindowChanged ||
+                    changeKind == VisualChangeKind.MonitorChanged ||
+                    changeKind == VisualChangeKind.WindowMovedMonitor,
+                pixelsChanged = changeKind == VisualChangeKind.PixelsChanged,
+            )
+
+            metadataTimeline.addLast(obs)
+            while (metadataTimeline.size > config.maxTimelineEntries) {
+                metadataTimeline.removeFirst()
+            }
+
+            if (recoveredFromGap) {
+                addChangeEventLocked(
+                    VisualChangeEvent(
+                        tsMs = now,
+                        kind = VisualChangeKind.GapRecovered,
+                        monitorIndex = obs.monitorIndex,
+                        activeWindow = obs.activeWindow,
+                        activeProcess = obs.activeProcess,
+                        frameId = obs.frameId,
+                        hash = obs.hash,
+                        detail = "Observation resumed on monitor ${obs.monitorIndex}",
+                    ),
+                )
+            }
+            if (changeKind != null) {
+                addChangeEventLocked(
+                    VisualChangeEvent(
+                        tsMs = now,
+                        kind = changeKind,
+                        monitorIndex = obs.monitorIndex,
+                        activeWindow = obs.activeWindow,
+                        activeProcess = obs.activeProcess,
+                        frameId = obs.frameId,
+                        hash = obs.hash,
+                        detail = formatChangeDetail(changeKind, previous, obs),
+                    ),
+                )
+            }
+
+            latestObservation = obs
+            latestHelperFrame = frame.copy(frameId = effectiveFrameId, hash = computedHash)
+            latestImage = sharedImg
+            lastConfirmedAtMs = now
+            latestCursorActiveWindow = obs.activeWindow
+            latestCursorActiveMonitor = obs.monitorIndex
+            latestCursorAtMs = now
+            framesObserved++
+            if (countAsTargeted) {
+                targetedSnapshots++
+            }
+            pruneLocked(now)
+            publishStateLocked()
+            obs
+        }
+    }
+
+    private fun confirmUnchangedLocked(now: Long) {
+        val img = latestImage ?: return
+        val lastLocal = localSamples.lastOrNull()
+        if (lastLocal != null && lastLocal.interruptedAtMs == null && now <= lastLocal.confirmedUntilMs + config.gapThresholdMs) {
+            lastLocal.confirmedUntilMs = now
+        }
+        lastConfirmedAtMs = now
+        if (lastRecallSampleMs == Long.MIN_VALUE || now - lastRecallSampleMs >= config.recallRepeatMinIntervalMs) {
+            recall.changed(img.bytes)
+            lastRecallSampleMs = now
+        }
+    }
+
+    private fun recordLocalRecallLocked(
+        obs: VisualObservation,
+        sharedImg: SharedImage,
+        samePixels: Boolean,
+        now: Long,
+    ) {
+        val last = localSamples.lastOrNull()
+        if (samePixels &&
+            last != null &&
+            last.interruptedAtMs == null &&
+            last.image === sharedImg &&
+            last.observation.monitorIndex == obs.monitorIndex &&
+            last.observation.activeWindow == obs.activeWindow &&
+            last.observation.activeProcess == obs.activeProcess &&
+            now <= last.confirmedUntilMs + config.gapThresholdMs
+        ) {
+            last.confirmedUntilMs = now
+            return
+        }
+
+        val sharesPreviousImage = last != null && last.image === sharedImg
+        val entry = LocalRecallEntry(
+            observation = obs.copy(actionable = false),
+            image = sharedImg,
+            confirmedUntilMs = now,
+        )
+        localSamples.addLast(entry)
+        if (!sharesPreviousImage) {
+            localRecallImages++
+            localRecallBytes += sharedImg.bytes.size
+        }
+    }
+
+    private fun recordScreenRecallLocked(
+        jpeg: ByteArray,
+        now: Long,
+        significantChange: Boolean,
+        pixelsChanged: Boolean,
+    ) {
+        val elapsed = if (lastRecallSampleMs == Long.MIN_VALUE) Long.MAX_VALUE else (now - lastRecallSampleMs)
+        val crossedSecond = lastRecallSampleMs != Long.MIN_VALUE && (now / 1_000L != lastRecallSampleMs / 1_000L)
+        val shouldRecord = when {
+            lastRecallSampleMs == Long.MIN_VALUE -> true
+            significantChange -> true
+            pixelsChanged -> elapsed >= config.recallChangeMinIntervalMs || crossedSecond
+            else -> elapsed >= config.recallRepeatMinIntervalMs
+        }
+        if (shouldRecord) {
+            recall.changed(jpeg)
+            lastRecallSampleMs = now
+        }
+    }
+
+    private fun recordGapLocked(now: Long, reason: String) {
+        localSamples.lastOrNull()?.let { last ->
+            if (last.interruptedAtMs == null) {
+                last.interruptedAtMs = now
+            }
+        }
+        recall.changed(byteArrayOf())
+        if (openGapSinceMs == null) {
+            openGapSinceMs = now
+            openGapReason = reason
+            val latest = latestObservation
+            addChangeEventLocked(
+                VisualChangeEvent(
+                    tsMs = now,
+                    kind = VisualChangeKind.GapDetected,
+                    monitorIndex = latest?.monitorIndex ?: 0,
+                    activeWindow = latest?.activeWindow.orEmpty(),
+                    activeProcess = latest?.activeProcess.orEmpty(),
+                    detail = "Observation gap started ($reason)",
+                ),
+            )
+        }
+    }
+
+    private fun pruneLocked(now: Long) {
+        val cutoff = now - config.retentionMs
+        while (metadataTimeline.isNotEmpty() && metadataTimeline.first().observedAtMs < cutoff) {
+            metadataTimeline.removeFirst()
+        }
+        while (localSamples.isNotEmpty() && (
+                localSamples.size > config.maxTimelineEntries ||
+                    localRecallImages > config.maxLocalRecallImages ||
+                    localRecallBytes > config.maxLocalRecallBytes ||
+                    localSamples.first().confirmedUntilMs + config.gapThresholdMs < cutoff
+                )
+        ) {
+            val removed = localSamples.removeFirst()
+            if (localSamples.none { it.image === removed.image }) {
+                localRecallImages = (localRecallImages - 1).coerceAtLeast(0)
+                localRecallBytes = (localRecallBytes - removed.image.bytes.size).coerceAtLeast(0)
+            }
+        }
+        while (changeEvents.isNotEmpty() && (changeEvents.size > config.maxChangeEvents || changeEvents.first().tsMs < cutoff)) {
+            changeEvents.removeFirst()
+        }
+        while (gaps.isNotEmpty() && (gaps.size > config.maxGaps || gaps.first().endMs < cutoff)) {
+            gaps.removeFirst()
+        }
+    }
+
+    private fun clearLocked(clearRecall: Boolean) {
+        if (clearRecall) {
+            recall.clear()
+        }
+        latestObservation = null
+        latestHelperFrame = null
+        latestImage = null
+        lastConfirmedAtMs = null
+        lastRecallSampleMs = Long.MIN_VALUE
+        latestCursorActiveWindow = null
+        latestCursorActiveMonitor = null
+        latestCursorAtMs = Long.MIN_VALUE
+        openGapSinceMs = null
+        openGapReason = null
+        lastSharedFrameId = null
+        lastSharedHash = null
+        metadataTimeline.clear()
+        localSamples.clear()
+        localRecallImages = 0
+        localRecallBytes = 0
+        changeEvents.clear()
+        gaps.clear()
+    }
+
+    private fun shouldShareImageLocked(obs: VisualObservation): Boolean {
+        if (lastSharedFrameId == obs.frameId) return false
+        if (lastSharedHash != null && lastSharedHash == obs.hash) return false
+        return true
+    }
+
+    private fun addChangeEventLocked(event: VisualChangeEvent) {
+        changeEvents.addLast(event)
+        while (changeEvents.size > config.maxChangeEvents) {
+            changeEvents.removeFirst()
+        }
+    }
+
+    private fun addGapLocked(gap: VisualGap) {
+        gaps.addLast(gap)
+        while (gaps.size > config.maxGaps) {
+            gaps.removeFirst()
+        }
+    }
+
+    private fun recentChangesLocked(sinceMs: Long?, limit: Int): List<VisualChangeEvent> {
+        val filtered = if (sinceMs == null) {
+            changeEvents.toList()
+        } else {
+            changeEvents.filter { it.tsMs >= sinceMs }
+        }
+        return if (filtered.size <= limit) filtered else filtered.takeLast(limit)
+    }
+
+    private fun recordedGapsLocked(sinceMs: Long?, includeOpenAtNow: Long? = null): List<VisualGap> {
+        val out = mutableListOf<VisualGap>()
+        for (gap in gaps) {
+            if (sinceMs == null || gap.endMs >= sinceMs) {
+                out.add(gap)
+            }
+        }
+        val openStart = openGapSinceMs
+        if (openStart != null && includeOpenAtNow != null) {
+            val openGap = VisualGap(
+                startMs = openStart,
+                endMs = includeOpenAtNow.coerceAtLeast(openStart),
+                reason = openGapReason ?: "capture_gap",
+            )
+            if (sinceMs == null || openGap.endMs >= sinceMs) {
+                out.add(openGap)
+            }
+        }
+        return out
+    }
+
+    private fun findCoveringGapLocked(timestampMs: Long, now: Long): VisualGap? {
+        for (gap in gaps) {
+            if (timestampMs >= gap.startMs && timestampMs < gap.endMs) {
+                return gap
+            }
+        }
+        val openStart = openGapSinceMs
+        if (openStart != null && timestampMs >= openStart) {
+            return VisualGap(
+                startMs = openStart,
+                endMs = now.coerceAtLeast(openStart),
+                reason = openGapReason ?: "capture_gap",
+            )
+        }
+        return null
+    }
+
+    private fun inferMissingGapLocked(timestampMs: Long, now: Long, toleranceMs: Long): VisualGap? {
+        val before = localSamples.lastOrNull { it.observation.observedAtMs <= timestampMs } ?: return null
+        if (before.interruptedAtMs != null && timestampMs >= before.interruptedAtMs!!) {
+            val next = localSamples.firstOrNull { it.observation.observedAtMs > timestampMs }
+            return VisualGap(
+                startMs = before.interruptedAtMs!!,
+                endMs = next?.observation?.observedAtMs ?: now,
+                reason = "interrupted_stream",
+            )
+        }
+        if (timestampMs > before.confirmedUntilMs + toleranceMs) {
+            val next = localSamples.firstOrNull { it.observation.observedAtMs > timestampMs }
+            return VisualGap(
+                startMs = before.confirmedUntilMs,
+                endMs = next?.observation?.observedAtMs ?: now,
+                reason = "stream_gap",
+            )
+        }
+        return null
+    }
+
+    private fun findObservationForTimestampLocked(timestampMs: Long): VisualObservation? {
+        val local = localSamples.lastOrNull { it.observation.observedAtMs <= timestampMs }
+        if (local != null && local.covers(timestampMs, config.gapThresholdMs)) {
+            return local.observation
+        }
+        return metadataTimeline.lastOrNull { it.observedAtMs <= timestampMs && timestampMs - it.observedAtMs <= config.gapThresholdMs }
+    }
+
+    private fun buildObservation(
+        frame: HelperFrame,
+        observationId: Long,
+        frameId: Long,
+        observedAtMs: Long,
+        effectiveHash: String,
+        source: ObservationSource,
+        actionable: Boolean,
+    ): VisualObservation = VisualObservation(
+        observationId = observationId,
+        frameId = frameId,
+        sessionGen = sessionGen,
+        actionEpoch = actionEpoch,
+        observedAtMs = observedAtMs,
+        helperTsMs = frame.tsMs,
+        captureMs = frame.captureMs.coerceAtLeast(0L),
+        monitorIndex = frame.monitorIndex,
+        originX = frame.originX,
+        originY = frame.originY,
+        screenWidth = frame.screenWidth,
+        screenHeight = frame.screenHeight,
+        imageWidth = frame.imageWidth,
+        imageHeight = frame.imageHeight,
+        activeWindow = frame.activeWindow,
+        activeProcess = frame.activeProcess,
+        cursorX = frame.cursorX,
+        cursorY = frame.cursorY,
+        hash = effectiveHash,
+        backend = frame.backend,
+        source = source,
+        actionable = actionable,
+        windows = frame.windows,
+        monitors = frame.monitors,
+    )
+
+    private fun publishStateLocked() {
+        val activeConsent = consented && !revoked && !closed && consentPredicate()
+        _state.value = VisualObserverState(
+            observing = observing && activeConsent,
+            hasConsent = activeConsent,
+            streamActive = streamActive && activeConsent,
+            sessionGen = sessionGen,
+            actionEpoch = actionEpoch,
+            latestObservation = latestObservation,
+            lastConfirmedAtMs = lastConfirmedAtMs,
+            openGapSinceMs = openGapSinceMs,
+            knownMonitors = knownMonitors,
+            framesObserved = framesObserved,
+            targetedSnapshots = targetedSnapshots,
+            gapsRecorded = gaps.size + if (openGapSinceMs != null) 1 else 0,
+            lastSharedFrameId = lastSharedFrameId,
+            lastSharedHash = lastSharedHash,
+        )
+    }
+
+    private data class PreDecisionState(
+        val sessionGen: Long,
+        val observation: VisualObservation?,
+        val lastConfirmedAtMs: Long?,
+        val openGap: Boolean,
+        val streamHealthy: Boolean,
+    )
+
+    companion object {
+        private fun decodeValidJpeg(jpegB64: String, maxBytes: Int): ByteArray? {
+            val trimmed = jpegB64.trim()
+            if (trimmed.isEmpty()) return null
+            if ((trimmed.length.toLong() * 3L) / 4L > maxBytes.toLong() + 4L) return null
+            val bytes = runCatching { Base64.getDecoder().decode(trimmed) }.getOrNull() ?: return null
+            if (bytes.isEmpty() || bytes.size > maxBytes) return null
+            return bytes
+        }
+
+        private fun computeFastHash(bytes: ByteArray): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            val hex = CharArray(16)
+            val alphabet = "0123456789abcdef"
+            for (i in 0 until 8) {
+                val b = digest[i].toInt() and 0xFF
+                hex[i * 2] = alphabet[b ushr 4]
+                hex[i * 2 + 1] = alphabet[b and 0x0F]
+            }
+            return String(hex)
+        }
+
+        private fun formatChangeDetail(
+            kind: VisualChangeKind,
+            previous: VisualObservation?,
+            current: VisualObservation,
+        ): String = when (kind) {
+            VisualChangeKind.Initial ->
+                "Started observing monitor ${current.monitorIndex} (${current.activeWindow.ifBlank { current.activeProcess.ifBlank { "desktop" } }})"
+            VisualChangeKind.WindowMovedMonitor ->
+                "'${current.activeWindow}' moved from monitor ${previous?.monitorIndex} to monitor ${current.monitorIndex}"
+            VisualChangeKind.MonitorChanged ->
+                "Switched focus from monitor ${previous?.monitorIndex} to monitor ${current.monitorIndex} (${current.activeWindow.ifBlank { "desktop" }})"
+            VisualChangeKind.ActiveWindowChanged ->
+                "Active window changed to '${current.activeWindow.ifBlank { current.activeProcess }}' on monitor ${current.monitorIndex}"
+            VisualChangeKind.PixelsChanged ->
+                "Screen updated on monitor ${current.monitorIndex} (${current.activeWindow.ifBlank { "desktop" }})"
+            VisualChangeKind.GapDetected -> "Observation gap detected"
+            VisualChangeKind.GapRecovered -> "Observation resumed"
+        }
+
+        private fun buildPromptSummary(
+            obs: VisualObservation?,
+            now: Long,
+            confirmedUnchanged: Boolean,
+            recentChanges: List<VisualChangeEvent>,
+            gaps: List<VisualGap>,
+            openGapSince: Long?,
+        ): String = buildString {
+            if (obs == null) {
+                append("No screen frame captured yet.")
+            } else {
+                append("Screen: Monitor ").append(obs.monitorIndex)
+                if (obs.activeWindow.isNotBlank()) {
+                    append(", window '").append(obs.activeWindow.take(64)).append("'")
+                }
+                if (obs.activeProcess.isNotBlank()) {
+                    append(" (").append(obs.activeProcess.take(32)).append(")")
+                }
+                append(", cursor (").append(obs.cursorX).append(",").append(obs.cursorY).append(")")
+                append(", age ").append(obs.ageMs(now)).append("ms")
+                if (obs.captureMs > 0L) append(" (cap ").append(obs.captureMs).append("ms)")
+                if (confirmedUnchanged) append(" [unchanged]")
+                append(".")
+            }
+            val notable = recentChanges.filter { it.kind != VisualChangeKind.Initial }.takeLast(3)
+            if (notable.isNotEmpty()) {
+                append(" Recent: ")
+                append(notable.joinToString("; ") { ev ->
+                    val ago = (now - ev.tsMs).coerceAtLeast(0L)
+                    "${ago}ms ago ${ev.detail}"
+                })
+                append(".")
+            }
+            if (openGapSince != null) {
+                val dur = (now - openGapSince).coerceAtLeast(0L)
+                append(" Warning: active observation gap (${dur}ms missing).")
+            } else if (gaps.isNotEmpty()) {
+                val lastGap = gaps.last()
+                val ago = (now - lastGap.endMs).coerceAtLeast(0L)
+                append(" Note: ${lastGap.durationMs}ms gap ended ${ago}ms ago (${lastGap.reason}).")
+            }
+        }.take(420)
+    }
+}
