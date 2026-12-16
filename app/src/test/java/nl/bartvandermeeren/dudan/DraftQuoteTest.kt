@@ -63,6 +63,13 @@ class DraftQuoteTest {
             quote.copy(comment = "Check dit").withReply("Wanneer?", "Opmerking", "Antwoord"))
     }
 
+    @Test fun attachmentNameTravelsWithTheQuoteButNotTheCopiedPassage() {
+        val quote = DraftQuote.from("answer", "Friday", "Due Friday").copy(fileName = "AGENTS.md")
+        assertEquals("answer", quote.messageId)
+        assertEquals("Friday", quote.excerpt)
+        assertEquals("> AGENTS.md\n> Friday\n\nAntwoord: Akkoord", quote.withReply("Akkoord", "Opmerking", "Antwoord"))
+    }
+
     @Test fun neverGuessesContextForDuplicatesOrReformatsSelection() {
         for (text in listOf("two two", "one")) {
             assertEquals(DraftQuote("id", "two"), DraftQuote.from("id", "two", text))

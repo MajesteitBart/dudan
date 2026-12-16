@@ -2,7 +2,7 @@
 
 [Back to dudan](../README.md) | [Documentation](README.md)
 
-Clark's `attach_file` tool returns images and other files with an answer. dudan shows them under the answer, from metadata the server sends with it, never from links in the answer's text. Images show at their own aspect ratio. Every file has Save file, which opens Android's document picker. dudan never opens or installs a file, also not an APK.
+Clark's `attach_file` tool returns images and other files with an answer. dudan shows them under the answer, from metadata the server sends with it, never from links in the answer's text. Images show at their own aspect ratio. Every file has **Save file**, which opens the system file picker. dudan never opens files automatically or installs an APK.
 
 This needs a Clark server with outbound attachments. Hermes doesn't send the metadata, so with Hermes nothing changes.
 
@@ -31,6 +31,12 @@ dudan skips an entry when `version` isn't 1; `session_id` is empty, longer than 
 dudan fetches `GET /api/sessions/{session_id}/attachments/{input_id}/{index}` on the configured server, each id its own encoded path segment, with the API key in the `Authorization: Bearer` header like every other request. The metadata can't choose a host, path or query, and redirects aren't followed. Clark checks the key and that the input belongs to the chat on every request: a wrong key gets 401, a wrong chat or attachment 404, and bytes that are gone 410. The key never goes in a URL, the metadata, an error message or a log.
 
 The response streams into a private temporary file in the app's cache, under `cache/attachments`. The download stops as soon as more bytes arrive than `size` says or Content-Length disagrees with it, and at the end the exact size and SHA-256 must match. Only a verified file is decoded or saved. The temporary file is deleted after use and on any failure or cancel; the first download after a restart also clears files a killed process left there. A download may take up to 10 minutes, so a 100 MiB file needs about 170 KB/s.
+
+## Read and cite Markdown
+
+In a chat on Android or Windows, tap or click a Markdown card such as `plan.md` or `AGENTS.md`. Select a passage and choose **Cite** (right-click the selection on Windows). The reader closes and adds the passage and filename to the current reply without changing what you typed. Choose **Go to message** on the quote to return to the answer that contained the file. **Save file** on the card still saves the original bytes.
+
+The reader accepts `.md` and `.markdown` filenames or a `text/markdown` or `text/x-markdown` media type. It only fetches the document when you open it. The same size and digest checks apply as for saving. The reader accepts UTF-8 up to 128 KiB and limits line length, nesting and document complexity. You can still save files that exceed those limits. Links and images show their labels, HTML stays text and OpenUI examples appear as code.
 
 ## Showing and saving
 

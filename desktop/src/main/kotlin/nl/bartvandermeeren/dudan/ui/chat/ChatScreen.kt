@@ -67,6 +67,7 @@ import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.SkillTags
 import nl.bartvandermeeren.dudan.chat.UiMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.data.DesktopState
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SkillInfo
@@ -424,6 +425,11 @@ private fun MessageList(
     val reviewId = conversation.reviewId
     val listState = rememberLazyListState()
     val saves = rememberAttachmentSaves()
+    var reading by remember { mutableStateOf<OutboundAttachment?>(null) }
+    reading?.let { file ->
+        val source = messages.firstOrNull { file in it.attachments }
+        if (source != null) MarkdownReader(vm.api, file, source.id) { reading = null }
+    }
 
     var selectedResult by remember(conversation.sessionId) { mutableStateOf<String?>(null) }
     selectedResult?.let { id ->
@@ -548,7 +554,8 @@ private fun MessageList(
                                 chatTitle = chatTitle,
                                 onTask = { selectedResult = message.id },
                                 attachments = {
-                                    OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves, onUse = vm::usePhoto)
+                                    OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves,
+                                        onUse = vm::usePhoto, onRead = { reading = it })
                                 },
                             )
                         }

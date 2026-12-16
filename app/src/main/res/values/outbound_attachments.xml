@@ -1,4 +1,7 @@
 <resources>
+    <string name="attachment_read">Read</string>
+    <string name="attachment_empty">This file is empty.</string>
+    <string name="attachment_unsupported">Cannot display this file. Save it to read it outside dudan.</string>
     <string name="attachment_save">Save file</string>
     <string name="attachment_saved">File saved</string>
     <string name="attachment_unavailable">Couldn\'t download the file. Try again.</string>

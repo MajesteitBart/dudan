@@ -72,6 +72,7 @@ import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.SkillTags
 import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.data.DesktopState
 import nl.bartvandermeeren.dudan.data.SkillInfo
 import nl.bartvandermeeren.dudan.data.WorkState
@@ -388,6 +389,11 @@ private fun MessageList(
     val listState = rememberLazyListState()
     // Saving a file the agent returned keeps going when its row scrolls away, until the chat closes.
     val saves = rememberAttachmentSaves()
+    var reading by remember { mutableStateOf<OutboundAttachment?>(null) }
+    reading?.let { file ->
+        val source = messages.firstOrNull { file in it.attachments }
+        if (source != null) MarkdownReader(vm.api, file, source.id) { reading = null }
+    }
     var selectedResult by rememberSaveable(conversation.sessionId) { mutableStateOf<String?>(null) }
     selectedResult?.let { id ->
         val result = messages.firstOrNull { it.id == id }
@@ -504,7 +510,10 @@ private fun MessageList(
                                 onApproval = vm::resolveApproval,
                                 chatTitle = chatTitle,
                                 onTask = { selectedResult = message.id },
-                                attachments = { OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves, onUse = vm::usePhoto) },
+                                attachments = {
+                                    OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves,
+                                        onUse = vm::usePhoto, onRead = { reading = it })
+                                },
                             )
                         }
                     }

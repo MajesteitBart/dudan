@@ -38,7 +38,7 @@ Attach photos, PDFs, spreadsheets, audio, video or other files, with up to eight
 
 Uploads resume after a dropped connection. Booper handles file uploads on its app channel. Hermes uses a separate [upload service](tools/hermes-upload/README.md).
 
-With a compatible Clark server, the agent can send files back too. Images show in the chat, and Save file stores any file, an APK included, where you choose. See [Files returned by Clark](docs/outbound-attachments.md).
+With a compatible Clark server, the agent can send files back too. Images show in the chat. Open a Markdown file in the chat and select text to cite it in your reply. Save file stores any file, an APK included, where you choose. See [Files returned by Clark](docs/outbound-attachments.md).
 
 ## Keep up with the work
 

@@ -104,7 +104,11 @@ private fun Node.children(): List<Node> = generateSequence(firstChild) { it.next
 /** Renders agent markdown with roomy paragraphs, code on a dark pane and tables in a hairline frame. */
 @Composable
 fun Markdown(text: String, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyLarge) {
-    val document = remember(text) { markdownParser.parse(text) }
+    Markdown(remember(text) { markdownParser.parse(text) }, modifier, style)
+}
+
+@Composable
+internal fun Markdown(document: Node, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyLarge) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(14.dp)) {
         document.children().forEach { MarkdownBlock(it, style, depth = 0) }
     }
