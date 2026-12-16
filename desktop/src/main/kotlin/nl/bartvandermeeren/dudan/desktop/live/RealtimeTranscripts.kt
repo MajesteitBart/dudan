@@ -29,6 +29,13 @@ internal class RealtimeTranscripts {
         discarded = pending.size + if (speaking) 1 else 0
     }
 
+    fun clearUncommitted() {
+        // At the 60 s capture limit every preceding commit must already have
+        // completed, since outstanding commits time out after 30 s.
+        if (pending.isEmpty()) turns.clear()
+        discarded = minOf(discarded, pending.size)
+    }
+
     fun committedLocally(now: Long) {
         check(pending.size < 8)
         pending.addLast(now)
@@ -56,7 +63,7 @@ internal class RealtimeTranscripts {
             acknowledged.addLast(id)
         } else {
             val isDelta = type.endsWith(".delta")
-            if (isDelta && "delta" !in event) return emptyList()
+            if (isDelta && (discarded > 0 || "delta" !in event)) return emptyList()
             check(event["content_index"] == JsonPrimitive(0) || (isDelta && "content_index" !in event))
             val awaitingAck = acknowledged.size < pending.size
             if (id !in acknowledged && !awaitingAck && !(isDelta && speaking)) return emptyList()

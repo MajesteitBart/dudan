@@ -325,7 +325,8 @@ class LiveSessionController(
     /** Stops any running command sequence immediately and yields control back to the user. */
     fun cancelActive(reason: String = "manual") {
         approvals.invalidate()
-        conversation.invalidatePending()
+        // A spoken change applies to the current task. Later phrases may already be queued.
+        if (reason != "changed_plan") conversation.invalidatePending()
         answerJob?.cancel()
         answerJob = null
         val cancelExecGen = executionGeneration.incrementAndGet()

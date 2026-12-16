@@ -117,12 +117,12 @@ class RealtimeSpeechTest {
     @Test fun quietLaptopSpeechAndBackgroundHumUseDifferentOnsetLevels() {
         fun pcm(sample: Int) = ByteArray(960) { if (it % 2 == 0) sample.toByte() else (sample shr 8).toByte() }
         var commits = 0
-        val detector = RealtimeVoiceDetector({}, { commits++ })
+        val detector = RealtimeVoiceDetector({}, { commits++ }, { fail("Unexpected clear") })
         repeat(70) { detector.capture(pcm(15)) }
         repeat(12) { detector.capture(pcm(110)) }
         repeat(30) { detector.capture(pcm(15)) }
         assertEquals(1, commits)
-        val fan = RealtimeVoiceDetector({}, { commits++ })
+        val fan = RealtimeVoiceDetector({}, { commits++ }, { fail("Unexpected clear") })
         repeat(80) { fan.capture(pcm(120)) }
         repeat(10) { fan.capture(pcm(190)) }
         assertFalse(fan.speaking)
@@ -131,11 +131,32 @@ class RealtimeSpeechTest {
         assertEquals(2, commits)
     }
 
+    @Test fun sustainedNoiseClearsUnfinishedAudioAndTheNextPhraseStillWorks() = Session().use { s ->
+        s.ready()
+        repeat(5) { s.sound.capture(speech) }
+        s.receive(delta("noise", "Never submit"))
+        s.client.discardPending()
+        repeat(3500) { s.sound.capture(speech) }
+        assertEquals(1, s.sent.count { it.requiredText("type") == "input_audio_buffer.clear" })
+        assertEquals("input_audio_buffer.clear", s.sent.last().requiredText("type"))
+        assertTrue(s.sent.none { it.requiredText("type") == "input_audio_buffer.commit" })
+        assertEquals(SpeechEvent.Partial(""), s.events.last())
+        s.receive("""{"type":"input_audio_buffer.cleared"}""")
+        s.receive(final("noise", "Never submit"))
+        repeat(80) { s.sound.capture(silence) }
+        s.sound.phrase()
+        s.receive(ack("b"))
+        s.receive(final("b", "Fresh request"))
+        assertEquals(listOf(SpeechEvent.Final("Fresh request")), s.events.filterIsInstance<SpeechEvent.Final>())
+        assertFalse(s.cancelled)
+    }
+
     @Test fun takeoverDiscardsBothCommittedAndStillSpokenTurns() = Session().use { s ->
         s.ready()
         s.sound.phrase()
         repeat(5) { s.sound.capture(speech) }
         s.client.discardPending()
+        s.receive(delta("b", "stale partial"))
         repeat(30) { s.sound.capture(silence) }
         s.sound.phrase()
         s.receive(ack("a"))
@@ -190,6 +211,19 @@ class RealtimeSpeechTest {
             listOf(SpeechEvent.Ready, SpeechEvent.Partial("ha"), SpeechEvent.Partial("haha"), SpeechEvent.Final("Hello")),
             s.events,
         )
+    }
+
+    @Test fun takeoverInsideCallbackInvalidatesTheRestOfTheBatch() = Session().use { s ->
+        s.ready()
+        s.sound.phrase()
+        s.sound.phrase()
+        s.receive(ack("a"))
+        s.receive(ack("b", "\"a\""))
+        s.receive(final("b", "later"))
+        s.onReceive = { if (it is SpeechEvent.Final) s.client.discardPending() }
+        s.receive(final("a", "first"))
+        assertEquals(listOf(SpeechEvent.Ready, SpeechEvent.Final("first")), s.events)
+        assertFalse(s.cancelled)
     }
 
     @Test fun stopDropsOutstandingAndQueuedCallbacksAndCannotRestart() = Session().use { s ->

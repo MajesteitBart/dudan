@@ -47,9 +47,11 @@ internal class RealtimeJavaSound(
 internal class RealtimeVoiceDetector(
     private val append: (ByteArray) -> Unit,
     private val commit: () -> Unit,
+    private val clear: () -> Unit,
 ) {
     private val lead = ArrayDeque<ByteArray>()
     private var noiseRms = 70.0
+    private var recentRms = 70.0
     private var voiced = 0
     private var quiet = 0
     private var frames = 0
@@ -65,10 +67,11 @@ internal class RealtimeVoiceDetector(
         // Let quiet rooms lower the onset threshold. Use hysteresis so softer syllables
         // inside a phrase survive. Only learn the ambient level between utterances.
         val rms = kotlin.math.sqrt(energy.toDouble() / (frame.size / 2))
+        recentRms += (rms - recentRms) * 0.05
         val threshold = if (speaking) maxOf(44.0, noiseRms * 1.5) else maxOf(70.0, noiseRms * 2.4)
         val speech = rms >= threshold
         if (!speaking) {
-            if (!speech) noiseRms = (0.95 * noiseRms + 0.05 * rms).coerceIn(16.0, 400.0)
+            if (!speech) noiseRms = (0.95 * noiseRms + 0.05 * rms).coerceAtLeast(16.0)
             voiced = if (speech) voiced + 1 else 0
             if (voiced < 3) {
                 // Keep 200 ms of onset, including quiet consonants. Java Sound reuses its buffer.
@@ -79,8 +82,15 @@ internal class RealtimeVoiceDetector(
             while (lead.isNotEmpty()) append(lead.removeFirst())
             voiced = 0
         }
-        // Never split continuous noise or an unfinished instruction into executable fragments.
-        check(++frames <= 3_000)
+        // A minute with no boundary is often a new background source. Drop the
+        // unfinished audio, learn its level and keep the same transcription session.
+        if (++frames > 3_000) {
+            clear()
+            noiseRms = recentRms.coerceAtLeast(16.0)
+            frames = 0
+            quiet = 0
+            return
+        }
         append(frame)
         quiet = if (speech) 0 else quiet + 1
         if (quiet == 30) { // 600 ms of silence

@@ -65,6 +65,7 @@ class OpenAiRealtimeSpeech internal constructor(
     private var closed = false
     private var lastActivity = 0L
     private val transcripts = RealtimeTranscripts()
+    private var generation = 0L
     private val detector = RealtimeVoiceDetector(
         append = { pcm ->
             val audio = Base64.getEncoder().encodeToString(pcm)
@@ -73,6 +74,11 @@ class OpenAiRealtimeSpeech internal constructor(
         commit = {
             transcripts.committedLocally(now())
             send("""{"type":"input_audio_buffer.commit"}""")
+        },
+        clear = {
+            send("""{"type":"input_audio_buffer.clear"}""")
+            transcripts.clearUncommitted()
+            onEvent(SpeechEvent.Partial(""))
         },
     )
 
@@ -86,6 +92,7 @@ class OpenAiRealtimeSpeech internal constructor(
     }
 
     override fun discardPending() = synchronized(lock) {
+        generation++
         transcripts.discardPending(detector.speaking)
     }
 
@@ -128,13 +135,13 @@ class OpenAiRealtimeSpeech internal constructor(
         override fun onOpen(webSocket: WebSocket, response: Response) = guarded { send(UPDATE) }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            var events = emptyList<SpeechEvent>()
             guarded {
+                val events: List<SpeechEvent>
                 require(text.length <= 128 * 1024)
                 val message = Json.parseToJsonElement(text).jsonObject
                 require("error" !in message)
                 when (message.requiredText("type")) {
-                    "session.created" -> check(microphone == null)
+                    "session.created" -> { check(microphone == null); return@guarded }
                     "session.updated" -> {
                         startCapture(message.getValue("session").jsonObject)
                         events = listOf(SpeechEvent.Ready)
@@ -145,15 +152,12 @@ class OpenAiRealtimeSpeech internal constructor(
                         events = transcripts.receive(message, detector.speaking)
                     }
                 }
-            }
-            // The controller can synchronously close us from any callback.
-            for (event in events) {
-                if (synchronized(lock) { closed }) return
-                try {
+                // Serialize delivery with discardPending. The UI callback only posts an
+                // event, and a synchronous close or takeover must stop the rest of the batch.
+                val batch = generation
+                for (event in events) {
+                    if (closed || batch != generation) break
                     onEvent(event)
-                } catch (_: Exception) {
-                    fail()
-                    return
                 }
             }
         }

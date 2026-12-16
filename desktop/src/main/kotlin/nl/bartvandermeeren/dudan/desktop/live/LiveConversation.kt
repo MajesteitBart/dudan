@@ -47,7 +47,7 @@ internal class LiveConversation(
     fun matches(value: LivePrefs) = prefs?.let {
         it.enabled == value.enabled && it.activationMode == value.activationMode &&
             it.chatGpt.subject == value.chatGpt.subject && it.openAiApiKey == value.openAiApiKey &&
-            it.meteredPlanner == value.meteredPlanner && it.plannerBaseUrl == value.plannerBaseUrl
+            it.meteredPlanner == value.meteredPlanner
     } == true
 
     fun indicator() = if (state.value.sharing) liveText("Mic and screen", "Microfoon en scherm")
@@ -105,8 +105,10 @@ internal class LiveConversation(
     }
 
     fun invalidatePending() {
-        inputGeneration++
+        // Drain callbacks under the transport lock before invalidating posted UI events.
         client?.discardPending()
+        inputGeneration++
+        mutable.update { it.copy(transcript = "") }
         finals?.cancel()
         finals = null
         routing?.cancel()

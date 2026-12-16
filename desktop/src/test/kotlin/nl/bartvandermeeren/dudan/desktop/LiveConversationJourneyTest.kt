@@ -131,6 +131,21 @@ class LiveConversationJourneyTest {
         assertEquals("Here's the report", state.reply)
     }
 
+    @Test fun spokenCancellationKeepsTheNextInstructionWhileLunaIsBusy() = journey {
+        val delayed = CompletableDeferred<DecisionOutput>()
+        answer = { delayed.await() }
+        final("Stop.")
+        final("Open Gmail instead.")
+        assertEquals(1, decisions.size)
+        answer = { DecisionOutput(true, LiveRoute.ChatAgent, ActionRisk.Safe) }
+        delayed.complete(DecisionOutput(true, LiveRoute.Ignore, ActionRisk.Safe, cancelTask = true))
+        drain()
+        assertEquals(listOf("Stop.", "Open Gmail instead."), decisions.map { it.utterance })
+        assertEquals(listOf("Open Gmail instead."), submissions)
+        assertEquals("Open Gmail instead.", state.transcript)
+        assertTrue(conversation.matches(prefs.copy(plannerBaseUrl = "https://hotkeys.invalid")))
+    }
+
     @Test fun takeoverDropsQueuedAndLateDecisionsButKeepsListening() = journey {
         val delayed = CompletableDeferred<DecisionOutput>()
         answer = { withContext(NonCancellable) { delayed.await() } }
@@ -141,6 +156,7 @@ class LiveConversationJourneyTest {
         delayed.complete(DecisionOutput(true, LiveRoute.ChatAgent, ActionRisk.Safe))
         drain()
         assertTrue(submissions.isEmpty())
+        assertEquals("", state.transcript)
         assertEquals(1, decisions.size)
         final("Next")
         assertEquals(listOf("Next"), submissions)
