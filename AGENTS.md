@@ -18,7 +18,7 @@ For changes that apply to both clients, update Android and Windows in the same P
 
 Use a temporary profile for Windows dev runs so live chats stay untouched. Never replace the Android signing key, rename the phone package, or advise uninstalling. That wipes user data ([upgrading](docs/upgrading.md)).
 
-Bind local test servers to this machine only. Skip unasked tests that download voices, play audio, or hit real servers. Keep Windows Live off an active desktop. Never auto-retry uncertain Agent screen actions or auto-open returned files ([Agent screen](docs/agent-screen.md), [returned files](docs/outbound-attachments.md)). Keep relay examples synthetic ([mobile relay](docs/mobile-relay.md)). Never publish the site locally ([website](website/README.md)).
+Bind local test servers to this machine only. Use test data and a disposable desktop for Windows Live. Keep it off an active desktop. Get approval for microphone access, audio playback, voice downloads, live service calls and any costs unless already authorized. Never auto-retry uncertain Agent screen actions or auto-open returned files ([Agent screen](docs/agent-screen.md), [returned files](docs/outbound-attachments.md)). Keep relay examples synthetic ([mobile relay](docs/mobile-relay.md)). Never publish the site locally ([website](website/README.md)).
 
 ## Verifying
 
@@ -26,7 +26,13 @@ Check what the user sees. Send a second message before the first answer finishes
 
 ## Test it like a user
 
-Try UI changes in the debug phone app (narrow, unfolded, overlay) or Windows with a temporary profile. Test the tray, shortcuts, extra windows, file picker, audio, and restarting to confirm state saves.
+Test changes to the whole user experience, even when the UI looks identical. Run the affected task from start to finish in the app, using the devices, tools and services a user would use. Check the result they see or hear and how long it takes.
+
+For Live speech changes, speak into a real microphone, use the configured transcription service and watch the target app respond. Correct the request mid-action. Did Dudan stop the old action and do the right thing? Measure from actionable speech to the first correct action, and from the end of speech to completion.
+
+Use the debug Android app (narrow, unfolded, overlay) or Windows with a temporary profile. Cover the affected entry points, including the tray, shortcuts, extra windows, file picker and audio. Restart to check saved state when relevant.
+
+Use mocks and replays to isolate bugs. If a device, service or permission is missing, test what you can, name the gap and ask for what you need. Report simulated results separately and leave the affected experience unverified until the real journey passes.
 
 ## Pull requests
 
