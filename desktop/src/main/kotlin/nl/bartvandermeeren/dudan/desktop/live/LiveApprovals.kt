@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
+import nl.bartvandermeeren.dudan.desktop.liveText
 
 data class LiveApproval(
     val id: Long,
@@ -71,7 +72,15 @@ internal fun LiveCommand.requiresLiveApproval(forceRisky: Boolean) = when (this)
 }
 
 internal fun HelperFrame.sameApprovalTarget(other: HelperFrame) =
-    activeWindow == other.activeWindow && activeProcess == other.activeProcess &&
-        monitorIndex == other.monitorIndex && originX == other.originX && originY == other.originY &&
-        screenWidth == other.screenWidth && screenHeight == other.screenHeight &&
-        jpegB64.isNotBlank() && jpegB64 == other.jpegB64
+    sameTargetAs(other) && jpegB64.isNotBlank() && jpegB64 == other.jpegB64
+
+internal fun LiveCommand.approvalLabel(): String = when (this) {
+    is LiveCommand.Click -> {
+        val target = label.ifBlank { "($x, $y)" }
+        liveText("Click $target", "Klik op $target") + " ($button × $count)"
+    }
+    is LiveCommand.Press -> liveText("Press $chord", "Druk op $chord")
+    is LiveCommand.TypeText -> liveText("Type “$text”", "Typ “$text”")
+    is LiveCommand.Drag -> liveText("Drag", "Sleep") + " ($x1, $y1) → ($x2, $y2)"
+    else -> error("Unsupported approval")
+}

@@ -125,9 +125,10 @@ fun TrayMenuWindow(
     val settings by vm.settings.collectAsState()
     val prefs by vm.prefs.collectAsState()
     val liveState by vm.live.state.collectAsState()
-    val showAlwaysOn = onToggleAlwaysOn != null && prefs.live.enabled
+    val session by vm.live.conversation.state.collectAsState()
+    val showAlwaysOn = onToggleAlwaysOn != null && prefs.live.enabled && !session.active
     val liveHeight = when {
-        onLive != null && showAlwaysOn -> MenuHeight + 44.dp
+        onLive != null && (showAlwaysOn || session.active) -> MenuHeight + 44.dp
         onLive != null -> MenuHeight
         else -> 153.dp
     }
@@ -173,6 +174,7 @@ fun TrayMenuWindow(
                     onQuickAsk = { onDismiss(); onQuickAsk() },
                     liveStatus = liveBadge,
                     onLive = onLive?.let { cb -> { onDismiss(); cb() } },
+                    onEndSession = if (session.active) ({ onDismiss(); vm.live.stopConversation() }) else null,
                     alwaysOnStatus = if (showAlwaysOn) alwaysOnBadge else null,
                     onToggleAlwaysOn = if (showAlwaysOn) ({ onDismiss(); onToggleAlwaysOn() }) else null,
                     onQuit = { onDismiss(); onQuit() },
@@ -192,6 +194,7 @@ internal fun TrayMenu(
     modifier: Modifier = Modifier,
     liveStatus: String? = null,
     onLive: (() -> Unit)? = null,
+    onEndSession: (() -> Unit)? = null,
     alwaysOnStatus: String? = null,
     onToggleAlwaysOn: (() -> Unit)? = null,
 ) {
@@ -209,6 +212,9 @@ internal fun TrayMenu(
         TrayMenuItem(icon = { ItemIcon(Icons.Outlined.Bolt) }, label = stringResource(Res.string.desktop_tray_quick_ask), keys = quickKeys, onClick = onQuickAsk)
         if (onLive != null) {
             TrayMenuItem(icon = { ItemIcon(DudanIcons.Live) }, label = stringResource(Res.string.desktop_section_live), keys = liveStatus, onClick = onLive)
+        }
+        if (onEndSession != null) {
+            TrayMenuItem(icon = { ItemIcon(Icons.Outlined.Mic) }, label = stringResource(Res.string.desktop_live_session_stop), onClick = onEndSession)
         }
         if (onToggleAlwaysOn != null) {
             TrayMenuItem(

@@ -60,7 +60,7 @@ class LiveHandoffTest {
     private val brief = "Investigate the deployment\n\nBuild 42 failed"
     private val expected = listOf(brief, "Answer 1", migration.brief, "Answer 3")
 
-    private class Booper : Dispatcher() {
+    internal class Booper : Dispatcher() {
         val created = CopyOnWriteArrayList<String>()
         val runs = CopyOnWriteArrayList<JsonObject>()
         val keys = CopyOnWriteArrayList<String>()
@@ -267,7 +267,7 @@ class LiveHandoffTest {
         }
     }
 
-    private class Fixture(url: String, val scope: CoroutineScope) {
+    internal class Fixture(url: String, val scope: CoroutineScope) {
         var settings = AppSettings(url, "fixture")
         val api = HermesApi(OkHttpClient()) { settings.server }
         val engine = ChatEngine(api, scope, skills = { error("Live must never expand skills") },
@@ -284,7 +284,7 @@ class LiveHandoffTest {
         }
     }
 
-    private fun exercise(mock: Booper, test: suspend Fixture.() -> Unit) = localServer(mock) { url ->
+    internal fun exercise(mock: Booper, test: suspend Fixture.() -> Unit) = localServer(mock) { url ->
         runBlocking {
             val scope = CoroutineScope(coroutineContext + Job())
             try {

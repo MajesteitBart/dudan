@@ -93,6 +93,7 @@ internal class FakeLiveHelper(
     private val helperActing = java.util.concurrent.atomic.AtomicBoolean(false)
 
     val isHelperActing: Boolean get() = helperActing.get()
+    var strictGenerations = false
 
     private fun checkHelperGen(gen: Long?) {
         if (gen != null) {
@@ -114,6 +115,7 @@ internal class FakeLiveHelper(
     override suspend fun setActing(acting: Boolean, gen: Long?) {
         if (gen != null) {
             val cur = helperMinGen.get()
+            if (acting && strictGenerations) check(gen > cur) { "Cannot rearm generation $gen" }
             if (gen < cur) {
                 if (acting) error("stale action generation ($gen < $cur)")
                 return

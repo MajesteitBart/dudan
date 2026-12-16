@@ -11,6 +11,7 @@ data class ConversationState(
     val active: Boolean = false,
     val connected: Boolean = false,
     val sharing: Boolean = false,
+    val shareCode: Int? = null,
     val preview: RecalledFrame? = null,
     val missed: Boolean = false,
     val notice: Notice? = null,
@@ -25,6 +26,8 @@ private val focusPrefix = Regex(
     """(?i)^dudan[,\s]+(?:open|focus|switch to|ga naar|schakel over naar)\s+([\p{L}\d]{3,30})(?=[,.\s]|$)""",
 )
 private val continuation = Regex("""(?i)^[,.\s]*(?:and(?: then)?|en(?: dan)?|daarna|then)\s+""")
+private val approvalResponse = Regex("""(?i)(?:approve|bevestig)[,\s]+(\d(?:\s*\d){3})[.!]?""")
+private val shareResponse = Regex("""(?i)(?:share screen|deel scherm)[,\s]+(\d(?:\s*\d){3})[.!]?""")
 private val addressed = Regex("""(?i)^(?:(?:hey|hi|hé|hoi|hallo)[,\s]+)?clark\b""")
 
 /** Serialized on the desktop UI scope. The socket callback only posts events.
@@ -39,11 +42,11 @@ internal class LiveConversation(
     private val acting: () -> Boolean,
     private val release: () -> Unit,
     private val execute: (String, DecisionOutput) -> Unit,
-    private val focus: suspend (String) -> Unit,
+    private val focus: suspend (HelperWindow, String) -> Unit,
     private val answer: suspend (String, String?) -> String,
-    private val assignments: () -> List<Pair<String, String>> = { emptyList() },
-    private val assign: (String, String?, Boolean) -> Unit = { _, _, _ -> },
+    private val handoff: LiveHandoff? = null,
 ) {
+    private val codes = java.security.SecureRandom()
     private val mutable = MutableStateFlow(ConversationState())
     val state = mutable.asStateFlow()
     val active get() = state.value.active
@@ -52,17 +55,21 @@ internal class LiveConversation(
     private var prefs: LivePrefs? = null
     private var client: RealtimeSpeech? = null
     private var watchdog: Job? = null
-    private var sharing: Job? = null
     private var replies: Job? = null
     private val recall = ScreenRecall()
-    private var routing = SupervisorJob(scope.coroutineContext[Job])
+    internal val visuals = LiveVisualObserver(helper, scope, recall, VisualObserverConfig(captureInitialSnapshot = true))
+    private lateinit var routing: CompletableJob
     private var sequence = 0L
     private var accepted = 0L
+    private var currentRisk = ActionRisk.Safe
     private val unfinished = mutableMapOf<String, Utterance>()
     private val completed = mutableSetOf<String>()
 
     private class Utterance(val number: Long, val approval: LiveApproval?) {
         var probe: Job? = null
+        var revision = 0
+        var latest = ""
+        var focusUncertain = false
         var tested = ""
         var focused: String? = null
         var focusing: Job? = null
@@ -79,13 +86,20 @@ internal class LiveConversation(
         if (active || !value.enabled || !helper.isRunning) return
         val id = ++epoch
         memory.clear()
+        accepted = 0L
+        sequence = 0L
+        currentRisk = ActionRisk.Safe
+        routing = SupervisorJob(scope.coroutineContext[Job])
         prefs = value
         mutable.value = ConversationState(active = true)
         watchdog = scope.launch {
             if (value.openAiApiKey.isBlank()) return@launch stop(ConversationState.Notice.Funding)
             try {
                 while (isActive && epoch == id) {
-                    if (!helper.isRunning) return@launch stop(ConversationState.Notice.Protected)
+                    val unlocked = helper.isRunning && helper.isDesktopUnlocked()
+                    ensureActive()
+                    if (!unlocked) return@launch stop(ConversationState.Notice.Protected)
+                    state.value.preview?.let { if (!recall.contains(it)) dismissPreview() }
                     if (client == null) {
                         val speech = factory(value.openAiApiKey.trim()) { event ->
                             val current = generation
@@ -110,15 +124,18 @@ internal class LiveConversation(
 
     private fun receive(event: SpeechEvent) {
         when (event) {
-            SpeechEvent.Ready -> mutable.update { it.copy(connected = true) }
-            is SpeechEvent.Partial -> speech(event.text, final = false)
-            is SpeechEvent.Final -> speech(event.text, final = true)
+            SpeechEvent.Ready -> mutable.update { it.copy(connected = true, shareCode = codes.nextInt(9000) + 1000) }
+            is SpeechEvent.Partial -> speech(
+                event.text, false, event.itemId, event.stableClause, event.turnSeq, event.revision, event.stableText,
+            )
+            is SpeechEvent.Final -> speech(event.text, true, event.itemId, order = event.turnSeq)
             is SpeechEvent.Error -> stop(ConversationState.Notice.Connection)
         }
     }
 
     fun invalidatePending() {
         client?.discardPending()
+        visuals.invalidateActions()
         generation++
         routing.cancelChildren()
         unfinished.clear()
@@ -138,32 +155,50 @@ internal class LiveConversation(
         }
     }
 
-    internal fun speech(raw: String, final: Boolean, id: String = "", clause: String = "") {
+    internal fun speech(
+        raw: String, final: Boolean, id: String = "", clause: String = "",
+        order: Long = 0L, revision: Int = 0, stable: String = raw,
+    ) {
         if (!state.value.connected || id in completed) return
         val text = raw.trim()
-        mutable.update { it.copy(transcript = text.takeLast(600), notice = null) }
         if (text.isEmpty()) {
+            mutable.update { it.copy(transcript = "") }
             unfinished.remove(id)?.probe?.cancel()
             return
         }
-        val turn = unfinished.getOrPut(id) { Utterance(++sequence, approvals.pending.value) }
+        val turn = unfinished.getOrPut(id) {
+            val number = if (order > 0) order else sequence + 1
+            sequence = maxOf(sequence, number)
+            Utterance(number, approvals.pending.value)
+        }
+        if (revision > 0 && revision <= turn.revision) return
+        turn.revision = revision
+        turn.latest = text
+        if (turn.number >= sequence) mutable.update { it.copy(transcript = text.takeLast(600), notice = null, missed = false) }
         if (!final) {
-            probe(turn, text, clause)
+            probe(turn, stable.trim(), clause)
             return
         }
         unfinished.remove(id)
         if (id.isNotBlank()) completed.add(id)
         turn.probe?.cancel()
         if (text.length > 2000) return notice(ConversationState.Notice.Routing)
-        val approval = turn.approval
-        if (approval != null && approvals.pending.value === approval &&
-            Regex("""(?i)(?:approve|bevestig)\s+${approval.code}[.!]?""").matches(text)) {
-            approvals.respond(approval.id, true)
+        if (turn.number < accepted) return
+        shareResponse.matchEntire(text)?.let {
+            if (state.value.shareCode == it.groupValues[1].filter(Char::isDigit).toInt()) share()
+            return
+        }
+        approvalResponse.matchEntire(text)?.let {
+            val approval = turn.approval
+            if (approval != null && approvals.pending.value === approval &&
+                approval.code == it.groupValues[1].filter(Char::isDigit).toInt()) {
+                approvals.respond(approval.id, true)
+            }
             return
         }
         launchRoute {
             turn.focusing?.join()
-            if (turn.number < accepted) return@launchRoute
+            if (turn.number < accepted || turn.focusUncertain) return@launchRoute
             val remaining = turn.focused?.let { app ->
                 val match = focusPrefix.find(text)
                 if (match?.groupValues?.get(1).equals(app, true)) {
@@ -181,7 +216,11 @@ internal class LiveConversation(
     private suspend fun decide(text: String, partial: Boolean) = gate.evaluate(
         DecisionInput(
             text, recentActions = memory.recent(), acting = acting(), alwaysOn = true,
-            conversation = ConversationContext(memory.context(), partial, approvals.pending.value != null, assignments()),
+            conversation = ConversationContext(
+                memory.context(), partial, approvals.pending.value != null,
+                if (partial || !addressed.containsMatchIn(text)) emptyList()
+                else handoff?.assignments().orEmpty().takeLast(8).map { it.id to it.title },
+            ),
         ), checkNotNull(prefs),
     )
 
@@ -192,15 +231,22 @@ internal class LiveConversation(
             clause.isNotBlank() && clause.startsWith(prefix.value, ignoreCase = true)) {
             val app = prefix.groupValues[1]
             turn.focusing = launchRoute {
-                val window = helper.listWindows().singleOrNull {
+                val windows = helper.listWindows()
+                val window = windows.singleOrNull {
                     it.process.substringBeforeLast('.').equals(app, true) || it.title.equals(app, true)
                 } ?: return@launchRoute
                 ensureActive()
-                if (acting() || turn.number < accepted || !state.value.sharing || window.focused) return@launchRoute
+                val query = if (window.title.equals(app, true)) window.title else window.process
+                // The native helper also matches substrings. Never let it pick between windows.
+                if (windows.count { it.title.contains(query, true) || it.process.contains(query, true) } != 1) return@launchRoute
+                if (acting() || turn.number < accepted || !state.value.sharing || window.focused ||
+                    window.hwnd == 0L || !turn.latest.startsWith(prefix.value, ignoreCase = true)) return@launchRoute
                 accepted = turn.number
-                turn.focused = app
-                focus(window.process.ifBlank { window.title })
+                turn.focusUncertain = true
+                focus(window, query)
                 ensureActive()
+                turn.focusUncertain = false
+                turn.focused = app
                 memory.operator("Focused $app. Do not repeat.")
                 reply(liveText("Switched to $app", "Naar $app geschakeld"))
             }
@@ -213,6 +259,7 @@ internal class LiveConversation(
         turn.probe = launchRoute {
             val result = decide(text.take(2000), partial = true)
             ensureActive()
+            if (!turn.latest.startsWith(text, ignoreCase = true)) return@launchRoute
             if (turn.number >= accepted && acting() &&
                 result.intent in listOf(ConversationIntent.Correct, ConversationIntent.Cancel)) {
                 accepted = turn.number
@@ -231,6 +278,7 @@ internal class LiveConversation(
             ConversationIntent.Decline -> turn.approval?.let { approvals.respond(it.id, false) }
             ConversationIntent.Cancel -> {
                 accepted = turn.number
+                currentRisk = ActionRisk.Safe
                 memory.steer("cancel", "")
                 release()
                 reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
@@ -238,9 +286,9 @@ internal class LiveConversation(
             ConversationIntent.Question -> {
                 val seconds = Regex("""(?i)\b(\d{1,3})\s*(?:seconds? ago|seconden geleden)\b""")
                     .find(text)?.groupValues?.get(1)?.toInt()
-                val image = if (state.value.sharing) recall.at(seconds ?: 0) else null
-                if (seconds != null && image == null) mutable.update { it.copy(missed = true) }
-                else explain(text, image)
+                val earlier = seconds?.let { recalled(it) }
+                if (seconds != null && earlier == null) mutable.update { it.copy(missed = true) }
+                else explain(text, earlier)
             }
             ConversationIntent.Assign, ConversationIntent.FollowUp, ConversationIntent.Both -> {
                 if (!addressed.containsMatchIn(text)) return notice(ConversationState.Notice.Handoff)
@@ -253,14 +301,30 @@ internal class LiveConversation(
         }
     }
 
+    private fun assign(brief: String, assignmentId: String?, followUp: Boolean) {
+        val delivery = handoff ?: return notice(ConversationState.Notice.Handoff)
+        val session = epoch
+        val request = LiveAssignmentRequest(java.util.UUID.randomUUID().toString(), brief, followUp, assignmentId)
+        fun show(receipt: LiveReceipt) {
+            if (session == epoch) mutable.update { it.copy(receipt = receipt.caption()) }
+        }
+        show(delivery.submit(request) { receipt -> scope.launch { show(receipt) } })
+    }
+
     private fun desktop(turn: Utterance, text: String, decision: DecisionOutput) {
         if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
         val correction = decision.intent == ConversationIntent.Correct
+        visuals.invalidateActions("steering")
         val goal = memory.steer(if (correction) "correct" else "start", text) ?: return
         accepted = turn.number
         memory.add("user", "\n$text")
         approvals.invalidate()
-        execute(goal.instruction, decision)
+        currentRisk = when {
+            correction && currentRisk == ActionRisk.Irreversible -> currentRisk
+            CommandDslParser.isRiskyLabel(text) -> ActionRisk.Irreversible
+            else -> decision.risk
+        }
+        execute(goal.instruction, decision.copy(risk = currentRisk))
     }
 
     fun reply(text: String) { mutable.update { it.copy(reply = text.take(1200)) } }
@@ -270,31 +334,36 @@ internal class LiveConversation(
     fun share() {
         if (!state.value.connected || state.value.sharing) return
         invalidatePending()
-        mutable.update { it.copy(sharing = true, preview = null, notice = null) }
-        sharing = scope.launch {
-            while (isActive && state.value.sharing) {
-                val jpeg = runCatching {
-                    Base64.getDecoder().decode(helper.snapshot(1024, 72, false).jpegB64)
-                }.getOrNull()
-                ensureActive()
-                recall.changed(jpeg ?: byteArrayOf())
-                delay(1000)
+        mutable.update { it.copy(sharing = true, preview = null, notice = null, shareCode = null) }
+        val consent = visuals.consentEpoch
+        // Let an in-flight start drain under the observer's stream mutex. Cancelling the
+        // coroutine mid-RPC could leave the helper capturing after a rapid revoke.
+        scope.launch {
+            val started = visuals.start(consent = true, consentEpoch = consent) { state.value.sharing }
+            if (!started && state.value.sharing && consent == visuals.consentEpoch) {
+                stopSharing()
+                notice(ConversationState.Notice.Protected)
             }
         }
     }
 
+    private fun recalled(seconds: Int) =
+        (visuals.recallSecondsAgo(seconds) as? VisualRecallResult.Found)?.frame
+
     fun stopSharing() {
         if (!state.value.sharing) return
-        sharing?.cancel()
+        visuals.stopNow()
         recall.clear()
-        mutable.update { it.copy(sharing = false, preview = null, missed = false, notice = null) }
+        mutable.update { it.copy(sharing = false, preview = null, missed = false, notice = null,
+            shareCode = codes.nextInt(9000) + 1000, reply = "") }
         invalidatePending()
         release()
+        currentRisk = ActionRisk.Safe
         memory.clear()
     }
 
     fun preview(secondsAgo: Int) {
-        val frame = recall.at(secondsAgo)
+        val frame = recalled(secondsAgo)
         mutable.update { it.copy(preview = frame, missed = frame == null) }
     }
 
@@ -311,7 +380,14 @@ internal class LiveConversation(
     private fun explain(question: String, frame: RecalledFrame?) {
         replies?.cancel()
         replies = launchRoute {
-            val response = answer(question, frame?.let { Base64.getEncoder().encodeToString(it.jpeg) })
+            val context = if (frame == null && state.value.sharing) visuals.decisionContext(includeImage = true) else null
+            ensureActive()
+            if (frame != null && (!state.value.sharing || !recall.contains(frame))) {
+                mutable.update { it.copy(missed = true) }
+                return@launchRoute
+            }
+            val image = frame?.jpeg ?: context?.imageJpeg
+            val response = answer(question, image?.let { Base64.getEncoder().encodeToString(it) })
             ensureActive()
             memory.add("question", question)
             memory.add("answer", response)
@@ -323,8 +399,9 @@ internal class LiveConversation(
         if (!active) return
         epoch++
         watchdog?.cancel()
-        sharing?.cancel()
+        visuals.stopNow()
         invalidatePending()
+        routing.cancel()
         completed.clear()
         mutable.value = ConversationState(notice = notice)
         release()
@@ -334,4 +411,12 @@ internal class LiveConversation(
         recall.clear()
         memory.clear()
     }
+}
+
+internal fun LiveReceipt.caption() = when (status) {
+    LiveStatus.Queued -> liveText("Queued for Clark", "In de wachtrij voor Clark")
+    LiveStatus.Accepted -> liveText("Clark accepted the task", "Clark heeft de taak aangenomen")
+    LiveStatus.Ambiguous -> liveText("Which Clark task do you mean?", "Welke taak van Clark bedoel je?")
+    LiveStatus.Uncertain -> liveText("Check the chat before asking again.", "Controleer eerst de chat voor je het opnieuw vraagt.")
+    LiveStatus.Unavailable -> liveText("Clark is unavailable.", "Clark is niet beschikbaar.")
 }

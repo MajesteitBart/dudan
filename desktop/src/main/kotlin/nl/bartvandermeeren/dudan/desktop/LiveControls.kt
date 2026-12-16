@@ -20,6 +20,10 @@ import androidx.compose.ui.window.*
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.win32.StdCallLibrary
+import nl.bartvandermeeren.dudan.ui.MainViewModel
+import nl.bartvandermeeren.dudan.ui.theme.Accent
+import nl.bartvandermeeren.dudan.ui.theme.DudanTheme
+import nl.bartvandermeeren.dudan.ui.theme.Sky
 import java.util.Base64
 import java.util.Locale
 import nl.bartvandermeeren.dudan.desktop.live.*
@@ -45,18 +49,28 @@ internal fun ConversationState.sessionStatus() = when {
 }
 
 @Composable
-internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController) {
+internal fun ApplicationScope.LiveControlWindows(vm: MainViewModel) {
+    val live = vm.live
+    val settings by vm.settings.collectAsState()
+    val prefs by vm.prefs.collectAsState()
+    @Composable fun Content(body: @Composable () -> Unit) {
+        DudanTheme(
+            settings.reduceTransparency, Accent.from(settings.accent), Sky.from(settings.sky),
+            prefs.textScale, settings.harness, settings.themeMode,
+        ) { Surface(Modifier.fillMaxSize(), content = body) }
+    }
+
     val session by live.conversation.state.collectAsState()
     val pending by live.approval.collectAsState()
     if (session.active || session.notice != null) {
         Window(
             onCloseRequest = { if (session.active) live.stopConversation() else live.conversation.dismissNotice() },
             title = liveText("Live session with OpenAI", "Livesessie met OpenAI"),
-            state = rememberWindowState(position = WindowPosition(Alignment.TopEnd), width = 492.dp, height = 308.dp),
+            state = rememberWindowState(position = WindowPosition(Alignment.TopEnd), width = 500.dp * prefs.textScale.coerceAtLeast(1f), height = 322.dp * prefs.textScale.coerceAtLeast(1f)),
             alwaysOnTop = true, focusable = false,
         ) {
             ExcludeLiveWindow(window)
-            Surface(Modifier.fillMaxSize()) { ConversationBar(session, live) }
+            Content { ConversationBar(session, live) }
         }
     }
     pending?.let { request ->
@@ -64,11 +78,11 @@ internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController) {
             Window(
                 onCloseRequest = { live.respond(request.id, false) },
                 title = "Dudan Live",
-                state = rememberWindowState(width = 700.dp, height = if (request.frame == null) 290.dp else 540.dp),
+                state = rememberWindowState(width = 820.dp, height = 610.dp),
                 alwaysOnTop = true, focusable = false,
             ) {
                 ExcludeLiveWindow(window)
-                Surface(Modifier.fillMaxSize()) { ApprovalContent(request) { live.respond(request.id, it) } }
+                Content { ApprovalContent(request) { live.respond(request.id, it) } }
             }
         }
     }
@@ -80,7 +94,7 @@ internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController) {
             alwaysOnTop = true, focusable = false,
         ) {
             ExcludeLiveWindow(window)
-            Surface(Modifier.fillMaxSize()) {
+            Content {
                 WindowPreview(frame, session.sharing, live.conversation)
             }
         }
@@ -124,6 +138,7 @@ internal fun ConversationBar(session: ConversationState, live: LiveSessionContro
                         else liveText("Share screen", "Scherm delen"))
                 }
                 if (session.sharing) {
+                    Spacer(Modifier.weight(1f))
                     Text(liveText("Look back", "Terugkijken"), style = MaterialTheme.typography.labelMedium)
                     for (seconds in listOf(3, 10, 30)) {
                         key(seconds) {
@@ -131,19 +146,27 @@ internal fun ConversationBar(session: ConversationState, live: LiveSessionContro
                         }
                     }
                 }
+                else if (session.connected && session.shareCode != null) {
+                    Text(liveText("or say “Share screen ${session.shareCode}”", "of zeg “Deel scherm ${session.shareCode}”"),
+                        style = MaterialTheme.typography.labelMedium)
+                }
             }
             val hint = when {
-                session.notice != null -> session.notice.message()
+                session.notice != null && session.notice != ConversationState.Notice.ShareFirst -> session.notice.message()
                 session.missed -> liveText("No image for that moment.", "Geen beeld van dat moment.")
                 !session.connected -> null
                 session.sharing -> liveText(
                     "Dudan can control Windows. Recent images stay in memory for up to five minutes.",
                     "Dudan kan Windows bedienen. Beelden blijven maximaal vijf minuten in het geheugen.",
                 )
-                else -> liveText("Sharing lets Dudan control Windows and send screen images to OpenAI for your requests.", "Als je deelt, kan Dudan Windows bedienen en voor je verzoeken schermbeelden naar OpenAI sturen.")
+                else -> liveText(
+                    "Share to let Dudan control Windows and send screen images to OpenAI for your requests.",
+                    "Deel je scherm om Dudan Windows te laten bedienen en beelden naar OpenAI te sturen.",
+                )
             }
             if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall)
-            if (session.receipt.isNotBlank()) Text(session.receipt, style = MaterialTheme.typography.labelMedium)
+            if (session.receipt.isNotBlank()) Text(session.receipt, style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary)
             if (session.transcript.isNotBlank()) {
                 SessionText(liveText("You", "Jij"), session.transcript, followSpeech = true)
             }

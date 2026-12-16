@@ -78,7 +78,6 @@ import nl.bartvandermeeren.dudan.desktop.SnoozeOption
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptOAuth
 import nl.bartvandermeeren.dudan.desktop.live.DecisionGate
-import nl.bartvandermeeren.dudan.desktop.live.LiveAssignmentRequest
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
@@ -336,7 +335,10 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             tokenResolver = { livePrefs ->
                 val latest = prefs.value.live
                 val base = livePrefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }
-                if (latest.chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(base)) {
+                if (livePrefs.chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(base)) {
+                    check(latest.chatGpt.hasDirectTokenSharing && latest.chatGpt.subject == livePrefs.chatGpt.subject) {
+                        "ChatGPT session changed"
+                    }
                     val fresh = chatGptOAuth.ensureFreshToken(currentProvider = { prefs.value.live.chatGpt }) { previous, updated ->
                         var persisted = false
                         store.setLivePrefs { live ->
@@ -352,7 +354,8 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
                     }
                     fresh.accessToken
                 } else {
-                    latest.openAiApiKey.trim().ifBlank { livePrefs.openAiApiKey.trim() }
+                    check(latest.openAiApiKey == livePrefs.openAiApiKey) { "API key changed" }
+                    livePrefs.openAiApiKey.trim()
                 }
             },
         ),
@@ -360,7 +363,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         prefsProvider = { prefs.value.live },
         assistantNameProvider = { store.current().assistantName },
         onUpdateSpeed = { speed -> update { setLivePrefs { it.copy(cursorSpeed = speed) } } },
-        onAskAgent = { prompt, _ -> liveHandoff.submit(LiveAssignmentRequest(java.util.UUID.randomUUID().toString(), prompt)) },
+        handoff = liveHandoff,
     )
 
     suspend fun verifyOpenAiKey(apiKey: String, baseUrl: String): Result<String> = withContext(Dispatchers.IO) {

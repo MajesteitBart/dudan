@@ -29,7 +29,7 @@ class LiveConversationTest {
                 }
             },
             approvals = LiveApprovals(), acting = { false }, release = {},
-            focus = { fail("Unexpected focus") }, execute = { goal, _ -> actions.add(goal) }, answer = { _, _ -> "" },
+            focus = { _, _ -> fail("Unexpected focus") }, execute = { goal, _ -> actions.add(goal) }, answer = { _, _ -> "" },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"))
@@ -86,7 +86,7 @@ class LiveConversationTest {
                 }
             },
             approvals = LiveApprovals(), acting = { working }, release = { working = false; releases.add("release") },
-            focus = { goals.add(it) }, execute = { goal, _ -> working = true; goals.add(goal) }, answer = { _, _ -> "" },
+            focus = { _, query -> goals.add(query) }, execute = { goal, _ -> working = true; goals.add(goal) }, answer = { _, _ -> "" },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"))
@@ -122,7 +122,8 @@ class LiveConversationTest {
 
     @Test fun approvalIsOneShotAndBoundToTheScreen() = runBlocking {
         val approvals = LiveApprovals()
-        val frame = HelperFrame(jpegB64 = "a", activeWindow = "Draft")
+        val frame = HelperFrame(jpegB64 = "a", activeWindow = "Draft", foregroundHwnd = 1L)
+        assertTrue(frame.sameApprovalTarget(frame.copy()))
         val first = async { approvals.ask("send", frame, 1000) }
         yield()
         val id = approvals.pending.value!!.id
