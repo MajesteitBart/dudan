@@ -795,7 +795,7 @@ class ChatEngine(
                             if (!live.current(currentSettings()) || turn.stopRequested || turns[sessionId] !== turn) return
                             val body = api.runBody(sessionId, turn.input, model, instructions)
                             live.posting = true
-                            turn.client.admitRun(body, live.key, oneShot = true).runId.also { check(it.isNotBlank()) }
+                            turn.client.admitRun(body, live.key, oneShot = true).runId
                         }
                         turn.review != null -> admitReview(turn, model, rich, settings)
                         turn.batch != null -> {
@@ -858,14 +858,19 @@ class ChatEngine(
             if (!cancelled && (delegated || watches.containsKey(sessionId))) scope.launch { refreshAfterTurn(sessionId) }
             val flow = conversations[sessionId] ?: return
             val queue = flow.value.followUps
-            if (turn.live != null && turn.runId == null) {
-                // Never offer a failed-turn retry for an uncertain POST. Read the transcript instead.
+            if ((turn.live != null || turn.batch != null) && turn.runId == null) {
                 flow.update { c -> c.copy(messages = c.messages.filterNot { it.id == turn.userMessageId || it.id == turn.messageId }) }
-                if (!cancelled && turn.live.posting) sync(sessionId)
-            } else if (turn.batch != null && turn.runId == null) {
-                // A lost acknowledgement leaves exactly one retry control and the original request.
-                flow.update { c -> c.copy(messages = c.messages.filterNot { it.id == turn.userMessageId || it.id == turn.messageId }) }
-                save(flow, queue.copy(stopped = true), FollowUpNotice.AdmissionFailed)
+                when {
+                    // A normal follow-up batch retains its original keyed retry control.
+                    turn.batch != null -> save(flow, queue.copy(stopped = true), FollowUpNotice.AdmissionFailed)
+                    // A creation conflict must never leave a writable new draft with the occupied id.
+                    flow.value.isNew -> {
+                        conversations.remove(sessionId)
+                        _sessions.update { state -> state.copy(items = state.items.filterNot { it.local && it.id == sessionId }) }
+                    }
+                    // A Live POST can only be reconciled by reading, never by submitting it again.
+                    !cancelled && turn.live?.posting == true -> sync(sessionId)
+                }
             } else {
                 val completed = !cancelled && message?.state == MessageState.Done && !turn.stopRequested
                 save(flow, queue.copy(stopped = !completed, runId = if (queue.unresolved) turn.runId else null))

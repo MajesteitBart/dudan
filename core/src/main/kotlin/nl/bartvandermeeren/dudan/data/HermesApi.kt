@@ -226,7 +226,11 @@ class HermesApi(
             if (!title.isNullOrBlank()) put("title", title)
         }
         try {
-            send(request("api", "sessions").post(body.toBody(requireFresh)).build())
+            val response = sendJson(request("api", "sessions").post(body.toBody(requireFresh)).build()).asObject()
+            if (requireFresh) {
+                val created = response?.get("session").asObject()?.str("id") ?: response?.str("session_id") ?: response?.str("id")
+                if (created != null && created != id) throw IOException("Unexpected session")
+            }
         } catch (e: HermesException) {
             if (requireFresh || e.status != 409) throw e
         }
@@ -392,6 +396,10 @@ class HermesApi(
         if (idempotencyKey != null) request.header("Idempotency-Key", idempotencyKey)
         val root = sendJson(request.build()).asObject()
         val runId = root?.str("run_id") ?: throw HermesException(500, "The server did not return a run id")
+        if (oneShot && (runId.isBlank() || (root["run_id"] as? JsonPrimitive)?.isString != true ||
+                root.str("session_id")?.let { it != body.str("session_id") } == true)) {
+            throw IOException("Unexpected run receipt")
+        }
         return RunAdmission(runId, root.str("status"), root.bool("replayed") ?: false)
     }
 
