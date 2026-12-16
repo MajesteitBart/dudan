@@ -6,7 +6,7 @@ import kotlinx.serialization.json.*
 internal class LiveMemory {
     private val turns = ArrayDeque<Pair<String, String>>()
     private var goal = ""
-    private var correction = ""
+    private val corrections = ArrayDeque<String>()
     private var operator = "Idle"
     private var revision = 0L
 
@@ -25,7 +25,7 @@ internal class LiveMemory {
     @Synchronized fun clear() {
         turns.clear()
         goal = ""
-        correction = ""
+        corrections.clear()
         operator = "Idle"
         revision++
     }
@@ -33,7 +33,7 @@ internal class LiveMemory {
     @Synchronized fun context() = buildJsonObject {
         put("revision", revision)
         put("goal", goal)
-        put("correction", correction)
+        put("correction", corrections.joinToString("\n"))
         put("operator", operator)
     }.toString()
 
@@ -53,14 +53,19 @@ internal class LiveMemory {
         val instruction = when (kind) {
             "start", "handoff" -> text
             "correct" -> {
-                correction = text.take(600)
-                if (goal.isEmpty()) text else "Keep unfinished parts of: $goal\nCorrection: $text\nAlready done: $operator"
+                // Keep whole refinements in order. Never truncate the middle of a constraint.
+                corrections.addLast(text)
+                while (corrections.size > 8) corrections.removeFirst()
+                val changes = corrections.joinToString("\nCorrection: ")
+                if (goal.isEmpty()) changes else "Keep unfinished parts of: $goal\nCorrection: $changes\nAlready done: $operator"
             }
             "cancel" -> ""
             else -> return null
         }
-        if (kind != "correct") correction = ""
-        if (kind == "start" || kind == "cancel") goal(instruction)
+        if (kind == "start" || kind == "cancel") {
+            corrections.clear()
+            goal(instruction)
+        }
         revision++
         return Steering(kind, instruction)
     }

@@ -136,6 +136,20 @@ class LiveMemoryTest {
         assertFalse(memory.context().contains("prepare report"))
     }
 
+    @Test fun successiveRefinementsSurviveAnIndependentHandoff() {
+        val memory = LiveMemory()
+        memory.accept(directive(0, "start", "prepare report"))
+        memory.accept(directive(1, "correct", "use Dutch"))
+        memory.accept(directive(2, "handoff", "investigate the deployment"))
+        val change = checkNotNull(memory.accept(directive(3, "correct", "include a summary")))
+        for (requirement in listOf("prepare report", "use Dutch", "include a summary")) {
+            assertTrue(change.instruction.contains(requirement))
+            assertTrue(memory.context().contains(requirement))
+        }
+        memory.accept(directive(4, "start", "open calendar"))
+        assertFalse(memory.context().contains("use Dutch"))
+    }
+
     @Test fun invalidAndLateDirectivesCannotConsumeTheCurrentRevision() {
         val memory = LiveMemory()
         memory.invalidate()
