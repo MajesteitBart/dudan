@@ -226,6 +226,17 @@ internal object BilingualClauseAnalyzer {
         "omlaag", "omhoog", "rechts", "links", "weer", "heen", "laag", "hoog",
     )
 
+    // Common English and Dutch phrasal/separable verbs whose trailing particle completes a command
+    // (e.g. "Zoom in", "Hold on", "Log uit", "Zet aan", "Ga door") rather than dangling for an object.
+    private val COMPLETE_PHRASAL_PAIRS = setOf(
+        "zoom in", "zoom out", "zoom uit",
+        "log in", "log out", "log uit", "sign in", "sign out",
+        "hold on", "hang on", "move on", "carry on",
+        "turn on", "turn off", "switch on", "switch off",
+        "zet aan", "zet uit", "doe aan", "doe uit",
+        "ga door", "ga uit", "sluit af", "kijk uit", "vul in",
+    )
+
     fun analyze(rawText: String, isSettling: Boolean): PartialAnalysis {
         if (rawText.isBlank()) {
             return PartialAnalysis("", "", EndpointHint.None)
@@ -271,11 +282,18 @@ internal object BilingualClauseAnalyzer {
                 EndpointHint.TerminalPunctuation
             }
         }
-        val lastWord = normalizeWord(trimmed.substringAfterLast(' '))
-        if (lastWord.isEmpty() || lastWord in DANGLING_WORDS) {
+        val words = trimmed.split(WHITESPACE).map(::normalizeWord).filter { it.isNotEmpty() }
+        val lastWord = words.lastOrNull().orEmpty()
+        if (lastWord.isEmpty()) return EndpointHint.Hesitation
+        if (lastWord in DANGLING_WORDS && !endsWithCompletePhrasalPair(words)) {
             return EndpointHint.Hesitation
         }
         return EndpointHint.CompletePhrase
+    }
+
+    private fun endsWithCompletePhrasalPair(words: List<String>): Boolean {
+        if (words.size < 2) return false
+        return "${words[words.size - 2]} ${words[words.size - 1]}" in COMPLETE_PHRASAL_PAIRS
     }
 
     private fun extractStableClause(
@@ -354,19 +372,22 @@ internal object BilingualClauseAnalyzer {
     }
 
     private fun isValidStandaloneClause(candidate: String, allowSingleWord: Boolean): Boolean {
-        val cleaned = candidate.trim().trimEnd('.', '?', '!', ';', ',', ':').trim()
+        val trimmed = candidate.trim()
+        val hasTerminalPunct = trimmed.endsWith('.') && !trimmed.endsWith("...") ||
+            trimmed.endsWith('?') || trimmed.endsWith('!')
+        val cleaned = trimmed.trimEnd('.', '?', '!', ';', ',', ':').trim()
         if (cleaned.isEmpty()) return false
         val words = cleaned.split(WHITESPACE).map(::normalizeWord).filter { it.isNotEmpty() }
         if (words.isEmpty()) return false
         if (!allowSingleWord && words.size < 2) return false
-        if (words.last() in DANGLING_WORDS) return false
+        if (!hasTerminalPunct && words.last() in DANGLING_WORDS && !endsWithCompletePhrasalPair(words)) {
+            return false
+        }
         if (words.size == 1 && words[0] in NON_ACTIONABLE_OPENERS) return false
         // Guard against 2-word discourse openers/vocatives like "Hey Clark", "Nee wacht", "No wait".
         if (words.size == 2 && words[0] in NON_ACTIONABLE_OPENERS &&
-            (words[1] in NON_ACTIONABLE_OPENERS || candidate.none { it == '.' || it == '?' || it == '!' })
+            (words[1] in NON_ACTIONABLE_OPENERS || !hasTerminalPunct)
         ) {
-            // Allow if it looks like an explicit verb + target? Wait: "Hey Clark" / "Actually wait"
-            // should not emit alone; commands like "Open GitHub" don't start with NON_ACTIONABLE_OPENERS.
             return false
         }
         return true

@@ -93,12 +93,14 @@ internal class RealtimeTranscripts {
         }
         for (slot in remaining) pending.addLast(slot)
 
-        // Drop any uncommitted/unmatched turns that could only belong to discarded speech.
-        if (clearedUncommitted || remaining.isEmpty()) {
+        // Suppress any remaining unmatched turns: tombstone immediately only if no unacked commits
+        // remain; otherwise hold in discardedKnownIds so an arriving ack still advances `previous`.
+        val hasUnacked = pending.any { it.acknowledgedId == null }
+        if (clearedUncommitted || !hasUnacked) {
             val staleIds = turns.keys.filter { id -> pending.none { it.acknowledgedId == id } }
             for (id in staleIds) {
                 turns.remove(id)
-                addTombstone(id)
+                if (hasUnacked) discardedKnownIds.add(id) else addTombstone(id)
             }
         }
     }
