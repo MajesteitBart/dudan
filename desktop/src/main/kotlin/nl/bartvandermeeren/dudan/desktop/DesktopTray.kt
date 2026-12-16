@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -25,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -126,18 +129,20 @@ fun TrayMenuWindow(
     val prefs by vm.prefs.collectAsState()
     val liveState by vm.live.state.collectAsState()
     val conversation by vm.live.conversation.state.collectAsState()
-    val canTalk = prefs.live.enabled && liveState.helperRunning && prefs.live.geminiApiKey.isNotBlank()
-    val showAlwaysOn = onToggleAlwaysOn != null && prefs.live.enabled
-    val liveHeight = when {
-        onLive != null && showAlwaysOn -> MenuHeight + 44.dp
-        onLive != null -> MenuHeight
-        else -> 153.dp
+    val canTalk = conversation.active || (prefs.live.enabled && liveState.helperRunning && prefs.live.openAiApiKey.isNotBlank())
+    val showAlwaysOn = onToggleAlwaysOn != null && prefs.live.enabled && !conversation.active
+    val scale = prefs.textScale.coerceAtLeast(1f)
+    val sessionHeight = when {
+        conversation.active -> 44.dp
+        canTalk -> 108.dp * scale // Label and up to four lines of disclosure.
+        else -> 0.dp
     }
-    val size = DpSize(MenuWidth + MenuMargin * 2, liveHeight + MenuMargin * 2 + (if (canTalk) 44.dp else 0.dp))
-    val position = remember(at) { menuPosition(at, size) }
+    val liveHeight = MenuHeight - (if (onLive == null) 44.dp else 0.dp) + (if (showAlwaysOn) 44.dp else 0.dp)
+    val size = DpSize(MenuWidth * scale + MenuMargin * 2, liveHeight + MenuMargin * 2 + sessionHeight)
+    val position = remember(at, size) { menuPosition(at, size) }
     DialogWindow(
         onCloseRequest = onDismiss,
-        state = rememberDialogState(position = position, size = size),
+        state = key(size) { rememberDialogState(position = position, size = size) },
         title = "dudan",
         undecorated = true,
         transparent = true,
@@ -221,9 +226,9 @@ internal fun TrayMenu(
         }
         if (onConversation != null) {
             TrayMenuItem(
-                icon = { ItemIcon(Icons.Outlined.Mic) },
-                label = if (conversationActive) liveText("End Gemini Live", "Gemini Live stoppen")
-                    else liveText("Start Gemini Live mic", "Gemini Live-microfoon aan"),
+                icon = { ItemIcon(if (conversationActive) Icons.Outlined.Stop else Icons.Outlined.Mic) },
+                label = stringResource(if (conversationActive) Res.string.desktop_live_session_stop else Res.string.desktop_live_session_start),
+                detail = if (conversationActive) null else stringResource(Res.string.desktop_live_session_tray),
                 onClick = onConversation,
             )
         }
@@ -246,11 +251,11 @@ private fun ItemIcon(icon: ImageVector) {
 }
 
 @Composable
-private fun TrayMenuItem(icon: @Composable () -> Unit, label: String, keys: String? = null, onClick: () -> Unit) {
+private fun TrayMenuItem(icon: @Composable () -> Unit, label: String, keys: String? = null, detail: String? = null, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .heightIn(min = 44.dp)
             .clip(RoundedCornerShape(11.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp),
@@ -258,7 +263,12 @@ private fun TrayMenuItem(icon: @Composable () -> Unit, label: String, keys: Stri
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Box(Modifier.size(22.dp), contentAlignment = Alignment.Center) { icon() }
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Column(Modifier.weight(1f).padding(vertical = if (detail == null) 0.dp else 6.dp)) {
+            Text(label, style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (detail != null) {
+                Text(detail, style = MaterialTheme.typography.labelSmall, color = Palette.TextSecondary)
+            }
+        }
         if (keys != null) {
             Spacer(Modifier.size(4.dp))
             Text(keys, style = MaterialTheme.typography.labelSmall, color = Palette.TextTertiary, maxLines = 1)

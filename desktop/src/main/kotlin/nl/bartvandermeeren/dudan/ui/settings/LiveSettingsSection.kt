@@ -75,6 +75,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
     val prefs by vm.prefs.collectAsState()
     val live = prefs.live
     val liveState by vm.live.state.collectAsState()
+    val session by vm.live.conversation.state.collectAsState()
     val scope = rememberCoroutineScope()
 
     var openAiKey by rememberSaveable(live.openAiApiKey) { mutableStateOf(live.openAiApiKey) }
@@ -114,7 +115,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
         }
     }
 
-    // Card 1: On/off switch and live command runner
+    // Live sessions use OpenAI transcription independently of the individual command settings.
     Section {
         Text(
             stringResource(Res.string.desktop_live_intro),
@@ -129,53 +130,64 @@ fun LiveSettingsSection(vm: MainViewModel) {
             vm.update { setLivePrefs { it.copy(enabled = on) } }
         }
 
-        GeminiControls(vm)
+        LiveSessionControls(
+            session = session,
+            prefs = live,
+            helperRunning = liveState.helperRunning,
+            keyChanged = openAiKey != live.openAiApiKey,
+            onStart = vm.live::startConversation,
+            onStop = vm.live::stopConversation,
+        )
+    }
 
-        val hotkeyLabel = LivePrefs.HOTKEY_PRESETS
-            .firstOrNull { it.first.equals(live.hotkey, ignoreCase = true) }?.second
-            ?: live.hotkey
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                stringResource(Res.string.desktop_live_activation_mode),
-                style = MaterialTheme.typography.labelMedium,
-                color = Palette.TextSecondary,
-            )
-            Segmented(
-                options = listOf(
-                    LiveActivationMode.PushToTalk to stringResource(Res.string.desktop_live_mode_ptt),
-                    LiveActivationMode.AlwaysOn to stringResource(Res.string.desktop_live_mode_always_on),
-                ),
-                selected = live.activationMode,
-                onSelect = { mode ->
-                    if (mode == LiveActivationMode.AlwaysOn && liveState.alwaysOnPaused) {
-                        vm.live.setAlwaysOnPaused(false)
-                    }
-                    vm.update { setLivePrefs { it.copy(activationMode = mode) } }
-                },
-            )
-            Text(
-                stringResource(
-                    if (live.activationMode == LiveActivationMode.AlwaysOn) Res.string.desktop_live_mode_always_on_detail
-                    else Res.string.desktop_live_mode_ptt_detail,
-                    hotkeyLabel,
-                ),
-                style = MaterialTheme.typography.bodySmall,
-                color = Palette.TextSecondary,
-            )
-        }
+    if (!session.active || session.connected) Section {
+        if (!session.active) {
+            val hotkeyLabel = LivePrefs.HOTKEY_PRESETS
+                .firstOrNull { it.first.equals(live.hotkey, ignoreCase = true) }?.second
+                ?: live.hotkey
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    stringResource(Res.string.desktop_live_activation_mode),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Palette.TextSecondary,
+                )
+                Segmented(
+                    options = listOf(
+                        LiveActivationMode.PushToTalk to stringResource(Res.string.desktop_live_mode_ptt),
+                        LiveActivationMode.AlwaysOn to stringResource(Res.string.desktop_live_mode_always_on),
+                    ),
+                    selected = live.activationMode,
+                    onSelect = { mode ->
+                        if (mode == LiveActivationMode.AlwaysOn && liveState.alwaysOnPaused) {
+                            vm.live.setAlwaysOnPaused(false)
+                        }
+                        vm.update { setLivePrefs { it.copy(activationMode = mode) } }
+                    },
+                )
+                Text(
+                    stringResource(
+                        if (live.activationMode == LiveActivationMode.AlwaysOn) Res.string.desktop_live_mode_always_on_detail
+                        else Res.string.desktop_live_mode_ptt_detail,
+                        hotkeyLabel,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.TextSecondary,
+                )
+            }
 
-        if (live.enabled || liveState.phase == LivePhase.Error || liveState.lastTelemetry != null) {
-            LiveStatusRow(
-                phase = liveState.phase,
-                helperRunning = liveState.helperRunning,
-                alwaysOnMode = live.enabled && live.activationMode == LiveActivationMode.AlwaysOn,
-                alwaysOnPaused = liveState.alwaysOnPaused,
-                onToggleAlwaysOnPause = { vm.live.toggleAlwaysOnPaused() },
-                errorDetail = liveState.statusText.takeIf { liveState.phase == LivePhase.Error },
-                telemetry = liveState.lastTelemetry?.summaryLine(),
-                usageSummary = liveState.sessionUsage.takeIf { it.turns > 0 || it.audioSeconds > 0.0 }?.compactSummary(),
-                warnUsage = liveState.sessionUsage.alertLevel != BudgetAlertLevel.Normal,
-            )
+            if (live.enabled || liveState.phase == LivePhase.Error || liveState.lastTelemetry != null) {
+                LiveStatusRow(
+                    phase = liveState.phase,
+                    helperRunning = liveState.helperRunning,
+                    alwaysOnMode = live.enabled && live.activationMode == LiveActivationMode.AlwaysOn,
+                    alwaysOnPaused = liveState.alwaysOnPaused,
+                    onToggleAlwaysOnPause = { vm.live.toggleAlwaysOnPaused() },
+                    errorDetail = liveState.statusText.takeIf { liveState.phase == LivePhase.Error },
+                    telemetry = liveState.lastTelemetry?.summaryLine(),
+                    usageSummary = liveState.sessionUsage.takeIf { it.turns > 0 || it.audioSeconds > 0.0 }?.compactSummary(),
+                    warnUsage = liveState.sessionUsage.alertLevel != BudgetAlertLevel.Normal,
+                )
+            }
         }
 
         if (live.enabled) {

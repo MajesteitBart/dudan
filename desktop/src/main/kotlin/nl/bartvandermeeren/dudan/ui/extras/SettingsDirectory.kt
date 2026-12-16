@@ -71,7 +71,7 @@ internal enum class PreferencePage(
                 stringResource(Res.string.reduce_transparency),
             ).joinToString(" ")
             Voices -> stringResource(Res.string.section_voices)
-            Live -> "dudan live chatgpt astra openai gemini decisions jev clef hotkey voice screen"
+            Live -> "dudan live chatgpt astra openai luna decisions jev clef hotkey voice screen realtime transcription microphone livesessie spraakherkenning microfoon scherm"
             else -> ""
         }
         return browseMatches(query, stringResource(title), stringResource(summary), stringResource(group), extra)

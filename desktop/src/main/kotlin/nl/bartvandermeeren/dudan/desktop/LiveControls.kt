@@ -1,6 +1,8 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.VerticalScrollbar
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -18,18 +20,24 @@ import androidx.compose.ui.window.*
 import java.util.Base64
 import java.util.Locale
 import nl.bartvandermeeren.dudan.desktop.live.*
+import nl.bartvandermeeren.dudan.desktop.res.*
+import org.jetbrains.compose.resources.stringResource
 import org.jetbrains.skia.Image as SkiaImage
 
 internal fun liveText(en: String, nl: String) = if (Locale.getDefault().language == "nl") nl else en
 
 internal fun ConversationState.Notice.message() = when (this) {
-    ConversationState.Notice.Idle -> liveText("Session ended after 5 minutes of inactivity.", "Sessie na 5 minuten zonder activiteit afgesloten.")
-    ConversationState.Notice.Funding -> liveText("Add your Gemini API key in Live settings first.", "Voeg eerst je Gemini API-sleutel toe in de Live-instellingen.")
-    ConversationState.Notice.Connection -> liveText("Session ended. Check audio, key and connection before starting again.", "Sessie afgelopen. Controleer geluid, sleutel en verbinding voordat je opnieuw begint.")
-    ConversationState.Notice.Protected -> liveText("Paused while Windows is locked.", "Gepauzeerd terwijl Windows vergrendeld is.")
-    ConversationState.Notice.Expired -> liveText("Session ended.", "Sessie afgesloten.")
-    ConversationState.Notice.ShareFirst -> liveText("Screen sharing is paused.", "Scherm delen is gepauzeerd.")
-    ConversationState.Notice.Limit -> liveText("Session limit reached. Check usage.", "Sessielimiet bereikt. Controleer je verbruik.")
+    ConversationState.Notice.Funding -> liveText("Save your OpenAI API key in Dudan Live settings.", "Sla je OpenAI API-sleutel op bij Dudan Live.")
+    ConversationState.Notice.Connection -> liveText("Check your microphone, OpenAI key and internet connection, then try again.", "Controleer je microfoon, OpenAI-sleutel en internetverbinding en probeer het opnieuw.")
+    ConversationState.Notice.Protected -> liveText("Windows blocked screen access. Unlock your PC and try again.", "Windows blokkeert schermtoegang. Ontgrendel je pc en probeer het opnieuw.")
+    ConversationState.Notice.ShareFirst -> liveText("Resume screen sharing to use a screenshot.", "Hervat scherm delen om een schermafbeelding te gebruiken.")
+    ConversationState.Notice.Routing -> liveText("Dudan couldn't process your request. Try again or check your Live settings.", "Dudan kon je verzoek niet verwerken. Probeer het opnieuw of controleer je Live-instellingen.")
+}
+
+internal fun ConversationState.sessionStatus() = when {
+    !connected -> liveText("Connecting to OpenAI…", "Verbinden met OpenAI…")
+    sharing -> liveText("Mic and screen active", "Microfoon en scherm actief")
+    else -> liveText("Mic on, screen paused", "Microfoon aan, scherm gepauzeerd")
 }
 
 @Composable
@@ -39,8 +47,8 @@ internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController) {
     if (session.active || session.notice != null) {
         Window(
             onCloseRequest = { if (session.active) live.stopConversation() else live.conversation.dismissNotice() },
-            title = "Gemini Live",
-            state = rememberWindowState(position = WindowPosition(Alignment.TopEnd), width = 460.dp, height = 200.dp),
+            title = liveText("Live session with OpenAI", "Livesessie met OpenAI"),
+            state = rememberWindowState(position = WindowPosition(Alignment.TopEnd), width = 500.dp, height = 340.dp),
             alwaysOnTop = true, focusable = false,
         ) {
             Surface(Modifier.fillMaxSize()) { ConversationBar(session, live) }
@@ -79,8 +87,8 @@ internal fun WindowPreview(frame: RecalledFrame, sharing: Boolean, conversation:
         Image(bitmap, null, Modifier.weight(1f).fillMaxWidth())
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = conversation::dismissPreview) { Text(liveText("Close", "Sluiten")) }
-            Button(onClick = { conversation.sendPreview(frame) }) {
-                Text(liveText("Ask Gemini about this image", "Vraag Gemini naar dit beeld"))
+            Button(enabled = sharing, onClick = { conversation.sendPreview(frame) }) {
+                Text(liveText("Ask Astra about this image", "Vraag Astra naar dit beeld"))
             }
         }
     }
@@ -98,21 +106,18 @@ internal fun ConversationBar(session: ConversationState, live: LiveSessionContro
     } else {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(when {
-                    !session.connected -> liveText("Connecting...", "Verbinden...")
-                    session.sharing -> liveText("Mic and screen active", "Microfoon en scherm actief")
-                    else -> liveText("Mic only (screen paused)", "Alleen microfoon (scherm gepauzeerd)")
-                }, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                Button(onClick = live::stopConversation) { Text(liveText("End session", "Sessie stoppen")) }
+                Text(session.sessionStatus(), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                Button(onClick = live::stopConversation) { Text(stringResource(Res.string.desktop_live_session_stop)) }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(enabled = session.connected, onClick = {
                     if (session.sharing) conversation.stopSharing() else conversation.share()
                 }) {
                     Text(if (session.sharing) liveText("Pause screen", "Scherm pauzeren")
-                        else liveText("Share screen", "Scherm delen"))
+                        else liveText("Resume screen", "Scherm delen hervatten"))
                 }
                 if (session.sharing) {
+                    Text(liveText("Look back", "Terugkijken"), style = MaterialTheme.typography.labelMedium)
                     for (seconds in listOf(3, 10, 30)) {
                         key(seconds) {
                             TextButton(onClick = { conversation.preview(seconds) }) { Text("-$seconds s") }
@@ -120,12 +125,47 @@ internal fun ConversationBar(session: ConversationState, live: LiveSessionContro
                     }
                 }
             }
-            Text(when {
-                session.missed -> liveText("No image for that moment.", "Geen beeld van dat moment.")
+            val hint = when {
                 session.notice != null -> session.notice.message()
-                session.sharing -> liveText("Gemini sees your active screen. Use the time buttons to look back.", "Gemini ziet je actieve scherm. Gebruik de tijdknoppen om terug te kijken.")
-                else -> liveText("Screen sharing is paused. Click Share screen to resume.", "Scherm delen is gepauzeerd. Klik op Scherm delen om te hervatten.")
-            }, style = MaterialTheme.typography.bodySmall, modifier = Modifier.verticalScroll(rememberScrollState()))
+                session.missed -> liveText("No image for that moment.", "Geen beeld van dat moment.")
+                !session.connected -> null
+                session.sharing -> liveText(
+                    "Dudan captures your active screen about once a second and sends Astra a recent image when relevant to your command.",
+                    "Dudan legt je actieve scherm ongeveer elke seconde vast en stuurt Astra een recent beeld als dat bij je opdracht past.",
+                )
+                else -> liveText("OpenAI still transcribes your microphone audio.", "OpenAI blijft je microfoongeluid omzetten in tekst.")
+            }
+            if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall)
+            if (session.transcript.isNotBlank()) {
+                SessionText(liveText("You", "Jij"), session.transcript, followSpeech = true)
+            }
+            if (session.reply.isNotBlank()) {
+                SessionText("Astra", session.reply)
+            }
+        }
+    }
+}
+
+// Keep both speakers and the controls in view. Speech follows the latest words,
+// while a long answer opens at the beginning so it can be read at the user's pace.
+@Composable
+private fun ColumnScope.SessionText(speaker: String, text: String, followSpeech: Boolean = false) {
+    val scroll = rememberScrollState()
+    Row(Modifier.fillMaxWidth().weight(1f, fill = false).padding(top = 8.dp)) {
+        Text(speaker, style = MaterialTheme.typography.labelLarge, modifier = Modifier.width(52.dp))
+        Box(Modifier.weight(1f)) {
+            Text(
+                text,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(end = 12.dp).verticalScroll(scroll, reverseScrolling = followSpeech),
+            )
+            if (scroll.maxValue > 0) {
+                VerticalScrollbar(
+                    adapter = rememberScrollbarAdapter(scroll),
+                    reverseLayout = followSpeech,
+                    modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+                )
+            }
         }
     }
 }
