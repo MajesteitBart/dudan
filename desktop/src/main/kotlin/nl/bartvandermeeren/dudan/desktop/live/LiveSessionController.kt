@@ -467,7 +467,8 @@ class LiveSessionController(
 
     private fun isHelperAbortError(t: Throwable): Boolean {
         val msg = t.message?.lowercase().orEmpty()
-        return msg.contains("aborted") || msg.contains("stale action generation") || msg.contains("cancelled")
+        return msg.contains("aborted") || msg.contains("stale action generation") || msg.contains("cancelled") ||
+            msg.contains("no longer owns input") || msg.contains("stale frame") || msg.contains("stale planning frame")
     }
 
     private suspend fun awaitUnfrozenAndRearm(
@@ -850,6 +851,9 @@ class LiveSessionController(
         var consecutiveFocusErrors = 0
         var sawAnyActionInTurn = false
         var discardRemainingInTurn = false
+        var unusedPlanningFrame: HelperFrame? = null
+        var unusedPlanningGen = 0L
+        var unusedPlanningAtMs = 0L
     }
 
     private suspend fun safeOverlay(
@@ -1225,7 +1229,9 @@ class LiveSessionController(
                     }
                     is LiveCommand.FocusWindow -> {
                         safeOverlayIfCurrent(execGen, "acting", taskTitle)
-                        val focused = helper.focusWindow(cmd.query, gen = myActionGen)
+                        val focused = helper.guardedInput(null, myActionGen) {
+                            helper.focusWindow(cmd.query, gen = myActionGen)
+                        }
                         lastCapturedMonitor = focused.monitorIndex
                         count++
                     }
@@ -1385,12 +1391,17 @@ class LiveSessionController(
         prefs: LivePrefs,
     ) {
         checkExecutionCurrent(run.execGen)
-        val frame = helper.snapshot(
+        val frameGen = run.actionGen
+        val frame = helper.guardedSnapshot(
+            gen = frameGen,
             maxWidth = 1280,
             quality = 78,
             includeWindows = true,
             monitor = run.targetMonitor,
         )
+        run.unusedPlanningFrame = frame
+        run.unusedPlanningGen = frameGen
+        run.unusedPlanningAtMs = System.currentTimeMillis()
         checkExecutionCurrent(run.execGen)
         lastCapturedMonitor = frame.monitorIndex
         run.checkedMonitors.add(frame.monitorIndex)
@@ -1558,7 +1569,10 @@ class LiveSessionController(
     ) {
         checkExecutionCurrent(run.execGen)
         safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = frame.monitorIndex)
-        val focusRes = runCatching { helper.focusWindow(cmd.query, gen = run.actionGen) }
+        val inputFrame = inputFrameFor(run, frame) ?: return replanAfterTargetChange(run, rawLine)
+        val focusRes = runCatching {
+            helper.guardedInput(inputFrame, run.actionGen) { helper.focusWindow(cmd.query, gen = run.actionGen) }
+        }
         if (focusRes.isSuccess) {
             run.consecutiveFocusErrors = 0
             val focused = focusRes.getOrThrow()
@@ -1649,6 +1663,11 @@ class LiveSessionController(
             else -> Unit
         }
         try {
+            val inputFrame = if (isNativeInput(cmd)) {
+                inputFrameFor(run, frame) ?: return replanAfterTargetChange(run, rawLine)
+            } else {
+                null
+            }
             executeSingleCommand(
                 cmd = cmd,
                 frame = frame,
@@ -1657,6 +1676,7 @@ class LiveSessionController(
                 taskTitle = run.taskTitle,
                 execGen = run.execGen,
                 actionGen = run.actionGen,
+                inputFrame = inputFrame,
             )
             run.commandsRun++
             run.history.add(rawLine)
@@ -1667,6 +1687,42 @@ class LiveSessionController(
             }
             throw t
         }
+    }
+
+    /**
+     * The planning frame grants one input. A later input in the same planner turn, or one after a
+     * rearm or a slow plan, takes a fresh local frame and runs only while it still shows the
+     * planned window and monitor. Null means the target may have changed, so replan.
+     */
+    private suspend fun inputFrameFor(run: PlannerRunState, planned: HelperFrame): HelperFrame? {
+        val unused = run.unusedPlanningFrame
+        run.unusedPlanningFrame = null
+        if (unused === planned && run.unusedPlanningGen == run.actionGen &&
+            System.currentTimeMillis() - run.unusedPlanningAtMs < PLANNING_FRAME_REUSE_MS
+        ) {
+            return planned
+        }
+        val fresh = helper.guardedSnapshot(gen = run.actionGen, monitor = planned.monitorIndex)
+        checkExecutionCurrent(run.execGen)
+        return fresh.takeIf { it.sameTargetAs(planned) }
+    }
+
+    private fun replanAfterTargetChange(run: PlannerRunState, rawLine: String) {
+        run.sawAnyActionInTurn = true
+        run.discardRemainingInTurn = true
+        run.history.add("skipped '$rawLine': the window changed after planning; re-checking the screen")
+    }
+
+    private fun isNativeInput(cmd: LiveCommand): Boolean = when (cmd) {
+        is LiveCommand.Click,
+        is LiveCommand.Move,
+        is LiveCommand.Drag,
+        is LiveCommand.Scroll,
+        is LiveCommand.TypeText,
+        is LiveCommand.Press,
+        is LiveCommand.FocusWindow,
+        -> true
+        else -> false
     }
 
     private suspend fun finishTier3Overlay(run: PlannerRunState, prefs: LivePrefs) {
@@ -1722,6 +1778,7 @@ class LiveSessionController(
         taskTitle: String,
         execGen: Long,
         actionGen: Long,
+        inputFrame: HelperFrame? = frame,
     ) {
         var effectiveGen = actionGen
         checkExecutionCurrent(execGen)
@@ -1747,9 +1804,38 @@ class LiveSessionController(
             awaitUnfrozenAndRearm(execGen, taskTitle, frame?.monitorIndex, needActing = true)?.let { effectiveGen = it }
         }
 
+        // The frame grants input to the generation it was captured for. After a rearm or a
+        // countdown, take a fresh frame and act only while the planned window is still there.
+        var guardFrame = inputFrame
+        val planned = inputFrame
+        if (isNativeInput(cmd) && planned != null && (effectiveGen != actionGen || needsConfirm)) {
+            val fresh = helper.guardedSnapshot(gen = effectiveGen, monitor = planned.monitorIndex)
+            checkExecutionCurrent(execGen)
+            check(fresh.sameTargetAs(planned)) { "The window changed. Action skipped." }
+            guardFrame = fresh
+        }
+
         checkExecutionCurrent(execGen)
         _state.update { it.copy(phase = LivePhase.Acting, statusText = taskTitle) }
 
+        if (isNativeInput(cmd)) {
+            helper.guardedInput(guardFrame, effectiveGen) {
+                checkExecutionCurrent(execGen)
+                dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen)
+            }
+        } else {
+            dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen)
+        }
+    }
+
+    private suspend fun dispatchCommand(
+        cmd: LiveCommand,
+        frame: HelperFrame?,
+        speed: CursorSpeed,
+        taskTitle: String,
+        effectiveGen: Long,
+    ) {
+        fun mapPoint(x: Int, y: Int): Pair<Int, Int> = frame?.toScreenPoint(x, y) ?: (x to y)
         when (cmd) {
             is LiveCommand.Click -> {
                 val (sx, sy) = mapPoint(cmd.x, cmd.y)
@@ -1869,6 +1955,9 @@ class LiveSessionController(
 
     companion object {
         private const val MAX_ITERATIONS = 8
+
+        // Native tickets expire after 15 s. Refresh well before that instead of failing the input.
+        private const val PLANNING_FRAME_REUSE_MS = 10_000L
 
         /**
          * Calculates a comfortable on-screen reading-time delay (~185 WPM plus reaction buffer,

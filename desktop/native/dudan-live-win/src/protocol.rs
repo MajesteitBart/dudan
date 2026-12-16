@@ -6,6 +6,7 @@ pub struct Envelope {
     pub id: Option<u64>,
     #[serde(default)]
     pub gen: Option<u64>,
+    pub source_frame: Option<u64>,
     #[serde(flatten)]
     pub cmd: Command,
 }
@@ -22,6 +23,7 @@ pub struct RectDto {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
     Ping,
+    DesktopUnlocked,
     Configure {
         #[serde(default)]
         hotkey: Option<String>,
@@ -81,20 +83,6 @@ pub enum Command {
         count: Option<u32>,
         #[serde(default)]
         speed: Option<String>,
-    },
-    MouseDown {
-        x: i32,
-        y: i32,
-        #[serde(default)]
-        button: Option<String>,
-        #[serde(default)]
-        speed: Option<String>,
-    },
-    MouseUp {
-        x: i32,
-        y: i32,
-        #[serde(default)]
-        button: Option<String>,
     },
     Drag {
         x1: i32,
@@ -172,7 +160,7 @@ fn default_ring_seconds() -> u64 {
     300
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct MonitorInfo {
     pub index: usize,
     pub primary: bool,
@@ -188,6 +176,9 @@ pub struct MonitorInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WindowInfo {
+    #[allow(dead_code)]
+    #[serde(skip)]
+    pub pid: u32,
     pub hwnd: u64,
     pub title: String,
     pub process: String,
@@ -202,6 +193,7 @@ pub struct WindowInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FramePayload {
+    pub foreground_hwnd: u64,
     pub frame_id: u64,
     pub ts_ms: u64,
     pub monitor_index: usize,
@@ -265,5 +257,30 @@ impl Response {
             error: Some(msg.into()),
             data: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn window_info_serializes_title_and_process_without_pid() {
+        let window = WindowInfo {
+            hwnd: 1,
+            pid: 2,
+            title: "Zen Browser".into(),
+            process: "zen.exe".into(),
+            x: 0,
+            y: 0,
+            width: 300,
+            height: 200,
+            monitor_index: 0,
+            focused: true,
+            minimized: false,
+        };
+        let wire = serde_json::to_value(window).unwrap();
+        assert_eq!(wire["title"], "Zen Browser");
+        assert_eq!(wire["process"], "zen.exe");
+        assert!(wire.get("pid").is_none());
     }
 }

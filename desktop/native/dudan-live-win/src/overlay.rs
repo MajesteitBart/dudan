@@ -1365,13 +1365,7 @@ impl OverlayRunner {
         let acting = self.guard.acting.load(Ordering::Acquire);
         if acting {
             let (cur_x, cur_y) = cursor_pos();
-            let ex = self.guard.expected_x.load(Ordering::Acquire);
-            let ey = self.guard.expected_y.load(Ordering::Acquire);
-            let (tx, ty) = if (cur_x - ex).abs() <= 40 && (cur_y - ey).abs() <= 40 {
-                (cur_x as f32, cur_y as f32)
-            } else {
-                (ex as f32, ey as f32)
-            };
+            let (tx, ty) = (cur_x as f32, cur_y as f32);
             self.last_agent_pos = Some(match self.last_agent_pos {
                 Some((px, py)) if self.badge_alpha > 0.05 => {
                     (px + (tx - px) * 0.65, py + (ty - py) * 0.65)

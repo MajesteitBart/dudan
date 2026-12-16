@@ -5,12 +5,22 @@ import java.io.BufferedWriter
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.lang.ref.WeakReference
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import nl.bartvandermeeren.dudan.desktop.LiveTestLauncher
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Transient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
@@ -85,6 +95,7 @@ data class HelperFrame(
     @SerialName("jpeg_b64") val jpegB64: String = "",
     val windows: List<HelperWindow>? = null,
     val monitors: List<HelperMonitor>? = null,
+    @Transient val foregroundHwnd: Long = 0,
 ) {
     /**
      * Translates screenshot-space (x, y) into physical virtual-desktop coordinates using
@@ -160,6 +171,8 @@ sealed interface HelperEvent {
     data class Disconnected(val exitCode: Int?) : HelperEvent
 }
 
+class HelperCaptureBlockedException : IllegalStateException("Screen capture blocked")
+
 interface LiveHelper {
     val events: SharedFlow<HelperEvent>
     val isRunning: Boolean
@@ -176,6 +189,20 @@ interface LiveHelper {
         includeWindows: Boolean = true,
         monitor: Int? = null,
     ): HelperFrame
+    suspend fun isDesktopUnlocked(): Boolean = true
+
+    /** One planning frame per native command. Read-only snapshots never grant input. */
+    suspend fun guardedSnapshot(
+        gen: Long,
+        maxWidth: Int = 1280,
+        quality: Int = 78,
+        includeWindows: Boolean = false,
+        monitor: Int? = null,
+    ): HelperFrame = snapshot(maxWidth, quality, includeWindows, monitor)
+
+    /** Null requests a new local frame for a shortcut without a planner image. */
+    suspend fun <T> guardedInput(frame: HelperFrame?, gen: Long, block: suspend () -> T): T = block()
+
     suspend fun ringList(limit: Int = 30): List<HelperRingMeta>
     suspend fun ringGet(frameId: Long): HelperFrame
     suspend fun cursorInfo(): HelperCursorInfo
@@ -207,6 +234,50 @@ interface LiveHelper {
     fun close()
 }
 
+/** Coroutine-local, single-use capability. Sibling commands cannot borrow a newer frame. */
+internal class InputPermit(
+    private val session: Any,
+    private val generation: Long,
+    private val frame: HelperFrame,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<InputPermit>
+    private val consumed = AtomicBoolean()
+
+    fun claim(owner: Any?, gen: Long?): Long {
+        check(session === owner && generation == gen && frame.frameId > 0) {
+            "Input does not belong to this session or instruction"
+        }
+        check(consumed.compareAndSet(false, true)) { "Input frame already used" }
+        return frame.frameId
+    }
+}
+
+internal fun Json.decodeNativeFrame(
+    data: JsonElement,
+    history: Boolean = false,
+    nowMs: Long = java.time.Instant.now().toEpochMilli(),
+): HelperFrame {
+    val hwnd = data.jsonObject["foreground_hwnd"]?.jsonPrimitive?.longOrNull ?: 0L
+    val frame = decodeFromJsonElement<HelperFrame>(data)
+    if (frame.backend !in setOf("dxgi", "gdi", "foreground") || frame.jpegB64.isEmpty() ||
+        frame.hash.isBlank() || frame.frameId <= 0 || frame.tsMs <= 0L ||
+        (!history && nowMs - frame.tsMs !in -50L..15_000L)
+    ) throw HelperCaptureBlockedException()
+    return frame.copy(foregroundHwnd = hwnd)
+}
+
+/**
+ * True when a newer guarded frame still shows the window and monitor the plan was made from.
+ * Only then may a later input in the same instruction reuse the plan's coordinates. A different
+ * window, title, process, monitor or scale means the target may have changed, so replan.
+ */
+fun HelperFrame.sameTargetAs(planned: HelperFrame): Boolean =
+    foregroundHwnd != 0L && foregroundHwnd == planned.foregroundHwnd &&
+        activeWindow == planned.activeWindow && activeProcess == planned.activeProcess &&
+        monitorIndex == planned.monitorIndex && originX == planned.originX && originY == planned.originY &&
+        screenWidth == planned.screenWidth && screenHeight == planned.screenHeight &&
+        imageWidth == planned.imageWidth && imageHeight == planned.imageHeight
+
 /**
  * Process supervisor and JSONL RPC client for Dudan's native Windows helper (`dudan-live-helper.exe`).
  * Because the helper exits automatically on stdin EOF, closing or crashing Dudan never leaves orphans.
@@ -218,6 +289,10 @@ class NativeHelperClient(
     private val seq = AtomicLong(1)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonObject>>()
     private val writeLock = Any()
+    private val startLock = Mutex()
+    @Volatile private var session: Any? = null
+    private val lifecycle = AtomicLong()
+    @Volatile private var planningFrame: WeakReference<HelperFrame>? = null
 
     private val _events = MutableSharedFlow<HelperEvent>(
         replay = 0,
@@ -231,10 +306,13 @@ class NativeHelperClient(
     @Volatile private var readerThread: Thread? = null
 
     override val isRunning: Boolean
-        get() = process?.isAlive == true
+        get() = session != null && process?.isAlive == true
 
-    override suspend fun start(): Boolean = withContext(Dispatchers.IO) {
+    override suspend fun start(): Boolean = startLock.withLock { startProcess() }
+
+    private suspend fun startProcess(): Boolean = withContext(Dispatchers.IO) {
         if (isRunning) return@withContext true
+        val cycle = lifecycle.get()
         val exe = exeResolver() ?: return@withContext false
         if (!exe.isFile) return@withContext false
 
@@ -243,8 +321,16 @@ class NativeHelperClient(
             .start()
         val w = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
         val r = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
-        process = proc
-        writer = w
+        synchronized(writeLock) {
+            if (lifecycle.get() != cycle) {
+                proc.outputStream.close()
+                return@withContext false
+            }
+            session = null
+            planningFrame = null
+            process = proc
+            writer = w
+        }
 
         val ready = CompletableDeferred<Boolean>()
         readerThread = Thread({
@@ -254,6 +340,7 @@ class NativeHelperClient(
                     val trimmed = line.trim()
                     if (trimmed.isEmpty()) continue
                     val obj = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull() ?: continue
+                    if (process !== proc) break
                     val eventName = obj["event"]?.jsonPrimitive?.contentOrNull
                     if (eventName != null) {
                         handleEvent(eventName, obj, ready)
@@ -267,8 +354,14 @@ class NativeHelperClient(
             } finally {
                 ready.complete(false)
                 val code = runCatching { proc.exitValue() }.getOrNull()
-                failAllPending("Helper process exited ($code)")
-                _events.tryEmit(HelperEvent.Disconnected(code))
+                synchronized(writeLock) {
+                    if (process === proc) {
+                        session = null
+                        planningFrame = null
+                        failAllPending("Helper process exited ($code)")
+                        _events.tryEmit(HelperEvent.Disconnected(code))
+                    }
+                }
             }
         }, "dudan-live-helper-io").apply {
             isDaemon = true
@@ -276,14 +369,21 @@ class NativeHelperClient(
         }
 
         val ok = runCatching { withTimeout(4_000L) { ready.await() } }.getOrDefault(false)
-        if (!ok) close()
-        ok
+        if (!ok && process === proc) close()
+        synchronized(writeLock) {
+            if (ok && process === proc && proc.isAlive) session = Any()
+            isRunning
+        }
     }
 
     private fun handleEvent(name: String, obj: JsonObject, ready: CompletableDeferred<Boolean>) {
         val ts = obj["ts_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis()
         when (name) {
             "ready" -> {
+                if (obj["guard_version"]?.jsonPrimitive?.longOrNull != 1L) {
+                    ready.complete(false)
+                    return
+                }
                 val monitors = obj["monitors"]?.let {
                     runCatching { json.decodeFromJsonElement<List<HelperMonitor>>(it) }.getOrDefault(emptyList())
                 }.orEmpty()
@@ -304,7 +404,7 @@ class NativeHelperClient(
             "overlay_stop_click" -> _events.tryEmit(HelperEvent.OverlayStopClick(ts))
             "frame_changed" -> {
                 val frameEl = obj["frame"] ?: return
-                runCatching { json.decodeFromJsonElement<HelperFrame>(frameEl) }.getOrNull()?.let { frame ->
+                runCatching { json.decodeNativeFrame(frameEl) }.getOrNull()?.let { frame ->
                     _events.tryEmit(HelperEvent.FrameChanged(frame))
                 }
             }
@@ -319,34 +419,43 @@ class NativeHelperClient(
     }
 
     private suspend fun call(payload: JsonObject, timeoutMs: Long = 10_000L): JsonElement {
-        check(isRunning) { "dudan-live-helper.exe is not running" }
+        val owner = checkNotNull(session) { "Guarded helper unavailable" }
+        val context = currentCoroutineContext()
+        val source = when (payload["cmd"]?.jsonPrimitive?.contentOrNull) {
+            "click", "move", "drag", "scroll", "type_text", "press", "focus_window" ->
+                checkNotNull(context[InputPermit]) { "Input requires a guarded frame" }
+                    .claim(owner, payload["gen"]?.jsonPrimitive?.longOrNull)
+            else -> null
+        }
         val id = seq.getAndIncrement()
         val deferred = CompletableDeferred<JsonObject>()
         pending[id] = deferred
 
         val full = buildJsonObject {
             put("id", id)
+            if (source != null) put("source_frame", source)
             payload.forEach { (k, v) -> put(k, v) }
         }
 
-        withContext(Dispatchers.IO) {
-            synchronized(writeLock) {
-                val w = writer ?: error("Helper writer closed")
-                w.write(full.toString())
-                w.newLine()
-                w.flush()
-            }
-        }
-
         val resp = try {
+            withContext(Dispatchers.IO) {
+                synchronized(writeLock) {
+                    context.ensureActive()
+                    check(owner === session) { "Helper session changed" }
+                    val w = writer ?: error("Helper writer closed")
+                    w.write(full.toString())
+                    w.newLine()
+                    w.flush()
+                }
+            }
             withTimeout(timeoutMs) { deferred.await() }
-        } catch (t: Throwable) {
+        } finally {
             pending.remove(id)
-            throw t
         }
         val ok = resp["ok"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
         if (!ok) {
             val err = resp["error"]?.jsonPrimitive?.contentOrNull ?: "Unknown helper error"
+            if (err == "capture_blocked") throw HelperCaptureBlockedException()
             error(err)
         }
         return resp["data"] ?: buildJsonObject {}
@@ -399,20 +508,63 @@ class NativeHelperClient(
         runCatching { call(buildJsonObject { put("cmd", "stop_stream") }, timeoutMs = 2_000L) }
     }
 
+    override suspend fun isDesktopUnlocked(): Boolean = runCatching {
+        call(buildJsonObject { put("cmd", "desktop_unlocked") }, timeoutMs = 1_000L)
+            .jsonObject["unlocked"]?.jsonPrimitive?.contentOrNull == "true"
+    }.getOrDefault(false)
+
+    override suspend fun <T> guardedInput(frame: HelperFrame?, gen: Long, block: suspend () -> T): T {
+        val owner = checkNotNull(session)
+        val source = frame ?: guardedSnapshot(gen)
+        synchronized(writeLock) {
+            check(session === owner && planningFrame?.get() === source) { "Stale planning frame" }
+            planningFrame = null
+        }
+        return try {
+            withContext(InputPermit(owner, gen, source)) { block() }
+        } catch (failure: Throwable) {
+            withContext(NonCancellable) { if (owner === session) cancel(gen) }
+            throw failure
+        }
+    }
+
+    override suspend fun guardedSnapshot(
+        gen: Long,
+        maxWidth: Int,
+        quality: Int,
+        includeWindows: Boolean,
+        monitor: Int?,
+    ): HelperFrame = capture(gen, maxWidth, quality, includeWindows, monitor)
+
     override suspend fun snapshot(
         maxWidth: Int,
         quality: Int,
         includeWindows: Boolean,
         monitor: Int?,
+    ): HelperFrame = capture(null, maxWidth, quality, includeWindows, monitor)
+
+    private suspend fun capture(
+        gen: Long?,
+        maxWidth: Int,
+        quality: Int,
+        includeWindows: Boolean,
+        monitor: Int?,
     ): HelperFrame {
+        val owner = checkNotNull(session)
         val data = call(buildJsonObject {
             put("cmd", "snapshot")
+            if (gen != null) put("gen", gen)
             if (monitor != null) put("monitor", monitor)
             put("max_width", maxWidth)
             put("quality", quality)
             put("include_windows", includeWindows)
         })
-        return json.decodeFromJsonElement(data)
+        val frame = json.decodeNativeFrame(data)
+        synchronized(writeLock) {
+            check(owner === session) { "Helper session changed" }
+            if (gen != null) planningFrame = WeakReference(frame)
+        }
+        return frame
     }
 
     override suspend fun ringList(limit: Int): List<HelperRingMeta> {
@@ -429,7 +581,7 @@ class NativeHelperClient(
             put("cmd", "ring_get")
             put("frame_id", frameId)
         })
-        return json.decodeFromJsonElement(data)
+        return json.decodeNativeFrame(data, history = true)
     }
 
     override suspend fun cursorInfo(): HelperCursorInfo {
@@ -574,9 +726,12 @@ class NativeHelperClient(
     }
 
     override fun close() {
-        val p = process
-        process = null
-        synchronized(writeLock) {
+        val p = synchronized(writeLock) {
+            lifecycle.incrementAndGet()
+            val previous = process
+            process = null
+            session = null
+            planningFrame = null
             runCatching {
                 writer?.write("""{"cmd":"shutdown"}""")
                 writer?.newLine()
@@ -584,6 +739,8 @@ class NativeHelperClient(
             }
             runCatching { writer?.close() }
             writer = null
+            failAllPending("Helper closed")
+            previous
         }
         if (p != null) {
             runCatching {
@@ -592,7 +749,6 @@ class NativeHelperClient(
                 }
             }
         }
-        failAllPending("Helper closed")
     }
 
     companion object {
