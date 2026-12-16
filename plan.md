@@ -136,7 +136,7 @@ Keep recent screen history bounded and local. Keep a compact working summary of 
 
 ## What to test first
 
-The experimental Windows 0.2.3 build replaced Gemini Live with OpenAI Realtime transcription, Luna Decisions and Astra 6.3 Low with priority service requested. It shows partial words immediately but routes completed phrases after roughly 600 ms of silence. Its conversation path samples the screen about once a second. Individual operator steps can request fresher frames. These are starting conditions for comparison, not requirements for the next design.
+The [archived Windows 0.2.3 experiment](https://github.com/MajesteitBart/dudan/tree/archive/dudan-live-0.2.3) replaced Gemini Live with OpenAI Realtime transcription, Luna Decisions and Astra 6.3 Low with priority service requested. It shows partial words immediately but routes completed phrases after roughly 600 ms of silence. Its conversation path samples the screen about once a second. Individual operator steps can request fresher frames. These are starting conditions for comparison, not requirements for the next design.
 
 1. **Separate microphone quality from waiting.** Replay the same English, Dutch and mixed-language requests. Compare the built-in mic, an external mic and a fixed recording. Then feed the same timestamped transcript directly to the decision layer. Measure missed words, clipping, false starts, phrase completion, routing, planning, first correct action and visible result separately. The silence threshold alone exceeds the 500 ms completion target for a command that waits for it.
 2. **Try the first safe step before the final transcript.** Compare acting on a stable clause with waiting for the full sentence. Include negations, changes of mind, dictation and background conversation. A partial instruction must never authorize a consequential action.
@@ -148,6 +148,8 @@ The experimental Windows 0.2.3 build replaced Gemini Live with OpenAI Realtime t
 Start with a disposable desktop and synthetic tasks. Record the build, microphone, machine, display scaling, network, model and service tier for each run. Keep simulated results separate from live tests. The laptop experience alone cannot tell us whether the microphone, speech processing, screen sampling or planning caused the delay.
 
 ## Priorities
+
+Track the eight [implementation epics and the morning workflow](https://github.com/MajesteitBart/dudan/issues/57) on GitHub.
 
 | Priority | Objective | What success feels like |
 |---|---|---|
