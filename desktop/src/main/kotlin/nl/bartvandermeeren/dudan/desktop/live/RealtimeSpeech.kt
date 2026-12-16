@@ -1,13 +1,21 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import java.net.InetAddress
+import java.net.Socket
 import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -18,13 +26,61 @@ import okio.ByteString
 interface RealtimeSpeech : AutoCloseable {
     fun start()
     fun discardPending() {}
+
+    /** Immediately commits any buffered speech without waiting for trailing silence (e.g. PTT key release). */
+    fun commitNow() {}
+
+    /** Optionally updates session prompt/keywords mid-session (no-op if unsupported by endpoint). */
+    fun updateContext(prompt: String = "", keywords: List<String> = emptyList()) {}
 }
 
 sealed interface SpeechEvent {
     data object Ready : SpeechEvent
-    data class Partial(val text: String) : SpeechEvent
-    data class Final(val text: String) : SpeechEvent
+
+    data class Partial(
+        val text: String,
+        /** Stable server `item_id` matching later [Final.itemId] (`""` only on buffer-clear reset). */
+        val itemId: String = "",
+        /** Word-boundary-settled prefix of [text]; never splits an in-flight word. */
+        val stableText: String = "",
+        /** Completed early clause prefix when a clean EN/NL boundary or settling pause is reached. */
+        val stableClause: String = "",
+        /** Monotonic per-item partial revision (`1, 2, ...`; `0` on reset). */
+        val revision: Int = 0,
+        /** Monotonic session-wide turn sequence matching earlier [Partial] and later [Final] events. */
+        val turnSeq: Long = 0L,
+        /** True once brief trailing silence (~120 ms) confirms the phrase paused before commit. */
+        val isSettling: Boolean = false,
+        /** Local timing measurements for telemetry and synthetic/loopback benchmarking. */
+        val timing: SpeechTiming = SpeechTiming.EMPTY,
+    ) : SpeechEvent
+
+    data class Final(
+        val text: String,
+        /** Stable server `item_id` matching earlier [Partial.itemId] for exact dedup. */
+        val itemId: String = "",
+        /** Monotonic session-wide turn sequence matching earlier [Partial.turnSeq]. */
+        val turnSeq: Long = 0L,
+        /** Local timing measurements for telemetry and synthetic/loopback benchmarking. */
+        val timing: SpeechTiming = SpeechTiming.EMPTY,
+    ) : SpeechEvent
+
     data class Error(val message: String) : SpeechEvent
+}
+
+/** Ensures TCP_NODELAY so small WebSocket frames (`commit`, 20 ms `append`) never hit Nagle / Delayed-ACK stalls. */
+private object NoDelaySocketFactory : SocketFactory() {
+    private val delegate = getDefault()
+
+    private fun Socket.configure(): Socket = apply { tcpNoDelay = true }
+
+    override fun createSocket(): Socket = delegate.createSocket().configure()
+    override fun createSocket(host: String, port: Int): Socket = delegate.createSocket(host, port).configure()
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+        delegate.createSocket(host, port, localHost, localPort).configure()
+    override fun createSocket(host: InetAddress, port: Int): Socket = delegate.createSocket(host, port).configure()
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+        delegate.createSocket(address, port, localAddress, localPort).configure()
 }
 
 /** Single-use transcription socket. Closing discards even unsent audio and unfinished turns. */
@@ -34,21 +90,33 @@ class OpenAiRealtimeSpeech internal constructor(
     private val factory: WebSocket.Factory,
     private val sound: () -> RealtimeMicrophone,
     private val now: () -> Long,
+    private val config: RealtimeSpeechConfig = RealtimeSpeechConfig(),
 ) : RealtimeSpeech {
     constructor(apiKey: String, onEvent: (SpeechEvent) -> Unit) : this(
-        apiKey, onEvent, sockets, { RealtimeJavaSound() }, { System.nanoTime() / 1_000_000 },
+        apiKey, onEvent, RealtimeSpeechConfig(),
+    )
+
+    constructor(
+        apiKey: String,
+        onEvent: (SpeechEvent) -> Unit,
+        config: RealtimeSpeechConfig,
+    ) : this(
+        apiKey = apiKey,
+        onEvent = onEvent,
+        factory = sockets,
+        sound = { RealtimeJavaSound(bufferFrames = config.audioBufferFrames) },
+        now = { System.nanoTime() / 1_000_000 },
+        config = config,
     )
 
     private companion object {
         const val ENDPOINT = "wss://api.openai.com/v1/realtime?intent=transcription"
         const val MODEL = "gpt-live-transcribe"
         const val FAILURE = "Transcription stopped. Check your OpenAI key, connection and microphone."
-        const val UPDATE = """{"type":"session.update","session":{"type":"transcription","audio":{"input":{
-            "format":{"type":"audio/pcm","rate":$REALTIME_RATE},
-            "transcription":{"model":"$MODEL","languages":["en","nl"]},"turn_detection":null
-        }}}}"""
         val sockets by lazy {
             OkHttpClient.Builder()
+                .socketFactory(NoDelaySocketFactory)
+                .connectTimeout(5, TimeUnit.SECONDS)
                 .followRedirects(false)
                 .retryOnConnectionFailure(false)
                 .pingInterval(10, TimeUnit.SECONDS)
@@ -66,20 +134,41 @@ class OpenAiRealtimeSpeech internal constructor(
     private var lastActivity = 0L
     private val transcripts = RealtimeTranscripts()
     private var generation = 0L
+    private var retriedBaseSession = false
+    private var optionalConfigAccepted = true
+    private var currentPrompt: String = config.prompt.trim().take(2_000)
+    private var currentKeywords: List<String> = config.keywords.map { it.trim().take(64) }.filter { it.isNotEmpty() }.distinct().take(32)
+
     private val detector = RealtimeVoiceDetector(
         append = { pcm ->
             val audio = Base64.getEncoder().encodeToString(pcm)
             send("""{"type":"input_audio_buffer.append","audio":"$audio"}""")
         },
-        commit = {
-            transcripts.committedLocally(now())
+        commit = { timing ->
+            transcripts.committedLocally(now(), timing)
             send("""{"type":"input_audio_buffer.commit"}""")
         },
-        clear = {
+        clear = { notifyReset ->
             send("""{"type":"input_audio_buffer.clear"}""")
+            val hadPartial = transcripts.hasActivePartial()
             transcripts.clearUncommitted()
-            onEvent(SpeechEvent.Partial(""))
+            if (notifyReset || hadPartial) {
+                onEvent(SpeechEvent.Partial(""))
+            }
         },
+        onSettling = { timing ->
+            val event = transcripts.onSettling(now(), timing)
+            if (event != null) {
+                val batch = generation
+                if (!closed && batch == generation) onEvent(event)
+            }
+        },
+        onLevel = config.onAudioLevel,
+        endpointHint = transcripts::activeEndpointHint,
+        hasPartialText = transcripts::hasActivePartial,
+        config = config.endpointing,
+        coalescePreRoll = config.coalescePreRoll,
+        now = now,
     )
 
     override fun start() = guarded {
@@ -91,9 +180,32 @@ class OpenAiRealtimeSpeech internal constructor(
         watchdog.scheduleWithFixedDelay(::checkTimeout, 1, 1, TimeUnit.SECONDS)
     }
 
-    override fun discardPending() = synchronized(lock) {
-        generation++
-        transcripts.discardPending(detector.speaking)
+    override fun discardPending() {
+        synchronized(lock) {
+            if (closed) return
+            generation++
+            val hadUncommitted = detector.hasUncommittedAudio
+            if (hadUncommitted && socket != null && microphone != null) {
+                runCatching { send("""{"type":"input_audio_buffer.clear"}""") }
+            }
+            detector.resetForDiscard()
+            transcripts.discardPending(clearedUncommitted = hadUncommitted)
+        }
+    }
+
+    override fun commitNow() = guarded {
+        if (microphone == null) return@guarded
+        detector.commitNow()
+    }
+
+    override fun updateContext(prompt: String, keywords: List<String>) = guarded {
+        if (socket == null || microphone == null || !optionalConfigAccepted) return@guarded
+        val cleanPrompt = prompt.trim().take(2_000)
+        val cleanKeywords = keywords.map { it.trim().take(64) }.filter { it.isNotEmpty() }.distinct().take(32)
+        if (cleanPrompt == currentPrompt && cleanKeywords == currentKeywords) return@guarded
+        currentPrompt = cleanPrompt
+        currentKeywords = cleanKeywords
+        send(buildSessionUpdate(includeOptional = true))
     }
 
     internal fun checkTimeout() = guarded(::checkDeadlines)
@@ -106,17 +218,68 @@ class OpenAiRealtimeSpeech internal constructor(
 
     private fun send(payload: String) {
         val ws = checkNotNull(socket)
-        // All outgoing JSON is ASCII. Abort instead of delivering a backlog of old commands.
+        // Outgoing JSON is compact UTF-8/ASCII. Abort instead of delivering a backlog of old commands.
         check(ws.queueSize() + payload.length <= 64 * 1024 && ws.send(payload))
     }
 
-    private fun startCapture(session: JsonObject) {
-        check(microphone == null && session.requiredText("type") == "transcription")
+    private fun buildSessionUpdate(includeOptional: Boolean): String = buildJsonObject {
+        put("type", "session.update")
+        put("session", buildJsonObject {
+            put("type", "transcription")
+            put("audio", buildJsonObject {
+                put("input", buildJsonObject {
+                    put("format", buildJsonObject {
+                        put("type", "audio/pcm")
+                        put("rate", REALTIME_RATE)
+                    })
+                    put("transcription", buildJsonObject {
+                        put("model", MODEL)
+                        put("languages", buildJsonArray {
+                            for (lang in config.languages) add(JsonPrimitive(lang))
+                        })
+                        if (includeOptional) {
+                            put("delay", config.delay.wireValue)
+                            if (currentPrompt.isNotEmpty()) put("prompt", currentPrompt)
+                            if (currentKeywords.isNotEmpty()) {
+                                put("keywords", buildJsonArray {
+                                    for (kw in currentKeywords) add(JsonPrimitive(kw))
+                                })
+                            }
+                        }
+                    })
+                    if (includeOptional && config.noiseReduction != null) {
+                        put("noise_reduction", buildJsonObject {
+                            put("type", config.noiseReduction.wireValue)
+                        })
+                    }
+                    put("turn_detection", JsonNull)
+                })
+            })
+        })
+    }.toString()
+
+    private fun isSetupParameterError(message: JsonObject): Boolean {
+        val err = message["error"] as? JsonObject ?: return false
+        val code = err["code"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+        val param = err["param"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+        val msg = err["message"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+        return code in setOf("unknown_parameter", "invalid_value", "unsupported_parameter") ||
+            param.contains("delay") || param.contains("keywords") || param.contains("noise_reduction") || param.contains("prompt") ||
+            msg.contains("unknown parameter")
+    }
+
+    private fun verifySession(session: JsonObject) {
+        check(session.requiredText("type") == "transcription")
         val input = session.getValue("audio").jsonObject.getValue("input").jsonObject
         val format = input.getValue("format").jsonObject
         check(format.requiredText("type") == "audio/pcm" && format["rate"] == JsonPrimitive(REALTIME_RATE))
         check(input.getValue("transcription").jsonObject.requiredText("model") == MODEL)
         check((input["turn_detection"] ?: JsonNull) == JsonNull)
+    }
+
+    private fun startCapture(session: JsonObject) {
+        check(microphone == null)
+        verifySession(session)
         val device = sound()
         microphone = device
         lastActivity = now()
@@ -132,24 +295,44 @@ class OpenAiRealtimeSpeech internal constructor(
     }
 
     private inner class Listener : WebSocketListener() {
-        override fun onOpen(webSocket: WebSocket, response: Response) = guarded { send(UPDATE) }
+        override fun onOpen(webSocket: WebSocket, response: Response) = guarded {
+            send(buildSessionUpdate(includeOptional = true))
+        }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             guarded {
                 val events: List<SpeechEvent>
                 require(text.length <= 128 * 1024)
                 val message = Json.parseToJsonElement(text).jsonObject
-                require("error" !in message)
+                if ("error" in message) {
+                    if (microphone == null && !retriedBaseSession && isSetupParameterError(message)) {
+                        retriedBaseSession = true
+                        optionalConfigAccepted = false
+                        send(buildSessionUpdate(includeOptional = false))
+                        return@guarded
+                    }
+                    error("Realtime error")
+                }
                 when (message.requiredText("type")) {
                     "session.created" -> { check(microphone == null); return@guarded }
                     "session.updated" -> {
-                        startCapture(message.getValue("session").jsonObject)
-                        events = listOf(SpeechEvent.Ready)
+                        if (microphone == null) {
+                            startCapture(message.getValue("session").jsonObject)
+                            events = listOf(SpeechEvent.Ready)
+                        } else {
+                            verifySession(message.getValue("session").jsonObject)
+                            events = emptyList()
+                        }
                     }
                     else -> {
                         check(microphone != null)
                         checkDeadlines()
-                        events = transcripts.receive(message, detector.speaking)
+                        events = transcripts.receive(
+                            event = message,
+                            speaking = detector.speaking,
+                            now = now(),
+                            currentAudioTiming = detector.currentTiming(),
+                        )
                     }
                 }
                 // Serialize delivery with discardPending. The UI callback only posts an
@@ -158,6 +341,9 @@ class OpenAiRealtimeSpeech internal constructor(
                 for (event in events) {
                     if (closed || batch != generation) break
                     onEvent(event)
+                }
+                if (!closed && batch == generation && microphone != null && events.isNotEmpty()) {
+                    detector.onTranscriptUpdated()
                 }
             }
         }
