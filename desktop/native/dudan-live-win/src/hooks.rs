@@ -10,10 +10,9 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED,
-    MSLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED,
+    MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONUP,
 };
 
 use crate::input::{parse_vk, InputGuard, DUDAN_EXTRA_INFO};
@@ -50,7 +49,11 @@ impl HotkeySpec {
         let mut alt = false;
         let mut shift = false;
         let mut main_vk: Option<u16> = None;
-        let parts: Vec<&str> = raw.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let parts: Vec<&str> = raw
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
         if parts.is_empty() {
             return None;
         }
@@ -286,23 +289,28 @@ impl HookHandle {
             .clone();
         ctx.hotkey.set_spec(default_spec);
 
+        let live = Arc::clone(&ctx.guard);
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         let join = thread::Builder::new()
             .name("dudan-live-hooks".to_string())
             .spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
-                let _ = tx.send(tid);
                 let hmod = GetModuleHandleW(None).ok();
                 let kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hmod.map(Into::into), 0)
-                    .unwrap_or(HHOOK::default());
+                    .unwrap_or_default();
                 let mh = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod.map(Into::into), 0)
-                    .unwrap_or(HHOOK::default());
+                    .unwrap_or_default();
 
+                live.hooks_ready
+                    .store(!kh.0.is_null() && !mh.0.is_null(), Ordering::Release);
+                let _ = tx.send(tid);
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                live.hooks_ready.store(false, Ordering::Release);
+                live.abort();
                 if !kh.0.is_null() {
                     let _ = UnhookWindowsHookEx(kh);
                 }
@@ -357,7 +365,14 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     if code >= 0 {
         if let Some(ctx) = CTX.get() {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let injected = kb.dwExtraInfo == DUDAN_EXTRA_INFO || (kb.flags & LLKHF_INJECTED).0 != 0;
+            let injected = kb.dwExtraInfo == DUDAN_EXTRA_INFO && (kb.flags & LLKHF_INJECTED).0 != 0;
+            if injected
+                && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
+                && !ctx.guard.injection_live()
+            {
+                ctx.guard.abort();
+                return LRESULT(1);
+            }
             if !injected {
                 let msg = wparam.0 as u32;
                 let vk = kb.vkCode as u16;
@@ -398,11 +413,7 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 let matched_hotkey = outcome.matched_hotkey;
 
                 // 3. Any other physical key while Dudan is actively operating yields control immediately.
-                if is_key_down
-                    && !matched_hotkey
-                    && vk != 0x1B
-                    && ctx.guard.acting.load(Ordering::Acquire)
-                {
+                if is_key_down && !matched_hotkey && ctx.guard.acting.load(Ordering::Acquire) {
                     ctx.guard.abort();
                     (ctx.emit)(json!({
                         "event": "user_takeover",
@@ -421,7 +432,17 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code >= 0 {
         if let Some(ctx) = CTX.get() {
             let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            let injected = ms.dwExtraInfo == DUDAN_EXTRA_INFO || (ms.flags & LLMHF_INJECTED) != 0;
+            let injected = ms.dwExtraInfo == DUDAN_EXTRA_INFO && (ms.flags & LLMHF_INJECTED) != 0;
+            if injected
+                && !matches!(
+                    wparam.0 as u32,
+                    WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP
+                )
+                && !ctx.guard.injection_live()
+            {
+                ctx.guard.abort();
+                return LRESULT(1);
+            }
             if !injected {
                 let msg = wparam.0 as u32;
                 if msg == WM_LBUTTONUP && ctx.swallow_next_lbutton_up.swap(false, Ordering::AcqRel)
@@ -442,27 +463,15 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     return LRESULT(1);
                 }
                 if ctx.guard.acting.load(Ordering::Acquire) {
-                    let tripped = match msg {
-                        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => true,
-                        WM_MOUSEMOVE => {
-                            let ex = ctx.guard.expected_x.load(Ordering::Acquire);
-                            let ey = ctx.guard.expected_y.load(Ordering::Acquire);
-                            let dx = (ms.pt.x - ex).abs();
-                            let dy = (ms.pt.y - ey).abs();
-                            dx > 22 || dy > 22
-                        }
-                        _ => false,
-                    };
-                    if tripped {
-                        ctx.guard.abort();
-                        (ctx.emit)(json!({
-                            "event": "user_takeover",
-                            "reason": "mouse",
-                            "x": ms.pt.x,
-                            "y": ms.pt.y,
-                            "ts_ms": now_ms()
-                        }));
-                    }
+                    // Even a small physical movement or a wheel event invalidates ownership.
+                    ctx.guard.abort();
+                    (ctx.emit)(json!({
+                        "event": "user_takeover",
+                        "reason": "mouse",
+                        "x": ms.pt.x,
+                        "y": ms.pt.y,
+                        "ts_ms": now_ms()
+                    }));
                 }
             }
         }
@@ -497,14 +506,32 @@ mod tests {
         let no_mods = |_vk: u16| false;
 
         let down = state.handle_key(0xA3, true, false, no_mods);
-        assert_eq!(down, HotkeyOutcome { action: HotkeyAction::Down, matched_hotkey: true });
+        assert_eq!(
+            down,
+            HotkeyOutcome {
+                action: HotkeyAction::Down,
+                matched_hotkey: true
+            }
+        );
 
         // Key repeat while held must not re-emit `Down`.
         let repeat = state.handle_key(0xA3, true, false, no_mods);
-        assert_eq!(repeat, HotkeyOutcome { action: HotkeyAction::None, matched_hotkey: true });
+        assert_eq!(
+            repeat,
+            HotkeyOutcome {
+                action: HotkeyAction::None,
+                matched_hotkey: true
+            }
+        );
 
         let up = state.handle_key(0xA3, false, true, no_mods);
-        assert_eq!(up, HotkeyOutcome { action: HotkeyAction::Up, matched_hotkey: true });
+        assert_eq!(
+            up,
+            HotkeyOutcome {
+                action: HotkeyAction::Up,
+                matched_hotkey: true
+            }
+        );
     }
 
     #[test]
@@ -526,8 +553,14 @@ mod tests {
             }
         );
         // Pressing 'V' or Right Ctrl key-repeat while still held does not re-cancel or re-arm.
-        assert_eq!(state.handle_key(0x56, true, false, no_mods).action, HotkeyAction::None);
-        assert_eq!(state.handle_key(0xA3, true, false, no_mods).action, HotkeyAction::None);
+        assert_eq!(
+            state.handle_key(0x56, true, false, no_mods).action,
+            HotkeyAction::None
+        );
+        assert_eq!(
+            state.handle_key(0xA3, true, false, no_mods).action,
+            HotkeyAction::None
+        );
         // Releasing Right Ctrl after a chord MUST suppress `Up`.
         assert_eq!(
             state.handle_key(0xA3, false, true, no_mods),
@@ -538,8 +571,14 @@ mod tests {
         );
 
         // Next standalone Right Ctrl press works normally.
-        assert_eq!(state.handle_key(0xA3, true, false, no_mods).action, HotkeyAction::Down);
-        assert_eq!(state.handle_key(0xA3, false, true, no_mods).action, HotkeyAction::Up);
+        assert_eq!(
+            state.handle_key(0xA3, true, false, no_mods).action,
+            HotkeyAction::Down
+        );
+        assert_eq!(
+            state.handle_key(0xA3, false, true, no_mods).action,
+            HotkeyAction::Up
+        );
     }
 
     #[test]
@@ -548,24 +587,54 @@ mod tests {
         let shift_down = |vk: u16| vk == 0xA0;
 
         let down = state.handle_key(0xA3, true, false, shift_down);
-        assert_eq!(down, HotkeyOutcome { action: HotkeyAction::None, matched_hotkey: false });
+        assert_eq!(
+            down,
+            HotkeyOutcome {
+                action: HotkeyAction::None,
+                matched_hotkey: false
+            }
+        );
 
         let up = state.handle_key(0xA3, false, true, shift_down);
-        assert_eq!(up, HotkeyOutcome { action: HotkeyAction::None, matched_hotkey: false });
+        assert_eq!(
+            up,
+            HotkeyOutcome {
+                action: HotkeyAction::None,
+                matched_hotkey: false
+            }
+        );
     }
 
     #[test]
     fn non_modifier_and_chord_hotkeys_are_not_cancelled_by_other_keys() {
         let f9 = HotkeyState::new(HotkeySpec::parse("f9").unwrap());
         let no_mods = |_vk: u16| false;
-        assert_eq!(f9.handle_key(0x78, true, false, no_mods).action, HotkeyAction::Down);
-        assert_eq!(f9.handle_key(0x43, true, false, no_mods).action, HotkeyAction::None);
-        assert_eq!(f9.handle_key(0x78, false, true, no_mods).action, HotkeyAction::Up);
+        assert_eq!(
+            f9.handle_key(0x78, true, false, no_mods).action,
+            HotkeyAction::Down
+        );
+        assert_eq!(
+            f9.handle_key(0x43, true, false, no_mods).action,
+            HotkeyAction::None
+        );
+        assert_eq!(
+            f9.handle_key(0x78, false, true, no_mods).action,
+            HotkeyAction::Up
+        );
 
         let chord = HotkeyState::new(HotkeySpec::parse("Ctrl+Shift+Space").unwrap());
         let ctrl_shift = |vk: u16| vk == 0x11 || vk == 0x10;
-        assert_eq!(chord.handle_key(0x20, true, false, ctrl_shift).action, HotkeyAction::Down);
-        assert_eq!(chord.handle_key(0x43, true, false, ctrl_shift).action, HotkeyAction::None);
-        assert_eq!(chord.handle_key(0x20, false, true, ctrl_shift).action, HotkeyAction::Up);
+        assert_eq!(
+            chord.handle_key(0x20, true, false, ctrl_shift).action,
+            HotkeyAction::Down
+        );
+        assert_eq!(
+            chord.handle_key(0x43, true, false, ctrl_shift).action,
+            HotkeyAction::None
+        );
+        assert_eq!(
+            chord.handle_key(0x20, false, true, ctrl_shift).action,
+            HotkeyAction::Up
+        );
     }
 }

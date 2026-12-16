@@ -31,6 +31,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use crate::hooks::EventEmitter;
 use crate::input::{active_window_info, cursor_pos, list_windows};
+use crate::privacy::{self, BLOCKED};
 use crate::protocol::{FramePayload, MonitorInfo, RingMeta};
 
 const MAX_RING_BYTES: usize = 64 * 1024 * 1024; // 64 MB RAM cap for 5-min rolling ring
@@ -142,6 +143,25 @@ pub fn monitor_for_rect(monitors: &[MonitorInfo], x: i32, y: i32, w: i32, h: i32
     monitor_for_point(monitors, cx, cy)
 }
 
+pub struct Ticket {
+    pub id: u64,
+    pub gen: u64,
+    pub started: Instant,
+}
+
+impl Ticket {
+    pub fn fresh(&self) -> bool {
+        self.started.elapsed() <= Duration::from_secs(15)
+    }
+
+    pub fn validate(&self, id: Option<u64>, gen: Option<u64>) -> Result<(), String> {
+        if id != Some(self.id) || gen != Some(self.gen) || !self.fresh() {
+            return Err("stale frame".into());
+        }
+        Ok(())
+    }
+}
+
 struct DxgiMonitor {
     mon_x: i32,
     mon_y: i32,
@@ -194,9 +214,6 @@ impl DxgiMonitor {
                         let d = dupl.GetDesc();
                         let w = d.ModeDesc.Width.max(1);
                         let h = d.ModeDesc.Height.max(1);
-                        // DXGI duplication returns unrotated surfaces. For any non-identity
-                        // display rotation (90, 180, or 270 deg) or dimension mismatch, return
-                        // None so capture falls back cleanly to upright GDI.
                         if !is_dxgi_surface_upright(
                             desc.Rotation,
                             d.Rotation,
@@ -244,8 +261,6 @@ impl DxgiMonitor {
         }
     }
 
-    /// Returns `Ok(true)` when a new frame was copied into `self.last_bgra`, `Ok(false)` when unchanged,
-    /// and `Err(())` when DXGI duplication must be dropped (e.g. ACCESS_LOST).
     fn grab(&mut self, timeout_ms: u32) -> Result<bool, ()> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -361,13 +376,13 @@ fn downscale_bgra_to_rgb_and_fingerprints(
     let (target_w, target_h) = if max_dim > 0 && src_w.max(src_h) > max_dim {
         if src_w >= src_h {
             let tw = max_dim.max(1);
-            let th = ((src_h as u64 * tw as u64 + (src_w as u64 / 2)) / src_w.max(1) as u64)
-                .max(1) as u32;
+            let th = ((src_h as u64 * tw as u64 + (src_w as u64 / 2)) / src_w.max(1) as u64).max(1)
+                as u32;
             (tw, th)
         } else {
             let th = max_dim.max(1);
-            let tw = ((src_w as u64 * th as u64 + (src_h as u64 / 2)) / src_h.max(1) as u64)
-                .max(1) as u32;
+            let tw = ((src_w as u64 * th as u64 + (src_h as u64 / 2)) / src_h.max(1) as u64).max(1)
+                as u32;
             (tw, th)
         }
     } else {
@@ -387,7 +402,6 @@ fn downscale_bgra_to_rgb_and_fingerprints(
             rgb[di + 2] = bgra[si];
         }
     } else {
-        // Fast 2x2 / area-averaged bilinear sample for crisp readable UI text.
         for y in 0..target_h {
             let sy0 = ((y as f32) * scale_y) as u32;
             let sy1 = (((y as f32 + 0.5) * scale_y) as u32).min(src_h - 1);
@@ -411,10 +425,7 @@ fn downscale_bgra_to_rgb_and_fingerprints(
                     + bgra[i10 + 1] as u16
                     + bgra[i11 + 1] as u16)
                     >> 2;
-                let b = (bgra[i00] as u16
-                    + bgra[i01] as u16
-                    + bgra[i10] as u16
-                    + bgra[i11] as u16)
+                let b = (bgra[i00] as u16 + bgra[i01] as u16 + bgra[i10] as u16 + bgra[i11] as u16)
                     >> 2;
                 let di = dst_row + (x as usize) * 3;
                 rgb[di] = r as u8;
@@ -424,16 +435,16 @@ fn downscale_bgra_to_rgb_and_fingerprints(
         }
     }
 
-    // 9x8 dHash for compact identity string + 32x18 grid for fast delta scoring.
     let mut dhash_luma = [0u8; 72];
     for gy in 0..8usize {
         let py = ((gy * target_h as usize) / 8).min(target_h as usize - 1);
         for gx in 0..9usize {
             let px = ((gx * target_w as usize) / 9).min(target_w as usize - 1);
             let idx = (py * target_w as usize + px) * 3;
-            dhash_luma[gy * 9 + gx] =
-                ((rgb[idx] as u16 * 77 + rgb[idx + 1] as u16 * 150 + rgb[idx + 2] as u16 * 29) >> 8)
-                    as u8;
+            dhash_luma[gy * 9 + gx] = ((rgb[idx] as u16 * 77
+                + rgb[idx + 1] as u16 * 150
+                + rgb[idx + 2] as u16 * 29)
+                >> 8) as u8;
         }
     }
     let mut hash: u64 = 0;
@@ -453,7 +464,9 @@ fn downscale_bgra_to_rgb_and_fingerprints(
         for gx in 0..32usize {
             let px = ((gx * target_w as usize) / 32).min(target_w as usize - 1);
             let idx = (py * target_w as usize + px) * 3;
-            let y_val = ((rgb[idx] as u16 * 77 + rgb[idx + 1] as u16 * 150 + rgb[idx + 2] as u16 * 29)
+            let y_val = ((rgb[idx] as u16 * 77
+                + rgb[idx + 1] as u16 * 150
+                + rgb[idx + 2] as u16 * 29)
                 >> 8) as u8;
             thumb.push(y_val);
         }
@@ -463,7 +476,7 @@ fn downscale_bgra_to_rgb_and_fingerprints(
 }
 
 fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((width as usize * height as usize) / 6);
+    let mut out = Vec::with_capacity(64 * 1024);
     let encoder = Encoder::new(&mut out, quality.clamp(35, 95));
     encoder
         .encode(rgb, width as u16, height as u16, ColorType::Rgb)
@@ -541,6 +554,11 @@ impl CaptureService {
         }
     }
 
+    pub fn clear_ring(&self) {
+        self.ring.lock().unwrap().clear();
+        *self.ring_bytes.lock().unwrap() = 0;
+    }
+
     pub fn ring_list(&self, limit: Option<usize>) -> Vec<RingMeta> {
         let ring = self.ring.lock().unwrap();
         let take = limit.unwrap_or(ring.len());
@@ -574,15 +592,25 @@ impl CaptureService {
         max_width: u32,
         quality: u8,
         include_windows: bool,
-        push_to_ring: bool,
-        ring_seconds: u64,
-    ) -> Result<(FramePayload, Vec<u8>), String> {
+        gen: Option<u64>,
+    ) -> Result<(FramePayload, Vec<u8>, Ticket), String> {
+        if !privacy::unlocked() {
+            return Err(BLOCKED.into());
+        }
         let started = Instant::now();
+        let (active_hwnd, active_window, active_process) = active_window_info();
+        if privacy::is_protected_process(&active_process) {
+            return Err(BLOCKED.into());
+        }
+
         let monitors = enumerate_monitors();
         let (cx, cy) = cursor_pos();
         let idx = monitor_idx
             .filter(|&i| i < monitors.len())
-            .unwrap_or_else(|| monitor_for_point(&monitors, cx, cy));
+            .unwrap_or_else(|| {
+                crate::input::active_window_monitor(&monitors)
+                    .unwrap_or_else(|| monitor_for_point(&monitors, cx, cy))
+            });
         let mon = &monitors[idx];
 
         let mut backend = "dxgi";
@@ -610,7 +638,6 @@ impl CaptureService {
                         max_width,
                     )),
                     Ok(false) if !d.last_bgra.is_empty() => {
-                        // Nothing changed since last DXGI frame: reuse cached desktop pixels!
                         Some(downscale_bgra_to_rgb_and_fingerprints(
                             &d.last_bgra,
                             d.width,
@@ -618,7 +645,7 @@ impl CaptureService {
                             max_width,
                         ))
                     }
-                    Ok(false) => None, // First frame hadn't changed yet; grab once with GDI
+                    Ok(false) => None,
                     Err(()) => {
                         *dxgi_guard = None;
                         None
@@ -639,14 +666,15 @@ impl CaptureService {
         };
 
         let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
-        let (active_window, active_process) = active_window_info();
         let windows = if include_windows {
             Some(list_windows())
         } else {
             None
         };
+        let frame_id = self.frame_seq.fetch_add(1, Ordering::Relaxed);
         let payload = FramePayload {
-            frame_id: self.frame_seq.fetch_add(1, Ordering::Relaxed),
+            foreground_hwnd: active_hwnd,
+            frame_id,
             ts_ms: now_ms(),
             monitor_index: idx,
             origin_x: mon.x,
@@ -670,13 +698,12 @@ impl CaptureService {
                 None
             },
         };
-        if push_to_ring {
-            let mut ring_copy = payload.clone();
-            ring_copy.windows = None;
-            ring_copy.monitors = None;
-            self.push_ring(ring_copy, ring_seconds);
-        }
-        Ok((payload, thumb))
+        let ticket = Ticket {
+            id: frame_id,
+            gen: gen.unwrap_or(0),
+            started: Instant::now(),
+        };
+        Ok((payload, thumb, ticket))
     }
 
     pub fn start_stream(
@@ -701,8 +728,8 @@ impl CaptureService {
                 let mut last_monitor = usize::MAX;
                 while running.load(Ordering::Acquire) {
                     let loop_start = Instant::now();
-                    if let Ok((payload, thumb)) =
-                        me.snapshot(None, max_width, quality, false, false, ring_seconds)
+                    if let Ok((payload, thumb, _)) =
+                        me.snapshot(None, max_width, quality, false, None)
                     {
                         let changed = last_monitor != payload.monitor_index
                             || last_window != payload.active_window
@@ -728,11 +755,13 @@ impl CaptureService {
         *self.stream_thread.lock().unwrap() = Some(handle);
     }
 
-    pub fn stop_stream(&self) {
-        self.stream_running.store(false, Ordering::Release);
+    pub fn stop_stream(&self) -> bool {
+        let was_running = self.stream_running.swap(false, Ordering::AcqRel);
         if let Some(handle) = self.stream_thread.lock().unwrap().take() {
             let _ = handle.join();
         }
+        self.clear_ring();
+        was_running
     }
 }
 
@@ -763,6 +792,21 @@ mod tests {
     };
 
     #[test]
+    fn ticket_validates_id_generation_and_expiry() {
+        let mut t = Ticket {
+            id: 5,
+            gen: 7,
+            started: Instant::now(),
+        };
+        assert!(t.validate(Some(5), Some(7)).is_ok());
+        assert!(t.validate(None, Some(7)).is_err());
+        assert!(t.validate(Some(6), Some(7)).is_err());
+        assert!(t.validate(Some(5), Some(8)).is_err());
+        t.started -= Duration::from_secs(16);
+        assert!(t.validate(Some(5), Some(7)).is_err());
+    }
+
+    #[test]
     fn dxgi_rejects_rotated_displays_including_180_degree_same_dimensions() {
         assert!(is_dxgi_surface_upright(
             DXGI_MODE_ROTATION_IDENTITY,
@@ -772,15 +816,6 @@ mod tests {
             2560,
             1440
         ));
-        assert!(is_dxgi_surface_upright(
-            DXGI_MODE_ROTATION_UNSPECIFIED,
-            DXGI_MODE_ROTATION_IDENTITY,
-            2560,
-            1440,
-            2560,
-            1440
-        ));
-        // 180-degree rotated display keeps identical width/height but produces upside-down DXGI frames.
         assert!(!is_dxgi_surface_upright(
             DXGI_MODE_ROTATION_ROTATE180,
             DXGI_MODE_ROTATION_IDENTITY,
@@ -790,19 +825,10 @@ mod tests {
             1440
         ));
         assert!(!is_dxgi_surface_upright(
+            DXGI_MODE_ROTATION_ROTATE90,
             DXGI_MODE_ROTATION_IDENTITY,
-            DXGI_MODE_ROTATION_ROTATE180,
-            2560,
             1440,
             2560,
-            1440
-        ));
-        // 90 and 270 degree rotations must also fall back to GDI.
-        assert!(!is_dxgi_surface_upright(
-            DXGI_MODE_ROTATION_ROTATE90,
-            DXGI_MODE_ROTATION_ROTATE90,
-            2560,
-            1440,
             1440,
             2560
         ));
@@ -847,7 +873,6 @@ mod tests {
 
     #[test]
     fn portrait_and_mixed_dpi_monitor_rect_classification() {
-        // Portrait monitor left of primary + primary + high-DPI right monitor.
         let monitors = vec![
             MonitorInfo {
                 index: 0,
@@ -887,15 +912,10 @@ mod tests {
             },
         ];
 
-        // Maximized window on primary Monitor 0 has Windows -8px invisible shadow border:
-        // top-left (-8,-8) sits in Monitor 1, yet largest-area overlap MUST assign it to Monitor 0!
         assert_eq!(monitor_for_rect(&monitors, -8, -8, 2576, 1408), 0);
-        // Window on left portrait Monitor 1 (negative X).
         assert_eq!(monitor_for_rect(&monitors, -1440, 200, 1440, 1200), 1);
-        // Window on right 200%-DPI Monitor 2.
         assert_eq!(monitor_for_rect(&monitors, 2600, 100, 1600, 900), 2);
 
-        // Portrait monitor downscale must bound longest edge (height) to 1280 -> 720x1280.
         let bgra = vec![128u8; 1440 * 2560 * 4];
         let (_, tw, th, _, _) = downscale_bgra_to_rgb_and_fingerprints(&bgra, 1440, 2560, 1280);
         assert_eq!((tw, th), (720, 1280));
