@@ -89,7 +89,10 @@ class LiveControlsTest {
         val asking = arrival.copy(reply = long, replyKind = ConversationState.ReplyKind.Question)
         assertEquals(AgentBarState(BarMode.Question, long), agentBarState(asking, null, signal))
         val hearing = asking.copy(transcript = "Actually, wait")
-        assertEquals(BarMode.Hearing, agentBarState(hearing, null, signal)?.mode)
+        assertEquals(BarMode.Hearing, agentBarState(hearing, null, null)?.mode)
+        assertEquals(BarMode.Working, agentBarState(session.copy(transcript = "Hmm"), null, signal)?.mode)
+        assertEquals(BarMode.Working, agentBarState(session.copy(thinking = 1), null, signal)?.mode)
+        assertEquals(BarMode.Thinking, agentBarState(session.copy(thinking = 1), null, null)?.mode)
         val approval = LiveApproval(42, "Send to Sam", null)
         assertEquals(approval, agentBarState(hearing, approval, signal)?.approval)
         assertEquals(BarMode.Done, agentBarState(session.copy(reply = "Typed", replyKind = ConversationState.ReplyKind.Completed), null, signal)?.mode)
@@ -122,6 +125,7 @@ class LiveControlsTest {
                     }
                     show(bar)
                     show(AgentBarState(BarMode.Hearing, "Open Obsidian and write a summary of the report on Meadow Ferry"))
+                    show(agentBarState(ConversationState(active = true, connected = true, thinking = 1), null, null)!!)
                     show(AgentBarState(BarMode.Working, if (nl) "Verslag samenvatten" else "Summarize report"))
                     val detail = if (nl) "Verstuur het verslag\nNaar Sam\nPostvak" else "Send the report\nTo Sam\nMailbox"
                     val longDetail = detail + if (nl) "\nRapport\nReis\nVeerboot\nVrijdag" else "\nReport\nTrip\nFerry\nFriday"
@@ -258,6 +262,10 @@ class LiveControlsTest {
                     assertEquals(1, startCalls)
                     assertEquals(true, lastShareFlag)
                     onNodeWithText("Stop Live").assertIsDisplayed()
+                    runOnIdle { session = session.copy(pendingQuestion = "Which folder?") }
+                    onNodeWithText(if (nl) "Wacht op je antwoord" else "Waiting for your answer", substring = true).assertIsDisplayed()
+                    shot("live-controls-question-$tag")
+                    runOnIdle { session = session.copy(pendingQuestion = "") }
                     onNodeWithText(if (nl) "Microfoon pauzeren" else "Pause mic").performClick()
                     assertEquals(1, pauseToggled)
                     onNodeWithText(if (nl) "Microfoon hervatten" else "Resume mic").assertIsDisplayed()

@@ -19,6 +19,8 @@ data class ConversationState(
     val replyKind: ReplyKind = ReplyKind.Message,
     val replyId: Long = 0,
     val transcript: String = "",
+    val pendingQuestion: String = "",
+    val thinking: Int = 0,
     val receipt: String = "",
     val paused: Boolean = false,
     val clarkNotifications: List<LiveClarkNotification> = emptyList(),
@@ -342,10 +344,17 @@ internal class LiveConversation(
         pendingClarkLead = null
         approvals.invalidate()
         memory.invalidate()
-        mutable.update { it.copy(transcript = "") }
+        mutable.update {
+            it.copy(
+                transcript = "", thinking = 0, pendingQuestion = "",
+                reply = if (it.replyKind == ConversationState.ReplyKind.Question) "" else it.reply,
+            )
+        }
     }
 
-    private fun launchRoute(block: suspend CoroutineScope.() -> Unit) = scope.launch(routing) {
+    private fun launchRoute(thinking: Boolean = false, block: suspend CoroutineScope.() -> Unit) = scope.launch(routing) {
+        val started = generation
+        if (thinking) mutable.update { it.copy(thinking = it.thinking + 1) }
         try {
             block()
         } catch (cancel: CancellationException) {
@@ -354,6 +363,8 @@ internal class LiveConversation(
             System.err.println("[LiveConversation.launchRoute] ${err::class.simpleName}: ${err.message}")
             ensureActive()
             notice(ConversationState.Notice.Routing)
+        } finally {
+            if (thinking && generation == started) mutable.update { it.copy(thinking = it.thinking - 1) }
         }
     }
 
@@ -387,7 +398,14 @@ internal class LiveConversation(
             if (current.transcript.isBlank() && current.reply.isBlank() && current.notice == null && turn.approval == null) {
                 current.clarkNotifications.firstOrNull()?.let { dismissClarkNotification(it.id) }
             }
-            mutable.update { it.copy(transcript = if (final) "" else text.takeLast(600), reply = "", notice = null, missed = false) }
+            mutable.update {
+                it.copy(
+                    transcript = if (final) "" else text.takeLast(600),
+                    reply = it.pendingQuestion,
+                    replyKind = if (it.pendingQuestion.isEmpty()) it.replyKind else ConversationState.ReplyKind.Question,
+                    notice = null, missed = false,
+                )
+            }
             onOverlaySync(state.value)
         }
         if (!final) {
@@ -441,7 +459,7 @@ internal class LiveConversation(
             }
         } ?: text
 
-        launchRoute {
+        launchRoute(thinking = true) {
             turn.focusing?.join()
             if (turn.number < accepted || turn.focusUncertain) return@launchRoute
             val remaining = stripExecutedPrefix(effectiveFinalText, turn)
@@ -586,6 +604,7 @@ internal class LiveConversation(
             openWindows = cachedOpenWindows.take(10),
             activeRules = activeRules,
             extendedIntents = true,
+            pendingQuestion = state.value.pendingQuestion,
         )
         val input = DecisionInput(
             utterance = text,
@@ -636,7 +655,7 @@ internal class LiveConversation(
     ) {
         // A transcript prefix can still become side-talk, dictation or a Clark assignment.
         // Leave active work alone until the full utterance has a semantic decision.
-        if (acting() || turn.number < accepted || turn.focusing != null || !state.value.sharing) return
+        if (acting() || state.value.pendingQuestion.isNotBlank() || turn.number < accepted || turn.focusing != null || !state.value.sharing) return
 
         // 2. Real early mid-sentence execution when idle and not sensitive / not Clark / not aside / not mid-split-rule.
         if (isLikelySensitive || addressed.containsMatchIn(turn.latest) || addressed.containsMatchIn(text) ||
@@ -811,6 +830,7 @@ internal class LiveConversation(
                 accepted = turn.number
                 currentRisk = ActionRisk.Safe
                 replies?.cancel()
+                mutable.update { it.copy(pendingQuestion = "") }
                 memory.steer("cancel", "")
                 release()
                 reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
@@ -932,13 +952,15 @@ internal class LiveConversation(
             grammar.matchAction(text) != null
         val correction = when {
             decision.intent == ConversationIntent.Replace -> false
-            decision.intent == ConversationIntent.Correct -> !standaloneLocal || currentlyActing
+            decision.intent == ConversationIntent.Correct ->
+                state.value.pendingQuestion.isNotBlank() || !standaloneLocal || currentlyActing
             currentlyActing && decision.intent == ConversationIntent.Start && !standaloneLocal -> true
             else -> false
         }
         visuals.invalidateActions("steering")
         val goal = memory.steer(if (correction) "correct" else "start", text) ?: return
         accepted = turn.number
+        mutable.update { it.copy(pendingQuestion = "", reply = "", notice = null) }
         replies?.cancel()
         memory.add("user", "\n$text")
         approvals.invalidate()
@@ -951,13 +973,22 @@ internal class LiveConversation(
     }
 
     fun reply(text: String, kind: ConversationState.ReplyKind = ConversationState.ReplyKind.Message) {
-        mutable.update { it.copy(reply = text, replyKind = kind, replyId = it.replyId + 1) }
+        mutable.update {
+            val question = if (it.active && kind == ConversationState.ReplyKind.Question) text else it.pendingQuestion
+            it.copy(reply = text, replyKind = kind, replyId = it.replyId + 1, pendingQuestion = question)
+        }
         onOverlaySync(state.value)
     }
 
     // Only the bar knows when the last line has actually been visible long enough.
     fun dismissReply(id: Long) {
-        mutable.update { if (it.replyId == id) it.copy(reply = "") else it }
+        mutable.update {
+            when {
+                it.replyId != id -> it
+                it.pendingQuestion.isEmpty() -> it.copy(reply = "")
+                else -> it.copy(reply = it.pendingQuestion, replyKind = ConversationState.ReplyKind.Question)
+            }
+        }
     }
 
     fun notice(value: ConversationState.Notice) {
@@ -1033,7 +1064,7 @@ internal class LiveConversation(
 
     private fun explain(question: String, frame: RecalledFrame?) {
         replies?.cancel()
-        replies = launchRoute {
+        replies = launchRoute(thinking = true) {
             val context = if (frame == null && state.value.sharing) visuals.decisionContext(includeImage = true) else null
             ensureActive()
             if (frame != null && (!state.value.sharing || !recall.contains(frame))) {

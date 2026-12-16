@@ -26,7 +26,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import nl.bartvandermeeren.dudan.desktop.live.*
 
-internal enum class BarMode { Listening, Hearing, Working, Paused, Done, Message, Question, Confirm, Error, Clark }
+internal enum class BarMode { Listening, Hearing, Thinking, Working, Paused, Done, Message, Question, Confirm, Error, Clark }
 
 internal data class AgentBarState(
     val mode: BarMode,
@@ -43,7 +43,11 @@ internal fun agentBarState(
     signal: LiveSessionController.Overlay?,
 ): AgentBarState? {
     if (approval != null) return AgentBarState(BarMode.Confirm, approval.detail, approval)
-    if (session.transcript.isNotBlank()) return AgentBarState(BarMode.Hearing, session.transcript)
+    val working = signal?.state == "acting" || signal?.state == "working"
+    if (!working && !session.paused) {
+        if (session.transcript.isNotBlank()) return AgentBarState(BarMode.Hearing, session.transcript)
+        if (session.thinking > 0) return AgentBarState(BarMode.Thinking, liveText("Thinking…", "Even denken…"))
+    }
     session.notice?.let { return AgentBarState(BarMode.Error, it.message()) }
     if (session.reply.isNotBlank()) {
         val mode = when (session.replyKind) {
@@ -61,7 +65,7 @@ internal fun agentBarState(
         } else note.previewText.ifBlank { note.title }
         return AgentBarState(BarMode.Clark, text, notification = note.id)
     }
-    if (signal?.state == "acting" || signal?.state == "working") return AgentBarState(BarMode.Working, signal.caption)
+    if (working) return AgentBarState(BarMode.Working, signal.caption)
     if (!session.active) {
         when (signal?.state) {
             null -> return null

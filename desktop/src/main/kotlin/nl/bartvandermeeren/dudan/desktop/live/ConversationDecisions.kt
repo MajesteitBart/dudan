@@ -16,7 +16,7 @@ enum class ConversationIntent(val description: String) {
     Ignore("Aside, acknowledgement ('No, that's fine', 'Nee, dat is prima'), venting/profanity, side-talk, thinking aloud, incomplete or ambiguous speech. Never pause active work for an aside."),
     Start("A new desktop instruction while idle, including explicit local dictation and navigation."),
     Replace("Stop the ongoing desktop goal and do a different task instead. The meaning of the whole request matters, no special words are required."),
-    Correct("User refines, amends, redirects, or adds a follow-up step to the current ongoing goal while Acting=true (e.g. 'Make the middle one green', 'Wait, make that 134 for Breda', 'Save it in Documents', 'No, the other window', 'Actually, open Excalidraw'). Keeps unfinished compatible work."),
+    Correct("User answers a pending desktop question, refines the goal, or adds a follow-up step (e.g. 'Make the middle one green', 'Wait, make that 134 for Breda', 'Save it in Documents', 'No, the other window', 'Actually, open Excalidraw'). Keeps unfinished compatible work."),
     Consequential("A desktop task or correction involving sending external messages/emails, deleting/wiping files, publishing, buying/paying, merging, or changing permissions. Saving or editing local files (Save, Save As, Opslaan) is NOT consequential — choose the appropriate desktop intent."),
     Cancel("Clearly abandon or hold the current desktop task (e.g. 'Stop', 'Hold on', 'Wacht', 'Laat maar'), not casual aside or hesitation. Keep listening."),
     End("Explicitly end the listening session itself."),
@@ -42,6 +42,7 @@ data class ConversationContext(
     val activeRules: List<String> = emptyList(),
     /** Opt-in flag enabling extended intents ([ConversationIntent.PauseAssignment], [ConversationIntent.Rule], etc.) in `choices`. */
     val extendedIntents: Boolean = false,
+    val pendingQuestion: String = "",
 )
 
 /**
@@ -131,17 +132,18 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
     val split = toClark && splitAssignment(text) != null
     val pauseCue = toClark && !split && !ctx.partial && ctx.assignments.isNotEmpty() && isPauseAssignmentCue(text)
     val ruleCue = !toClark && !ctx.partial && LiveRuleEngine.looksLikeRuleStatement(text)
+    val continuing = acting || ctx.pendingQuestion.isNotBlank()
     val consequentialCue = !toClark && !ctx.partial && isConsequentialUtterance(text)
 
     for (intent in ConversationIntent.entries) {
         val allowed = when (intent) {
             ConversationIntent.Ignore -> true
-            ConversationIntent.Replace -> acting && !ctx.partial && !toClark
-            ConversationIntent.Start -> !acting && !ctx.partial && !toClark
+            ConversationIntent.Replace -> continuing && !ctx.partial && !toClark
+            ConversationIntent.Start -> !continuing && !ctx.partial && !toClark
             ConversationIntent.PauseAssignment -> ctx.extendedIntents && pauseCue
             ConversationIntent.Rule -> ctx.extendedIntents && ruleCue
             // While acting, decide whether to correct or replace the goal independently of risk.
-            ConversationIntent.Consequential -> consequentialCue && !acting
+            ConversationIntent.Consequential -> consequentialCue && !continuing
             ConversationIntent.ApprovalAllow -> false
             ConversationIntent.ApprovalDeny -> ctx.extendedIntents && ctx.pending && !ctx.partial && !toClark
             else -> when {
@@ -208,6 +210,10 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 if (ctx.memory.isNotBlank()) appendLine(ctx.memory)
                 input.recentActions.takeLast(6).forEach { appendLine(it) }
                 appendLine("Asides like 'No, that's fine', 'Nee, dat is prima', venting ('Jezus Christus, dit werkt echt niet'), and side-talk are Ignore and must never pause work. Use the full utterance and current goal to distinguish a correction from a new task.")
+                if (ctx.pendingQuestion.isNotBlank() && !toClark) {
+                    appendLine("Pending desktop question (context only): ${JsonPrimitive(ctx.pendingQuestion.take(500))}")
+                    appendLine("Choose Correct for an answer, even a short choice or location. Replace for a different task. Cancel to abandon it. Ignore background or unclear speech. An answer never grants approval.")
+                }
                 if (input.acting && !toClark && !ctx.partial) appendLine("Work is underway. Only change it for a clear command directed to the operator. Background voices, remarks to other people, quoted commands, noise, isolated fillers and ambiguous speech must be Ignore. Choose Cancel to stop, Correct to amend or extend this goal, Replace to switch tasks. No wake word or special wording is required. If unsure, choose Ignore.")
                 if (toClark) {
                     appendLine("The speaker addresses Clark. A direct question in either language is a request even without punctuation. Ignore third-person remarks.")

@@ -38,7 +38,11 @@ class LiveMemoryTest {
         memory.steer("correct", "Include the date")
         assertSame(first, memory.task)
         assertFalse(memory.context().contains("Opening in April"))
+        memory.operator("Summary saved")
         memory.steer("start", "Find my calendar")
+        val answer = checkNotNull(memory.steer("correct", "The work calendar"))
+        assertTrue(answer.instruction.contains("Find my calendar"))
+        assertFalse(answer.instruction.contains("Summary saved"))
         first.notes = "late response"
         assertNull(memory.task.source)
         assertEquals("", memory.task.notes)
@@ -593,7 +597,7 @@ class LiveMemoryTest {
         assertNotNull(approvals.pending.value)
         assertTrue(approvals.invalidateIfTargetChanged(baseFrame.copy(frameId = 3, jpegB64 = cursorBlinkJpeg), "to:sam@example.com"))
         assertNull(approvals.pending.value)
-        assertFalse(pendingTask.await())
+        assertEquals(ApprovalResult.TargetChanged, pendingTask.await())
     }
 
     @Test fun tokenBudgetMetersTerraCachedTokensLunaDecisionsAndRealtimeAudio() {

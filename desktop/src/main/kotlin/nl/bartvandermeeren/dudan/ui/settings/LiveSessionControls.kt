@@ -87,7 +87,7 @@ internal fun LiveSessionControls(
         }
 
         val statusLabel = when {
-            session.active -> session.sessionStatus()
+            session.active -> session.sessionStatus(liveState.phase)
             liveState.phase == LivePhase.Error ->
                 liveState.statusText.takeIf { it.isNotBlank() } ?: stringResource(Res.string.desktop_live_state_error)
             !prefs.enabled -> stringResource(Res.string.desktop_live_state_off)

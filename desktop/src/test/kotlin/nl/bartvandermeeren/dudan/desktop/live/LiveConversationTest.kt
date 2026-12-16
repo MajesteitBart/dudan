@@ -144,10 +144,10 @@ class LiveConversationTest {
         val second = async { approvals.ask("new recipient", frame, 1000) }
         yield()
         approvals.respond(id, true)
-        assertFalse(first.await())
+        assertEquals(ApprovalResult.Invalidated, first.await())
         assertFalse(second.isCompleted)
         approvals.respond(approvals.pending.value!!.id, true)
-        assertTrue(second.await())
+        assertEquals(ApprovalResult.Allowed, second.await())
         assertFalse(frame.sameApprovalTarget(frame.copy(jpegB64 = "b")))
         assertFalse(frame.sameApprovalTarget(frame.copy(activeWindow = "Other")))
         assertTrue(LiveCommand.Press("ctrl+enter").requiresLiveApproval(false))

@@ -6,6 +6,9 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1549,13 +1552,7 @@ class LiveSessionController(
 
         // ==================== TIER 2.5: Fast UIA + Luna Target Selector (~180-250 ms) ====================
         val prefetchedUia = if (decision.risk != ActionRisk.Irreversible) {
-            runCatching {
-                helper.listUiElements(
-                    hwnd = cursor.foregroundHwnd.takeIf { it != 0L },
-                    maxElements = 60,
-                    timeoutMs = 65L,
-                )
-            }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+            planningElements(cursor.foregroundHwnd)
         } else {
             null
         }
@@ -2585,6 +2582,21 @@ class LiveSessionController(
         )
     }
 
+    // UI Automation is optional for planning. A helper deadline must not cancel the parent task.
+    private suspend fun planningElements(hwnd: Long): UiElementListResult? = try {
+        helper.listUiElements(hwnd.takeIf { it != 0L }, maxElements = 60, timeoutMs = 65L)
+    } catch (timeout: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        appendLog(liveText("UI Automation timed out. Continuing with the screenshot.", "UI Automation reageerde te laat. Ik ga verder met de schermafbeelding."))
+        UiElementListResult(hwnd = hwnd)
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        null
+    }
+
+    private class ApprovalStopped(val result: ApprovalResult) : CancellationException(result.name)
+
     private suspend fun runTier3Planner(
         execGen: Long,
         effectiveGoal: String,
@@ -2687,7 +2699,23 @@ class LiveSessionController(
             }
         } catch (cancel: CancellationException) {
             if (execGen == executionGeneration.get() && cancelledReason == null) {
-                cancelledReason = "cancelled"
+                val message = when (cancel) {
+                    is ApprovalStopped -> when (cancel.result) {
+                        ApprovalResult.TargetChanged -> liveText("The screen changed. Action cancelled.", "Het scherm is veranderd. Actie geannuleerd.")
+                        ApprovalResult.TimedOut -> liveText("Approval timed out. Action cancelled.", "Bevestiging verlopen. Actie geannuleerd.")
+                        else -> liveText("Action cancelled.", "Actie geannuleerd.")
+                    }
+                    is TimeoutCancellationException -> liveText("Live timed out. Check the screen before continuing.", "Live reageerde te laat. Controleer het scherm voordat je verdergaat.")
+                    is PlannerCancelled -> liveText("The planner cancelled its response.", "De planner heeft het antwoord geannuleerd.")
+                    else -> liveText("The task was interrupted. Check the screen before continuing.", "De taak is onderbroken. Controleer het scherm voordat je verdergaat.")
+                }
+                cancelledReason = when (cancel) {
+                    is ApprovalStopped -> "approval ${cancel.result}"
+                    is PlannerCancelled -> "planner response cancelled"
+                    is TimeoutCancellationException -> "live timeout"
+                    else -> cancel::class.simpleName ?: "interrupted"
+                }
+                conversation.reply(message)
             }
         } catch (e: Exception) {
             if (execGen == executionGeneration.get()) {
@@ -2790,13 +2818,7 @@ class LiveSessionController(
         // Reuse pre-fetched UIA on iteration 1 if same window; otherwise query quickly (<=65ms cap).
         val uiaResult = run.prefetchedUia?.takeIf {
             iteration == 1 && (frame.foregroundHwnd == 0L || it.hwnd == frame.foregroundHwnd)
-        } ?: runCatching {
-            helper.listUiElements(
-                hwnd = frame.foregroundHwnd.takeIf { it != 0L },
-                maxElements = 60,
-                timeoutMs = 65L,
-            )
-        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+        } ?: planningElements(frame.foregroundHwnd)
         run.prefetchedUia = null
         run.currentUiElements = uiaResult?.elements.orEmpty()
         run.currentWindowRect = uiaResult?.windowRect
@@ -2840,8 +2862,8 @@ class LiveSessionController(
                 is PlannerEvent.Complete -> {
                     run.lastTransport = event.transport
                     run.lastReturnedTier = event.returnedTier
-                    val shouldReset = budget.recordPlannerTurn(
-                        distilledTask = run.taskTitle,
+                    budget.recordPlannerTurn(
+                        distilledTask = if (iteration == 1) run.taskTitle else "",
                         actualInputTokens = event.inputTokens,
                         actualOutputTokens = event.outputTokens,
                         framesSent = if (req.sourceJpeg == null) 1 else 2,
@@ -2849,10 +2871,6 @@ class LiveSessionController(
                         model = prefs.plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
                     )
                     _state.update { it.copy(sessionUsage = budget.snapshot()) }
-                    if (shouldReset) {
-                        planner.close()
-                        appendLog("Auto-reset Live session context to keep token usage bounded")
-                    }
                 }
                 is PlannerEvent.Command -> {
                     if (!run.discardRemainingInTurn) {
@@ -3267,7 +3285,7 @@ class LiveSessionController(
         if (!isExecutionCurrent(run.execGen)) return
         val result = run.askedQuestion ?: run.lastMessageText ?: run.finalCaption
         if (conversation.active) {
-            memory.operator(result)
+            if (run.askedQuestion == null) memory.operator(result)
             memory.add("Dudan", result)
         }
         val kind = when {
@@ -3322,12 +3340,9 @@ class LiveSessionController(
         helper.setActing(false, gen = run.actionGen)
         checkExecutionCurrent(run.execGen)
         _state.update { it.copy(phase = LivePhase.Confirming) }
-        val allowed = approvals.ask(detail, frame, 60_000, target, recipientOrContent = fingerprint)
+        val approval = approvals.ask(detail, frame, 60_000, target, recipientOrContent = fingerprint)
         checkExecutionCurrent(run.execGen)
-        if (!allowed) {
-            conversation.reply(liveText("Action cancelled.", "Actie geannuleerd."))
-            throw CancellationException("Action not approved")
-        }
+        if (approval != ApprovalResult.Allowed) throw ApprovalStopped(approval)
         run.actionGen = actionGeneration.incrementAndGet()
         helper.setActing(true, gen = run.actionGen)
         checkExecutionCurrent(run.execGen)
@@ -3345,8 +3360,7 @@ class LiveSessionController(
         val fingerprintChanged = fingerprint.isNotEmpty() && currentFingerprint.isNotEmpty() &&
             !fingerprint.equals(currentFingerprint, ignoreCase = true)
         if (!frame.sameApprovalTarget(current) || fingerprintChanged) {
-            conversation.reply(liveText("The screen changed. Action cancelled.", "Het scherm is veranderd. Actie geannuleerd."))
-            throw CancellationException("Approval expired")
+            throw ApprovalStopped(ApprovalResult.TargetChanged)
         }
         return current
     }

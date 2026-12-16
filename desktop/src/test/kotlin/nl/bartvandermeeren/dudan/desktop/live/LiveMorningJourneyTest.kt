@@ -62,7 +62,8 @@ class LiveMorningJourneyTest {
                         text.startsWith("Send") -> "Consequential"
                         text.startsWith("Laat maar") -> "Cancel"
                         text.startsWith("Dat was") -> "End"
-                        context.contains("Acting=true") -> "Replace"
+                        text == "In de map Reizen" -> "Correct"
+                        context.contains("Pending desktop question") || context.contains("Acting=true") -> "Replace"
                         else -> "Start"
                     }
                     val choices = body["questions"]!!.jsonArray.single().jsonObject["choices"]!!.jsonArray
@@ -205,6 +206,69 @@ class LiveMorningJourneyTest {
                 mock.release.countDown()
                 live.stopService()
             }
+        }
+    }
+
+    @Test fun slowAccessibilityAndAnAsideDoNotLoseAClarificationOrItsSource() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val page = HelperFrame(activeWindow = "Browser", jpegB64 = "page", foregroundHwnd = 7)
+        val note = page.copy(activeWindow = "Notes", jpegB64 = "note", foregroundHwnd = 8, monitorIndex = 1)
+        val base = FakeLiveHelper(frame = page, framesByMonitor = mapOf(1 to note),
+            allWindows = listOf(HelperWindow(7, "Browser", "browser.exe"), HelperWindow(8, "Notes", "notes.exe", monitorIndex = 1)))
+        val helper = object : LiveHelper by base {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult =
+                withTimeout(1L) { awaitCancellation() }
+        }
+        val script = Script()
+        val http = OkHttpClient.Builder().addInterceptor(script).build()
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+        lateinit var speech: TranscriptReplay
+        val live = LiveSessionController(
+            scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+            prefsProvider = { prefs }, speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+        )
+        val session = live.conversation.state
+        suspend fun until(condition: () -> Boolean) {
+            withTimeout(5000) { while (!condition()) delay(5) }
+        }
+        try {
+            live.applyPrefs(prefs)
+            until { live.state.value.helperRunning }
+            live.startConversation(allowApiPlanning = true)
+            until { session.value.sharing }
+            script.responses.add("remember \"April opening\"\nfocus \"Notes\"")
+            script.responses.add("ask \"Which folder?\"")
+            speech.finish("Summarize this page in my notes")
+            until { session.value.pendingQuestion == "Which folder?" }
+            assertTrue(live.state.value.recentLogs.count { "UI Automation" in it } >= 2)
+            speech.partial("No, that's")
+            until { session.value.transcript.isNotEmpty() }
+            assertEquals("Which folder?", session.value.reply)
+            speech.finish("No, that's fine")
+            until { script.prompts.size == 2 && session.value.thinking == 0 }
+            assertEquals("Which folder?", session.value.reply)
+            assertEquals(2, script.plans.size)
+            script.responses.add("focus \"Notes\"")
+            script.responses.add("type \"April opening\"")
+            script.responses.add("done \"Saved\"")
+            speech.finish("In de map Reizen")
+            until { session.value.reply == "Saved" }
+            assertTrue("Which folder?" in script.prompts.last())
+            assertTrue(script.plans.last().let { "Summarize this page" in it && "In de map Reizen" in it && "April opening" in it })
+            assertEquals(listOf("note", "page"), script.images.last())
+            assertEquals(1, base.actions.count { it == "type:April opening" })
+            assertEquals("", session.value.pendingQuestion)
+            assertFalse(live.state.value.recentLogs.any { "Keep unfinished parts" in it })
+            script.responses.add("press alt+f4")
+            speech.finish("Je mag Rukoo weer sluiten")
+            until { live.approval.value != null }
+            live.respond(live.approval.value!!.id, false)
+            until { live.state.value.lastTelemetry?.cancelledReason == "approval Declined" }
+            assertTrue(session.value.reply.isNotEmpty())
+            assertFalse("press:alt+f4" in base.actions)
+        } finally {
+            live.stopService()
+            scope.cancel()
         }
     }
 

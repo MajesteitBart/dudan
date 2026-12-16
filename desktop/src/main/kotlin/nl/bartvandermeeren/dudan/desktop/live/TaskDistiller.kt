@@ -47,7 +47,8 @@ object TaskDistiller {
     )
 
     fun distill(rawUtterance: String, maxWords: Int = 6, maxChars: Int = 38): String {
-        var text = rawUtterance
+        // A resumed hands-free instruction also carries corrections and prior step details.
+        var text = rawUtterance.removePrefix("Keep unfinished parts of: ").substringBefore("\nCorrection: ")
             .replace(Regex("""[\r\n\t]+"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()

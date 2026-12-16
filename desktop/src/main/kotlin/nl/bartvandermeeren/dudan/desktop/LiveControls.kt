@@ -39,6 +39,7 @@ import com.sun.jna.win32.StdCallLibrary
 import java.util.Locale
 import nl.bartvandermeeren.dudan.desktop.live.ConversationState
 import nl.bartvandermeeren.dudan.desktop.live.LiveConversation
+import nl.bartvandermeeren.dudan.desktop.live.LivePhase
 import nl.bartvandermeeren.dudan.desktop.live.RecalledFrame
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.components.GlassDefaults
@@ -79,11 +80,20 @@ internal fun ConversationState.Notice.message() = when (this) {
     )
 }
 
-internal fun ConversationState.sessionStatus() = when {
+internal fun ConversationState.sessionStatus(phase: LivePhase) = when {
     !connected -> liveText("Connecting…", "Verbinden…")
     paused -> liveText("Microphone paused", "Microfoon gepauzeerd")
-    sharing -> liveText("Listening · screen control on", "Luistert · schermbediening aan")
-    else -> liveText("Listening · screen private", "Luistert · scherm privé")
+    else -> {
+        val status = when {
+            phase == LivePhase.Confirming -> liveText("Waiting for approval", "Wacht op bevestiging")
+            phase == LivePhase.Acting -> liveText("Working", "Bezig")
+            thinking > 0 || phase == LivePhase.Thinking -> liveText("Thinking", "Denkt na")
+            pendingQuestion.isNotEmpty() -> liveText("Waiting for your answer", "Wacht op je antwoord")
+            else -> liveText("Listening", "Luistert")
+        }
+        val screen = if (sharing) liveText("screen control on", "schermbediening aan") else liveText("screen private", "scherm privé")
+        "$status · $screen"
+    }
 }
 
 @Composable

@@ -1195,14 +1195,12 @@ class DudanLiveTest {
     }
 
     @Test
-    fun liveTokenBudgetCompressesRotatesAndGuardsGeminiLiveCosts() {
+    fun liveTokenBudgetKeepsUsageAcrossLongTasksAndDisconnectsOnlyWhenIdle() {
         var nowMs = 1_000_000L
         val budget = LiveTokenBudget(
             config = LiveSessionBudgetConfig(
                 compressionTriggerTokens = 10_000,
                 compressionTargetTokens = 3_000,
-                maxSessionCumulativeTokens = 25_000,
-                maxSessionAgeMs = 10 * 60_000L,
                 idleDisconnectMs = 180_000L,
                 softWarningUsd = 0.05,
             ),
@@ -1216,19 +1214,18 @@ class DudanLiveTest {
         assertEquals("3000", comp["slidingWindow"]!!.jsonObject["targetTokens"]!!.jsonPrimitive.content)
         assertNotNull(setup["sessionResumption"])
 
-        // Recording turns triggers compression before unbounded growth, then rotates session on cumulative cap.
-        var rotated = false
-        for (i in 1..8) {
+        repeat(51) {
             nowMs += 15_000L
-            if (budget.recordGeminiLiveBurst("Task $i", audioSecs = 6.0, changedFrames = 14, outputAudioSecs = 2.0)) {
-                rotated = true
-            }
+            budget.recordPlannerTurn("One goal", 5000L, 84L, framesSent = if (it < 37) 2 else 1)
         }
         val snap = budget.snapshot()
-        assertTrue("Must compress context window", snap.compressionCount >= 1)
-        assertTrue("Must rotate long session", rotated && snap.sessionResetCount >= 1)
-        assertTrue("Active context must remain strictly bounded", snap.activeContextTokens <= 10_000)
-        assertTrue("Bounded summary must stay compact", budget.boundedContextSummary().length <= 260)
+        assertEquals(51, snap.turns)
+        assertEquals(88, snap.imageFrames)
+        assertEquals(51 * 5084L, snap.totalTokens)
+        assertEquals("Recent: One goal", budget.boundedContextSummary())
+        repeat(8) { budget.recordGeminiLiveBurst("Task $it", audioSecs = 6.0, changedFrames = 14) }
+        assertEquals("Recent: Task 4 -> Task 5 -> Task 6 -> Task 7", budget.boundedContextSummary())
+        assertTrue(budget.snapshot().estimatedCostUsd > snap.estimatedCostUsd)
 
         // Idle watchdog triggers after 3 minutes of silence.
         assertFalse(budget.shouldDisconnectIdle())

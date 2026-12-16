@@ -289,6 +289,7 @@ internal class LiveMemory {
         }
         if (kind == "start" || kind == "cancel") {
             task = Task()
+            operator = "Idle"
             corrections.clear()
             goal(instruction)
         }

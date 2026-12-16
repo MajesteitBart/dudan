@@ -302,7 +302,7 @@ class StreamingPlanner(
                     }
                     "response.cancelled" -> {
                         turnCompleted = true
-                        throw CancellationException("Planner response cancelled")
+                        throw PlannerCancelled()
                     }
                     "response.failed", "response.incomplete", "error" -> {
                         turnCompleted = true
@@ -1073,3 +1073,5 @@ class StreamingPlanner(
         """.trimIndent()
     }
 }
+
+internal class PlannerCancelled : CancellationException("Planner response cancelled")
