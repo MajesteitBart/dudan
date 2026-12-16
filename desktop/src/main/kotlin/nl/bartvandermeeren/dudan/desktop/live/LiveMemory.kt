@@ -45,6 +45,12 @@ internal class LiveMemory {
         "Prior steps (context only): ${operator.take(140)} | ${summary.takeLast(120)}"
 
     /** Consume a revision only for a task change. Replayed calls cannot act twice. */
+    @Synchronized fun steer(kind: String, instruction: String) = accept(buildJsonObject {
+        put("revision", revision)
+        put("kind", kind)
+        put("instruction", instruction)
+    }.toString())
+
     @Synchronized fun accept(json: String): Steering? {
         val args = runCatching { Json.parseToJsonElement(json).jsonObject }.getOrNull() ?: return null
         val version = args["revision"] as? JsonPrimitive ?: return null

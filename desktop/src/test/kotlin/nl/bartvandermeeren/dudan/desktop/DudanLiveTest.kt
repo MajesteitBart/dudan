@@ -54,7 +54,7 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
-private class FakeLiveHelper(
+internal class FakeLiveHelper(
     private val frame: HelperFrame = HelperFrame(
         frameId = 1,
         tsMs = 1000,

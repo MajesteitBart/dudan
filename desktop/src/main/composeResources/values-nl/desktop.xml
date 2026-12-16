@@ -189,4 +189,13 @@
     <string name="desktop_live_state_acting">Bezig op het scherm…</string>
     <string name="desktop_live_state_confirming">Wacht op bevestiging…</string>
     <string name="desktop_live_state_error">Dudan Live kon niet starten. Herstart dudan en probeer het opnieuw.</string>
+    <string name="desktop_live_session_title">Handsfree gesprek</string>
+    <string name="desktop_live_session_detail">Start om microfoongeluid en gesproken verzoeken in het Nederlands of Engels naar OpenAI te sturen. Hiervoor betaal je API-kosten. Scherm delen staat eerst uit. Alleen opdrachten aan Clark gaan naar Booper.</string>
+    <string name="desktop_live_session_enable">Schakel hierboven Dudan Live in om te starten.</string>
+    <string name="desktop_live_session_key">Sla hieronder eerst je OpenAI-sleutel en instellingen op.</string>
+    <string name="desktop_live_session_wait">Wachten op de Windows-helper…</string>
+    <string name="desktop_live_session_start">Microfoon starten</string>
+    <string name="desktop_live_session_stop">Sessie stoppen</string>
+    <string name="desktop_live_session_metered">Gebruik deze sessie mijn API-sleutel voor Astra</string>
+    <string name="desktop_live_session_metered_detail">Ook schermbediening en antwoorden kosten dan API-tegoed. Of log hieronder in met ChatGPT.</string>
 </resources>
