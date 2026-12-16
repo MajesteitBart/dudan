@@ -11,8 +11,23 @@ data class VisitedLocation(
     val timestampMs: Long = System.currentTimeMillis(),
 )
 
-/** Only text needed for continuity survives a context rotation. Nothing is persisted. */
+/** Task state survives planner socket rotation in memory only. Nothing is persisted. */
 internal class LiveMemory {
+    // A redirect can overlap teardown of the old run. Replace the object on a new goal so
+    // a late result cannot put old screen contents into the next task.
+    class Task {
+        @Volatile var source: HelperFrame? = null
+        @Volatile var notes: String = ""
+
+        fun sourceFor(frame: HelperFrame): String? = source?.takeIf {
+            frame.jpegB64.isNotBlank() && it.jpegB64 != frame.jpegB64 &&
+                (it.foregroundHwnd != frame.foregroundHwnd || it.monitorIndex != frame.monitorIndex ||
+                    it.activeWindow != frame.activeWindow)
+        }?.jpegB64
+    }
+
+    @Volatile var task = Task()
+        private set
     private val turns = ArrayDeque<Pair<String, String>>()
     private var goal = ""
     private val corrections = ArrayDeque<String>()
@@ -165,6 +180,7 @@ internal class LiveMemory {
      * open tasks, references, or active Clark threads.
      */
     @Synchronized fun clearScreenMemory(recall: ScreenRecall? = null) {
+        task = Task()
         recall?.clear()
         boundRecall?.clear()
         goal = ""
@@ -188,6 +204,7 @@ internal class LiveMemory {
     }
 
     @Synchronized fun clear() {
+        task = Task()
         turns.clear()
         goal = ""
         corrections.clear()
@@ -264,6 +281,7 @@ internal class LiveMemory {
             else -> return null
         }
         if (kind == "start" || kind == "cancel") {
+            task = Task()
             corrections.clear()
             goal(instruction)
         }

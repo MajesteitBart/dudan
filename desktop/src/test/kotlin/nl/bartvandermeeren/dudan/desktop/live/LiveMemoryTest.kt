@@ -26,6 +26,30 @@ class LiveMemoryTest {
     private var time = 0L
     private val recall = ScreenRecall { time }
 
+    @Test fun taskSourceAndNotesSurviveCorrectionsButNeverCrossTasksOrScreenConsent() {
+        val memory = LiveMemory()
+        memory.steer("start", "Write a summary")
+        val first = memory.task
+        val page = HelperFrame(activeWindow = "Browser", foregroundHwnd = 1, jpegB64 = "page")
+        first.source = page
+        assertNull(first.sourceFor(page.copy(jpegB64 = "scrolled")))
+        assertEquals("page", first.sourceFor(page.copy(activeWindow = "Notes", jpegB64 = "editor")))
+        first.notes = "Opening in April"
+        memory.steer("correct", "Include the date")
+        assertSame(first, memory.task)
+        assertFalse(memory.context().contains("Opening in April"))
+        memory.steer("start", "Find my calendar")
+        first.notes = "late response"
+        assertNull(memory.task.source)
+        assertEquals("", memory.task.notes)
+        memory.task.source = page
+        memory.clearScreenMemory()
+        assertNull(memory.task.source)
+        memory.task.notes = "draft"
+        memory.steer("cancel", "")
+        assertEquals("", memory.task.notes)
+    }
+
     @Test fun disappearedWarningIsAvailableOnlyAtItsOriginalTime() {
         val normal = byteArrayOf(1)
         val warning = byteArrayOf(2)

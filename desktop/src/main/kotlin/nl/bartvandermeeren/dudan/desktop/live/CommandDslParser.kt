@@ -5,6 +5,18 @@ package nl.bartvandermeeren.dudan.desktop.live
  * Each line is parsed and executed the millisecond its newline arrives over SSE.
  */
 object CommandDslParser {
+    private val quotedPayload = Regex("""(?i)^(?:(?:[-*•]|\d+[.)])\s+)?(?:confirm\s+)?(?:type|write|remember)\s+(["'])""")
+
+    /** A literal line break inside a payload is text, even when the next line resembles a command. */
+    internal fun awaitingClosingQuote(line: String): Boolean {
+        val opening = quotedPayload.find(line) ?: return false
+        val end = line.lastIndex
+        if (end <= opening.range.last || line[end] != opening.value.last()) return true
+        var i = end - 1
+        while (line[i] == '\\') i--
+        return (end - 1 - i) % 2 != 0
+    }
+
     private val RISKY_KEYWORDS_REGEX = Regex(
         """(?i)(?<![\p{L}\d])(?:""" + listOf(
             "send", "resend", "verstuur", "versturen", "verzend", "verzenden",
@@ -66,6 +78,7 @@ object CommandDslParser {
                 LiveCommand.Drag(nums[0], nums[1], nums[2], nums[3])
             }
             "scroll" -> parseScroll(rest)
+            "remember" -> unquote(rest).takeIf { it.isNotBlank() }?.let { LiveCommand.Remember(it) }
             "type", "write" -> {
                 val text = unquote(rest)
                 if (text.isEmpty()) null else LiveCommand.TypeText(text)

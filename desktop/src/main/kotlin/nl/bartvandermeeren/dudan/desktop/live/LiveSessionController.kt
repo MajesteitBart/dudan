@@ -1275,6 +1275,7 @@ class LiveSessionController(
         val decisionRisk: ActionRisk,
         val turnStarted: Long,
         var prefetchedUia: UiElementListResult? = null,
+        val task: LiveMemory.Task,
     ) {
         val history = mutableListOf<String>()
         val checkedMonitors = mutableSetOf<Int>()
@@ -1293,6 +1294,8 @@ class LiveSessionController(
         var askedQuestion: String? = null
         var consecutiveFocusErrors = 0
         var sawAnyActionInTurn = false
+        var retryEmpty = false
+        var actedOnFrame = false
         var discardRemainingInTurn = false
         var needsNavigationSettle = false
         var pendingLaunchFromHwnd: Long? = null
@@ -2377,9 +2380,25 @@ class LiveSessionController(
                 }
             }
             is LocalActionResult.Commands -> {
-                runLocalGrammarTurn(action.commands, utterance, sttMs, turnStarted, prefs, execGen)
+                try {
+                    runLocalGrammarTurn(action.commands, utterance, sttMs, turnStarted, prefs, execGen)
+                } catch (_: TypingInterrupted) {
+                    reportTypingInterrupted(execGen)
+                }
             }
         }
+    }
+
+    private suspend fun reportTypingInterrupted(execGen: Long) {
+        if (!isExecutionCurrent(execGen)) return
+        val msg = liveText(
+            "Typing stopped. Check the last line before continuing.",
+            "Typen gestopt. Controleer de laatste regel voordat je doorgaat.",
+        )
+        appendLog(msg)
+        if (conversation.active) conversation.reply(msg)
+        _state.update { it.copy(phase = LivePhase.Error, statusText = msg) }
+        safeOverlayIfCurrent(execGen, "error", msg, monitor = lastCapturedMonitor)
     }
 
     private suspend fun runLocalGrammarTurn(
@@ -2603,6 +2622,7 @@ class LiveSessionController(
             decisionRisk = decision.risk,
             turnStarted = turnStarted,
             prefetchedUia = prefetchedUia,
+            task = if (conversation.active && decision.provider != "rule_engine") memory.task else LiveMemory.Task(),
         )
         var telemetryRecorded = false
 
@@ -2636,9 +2656,7 @@ class LiveSessionController(
             while (scope.isActive && isExecutionCurrent(execGen)) {
                 iteration++
                 runSinglePlannerIteration(run, iteration, prefs)
-                if (run.finished || run.escalatedToAgent || !run.sawAnyActionInTurn) {
-                    break
-                }
+                if (run.finished || run.escalatedToAgent) break
                 if (budget.snapshot().alertLevel == BudgetAlertLevel.HardCapReached) {
                     run.askedQuestion = liveText(
                         "Session budget cap reached. Should I keep going?",
@@ -2647,6 +2665,16 @@ class LiveSessionController(
                     run.finished = true
                     break
                 }
+                if (!run.sawAnyActionInTurn && (!conversation.active || run.retryEmpty)) {
+                    if (conversation.active) {
+                        run.askedQuestion = liveText(
+                            "I couldn't find the next step. What should I do next?",
+                            "Ik kon de volgende stap niet bepalen. Wat moet ik nu doen?",
+                        )
+                    }
+                    break
+                }
+                run.retryEmpty = !run.sawAnyActionInTurn
                 val launchFromHwnd = run.pendingLaunchFromHwnd
                 if (launchFromHwnd != null) {
                     run.pendingLaunchFromHwnd = null
@@ -2678,6 +2706,10 @@ class LiveSessionController(
             }
         } catch (e: Exception) {
             if (execGen == executionGeneration.get()) {
+                if (e is TypingInterrupted) {
+                    reportTypingInterrupted(execGen)
+                    return
+                }
                 if (conversation.active) conversation.notice(ConversationState.Notice.Routing)
                 val msg = if (conversation.active) liveText("Action interrupted.", "Actie onderbroken.") else e.message?.take(100) ?: "Couldn't complete that action. Try again."
                 val detail = e.message?.take(120)?.let { " (${e.javaClass.simpleName}: $it)" }.orEmpty()
@@ -2784,6 +2816,10 @@ class LiveSessionController(
         run.currentUiElements = uiaResult?.elements.orEmpty()
         run.currentWindowRect = uiaResult?.windowRect
 
+        checkExecutionCurrent(run.execGen)
+        if (conversation.active && run.task.source == null && frame.jpegB64.isNotBlank()) {
+            run.task.source = frame
+        }
         val req = PlannerRequest(
             goal = run.effectiveGoal,
             frame = frame,
@@ -2800,10 +2836,14 @@ class LiveSessionController(
             correctionNote = run.correctionNote,
             uiElements = run.currentUiElements.map { it.toSummary() },
             visualSummary = if (conversation.active) conversation.visuals.describeWhatChanged(15) else "",
+            sourceJpeg = run.task.sourceFor(frame),
+            taskNotes = run.task.notes,
+            retryEmpty = run.retryEmpty,
             activeRules = conversation.ruleEngine.activeContextRules().map { it.action },
         )
 
         run.sawAnyActionInTurn = false
+        run.actedOnFrame = false
         run.discardRemainingInTurn = false
 
         planner.streamPlan(req, prefs).collect { event ->
@@ -2819,7 +2859,7 @@ class LiveSessionController(
                         distilledTask = run.taskTitle,
                         actualInputTokens = event.inputTokens,
                         actualOutputTokens = event.outputTokens,
-                        framesSent = 1,
+                        framesSent = if (req.sourceJpeg == null) 1 else 2,
                         cachedInputTokens = event.cachedInputTokens ?: 0L,
                         model = prefs.plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
                     )
@@ -2848,15 +2888,19 @@ class LiveSessionController(
         val cmd = event.command
         if (conversation.active && isNativeInput(cmd)) {
             val previous = run.lastInput
-            val isRepeatedClickOnSameScreen = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement) &&
+            val repeatedInput = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement ||
+                cmd is LiveCommand.TypeText || cmd is LiveCommand.Press) &&
                 previous != null &&
                 previous.first == cmd &&
                 previous.second !== frame &&
                 previous.second.sameApprovalTarget(frame)
-            if (isRepeatedClickOnSameScreen) {
+            if (repeatedInput) {
                 run.finished = true
                 run.discardRemainingInTurn = true
-                run.askedQuestion = liveText(
+                run.askedQuestion = if (cmd is LiveCommand.TypeText) liveText(
+                    "That text may already be there. Check the last line before continuing.",
+                    "Die tekst staat er mogelijk al. Controleer de laatste regel voordat je doorgaat.",
+                ) else liveText(
                     "The screen hasn't changed. Should I try again?",
                     "Het scherm is niet veranderd. Zal ik het opnieuw proberen?",
                 )
@@ -2866,6 +2910,7 @@ class LiveSessionController(
         if (run.firstActionMs == 0L) run.firstActionMs = elapsedMs(run.turnStarted)
 
         when (cmd) {
+            is LiveCommand.Remember -> run.task.notes = cmd.notes.take(8_000)
             is LiveCommand.TaskTitle -> {
                 run.taskTitle = TaskDistiller.distill(cmd.title)
                 activeTaskTitle = run.taskTitle
@@ -2873,7 +2918,14 @@ class LiveSessionController(
                 safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = frame.monitorIndex)
             }
             is LiveCommand.Done -> {
+                if (conversation.active && run.actedOnFrame) {
+                    // This plan was made before Windows received the input. Observe its result first.
+                    run.discardRemainingInTurn = true
+                    run.needsNavigationSettle = true
+                    return
+                }
                 run.finished = true
+                if (conversation.active) run.lastMessageText = null
                 run.finalCaption = cmd.summary
                 run.discardRemainingInTurn = true
             }
@@ -2965,6 +3017,7 @@ class LiveSessionController(
         }
         if (focused != null) {
             run.consecutiveFocusErrors = 0
+            run.actedOnFrame = true
             val movedMonitor = focused.monitorIndex != frame.monitorIndex
             val changedActive = !focused.title.equals(frame.activeWindow, ignoreCase = true)
             run.targetMonitor = focused.monitorIndex
@@ -3112,6 +3165,7 @@ class LiveSessionController(
             if (conversation.active) {
                 memory.operator(rawLine.take(220))
                 if (isNativeInput(cmd)) {
+                    run.actedOnFrame = true
                     run.lastInput = cmd to frame
                 }
             }

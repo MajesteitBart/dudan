@@ -126,16 +126,13 @@ internal class LiveConversation(
         val approval: LiveApproval?,
         val startedAtMs: Long,
     ) {
-        var probe: Job? = null
         var revision = 0
         var latest = ""
         var focusUncertain = false
-        var tested = ""
         var focused: String? = null
         var executedPrefix: String? = null
         var executedAction: LocalActionResult? = null
         var focusing: Job? = null
-        var diverted = false
     }
 
     fun matches(value: LivePrefs) = prefs?.let {
@@ -276,7 +273,7 @@ internal class LiveConversation(
         if (paused) {
             client?.discardPending()
             onAudioLevel(0f)
-            unfinished.values.forEach { it.probe?.cancel(); it.focusing?.cancel() }
+            unfinished.values.forEach { it.focusing?.cancel() }
             unfinished.clear()
             pendingRuleLead = null
             pendingClarkLead = null
@@ -350,7 +347,7 @@ internal class LiveConversation(
         visuals.invalidateActions()
         generation++
         if (::routing.isInitialized) routing.cancelChildren()
-        unfinished.values.forEach { it.probe?.cancel(); it.focusing?.cancel() }
+        unfinished.values.forEach { it.focusing?.cancel() }
         unfinished.clear()
         pendingRuleLead = null
         pendingClarkLead = null
@@ -382,9 +379,9 @@ internal class LiveConversation(
             mutable.update { it.copy(transcript = "") }
             // A capture reset has no item id. Its probes must never affect later work.
             if (id.isEmpty()) {
-                unfinished.values.forEach { it.probe?.cancel(); it.focusing?.cancel() }
+                unfinished.values.forEach { it.focusing?.cancel() }
                 unfinished.clear()
-            } else unfinished.remove(id)?.let { it.probe?.cancel(); it.focusing?.cancel() }
+            } else unfinished.remove(id)?.let { it.focusing?.cancel() }
             onOverlaySync(state.value)
             return
         }
@@ -407,7 +404,6 @@ internal class LiveConversation(
         }
         unfinished.remove(id)
         if (id.isNotBlank()) completed.add(id)
-        turn.probe?.cancel()
         if (text.length > 2000) return notice(ConversationState.Notice.Routing)
         if (turn.number < accepted) return
 
@@ -494,7 +490,7 @@ internal class LiveConversation(
                 }
             }
 
-            val decision = decide(remaining, partial = false)
+            val decision = decide(remaining)
             ensureActive()
             if (turn.number < accepted) return@launchRoute
             apply(turn, remaining, decision)
@@ -584,20 +580,20 @@ internal class LiveConversation(
         }
     }
 
-    private suspend fun decide(text: String, partial: Boolean): DecisionOutput {
+    private suspend fun decide(text: String): DecisionOutput {
         val obs = visuals.latestObservation()
         val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.activeContextRules().map { it.action }
         val ctx = ConversationContext(
             memory = memory.context(),
-            partial = partial,
+            partial = false,
             pending = approvals.pending.value != null,
-            assignments = if (partial || !addressed.containsMatchIn(text)) emptyList()
+            assignments = if (!addressed.containsMatchIn(text)) emptyList()
             else handoff?.assignments().orEmpty().takeLast(8).map { it.id to it.title },
             recentVisualChanges = recentVisuals,
             openWindows = cachedOpenWindows.take(10),
             activeRules = activeRules,
-            extendedIntents = !partial,
+            extendedIntents = true,
         )
         val input = DecisionInput(
             utterance = text,
@@ -646,43 +642,9 @@ internal class LiveConversation(
         earlyActionableClause: String?,
         isLikelySensitive: Boolean,
     ) {
-        if (turn.number < accepted || turn.diverted || turn.focusing != null || !state.value.sharing) return
-
-        // 1. Sub-200ms redirection while acting, NEVER pausing on asides ("No, that's fine", venting) or Clark handoffs.
-        if (acting()) {
-            val latest = turn.latest
-            if (addressed.containsMatchIn(latest) || addressed.containsMatchIn(text) || hasActiveClarkLead(turn)) return
-            if (isLikelyAside(latest) || isLikelyAside(text)) return
-            val fastSignal = fastRedirectOrStop(latest, acting = true)
-                ?: text.takeIf { it.isNotEmpty() && !it.equals(latest, ignoreCase = true) }?.let { fastRedirectOrStop(it, acting = true) }
-            if (fastSignal != null) {
-                accepted = turn.number
-                turn.diverted = true
-                turn.probe?.cancel()
-                release()
-                if (fastSignal.kind == FastRedirectKind.Cancel) {
-                    reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
-                }
-                return
-            }
-            if (turn.probe?.isActive == true || text.length < 6 ||
-                (text.length - turn.tested.length < 12 && clause.isBlank()) || turn.tested == text
-            ) return
-            turn.tested = text
-            turn.probe = launchRoute {
-                val result = decide(text.take(2000), partial = true)
-                ensureActive()
-                if (!turn.latest.startsWith(text, ignoreCase = true)) return@launchRoute
-                if (turn.number >= accepted && acting() &&
-                    result.intent in listOf(ConversationIntent.Correct, ConversationIntent.Cancel)
-                ) {
-                    accepted = turn.number
-                    turn.diverted = true
-                    release()
-                }
-            }
-            return
-        }
+        // A transcript prefix can still become side-talk, dictation or a Clark assignment.
+        // Leave active work alone until the full utterance has a semantic decision.
+        if (acting() || turn.number < accepted || turn.focusing != null || !state.value.sharing) return
 
         // 2. Real early mid-sentence execution when idle and not sensitive / not Clark / not aside / not mid-split-rule.
         if (isLikelySensitive || addressed.containsMatchIn(turn.latest) || addressed.containsMatchIn(text) ||
@@ -973,12 +935,11 @@ internal class LiveConversation(
 
     private fun desktop(turn: Utterance, text: String, decision: DecisionOutput) {
         if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
-        val currentlyActing = acting() || turn.diverted
+        val currentlyActing = acting()
         val standaloneLocal = LiveSessionController.matchesBackToLocation(text) ||
             grammar.matchAction(text) != null
-        val explicitTopicPivot = isTopicAbandonmentPivot(text)
         val correction = when {
-            explicitTopicPivot -> false
+            decision.intent == ConversationIntent.Replace -> false
             decision.intent == ConversationIntent.Correct -> !standaloneLocal || currentlyActing
             currentlyActing && decision.intent == ConversationIntent.Start && !standaloneLocal -> true
             else -> false

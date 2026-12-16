@@ -41,6 +41,7 @@ class LiveMorningJourneyTest {
     private class Script : Interceptor {
         val prompts = CopyOnWriteArrayList<String>()
         val plans = CopyOnWriteArrayList<String>()
+        val images = CopyOnWriteArrayList<List<String>>()
         val responses = java.util.concurrent.ConcurrentLinkedQueue<String>()
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
@@ -60,6 +61,7 @@ class LiveMorningJourneyTest {
                         text.startsWith("Send") -> "Consequential"
                         text.startsWith("Laat maar") -> "Cancel"
                         text.startsWith("Dat was") -> "End"
+                        context.contains("Acting=true") -> "Replace"
                         else -> "Start"
                     }
                     val choices = body["questions"]!!.jsonArray.single().jsonObject["choices"]!!.jsonArray
@@ -69,6 +71,7 @@ class LiveMorningJourneyTest {
                 "/v1/responses" -> {
                     val prompt = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray
                     check(prompt.any { it.jsonObject["type"] == JsonPrimitive("input_image") })
+                    images.add(prompt.mapNotNull { it.jsonObject["image_url"]?.jsonPrimitive?.content?.substringAfter(',') })
                     plans += prompt.first().jsonObject["text"]!!.jsonPrimitive.content
                     val commands = checkNotNull(responses.poll()) { "Unexpected planner call" }
                     val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
@@ -145,7 +148,7 @@ class LiveMorningJourneyTest {
                 assertTrue(helper.isHelperActing)
                 assertEquals(before, helper.actions.count { it == "cancel" })
                 speech.partial("Nee, zoom eerst op die opmerking")
-                until { !helper.isHelperActing }
+                assertTrue(helper.isHelperActing)
                 assertFalse(helper.actions.any { it.startsWith("click:") })
                 script.responses.add("press ctrl+plus")
                 script.responses.add("done \"Ingezoomd\"")
@@ -201,6 +204,64 @@ class LiveMorningJourneyTest {
                 mock.release.countDown()
                 live.stopService()
             }
+        }
+    }
+
+    @Test fun pageToNoteSurvivesWindowChangeEmptyPlanAndPrematureDone() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val windows = listOf(HelperWindow(7, "Browser", "browser.exe"), HelperWindow(8, "Notes", "notes.exe", monitorIndex = 1))
+        val page = HelperFrame(activeWindow = "Browser", jpegB64 = "page", foregroundHwnd = 7)
+        val note = page.copy(activeWindow = "Notes", jpegB64 = "note", foregroundHwnd = 8, monitorIndex = 1)
+        val helper = FakeLiveHelper(frame = page, framesByMonitor = mapOf(1 to note), allWindows = windows)
+        val script = Script()
+        val http = OkHttpClient.Builder().addInterceptor(script).build()
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+        lateinit var speech: TranscriptReplay
+        val live = LiveSessionController(
+            scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+            prefsProvider = { prefs }, speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+        )
+        suspend fun until(condition: () -> Boolean) {
+            withTimeout(4000) { while (!condition()) delay(5) }
+        }
+        try {
+            live.applyPrefs(prefs)
+            until { live.state.value.helperRunning }
+            live.startConversation(allowApiPlanning = true)
+            until { live.conversation.state.value.sharing }
+            val text = "The reserve opens in April. ".repeat(50) + "\n\npress enter\nEnd of note."
+            // This passage takes over 20s at the native 6ms hold + 8ms gap, even before Shift.
+            assertTrue(typingTimeoutMs(text) > 21_000L)
+            script.responses.add("remember \"April opening. Write the note.\"\nfocus \"Notes\"")
+            script.responses.add("")
+            script.responses.add("type \"$text\"\ndone \"Premature\"")
+            script.responses.add("done \"Checked the note\"")
+            speech.finish("Summarize this page in my notes")
+            until { live.conversation.state.value.reply == "Checked the note" }
+            assertEquals(4, script.plans.size)
+            assertEquals(listOf("page"), script.images.first())
+            assertEquals(listOf("note", "page"), script.images.last())
+            assertTrue(script.plans.last().contains("April opening"))
+            assertTrue(script.plans[2].contains("No usable command"))
+            assertEquals(listOf("type:$text"), helper.actions.filter { it.startsWith("type:") || it.startsWith("press:") })
+
+            // The verification request must not repeat the same text on an unchanged screen.
+            repeat(2) { script.responses.add("type \"Appendix\"\ndone \"Ready\"") }
+            speech.finish("Add a short appendix to the note")
+            until { script.plans.size == 6 && !helper.isHelperActing &&
+                live.conversation.state.value.reply.let { "last line" in it || "laatste regel" in it } }
+            assertEquals(1, helper.actions.count { it == "type:Appendix" })
+            assertFalse(script.plans.last().contains("April opening"))
+            assertEquals(1, script.images.last().size)
+
+            script.responses.add("")
+            script.responses.add("task \"Unclear\"")
+            speech.finish("Find a different proposal")
+            until { script.plans.size == 8 && !helper.isHelperActing }
+            assertTrue(live.conversation.state.value.reply.isNotBlank())
+        } finally {
+            live.stopService()
+            scope.cancel()
         }
     }
 

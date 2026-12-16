@@ -890,7 +890,13 @@ fn send_paced_vk_sequence(inputs: &[INPUT], guard: &Action<'_>) -> Result<(), St
     deliver_paced_vk_sequence(
         inputs,
         || guard.is_aborted(),
-        |slice| guard.send(slice, None, false),
+        |slice| {
+            guard.commit(|| {
+                let hwnd = unsafe { GetForegroundWindow() }.0 as usize as u64;
+                guard.ticket.validate_foreground(hwnd)?;
+                deliver(slice, raw_send)
+            })
+        },
         |slice| {
             let _ = raw_send(slice);
         },
@@ -898,13 +904,31 @@ fn send_paced_vk_sequence(inputs: &[INPUT], guard: &Action<'_>) -> Result<(), St
     )
 }
 
+// Only this already-authorized string may outlive the planning frame. A pause in delivery,
+// takeover, lock or foreground change must stop it. Never renew the original multi-step ticket.
+fn advance_typing(ticket: &mut Ticket, foreground: u64) -> Result<(), String> {
+    if !ticket.fresh() || foreground == 0 || ticket.bound_hwnd != Some(foreground) {
+        return Err("typing_interrupted".into());
+    }
+    ticket.started = Instant::now();
+    Ok(())
+}
+
 /// Lossless per-character typing with native virtual-key injection for standard layout characters
 /// (paced key-hold + Shift-settle with 1ms timer resolution) and paced `KEYEVENTF_UNICODE`
 /// fallback (22ms/code-unit) for dead keys, accented/non-ASCII characters, and surrogate pairs so
 /// Windows 11 WinUI 3 / RichEditD2DPT editors (such as Notepad) never drop, shift-corrupt, or
 /// coalesce `VK_PACKET` bursts.
-pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
-    guard.check_start()?;
+pub fn type_text(text: &str, action: &Action<'_>, foreground: u64) -> Result<(), String> {
+    action.check_start()?;
+    let mut typing = Ticket::lease(
+        action.ticket.id,
+        action.ticket.gen,
+        1,
+        Duration::from_secs(2),
+        foreground,
+        false,
+    );
     let visible: String = text
         .chars()
         .map(|c| {
@@ -923,11 +947,17 @@ pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
     let mut shown = String::with_capacity(visible.len().min(64));
 
     if show_bubble {
-        guard.set_typing_progress(String::new(), true);
+        action.set_typing_progress(String::new(), true);
     }
 
     let mut prev_was_vk = false;
     for (idx, &ch) in chars.iter().enumerate() {
+        let hwnd = unsafe { GetForegroundWindow() }.0 as usize as u64;
+        advance_typing(&mut typing, hwnd)?;
+        let guard = &Action {
+            guard: action.guard,
+            ticket: &typing,
+        };
         if guard.is_aborted() {
             guard.clear_typing_progress();
             return Err("aborted".to_string());
@@ -1020,7 +1050,7 @@ pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
         }
     }
     if show_bubble {
-        guard.set_typing_progress(format_typing_tail(&shown, 42), false);
+        action.set_typing_progress(format_typing_tail(&shown, 42), false);
     }
     Ok(())
 }
@@ -2238,6 +2268,19 @@ mod tests {
         })
         .is_err());
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn typing_progress_renews_only_while_active_in_the_same_window() {
+        let mut ticket = Ticket::lease(7, 42, 1, Duration::from_secs(2), 123, false);
+        for _ in 0..20 {
+            ticket.started -= Duration::from_secs(1);
+            advance_typing(&mut ticket, 123).unwrap();
+        }
+        assert!(advance_typing(&mut ticket, 456).is_err());
+        assert!(advance_typing(&mut ticket, 0).is_err());
+        ticket.started -= Duration::from_secs(3);
+        assert!(advance_typing(&mut ticket, 123).is_err());
     }
 
     #[test]

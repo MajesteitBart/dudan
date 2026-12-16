@@ -121,7 +121,7 @@ class LiveConversationTest {
             assertTrue(releases.isEmpty())
             conversation.speech("Nee, het andere voorstel", false, "item3")
             yield()
-            assertFalse(working)
+            assertTrue(working)
             conversation.speech("Nee, het andere voorstel", true, "item3")
             yield()
             assertTrue(working)
@@ -156,7 +156,7 @@ class LiveConversationTest {
         assertFalse(LiveCommand.Drag(0, 0, 50, 50).requiresLiveApproval(false, activeWindow = "Excalidraw"))
     }
 
-    @Test fun earlyMultiClauseExecutesSafelyWithoutDuplicateReplayAndFastRedirectBeatsDecisions() = runBlocking {
+    @Test fun earlyMultiClauseExecutesOnceAndRedirectWaitsForFinalDecision() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val helper = FakeLiveHelper(
             capabilities = setOf("authorize_turn", "launch_app"),
@@ -231,12 +231,15 @@ class LiveConversationTest {
             assertTrue("Aside partial must not trigger release", releases.isEmpty())
             assertTrue("Aside partial must skip Decisions completely", decisionCalls.isEmpty())
 
-            // 3. Fast redirect while acting halts work in <5ms WITHOUT waiting for Decisions!
             conversation.speech("Nee, het andere venster", final = false, id = "t3", revision = 1)
             yield()
-            assertFalse("Fast redirect must halt active work immediately", working)
-            assertEquals(1, releases.size)
-            assertTrue("Fast redirect halted before needing a Decisions probe", decisionCalls.isEmpty())
+            assertTrue(working)
+            assertTrue(releases.isEmpty())
+            assertTrue(decisionCalls.isEmpty())
+            conversation.speech("Nee, het andere venster", final = true, id = "t3")
+            yield()
+            assertEquals(listOf("F:Nee, het andere venster"), decisionCalls)
+            assertTrue(desktopGoals.last().contains("Nee, het andere venster"))
         } finally {
             conversation.stop()
             scope.cancel()
@@ -868,7 +871,7 @@ class LiveConversationTest {
         }
     }
 
-    @Test fun nextTabRuleFiresCtrlTabAndFastRedirectWorksOnFirstUnstableDelta() = runBlocking {
+    @Test fun nextTabRuleFiresCtrlTabAndOnlyClearCommandsInterrupt() = runBlocking {
         // 1. Grammar matches next/previous tab phrases BEFORE FOCUS_PREFIX.
         val grammar = LocalCommandGrammar()
         for (phrase in listOf(
@@ -902,8 +905,15 @@ class LiveConversationTest {
                 }
             },
             gate = object : DecisionBackend {
-                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput =
-                    DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    check(input.conversation?.partial == false)
+                    val intent = when (input.utterance) {
+                        "You can leave it there" -> ConversationIntent.Cancel
+                        "I would prefer a sketch in Paint instead" -> ConversationIntent.Replace
+                        else -> ConversationIntent.Ignore
+                    }
+                    return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = intent)
+                }
             },
             approvals = LiveApprovals(),
             acting = { working },
@@ -927,17 +937,27 @@ class LiveConversationTest {
                 localExecuted.single().first,
             )
 
-            // 3. Fast mid-action redirect fires on turn.latest even when stableText is still empty,
-            //    and the SAME turn's Final still runs decide/execute!
             working = true
-            conversation.speech(raw = "Actually", final = false, id = "redir1", revision = 1, stable = "")
+            conversation.speech("Actually", final = false, id = "aside", revision = 1, stable = "")
+            conversation.speech("Actually, that's fine", final = true, id = "aside")
+            conversation.speech("Stop", final = false, id = "street")
+            conversation.speech("Stop by the store on your way home", final = true, id = "street")
+            conversation.speech("Wacht", final = false, id = "talk")
+            conversation.speech("", final = false, id = "talk")
             yield()
-            assertFalse("Unstable first delta 'Actually' must release active work immediately", working)
+            assertTrue(working)
+            assertTrue(releases.isEmpty())
+            assertTrue(desktopGoals.isEmpty())
+
+            conversation.speech("You can leave it there", final = true, id = "stop")
+            yield()
+            assertFalse(working)
             assertEquals(1, releases.size)
 
-            conversation.speech(raw = "Actually, switch to Notepad", final = true, id = "redir1")
+            working = true
+            conversation.speech("I would prefer a sketch in Paint instead", final = true, id = "redir1")
             yield()
-            assertEquals(listOf("Actually, switch to Notepad"), desktopGoals)
+            assertEquals(listOf("I would prefer a sketch in Paint instead"), desktopGoals)
             assertTrue(working)
         } finally {
             conversation.stop()
@@ -1428,8 +1448,14 @@ class LiveConversationTest {
                 }
             },
             gate = object : DecisionBackend {
-                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput =
-                    DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    val intent = when {
+                        input.utterance.startsWith("Laat maar") -> ConversationIntent.Replace
+                        input.acting -> ConversationIntent.Correct
+                        else -> ConversationIntent.Start
+                    }
+                    return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = intent)
+                }
             },
             approvals = LiveApprovals(),
             acting = { working },
@@ -1449,8 +1475,7 @@ class LiveConversationTest {
             assertEquals(1, executedGoals.size)
             assertTrue(working)
 
-            // Even if the decision model labels an additive mid-task follow-up as Start,
-            // LiveConversation must preserve the unfinished active goal via Correct.
+            // A refinement preserves the unfinished goal.
             conversation.speech("Make the middle one green", final = true, id = "t2")
             yield()
             assertEquals(2, executedGoals.size)
@@ -1460,12 +1485,10 @@ class LiveConversationTest {
                     executedGoals[1].contains("Correction: Make the middle one green"),
             )
 
-            // Wait-prefixed refinement ("Wacht, voor Breda...") halts active work on partial (turn.diverted = true)
-            // and MUST still preserve the unfinished active goal when the final arrives, whereas an explicit
-            // topic-abandonment pivot ("Laat maar, zet in een nieuw kladblokje...") replaces it cleanly.
+            // Wait for the rest of a hesitation, then preserve the goal on refinement.
             conversation.speech("Wacht", final = false, id = "t3", revision = 1)
             yield()
-            assertFalse("Partial 'Wacht' should halt active work", working)
+            assertTrue("An unfinished Wacht can still be an aside", working)
             conversation.speech("Wacht, voor Breda moet het 146 zijn", final = true, id = "t3")
             yield()
             assertEquals(3, executedGoals.size)
@@ -1499,6 +1522,18 @@ class LiveConversationTest {
         )
         assertFalse("ApprovalAllow must never be offered without 4-digit voice code", "ApprovalAllow" in choices)
         assertTrue("ApprovalDeny remains available without code", "ApprovalDeny" in choices)
+    }
+
+    @Test fun typingOnlyReplansWhenTheHelperRejectedInputBeforeDelivery() {
+        for (reason in listOf("foreground_changed", "planning frame required", "stale frame")) {
+            val rejected = IllegalStateException(reason)
+            assertSame(rejected, typingFailure(rejected))
+        }
+        assertTrue(typingFailure(IllegalStateException("typing_interrupted")) is TypingInterrupted)
+        assertTrue(typingFailure(HelperCaptureBlockedException()) is TypingInterrupted)
+        assertTrue(typingFailure(java.io.IOException("Typing timed out")) is TypingInterrupted)
+        val cancelled = CancellationException("physical takeover")
+        assertSame(cancelled, typingFailure(cancelled))
     }
 
     @Test fun replanAfterTargetChangeRearmsFreshGenerationUnderStrictNativeGuard() = runBlocking {

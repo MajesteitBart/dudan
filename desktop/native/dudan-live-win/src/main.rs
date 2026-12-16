@@ -866,7 +866,15 @@ fn worker_command(
             json!({})
         }
         Command::TypeText { text } => {
-            type_text(&text, &action)?;
+            // After typing starts, a failure may mean partial delivery. Never classify it as a
+            // stale planning frame that the caller can retry from the beginning.
+            type_text(&text, &action, fg_hwnd).map_err(|err| {
+                if err == privacy::BLOCKED {
+                    err
+                } else {
+                    "typing_interrupted".to_string()
+                }
+            })?;
             json!({})
         }
         Command::Press { chord } => {
