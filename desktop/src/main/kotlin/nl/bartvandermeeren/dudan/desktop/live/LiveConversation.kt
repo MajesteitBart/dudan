@@ -163,7 +163,11 @@ internal class LiveConversation(
         val text = raw.trim()
         if (text.isEmpty()) {
             mutable.update { it.copy(transcript = "") }
-            unfinished.remove(id)?.probe?.cancel()
+            // A capture reset has no item id. Its probes must never affect later work.
+            if (id.isEmpty()) {
+                unfinished.values.forEach { it.probe?.cancel(); it.focusing?.cancel() }
+                unfinished.clear()
+            } else unfinished.remove(id)?.let { it.probe?.cancel(); it.focusing?.cancel() }
             return
         }
         val turn = unfinished.getOrPut(id) {
@@ -240,7 +244,7 @@ internal class LiveConversation(
                 // The native helper also matches substrings. Never let it pick between windows.
                 if (windows.count { it.title.contains(query, true) || it.process.contains(query, true) } != 1) return@launchRoute
                 if (acting() || turn.number < accepted || !state.value.sharing || window.focused ||
-                    window.hwnd == 0L || !turn.latest.startsWith(prefix.value, ignoreCase = true)) return@launchRoute
+                    window.hwnd == 0L || !focusPrefix.find(turn.latest)?.groupValues?.get(1).equals(app, true)) return@launchRoute
                 accepted = turn.number
                 turn.focusUncertain = true
                 focus(window, query)
@@ -279,6 +283,7 @@ internal class LiveConversation(
             ConversationIntent.Cancel -> {
                 accepted = turn.number
                 currentRisk = ActionRisk.Safe
+                replies?.cancel()
                 memory.steer("cancel", "")
                 release()
                 reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
@@ -317,6 +322,7 @@ internal class LiveConversation(
         visuals.invalidateActions("steering")
         val goal = memory.steer(if (correction) "correct" else "start", text) ?: return
         accepted = turn.number
+        replies?.cancel()
         memory.add("user", "\n$text")
         approvals.invalidate()
         currentRisk = when {

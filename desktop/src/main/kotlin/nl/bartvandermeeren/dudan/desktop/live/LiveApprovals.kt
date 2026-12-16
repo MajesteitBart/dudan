@@ -77,7 +77,12 @@ internal fun HelperFrame.sameApprovalTarget(other: HelperFrame) =
 internal fun LiveCommand.approvalLabel(): String = when (this) {
     is LiveCommand.Click -> {
         val target = label.ifBlank { "($x, $y)" }
-        liveText("Click $target", "Klik op $target") + " ($button × $count)"
+        val side = when (button) {
+            "right" -> liveText("right", "rechts")
+            "middle" -> liveText("middle", "midden")
+            else -> liveText("left", "links")
+        }
+        liveText("Click $target", "Klik op $target") + " ($side × $count)"
     }
     is LiveCommand.Press -> liveText("Press $chord", "Druk op $chord")
     is LiveCommand.TypeText -> liveText("Type “$text”", "Typ “$text”")

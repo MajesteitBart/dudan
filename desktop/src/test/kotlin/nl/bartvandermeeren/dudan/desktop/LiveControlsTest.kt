@@ -17,6 +17,73 @@ import org.junit.Test
 
 @OptIn(ExperimentalTestApi::class)
 class LiveControlsTest {
+    @Test fun spokenWordsAndConsentFollowTheRunningSession() {
+        val original = Locale.getDefault()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val helper = FakeLiveHelper().apply { isRunning = true }
+        val http = OkHttpClient.Builder().addInterceptor { error("No network") }.build()
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+        lateinit var emit: (SpeechEvent) -> Unit
+        var opened = 0
+        var closed = 0
+        val live = LiveSessionController(
+            scope, helper, DecisionGate(http), StreamingPlanner(http), SpeechTranscriber(http),
+            prefsProvider = { prefs },
+            speechFactory = { _, callback ->
+                emit = callback
+                object : RealtimeSpeech {
+                    override fun start() { opened++ }
+                    override fun close() { closed++ }
+                }
+            },
+        )
+        try {
+            Locale.setDefault(Locale.US)
+            runDesktopComposeUiTest(width = 500, height = 380) {
+                setContent {
+                    val session by live.conversation.state.collectAsState()
+                    DudanTheme {
+                        Surface {
+                            if (session.active) ConversationBar(session, live)
+                            else LiveSessionControls(session, prefs, true, false, live::startConversation, live::stopConversation)
+                        }
+                    }
+                }
+                onNodeWithText("Start microphone").assertIsNotEnabled()
+                onNodeWithText("Use my API key", substring = true).performClick()
+                onNodeWithText("Start microphone").performClick()
+                waitForText("Connecting")
+                onNodeWithText("Share screen").assertIsNotEnabled()
+                runOnIdle { emit(SpeechEvent.Ready) }
+                waitForText("Microphone on")
+                assertTrue(helper.snapshotMonitors.isEmpty())
+                assertEquals(1, opened)
+                runOnIdle { emit(SpeechEvent.Partial("Open my", itemId = "one", revision = 1)) }
+                waitForText("Open my")
+                runOnIdle { emit(SpeechEvent.Partial("Open my proposal", itemId = "one", revision = 2)) }
+                waitForText("Open my proposal")
+                shot("live-session-mic")
+                onNodeWithText("Share screen").performClick()
+                waitForText("Mic and screen active")
+                waitUntil(timeoutMillis = 2000) { live.conversation.visuals.state.value.framesObserved > 0 }
+                onNodeWithText("Stop sharing").performClick()
+                waitForText("Microphone on")
+                assertFalse(live.conversation.visuals.hasConsent)
+                onNodeWithText("End session").performClick()
+                waitForText("Start microphone")
+                onNodeWithText("Start microphone").assertIsNotEnabled()
+                assertEquals(1, closed)
+                runOnIdle { emit(SpeechEvent.Final("Old words", itemId = "one")) }
+                onNodeWithText("Old words").assertDoesNotExist()
+                assertNull(live.approval.value)
+            }
+        } finally {
+            live.stopService()
+            scope.cancel()
+            Locale.setDefault(original)
+        }
+    }
+
     @Test fun startRequiresKeyAndControlsRenderCleanlyInEnglishAndDutch() {
         val original = Locale.getDefault()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
