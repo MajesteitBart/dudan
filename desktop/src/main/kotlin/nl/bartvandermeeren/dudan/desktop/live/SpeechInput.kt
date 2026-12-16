@@ -6,8 +6,6 @@ import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.sound.sampled.AudioFormat
-import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.DataLine
 import javax.sound.sampled.TargetDataLine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -242,10 +240,37 @@ interface AlwaysOnPcmSource {
     fun close()
 }
 
+private val ALWAYS_ON_CAPTURE_SPECS = listOf(
+    CaptureSpec(AudioFormat(16_000f, 16, 1, true, false), decimation = 1, channels = 1),
+    CaptureSpec(AudioFormat(48_000f, 16, 1, true, false), decimation = 3, channels = 1),
+    CaptureSpec(AudioFormat(48_000f, 16, 2, true, false), decimation = 3, channels = 2),
+    CaptureSpec(AudioFormat(16_000f, 16, 2, true, false), decimation = 1, channels = 2),
+)
+
 private class TargetDataLinePcmSource(
     private val line: TargetDataLine,
+    private val decimation: Int = 1,
+    private val channels: Int = 1,
 ) : AlwaysOnPcmSource {
-    override fun read(buffer: ByteArray): Int = runCatching { line.read(buffer, 0, buffer.size) }.getOrDefault(-1)
+    private var rawBuffer = ByteArray(0)
+
+    override fun read(buffer: ByteArray): Int = runCatching {
+        if (decimation == 1 && channels == 1) {
+            return@runCatching line.read(buffer, 0, buffer.size)
+        }
+        val alignedOutBytes = buffer.size - (buffer.size % 2)
+        if (alignedOutBytes <= 0) return@runCatching 0
+        val neededRaw = alignedOutBytes * decimation * channels
+        if (rawBuffer.size < neededRaw) rawBuffer = ByteArray(neededRaw)
+        var offset = 0
+        while (offset < neededRaw) {
+            val r = line.read(rawBuffer, offset, neededRaw - offset)
+            if (r <= 0) break
+            offset += r
+        }
+        if (offset <= 0) return@runCatching -1
+        downsampleToMonoPcm16(rawBuffer, offset, decimation, channels, buffer)
+    }.getOrDefault(-1)
 
     override fun close() {
         runCatching { line.stop() }
@@ -253,14 +278,30 @@ private class TargetDataLinePcmSource(
     }
 }
 
-private fun openDefaultAlwaysOnPcmSource(): AlwaysOnPcmSource {
-    val format = AudioFormat(16_000f, 16, 1, true, false)
-    val info = DataLine.Info(TargetDataLine::class.java, format)
-    val target = AudioSystem.getLine(info) as TargetDataLine
-    target.open(format, 6400)
-    target.start()
-    return TargetDataLinePcmSource(target)
+internal fun openAlwaysOnPcmSource(preferredDevice: String = ""): AlwaysOnPcmSource {
+    var lastFailure: Exception? = null
+    for (spec in ALWAYS_ON_CAPTURE_SPECS) {
+        try {
+            val target = LiveAudioDevices.resolveTargetDataLine(preferredDevice, spec.format)
+            try {
+                target.open(spec.format, spec.rawFrameBytes(6400))
+                target.start()
+                return TargetDataLinePcmSource(target, spec.decimation, spec.channels)
+            } catch (err: Throwable) {
+                runCatching { target.close() }
+                throw err
+            }
+        } catch (err: Exception) {
+            lastFailure = err
+            if (err is IllegalArgumentException && err.message?.startsWith(LiveAudioDevices.NOT_FOUND_PREFIX) == true) {
+                throw err
+            }
+        }
+    }
+    throw lastFailure ?: IllegalStateException("No supported capture format available for 16 kHz mono")
 }
+
+private fun openDefaultAlwaysOnPcmSource(): AlwaysOnPcmSource = openAlwaysOnPcmSource("")
 
 /**
  * Full-duplex hands-free always-on microphone listener using [VoiceActivityDetector] locally on Windows.
@@ -406,6 +447,7 @@ class SpeechTranscriber(http: OkHttpClient) {
                     assistantName = assistantName,
                 )
                 val needsRetry = containsUnsupportedScript(first.text) ||
+                    looksLikeFrisianOrAfrikaans(first.text) ||
                     (first.detectedLanguage != null && !isAllowedLanguage(first.detectedLanguage))
                 val finalText = if (needsRetry) {
                     val retried = runCatching {
@@ -518,9 +560,9 @@ class SpeechTranscriber(http: OkHttpClient) {
             val name = sanitizeAssistantName(assistantName)
             val extra = if (name.isNotEmpty() && !name.equals("Dudan", ignoreCase = true)) ", $name" else ""
             return "The speaker only speaks Dutch (Nederlands) or English, often mixing both in short Windows desktop commands " +
-                "(for example Dudan$extra, Chrome, Slack, Outlook, Calendar, Notes). " +
-                "Transcribe strictly in Dutch or English only, keeping whichever language is spoken without translating. " +
-                "Never output German, French, Spanish, Welsh, or any other language or non-Latin script."
+                "(for example Dudan$extra, Clark, Chrome, GitHub, Excalidraw, Marktplaats, Slack, Outlook, Calendar, Notes). " +
+                "Transcribe strictly in Dutch (Netherlands) or English only, keeping whichever language is spoken without translating. " +
+                "Never output Afrikaans, West Frisian (Frysk), German, French, Spanish, Welsh, or any other language or non-Latin script."
         }
 
         internal fun whisperVocab(assistantName: String = ""): String {
@@ -558,6 +600,28 @@ class SpeechTranscriber(http: OkHttpClient) {
         internal fun isAllowedLanguage(raw: String): Boolean {
             val norm = raw.trim().lowercase()
             return norm in ALLOWED_LANGUAGES || norm.startsWith("en-") || norm.startsWith("nl-")
+        }
+
+        private val FRISIAN_OR_AFRIKAANS_MARKERS = listOf(
+            // West Frisian orthography markers (never valid Dutch or English)
+            Regex("""(?i)\byn\s+"""),
+            Regex("""(?i)\bmyn\s+"""),
+            Regex("""(?i)\b(?:op|yn|fan|mei)\s+'e\b"""),
+            Regex("""(?i)\b(?:sjoch|frysk|finster|hjir|dêr|wêr|hâld|geane|nei\s+de|fan\s+de|mei\s+de)\b"""),
+            // Afrikaans & shared Frisian/Afrikaans markers
+            Regex("""(?i)\bkyk\b"""),
+            Regex("""(?i)\b(?:skerm|skryf|skakel|asseblief|baie|hierdie|daardie)\b"""),
+            Regex("""(?i)\b(?:maak\s+oop|vir\s+(?:my|die|jou|ons)|ek\s+(?:wil|het|kan|sal|sien|kyk)|gaan\s+na\s+die)\b"""),
+            Regex("""(?i)\b(?:kan|werk|het|is|doen|wil)\s+nie\b"""),
+        )
+
+        /**
+         * Lightweight detector for West Frisian or Afrikaans drift from bilingual Dutch/English STT,
+         * allowing [transcribe] to retry pinned to `language="nl"`.
+         */
+        internal fun looksLikeFrisianOrAfrikaans(text: String): Boolean {
+            if (text.isBlank()) return false
+            return FRISIAN_OR_AFRIKAANS_MARKERS.any { it.containsMatchIn(text) }
         }
 
         internal fun containsUnsupportedScript(text: String): Boolean {

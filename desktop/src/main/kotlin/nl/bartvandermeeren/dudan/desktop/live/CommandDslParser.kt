@@ -5,16 +5,21 @@ package nl.bartvandermeeren.dudan.desktop.live
  * Each line is parsed and executed the millisecond its newline arrives over SSE.
  */
 object CommandDslParser {
-    private val RISKY_KEYWORDS = listOf(
-        "send", "verstuur", "verzenden", "delete", "verwijder", "remove permanently",
-        "pay", "betaal", "purchase", "koop", "buy now", "place order", "bestel",
-        "submit payment", "merge", "publish", "publiceren", "format", "wipe", "shutdown",
-        "transfer", "overmaken", "confirm order", "bevestig bestelling",
+    private val RISKY_KEYWORDS_REGEX = Regex(
+        """(?i)(?<![\p{L}\d])(?:""" + listOf(
+            "send", "resend", "verstuur", "versturen", "verzend", "verzenden",
+            "delete", "deleting", "verwijder", "verwijderen", "remove", "removing",
+            "pay", "paying", "payment", "betaal", "betalen", "purchase", "koop", "kopen", "buy", "buying",
+            "checkout", "check out", "place order", "bestel", "bestellen", "bestelling plaatsen", "submit payment",
+            "publish", "publishing", "publiceer", "publiceren", "deploy", "deploying", "merge", "merging",
+            "transfer", "overmaken", "grant", "revoke", "approve", "goedkeuren",
+            "confirm order", "bevestig bestelling", "format disk", "format drive", "format volume", "schijf formatteren", "wipe", "shutdown",
+        ).joinToString("|") { Regex.escape(it) } + """)(?![\p{L}\d])""",
     )
 
     fun isRiskyLabel(label: String): Boolean {
-        val lower = label.lowercase()
-        return RISKY_KEYWORDS.any { lower.contains(it) }
+        if (label.isBlank()) return false
+        return RISKY_KEYWORDS_REGEX.containsMatchIn(label)
     }
 
     fun parseLine(rawLine: String): LiveCommand? {
@@ -41,6 +46,17 @@ object CommandDslParser {
             "triple_click", "tclick" -> parseClick(rest, button = "left", count = 3, forcedRisky = forcedRisky)
             "right_click", "rclick", "rightclick" -> parseClick(rest, button = "right", count = 1, forcedRisky = forcedRisky)
             "middle_click", "mclick" -> parseClick(rest, button = "middle", count = 1, forcedRisky = forcedRisky)
+            "click_el", "click_element", "el_click" -> parseClickElement(rest, defaultButton = "left", count = 1, forcedRisky = forcedRisky)
+            "double_click_el", "dclick_el", "double_click_element" -> parseClickElement(rest, defaultButton = "left", count = 2, forcedRisky = forcedRisky)
+            "right_click_el", "rclick_el", "right_click_element" -> parseClickElement(rest, defaultButton = "right", count = 1, forcedRisky = forcedRisky)
+            "middle_click_el", "mclick_el" -> parseClickElement(rest, defaultButton = "middle", count = 1, forcedRisky = forcedRisky)
+            "annotate" -> parseAnnotate(rest)
+            "clear_annotations", "clear_annotation", "unannotate" -> LiveCommand.ClearAnnotations
+            "tile", "arrange", "arrange_window" -> parseArrangeWindow(rest)
+            "launch", "open_app", "open_url" -> {
+                val target = unquote(rest).trim()
+                if (target.isEmpty()) null else LiveCommand.LaunchApp(target)
+            }
             "move", "hover" -> {
                 val nums = extractInts(rest, 2) ?: return null
                 LiveCommand.Move(nums[0], nums[1])
@@ -107,6 +123,111 @@ object CommandDslParser {
         return LiveCommand.Click(nums[0], nums[1], button = button, count = count, label = label, risky = risky)
     }
 
+    private fun parseClickElement(
+        rest: String,
+        defaultButton: String,
+        count: Int,
+        forcedRisky: Boolean,
+    ): LiveCommand.ClickElement? {
+        val nums = extractInts(rest, 1) ?: return null
+        val elementId = nums[0]
+        if (elementId < 0) return null
+        val headTokens = rest.substringBefore('"').trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        val button = headTokens.drop(1).firstOrNull { it.lowercase() in setOf("left", "right", "middle") }?.lowercase()
+            ?: defaultButton
+        val label = extractQuotedTail(rest)
+        val risky = forcedRisky || isRiskyLabel(label)
+        return LiveCommand.ClickElement(
+            elementId = elementId,
+            button = button,
+            count = count,
+            label = label,
+            risky = risky,
+        )
+    }
+
+    private fun parseAnnotate(rest: String): LiveCommand.Annotate? {
+        if (rest.isEmpty()) return null
+        val rawKind = rest.substringBefore(' ').lowercase()
+        val kind = when (rawKind) {
+            "circle", "ring", "oval" -> "circle"
+            "box", "rect", "rectangle" -> "box"
+            "arrow", "point", "pointer" -> "arrow"
+            "callout", "note", "badge", "label" -> "callout"
+            else -> return null
+        }
+        val body = rest.substringAfter(' ', "").trim()
+        if (body.isEmpty()) return null
+        val colorHex = COLOR_HEX_REGEX.find(stripQuotedSegments(body))?.value.orEmpty()
+        val label = extractQuotedTail(body)
+        val head = body.substringBefore('"')
+        val nums = Regex("""-?\d+""").findAll(head.replace(COLOR_HEX_REGEX, " "))
+            .mapNotNull { it.value.toIntOrNull() }
+            .toList()
+        return when (kind) {
+            "circle", "box" -> {
+                if (nums.size < 4) return null
+                LiveCommand.Annotate(
+                    kind = kind,
+                    x = nums[0],
+                    y = nums[1],
+                    w = nums[2].coerceAtLeast(1),
+                    h = nums[3].coerceAtLeast(1),
+                    label = label,
+                    colorHex = colorHex,
+                )
+            }
+            "arrow", "callout" -> {
+                if (nums.size < 2) return null
+                val w = if (nums.size >= 4) nums[2] else 0
+                val h = if (nums.size >= 4) nums[3] else 0
+                LiveCommand.Annotate(
+                    kind = kind,
+                    x = nums[0],
+                    y = nums[1],
+                    w = w,
+                    h = h,
+                    label = label,
+                    colorHex = colorHex,
+                )
+            }
+            else -> null
+        }
+    }
+
+    private fun parseArrangeWindow(rest: String): LiveCommand.ArrangeWindow? {
+        if (rest.isEmpty()) return null
+        val rawLayout = rest.substringBefore(' ').lowercase()
+        val layout = when (rawLayout) {
+            "left", "half_left", "snap_left" -> "left"
+            "right", "half_right", "snap_right" -> "right"
+            "max", "maximize", "maximized", "full", "fullscreen" -> "max"
+            "min", "minimize", "minimized" -> "min"
+            "restore", "normal", "unmaximize" -> "restore"
+            "top", "up" -> "top"
+            "bottom", "down" -> "bottom"
+            "center", "centre" -> "center"
+            else -> return null
+        }
+        val tail = rest.substringAfter(' ', "").trim()
+        if (tail.isEmpty()) return LiveCommand.ArrangeWindow(layout = layout)
+        val quotedTarget = extractQuotedTail(tail)
+        val outsideQuotes = stripQuotedSegments(tail).trim()
+        val monitorRegex = Regex("""\b(?:(?:monitor|screen|mon)\s+)?(\d+)\b""", RegexOption.IGNORE_CASE)
+        val monitorIdx = monitorRegex.find(outsideQuotes)?.groupValues?.get(1)?.toIntOrNull()
+        val target = if (quotedTarget.isNotEmpty()) {
+            quotedTarget
+        } else {
+            outsideQuotes.replace(monitorRegex, "").replace(Regex("""\s+"""), " ").trim()
+        }
+        return LiveCommand.ArrangeWindow(layout = layout, target = target, monitorIndex = monitorIdx)
+    }
+
+    private fun stripQuotedSegments(text: String): String =
+        text.replace(Regex(""""(?:\\.|[^"\\])*""""), " ")
+
+    private val COLOR_HEX_REGEX = Regex("""#[0-9A-Fa-f]{6}\b""")
+
     private fun parseScroll(rest: String): LiveCommand.Scroll? {
         val lower = rest.lowercase()
         if (lower.startsWith("down")) {
@@ -136,6 +257,17 @@ object CommandDslParser {
     private fun extractQuotedTail(text: String): String {
         val firstQuote = text.indexOf('"')
         if (firstQuote < 0) return ""
+        var i = firstQuote + 1
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '\\' && i + 1 < text.length) {
+                i += 2
+            } else if (c == '"') {
+                return unquote(text.substring(firstQuote, i + 1))
+            } else {
+                i++
+            }
+        }
         return unquote(text.substring(firstQuote))
     }
 

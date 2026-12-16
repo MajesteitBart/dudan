@@ -41,6 +41,18 @@ When another app already holds the quick question's keys, Settings > Keyboard sh
 
 Dudan Live uses the local keyboard, mouse and screen. Enable it in Settings when you want to control this PC. Agent screen controls a remote desktop. Phone control stays on Android.
 
+### Hands-free conversation
+
+In **Settings > Dudan Live**, enable Dudan Live, save your OpenAI API key, and choose **Allow screen control** if you want Dudan to see and operate Windows immediately. You can also sign in with ChatGPT as an optional fallback; an OpenAI API key is used first for `gpt-live-transcribe`, `gpt-6-luna` routing via the Decisions API, and fast priority-tier `gpt-6.1-terra` visual planning (`gpt-6.3-astra` remains selectable under **Advanced**). Under **Controls and safety**, pick a specific Windows microphone (or set `DUDAN_LIVE_MIC`) without changing the Windows default input device.
+
+Choose **Start Live** (or tap the Live hotkey or tray toggle) to start a single unified hands-free conversation in English and Dutch. A discreet floating top pill shows listening, live words, thinking, and acting without opening an extra session window; transient frameless cards appear only for sensitive approvals, earlier-screen recall, brief answers, or Clark notifications.
+
+When **Allow screen control** is on, changed frames stay in local memory for up to five minutes so you can ask about earlier screens, while Dudan always checks a fresh view before sending input. Turning screen control off clears that history and keeps the microphone on.
+
+Try “Dudan, open Mail and find the proposal.” If a single matching Mail window is already open, Dudan can switch to it while you finish speaking. Correct or refine it in either language, for example “Nee, het andere voorstel.” Casual asides never interrupt active work. Address [Clark assignments](windows-live-handoff.md) to Clark directly: “Hey Clark, investigate failed build 42. Meanwhile open the second pull request” sends only the first part to Booper and runs the desktop step locally. Live does not forward your screen to Clark.
+
+For a sensitive step (sending, deleting, paying, publishing, merging, or changing permissions), check the exact action and screen. Choose **Allow once** or speak the approval and four-digit number shown. Any change of window, screen content, or recipient invalidates the approval. Silence cancels the request after a minute. Physical mouse or keyboard takeover cancels desktop work immediately. To stop Live, ask Dudan to end the session, press Esc twice, click the pill stop button, or use the tray menu.
+
 A local voice app can send a one-shot question and image through the [Windows voice inbox](../desktop/src/main/kotlin/nl/bartvandermeeren/dudan/desktop/VoiceInbox.kt). The sender encrypts the packet for the current Windows user with DPAPI. The default protocol label is `dudan-voice/ask-dudan/v1`. To match an existing sender, put its label in a UTF-8 `protocol.txt` file in `%LOCALAPPDATA%\dudan-voice` or the test profile's `voice-inbox` directory. Only use senders you trust with your agent. Accepted questions start a separate chat.
 
 ## Build

@@ -69,6 +69,11 @@ import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
 
 fun main(args: Array<String>) {
+    if (args.contains("--live-test-smoke")) kotlin.system.exitProcess(2)
+    startDesktop()
+}
+
+internal fun startDesktop() {
     var showFromOutside: () -> Unit = {}
     val instance = SingleInstance { SwingUtilities.invokeLater { showFromOutside() } }
     if (!instance.claim(showExisting = true)) return
@@ -128,7 +133,7 @@ fun main(args: Array<String>) {
             notifiedSession = null
             showMain()
         }
-        val tray = remember { DesktopTray(DesktopIcons.trayImage(), "dudan", onOpen = ::openFromTray, onMenu = { trayMenuAt = it }) }
+        val tray = remember { DesktopTray(DesktopIcons.trayImage(), LiveTestLauncher.displayName, onOpen = ::openFromTray, onMenu = { trayMenuAt = it }) }
         DisposableEffect(tray) { onDispose { tray.remove() } }
 
         // The quick question's keys (Ctrl+Alt+Space unless changed), unless removed or another app holds them.
@@ -183,18 +188,14 @@ fun main(args: Array<String>) {
                 at, vm,
                 onOpen = ::showMain,
                 onQuickAsk = quick::open,
-                onLive = { vm.openLiveSettings() },
-                onToggleAlwaysOn = {
-                    val livePrefs = vm.prefs.value.live
-                    when {
-                        livePrefs.activationMode != nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode.AlwaysOn -> {
-                            vm.live.setAlwaysOnPaused(false)
-                            vm.update { setLivePrefs { it.copy(activationMode = nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode.AlwaysOn) } }
-                        }
-                        vm.live.state.value.alwaysOnPaused -> vm.live.setAlwaysOnPaused(false)
-                        else -> vm.update { setLivePrefs { it.copy(activationMode = nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode.PushToTalk) } }
+                onToggleLive = {
+                    if (!vm.prefs.value.live.enabled) {
+                        vm.openLiveSettings()
+                    } else {
+                        vm.live.toggleLiveSession(true, vm.prefs.value.live.shareScreenOnStart)
                     }
                 },
+                onLiveSettings = { vm.openLiveSettings() },
                 onQuit = {
                     vm.live.stopService()
                     inboxScope.cancel()
@@ -217,14 +218,14 @@ fun main(args: Array<String>) {
             mainVisible = false
             if (!toldAboutTray) {
                 toldAboutTray = true
-                tray.notify("dudan", trayRunning)
+                tray.notify(LiveTestLauncher.displayName, trayRunning)
             }
         }
         Window(
             onCloseRequest = ::hideToTray,
             visible = mainVisible,
             state = mainState,
-            title = "dudan",
+            title = LiveTestLauncher.displayName,
             icon = null,
             onPreviewKeyEvent = { event -> mainWindowKeys(event, vm, overlay) },
         ) {
@@ -333,6 +334,13 @@ fun main(args: Array<String>) {
             }
         }
 
+        LiveControlWindows(
+            vm = vm,
+            onOpenClarkThread = { sessionId ->
+                vm.openLiveClarkThread(sessionId)
+                showMain()
+            },
+        )
         if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) })
         }
     } finally {
@@ -407,7 +415,7 @@ private fun QuickAskWindow(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -
     Window(
         onCloseRequest = quick::close,
         state = rememberWindowState(size = DpSize(width, 640.dp), position = position),
-        title = "dudan",
+        title = LiveTestLauncher.displayName,
         undecorated = true,
         transparent = true,
         alwaysOnTop = true,

@@ -7,10 +7,10 @@ import kotlinx.serialization.json.put
 
 /**
  * Guardrails against runaway token usage and turn-by-turn context re-billing in long-running
- * always-on and Gemini Live sessions.
+ * always-on and Live sessions.
  */
 data class LiveSessionBudgetConfig(
-    /** Compress rolling context (and Gemini Live sliding window) once active context hits this size. */
+    /** Compress rolling context once active context hits this size. */
     val compressionTriggerTokens: Int = 24_000,
     /** Target window size retained after compression. */
     val compressionTargetTokens: Int = 8_000,
@@ -45,6 +45,9 @@ data class LiveSessionUsageSnapshot(
     val sessionResetCount: Int = 0,
     val estimatedCostUsd: Double = 0.0,
     val alertLevel: BudgetAlertLevel = BudgetAlertLevel.Normal,
+    val cachedInputTokens: Long = 0L,
+    val decisionCalls: Int = 0,
+    val decisionTotalLatencyMs: Long = 0L,
 ) {
     val totalTokens: Long get() = inputTokens + outputTokens
 
@@ -64,9 +67,10 @@ data class LiveSessionUsageSnapshot(
 }
 
 /**
- * Tracks real and estimated token consumption, maintains a strictly bounded rolling context
- * across consecutive Live turns, triggers periodic compression and session resets, and produces
- * Gemini Live's `contextWindowCompression` + `sessionResumption` setup config.
+ * Tracks real and estimated token consumption across the Live stack (`gpt-6.1-terra` / `gpt-6.3-astra`
+ * planner turns, `gpt-6-luna` Decisions API calls, and `gpt-live-transcribe` / PTT speech audio),
+ * maintains a strictly bounded rolling context across consecutive Live turns, and triggers periodic
+ * compression and session resets.
  */
 class LiveTokenBudget(
     val config: LiveSessionBudgetConfig = LiveSessionBudgetConfig(),
@@ -77,12 +81,15 @@ class LiveTokenBudget(
     private var lastActivityMs: Long = sessionStartedMs
 
     private var sessionInputTokens: Long = 0L
+    private var sessionCachedInputTokens: Long = 0L
     private var sessionOutputTokens: Long = 0L
     private var cumulativeSinceResetTokens: Long = 0L
     private var activeContextTokens: Int = 0
     private var audioSeconds: Double = 0.0
     private var imageFrames: Int = 0
     private var turns: Int = 0
+    private var decisionCalls: Int = 0
+    private var decisionTotalLatencyMs: Long = 0L
     private var compressionCount: Int = 0
     private var sessionResetCount: Int = 0
     private var estimatedCostUsd: Double = 0.0
@@ -103,6 +110,8 @@ class LiveTokenBudget(
         framesSent: Int = 1,
         audioSecs: Double = 0.0,
         isGeminiLive: Boolean = false,
+        cachedInputTokens: Long = 0L,
+        model: String = LivePrefs.DEFAULT_PLANNER_MODEL,
     ): Boolean = synchronized(lock) {
         val now = clockMs()
         lastActivityMs = now
@@ -116,9 +125,11 @@ class LiveTokenBudget(
                 activeContextTokens.toLong() +
                 350L
             )
+        val cachedTok = cachedInputTokens.coerceIn(0L, inTok)
         val outTok = actualOutputTokens?.takeIf { it > 0 } ?: 64L
 
         sessionInputTokens += inTok
+        sessionCachedInputTokens += cachedTok
         sessionOutputTokens += outTok
         cumulativeSinceResetTokens += inTok + outTok
         activeContextTokens = (activeContextTokens + (framesSent * TOKENS_PER_FRAME).toInt() +
@@ -130,6 +141,8 @@ class LiveTokenBudget(
             framesSent = framesSent,
             audioSecs = audioSecs,
             isGeminiLive = isGeminiLive,
+            cachedInputTokens = cachedTok,
+            model = model,
         )
 
         val cleanTask = distilledTask.trim()
@@ -152,16 +165,43 @@ class LiveTokenBudget(
         false
     }
 
-    /** Records an STT audio clip so Always-on speech cost is also visible in the session meter. */
+    /** Records a `gpt-6-luna` Decisions API call (routing, risk classification, or steering probe). */
+    fun recordDecisionCall(
+        inputTokens: Long,
+        latencyMs: Long = 0L,
+        outputTokens: Long = 16L,
+    ) = synchronized(lock) {
+        val inTok = inputTokens.coerceAtLeast(0L)
+        val outTok = outputTokens.coerceAtLeast(0L)
+        decisionCalls++
+        decisionTotalLatencyMs += latencyMs.coerceAtLeast(0L)
+        sessionInputTokens += inTok
+        sessionOutputTokens += outTok
+        cumulativeSinceResetTokens += inTok + outTok
+        estimatedCostUsd += (inTok / 1_000_000.0) * LUNA_INPUT_USD_PER_M +
+            (outTok / 1_000_000.0) * LUNA_OUTPUT_USD_PER_M
+        lastActivityMs = clockMs()
+    }
+
+    /** Records continuous `gpt-live-transcribe` realtime audio streaming seconds. */
+    fun recordRealtimeAudioSeconds(seconds: Double) = synchronized(lock) {
+        val secs = seconds.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+        if (secs <= 0.0) return@synchronized
+        audioSeconds += secs
+        estimatedCostUsd += secs * REALTIME_AUDIO_USD_PER_SEC
+        lastActivityMs = clockMs()
+    }
+
+    /** Records an STT audio clip so Always-on / PTT speech cost is also visible in the session meter. */
     fun recordSttAudio(durationMs: Long) = synchronized(lock) {
         val secs = (durationMs.coerceAtLeast(0L)) / 1000.0
         audioSeconds += secs
         // OpenAI gpt-4o-mini-transcribe ~$0.003/min ($0.00005/sec).
-        estimatedCostUsd += secs * 0.00005
+        estimatedCostUsd += secs * STT_CLIP_USD_PER_SEC
         lastActivityMs = clockMs()
     }
 
-    /** Records a Gemini Live media burst (changed frames + active speech) with turn re-billing accounting. */
+    /** Legacy Gemini Live burst helper retained for existing budget tests. */
     fun recordGeminiLiveBurst(
         distilledTask: String,
         audioSecs: Double,
@@ -213,6 +253,9 @@ class LiveTokenBudget(
             sessionResetCount = sessionResetCount,
             estimatedCostUsd = estimatedCostUsd,
             alertLevel = alert,
+            cachedInputTokens = sessionCachedInputTokens,
+            decisionCalls = decisionCalls,
+            decisionTotalLatencyMs = decisionTotalLatencyMs,
         )
     }
 
@@ -222,12 +265,15 @@ class LiveTokenBudget(
         sessionStartedMs = now
         lastActivityMs = now
         sessionInputTokens = 0L
+        sessionCachedInputTokens = 0L
         sessionOutputTokens = 0L
         cumulativeSinceResetTokens = 0L
         activeContextTokens = 0
         audioSeconds = 0.0
         imageFrames = 0
         turns = 0
+        decisionCalls = 0
+        decisionTotalLatencyMs = 0L
         compressionCount = 0
         sessionResetCount = 0
         estimatedCostUsd = 0.0
@@ -235,10 +281,7 @@ class LiveTokenBudget(
         compressedSummary = ""
     }
 
-    /**
-     * Builds the exact Gemini Live `setup` payload fields that enforce server-side sliding-window
-     * context compression and seamless session resumption from frame 1.
-     */
+    /** Legacy Gemini Live setup payload helper retained for existing budget tests. */
     fun geminiLiveSetupExtensions(): JsonObject = buildJsonObject {
         put("contextWindowCompression", buildJsonObject {
             put("triggerTokens", config.compressionTriggerTokens.toString())
@@ -272,26 +315,52 @@ class LiveTokenBudget(
         const val TOKENS_PER_FRAME = 258L
         const val TOKENS_PER_AUDIO_SEC = 25.0
 
+        // gpt-6.1-terra: $1.00 / 1M uncached input, $0.05 / 1M cached input, $5.00 / 1M output.
+        const val TERRA_INPUT_USD_PER_M = 1.00
+        const val TERRA_CACHED_INPUT_USD_PER_M = 0.05
+        const val TERRA_OUTPUT_USD_PER_M = 5.00
+
+        // gpt-6.3-astra: ~5x Terra ($5.00 / 1M uncached input, $0.50 / 1M cached input, $25.00 / 1M output).
+        const val ASTRA_INPUT_USD_PER_M = 5.00
+        const val ASTRA_CACHED_INPUT_USD_PER_M = 0.50
+        const val ASTRA_OUTPUT_USD_PER_M = 25.00
+
+        // gpt-6-luna Decisions API classifier rates.
+        const val LUNA_INPUT_USD_PER_M = 0.10
+        const val LUNA_OUTPUT_USD_PER_M = 0.40
+
+        // gpt-live-transcribe realtime audio streaming (~$0.006/min = $0.0001/sec).
+        const val REALTIME_AUDIO_USD_PER_SEC = 0.0001
+        const val STT_CLIP_USD_PER_SEC = 0.00005
+
         internal fun estimateTurnCostUsd(
             inputTokens: Long,
             outputTokens: Long,
             framesSent: Int,
             audioSecs: Double,
             isGeminiLive: Boolean,
+            cachedInputTokens: Long = 0L,
+            model: String = LivePrefs.DEFAULT_PLANNER_MODEL,
         ): Double {
-            return if (isGeminiLive) {
+            if (isGeminiLive) {
                 // Gemini Live paid-tier rates: Audio $3/$12 per 1M, Video $1/1M (~258 tok/frame), Text $0.75/$4.50 per 1M.
                 val audioInTok = (audioSecs.coerceAtLeast(0.0) * TOKENS_PER_AUDIO_SEC).toLong()
                 val frameTok = framesSent.coerceAtLeast(0) * TOKENS_PER_FRAME
                 val textInTok = (inputTokens - audioInTok - frameTok).coerceAtLeast(0L)
-                (audioInTok / 1_000_000.0) * 3.0 +
+                return (audioInTok / 1_000_000.0) * 3.0 +
                     (frameTok / 1_000_000.0) * 1.0 +
                     (textInTok / 1_000_000.0) * 0.75 +
                     (outputTokens / 1_000_000.0) * 4.50
-            } else {
-                // Conservative OpenAI multimodal planner estimate (when metered via API key rather than ChatGPT plan).
-                (inputTokens / 1_000_000.0) * 1.25 + (outputTokens / 1_000_000.0) * 5.0
             }
+            val safeCached = cachedInputTokens.coerceIn(0L, inputTokens.coerceAtLeast(0L))
+            val uncached = (inputTokens - safeCached).coerceAtLeast(0L)
+            val isAstra = model.contains("astra", ignoreCase = true)
+            val inRate = if (isAstra) ASTRA_INPUT_USD_PER_M else TERRA_INPUT_USD_PER_M
+            val cachedRate = if (isAstra) ASTRA_CACHED_INPUT_USD_PER_M else TERRA_CACHED_INPUT_USD_PER_M
+            val outRate = if (isAstra) ASTRA_OUTPUT_USD_PER_M else TERRA_OUTPUT_USD_PER_M
+            return (uncached / 1_000_000.0) * inRate +
+                (safeCached / 1_000_000.0) * cachedRate +
+                (outputTokens.coerceAtLeast(0L) / 1_000_000.0) * outRate
         }
     }
 }

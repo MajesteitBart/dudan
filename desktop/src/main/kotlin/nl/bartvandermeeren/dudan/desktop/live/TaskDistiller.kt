@@ -132,6 +132,11 @@ object TaskDistiller {
                 "ctrl+z" -> "Undo"
                 else -> "Press ${first.chord}"
             }
+            is LiveCommand.ClickElement -> if (first.label.isNotBlank()) "Click ${distill(first.label, maxWords = 3, maxChars = 24)}" else "Click control"
+            is LiveCommand.ArrangeWindow -> "Tile ${first.layout}"
+            is LiveCommand.LaunchApp -> "Open ${distill(first.target, maxWords = 3, maxChars = 24)}"
+            is LiveCommand.Annotate -> if (first.label.isNotBlank()) "Highlight ${distill(first.label, maxWords = 3, maxChars = 24)}" else "Highlight item"
+            LiveCommand.ClearAnnotations -> "Clear highlights"
             is LiveCommand.SetSpeed -> "Cursor speed ${first.speed.id}"
             is LiveCommand.LearnMacro -> "Save shortcut"
             LiveCommand.PauseAlwaysOn -> "Pause listening"

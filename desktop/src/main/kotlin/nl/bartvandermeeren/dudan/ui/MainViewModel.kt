@@ -50,6 +50,7 @@ import nl.bartvandermeeren.dudan.chat.libraryChats
 import nl.bartvandermeeren.dudan.chat.userMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.FileRef
+import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.MAX_ATTACHMENT_BYTES
 import nl.bartvandermeeren.dudan.data.ModelCatalog
@@ -77,6 +78,7 @@ import nl.bartvandermeeren.dudan.desktop.SnoozeOption
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptOAuth
 import nl.bartvandermeeren.dudan.desktop.live.DecisionGate
+import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
 import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
@@ -257,24 +259,24 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     internal var onLiveBringToFront: (() -> Unit)? = null
 
-    internal fun askFromLive(prompt: String, image: PreparedImage?) {
-        if (!settings.value.isConfigured || prompt.isBlank()) return
-        val id = engine.startNew(ModelProfile.Assistant)
-        val origin = TurnOrigin(TurnOrigin.Surface.Live, screenshot = image != null, device = TurnOrigin.Device.Desktop)
-        val images = listOfNotNull(image)
-        if (engine.send(id, prompt, images, origin = origin)) {
-            closeSearch()
-            chatFilter = null
-            screen = Screen.Chat
-            followThreadLink(id)
-            focusComposer = true
-            onLiveBringToFront?.invoke()
-        }
+    internal val liveHandoff = LiveHandoffBinding(engine, scope) {
+        val config = settings.value
+        if (config.isConfigured && config.harness == Harness.Booper)
+            followUps.account?.takeIf { it == config.server.placementAccount() }
+        else null
     }
 
     internal fun openLiveSettings() {
         browseTargets.preference = PreferencePage.Live
         screen = Screen.Settings
+        onLiveBringToFront?.invoke()
+    }
+
+    fun openLiveClarkThread(sessionId: String) {
+        if (sessionId.isBlank()) return
+        closeSearch()
+        chatFilter = null
+        openSession(sessionId)
         onLiveBringToFront?.invoke()
     }
 
@@ -341,7 +343,13 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             tokenResolver = { livePrefs ->
                 val latest = prefs.value.live
                 val base = livePrefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }
-                if (latest.chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(base)) {
+                if (StreamingPlanner.shouldPreferApiKeyForPriority(livePrefs)) {
+                    check(latest.openAiApiKey == livePrefs.openAiApiKey) { "API key changed" }
+                    livePrefs.openAiApiKey.trim()
+                } else if (livePrefs.chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(base)) {
+                    check(latest.chatGpt.hasDirectTokenSharing && latest.chatGpt.subject == livePrefs.chatGpt.subject) {
+                        "ChatGPT session changed"
+                    }
                     val fresh = chatGptOAuth.ensureFreshToken(currentProvider = { prefs.value.live.chatGpt }) { previous, updated ->
                         var persisted = false
                         store.setLivePrefs { live ->
@@ -357,7 +365,8 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
                     }
                     fresh.accessToken
                 } else {
-                    latest.openAiApiKey.trim().ifBlank { livePrefs.openAiApiKey.trim() }
+                    check(latest.openAiApiKey == livePrefs.openAiApiKey) { "API key changed" }
+                    livePrefs.openAiApiKey.trim()
                 }
             },
         ),
@@ -365,7 +374,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         prefsProvider = { prefs.value.live },
         assistantNameProvider = { store.current().assistantName },
         onUpdateSpeed = { speed -> update { setLivePrefs { it.copy(cursorSpeed = speed) } } },
-        onAskAgent = { prompt, image -> scope.launch { askFromLive(prompt, image) } },
+        handoff = liveHandoff,
     )
 
     suspend fun verifyOpenAiKey(apiKey: String, baseUrl: String): Result<String> = withContext(Dispatchers.IO) {
@@ -510,6 +519,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             var allChannels = false
             settings.collect { s ->
                 val account = if (s.isConfigured) s.server.placementAccount() else null
+                if (followUps.account != account || s.harness != Harness.Booper) liveHandoff.reset()
                 followUps.account = account
                 if (previousServer != s.server) marks.use(s.server.placementAccount(), s.pairedRelay)
                 if (!s.isConfigured) {
@@ -1086,6 +1096,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     fun deleteSession(id: String) {
         engine.deleteSession(id) {
+            liveHandoff.forget(id)
             older.value = older.value.copy(items = older.value.items.filterNot { it.id == id })
             marks.forget(id)
             quotes.remove(id)

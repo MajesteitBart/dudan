@@ -1,0 +1,259 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
+import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
+import nl.bartvandermeeren.dudan.desktop.LiveHandoffTest
+import okhttp3.*
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.Assert.*
+import org.junit.Test
+
+/** Only Booper uses a socket, on loopback. OpenAI traffic ends in an in-process interceptor.
+ * Native calls go to a recording helper. No desktop, microphone, account or profile is used. */
+class LiveMorningJourneyTest {
+    private class TranscriptReplay(private val emit: (SpeechEvent) -> Unit) : RealtimeSpeech {
+        private val transcripts = RealtimeTranscripts()
+        private var item = 1
+        var closed = false
+        override fun start() = emit(SpeechEvent.Ready)
+        override fun close() { closed = true }
+        private fun event(type: String, key: String? = null, text: String = "") {
+            val payload = buildJsonObject {
+                put("type", type)
+                put("item_id", "turn$item")
+                put("content_index", 0)
+                if (key != null) put(key, text)
+            }
+            transcripts.receive(payload, speaking = key == "delta").forEach(emit)
+        }
+        fun partial(text: String) = event("conversation.item.input_audio_transcription.delta", "delta", text)
+        fun finish(text: String) {
+            transcripts.committedLocally(System.currentTimeMillis())
+            event("input_audio_buffer.committed")
+            repeat(2) { event("conversation.item.input_audio_transcription.completed", "transcript", text) }
+            item++
+        }
+    }
+
+    private class Script : Interceptor {
+        val prompts = CopyOnWriteArrayList<String>()
+        val plans = CopyOnWriteArrayList<String>()
+        val responses = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val req = chain.request()
+            val body = Json.parseToJsonElement(Buffer().apply { req.body!!.writeTo(this) }.readUtf8()).jsonObject
+            val result = when (req.url.encodedPath) {
+                "/v1/decisions" -> {
+                    val context = body.getValue("input").jsonPrimitive.content
+                    prompts += context
+                    val text = context.substringAfterLast("Latest utterance: ")
+                    val choice = when {
+                        text.startsWith("Hey Clark") -> "Both"
+                        text.startsWith("Clark, check") -> "FollowUp0"
+                        text.startsWith("Clark, investigate") -> "Assign"
+                        text.startsWith("No, that's") -> "Ignore"
+                        text.startsWith("Nee, zoom") -> "Correct"
+                        text.startsWith("What") -> "Question"
+                        text.startsWith("Send") -> "Consequential"
+                        text.startsWith("Laat maar") -> "Cancel"
+                        text.startsWith("Dat was") -> "End"
+                        else -> "Start"
+                    }
+                    val choices = body["questions"]!!.jsonArray.single().jsonObject["choices"]!!.jsonArray
+                    check(choices.any { it.jsonObject["value"] == JsonPrimitive(choice) }) { context }
+                    """{"answers":[{"name":"route","type":"choice","choice":"$choice"}]}"""
+                }
+                "/v1/responses" -> {
+                    val prompt = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray
+                    check(prompt.any { it.jsonObject["type"] == JsonPrimitive("input_image") })
+                    plans += prompt.first().jsonObject["text"]!!.jsonPrimitive.content
+                    val commands = checkNotNull(responses.poll()) { "Unexpected planner call" }
+                    val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
+                    "data: $delta\n\ndata: {\"type\":\"response.completed\"}\n\n"
+                }
+                else -> error("Unexpected request")
+            }
+            return Response.Builder().request(req).code(200).message("OK")
+                .protocol(Protocol.HTTP_1_1).body(result.toResponseBody()).build()
+        }
+    }
+
+    @Test fun oneMorningAcrossDesktopAndTwoClarkThreads() {
+        val mock = LiveHandoffTest.Booper().apply { firstRunDrops = true }
+        LiveHandoffTest().exercise(mock) {
+            val helper = FakeLiveHelper(allWindows = listOf(HelperWindow(7, "Inbox", "Mail.exe")))
+            helper.strictGenerations = true
+            val script = Script()
+            val http = OkHttpClient.Builder().addInterceptor(script).build()
+            val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture", confirmIrreversible = false)
+            lateinit var speech: TranscriptReplay
+            val live = LiveSessionController(
+                scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+                prefsProvider = { prefs }, handoff = binding,
+                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } }, readDelayMsProvider = { 1L },
+            )
+            suspend fun until(condition: () -> Boolean) {
+                withTimeout(2500) { while (!condition()) delay(5) }
+            }
+            val session = live.conversation
+            try {
+                live.applyPrefs(prefs)
+                until { live.state.value.helperRunning }
+                live.startConversation()
+                assertFalse(session.active)
+                live.startConversation(allowApiPlanning = true, shareImmediately = false)
+                until { session.state.value.connected }
+                assertFalse(session.state.value.sharing)
+                assertTrue(helper.snapshotMonitors.isEmpty())
+                speech.finish("Deel scherm " + session.state.value.shareCode)
+                until { session.visuals.state.value.framesObserved > 0 }
+                val startFrames = session.visuals.state.value.framesObserved
+                val changed = helper.snapshot().copy(frameId = 50, tsMs = System.currentTimeMillis(), hash = "review-42")
+                helper._events.emit(HelperEvent.FrameChanged(changed))
+                until { session.visuals.state.value.framesObserved > startFrames }
+                assertEquals(50L, session.visuals.latestObservation()?.frameId)
+                val original = "Dudan open Mail and show overnight reviews"
+                speech.partial(original)
+                until { helper.actions.contains("focus:Mail.exe") }
+                assertTrue(script.plans.isEmpty())
+                script.responses.add("done \"Build 42 failed overnight\"")
+                speech.finish(original)
+                until { session.state.value.reply.contains("Build 42") }
+                assertTrue(script.plans.first().startsWith("Goal: show overnight reviews"))
+                assertEquals(1, helper.actions.count { it.startsWith("focus:") })
+
+                // A stalled deployment assignment must not delay local work or a second agent.
+                val clicking = CompletableDeferred<Unit>()
+                helper.onClickStarted = { clicking.complete(Unit) }
+                helper.clickDelayMs = 10_000
+                script.responses.add("click 300 220 \"Second pull request\"")
+                speech.finish("Hey Clark, investigate failed deployment 42. Meanwhile open the second pull request")
+                until { clicking.isCompleted && mock.runs.size == 1 }
+                val firstRunInput = mock.runs.single()["input"]!!.jsonPrimitive.content
+                assertTrue(firstRunInput.startsWith("Hey Clark, investigate failed deployment 42"))
+                assertTrue(firstRunInput.contains(LIVE_CONTEXT_HEADER))
+                assertFalse("Must never leak raw base64 screenshots to Clark", firstRunInput.contains("data:image"))
+                val before = helper.actions.count { it == "cancel" }
+                speech.partial("No, that's fine with me")
+                speech.finish("No, that's fine with me")
+                until { script.prompts.any { it.contains("No, that's fine") } }
+                speech.finish("Clark, investigate the editor bug")
+                until { mock.runs.size == 2 }
+                assertTrue(helper.isHelperActing)
+                assertEquals(before, helper.actions.count { it == "cancel" })
+                speech.partial("Nee, zoom eerst op die opmerking")
+                until { !helper.isHelperActing }
+                assertFalse(helper.actions.any { it.startsWith("click:") })
+                script.responses.add("press ctrl+plus")
+                script.responses.add("done \"Ingezoomd\"")
+                speech.finish("Nee, zoom eerst op die opmerking")
+                until { session.state.value.reply == "Ingezoomd" }
+                assertTrue(script.plans.any { it.contains("open the second pull request") && it.contains("Correction: Nee, zoom") })
+                assertEquals(1, helper.actions.count { it == "press:ctrl+plus" })
+
+                script.responses.add("type \"Clark reviewed the proposal\"")
+                script.responses.add("done \"Draft ready\"")
+                speech.finish("Type Clark reviewed the proposal into the draft")
+                until { session.state.value.reply == "Draft ready" }
+                assertEquals(2, mock.runs.size)
+                assertEquals(1, helper.actions.count { it.startsWith("type:") })
+                speech.finish("Clark, check whether yesterday's migration affected deployment 42")
+                until { script.prompts.last().contains("migration") }
+                mock.release.countDown()
+                until { mock.runs.size == 3 }
+                assertEquals(2, mock.created.size)
+                assertEquals(mock.runs.first()["session_id"], mock.runs.last()["session_id"])
+                assertNotEquals(mock.runs.first()["session_id"], mock.runs[1]["session_id"])
+
+                // Read-only output cannot inject an input or delegate.
+                script.responses.add("click 1 1 \"Send\"\ndone \"The proposal is a draft\"")
+                speech.finish("What is on screen?")
+                until { session.state.value.reply == "The proposal is a draft" }
+                helper.clickDelayMs = 0
+                script.responses.add("confirm click 300 230 \"Send\"")
+                speech.finish("Send the proposal to Alex")
+                until { live.approval.value != null }
+                val obsolete = live.approval.value!!
+                speech.finish("Laat maar, ik wil er nog eens naar kijken")
+                until { live.approval.value == null }
+                live.respond(obsolete.id, true)
+                assertFalse(helper.actions.any { it.startsWith("click:") })
+                script.responses.add("confirm click 300 230 \"Send\"")
+                script.responses.add("done \"Sent to Sam\"")
+                speech.finish("Send the proposal to Sam")
+                until { live.approval.value != null }
+                speech.finish("Bevestig ${live.approval.value!!.code}")
+                until { session.state.value.reply == "Sent to Sam" }
+                assertEquals(1, helper.actions.count { it.startsWith("click:") })
+                assertEquals(3, mock.runs.size)
+                speech.finish("Dat was het voor vandaag, je mag de microfoon uitzetten")
+                until { speech.closed }
+                assertFalse(session.active)
+                assertNull(session.state.value.preview)
+                assertFalse(session.visuals.hasConsent)
+                assertNull(session.visuals.latestObservation())
+                assertTrue(session.visuals.recallSecondsAgo(0) is VisualRecallResult.Missing)
+                assertTrue(script.responses.isEmpty())
+            } finally {
+                mock.release.countDown()
+                live.stopService()
+            }
+        }
+    }
+
+    @Test fun unifiedSessionAutoSharesOnReadyAndSupportsEscTaskCancelWhileStayingListening() {
+        val mock = LiveHandoffTest.Booper()
+        LiveHandoffTest().exercise(mock) {
+            val helper = FakeLiveHelper(
+                allWindows = listOf(
+                    HelperWindow(7, "Inbox - Mail", "Mail.exe", focused = true),
+                    HelperWindow(9, "Issue #42 - GitHub", "chrome.exe", focused = false),
+                ),
+                capabilities = setOf("authorize_turn", "uia", "arrange_window", "launch_app", "overlay_annotations"),
+            )
+            val script = Script()
+            val http = OkHttpClient.Builder().addInterceptor(script).build()
+            val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+            lateinit var speech: TranscriptReplay
+            val live = LiveSessionController(
+                scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+                prefsProvider = { prefs }, handoff = binding,
+                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } }, readDelayMsProvider = { 1L },
+            )
+            suspend fun until(condition: () -> Boolean) {
+                withTimeout(2500) { while (!condition()) delay(5) }
+            }
+            val session = live.conversation
+            try {
+                live.applyPrefs(prefs)
+                until { live.state.value.helperRunning }
+                // Default shareImmediately = true connects and immediately activates screen sharing!
+                live.startConversation(allowApiPlanning = true)
+                until { session.state.value.connected && session.state.value.sharing }
+
+                // Escx2 while acting cancels ONLY the active desktop task while keeping Live listening!
+                val clickStarted = CompletableDeferred<Unit>()
+                helper.onClickStarted = { clickStarted.complete(Unit) }
+                helper.clickDelayMs = 10_000L
+                script.responses.add("click 300 220 \"Slow item\"")
+                speech.finish("Open the slow item")
+                until { clickStarted.isCompleted }
+                helper._events.emit(HelperEvent.KillEscTwice(System.currentTimeMillis()))
+                until { !helper.isHelperActing }
+                assertTrue("Live session must stay active after Escx2 cancels a running task", session.active)
+                assertTrue("Screen sharing must remain active", session.state.value.sharing)
+
+                // Escx2 again while idle cleanly stops the Live session!
+                helper._events.emit(HelperEvent.KillEscTwice(System.currentTimeMillis()))
+                until { !session.active }
+                assertTrue(speech.closed)
+            } finally {
+                mock.release.countDown()
+                live.stopService()
+            }
+        }
+    }
+}

@@ -54,7 +54,7 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
-private class FakeLiveHelper(
+internal class FakeLiveHelper(
     private val frame: HelperFrame = HelperFrame(
         frameId = 1,
         tsMs = 1000,
@@ -79,13 +79,21 @@ private class FakeLiveHelper(
     private val monitors: List<HelperMonitor> = emptyList(),
     private val allWindows: List<HelperWindow>? = null,
     private val cursorState: HelperCursorInfo? = null,
+    override val capabilities: Set<String> = emptySet(),
+    val uiElements: CopyOnWriteArrayList<HelperUiElement> = CopyOnWriteArrayList(),
+    var uiWindowRect: HelperRect = HelperRect(0, 0, 1280, 720),
+    var validateUiHandler: ((Long?, Int?, Int?, String?, String?) -> ValidateUiElementResult)? = null,
 ) : LiveHelper {
     val _events = MutableSharedFlow<HelperEvent>(extraBufferCapacity = 32)
     override val events: SharedFlow<HelperEvent> = _events.asSharedFlow()
     override var isRunning: Boolean = false
     val actions = CopyOnWriteArrayList<String>()
     val overlays = CopyOnWriteArrayList<String>()
+    val annotations = CopyOnWriteArrayList<LiveOverlayAnnotation>()
     val snapshotMonitors = CopyOnWriteArrayList<Int?>()
+    val ringClearCount = AtomicInteger(0)
+    val turnLeaseCount = AtomicInteger(0)
+    private val leaseSeq = java.util.concurrent.atomic.AtomicLong(1000L)
     @Volatile var clickDelayMs: Long = 0L
     @Volatile var onClickStarted: (() -> Unit)? = null
     private val helperMinGen = java.util.concurrent.atomic.AtomicLong(0L)
@@ -93,6 +101,7 @@ private class FakeLiveHelper(
     private val helperActing = java.util.concurrent.atomic.AtomicBoolean(false)
 
     val isHelperActing: Boolean get() = helperActing.get()
+    var strictGenerations = false
 
     private fun checkHelperGen(gen: Long?) {
         if (gen != null) {
@@ -114,6 +123,7 @@ private class FakeLiveHelper(
     override suspend fun setActing(acting: Boolean, gen: Long?) {
         if (gen != null) {
             val cur = helperMinGen.get()
+            if (acting && strictGenerations) check(gen > cur) { "Cannot rearm generation $gen" }
             if (gen < cur) {
                 if (acting) error("stale action generation ($gen < $cur)")
                 return
@@ -149,6 +159,11 @@ private class FakeLiveHelper(
         snapshotMonitors.add(monitor)
         val picked = if (monitor != null) framesByMonitor[monitor] ?: frame else framesByMonitor[cursorInfo().monitorIndex] ?: frame
         return picked.copy(
+            // Native frames always name a real foreground window and capture time. One fake
+            // handle per window and monitor, so a focus change looks like a different target.
+            tsMs = picked.tsMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            foregroundHwnd = picked.foregroundHwnd.takeIf { it != 0L }
+                ?: (0x10000L + ((picked.monitorIndex.toString() + "|" + picked.activeWindow).hashCode().toLong() and 0xFFFFL)),
             windows = if (includeWindows) (allWindows ?: picked.windows) else null,
             monitors = if (includeWindows) monitors.ifEmpty { picked.monitors } else null,
         )
@@ -156,6 +171,80 @@ private class FakeLiveHelper(
 
     override suspend fun ringList(limit: Int): List<HelperRingMeta> = emptyList()
     override suspend fun ringGet(frameId: Long): HelperFrame = frame
+    override suspend fun ringClear(): Boolean {
+        if (!isRunning) return false
+        ringClearCount.incrementAndGet()
+        actions.add("ring_clear")
+        return true
+    }
+
+    override suspend fun authorizeTurn(
+        gen: Long,
+        maxSteps: Int,
+        ttlMs: Long,
+        allowHwndChange: Boolean,
+    ): TurnLease {
+        checkHelperGen(gen)
+        turnLeaseCount.incrementAndGet()
+        val id = leaseSeq.incrementAndGet()
+        val fg = cursorInfo()
+        val fgHwnd = fg.foregroundHwnd.takeIf { it != 0L } ?: frame.foregroundHwnd.takeIf { it != 0L } ?: 100L
+        actions.add("lease:$id:$maxSteps")
+        return TurnLease(
+            leaseId = id,
+            frameId = id,
+            gen = gen,
+            foregroundHwnd = fgHwnd,
+            activeWindow = fg.activeWindow,
+            activeProcess = fg.activeProcess,
+            maxSteps = maxSteps,
+            ttlMs = ttlMs,
+            allowHwndChange = allowHwndChange,
+            tsMs = System.currentTimeMillis(),
+        )
+    }
+
+    override suspend fun listUiElements(
+        hwnd: Long?,
+        maxElements: Int,
+        timeoutMs: Long,
+    ): UiElementListResult {
+        val list = uiElements.take(maxElements)
+        val fg = cursorInfo()
+        return UiElementListResult(
+            hwnd = hwnd ?: fg.foregroundHwnd.takeIf { it != 0L } ?: frame.foregroundHwnd.takeIf { it != 0L } ?: 100L,
+            activeWindow = fg.activeWindow,
+            activeProcess = fg.activeProcess,
+            windowRect = uiWindowRect,
+            elements = list,
+            total = list.size,
+            uiaMs = 5L,
+            captureMs = 5L,
+        )
+    }
+
+    override suspend fun validateUiElement(
+        hwnd: Long?,
+        x: Int?,
+        y: Int?,
+        name: String?,
+        controlType: String?,
+        timeoutMs: Long,
+    ): ValidateUiElementResult {
+        validateUiHandler?.let { return it(hwnd, x, y, name, controlType) }
+        val matched = uiElements.firstOrNull { el ->
+            (name == null || el.name.equals(name, ignoreCase = true)) &&
+                (x == null || y == null || (el.centerX == x && el.centerY == y))
+        }
+        return ValidateUiElementResult(
+            valid = matched != null,
+            hwnd = hwnd ?: matched?.hwnd ?: 100L,
+            element = matched,
+            reason = if (matched == null) "not_found" else null,
+            uiaMs = 4L,
+            captureMs = 4L,
+        )
+    }
 
     override suspend fun cursorInfo(): HelperCursorInfo = cursorState ?: HelperCursorInfo(
         x = frame.cursorX,
@@ -210,6 +299,30 @@ private class FakeLiveHelper(
         actions.add("press:$chord")
     }
 
+    override suspend fun <T> guardedInput(frame: HelperFrame?, gen: Long, block: suspend () -> T): T =
+        try {
+            block()
+        } catch (failure: Throwable) {
+            cancel(gen)
+            throw failure
+        }
+
+    override suspend fun <T> guardedLeaseInput(lease: TurnLease, gen: Long, block: suspend () -> T): T =
+        try {
+            block()
+        } catch (failure: Throwable) {
+            cancel(gen)
+            throw failure
+        }
+
+    override suspend fun <T> guardedLeaseStep(lease: TurnLease, gen: Long, block: suspend () -> T): T =
+        try {
+            block()
+        } catch (failure: Throwable) {
+            cancel(gen)
+            throw failure
+        }
+
     override suspend fun focusWindow(query: String, gen: Long?): HelperWindow {
         checkHelperGen(gen)
         actions.add("focus:$query")
@@ -218,6 +331,83 @@ private class FakeLiveHelper(
         return pool.firstOrNull {
             it.title.lowercase().contains(q) || it.process.lowercase().contains(q)
         } ?: error("no window matching \"$query\"")
+    }
+
+    override suspend fun focusWindowByHwnd(hwnd: Long, gen: Long?): HelperWindow {
+        checkHelperGen(gen)
+        actions.add("focus_hwnd:$hwnd")
+        val pool = allWindows ?: frame.windows.orEmpty()
+        return pool.firstOrNull { it.hwnd == hwnd } ?: error("no window with hwnd $hwnd")
+    }
+
+    override suspend fun arrangeWindow(
+        layout: String,
+        hwnd: Long?,
+        monitorIndex: Int?,
+        gen: Long?,
+    ): ArrangeWindowResult {
+        checkHelperGen(gen)
+        actions.add("arrange:$layout:${hwnd ?: 0}:${monitorIndex ?: -1}")
+        return ArrangeWindowResult(arranged = true, hwnd = hwnd ?: 1L, layout = layout, monitorIndex = monitorIndex ?: 0)
+    }
+
+    override suspend fun launchApp(target: String, gen: Long?): LaunchAppResult {
+        checkHelperGen(gen)
+        actions.add("launch:$target")
+        return LaunchAppResult(launched = true, target = target, resolved = target, kind = if (target.startsWith("http")) "url" else "app")
+    }
+
+    override suspend fun overlayAnnotations(annotations: List<LiveOverlayAnnotation>, mode: String) {
+        if (!isRunning) return
+        when (mode) {
+            "clear" -> this.annotations.clear()
+            "replace" -> {
+                this.annotations.clear()
+                this.annotations.addAll(annotations)
+            }
+            "remove" -> {
+                val ids = annotations.mapTo(mutableSetOf()) { it.id }
+                this.annotations.removeAll { it.id in ids }
+            }
+            else -> {
+                val ids = annotations.mapTo(mutableSetOf()) { it.id }
+                this.annotations.removeAll { it.id in ids }
+                this.annotations.addAll(annotations)
+            }
+        }
+        actions.add("annotate:$mode:${annotations.size}")
+    }
+
+    override suspend fun overlayUpdateRich(
+        state: String,
+        caption: String,
+        targetX: Int?,
+        targetY: Int?,
+        fromX: Int?,
+        fromY: Int?,
+        highlight: IntArray?,
+        countdownMs: Long?,
+        countdownTotalMs: Long?,
+        subPill: String?,
+        bubbleText: String?,
+        bubbleTyping: Boolean?,
+        monitor: Int?,
+        annotations: List<LiveOverlayAnnotation>?,
+        toastTitle: String?,
+        toastBody: String?,
+        toastBadge: String?,
+        activeRules: List<String>?,
+        micPaused: Boolean?,
+    ) {
+        overlays.add(buildString {
+            append("$state:$caption")
+            if (monitor != null) append("|mon=$monitor")
+            if (!subPill.isNullOrBlank()) append("|sub=$subPill")
+            if (!bubbleText.isNullOrBlank()) append("|bubble=$bubbleText(typing=$bubbleTyping)")
+            if (!toastTitle.isNullOrBlank()) append("|toast=$toastTitle")
+            if (!activeRules.isNullOrEmpty()) append("|rules=${activeRules.joinToString(",")}")
+            if (micPaused != null) append("|paused=$micPaused")
+        })
     }
 
     override suspend fun overlayUpdate(
@@ -255,8 +445,8 @@ class DudanLiveTest {
         val dir = Files.createTempDirectory("dudan-live-settings").toFile()
         try {
             val store = DesktopSettings(dir)
-            // Verify new defaults: Astra 6.3 Low + priority (Fast).
-            assertEquals("gpt-6.3-astra", store.prefs.value.live.plannerModel)
+            // Verify new defaults: Terra (gpt-6.1-terra) + priority (Fast).
+            assertEquals("gpt-6.1-terra", store.prefs.value.live.plannerModel)
             assertEquals("priority", store.prefs.value.live.plannerServiceTier)
 
             store.setLivePrefs {
@@ -828,10 +1018,10 @@ class DudanLiveTest {
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
                 waitForText("Sign in with ChatGPT")
-                onNodeWithText("API keys").performScrollTo()
+                onNodeWithText("OpenAI connection").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-en")
-                onNodeWithText("Providers and models").performScrollTo().performClick()
+                onNodeWithText("Advanced").performScrollTo().performClick()
                 waitForText("Reset context")
                 onNodeWithText("Reset context").performScrollTo()
                 shot("dudan-live-settings-en-advanced")
@@ -860,7 +1050,7 @@ class DudanLiveTest {
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
                 waitForText("Ingelogd als user@example.test")
-                onNodeWithText("API-sleutels").performScrollTo()
+                onNodeWithText("OpenAI-verbinding").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-nl")
             }
@@ -1358,6 +1548,23 @@ class DudanLiveTest {
             assertEquals(listOf<Int?>(0, 1), helper.snapshotMonitors.toList())
             assertFalse("Stale click after monitor switch must be DISCARDED", helper.actions.contains("click:240,240:left:1"))
             assertTrue("Verified click on Monitor 1 must execute", helper.actions.contains("click:-720,855:left:1"))
+
+            // A lookup miss must consume the turn without disarming the next observation.
+            helper.actions.clear()
+            helper.snapshotMonitors.clear()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val delta = """focus \"MissingApp\"\nclick 120 120 \"Stale\"\n"""
+                    val sse = "event: response.output_text.delta\n" +
+                        """data: {"type":"response.output_text.delta","delta":"$delta"}""" +
+                        "\n\ndata: [DONE]\n\n"
+                    return MockResponse().setHeader("Content-Type", "text/event-stream").setBody(sse)
+                }
+            }
+            controller.runCommandPipeline("find my pending diagram edits", sttMs = 15)
+            assertEquals(3, helper.actions.count { it == "focus:MissingApp" })
+            assertEquals(3, helper.snapshotMonitors.size)
+            assertFalse(helper.actions.any { it.startsWith("click:") })
         } finally {
             scope.cancel()
             server.shutdown()
@@ -1574,7 +1781,7 @@ class DudanLiveTest {
                 cursorState = HelperCursorInfo(500, 500, 0, 0, "Zen Browser", "zen.exe", monitors),
             )
             val bargedIn = java.util.concurrent.atomic.AtomicBoolean(false)
-            helper.clickDelayMs = 450L
+            helper.clickDelayMs = 800L
             helper.onClickStarted = {
                 // The moment Monitor 0's delayed click starts, the user speaks "nee, verkeerde scherm" live!
                 if (bargedIn.compareAndSet(false, true)) {
@@ -1687,14 +1894,14 @@ class DudanLiveTest {
             controller.applyPrefs(prefs)
             waitUntil { alwaysOn.isRunning() && helper.isRunning }
 
-            // 1. Short noise spike freezes & aborts mid-flight click, then DiscardedNoise resumes & finishes safely!
+            // 1. Short noise spike must NOT freeze or cancel an active click (plan.md: voice activity alone never pauses work!).
             val job1 = controller.submitTextCommand("click the search box")
             job1.join()
-            assertTrue("Short noise must have triggered SpeechStarted freeze/cancel", helper.actions.contains("cancel"))
-            assertEquals("Paused task must re-verify screen on iteration 2 after abort", 2, plannerCalls.get())
-            assertTrue("Task must resume and complete click after noise discarded", helper.actions.contains("click:-1280,720:left:1"))
+            assertFalse("Short noise must NOT trigger cancel", helper.actions.contains("cancel"))
+            assertEquals("Task must complete in a single planner turn without noise interruption", 1, plannerCalls.get())
+            assertTrue("Task must complete click seamlessly despite short noise", helper.actions.contains("click:-1280,720:left:1"))
 
-            // 2. Ambient filler ("uh") passes VAD -> STT -> DecisionGate Ignore -> resumes without killing task!
+            // 2. Ambient filler ("uh") passes VAD -> STT -> DecisionGate Ignore -> NEVER cancels or pauses task!
             helper.actions.clear()
             plannerCalls.set(0)
             val fillerInjected = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -1707,8 +1914,9 @@ class DudanLiveTest {
             }
             val job2 = controller.submitTextCommand("click the search box again")
             job2.join()
-            assertTrue("Ambient filler must freeze first, then resume and complete click", helper.actions.contains("click:-1280,720:left:1"))
-            assertEquals("Re-verified on iteration 2 after ignored ambient filler", 2, plannerCalls.get())
+            assertFalse("Ignored ambient filler must NOT cancel active click", helper.actions.contains("cancel"))
+            assertTrue("Ambient filler must let click complete uninterrupted", helper.actions.contains("click:-1280,720:left:1"))
+            assertEquals("No redundant planner retry after ignored ambient filler", 1, plannerCalls.get())
         } finally {
             alwaysOn.stop()
             scope.cancel()
@@ -2289,6 +2497,163 @@ class DudanLiveTest {
             mic.cancel()
             scope.cancel()
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun uiaLunaTargetSelectionSkipsVlmAndMultiStepBatchExecutesWithoutSingleActionCap() = runBlocking {
+        val server = MockWebServer()
+        val plannerCalls = AtomicInteger(0)
+        val decisionCalls = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.requestUrl!!.encodedPath) {
+                    "/v1/decisions" -> {
+                        decisionCalls.incrementAndGet()
+                        MockResponse().setBody(
+                            """{"answers":[{"name":"target","type":"choice","choice":"c2","probability":0.94}]}""",
+                        )
+                    }
+                    "/v1/responses" -> {
+                        plannerCalls.incrementAndGet()
+                        val sse = buildString {
+                            append("event: response.output_text.delta\n")
+                            append("""data: {"type":"response.output_text.delta","delta":"click_el 1\ntype \"laptop\"\npress enter\nannotate box 100 100 200 80 \"Results\"\ndone \"Searched\"\n"}""")
+                            append("\n\n")
+                            append("""data: {"type":"response.completed","response":{"status":"completed","service_tier":"priority","usage":{"input_tokens":500,"output_tokens":40,"input_tokens_details":{"cached_tokens":300}}}}""")
+                            append("\n\n")
+                        }
+                        MockResponse().setHeader("Content-Type", "text/event-stream").setBody(sse)
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            val http = OkHttpClient.Builder().readTimeout(10, TimeUnit.SECONDS).build()
+            val helper = FakeLiveHelper(
+                capabilities = setOf("authorize_turn", "uia", "arrange_window", "launch_app", "overlay_annotations"),
+                uiElements = CopyOnWriteArrayList(
+                    listOf(
+                        HelperUiElement(1, "Search box", "edit", HelperRect(120, 80, 300, 36), 270, 98, focused = false, hwnd = 55L),
+                        HelperUiElement(2, "Favorieten", "button", HelperRect(500, 80, 120, 36), 560, 98, focused = false, hwnd = 55L),
+                    ),
+                ),
+                uiWindowRect = HelperRect(100, 40, 1200, 800),
+            ).apply { start() }
+            val prefs = LivePrefs(
+                enabled = true,
+                openAiApiKey = "sk-test",
+                plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
+                decisionProvider = DecisionProvider.LocalOnly,
+            )
+            val controller = LiveSessionController(
+                scope = scope,
+                helper = helper,
+                decisionGate = DecisionGate(http),
+                planner = StreamingPlanner(http, preferWebSocket = false),
+                transcriber = SpeechTranscriber(http),
+                prefsProvider = { prefs },
+                targetSelector = LunaTargetSelector(http),
+            )
+
+            // 1. UIA + Luna target selection clicks "Favorieten" at (560, 98) with ZERO VLM call and ZERO screenshot!
+            controller.runCommandPipeline("open mijn opgeslagen advertenties", sttMs = 10)
+            assertEquals("UIA + Luna must skip VLM completely", 0, plannerCalls.get())
+            assertEquals("Luna target selector must have been called", 1, decisionCalls.get())
+            assertTrue("Must click validated UIA control center", helper.actions.contains("click:560,98:left:1"))
+            assertTrue("Must authorize via turn lease without JPEG snapshot", helper.turnLeaseCount.get() >= 1 && helper.snapshotMonitors.isEmpty())
+            assertEquals("uia_luna", controller.state.value.lastTelemetry?.route)
+            assertTrue("Decision call must be metered in budget", controller.budget.snapshot().decisionCalls >= 1)
+
+            // 2. Multi-step chain (`click_el 1` -> `type` -> `press enter` -> `annotate`) runs in ONE turn with ZERO 1-cmd cap!
+            helper.actions.clear()
+            helper.snapshotMonitors.clear()
+            controller.runCommandPipeline("type laptop in the search box and highlight results", sttMs = 5)
+            assertEquals("Entire deterministic chain must run in ONE planner turn", 1, plannerCalls.get())
+            assertEquals("Only ONE snapshot needed for the whole chain", 1, helper.snapshotMonitors.size)
+            assertTrue(helper.actions.contains("click:270,98:left:1"))
+            assertTrue(helper.actions.contains("type:laptop"))
+            assertTrue(helper.actions.contains("press:enter"))
+            assertEquals("Window-anchored annotation must be pushed to overlay", 1, helper.annotations.size)
+            assertEquals("box", helper.annotations.single().kind)
+            assertTrue("Cached input tokens must be metered", controller.budget.snapshot().cachedInputTokens >= 300L)
+        } finally {
+            scope.cancel()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun liveApprovalsAllowEnterAndDragWhileBlockingSendDeleteAndDestructiveChords() {
+        // Safe routine actions never prompt for approval.
+        assertFalse(requiresLiveApproval(LiveCommand.Press("enter"), ActionRisk.Safe, activeWindow = "Google Chrome"))
+        assertFalse(requiresLiveApproval(LiveCommand.Press("space"), ActionRisk.Safe, activeWindow = "Google Chrome"))
+        assertFalse(requiresLiveApproval(LiveCommand.Drag(10, 20, 200, 300), ActionRisk.Safe, activeWindow = "Excalidraw"))
+        assertFalse(requiresLiveApproval(LiveCommand.Click(100, 200, label = "Favorieten"), ActionRisk.Safe, activeWindow = "Chrome"))
+
+        // Sensitive / irreversible actions ALWAYS require approval.
+        assertTrue(requiresLiveApproval(LiveCommand.Click(100, 200, label = "Send"), ActionRisk.Safe, activeWindow = "Gmail"))
+        assertTrue(requiresLiveApproval(LiveCommand.ClickElement(5, label = "Delete account"), ActionRisk.Safe, activeWindow = "Settings"))
+        assertTrue(requiresLiveApproval(LiveCommand.Press("ctrl+enter"), ActionRisk.Safe, activeWindow = "Gmail - Compose"))
+        assertTrue(requiresLiveApproval(LiveCommand.Press("shift+delete"), ActionRisk.Safe, activeWindow = "Explorer"))
+        assertTrue(requiresLiveApproval(LiveCommand.Press("alt+f4"), ActionRisk.Safe, activeWindow = "Notepad"))
+        assertTrue(requiresLiveApproval(LiveCommand.Drag(10, 20, 200, 300), ActionRisk.Irreversible, activeWindow = "Explorer"))
+    }
+
+    @Test
+    fun unifiedSessionPauseToggleAndEscBehaviorRespectPrefsWithoutClosingWarmWs() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val helper = FakeLiveHelper(
+            capabilities = setOf("authorize_turn", "uia", "arrange_window", "launch_app", "overlay_annotations"),
+        ).apply { start() }
+        val http = OkHttpClient.Builder().addInterceptor { error("no network") }.build()
+        val prefs = LivePrefs(
+            enabled = true,
+            openAiApiKey = "sk-test",
+            plannerModel = "gpt-6.3-astra",
+            plannerServiceTier = "priority",
+            plannerReasoningEffort = "low",
+        )
+        lateinit var emitSpeech: (SpeechEvent) -> Unit
+        val controller = LiveSessionController(
+            scope = scope,
+            helper = helper,
+            decisionGate = DecisionGate(http),
+            planner = StreamingPlanner(http, preferWebSocket = false),
+            transcriber = SpeechTranscriber(http),
+            prefsProvider = { prefs },
+            speechFactory = { _, cb ->
+                emitSpeech = cb
+                object : RealtimeSpeech {
+                    override fun start() = cb(SpeechEvent.Ready)
+                    override fun close() {}
+                }
+            },
+        )
+        try {
+            controller.toggleLiveSession(allowApiPlanning = true, shareImmediately = true)
+            waitUntil { controller.conversation.state.value.connected && controller.conversation.state.value.sharing }
+            assertFalse(controller.conversation.state.value.paused)
+
+            // Pause / resume updates ConversationState.paused and overlay mic_paused.
+            controller.toggleAlwaysOnPaused()
+            assertTrue(controller.conversation.state.value.paused)
+            waitUntil { helper.overlays.any { it.contains("|paused=true") } }
+            controller.toggleAlwaysOnPaused()
+            assertFalse(controller.conversation.state.value.paused)
+            waitUntil { helper.overlays.any { it.contains("|paused=false") } }
+
+            // Stopping clears ring buffer & annotations cleanly.
+            controller.toggleLiveSession()
+            assertFalse(controller.conversation.active)
+            assertFalse(controller.state.value.alwaysOnPaused)
+            waitUntil { helper.ringClearCount.get() >= 1 }
+        } finally {
+            controller.stopService()
+            scope.cancel()
         }
     }
 

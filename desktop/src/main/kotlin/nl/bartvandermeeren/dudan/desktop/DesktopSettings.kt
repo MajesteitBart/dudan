@@ -116,6 +116,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val sttApiKey: String = "",
         val plannerModel: String = LivePrefs.DEFAULT_PLANNER_MODEL,
         val plannerServiceTier: String = LivePrefs.DEFAULT_PLANNER_TIER,
+        val plannerReasoningEffort: String = LivePrefs.DEFAULT_PLANNER_REASONING_EFFORT,
         val plannerBaseUrl: String = LivePrefs.DEFAULT_OPENAI_BASE_URL,
         val decisionModel: String = LivePrefs.DEFAULT_DECISION_MODEL,
         val cursorSpeed: String = CursorSpeed.Fast.id,
@@ -124,6 +125,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val overlayBgHex: String = "#12151C",
         val overlayInkHex: String = "#F3F5F8",
         val rollingContextDir: String = "",
+        val microphoneDevice: String = "",
+        val shareScreenOnStart: Boolean = true,
     )
 
     @Serializable
@@ -319,6 +322,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         sttApiKey = unprotect(sttApiKey),
         plannerModel = plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
         plannerServiceTier = plannerServiceTier.ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },
+        plannerReasoningEffort = plannerReasoningEffort.ifBlank { LivePrefs.DEFAULT_PLANNER_REASONING_EFFORT },
         plannerBaseUrl = plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL },
         decisionModel = decisionModel.ifBlank { LivePrefs.DEFAULT_DECISION_MODEL },
         cursorSpeed = CursorSpeed.fromId(cursorSpeed),
@@ -327,6 +331,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         overlayBgHex = overlayBgHex.ifBlank { "#12151C" },
         overlayInkHex = overlayInkHex.ifBlank { "#F3F5F8" },
         rollingContextDir = rollingContextDir,
+        microphoneDevice = microphoneDevice.trim(),
+        shareScreenOnStart = shareScreenOnStart,
     )
 
     private fun LivePrefs.toStored() = StoredLive(
@@ -352,6 +358,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         sttApiKey = protect(sttApiKey.trim()),
         plannerModel = plannerModel.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
         plannerServiceTier = plannerServiceTier.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },
+        plannerReasoningEffort = plannerReasoningEffort.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_REASONING_EFFORT },
         plannerBaseUrl = plannerBaseUrl.trim().ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL },
         decisionModel = decisionModel.trim().ifBlank { LivePrefs.DEFAULT_DECISION_MODEL },
         cursorSpeed = cursorSpeed.id,
@@ -360,6 +367,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         overlayBgHex = overlayBgHex.trim().ifBlank { "#12151C" },
         overlayInkHex = overlayInkHex.trim().ifBlank { "#F3F5F8" },
         rollingContextDir = rollingContextDir.trim(),
+        microphoneDevice = microphoneDevice.trim(),
+        shareScreenOnStart = shareScreenOnStart,
     )
 
     private fun StoredModel.toChoice(defaultEffort: ReasoningEffort?) = ModelChoice(
@@ -382,6 +391,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         private const val HERMES_EFFORT = "default"
 
         fun defaultDir(): File {
+            LiveTestLauncher.home?.let { return it }
             System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it) }
             val appData = System.getenv("APPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Roaming")
             return File(appData, "dudan")
@@ -392,6 +402,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
          * %LOCALAPPDATA%, beside the folder the installer owns. A DUDAN_HOME profile keeps its own.
          */
         fun voicesDir(): File {
+            LiveTestLauncher.home?.let { return File(it, "voices") }
             System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it, "voices") }
             val local = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Local")
             return File(local, "dudan-voices")

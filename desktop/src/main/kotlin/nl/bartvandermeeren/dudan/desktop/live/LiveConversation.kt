@@ -1,0 +1,1143 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import java.util.Base64
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import nl.bartvandermeeren.dudan.desktop.liveText
+
+data class ConversationState(
+    val active: Boolean = false,
+    val connected: Boolean = false,
+    val sharing: Boolean = false,
+    val shareCode: Int? = null,
+    val preview: RecalledFrame? = null,
+    val missed: Boolean = false,
+    val notice: Notice? = null,
+    val reply: String = "",
+    val transcript: String = "",
+    val receipt: String = "",
+    val paused: Boolean = false,
+    val clarkNotifications: List<LiveClarkNotification> = emptyList(),
+    val activeRules: List<LiveRule> = emptyList(),
+) {
+    enum class Notice { Funding, Connection, Protected, ShareFirst, Routing, Handoff }
+}
+
+private val focusPrefix = Regex(
+    """(?i)^dudan[,\s]+(?:open|focus|switch to|ga naar|schakel over naar)\s+([\p{L}\d]{3,30})(?=[,.\s]|$)""",
+)
+private val bareFocusClause = Regex(
+    """(?i)^(?:(?:dudan|hey\s+dudan)[,\s]+)?(?:open|focus|switch to|ga naar|wissel naar|schakel over naar)\s+([\p{L}\d][\p{L}\d ._-]{1,36})$""",
+)
+private val continuation = Regex("""(?i)^[,.;:\s]*(?:(?:and|en)\s+(?:then|dan|also|ook)\s+|(?:and|en|daarna|then)\s+)""")
+private val approvalResponse = Regex("""(?i)(?:approve|bevestig)[,\s]+(\d(?:\s*\d){3})[.!]?""")
+private val shareResponseWithCode = Regex("""(?i)(?:share screen|deel scherm|scherm delen)[,\s]+(\d(?:\s*\d){3})[.!]?""")
+private val shareResponseBare = Regex("""(?i)^(?:(?:dudan|hey\s+dudan)[,\s]+)?(?:share screen|start sharing|share my screen|deel scherm|deel mijn scherm|scherm delen)[.!]?$""")
+private val stopSharingPhrase = Regex("""(?i)^(?:(?:dudan|hey\s+dudan)[,\s]+)?(?:stop sharing|stop screen sharing|hide screen|delen stoppen|stop scherm delen|stop met delen)[.!]?$""")
+private val whatChangedPhrase = Regex(
+    """(?i)\b(?:what(?:'s| has)? changed|anything changed|wat is er veranderd|is er iets veranderd|wat veranderde)\b""",
+)
+private val windowSecondsPhrase = Regex("""(?i)\b(\d{1,3})\s*(?:seconds?|sec|seconden?)\b""")
+private val secondsAgoPhrase = Regex("""(?i)\b(\d{1,3})\s*(?:seconds? ago|seconden geleden)\b""")
+private val leadingSpokenTldTail = Regex(
+    """(?i)^(?:\s*\.\s*|[,;:\s]+(?:punt|dot)\s+)(?:nl|com|org|net|io|dev|ai|eu|co|app|gg|tv|be|de|uk|gov|edu)(?=$|[\s.,!?;:])""",
+)
+private val leadingBareTldAfterDot = Regex(
+    """(?i)^(?:nl|com|org|net|io|dev|ai|eu|co|app|gg|tv|be|de|uk|gov|edu)(?=$|[\s.,!?;:])""",
+)
+private val incompleteRuleOpenerPattern = Regex(
+    """(?i)^(?:(?:hey|hi|ok|okay|oké|ja|nou|dudan|please|alsjeblieft)[,:\s]+)*(?:whenever|when\s+(?:i|clark)\b|every time|while we(?:'re| are)|wanneer|elke keer|als clark|tijdens (?:dit|deze))[^?!]{1,50}[,.:;]?$""",
+)
+private val bareClarkVocativePattern = Regex(
+    """(?i)^(?:(?:hey|hi|hé|hoi|hallo|actually|eigenlijk)[,:\s]+)?clark[,.:;!?]*$""",
+)
+private const val PENDING_LEAD_ONSET_GAP_MS = 4_500L
+private const val PENDING_RULE_LEAD_MAX_MS = 15_000L
+private const val PENDING_CLARK_LEAD_MAX_MS = 20_000L
+private const val PENDING_CLARK_LEAD_SPEAKING_MAX_MS = 15_000L
+
+private val SAFE_EARLY_PRESS_CHORDS = setOf(
+    "win+left", "win+right", "win+up", "win+down",
+    "ctrl+tab", "ctrl+shift+tab", "ctrl+t",
+    "ctrl+plus", "ctrl+minus", "ctrl+0",
+    "pgdn", "pgup",
+    "ctrl+home", "ctrl+end",
+)
+
+/** Serialized on the desktop UI scope. The socket callback only posts events.
+ * Decisions may overlap desktop work and one another. Only accepted steering supersedes work. */
+internal class LiveConversation(
+    private val scope: CoroutineScope,
+    private val helper: LiveHelper,
+    private val memory: LiveMemory,
+    private val factory: (String, (SpeechEvent) -> Unit) -> RealtimeSpeech,
+    private val gate: DecisionBackend,
+    private val approvals: LiveApprovals,
+    private val acting: () -> Boolean,
+    private val release: () -> Unit,
+    private val execute: (String, DecisionOutput) -> Unit,
+    private val focus: suspend (HelperWindow, String) -> Unit,
+    private val answer: suspend (String, String?) -> String,
+    private val handoff: LiveHandoff? = null,
+    internal val ruleEngine: LiveRuleEngine = LiveRuleEngine(),
+    private val grammar: LocalCommandGrammar = LocalCommandGrammar(),
+    private val budget: LiveTokenBudget? = null,
+    private val onAudioLevel: (Float) -> Unit = { helper.overlayAudio(it) },
+    private val executeLocal: (suspend (LocalActionResult, String) -> Unit)? = null,
+    private val onOverlaySync: (ConversationState) -> Unit = {},
+    private val onPrewarm: () -> Unit = {},
+    private val onRuleEvent: ((LiveRule) -> Unit)? = null,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val codes = java.security.SecureRandom()
+    private var replyClearJob: Job? = null
+    private val mutable = MutableStateFlow(ConversationState())
+    val state = mutable.asStateFlow()
+    val active get() = state.value.active
+    private var epoch = 0L
+    @Volatile private var generation = 0L
+    private var prefs: LivePrefs? = null
+    private var client: RealtimeSpeech? = null
+    private var watchdog: Job? = null
+    private var notifJob: Job? = null
+    private var replies: Job? = null
+    private var autoShareOnReady = false
+    private val recall = ScreenRecall()
+    internal val visuals = LiveVisualObserver(helper, scope, recall, VisualObserverConfig(captureInitialSnapshot = true))
+    private lateinit var routing: CompletableJob
+    private var sequence = 0L
+    private var accepted = 0L
+    private var currentRisk = ActionRisk.Safe
+    private val unfinished = mutableMapOf<String, Utterance>()
+    private val completed = mutableSetOf<String>()
+    @Volatile private var cachedOpenWindows: List<String> = emptyList()
+    private var lastObservedWindowKey: String = ""
+    private var pendingRuleLead: Pair<String, Long>? = null
+    private var pendingClarkLead: Pair<String, Long>? = null
+
+    init {
+        memory.bindScreenRecall(recall)
+    }
+
+    private class Utterance(
+        val number: Long,
+        val approval: LiveApproval?,
+        val startedAtMs: Long,
+    ) {
+        var probe: Job? = null
+        var revision = 0
+        var latest = ""
+        var focusUncertain = false
+        var tested = ""
+        var focused: String? = null
+        var executedPrefix: String? = null
+        var executedAction: LocalActionResult? = null
+        var focusing: Job? = null
+        var diverted = false
+    }
+
+    fun matches(value: LivePrefs) = prefs?.let {
+        it.enabled == value.enabled && it.activationMode == value.activationMode &&
+            it.chatGpt.subject == value.chatGpt.subject && it.chatGpt.hasDirectTokenSharing == value.chatGpt.hasDirectTokenSharing &&
+            it.openAiApiKey == value.openAiApiKey &&
+            it.microphoneDevice == value.microphoneDevice
+    } == true
+
+    fun start(value: LivePrefs, shareImmediately: Boolean = false) {
+        if (active || !value.enabled || !helper.isRunning) return
+        val id = ++epoch
+        memory.clear()
+        ruleEngine.clear()
+        accepted = 0L
+        sequence = 0L
+        currentRisk = ActionRisk.Safe
+        autoShareOnReady = shareImmediately
+        lastObservedWindowKey = ""
+        pendingRuleLead = null
+        pendingClarkLead = null
+        routing = SupervisorJob(scope.coroutineContext[Job])
+        prefs = value
+        mutable.value = ConversationState(
+            active = true,
+            paused = false,
+            clarkNotifications = handoff?.notifications?.value.orEmpty(),
+            activeRules = emptyList(),
+        )
+        startClarkNotificationObserver(id)
+        onOverlaySync(state.value)
+        watchdog = scope.launch {
+            if (value.openAiApiKey.isBlank()) return@launch stop(ConversationState.Notice.Funding)
+            var tick = 0
+            try {
+                while (isActive && epoch == id) {
+                    val unlocked = helper.isRunning && helper.isDesktopUnlocked()
+                    ensureActive()
+                    if (!unlocked) return@launch stop(ConversationState.Notice.Protected)
+                    state.value.preview?.let { if (!recall.contains(it)) dismissPreview() }
+                    if (client == null) {
+                        val speech = factory(value.openAiApiKey.trim()) { event ->
+                            val current = generation
+                            scope.launch {
+                                if (id == epoch && (current == generation || event is SpeechEvent.Error || event == SpeechEvent.Ready)) {
+                                    receive(event)
+                                }
+                            }
+                        }
+                        speech.setAudioLevelListener { level ->
+                            if (epoch == id && active && !state.value.paused) {
+                                onAudioLevel(level)
+                            } else {
+                                onAudioLevel(0f)
+                            }
+                        }
+                        client = speech
+                        speech.start()
+                    } else if (state.value.connected) {
+                        if (!state.value.paused) {
+                            budget?.recordRealtimeAudioSeconds(1.0)
+                        }
+                        if (tick % 2 == 0) {
+                            refreshContextAndKeywords()
+                        }
+                        tick++
+                    }
+                    delay(1000)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (epoch == id) stop(ConversationState.Notice.Connection)
+            }
+        }
+    }
+
+    private fun startClarkNotificationObserver(sessionEpoch: Long) {
+        notifJob?.cancel()
+        val delivery = handoff ?: return
+        notifJob = scope.launch {
+            var seenIds = delivery.notifications.value.mapTo(mutableSetOf()) { it.id }
+            delivery.notifications.collect { list ->
+                if (epoch != sessionEpoch || !active) return@collect
+                for (item in list) {
+                    memory.recordActiveThread(item.assignmentId, item.title)
+                }
+                val newlyArrived = list.filter { it.id !in seenIds }
+                seenIds = list.mapTo(mutableSetOf()) { it.id }
+                val latestReplyNote = newlyArrived.lastOrNull {
+                    it.kind == LiveClarkNotificationKind.Reply || it.kind == LiveClarkNotificationKind.ApprovalNeeded
+                }
+                mutable.update { current ->
+                    val nextReply = if (latestReplyNote != null && ruleEngine.clarkBehaviorRules().isNotEmpty()) {
+                        "${latestReplyNote.title}: ${latestReplyNote.previewText}".take(240)
+                    } else {
+                        current.reply
+                    }
+                    current.copy(clarkNotifications = list, reply = nextReply)
+                }
+                onOverlaySync(state.value)
+            }
+        }
+    }
+
+    private suspend fun refreshContextAndKeywords() {
+        if (!helper.isRunning || !state.value.connected) return
+        val windows = runCatching { helper.listWindows() }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrDefault(emptyList())
+        val titles = windows.map { it.title }.filter { it.isNotBlank() }.take(16)
+        cachedOpenWindows = titles
+        val ruleTriggers = ruleEngine.voiceTriggerRules().map { it.trigger }
+        client?.updateSessionKeywords(titles, ruleTriggers)
+        if (state.value.sharing) {
+            val focused = windows.firstOrNull { it.focused }
+            if (focused != null) {
+                val key = "${focused.hwnd}|${focused.title}"
+                if (key != lastObservedWindowKey) {
+                    lastObservedWindowKey = key
+                    memory.recordLocation(focused.title, focused.process, focused.hwnd)
+                }
+            } else {
+                val obs = visuals.latestObservation()
+                if (obs != null && obs.activeWindow.isNotBlank()) {
+                    val key = "obs|${obs.activeWindow}|${obs.activeProcess}"
+                    if (key != lastObservedWindowKey) {
+                        lastObservedWindowKey = key
+                        memory.recordLocation(obs.activeWindow, obs.activeProcess)
+                    }
+                }
+            }
+        }
+    }
+
+    fun setPaused(paused: Boolean) {
+        if (!active || state.value.paused == paused) return
+        if (paused) {
+            client?.discardPending()
+            onAudioLevel(0f)
+            unfinished.values.forEach { it.probe?.cancel(); it.focusing?.cancel() }
+            unfinished.clear()
+            pendingRuleLead = null
+            pendingClarkLead = null
+        }
+        mutable.update { it.copy(paused = paused, transcript = if (paused) "" else it.transcript) }
+        onOverlaySync(state.value)
+    }
+
+    fun commitSpeechNow() {
+        if (!active || !state.value.connected || state.value.paused) return
+        client?.commitNow()
+    }
+
+    /** Clears stale completed transcript text from the idle pill once no partial turn is in flight. */
+    fun clearSettledTranscript() {
+        if (unfinished.isEmpty() && state.value.transcript.isNotEmpty()) {
+            mutable.update { it.copy(transcript = "") }
+        }
+    }
+
+    fun removeRule(id: String) {
+        if (ruleEngine.removeRule(id)) {
+            mutable.update { it.copy(activeRules = ruleEngine.allRules()) }
+            onOverlaySync(state.value)
+            scope.launch { refreshContextAndKeywords() }
+        }
+    }
+
+    fun dismissClarkNotification(id: String) {
+        handoff?.dismissNotification(id)
+        mutable.update { it.copy(clarkNotifications = it.clarkNotifications.filterNot { n -> n.id == id }) }
+        onOverlaySync(state.value)
+    }
+
+    private fun receive(event: SpeechEvent) {
+        when (event) {
+            SpeechEvent.Ready -> {
+                mutable.update { it.copy(connected = true, shareCode = codes.nextInt(9000) + 1000) }
+                onPrewarm()
+                if (autoShareOnReady && !state.value.sharing) {
+                    share()
+                } else {
+                    onOverlaySync(state.value)
+                }
+                scope.launch { refreshContextAndKeywords() }
+            }
+            is SpeechEvent.Partial -> {
+                if (state.value.paused) return
+                speech(
+                    raw = event.text,
+                    final = false,
+                    id = event.itemId,
+                    clause = event.stableClause,
+                    order = event.turnSeq,
+                    revision = event.revision,
+                    stable = event.stableText,
+                    earlyActionableClause = event.earlyActionableClause,
+                    isLikelySensitive = event.isLikelySensitive,
+                )
+            }
+            is SpeechEvent.Final -> {
+                if (state.value.paused) return
+                speech(event.text, true, event.itemId, order = event.turnSeq)
+            }
+            is SpeechEvent.Error -> stop(ConversationState.Notice.Connection)
+        }
+    }
+
+    fun invalidatePending() {
+        client?.discardPending()
+        visuals.invalidateActions()
+        generation++
+        if (::routing.isInitialized) routing.cancelChildren()
+        unfinished.values.forEach { it.probe?.cancel(); it.focusing?.cancel() }
+        unfinished.clear()
+        pendingRuleLead = null
+        pendingClarkLead = null
+        approvals.invalidate()
+        memory.invalidate()
+        mutable.update { it.copy(transcript = "") }
+    }
+
+    private fun launchRoute(block: suspend CoroutineScope.() -> Unit) = scope.launch(routing) {
+        try {
+            block()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (err: Exception) {
+            System.err.println("[LiveConversation.launchRoute] ${err::class.simpleName}: ${err.message}")
+            ensureActive()
+            notice(ConversationState.Notice.Routing)
+        }
+    }
+
+    internal fun speech(
+        raw: String, final: Boolean, id: String = "", clause: String = "",
+        order: Long = 0L, revision: Int = 0, stable: String = raw,
+        earlyActionableClause: String? = null, isLikelySensitive: Boolean = false,
+    ) {
+        if (!state.value.connected || id in completed) return
+        val text = raw.trim()
+        if (text.isEmpty()) {
+            mutable.update { it.copy(transcript = "") }
+            // A capture reset has no item id. Its probes must never affect later work.
+            if (id.isEmpty()) {
+                unfinished.values.forEach { it.probe?.cancel(); it.focusing?.cancel() }
+                unfinished.clear()
+            } else unfinished.remove(id)?.let { it.probe?.cancel(); it.focusing?.cancel() }
+            onOverlaySync(state.value)
+            return
+        }
+        val turn = unfinished.getOrPut(id) {
+            val number = if (order > 0) order else sequence + 1
+            sequence = maxOf(sequence, number)
+            Utterance(number, approvals.pending.value, nowMs())
+        }
+        if (revision > 0 && revision <= turn.revision) return
+        turn.revision = revision
+        turn.latest = text
+        if (turn.number >= sequence) {
+            replyClearJob?.cancel()
+            mutable.update { it.copy(transcript = text.takeLast(600), reply = "", notice = null, missed = false) }
+            onOverlaySync(state.value)
+        }
+        if (!final) {
+            probe(turn, stable.trim(), clause, earlyActionableClause, isLikelySensitive)
+            return
+        }
+        unfinished.remove(id)
+        if (id.isNotBlank()) completed.add(id)
+        turn.probe?.cancel()
+        if (text.length > 2000) return notice(ConversationState.Notice.Routing)
+        if (turn.number < accepted) return
+
+        // Voice screen-sharing consent (with OR without 4-digit code) and stop-sharing.
+        shareResponseWithCode.matchEntire(text)?.let {
+            if (state.value.shareCode == it.groupValues[1].filter(Char::isDigit).toInt()) share()
+            return
+        }
+        if (!state.value.sharing && shareResponseBare.matches(text)) {
+            share()
+            return
+        }
+        if (state.value.sharing && stopSharingPhrase.matches(text)) {
+            stopSharing()
+            return
+        }
+
+        approvalResponse.matchEntire(text)?.let {
+            pendingClarkLead = null
+            val approval = turn.approval
+            if (approval != null && approvals.pending.value === approval &&
+                approval.code == it.groupValues[1].filter(Char::isDigit).toInt()) {
+                approvals.respond(approval.id, true)
+            }
+            return
+        }
+
+        val nowAtFinal = nowMs()
+        if (bareClarkVocativePattern.matches(text)) {
+            pendingRuleLead = null
+            pendingClarkLead = text to nowAtFinal
+            return
+        }
+        val effectiveFinalText = pendingClarkLead?.let { (leadText, leadAtMs) ->
+            pendingClarkLead = null
+            if ((turn.startedAtMs - leadAtMs) <= PENDING_LEAD_ONSET_GAP_MS &&
+                (nowAtFinal - leadAtMs) <= PENDING_CLARK_LEAD_MAX_MS &&
+                !addressed.containsMatchIn(text)
+            ) {
+                "${leadText.trimEnd(',', '.', '!', '?', ';', ':').trim()}, $text"
+            } else {
+                text
+            }
+        } ?: text
+
+        launchRoute {
+            turn.focusing?.join()
+            if (turn.number < accepted || turn.focusUncertain) return@launchRoute
+            val remaining = stripExecutedPrefix(effectiveFinalText, turn)
+            if (remaining.isBlank()) return@launchRoute
+
+            // Temporary session rules: stitch split rule leads, register new rules, or expand matching voice triggers.
+            val now = nowMs()
+            val pendingLead = pendingRuleLead
+            if (pendingLead != null) {
+                pendingRuleLead = null
+                val (leadText, leadAtMs) = pendingLead
+                if ((turn.startedAtMs - leadAtMs) <= PENDING_LEAD_ONSET_GAP_MS &&
+                    (now - leadAtMs) <= PENDING_RULE_LEAD_MAX_MS &&
+                    !addressed.containsMatchIn(remaining)
+                ) {
+                    val normalizedLead = leadText.trimEnd('.', ',', ';', ':', ' ')
+                    val stitched = ruleEngine.tryRegisterRule("$leadText $remaining")
+                        ?: ruleEngine.tryRegisterRule("$normalizedLead, $remaining")
+                    if (stitched != null) {
+                        onRuleRegistered(stitched)
+                        return@launchRoute
+                    }
+                }
+            }
+
+            if (!addressed.containsMatchIn(remaining)) {
+                ruleEngine.tryRegisterRule(remaining)?.let { registered ->
+                    onRuleRegistered(registered)
+                    return@launchRoute
+                }
+                if (incompleteRuleOpenerPattern.matches(remaining)) {
+                    pendingRuleLead = remaining to now
+                    return@launchRoute
+                }
+                ruleEngine.matchTrigger(remaining)?.let { ruleMatch ->
+                    handleMatchedRule(turn, remaining, ruleMatch)
+                    return@launchRoute
+                }
+            }
+
+            val decision = decide(remaining, partial = false)
+            ensureActive()
+            if (turn.number < accepted) return@launchRoute
+            apply(turn, remaining, decision)
+        }
+    }
+
+    private fun stripExecutedPrefix(text: String, turn: Utterance): String {
+        turn.executedPrefix?.let { executed ->
+            val executedUrl = (turn.executedAction as? LocalActionResult.OpenUrl)?.url
+                ?: (grammar.matchAction(executed) as? LocalActionResult.OpenUrl)?.url
+            if (executedUrl != null) {
+                val finalAction = grammar.matchAction(text)
+                if (finalAction is LocalActionResult.OpenUrl && finalAction.url.equals(executedUrl, ignoreCase = true)) {
+                    return ""
+                }
+            }
+            if (text.startsWith(executed, ignoreCase = true)) {
+                var after = text.drop(executed.length)
+                if (executedUrl != null) {
+                    after = leadingSpokenTldTail.replaceFirst(after, "")
+                    if (executed.endsWith('.')) {
+                        after = leadingBareTldAfterDot.replaceFirst(after, "")
+                    }
+                }
+                return after.replaceFirst(continuation, "").trim(' ', '.', ',', ';', ':')
+            }
+        }
+        turn.focused?.let { app ->
+            val match = focusPrefix.find(text)
+            if (match?.groupValues?.get(1).equals(app, true)) {
+                return text.drop(match!!.value.length).replaceFirst(continuation, "").trim(' ', '.', ',')
+            }
+        }
+        return text
+    }
+
+    private fun onRuleRegistered(rule: LiveRule) {
+        mutable.update { it.copy(activeRules = ruleEngine.allRules()) }
+        memory.add("rule", rule.rawUtterance)
+        val label = when (rule.kind) {
+            LiveRuleKind.VoiceTrigger -> "\"${rule.trigger}\" → ${rule.action}"
+            else -> rule.action
+        }
+        val suffix = if (rule.requiresApproval) {
+            liveText(" (still asks approval)", " (vraagt nog bevestiging)")
+        } else {
+            ""
+        }
+        reply(liveText("Rule active: $label$suffix", "Regel actief: $label$suffix"))
+        onOverlaySync(state.value)
+        scope.launch { refreshContextAndKeywords() }
+    }
+
+    private suspend fun handleMatchedRule(turn: Utterance, spoken: String, match: RuleMatch) {
+        if (!state.value.sharing) {
+            notice(ConversationState.Notice.ShareFirst)
+            return
+        }
+        accepted = turn.number
+        memory.add("user", "\n$spoken")
+        if (match.localCommands != null && !match.requiresApproval && executeLocal != null) {
+            executeLocal(LocalActionResult.Commands(match.localCommands), match.expandedInstruction)
+            memory.operator("Ran rule \"${match.rule.trigger}\": ${match.expandedInstruction}")
+            return
+        }
+        val risk = if (match.requiresApproval) ActionRisk.Irreversible else ActionRisk.Safe
+        desktop(
+            turn,
+            match.expandedInstruction,
+            DecisionOutput(
+                forMe = true,
+                route = LiveRoute.ScreenAction,
+                risk = risk,
+                provider = "rule_engine",
+                intent = if (match.requiresApproval) ConversationIntent.Consequential else ConversationIntent.Start,
+            ),
+        )
+    }
+
+    internal fun fireApprovalEventRules() {
+        val approveRules = ruleEngine.eventTriggerRules().filter { rule ->
+            val t = rule.normalizedTrigger
+            t.contains("approve") || t.contains("goedkeur")
+        }
+        for (rule in approveRules) {
+            onRuleEvent?.invoke(rule)
+        }
+    }
+
+    private suspend fun decide(text: String, partial: Boolean): DecisionOutput {
+        val obs = visuals.latestObservation()
+        val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
+        val activeRules = ruleEngine.activeContextRules().map { it.action }
+        val ctx = ConversationContext(
+            memory = memory.context(),
+            partial = partial,
+            pending = approvals.pending.value != null,
+            assignments = if (partial || !addressed.containsMatchIn(text)) emptyList()
+            else handoff?.assignments().orEmpty().takeLast(8).map { it.id to it.title },
+            recentVisualChanges = recentVisuals,
+            openWindows = cachedOpenWindows.take(10),
+            activeRules = activeRules,
+            extendedIntents = !partial,
+        )
+        val input = DecisionInput(
+            utterance = text,
+            activeWindow = obs?.activeWindow.orEmpty(),
+            activeProcess = obs?.activeProcess.orEmpty(),
+            recentActions = memory.recent(),
+            acting = acting(),
+            alwaysOn = true,
+            conversation = ctx,
+            recentVisualChanges = recentVisuals,
+            openWindows = cachedOpenWindows.take(10),
+            activeRules = activeRules,
+        )
+        val output = gate.evaluate(input, checkNotNull(prefs))
+        if (output.provider == "openai-decisions") {
+            val estTokens = ((text.length + ctx.memory.length + 220) / 4L).coerceAtLeast(64L)
+            budget?.recordDecisionCall(inputTokens = estTokens, latencyMs = output.latencyMs)
+        }
+        return output
+    }
+
+    private fun hasActiveClarkLead(turn: Utterance? = null): Boolean {
+        val lead = pendingClarkLead ?: return false
+        val leadAtMs = lead.second
+        val now = nowMs()
+        if (turn != null) {
+            return (turn.startedAtMs - leadAtMs) <= PENDING_LEAD_ONSET_GAP_MS &&
+                (now - leadAtMs) <= PENDING_CLARK_LEAD_SPEAKING_MAX_MS
+        }
+        val activeTurnNearLead = unfinished.values.any { (it.startedAtMs - leadAtMs) <= PENDING_LEAD_ONSET_GAP_MS }
+        val limit = if (activeTurnNearLead) PENDING_CLARK_LEAD_SPEAKING_MAX_MS else PENDING_LEAD_ONSET_GAP_MS
+        return (now - leadAtMs) <= limit
+    }
+
+    private fun hasActiveRuleLead(turn: Utterance): Boolean {
+        val lead = pendingRuleLead ?: return false
+        val leadAtMs = lead.second
+        return (turn.startedAtMs - leadAtMs) <= PENDING_LEAD_ONSET_GAP_MS &&
+            (nowMs() - leadAtMs) <= PENDING_RULE_LEAD_MAX_MS
+    }
+
+    private fun probe(
+        turn: Utterance,
+        text: String,
+        clause: String,
+        earlyActionableClause: String?,
+        isLikelySensitive: Boolean,
+    ) {
+        if (turn.number < accepted || turn.diverted || turn.focusing != null || !state.value.sharing) return
+
+        // 1. Sub-200ms redirection while acting, NEVER pausing on asides ("No, that's fine", venting) or Clark handoffs.
+        if (acting()) {
+            val latest = turn.latest
+            if (addressed.containsMatchIn(latest) || addressed.containsMatchIn(text) || hasActiveClarkLead(turn)) return
+            if (isLikelyAside(latest) || isLikelyAside(text)) return
+            val fastSignal = fastRedirectOrStop(latest, acting = true)
+                ?: text.takeIf { it.isNotEmpty() && !it.equals(latest, ignoreCase = true) }?.let { fastRedirectOrStop(it, acting = true) }
+            if (fastSignal != null) {
+                accepted = turn.number
+                turn.diverted = true
+                turn.probe?.cancel()
+                release()
+                if (fastSignal.kind == FastRedirectKind.Cancel) {
+                    reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
+                }
+                return
+            }
+            if (turn.probe?.isActive == true || text.length < 6 ||
+                (text.length - turn.tested.length < 12 && clause.isBlank()) || turn.tested == text
+            ) return
+            turn.tested = text
+            turn.probe = launchRoute {
+                val result = decide(text.take(2000), partial = true)
+                ensureActive()
+                if (!turn.latest.startsWith(text, ignoreCase = true)) return@launchRoute
+                if (turn.number >= accepted && acting() &&
+                    result.intent in listOf(ConversationIntent.Correct, ConversationIntent.Cancel)
+                ) {
+                    accepted = turn.number
+                    turn.diverted = true
+                    release()
+                }
+            }
+            return
+        }
+
+        // 2. Real early mid-sentence execution when idle and not sensitive / not Clark / not aside / not mid-split-rule.
+        if (isLikelySensitive || addressed.containsMatchIn(turn.latest) || addressed.containsMatchIn(text) ||
+            hasActiveClarkLead(turn) || isLikelyAside(text)
+        ) return
+        if (hasActiveRuleLead(turn)) return
+
+        // 2a. Explicit "Dudan, open <App> and ..." single-window early focus.
+        val prefix = focusPrefix.find(text)
+        if (prefix != null && continuation.containsMatchIn(text.drop(prefix.value.length)) &&
+            clause.isNotBlank() && clause.startsWith(prefix.value, ignoreCase = true)
+        ) {
+            val app = prefix.groupValues[1]
+            turn.focusing = launchRoute {
+                val windows = helper.listWindows()
+                val window = windows.singleOrNull {
+                    it.process.substringBeforeLast('.').equals(app, true) || it.title.equals(app, true)
+                } ?: return@launchRoute
+                ensureActive()
+                val query = if (window.title.equals(app, true)) window.title else window.process
+                // The native helper also matches substrings. Never let it pick between windows.
+                if (windows.count { it.title.contains(query, true) || it.process.contains(query, true) } != 1) return@launchRoute
+                if (acting() || turn.number < accepted || !state.value.sharing || window.focused ||
+                    window.hwnd == 0L || !focusPrefix.find(turn.latest)?.groupValues?.get(1).equals(app, true)
+                ) return@launchRoute
+                accepted = turn.number
+                turn.focusUncertain = true
+                focus(window, query)
+                ensureActive()
+                turn.focusUncertain = false
+                turn.focused = app
+                memory.recordLocation(window.title, window.process, window.hwnd)
+                memory.operator("Focused $app. Do not repeat.")
+                reply(liveText("Switched to $app", "Naar $app geschakeld"))
+            }
+            return
+        }
+
+        // 2b. General safe reversible early clause execution (OpenUrl, LaunchApp, FocusWindow, ArrangeWindow, Scroll, safe Press).
+        val earlyClause = earlyActionableClause?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (CommandDslParser.isRiskyLabel(earlyClause) ||
+            addressed.containsMatchIn(earlyClause) ||
+            LiveRuleEngine.looksLikeRuleStatement(earlyClause) ||
+            incompleteRuleOpenerPattern.matches(earlyClause) ||
+            isLikelyAside(earlyClause)
+        ) return
+
+        val matchedAction = grammar.matchAction(earlyClause)
+        val safeEarlyAction = matchedAction?.takeIf(::isSafeEarlyLocalAction)
+        if (safeEarlyAction != null && executeLocal != null) {
+            turn.focusing = launchRoute {
+                if (acting() || turn.number < accepted || !state.value.sharing ||
+                    !turn.latest.startsWith(earlyClause, ignoreCase = true)
+                ) return@launchRoute
+                // Avoid firing FocusWindow or targeted ArrangeWindow early if no matching window/app exists.
+                if (safeEarlyAction is LocalActionResult.Commands && safeEarlyAction.commands.size == 1) {
+                    when (val only = safeEarlyAction.commands.first()) {
+                        is LiveCommand.FocusWindow -> {
+                            val windows = helper.listWindows()
+                            val matched = windows.filter {
+                                it.title.contains(only.query, true) || it.process.contains(only.query, true)
+                            }
+                            if (matched.size != 1 || matched.single().focused) return@launchRoute
+                        }
+                        is LiveCommand.ArrangeWindow -> {
+                            val target = only.target.trim()
+                            if (target.isNotEmpty() && LocalCommandGrammar.lookupKnownApp(target) == null) {
+                                val windows = helper.listWindows()
+                                val matched = windows.any {
+                                    it.title.contains(target, true) || it.process.contains(target, true)
+                                }
+                                if (!matched) return@launchRoute
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+                ensureActive()
+                if (acting() || turn.number < accepted || !state.value.sharing ||
+                    !turn.latest.startsWith(earlyClause, ignoreCase = true)
+                ) return@launchRoute
+                accepted = turn.number
+                turn.focusUncertain = true
+                try {
+                    executeLocal(safeEarlyAction, earlyClause)
+                    ensureActive()
+                    turn.executedPrefix = earlyClause
+                    turn.executedAction = safeEarlyAction
+                    memory.operator("Started early step: $earlyClause. Do not repeat.")
+                } catch (err: Throwable) {
+                    if (turn.executedPrefix == null) {
+                        turn.focusUncertain = false
+                    }
+                    throw err
+                }
+                turn.focusUncertain = false
+            }
+            return
+        }
+
+        // 2c. Unique open-window focus on bare clause ("Open Mail and ...", "Switch to Obsidian and ...").
+        val bareFocus = bareFocusClause.matchEntire(earlyClause)?.groupValues?.get(1)?.trim()
+        if (!bareFocus.isNullOrBlank()) {
+            turn.focusing = launchRoute {
+                val windows = helper.listWindows()
+                val window = windows.singleOrNull {
+                    it.process.substringBeforeLast('.').equals(bareFocus, true) ||
+                        it.title.equals(bareFocus, true) ||
+                        it.title.contains(bareFocus, true)
+                } ?: return@launchRoute
+                ensureActive()
+                val query = if (window.title.equals(bareFocus, true)) window.title else window.process
+                if (windows.count { it.title.contains(query, true) || it.process.contains(query, true) } != 1) return@launchRoute
+                if (acting() || turn.number < accepted || !state.value.sharing || window.focused ||
+                    window.hwnd == 0L || !turn.latest.startsWith(earlyClause, ignoreCase = true)
+                ) return@launchRoute
+                accepted = turn.number
+                turn.focusUncertain = true
+                focus(window, query)
+                ensureActive()
+                turn.focusUncertain = false
+                turn.executedPrefix = earlyClause
+                memory.recordLocation(window.title, window.process, window.hwnd)
+                memory.operator("Focused $bareFocus. Do not repeat.")
+                reply(liveText("Switched to $bareFocus", "Naar $bareFocus geschakeld"))
+            }
+        }
+    }
+
+    private fun isSafeEarlyLocalAction(action: LocalActionResult): Boolean = when (action) {
+        is LocalActionResult.OpenUrl -> true
+        is LocalActionResult.LaunchApp -> true
+        is LocalActionResult.Commands -> action.commands.isNotEmpty() && action.commands.all { cmd ->
+            when (cmd) {
+                is LiveCommand.FocusWindow,
+                is LiveCommand.ArrangeWindow,
+                is LiveCommand.Scroll,
+                is LiveCommand.LaunchApp,
+                -> true
+                is LiveCommand.Press -> !cmd.risky && cmd.chord.lowercase() in SAFE_EARLY_PRESS_CHORDS
+                else -> false
+            }
+        }
+    }
+
+    private fun apply(turn: Utterance, text: String, decision: DecisionOutput) {
+        when (val intent = decision.intent) {
+            null -> notice(ConversationState.Notice.Routing)
+            ConversationIntent.Ignore -> {
+                clearSettledTranscript()
+                onOverlaySync(state.value)
+            }
+            ConversationIntent.End -> stop()
+            ConversationIntent.Hide -> stopSharing()
+            ConversationIntent.Decline, ConversationIntent.ApprovalDeny ->
+                turn.approval?.let { approvals.respond(it.id, false) }
+            ConversationIntent.ApprovalAllow -> {
+                // Voice approval of sensitive actions strictly requires the spoken 4-digit code
+                // (handled above via `approvalResponse`) or clicking "Allow once".
+                notice(ConversationState.Notice.Routing)
+            }
+            ConversationIntent.Rule -> {
+                val ruleText = decision.ruleUtterance ?: text
+                val registered = ruleEngine.tryRegisterRule(ruleText)
+                if (registered != null) {
+                    onRuleRegistered(registered)
+                } else {
+                    notice(ConversationState.Notice.Routing)
+                }
+            }
+            ConversationIntent.Cancel -> {
+                accepted = turn.number
+                currentRisk = ActionRisk.Safe
+                replies?.cancel()
+                memory.steer("cancel", "")
+                release()
+                reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
+            }
+            ConversationIntent.Question -> {
+                if (whatChangedPhrase.containsMatchIn(text)) {
+                    val secs = windowSecondsPhrase.find(text)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 300) ?: 15
+                    val summary = visuals.describeWhatChanged(sinceSeconds = secs)
+                    memory.add("question", text)
+                    memory.add("answer", summary)
+                    reply(summary)
+                    return
+                }
+                val seconds = secondsAgoPhrase.find(text)?.groupValues?.get(1)?.toInt()
+                val earlier = seconds?.let { recalled(it) }
+                if (seconds != null && earlier == null) mutable.update { it.copy(missed = true) }
+                else explain(text, earlier)
+            }
+            ConversationIntent.PauseAssignment -> {
+                if (!addressed.containsMatchIn(text)) return notice(ConversationState.Notice.Handoff)
+                pauseAssignment(text, decision.assignmentId)
+            }
+            ConversationIntent.Assign, ConversationIntent.FollowUp, ConversationIntent.Both -> {
+                if (!addressed.containsMatchIn(text)) return notice(ConversationState.Notice.Handoff)
+                if (intent == ConversationIntent.FollowUp && decision.pauseAssignment) {
+                    pauseAssignment(text, decision.assignmentId)
+                    return
+                }
+                val split = splitAssignment(text)
+                if (intent == ConversationIntent.Both) {
+                    val clarkClause = decision.clarkPart?.takeIf { it.isNotBlank() } ?: split?.first
+                    val desktopClause = decision.desktopPart?.takeIf { it.isNotBlank() } ?: split?.second
+                    if (clarkClause.isNullOrBlank() || desktopClause.isNullOrBlank()) {
+                        return notice(ConversationState.Notice.Handoff)
+                    }
+                    // Capture permitted screen context AT REFERENCE TIME before desktop action switches windows!
+                    val permittedContext = capturePermittedClarkContext()
+                    val isFollowUp = decision.assignmentId != null
+                    assign(clarkClause, decision.assignmentId, followUp = isFollowUp, context = permittedContext)
+                    desktop(turn, desktopClause, decision.copy(intent = ConversationIntent.Start))
+                } else {
+                    if (split != null) return notice(ConversationState.Notice.Handoff)
+                    val permittedContext = capturePermittedClarkContext()
+                    assign(text, decision.assignmentId, followUp = intent == ConversationIntent.FollowUp, context = permittedContext)
+                }
+            }
+            else -> desktop(turn, text, decision)
+        }
+    }
+
+    /** Captures concise permitted screen context (active window/process + brief visual summary, <=400 chars, zero raw screenshots/drafts). */
+    internal fun capturePermittedClarkContext(): String? {
+        if (!state.value.sharing) return null
+        val obs = visuals.latestObservation() ?: return null
+        val win = obs.activeWindow.trim().take(120)
+        val proc = obs.activeProcess.trim().take(48)
+        if (win.isEmpty() && proc.isEmpty()) return null
+        val recent = visuals.recentChanges(limit = 2)
+            .filter { it.kind != VisualChangeKind.Initial }
+            .joinToString("; ") { it.detail.take(90) }
+        return buildString {
+            append("Active window: ")
+            append(win.ifBlank { proc })
+            if (proc.isNotBlank() && !win.equals(proc, ignoreCase = true)) {
+                append(" (").append(proc).append(")")
+            }
+            if (recent.isNotBlank()) {
+                append(". Recent: ").append(recent)
+            }
+        }.take(400).trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun pauseAssignment(text: String, assignmentId: String?) {
+        val delivery = handoff ?: return notice(ConversationState.Notice.Handoff)
+        val resolvedId = assignmentId ?: when (val match = delivery.resolveAssignment(text)) {
+            is AssignmentMatch.Single -> match.assignment.id
+            is AssignmentMatch.Ambiguous -> {
+                mutable.update { it.copy(receipt = LiveReceipt(LiveStatus.Ambiguous).caption()) }
+                return
+            }
+            AssignmentMatch.None -> return notice(ConversationState.Notice.Handoff)
+        }
+        val receipt = delivery.pause(resolvedId)
+        val caption = if (receipt.status == LiveStatus.Accepted) {
+            liveText("Paused Clark task.", "Taak van Clark gepauzeerd.")
+        } else {
+            receipt.caption()
+        }
+        mutable.update { it.copy(receipt = caption) }
+        reply(caption)
+    }
+
+    private fun assign(brief: String, assignmentId: String?, followUp: Boolean, context: String? = null) {
+        val delivery = handoff ?: return notice(ConversationState.Notice.Handoff)
+        val session = epoch
+        val request = LiveAssignmentRequest(
+            requestId = java.util.UUID.randomUUID().toString(),
+            brief = brief,
+            followUp = followUp,
+            assignmentId = assignmentId,
+            context = context,
+        )
+        fun show(receipt: LiveReceipt) {
+            if (session == epoch) {
+                if (receipt.assignmentId != null) {
+                    memory.recordActiveThread(receipt.assignmentId, brief.take(80))
+                }
+                mutable.update { it.copy(receipt = receipt.caption()) }
+                onOverlaySync(state.value)
+            }
+        }
+        show(delivery.submit(request) { receipt -> scope.launch { show(receipt) } })
+    }
+
+    private fun desktop(turn: Utterance, text: String, decision: DecisionOutput) {
+        if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
+        val currentlyActing = acting() || turn.diverted
+        val standaloneLocal = LiveSessionController.matchesBackToLocation(text) ||
+            grammar.matchAction(text) != null
+        val explicitTopicPivot = isTopicAbandonmentPivot(text)
+        val correction = when {
+            explicitTopicPivot -> false
+            decision.intent == ConversationIntent.Correct -> !standaloneLocal || currentlyActing
+            currentlyActing && decision.intent == ConversationIntent.Start && !standaloneLocal -> true
+            else -> false
+        }
+        visuals.invalidateActions("steering")
+        val goal = memory.steer(if (correction) "correct" else "start", text) ?: return
+        accepted = turn.number
+        replies?.cancel()
+        memory.add("user", "\n$text")
+        approvals.invalidate()
+        currentRisk = when {
+            correction && currentRisk == ActionRisk.Irreversible -> currentRisk
+            CommandDslParser.isRiskyLabel(text) -> ActionRisk.Irreversible
+            else -> decision.risk
+        }
+        execute(goal.instruction, decision.copy(risk = currentRisk))
+    }
+
+    fun reply(text: String) {
+        val clipped = text.take(1200)
+        replyClearJob?.cancel()
+        mutable.update { it.copy(reply = clipped) }
+        onOverlaySync(state.value)
+        if (clipped.isNotBlank()) {
+            val dismissMs = if (clipped.length > 60) 7_000L else 4_500L
+            replyClearJob = scope.launch {
+                delay(dismissMs)
+                if (mutable.value.reply == clipped) {
+                    mutable.update { it.copy(reply = "") }
+                    onOverlaySync(state.value)
+                }
+            }
+        }
+    }
+
+    fun notice(value: ConversationState.Notice) {
+        mutable.update { it.copy(notice = value) }
+        onOverlaySync(state.value)
+    }
+
+    fun dismissNotice() {
+        mutable.update { it.copy(notice = null) }
+    }
+
+    fun share() {
+        if (!state.value.connected || state.value.sharing) return
+        invalidatePending()
+        mutable.update { it.copy(sharing = true, preview = null, notice = null, shareCode = null) }
+        onOverlaySync(state.value)
+        val consent = visuals.consentEpoch
+        // Let an in-flight start drain under the observer's stream mutex. Cancelling the
+        // coroutine mid-RPC could leave the helper capturing after a rapid revoke.
+        scope.launch {
+            val started = visuals.start(consent = true, consentEpoch = consent) { state.value.sharing }
+            if (!started && state.value.sharing && consent == visuals.consentEpoch) {
+                stopSharing()
+                notice(ConversationState.Notice.Protected)
+            }
+        }
+    }
+
+    private fun recalled(seconds: Int) =
+        (visuals.recallSecondsAgo(seconds) as? VisualRecallResult.Found)?.frame
+
+    fun stopSharing() {
+        if (!state.value.sharing) return
+        visuals.stopNow()
+        recall.clear()
+        scope.launch {
+            runCatching { helper.ringClear() }
+            runCatching { helper.overlayAnnotations(emptyList(), mode = "clear") }
+        }
+        mutable.update {
+            it.copy(
+                sharing = false,
+                preview = null,
+                missed = false,
+                notice = null,
+                shareCode = codes.nextInt(9000) + 1000,
+                reply = "",
+            )
+        }
+        pendingClarkLead = null
+        invalidatePending()
+        release()
+        currentRisk = ActionRisk.Safe
+        // Wipe screen memory and recall while keeping conversation memory (turns, decisions, Clark threads).
+        memory.clearScreenMemory(recall)
+        onOverlaySync(state.value)
+    }
+
+    fun preview(secondsAgo: Int) {
+        val frame = recalled(secondsAgo)
+        mutable.update { it.copy(preview = frame, missed = frame == null) }
+    }
+
+    fun dismissPreview() {
+        mutable.update { it.copy(preview = null, missed = false) }
+    }
+
+    fun sendPreview(frame: RecalledFrame) {
+        if (!state.value.sharing || state.value.preview !== frame || !recall.contains(frame)) return
+        explain(liveText("What was shown here?", "Wat was hier te zien?"), frame)
+        dismissPreview()
+    }
+
+    private fun explain(question: String, frame: RecalledFrame?) {
+        replies?.cancel()
+        replies = launchRoute {
+            val context = if (frame == null && state.value.sharing) visuals.decisionContext(includeImage = true) else null
+            ensureActive()
+            if (frame != null && (!state.value.sharing || !recall.contains(frame))) {
+                mutable.update { it.copy(missed = true) }
+                return@launchRoute
+            }
+            val image = frame?.jpeg ?: context?.imageJpeg
+            val response = answer(question, image?.let { Base64.getEncoder().encodeToString(it) })
+            ensureActive()
+            memory.add("question", question)
+            memory.add("answer", response)
+            reply(response)
+        }
+    }
+
+    fun stop(notice: ConversationState.Notice? = null) {
+        if (!active) return
+        epoch++
+        autoShareOnReady = false
+        watchdog?.cancel()
+        watchdog = null
+        notifJob?.cancel()
+        notifJob = null
+        visuals.stopNow()
+        pendingClarkLead = null
+        invalidatePending()
+        if (::routing.isInitialized) routing.cancel()
+        completed.clear()
+        ruleEngine.clear()
+        mutable.value = ConversationState(notice = notice)
+        release()
+        onAudioLevel(0f)
+        scope.launch {
+            runCatching { helper.ringClear() }
+            runCatching { helper.overlayAnnotations(emptyList(), mode = "clear") }
+        }
+        runCatching { client?.close() }
+        client = null
+        prefs = null
+        recall.clear()
+        memory.clear()
+        cachedOpenWindows = emptyList()
+        lastObservedWindowKey = ""
+    }
+}
+
+internal fun LiveReceipt.caption() = when (status) {
+    LiveStatus.Queued -> liveText("Queued for Clark", "In de wachtrij voor Clark")
+    LiveStatus.Accepted -> liveText("Clark accepted the task", "Clark heeft de taak aangenomen")
+    LiveStatus.Ambiguous -> liveText("Which Clark task do you mean?", "Welke taak van Clark bedoel je?")
+    LiveStatus.Uncertain -> liveText("Check the chat before asking again.", "Controleer eerst de chat voor je het opnieuw vraagt.")
+    LiveStatus.Unavailable -> liveText("Clark is unavailable.", "Clark is niet beschikbaar.")
+}

@@ -1,16 +1,20 @@
 package nl.bartvandermeeren.dudan.ui.settings
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -21,15 +25,18 @@ import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -38,22 +45,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import nl.bartvandermeeren.dudan.desktop.live.BudgetAlertLevel
 import nl.bartvandermeeren.dudan.desktop.live.CursorSpeed
 import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
-import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
+import nl.bartvandermeeren.dudan.desktop.live.LiveAudioDevices
 import nl.bartvandermeeren.dudan.desktop.live.LivePhase
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
+import nl.bartvandermeeren.dudan.desktop.live.LiveRule
+import nl.bartvandermeeren.dudan.desktop.live.LiveRuleKind
 import nl.bartvandermeeren.dudan.desktop.live.SttProvider
+import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
+import nl.bartvandermeeren.dudan.desktop.liveText
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.components.CtaButton
@@ -65,15 +76,19 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 import org.jetbrains.compose.resources.stringResource
 
 /**
- * Dudan Live settings: on/off switch, Sign in with ChatGPT for Astra 6.3 Low Fast screen control,
- * DPAPI-encrypted API keys for the Decisions API and voice transcription, push-to-talk key,
- * and safety controls.
+ * Unified Dudan Live settings:
+ * 1. Dudan Live (single switch, inline screen control, Start/Stop Live, status & quick command)
+ * 2. OpenAI connection (DPAPI-encrypted API key + optional secondary ChatGPT sign-in)
+ * 3. Active rules & shortcuts (shown when session rules exist, one-click removal)
+ * 4. Controls & safety (hotkey, cursor speed, sensitive-action confirmation)
+ * 5. Advanced (collapsed by default: planner model, reasoning effort, speed tier, routing, budget, logs)
  */
 @Composable
 fun LiveSettingsSection(vm: MainViewModel) {
     val prefs by vm.prefs.collectAsState()
     val live = prefs.live
     val liveState by vm.live.state.collectAsState()
+    val session by vm.live.conversation.state.collectAsState()
     val scope = rememberCoroutineScope()
 
     var openAiKey by rememberSaveable(live.openAiApiKey) { mutableStateOf(live.openAiApiKey) }
@@ -81,7 +96,6 @@ fun LiveSettingsSection(vm: MainViewModel) {
     var decisionKey by rememberSaveable(live.decisionApiKey) { mutableStateOf(live.decisionApiKey) }
     var sttKey by rememberSaveable(live.sttApiKey) { mutableStateOf(live.sttApiKey) }
     var plannerModel by rememberSaveable(live.plannerModel) { mutableStateOf(live.plannerModel) }
-    var plannerTier by rememberSaveable(live.plannerServiceTier) { mutableStateOf(live.plannerServiceTier) }
     var plannerBaseUrl by rememberSaveable(live.plannerBaseUrl) { mutableStateOf(live.plannerBaseUrl) }
 
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
@@ -94,7 +108,6 @@ fun LiveSettingsSection(vm: MainViewModel) {
         decisionKey != live.decisionApiKey ||
         sttKey != live.sttApiKey ||
         plannerModel != live.plannerModel ||
-        plannerTier != live.plannerServiceTier ||
         plannerBaseUrl != live.plannerBaseUrl
 
     fun saveAllFields() {
@@ -106,14 +119,13 @@ fun LiveSettingsSection(vm: MainViewModel) {
                     decisionApiKey = decisionKey.trim(),
                     sttApiKey = sttKey.trim(),
                     plannerModel = plannerModel.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
-                    plannerServiceTier = plannerTier.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },
                     plannerBaseUrl = plannerBaseUrl.trim().ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL },
                 )
             }
         }
     }
 
-    // Card 1: On/off switch and live command runner
+    // Card 1: Dudan Live (unified switch + inline screen access + Start/Stop + status + try command)
     Section {
         Text(
             stringResource(Res.string.desktop_live_intro),
@@ -128,61 +140,40 @@ fun LiveSettingsSection(vm: MainViewModel) {
             vm.update { setLivePrefs { it.copy(enabled = on) } }
         }
 
-        val hotkeyLabel = LivePrefs.HOTKEY_PRESETS
-            .firstOrNull { it.first.equals(live.hotkey, ignoreCase = true) }?.second
-            ?: live.hotkey
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                stringResource(Res.string.desktop_live_activation_mode),
-                style = MaterialTheme.typography.labelMedium,
-                color = Palette.TextSecondary,
-            )
-            Segmented(
-                options = listOf(
-                    LiveActivationMode.PushToTalk to stringResource(Res.string.desktop_live_mode_ptt),
-                    LiveActivationMode.AlwaysOn to stringResource(Res.string.desktop_live_mode_always_on),
-                ),
-                selected = live.activationMode,
-                onSelect = { mode ->
-                    if (mode == LiveActivationMode.AlwaysOn && liveState.alwaysOnPaused) {
-                        vm.live.setAlwaysOnPaused(false)
-                    }
-                    vm.update { setLivePrefs { it.copy(activationMode = mode) } }
-                },
-            )
-            Text(
-                stringResource(
-                    if (live.activationMode == LiveActivationMode.AlwaysOn) Res.string.desktop_live_mode_always_on_detail
-                    else Res.string.desktop_live_mode_ptt_detail,
-                    hotkeyLabel,
-                ),
-                style = MaterialTheme.typography.bodySmall,
-                color = Palette.TextSecondary,
-            )
-        }
-
-        if (live.enabled || liveState.phase == LivePhase.Error || liveState.lastTelemetry != null) {
-            LiveStatusRow(
-                phase = liveState.phase,
-                helperRunning = liveState.helperRunning,
-                alwaysOnMode = live.enabled && live.activationMode == LiveActivationMode.AlwaysOn,
-                alwaysOnPaused = liveState.alwaysOnPaused,
-                onToggleAlwaysOnPause = { vm.live.toggleAlwaysOnPaused() },
-                errorDetail = liveState.statusText.takeIf { liveState.phase == LivePhase.Error },
-                telemetry = liveState.lastTelemetry?.summaryLine(),
-                usageSummary = liveState.sessionUsage.takeIf { it.turns > 0 || it.audioSeconds > 0.0 }?.compactSummary(),
-                warnUsage = liveState.sessionUsage.alertLevel != BudgetAlertLevel.Normal,
-            )
-        }
+        LiveSessionControls(
+            session = session,
+            prefs = live,
+            liveState = liveState,
+            keyChanged = keysDirty,
+            shareImmediately = live.shareScreenOnStart,
+            onShareImmediatelyChange = { allow ->
+                vm.update { setLivePrefs { it.copy(shareScreenOnStart = allow) } }
+            },
+            onStart = { allowApi, share -> vm.live.startConversation(allowApi, share) },
+            onStop = vm.live::stopConversation,
+            onTogglePause = vm.live::toggleAlwaysOnPaused,
+            onShareScreen = vm.live.conversation::share,
+            onStopSharing = vm.live.conversation::stopSharing,
+        )
 
         if (live.enabled) {
-            val busy = liveState.phase in setOf(
-                LivePhase.Listening,
-                LivePhase.Transcribing,
-                LivePhase.Thinking,
-                LivePhase.Acting,
-                LivePhase.Confirming,
-            )
+            val busy = if (session.active) {
+                liveState.phase in setOf(
+                    LivePhase.Transcribing,
+                    LivePhase.Thinking,
+                    LivePhase.Acting,
+                    LivePhase.Confirming,
+                )
+            } else {
+                liveState.phase in setOf(
+                    LivePhase.Listening,
+                    LivePhase.Transcribing,
+                    LivePhase.Thinking,
+                    LivePhase.Acting,
+                    LivePhase.Confirming,
+                )
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.Hairline))
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.Bottom,
@@ -202,94 +193,28 @@ fun LiveSettingsSection(vm: MainViewModel) {
                     },
                 )
                 if (busy) {
-                    CtaButton(
-                        stringResource(Res.string.desktop_live_stop),
-                        onClick = { vm.live.cancelActive("manual") },
+                    SecondaryActionButton(
+                        label = stringResource(Res.string.desktop_live_stop),
                         icon = Icons.Outlined.Stop,
+                        onClick = { vm.live.cancelActive("manual") },
                     )
                 } else {
-                    CtaButton(
-                        stringResource(Res.string.desktop_live_run),
+                    SecondaryActionButton(
+                        label = stringResource(Res.string.desktop_live_run),
+                        icon = Icons.Outlined.PlayArrow,
                         enabled = quickCmd.isNotBlank(),
                         onClick = {
                             vm.live.submitTextCommand(quickCmd.trim())
                             quickCmd = ""
                         },
-                        icon = Icons.Outlined.PlayArrow,
                     )
                 }
             }
         }
     }
 
-    // Card 2: Sign in with ChatGPT (live screen actions with Astra 6.3 Low Fast)
-    Section(title = stringResource(Res.string.desktop_live_chatgpt_title)) {
-        if (live.chatGpt.isConnected) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(Modifier.size(8.dp).clip(CircleShape).background(Palette.Success))
-                        Text(
-                            stringResource(Res.string.desktop_live_chatgpt_connected, live.chatGpt.displayAccount),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = Palette.TextPrimary,
-                        )
-                    }
-                    Text(
-                        stringResource(Res.string.desktop_live_chatgpt_connected_detail),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Palette.TextSecondary,
-                    )
-                }
-                TextButton(onClick = vm::signOutChatGpt) {
-                    Text(stringResource(Res.string.desktop_live_chatgpt_sign_out), color = Palette.TextSecondary)
-                }
-            }
-        } else {
-            Text(
-                stringResource(Res.string.desktop_live_chatgpt_detail),
-                style = MaterialTheme.typography.bodySmall,
-                color = Palette.TextSecondary,
-            )
-            vm.chatGptError?.let { err ->
-                Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
-                    Notice(err, Palette.Danger, error = true)
-                }
-            }
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (vm.chatGptSigningIn) {
-                    TextButton(onClick = vm::cancelChatGptSignIn) {
-                        Text(stringResource(Res.string.desktop_live_chatgpt_cancel), color = Palette.TextSecondary)
-                    }
-                }
-                CtaButton(
-                    stringResource(
-                        if (vm.chatGptSigningIn) Res.string.desktop_live_chatgpt_waiting
-                        else Res.string.desktop_live_chatgpt_sign_in,
-                    ),
-                    enabled = !vm.chatGptSigningIn,
-                    icon = Icons.AutoMirrored.Rounded.OpenInNew,
-                    busy = if (vm.chatGptSigningIn) {
-                        { CircularProgressIndicator(strokeWidth = 2.dp, color = Color.White, modifier = Modifier.size(16.dp)) }
-                    } else {
-                        null
-                    },
-                    onClick = vm::signInWithChatGpt,
-                )
-            }
-        }
-    }
-
-    // Card 3: API keys (Decisions API and voice transcription)
-    Section(title = stringResource(Res.string.desktop_live_keys_title)) {
+    // Card 2: OpenAI connection (API key primary + optional ChatGPT sign-in secondary)
+    Section(title = stringResource(Res.string.desktop_live_openai_title)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(Icons.Outlined.Lock, contentDescription = null, tint = Palette.TextTertiary, modifier = Modifier.size(14.dp))
             Text(stringResource(Res.string.desktop_live_keys_detail), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
@@ -368,6 +293,85 @@ fun LiveSettingsSection(vm: MainViewModel) {
                 },
             )
         }
+
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.Hairline))
+
+        if (live.chatGpt.isConnected) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(Palette.Success))
+                        Text(
+                            stringResource(Res.string.desktop_live_chatgpt_connected, live.chatGpt.displayAccount),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Palette.TextPrimary,
+                        )
+                    }
+                    Text(
+                        stringResource(
+                            if (live.openAiApiKey.isNotBlank()) Res.string.desktop_live_chatgpt_connected_detail
+                            else Res.string.desktop_live_chatgpt_connected_primary_detail,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.TextSecondary,
+                    )
+                }
+                TextButton(onClick = vm::signOutChatGpt) {
+                    Text(stringResource(Res.string.desktop_live_chatgpt_sign_out), color = Palette.TextSecondary)
+                }
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    stringResource(Res.string.desktop_live_chatgpt_optional_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Palette.TextPrimary,
+                )
+                Text(
+                    stringResource(Res.string.desktop_live_chatgpt_detail),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.TextSecondary,
+                )
+                vm.chatGptError?.let { err ->
+                    Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+                        Notice(err, Palette.Danger, error = true)
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (vm.chatGptSigningIn) {
+                        TextButton(onClick = vm::cancelChatGptSignIn) {
+                            Text(stringResource(Res.string.desktop_live_chatgpt_cancel), color = Palette.TextSecondary)
+                        }
+                    }
+                    SecondaryActionButton(
+                        label = stringResource(
+                            if (vm.chatGptSigningIn) Res.string.desktop_live_chatgpt_waiting
+                            else Res.string.desktop_live_chatgpt_sign_in,
+                        ),
+                        icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                        enabled = !vm.chatGptSigningIn,
+                        busy = vm.chatGptSigningIn,
+                        onClick = vm::signInWithChatGpt,
+                    )
+                }
+            }
+        }
+    }
+
+    // Card 3: Active rules & shortcuts (shown only when session rules are active)
+    if (session.activeRules.isNotEmpty()) {
+        LiveActiveRulesCard(
+            rules = session.activeRules,
+            onRemoveRule = vm.live::removeRule,
+        )
     }
 
     // Card 4: Controls and safety
@@ -375,6 +379,11 @@ fun LiveSettingsSection(vm: MainViewModel) {
         HotkeyPresetRow(
             selected = live.hotkey,
             onSelect = { hk -> vm.update { setLivePrefs { it.copy(hotkey = hk) } } },
+        )
+
+        MicrophoneDeviceRow(
+            selected = live.microphoneDevice,
+            onSelect = { device -> vm.update { setLivePrefs { it.copy(microphoneDevice = device) } } },
         )
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -404,7 +413,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
         }
     }
 
-    // Card 5: Collapsible providers and models
+    // Card 5: Advanced (collapsed by default)
     Section {
         Row(
             Modifier
@@ -427,6 +436,100 @@ fun LiveSettingsSection(vm: MainViewModel) {
 
         if (showAdvanced) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                // Planner model + quick presets (Terra default, Astra supported, custom editable)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FormField(
+                        value = plannerModel,
+                        onChange = { plannerModel = it },
+                        label = stringResource(Res.string.desktop_live_planner_model),
+                        placeholder = LivePrefs.DEFAULT_PLANNER_MODEL,
+                        onSubmit = { saveAllFields() },
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        for (preset in listOf(LivePrefs.DEFAULT_PLANNER_MODEL, "gpt-6.3-astra")) {
+                            key(preset) {
+                                val selected = plannerModel.trim().equals(preset, ignoreCase = true)
+                                TextButton(
+                                    onClick = {
+                                        plannerModel = preset
+                                        vm.update { setLivePrefs { it.copy(plannerModel = preset) } }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        preset,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) LocalAccent.current.soft else Palette.TextSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Reasoning effort
+                val normalizedEffort = live.plannerReasoningEffort.trim().lowercase()
+                    .takeIf { it in setOf("auto", "none", "low", "medium") }
+                    ?: LivePrefs.DEFAULT_PLANNER_REASONING_EFFORT
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        stringResource(Res.string.desktop_live_reasoning_effort),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Palette.TextSecondary,
+                    )
+                    Segmented(
+                        options = listOf(
+                            "auto" to stringResource(Res.string.desktop_live_effort_auto),
+                            "none" to stringResource(Res.string.desktop_live_effort_none),
+                            "low" to stringResource(Res.string.desktop_live_effort_low),
+                            "medium" to stringResource(Res.string.desktop_live_effort_medium),
+                        ),
+                        selected = normalizedEffort,
+                        onSelect = { effort ->
+                            vm.update { setLivePrefs { it.copy(plannerReasoningEffort = effort) } }
+                        },
+                    )
+                    Text(
+                        stringResource(Res.string.desktop_live_reasoning_effort_detail),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.TextSecondary,
+                    )
+                }
+
+                // Speed tier
+                val normalizedTier = StreamingPlanner.normalizeServiceTier(live.plannerServiceTier)
+                    .takeIf { it in setOf("priority", "default") }
+                    ?: LivePrefs.DEFAULT_PLANNER_TIER
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        stringResource(Res.string.desktop_live_planner_tier),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Palette.TextSecondary,
+                    )
+                    Segmented(
+                        options = listOf(
+                            "priority" to stringResource(Res.string.desktop_live_tier_priority),
+                            "default" to stringResource(Res.string.desktop_live_tier_default),
+                        ),
+                        selected = normalizedTier,
+                        onSelect = { tier ->
+                            vm.update { setLivePrefs { it.copy(plannerServiceTier = tier) } }
+                        },
+                    )
+                }
+
+                FormField(
+                    value = plannerBaseUrl,
+                    onChange = { plannerBaseUrl = it },
+                    label = stringResource(Res.string.desktop_live_planner_url),
+                    placeholder = LivePrefs.DEFAULT_OPENAI_BASE_URL,
+                    keyboard = KeyboardType.Uri,
+                    onSubmit = { saveAllFields() },
+                )
+
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(stringResource(Res.string.desktop_live_decision_gate), style = MaterialTheme.typography.labelMedium, color = Palette.TextSecondary)
                     Segmented(
@@ -480,34 +583,6 @@ fun LiveSettingsSection(vm: MainViewModel) {
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    FormField(
-                        value = plannerModel,
-                        onChange = { plannerModel = it },
-                        label = stringResource(Res.string.desktop_live_planner_model),
-                        placeholder = LivePrefs.DEFAULT_PLANNER_MODEL,
-                        modifier = Modifier.weight(1f),
-                        onSubmit = { saveAllFields() },
-                    )
-                    FormField(
-                        value = plannerTier,
-                        onChange = { plannerTier = it },
-                        label = stringResource(Res.string.desktop_live_planner_tier),
-                        placeholder = LivePrefs.DEFAULT_PLANNER_TIER,
-                        modifier = Modifier.weight(1f),
-                        onSubmit = { saveAllFields() },
-                    )
-                }
-
-                FormField(
-                    value = plannerBaseUrl,
-                    onChange = { plannerBaseUrl = it },
-                    label = stringResource(Res.string.desktop_live_planner_url),
-                    placeholder = LivePrefs.DEFAULT_OPENAI_BASE_URL,
-                    keyboard = KeyboardType.Uri,
-                    onSubmit = { saveAllFields() },
-                )
-
                 if (keysDirty) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         TextButton(onClick = { saveAllFields() }) {
@@ -515,6 +590,8 @@ fun LiveSettingsSection(vm: MainViewModel) {
                         }
                     }
                 }
+
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.Hairline))
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
@@ -570,79 +647,88 @@ fun LiveSettingsSection(vm: MainViewModel) {
 }
 
 @Composable
-private fun LiveStatusRow(
-    phase: LivePhase,
-    helperRunning: Boolean,
-    alwaysOnMode: Boolean,
-    alwaysOnPaused: Boolean,
-    onToggleAlwaysOnPause: () -> Unit,
-    errorDetail: String?,
-    telemetry: String?,
-    usageSummary: String?,
-    warnUsage: Boolean,
+internal fun LiveActiveRulesCard(
+    rules: List<LiveRule>,
+    onRemoveRule: (String) -> Unit,
 ) {
-    val dotColor = when (phase) {
-        LivePhase.Off -> Palette.TextTertiary
-        LivePhase.Idle -> if (alwaysOnMode && alwaysOnPaused) Palette.SparkAmber else if (helperRunning) Palette.Success else Palette.TextTertiary
-        LivePhase.Waiting -> Palette.Success
-        LivePhase.Listening, LivePhase.Confirming -> Palette.SparkAmber
-        LivePhase.Transcribing, LivePhase.Thinking, LivePhase.Acting -> LocalAccent.current.soft
-        LivePhase.Error -> Palette.Danger
-    }
-    val label = when {
-        phase == LivePhase.Idle && alwaysOnMode && alwaysOnPaused -> stringResource(Res.string.desktop_live_state_paused)
-        phase == LivePhase.Off -> stringResource(Res.string.desktop_live_state_off)
-        phase == LivePhase.Idle -> stringResource(Res.string.desktop_live_state_ready)
-        phase == LivePhase.Waiting -> stringResource(Res.string.desktop_live_state_waiting)
-        phase == LivePhase.Listening -> stringResource(Res.string.desktop_live_state_listening)
-        phase == LivePhase.Transcribing -> stringResource(Res.string.desktop_live_state_transcribing)
-        phase == LivePhase.Thinking -> stringResource(Res.string.desktop_live_state_thinking)
-        phase == LivePhase.Acting -> stringResource(Res.string.desktop_live_state_acting)
-        phase == LivePhase.Confirming -> stringResource(Res.string.desktop_live_state_confirming)
-        else -> errorDetail?.takeIf { it.isNotBlank() } ?: stringResource(Res.string.desktop_live_state_error)
-    }
-    Column(
-        Modifier.fillMaxWidth().padding(vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
-            Text(
-                label,
-                style = MaterialTheme.typography.bodyMedium,
-                color = Palette.TextPrimary,
-                modifier = Modifier.weight(1f),
-            )
-            if (alwaysOnMode) {
-                TextButton(onClick = onToggleAlwaysOnPause) {
-                    Text(
-                        stringResource(
-                            if (alwaysOnPaused) Res.string.desktop_live_resume_listening
-                            else Res.string.desktop_live_pause_listening,
-                        ),
-                        color = LocalAccent.current.soft,
-                    )
+    Section(title = stringResource(Res.string.desktop_live_rules_title)) {
+        Text(
+            stringResource(Res.string.desktop_live_rules_detail),
+            style = MaterialTheme.typography.bodySmall,
+            color = Palette.TextSecondary,
+        )
+        rules.forEachIndexed { index, rule ->
+            key(rule.id) {
+                if (index > 0) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.Hairline))
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            liveRuleTriggerLabel(rule),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Palette.TextSecondary,
+                        )
+                        Text(
+                            rule.action,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Palette.TextPrimary,
+                        )
+                        if (rule.requiresApproval) {
+                            Text(
+                                stringResource(Res.string.desktop_live_rule_needs_approval),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Palette.SparkAmber,
+                            )
+                        }
+                    }
+                    TextButton(onClick = { onRemoveRule(rule.id) }) {
+                        Text(stringResource(Res.string.desktop_live_rule_remove), color = Palette.TextSecondary)
+                    }
                 }
             }
         }
-        if (!telemetry.isNullOrBlank()) {
-            Text(
-                telemetry,
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                color = Palette.TextSecondary,
-            )
+    }
+}
+
+internal fun liveRuleTriggerLabel(rule: LiveRule): String = when (rule.kind) {
+    LiveRuleKind.VoiceTrigger -> liveText("When I say “${rule.trigger}”", "Wanneer ik “${rule.trigger}” zeg")
+    LiveRuleKind.SessionContext -> liveText("Session rule", "Sessieregel")
+    LiveRuleKind.ClarkBehavior -> liveText("When Clark replies", "Als Clark antwoordt")
+    LiveRuleKind.EventTrigger -> liveText("When I ${rule.trigger}", "Wanneer ik ${rule.trigger}")
+}
+
+@Composable
+private fun SecondaryActionButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    busy: Boolean = false,
+) {
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        shape = CircleShape,
+        border = BorderStroke(1.dp, if (enabled) Palette.Outline else Palette.Hairline),
+        colors = ButtonDefaults.outlinedButtonColors(
+            contentColor = Palette.TextPrimary,
+            disabledContentColor = Palette.TextTertiary,
+        ),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        modifier = Modifier.heightIn(min = 46.dp),
+    ) {
+        if (busy) {
+            CircularProgressIndicator(strokeWidth = 2.dp, color = LocalAccent.current.soft, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.size(8.dp))
         }
-        if (!usageSummary.isNullOrBlank()) {
-            Text(
-                usageSummary,
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                color = if (warnUsage) Palette.SparkAmber else Palette.TextTertiary,
-            )
-        }
+        Text(label, style = MaterialTheme.typography.labelLarge)
+        Spacer(Modifier.size(8.dp))
+        Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -682,6 +768,85 @@ private fun HotkeyPresetRow(selected: String, onSelect: (String) -> Unit) {
                         onClick = {
                             open = false
                             onSelect(id)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun MicrophoneDeviceRow(
+    selected: String,
+    onSelect: (String) -> Unit,
+    devicesProvider: () -> List<String> = LiveAudioDevices::listInputDevices,
+) {
+    var open by remember { mutableStateOf(false) }
+    var devices by remember { mutableStateOf<List<String>>(emptyList()) }
+    val defaultLabel = stringResource(Res.string.desktop_live_microphone_default)
+    val selectedTrimmed = selected.trim()
+    val currentLabel = selectedTrimmed.ifEmpty { defaultLabel }
+
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(stringResource(Res.string.desktop_live_microphone), style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary)
+            Text(stringResource(Res.string.desktop_live_microphone_detail), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
+        }
+        Box {
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(role = Role.Button) {
+                        devices = devicesProvider()
+                        open = true
+                    }
+                    .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    currentLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = LocalAccent.current.soft,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 260.dp),
+                )
+                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = LocalAccent.current.soft, modifier = Modifier.size(18.dp))
+            }
+            GlassDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                DropdownMenuItem(
+                    text = { Text(defaultLabel, color = Palette.TextPrimary) },
+                    trailingIcon = {
+                        if (selectedTrimmed.isEmpty()) {
+                            Icon(Icons.Rounded.Check, null, tint = LocalAccent.current.soft, modifier = Modifier.size(18.dp))
+                        } else {
+                            Spacer(Modifier.size(18.dp))
+                        }
+                    },
+                    onClick = {
+                        open = false
+                        onSelect("")
+                    },
+                )
+                val menuDevices = if (selectedTrimmed.isNotEmpty() && devices.none { it.equals(selectedTrimmed, ignoreCase = true) }) {
+                    devices + selectedTrimmed
+                } else {
+                    devices
+                }
+                menuDevices.forEach { device ->
+                    DropdownMenuItem(
+                        text = { Text(device, color = Palette.TextPrimary) },
+                        trailingIcon = {
+                            if (selectedTrimmed.equals(device, ignoreCase = true)) {
+                                Icon(Icons.Rounded.Check, null, tint = LocalAccent.current.soft, modifier = Modifier.size(18.dp))
+                            } else {
+                                Spacer(Modifier.size(18.dp))
+                            }
+                        },
+                        onClick = {
+                            open = false
+                            onSelect(device)
                         },
                     )
                 }
