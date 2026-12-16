@@ -149,6 +149,11 @@ private class FakeLiveHelper(
         snapshotMonitors.add(monitor)
         val picked = if (monitor != null) framesByMonitor[monitor] ?: frame else framesByMonitor[cursorInfo().monitorIndex] ?: frame
         return picked.copy(
+            // Native frames always name a real foreground window and capture time. One fake
+            // handle per window and monitor, so a focus change looks like a different target.
+            tsMs = picked.tsMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            foregroundHwnd = picked.foregroundHwnd.takeIf { it != 0L }
+                ?: (0x10000L + ((picked.monitorIndex.toString() + "|" + picked.activeWindow).hashCode().toLong() and 0xFFFFL)),
             windows = if (includeWindows) (allWindows ?: picked.windows) else null,
             monitors = if (includeWindows) monitors.ifEmpty { picked.monitors } else null,
         )

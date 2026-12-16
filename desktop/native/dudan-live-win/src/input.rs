@@ -7,25 +7,24 @@ use std::time::{Duration, Instant};
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
-    ASFW_ANY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_RESTORE, SW_SHOW,
+    EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetForegroundWindow, ShowWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_RESTORE,
 };
 
-use crate::capture::{enumerate_monitors, monitor_for_rect};
+use crate::capture::{enumerate_monitors, monitor_for_rect, Ticket};
+use crate::privacy;
 use crate::protocol::{MonitorInfo, WindowInfo};
 
 /// Magic `dwExtraInfo` tag stamped on every event Dudan injects so our low-level hooks
@@ -128,8 +127,10 @@ pub struct InputGuard {
     pub aborted: AtomicBool,
     pub acting: AtomicBool,
     pub min_gen: AtomicU64,
-    pub expected_x: AtomicI32,
-    pub expected_y: AtomicI32,
+    pub hooks_ready: AtomicBool,
+    dispatch: Mutex<()>,
+    injecting: AtomicU64,
+    revoked: AtomicU64,
     stop_btn_x: AtomicI32,
     stop_btn_y: AtomicI32,
     stop_btn_r: AtomicI32,
@@ -138,13 +139,14 @@ pub struct InputGuard {
 
 impl InputGuard {
     pub fn new() -> Self {
-        let (x, y) = cursor_pos();
         Self {
             aborted: AtomicBool::new(false),
             acting: AtomicBool::new(false),
             min_gen: AtomicU64::new(0),
-            expected_x: AtomicI32::new(x),
-            expected_y: AtomicI32::new(y),
+            hooks_ready: AtomicBool::new(false),
+            dispatch: Mutex::new(()),
+            injecting: AtomicU64::new(0),
+            revoked: AtomicU64::new(0),
             stop_btn_x: AtomicI32::new(0),
             stop_btn_y: AtomicI32::new(0),
             stop_btn_r: AtomicI32::new(0),
@@ -157,11 +159,10 @@ impl InputGuard {
     }
 
     pub fn cancel_for_generation(&self, gen: Option<u64>) -> u64 {
+        let _lock = self.dispatch.lock().unwrap();
         if let Some(g) = gen {
-            let prev = self.min_gen.fetch_max(g, Ordering::AcqRel);
-            if g < prev {
-                // Stale cancel from an older generation must never abort a newer active generation.
-                return prev;
+            if g < self.min_gen.fetch_max(g, Ordering::AcqRel) {
+                return self.current_gen();
             }
         }
         self.abort();
@@ -169,35 +170,63 @@ impl InputGuard {
         self.current_gen()
     }
 
-    pub fn begin_acting_for_generation(&self, acting: bool, gen: Option<u64>) -> Result<bool, String> {
-        if let Some(g) = gen {
-            let cur = self.current_gen();
-            if g < cur {
-                if acting {
-                    return Err(format!("stale action generation ({g} < {cur})"));
-                }
-                // Stale cleanup `set_acting(false)` must never clobber a newer generation's acting state.
+    pub fn begin_acting_for_generation(
+        &self,
+        acting: bool,
+        gen: Option<u64>,
+    ) -> Result<bool, String> {
+        let _lock = self.dispatch.lock().unwrap();
+        if !acting {
+            if gen.is_some_and(|g| g < self.current_gen()) {
                 return Ok(false);
             }
-            if acting {
-                self.min_gen.fetch_max(g, Ordering::AcqRel);
-            }
+            self.min_gen
+                .fetch_max(gen.unwrap_or_default(), Ordering::AcqRel);
+            self.abort();
+            self.clear_typing_progress();
+            return Ok(true);
         }
-        self.reset_for_acting(acting);
+        let g = gen.ok_or("missing instruction")?;
+        if g <= self.current_gen() || !self.hooks_ready.load(Ordering::Acquire) {
+            return Err("unavailable or stale instruction".into());
+        }
+        let epoch = self.revoked.load(Ordering::Acquire);
+        self.min_gen.store(g, Ordering::Release);
+        self.aborted.store(false, Ordering::Release);
+        self.acting.store(true, Ordering::Release);
+        if epoch != self.revoked.load(Ordering::Acquire) {
+            self.abort();
+            return Err("takeover".into());
+        }
+        self.check_action_allowed(gen)?;
         Ok(true)
     }
 
     pub fn check_action_allowed(&self, gen: Option<u64>) -> Result<(), String> {
-        if let Some(g) = gen {
-            let cur = self.current_gen();
-            if g < cur {
-                return Err(format!("stale action generation ({g} < {cur})"));
-            }
-        }
-        if self.is_aborted() {
-            return Err("aborted".to_string());
+        if gen != Some(self.current_gen())
+            || !self.hooks_ready.load(Ordering::Acquire)
+            || !self.acting.load(Ordering::Acquire)
+            || self.is_aborted()
+        {
+            return Err("instruction no longer owns input".into());
         }
         Ok(())
+    }
+
+    fn with_ownership<T>(
+        &self,
+        gen: u64,
+        dispatch: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _lock = self.dispatch.lock().unwrap();
+        self.check_action_allowed(Some(gen))?;
+        dispatch()
+    }
+
+    // Hook callbacks must never wait for the worker inside SendInput.
+    pub fn injection_live(&self) -> bool {
+        self.check_action_allowed(Some(self.injecting.load(Ordering::Acquire)))
+            .is_ok()
     }
 
     pub fn set_stop_button(&self, x: i32, y: i32, r: i32) {
@@ -243,29 +272,6 @@ impl InputGuard {
         self.motion.lock().ok().and_then(|q| q.typing.clone())
     }
 
-    pub fn reset_for_acting(&self, acting: bool) {
-        if acting {
-            let (x, y) = cursor_pos();
-            self.expected_x.store(x, Ordering::Release);
-            self.expected_y.store(y, Ordering::Release);
-            self.aborted.store(false, Ordering::Release);
-            if let Ok(mut q) = self.motion.lock() {
-                q.trail.clear();
-                q.trail.push_back(TrailPoint {
-                    x: x as f32,
-                    y: y as f32,
-                    at: Instant::now(),
-                });
-            }
-        }
-        self.acting.store(acting, Ordering::Release);
-    }
-
-    pub fn set_expected(&self, x: i32, y: i32) {
-        self.expected_x.store(x, Ordering::Release);
-        self.expected_y.store(y, Ordering::Release);
-    }
-
     pub fn record_trail(&self, x: i32, y: i32) {
         if let Ok(mut q) = self.motion.lock() {
             q.trail.push_back(TrailPoint {
@@ -301,11 +307,12 @@ impl InputGuard {
     ) {
         if let Ok(mut q) = self.motion.lock() {
             out_trail.extend(q.trail.drain(..));
-            out_ripples.extend(q.ripples.drain(..));
+            out_ripples.append(&mut q.ripples);
         }
     }
 
     pub fn abort(&self) {
+        self.revoked.fetch_add(1, Ordering::AcqRel);
         self.aborted.store(true, Ordering::Release);
         self.acting.store(false, Ordering::Release);
     }
@@ -316,11 +323,13 @@ impl InputGuard {
 }
 
 pub fn cursor_pos() -> (i32, i32) {
+    checked_cursor().unwrap_or_default()
+}
+
+pub fn checked_cursor() -> Result<(i32, i32), String> {
     let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
-    }
-    (pt.x, pt.y)
+    unsafe { GetCursorPos(&mut pt) }.map_err(|_| "cursor unavailable")?;
+    Ok((pt.x, pt.y))
 }
 
 pub fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
@@ -335,14 +344,7 @@ pub fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
 
 /// Exact Win32 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` pixel-center mapping across
 /// multi-monitor virtual desktops (including negative origins and mixed DPI physical rects).
-pub fn to_abs_virtual_in_bounds(
-    x: i32,
-    y: i32,
-    vx: i32,
-    vy: i32,
-    vw: i32,
-    vh: i32,
-) -> (i32, i32) {
+pub fn to_abs_virtual_in_bounds(x: i32, y: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> (i32, i32) {
     let vw64 = vw.max(1) as i64;
     let vh64 = vh.max(1) as i64;
     let lx = (x - vx).clamp(0, vw.max(1) - 1) as i64;
@@ -357,21 +359,111 @@ fn to_abs_virtual(x: i32, y: i32) -> (i32, i32) {
     to_abs_virtual_in_bounds(x, y, vx, vy, vw, vh)
 }
 
-fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
-    if inputs.is_empty() {
-        return Ok(());
+pub struct Action<'a> {
+    pub guard: &'a InputGuard,
+    pub ticket: &'a Ticket,
+}
+impl std::ops::Deref for Action<'_> {
+    type Target = InputGuard;
+    fn deref(&self) -> &InputGuard {
+        self.guard
     }
-    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent as usize != inputs.len() {
-        return Err(format!(
-            "SendInput delivered {sent} of {} events (likely elevated/UIPI window)",
-            inputs.len()
-        ));
-    }
-    Ok(())
 }
 
-fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> INPUT {
+impl Action<'_> {
+    fn check(&self) -> Result<(), String> {
+        self.check_action_allowed(Some(self.ticket.gen))?;
+        if !self.ticket.fresh() {
+            return Err("stale frame".into());
+        }
+        if !privacy::unlocked() {
+            return Err(privacy::BLOCKED.into());
+        }
+        Ok(())
+    }
+
+    fn commit<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.with_ownership(self.ticket.gen, || {
+            if !self.ticket.fresh() {
+                return Err("stale frame".into());
+            }
+            if !privacy::unlocked() {
+                return Err(privacy::BLOCKED.into());
+            }
+            self.injecting.store(self.ticket.gen, Ordering::Release);
+            let result = self
+                .check_action_allowed(Some(self.ticket.gen))
+                .and_then(|_| f());
+            self.injecting.store(0, Ordering::Release);
+            result
+        })
+    }
+
+    fn send(
+        &self,
+        inputs: &[INPUT],
+        _point: Option<(i32, i32)>,
+        _at_cursor: bool,
+    ) -> Result<(), String> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        self.check()?;
+        self.commit(|| deliver(inputs, raw_send))
+    }
+}
+
+fn raw_send(inputs: &[INPUT]) -> usize {
+    unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize }
+}
+
+// Only synthetic releases for the prefix Windows actually accepted. Never
+// replay an uncertain click, move, key-down or wheel event after an error.
+fn deliver(inputs: &[INPUT], mut send: impl FnMut(&[INPUT]) -> usize) -> Result<(), String> {
+    let sent = send(inputs);
+    if sent == inputs.len() {
+        return Ok(());
+    }
+    let mut held = Vec::new();
+    for input in inputs.iter().take(sent) {
+        unsafe {
+            if input.r#type == INPUT_KEYBOARD {
+                let key = input.Anonymous.ki;
+                if key.dwFlags.contains(KEYEVENTF_KEYUP) {
+                    held.pop();
+                } else {
+                    held.push(key_input(
+                        key.wVk.0,
+                        key.wScan,
+                        key.dwFlags | KEYEVENTF_KEYUP,
+                    ));
+                }
+            } else {
+                let flags = input.Anonymous.mi.dwFlags;
+                for button in ["left", "middle", "right"] {
+                    let (down, up) = button_flags(Some(button));
+                    if flags.contains(down) {
+                        held.push(mouse_input(0, 0, 0, up));
+                    }
+                    if flags.contains(up) {
+                        held.pop();
+                    }
+                }
+            }
+        }
+    }
+    for release in held.iter().rev() {
+        send(std::slice::from_ref(release));
+    }
+    Err("partial input delivery".into())
+}
+
+fn mouse_input(
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -387,7 +479,11 @@ fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: windows::Win32::UI::Inp
     }
 }
 
-fn key_input(vk: u16, scan: u16, flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS) -> INPUT {
+fn key_input(
+    vk: u16,
+    scan: u16,
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS,
+) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -402,11 +498,11 @@ fn key_input(vk: u16, scan: u16, flags: windows::Win32::UI::Input::KeyboardAndMo
     }
 }
 
-pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &InputGuard) -> Result<(), String> {
+pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<(), String> {
     if guard.is_aborted() {
         return Err("aborted".to_string());
     }
-    let (sx, sy) = cursor_pos();
+    let (sx, sy) = checked_cursor()?;
     guard.record_trail(sx, sy);
     let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
     let (steps, delay_ms) = speed.steps_and_delay(dist);
@@ -419,29 +515,50 @@ pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &InputGuard) -> Re
         let eased = 1.0 - (1.0 - t).powi(2);
         let cx = sx + ((x - sx) as f64 * eased).round() as i32;
         let cy = sy + ((y - sy) as f64 * eased).round() as i32;
-        guard.set_expected(cx, cy);
         guard.record_trail(cx, cy);
         let (ax, ay) = to_abs_virtual(cx, cy);
-        send_inputs(&[mouse_input(
-            ax,
-            ay,
-            0,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        )])?;
+        guard.send(
+            &[mouse_input(
+                ax,
+                ay,
+                0,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            )],
+            Some((cx, cy)),
+            false,
+        )?;
         if delay_ms > 0 && i < steps {
             thread::sleep(Duration::from_millis(delay_ms));
         }
     }
-    guard.set_expected(x, y);
     guard.record_trail(x, y);
     Ok(())
 }
 
-fn button_flags(button: Option<&str>) -> (
+fn validate_button(button: Option<&str>) -> Result<(), String> {
+    match button
+        .unwrap_or("left")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "left" | "primary" | "right" | "secondary" | "middle" => Ok(()),
+        _ => Err("invalid pointer button".into()),
+    }
+}
+
+fn button_flags(
+    button: Option<&str>,
+) -> (
     windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
     windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
 ) {
-    match button.unwrap_or("left").trim().to_ascii_lowercase().as_str() {
+    match button
+        .unwrap_or("left")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "right" | "secondary" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -454,57 +571,85 @@ pub fn click(
     button: Option<&str>,
     count: u32,
     speed: CursorSpeed,
-    guard: &InputGuard,
+    guard: &Action<'_>,
 ) -> Result<(), String> {
-    move_cursor(x, y, speed, guard)?;
-    let (down, up) = button_flags(button);
-    let (ax, ay) = to_abs_virtual(x, y);
-    let clicks = count.clamp(1, 3);
-    for i in 0..clicks {
-        if guard.is_aborted() {
-            return Err("aborted".to_string());
-        }
-        guard.record_ripple(x, y, button);
-        send_inputs(&[
-            mouse_input(ax, ay, 0, down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
-            mouse_input(ax, ay, 0, up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
-        ])?;
-        if i + 1 < clicks {
-            thread::sleep(Duration::from_millis(35));
-        }
+    if !(1..=3).contains(&count) {
+        return Err("invalid click count".into());
     }
+    validate_button(button)?;
+    move_cursor(x, y, speed, guard)?;
+    // One approved gesture has one target proof and one SendInput call. An intervening
+    // selection repaint must not split a double-click into two independent actions.
+    let (ax, ay) = to_abs_virtual(x, y);
+    let inputs = click_batch(ax, ay, button, count);
+    guard.send(&inputs, Some((x, y)), true)?;
+    guard.record_ripple(x, y, button);
     Ok(())
 }
 
-pub fn mouse_down(
+fn click_batch(ax: i32, ay: i32, button: Option<&str>, count: u32) -> Vec<INPUT> {
+    let (down, up) = button_flags(button);
+    let flags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    [
+        mouse_input(ax, ay, 0, down | flags),
+        mouse_input(ax, ay, 0, up | flags),
+    ]
+    .repeat(count as usize)
+}
+
+fn mouse_down(
     x: i32,
     y: i32,
     button: Option<&str>,
     speed: CursorSpeed,
-    guard: &InputGuard,
+    guard: &Action<'_>,
 ) -> Result<(), String> {
     move_cursor(x, y, speed, guard)?;
     guard.record_ripple(x, y, button);
     let (down, _) = button_flags(button);
     let (ax, ay) = to_abs_virtual(x, y);
-    send_inputs(&[mouse_input(
-        ax,
-        ay,
-        0,
-        down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-    )])
+    guard.send(
+        &[mouse_input(
+            ax,
+            ay,
+            0,
+            down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )],
+        Some((x, y)),
+        true,
+    )
 }
 
-pub fn mouse_up(x: i32, y: i32, button: Option<&str>, guard: &InputGuard) -> Result<(), String> {
-    let (_, up) = button_flags(button);
-    guard.set_expected(x, y);
-    let (ax, ay) = to_abs_virtual(x, y);
-    send_inputs(&[mouse_input(
-        ax,
-        ay,
-        0,
-        up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-    )])
+// Keep the release independent of the UI Automation provider. A hung
+// foreground process must not hold the button after local takeover.
+fn with_release(
+    work: impl FnOnce() -> Result<(), String> + Send,
+    revoked: impl Fn() -> bool,
+    release: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    thread::scope(|scope| {
+        let (done, wait) = std::sync::mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("dudan-live-drag".into())
+            .spawn_scoped(scope, move || {
+                let _ = done.send(work());
+            });
+        let result = if worker.is_err() {
+            Err("drag unavailable".into())
+        } else {
+            loop {
+                match wait.recv_timeout(Duration::from_millis(5)) {
+                    Ok(value) => break value,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        break Err("drag failed".into())
+                    }
+                    Err(_) if revoked() => break Err("drag cancelled".into()),
+                    Err(_) => continue,
+                }
+            }
+        };
+        result.and(release())
+    })
 }
 
 pub fn drag(
@@ -514,47 +659,71 @@ pub fn drag(
     y2: i32,
     button: Option<&str>,
     speed: CursorSpeed,
-    guard: &InputGuard,
+    guard: &Action<'_>,
 ) -> Result<(), String> {
+    validate_button(button)?;
     mouse_down(x1, y1, button, speed, guard)?;
-    thread::sleep(Duration::from_millis(25));
     let drag_speed = if speed == CursorSpeed::Instant {
         CursorSpeed::Fast
     } else {
         speed
     };
-    let res = move_cursor(x2, y2, drag_speed, guard);
-    // Always release mouse button even if aborted mid-drag so we never leave a stuck drag!
-    let _ = mouse_up(x2, y2, button, guard);
-    res
+    with_release(
+        || {
+            thread::sleep(Duration::from_millis(25));
+            move_cursor(x2, y2, drag_speed, guard)
+        },
+        || !guard.ticket.fresh() || guard.check_action_allowed(Some(guard.ticket.gen)).is_err(),
+        || {
+            let (_, up) = button_flags(button);
+            deliver(&[mouse_input(0, 0, 0, up)], raw_send)
+        },
+    )
 }
 
-pub fn scroll(x: Option<i32>, y: Option<i32>, dx: i32, dy: i32, guard: &InputGuard) -> Result<(), String> {
+pub fn scroll(
+    x: Option<i32>,
+    y: Option<i32>,
+    dx: i32,
+    dy: i32,
+    guard: &Action<'_>,
+) -> Result<(), String> {
     if guard.is_aborted() {
         return Err("aborted".to_string());
     }
     if let (Some(tx), Some(ty)) = (x, y) {
         move_cursor(tx, ty, CursorSpeed::Fast, guard)?;
     }
+    let point = match (x, y) {
+        (Some(tx), Some(ty)) => (tx, ty),
+        (None, None) => checked_cursor()?,
+        _ => return Err("incomplete scroll target".into()),
+    };
     let mut events = Vec::new();
     if dy != 0 {
-        let delta = (dy * 120) as i32 as u32;
+        let delta = dy.checked_mul(120).ok_or("invalid scroll")? as u32;
         events.push(mouse_input(0, 0, delta, MOUSEEVENTF_WHEEL));
     }
     if dx != 0 {
-        let delta = (dx * 120) as i32 as u32;
+        let delta = dx.checked_mul(120).ok_or("invalid scroll")? as u32;
         events.push(mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL));
     }
-    send_inputs(&events)
+    guard.send(&events, Some(point), true)
 }
 
-pub fn type_text(text: &str, guard: &InputGuard) -> Result<(), String> {
+pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
     if guard.is_aborted() {
         return Err("aborted".to_string());
     }
     let visible: String = text
         .chars()
-        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let show_bubble = visible.trim().chars().count() >= 1;
     let total_chars = text.chars().count();
@@ -594,12 +763,12 @@ pub fn type_text(text: &str, guard: &InputGuard) -> Result<(), String> {
             }
         }
         if smooth_pacing {
-            send_inputs(&batch)?;
+            guard.send(&batch, None, false)?;
             batch.clear();
             guard.set_typing_progress(format_typing_tail(&shown, 42), true);
             thread::sleep(Duration::from_millis(12));
-        } else if batch.len() >= 16 {
-            send_inputs(&batch)?;
+        } else if !batch.is_empty() {
+            guard.send(&batch, None, false)?;
             batch.clear();
             if show_bubble {
                 guard.set_typing_progress(format_typing_tail(&shown, 42), true);
@@ -608,7 +777,7 @@ pub fn type_text(text: &str, guard: &InputGuard) -> Result<(), String> {
         }
     }
     if !batch.is_empty() {
-        send_inputs(&batch)?;
+        guard.send(&batch, None, false)?;
     }
     if show_bubble {
         guard.set_typing_progress(format_typing_tail(&shown, 42), false);
@@ -727,7 +896,7 @@ pub fn parse_vk(token: &str) -> Option<(u16, bool)> {
     }
 }
 
-pub fn press_chord(chord: &str, guard: &InputGuard) -> Result<(), String> {
+pub fn press_chord(chord: &str, guard: &Action<'_>) -> Result<(), String> {
     if guard.is_aborted() {
         return Err("aborted".to_string());
     }
@@ -739,9 +908,12 @@ pub fn press_chord(chord: &str, guard: &InputGuard) -> Result<(), String> {
     if parts.is_empty() {
         return Err("empty key chord".to_string());
     }
+    if parts.len() > 8 {
+        return Err("key chord too long".into());
+    }
     let mut keys = Vec::with_capacity(parts.len());
     for part in parts {
-        let parsed = parse_vk(part).ok_or_else(|| format!("unknown key '{part}'"))?;
+        let parsed = parse_vk(part).ok_or("unknown key")?;
         keys.push(parsed);
     }
     let mut events = Vec::with_capacity(keys.len() * 2);
@@ -761,10 +933,10 @@ pub fn press_chord(chord: &str, guard: &InputGuard) -> Result<(), String> {
         };
         events.push(key_input(vk, 0, flags));
     }
-    send_inputs(&events)
+    guard.send(&events, None, false)
 }
 
-fn process_name_for_hwnd(hwnd: HWND) -> String {
+pub fn process_name_for_hwnd(hwnd: HWND) -> String {
     let mut pid: u32 = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -794,27 +966,31 @@ fn process_name_for_hwnd(hwnd: HWND) -> String {
     }
 }
 
-fn window_title(hwnd: HWND) -> String {
+pub fn window_title(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
+        if !(1..=32767).contains(&len) {
             return String::new();
         }
         let mut buf = vec![0u16; (len + 1) as usize];
         let copied = GetWindowTextW(hwnd, &mut buf);
-        if copied <= 0 {
+        if copied <= 0 || copied != len || GetWindowTextLengthW(hwnd) != copied {
             return String::new();
         }
         String::from_utf16_lossy(&buf[..copied as usize])
     }
 }
 
-pub fn active_window_info() -> (String, String) {
+pub fn active_window_info() -> (u64, String, String) {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
-        return (String::new(), String::new());
+        return (0, String::new(), String::new());
     }
-    (window_title(hwnd), process_name_for_hwnd(hwnd))
+    (
+        hwnd.0 as usize as u64,
+        window_title(hwnd),
+        process_name_for_hwnd(hwnd),
+    )
 }
 
 pub fn active_window_monitor(monitors: &[MonitorInfo]) -> Option<usize> {
@@ -846,6 +1022,10 @@ pub fn list_windows() -> Vec<WindowInfo> {
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
+        let mut pid = 0;
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+            return BOOL(1);
+        }
         let title = window_title(hwnd);
         if title.trim().is_empty() {
             return BOOL(1);
@@ -861,11 +1041,12 @@ pub fn list_windows() -> Vec<WindowInfo> {
             return BOOL(1);
         }
         let process = process_name_for_hwnd(hwnd);
-        if process.eq_ignore_ascii_case("dudan-live-helper.exe") {
+        if !privacy::permitted(&title, &process) || !privacy::shareable(hwnd) {
             return BOOL(1);
         }
         let monitor_index = monitor_for_rect(&state.monitors, rect.left, rect.top, w, h);
         state.items.push(WindowInfo {
+            pid,
             hwnd: hwnd.0 as usize as u64,
             title,
             process,
@@ -886,62 +1067,73 @@ pub fn list_windows() -> Vec<WindowInfo> {
         items: Vec::new(),
     };
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut State as isize));
+        if state.monitors.is_empty()
+            || EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut State as isize)).is_err()
+        {
+            return vec![];
+        }
     }
     state.items
 }
 
-pub fn focus_window(query: &str) -> Result<WindowInfo, String> {
-    let needle = query.trim().to_ascii_lowercase();
+pub fn focus_window(query: &str, guard: &Action<'_>) -> Result<WindowInfo, String> {
+    let needle = query.trim().to_lowercase();
     if needle.is_empty() {
-        return Err("empty window query".to_string());
+        return Err("empty window query".into());
     }
-    let windows = list_windows();
-    let best = windows
-        .iter()
-        .find(|w| w.title.to_ascii_lowercase().contains(&needle))
-        .or_else(|| {
-            windows
-                .iter()
-                .find(|w| w.process.to_ascii_lowercase().contains(&needle))
+    let mut matches: Vec<WindowInfo> = list_windows()
+        .into_iter()
+        .filter(|w| {
+            w.title.to_lowercase().contains(&needle) || w.process.to_lowercase().contains(&needle)
         })
-        .cloned()
-        .ok_or_else(|| format!("no visible window matching '{query}'"))?;
-
-    let hwnd = HWND(best.hwnd as usize as *mut std::ffi::c_void);
-    unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        .collect();
+    if matches.is_empty() {
+        return Err(format!("no window matching \"{query}\""));
+    }
+    matches.sort_by_key(|w| (w.minimized, !w.focused));
+    let mut target = matches.remove(0);
+    let hwnd = HWND(target.hwnd as _);
+    guard.check()?;
+    guard.commit(|| unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
         }
-        let fg = GetForegroundWindow();
-        let fg_tid = if !fg.0.is_null() {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
-        let target_tid = GetWindowThreadProcessId(hwnd, None);
-        let cur_tid = GetCurrentThreadId();
-        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let attached_target =
-            target_tid != 0 && target_tid != cur_tid && AttachThreadInput(cur_tid, target_tid, true).as_bool();
-        let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
-        if attached_target {
-            let _ = AttachThreadInput(cur_tid, target_tid, false);
-        }
-        if attached_fg {
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
-        }
-    }
-    Ok(best)
+        Ok(())
+    })?;
+    target.focused = true;
+    target.minimized = false;
+    Ok(target)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approved_multi_click_is_one_batch_and_partial_delivery_only_releases() {
+        for count in 1..=3 {
+            let inputs = click_batch(12, 14, None, count);
+            let mut batches = vec![];
+            deliver(&inputs, |events| {
+                batches.push(events.len());
+                events.len()
+            })
+            .unwrap();
+            assert_eq!(batches, [2 * count as usize]);
+            let mut attempts = vec![];
+            assert!(deliver(&inputs, |events| {
+                attempts.push(events.len());
+                if attempts.len() == 1 {
+                    return events.len() - 1;
+                }
+                assert!(unsafe { events[0].Anonymous.mi.dwFlags.contains(MOUSEEVENTF_LEFTUP) });
+                1
+            })
+            .is_err());
+            assert_eq!(attempts, [2 * count as usize, 1]);
+        }
+    }
 
     #[test]
     fn parses_common_and_extended_keys() {
@@ -1000,13 +1192,18 @@ mod tests {
             let (ax, ay) = to_abs_virtual_in_bounds(tx, ty, vx2, vy2, vw2, vh2);
             let inv_x = vx2 + ((ax as i64 * vw2 as i64) / 65536) as i32;
             let inv_y = vy2 + ((ay as i64 * vh2 as i64) / 65536) as i32;
-            assert_eq!((inv_x, inv_y), (tx, ty), "mixed-DPI round-trip for ({tx},{ty})");
+            assert_eq!(
+                (inv_x, inv_y),
+                (tx, ty),
+                "mixed-DPI round-trip for ({tx},{ty})"
+            );
         }
     }
 
     #[test]
     fn input_guard_generation_rejects_stale_actions_and_stale_cleanup() {
         let guard = InputGuard::new();
+        guard.hooks_ready.store(true, Ordering::Release);
         assert_eq!(guard.current_gen(), 0);
         assert!(guard.begin_acting_for_generation(true, Some(1)).unwrap());
         assert!(guard.acting.load(Ordering::Acquire));
@@ -1019,20 +1216,118 @@ mod tests {
         assert!(guard.check_action_allowed(Some(1)).is_err());
         assert!(guard.begin_acting_for_generation(true, Some(1)).is_err());
 
-        // Generation 2 can arm acting cleanly, and stale gen 1 cancel/cleanup must NOT disrupt gen 2.
-        assert!(guard.begin_acting_for_generation(true, Some(2)).unwrap());
-        assert!(guard.acting.load(Ordering::Acquire));
-        assert!(!guard.is_aborted());
-        assert_eq!(guard.cancel_for_generation(Some(1)), 2);
-        assert!(!guard.is_aborted());
-        assert!(guard.acting.load(Ordering::Acquire));
+        // A cancelled generation cannot be re-armed by a late queued command.
+        assert!(guard.begin_acting_for_generation(true, Some(2)).is_err());
+        assert!(guard.begin_acting_for_generation(true, Some(3)).unwrap());
+        assert_eq!(guard.cancel_for_generation(Some(1)), 3);
         assert!(!guard.begin_acting_for_generation(false, Some(1)).unwrap());
-        assert!(guard.acting.load(Ordering::Acquire));
-        assert!(guard.check_action_allowed(Some(2)).is_ok());
+        assert!(guard.check_action_allowed(Some(3)).is_ok());
+        assert!(guard.check_action_allowed(Some(4)).is_err());
+        assert!(guard.check_action_allowed(None).is_err());
+        guard.abort();
+        assert!(guard.begin_acting_for_generation(true, Some(3)).is_err());
+        assert!(guard.check_action_allowed(Some(3)).is_err());
+    }
 
-        // Advancing cancel to gen 3 blocks gen 2 actions immediately.
-        assert_eq!(guard.cancel_for_generation(Some(3)), 3);
-        assert!(guard.check_action_allowed(Some(2)).is_err());
+    #[test]
+    fn cancellation_between_preflight_and_dispatch_never_delivers() {
+        use std::sync::{Arc, Barrier};
+        for iteration in 0..100 {
+            let guard = Arc::new(InputGuard::new());
+            assert!(guard.begin_acting_for_generation(true, Some(1)).is_err());
+            guard.hooks_ready.store(true, Ordering::Release);
+            guard.begin_acting_for_generation(true, Some(1)).unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+            let worker = {
+                let guard = guard.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    guard.check_action_allowed(Some(1)).unwrap();
+                    barrier.wait();
+                    barrier.wait();
+                    guard.with_ownership(1, || panic!("late input"))
+                })
+            };
+            barrier.wait();
+            match iteration % 3 {
+                0 => guard.abort(),
+                1 => {
+                    guard.cancel_for_generation(Some(1));
+                }
+                _ => {
+                    guard.begin_acting_for_generation(false, Some(1)).unwrap();
+                }
+            }
+            assert!(guard.begin_acting_for_generation(true, Some(1)).is_err());
+            guard.begin_acting_for_generation(true, Some(2)).unwrap();
+            barrier.wait();
+            let result: Result<(), String> = worker.join().unwrap();
+            assert!(result.is_err());
+            assert!(guard.check_action_allowed(Some(2)).is_ok());
+        }
+    }
+
+    #[test]
+    fn partial_chord_releases_only_accepted_keys_in_reverse_order() {
+        let mut releases = vec![];
+        let result = deliver(&line_break_inputs(), |batch| {
+            if batch.len() > 1 {
+                return 2;
+            }
+            let key = unsafe { batch[0].Anonymous.ki };
+            assert!(key.dwFlags.contains(KEYEVENTF_KEYUP));
+            releases.push(key.wVk.0);
+            1
+        });
+        assert!(result.is_err());
+        assert_eq!(releases, vec![0x0d, 0x10]);
+    }
+
+    #[test]
+    fn drag_releases_during_stalled_preflight() {
+        let (signal, waiting) = std::sync::mpsc::channel();
+        let result = with_release(
+            move || {
+                waiting
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("release must not wait for UIA");
+                Ok(())
+            },
+            || true,
+            || {
+                signal.send(()).unwrap();
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn cancelled_drag_and_partial_click_only_release() {
+        let mut count = 0;
+        assert!(with_release(
+            || Err("aborted".into()),
+            || false,
+            || {
+                count += 1;
+                Ok(())
+            }
+        )
+        .is_err());
+        assert_eq!(count, 1);
+        let click = [
+            mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN),
+            mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP),
+        ];
+        assert!(deliver(&click, |batch| {
+            if batch.len() == 1 {
+                count += 1;
+                assert_eq!(unsafe { batch[0].Anonymous.mi.dwFlags }, MOUSEEVENTF_LEFTUP);
+            }
+            1
+        })
+        .is_err());
+        assert_eq!(count, 2);
     }
 
     #[test]
