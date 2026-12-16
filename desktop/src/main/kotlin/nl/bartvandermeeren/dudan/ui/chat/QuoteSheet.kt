@@ -58,6 +58,10 @@ internal fun QuoteChip(quote: DraftQuote, onClick: () -> Unit) {
     ) {
         Icon(Icons.Outlined.ChatBubbleOutline, stringResource(Res.string.quote), tint = accent, modifier = Modifier.size(19.dp))
         Column(Modifier.weight(1f, fill = false)) {
+            quote.fileName?.let {
+                Text(it, style = MaterialTheme.typography.labelSmall, color = Palette.TextSecondary,
+                    maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+            }
             Text(
                 quote.excerpt,
                 color = accent,
@@ -88,7 +92,7 @@ internal fun QuoteSheet(
     GlassSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
             Text(
-                stringResource(Res.string.quote),
+                quote.fileName ?: stringResource(Res.string.quote),
                 style = MaterialTheme.typography.titleLarge,
                 color = Palette.TextPrimary,
                 modifier = Modifier.padding(horizontal = 12.dp),

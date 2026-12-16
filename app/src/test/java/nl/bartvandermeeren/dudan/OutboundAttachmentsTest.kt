@@ -22,6 +22,38 @@ class OutboundAttachmentsTest {
     private fun parse(json: String) = OutboundAttachment.parse(HermesJson.parseToJsonElement(json))
     private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
+    @Test fun markdownNamesAndMimeTypesAreRecognisedIndependently() {
+        val file = parse("[$attachment]").single().copy(mime = "application/octet-stream")
+        assertTrue(file.copy(name = "AGENTS.MD").isMarkdown)
+        assertTrue(file.copy(name = "notes.markdown").isMarkdown)
+        assertTrue(file.copy(name = "plan", mime = "text/markdown").isMarkdown)
+        assertFalse(file.copy(name = "notes.md.exe").isMarkdown)
+    }
+
+    @Test fun readerOnlyLaysOutBoundedUtf8AndKeepsDocumentActionsInert() {
+        val file = File.createTempFile("reader", ".md")
+        try {
+            fun read(text: String): AttachmentMarkdown? {
+                file.writeText(text)
+                return AttachmentMarkdown.read(file)
+            }
+            val page = checkNotNull(read("\uFEFF# Plan\n\n[Dates](file:///private) and **places**\n\n~~~openui\nButton\n~~~"))
+            assertTrue(page.document.firstChild is org.commonmark.node.Heading)
+            assertTrue(page.visible.contains("Dates and places"))
+            assertFalse(page.visible.contains("private"))
+            assertEquals("text", (page.document.lastChild as org.commonmark.node.FencedCodeBlock).info)
+            assertNull(read("binary\u0000data"))
+            assertNull(read("> ".repeat(24) + "nested"))
+            assertNull(read("a\n".repeat(2001)))
+            assertNull(read("abc".repeat(3000)))
+            assertNull(read(("a".repeat(1000) + "\n").repeat(132)))
+            file.writeBytes(byteArrayOf(0xc3.toByte(), 0x28))
+            assertNull(AttachmentMarkdown.read(file))
+        } finally {
+            file.delete()
+        }
+    }
+
     @Test fun parsesTheDocumentedShape() {
         val file = parse("[$attachment]").single()
         assertEquals(OutboundAttachment("chat-a", "input-a", 0, "screen.png", "image/png", 12, "a".repeat(64)), file)

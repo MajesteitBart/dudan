@@ -18,6 +18,9 @@ data class OutboundAttachment(
     val size: Long,
     val sha256: String,
 ) {
+    val isMarkdown: Boolean get() = name.endsWith(".md", ignoreCase = true) ||
+        name.endsWith(".markdown", ignoreCase = true) || mime == "text/markdown" || mime == "text/x-markdown"
+
     val isImage: Boolean get() = mime in PREVIEW_TYPES
 
     /** Larger images are offered as files only. */
