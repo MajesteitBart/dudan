@@ -67,10 +67,17 @@ private val previewDecodes = Semaphore(1)
  * [saves], so it keeps going until the chat closes.
  */
 @Composable
-internal fun OutboundAttachments(api: HermesApi, sessionId: String, attachments: List<OutboundAttachment>, saves: AttachmentSaves, onUse: AcceptPhoto? = null) {
+internal fun OutboundAttachments(
+    api: HermesApi,
+    sessionId: String,
+    attachments: List<OutboundAttachment>,
+    saves: AttachmentSaves,
+    onUse: AcceptPhoto? = null,
+    onRead: ((OutboundAttachment) -> Unit)? = null,
+) {
     // Metadata names its chat; a file listed under another chat doesn't show in this one.
     attachments.filter { it.sessionId == sessionId }.forEach { file ->
-        key(file.inputId, file.index, file.sha256) { OutboundAttachmentItem(api, file, saves, onUse) }
+        key(file.inputId, file.index, file.sha256) { OutboundAttachmentItem(api, file, saves, onRead, onUse) }
     }
 }
 
@@ -123,11 +130,17 @@ class AttachmentSaves(private val scope: CoroutineScope) {
 }
 
 @Composable
-private fun OutboundAttachmentItem(api: HermesApi, file: OutboundAttachment, saves: AttachmentSaves, onUse: AcceptPhoto?) {
+private fun OutboundAttachmentItem(
+    api: HermesApi,
+    file: OutboundAttachment,
+    saves: AttachmentSaves,
+    onRead: ((OutboundAttachment) -> Unit)?,
+    onUse: AcceptPhoto?,
+) {
     var expanded by remember { mutableStateOf<Media?>(null) }
     expanded?.let { MediaViewer(it, onClose = { expanded = null }, onUse = onUse) }
     val context = LocalContext.current
-    val wantsPreview = file.previewable && file.sha256 !in noPreview
+    val wantsPreview = !file.isMarkdown && file.previewable && file.sha256 !in noPreview
     var preview by remember { mutableStateOf(if (wantsPreview) previewCache.get(file.sha256) else null) }
     var loading by remember { mutableStateOf(wantsPreview && preview == null) }
     var previewProblem by remember { mutableStateOf<Int?>(null) }
@@ -165,6 +178,7 @@ private fun OutboundAttachmentItem(api: HermesApi, file: OutboundAttachment, sav
         Column(
             Modifier.widthIn(max = 420.dp).fillMaxWidth().pane(RoundedCornerShape(20.dp), Palette.ChromeSolid)
                 .then(when {
+                    file.isMarkdown && onRead != null -> Modifier.clickable(onClickLabel = stringResource(R.string.attachment_read)) { onRead(file) }
                     preview != null -> Modifier.clickable(onClickLabel = stringResource(R.string.media_view)) {
                         expanded = Media.Photo { preview?.asAndroidBitmap() }
                     }
@@ -191,7 +205,9 @@ private fun OutboundAttachmentItem(api: HermesApi, file: OutboundAttachment, sav
                 FileKind(file.mime, file.name)
                 Column(Modifier.weight(1f)) {
                     Text(file.name, style = MaterialTheme.typography.labelLarge, color = Palette.TextPrimary)
-                    Text(formatBytes(file.size), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
+                    val size = formatBytes(file.size)
+                    Text(if (file.isMarkdown && onRead != null) stringResource(R.string.attachment_read) + " \u00b7 $size" else size,
+                        style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
                 }
                 IconButton(
                     onClick = {
@@ -229,7 +245,7 @@ private fun OutboundAttachmentItem(api: HermesApi, file: OutboundAttachment, sav
 
 /** 404 and 410: the server no longer has the bytes, or not for this chat, so trying again won't help. */
 @StringRes
-private fun problemFor(error: Exception, @StringRes otherwise: Int): Int =
+internal fun problemFor(error: Exception, @StringRes otherwise: Int): Int =
     if (error is HermesApi.HermesException && error.status in setOf(404, 410)) R.string.attachment_gone else otherwise
 
 /**

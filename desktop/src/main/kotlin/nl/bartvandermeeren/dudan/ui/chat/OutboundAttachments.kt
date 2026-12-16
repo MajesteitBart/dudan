@@ -84,10 +84,11 @@ fun OutboundAttachments(
     attachments: List<OutboundAttachment>,
     saves: AttachmentSaves,
     onUse: AcceptPhoto? = null,
+    onRead: ((OutboundAttachment) -> Unit)? = null,
 ) {
     // Metadata names its chat; a file listed under another chat doesn't show in this one.
     attachments.filter { it.sessionId == sessionId }.forEach { file ->
-        key(file.inputId, file.index, file.sha256) { OutboundAttachmentItem(api, file, saves, onUse) }
+        key(file.inputId, file.index, file.sha256) { OutboundAttachmentItem(api, file, saves, onRead, onUse) }
     }
 }
 
@@ -153,12 +154,13 @@ private fun OutboundAttachmentItem(
     api: HermesApi,
     file: OutboundAttachment,
     saves: AttachmentSaves,
+    onRead: ((OutboundAttachment) -> Unit)?,
     onUse: AcceptPhoto?,
 ) {
     var expanded by remember { mutableStateOf<Media?>(null) }
     expanded?.let { MediaViewer(it, onClose = { expanded = null }, onUse = onUse) }
 
-    val wantsPreview = file.previewable && file.sha256 !in noPreview
+    val wantsPreview = !file.isMarkdown && file.previewable && file.sha256 !in noPreview
     var preview by remember { mutableStateOf(if (wantsPreview) synchronized(previewCache) { previewCache[file.sha256] } else null) }
     var loading by remember { mutableStateOf(wantsPreview && preview == null) }
     var previewProblem by remember { mutableStateOf<StringResource?>(null) }
@@ -197,6 +199,7 @@ private fun OutboundAttachmentItem(
                 .pane(RoundedCornerShape(20.dp), Palette.ChromeSolid)
                 .then(
                     when {
+                        file.isMarkdown && onRead != null -> Modifier.clickable(onClickLabel = stringResource(Res.string.attachment_read)) { onRead(file) }
                         preview != null -> Modifier.clickable(onClickLabel = stringResource(Res.string.media_view)) {
                             expanded = Media.Photo { preview?.skia }
                         }
@@ -226,7 +229,9 @@ private fun OutboundAttachmentItem(
                 FileKind(file.mime, file.name)
                 Column(Modifier.weight(1f)) {
                     Text(file.name, style = MaterialTheme.typography.labelLarge, color = Palette.TextPrimary, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                    Text(formatBytes(file.size), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
+                    val size = formatBytes(file.size)
+                    Text(if (file.isMarkdown && onRead != null) stringResource(Res.string.attachment_read) + " \u00b7 $size" else size,
+                        style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
                 }
                 if (state is AttachmentSaves.State.Saved) {
                     TextButton(onClick = { DesktopFiles.showInFolder(state.file) }) {
@@ -260,7 +265,7 @@ private fun OutboundAttachmentItem(
     }
 }
 
-private fun problemFor(error: Exception, otherwise: StringResource): StringResource =
+internal fun problemFor(error: Exception, otherwise: StringResource): StringResource =
     if (error is HermesApi.HermesException && error.status in setOf(404, 410)) Res.string.attachment_gone else otherwise
 
 /**

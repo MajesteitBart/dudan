@@ -7,8 +7,10 @@ internal data class DraftQuote(
     val before: String = "",
     val after: String = "",
     val comment: String = "",
+    val fileName: String? = null,
 ) {
     fun withReply(reply: String, commentLabel: String, replyLabel: String): String = buildString {
+        fileName?.let { append("> $it\n") }
         append(excerpt.lineSequence().joinToString("\n") { "> $it" })
         if (comment.isNotBlank()) append("\n\n$commentLabel: " + comment.trim())
         if (reply.isNotBlank()) append("\n\n$replyLabel: $reply")

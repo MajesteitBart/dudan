@@ -58,6 +58,10 @@ internal fun QuoteChip(quote: DraftQuote, onClick: () -> Unit) {
     ) {
         Icon(Icons.Outlined.ChatBubbleOutline, stringResource(R.string.quote), tint = accent, modifier = Modifier.size(19.dp))
         Column(Modifier.weight(1f, fill = false)) {
+            quote.fileName?.let {
+                Text(it, style = MaterialTheme.typography.labelSmall, color = Palette.TextSecondary,
+                    maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+            }
             Text(quote.excerpt, color = accent, style = MaterialTheme.typography.labelLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (quote.comment.isNotBlank()) Text(quote.comment, color = Palette.TextPrimary,
@@ -77,7 +81,7 @@ internal fun QuoteSheet(
     val context = LocalContext.current
     GlassSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-            Text(stringResource(R.string.quote), style = MaterialTheme.typography.titleLarge,
+            Text(quote.fileName ?: stringResource(R.string.quote), style = MaterialTheme.typography.titleLarge,
                 color = Palette.TextPrimary, modifier = Modifier.padding(horizontal = 12.dp))
             Row(Modifier.padding(horizontal = 12.dp, vertical = 16.dp).height(IntrinsicSize.Min)) {
                 Box(Modifier.width(3.dp).fillMaxHeight().background(LocalAccent.current.soft, RoundedCornerShape(2.dp)))
