@@ -16,12 +16,15 @@ data class ConversationState(
     val missed: Boolean = false,
     val notice: Notice? = null,
     val reply: String = "",
+    val replyKind: ReplyKind = ReplyKind.Message,
+    val replyId: Long = 0,
     val transcript: String = "",
     val receipt: String = "",
     val paused: Boolean = false,
     val clarkNotifications: List<LiveClarkNotification> = emptyList(),
     val activeRules: List<LiveRule> = emptyList(),
 ) {
+    enum class ReplyKind { Message, Question, Completed }
     enum class Notice { Funding, Connection, Protected, ShareFirst, Routing, Handoff }
 }
 
@@ -92,7 +95,6 @@ internal class LiveConversation(
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val codes = java.security.SecureRandom()
-    private var replyClearJob: Job? = null
     private val mutable = MutableStateFlow(ConversationState())
     val state = mutable.asStateFlow()
     val active get() = state.value.active
@@ -214,25 +216,12 @@ internal class LiveConversation(
         notifJob?.cancel()
         val delivery = handoff ?: return
         notifJob = scope.launch {
-            var seenIds = delivery.notifications.value.mapTo(mutableSetOf()) { it.id }
             delivery.notifications.collect { list ->
                 if (epoch != sessionEpoch || !active) return@collect
                 for (item in list) {
                     memory.recordActiveThread(item.assignmentId, item.title)
                 }
-                val newlyArrived = list.filter { it.id !in seenIds }
-                seenIds = list.mapTo(mutableSetOf()) { it.id }
-                val latestReplyNote = newlyArrived.lastOrNull {
-                    it.kind == LiveClarkNotificationKind.Reply || it.kind == LiveClarkNotificationKind.ApprovalNeeded
-                }
-                mutable.update { current ->
-                    val nextReply = if (latestReplyNote != null && ruleEngine.clarkBehaviorRules().isNotEmpty()) {
-                        "${latestReplyNote.title}: ${latestReplyNote.previewText}".take(240)
-                    } else {
-                        current.reply
-                    }
-                    current.copy(clarkNotifications = list, reply = nextReply)
-                }
+                mutable.update { it.copy(clarkNotifications = list) }
                 onOverlaySync(state.value)
             }
         }
@@ -394,8 +383,11 @@ internal class LiveConversation(
         turn.revision = revision
         turn.latest = text
         if (turn.number >= sequence) {
-            replyClearJob?.cancel()
-            mutable.update { it.copy(transcript = text.takeLast(600), reply = "", notice = null, missed = false) }
+            val current = state.value
+            if (current.transcript.isBlank() && current.reply.isBlank() && current.notice == null && turn.approval == null) {
+                current.clarkNotifications.firstOrNull()?.let { dismissClarkNotification(it.id) }
+            }
+            mutable.update { it.copy(transcript = if (final) "" else text.takeLast(600), reply = "", notice = null, missed = false) }
             onOverlaySync(state.value)
         }
         if (!final) {
@@ -678,7 +670,7 @@ internal class LiveConversation(
                 turn.focused = app
                 memory.recordLocation(window.title, window.process, window.hwnd)
                 memory.operator("Focused $app. Do not repeat.")
-                reply(liveText("Switched to $app", "Naar $app geschakeld"))
+                reply(liveText("Switched to $app", "Naar $app geschakeld"), ConversationState.ReplyKind.Completed)
             }
             return
         }
@@ -769,7 +761,7 @@ internal class LiveConversation(
                 turn.executedPrefix = earlyClause
                 memory.recordLocation(window.title, window.process, window.hwnd)
                 memory.operator("Focused $bareFocus. Do not repeat.")
-                reply(liveText("Switched to $bareFocus", "Naar $bareFocus geschakeld"))
+                reply(liveText("Switched to $bareFocus", "Naar $bareFocus geschakeld"), ConversationState.ReplyKind.Completed)
             }
         }
     }
@@ -803,7 +795,7 @@ internal class LiveConversation(
                 turn.approval?.let { approvals.respond(it.id, false) }
             ConversationIntent.ApprovalAllow -> {
                 // Voice approval of sensitive actions strictly requires the spoken 4-digit code
-                // (handled above via `approvalResponse`) or clicking "Allow once".
+                // (handled above via `approvalResponse`).
                 notice(ConversationState.Notice.Routing)
             }
             ConversationIntent.Rule -> {
@@ -958,21 +950,14 @@ internal class LiveConversation(
         execute(goal.instruction, decision.copy(risk = currentRisk))
     }
 
-    fun reply(text: String) {
-        val clipped = text.take(1200)
-        replyClearJob?.cancel()
-        mutable.update { it.copy(reply = clipped) }
+    fun reply(text: String, kind: ConversationState.ReplyKind = ConversationState.ReplyKind.Message) {
+        mutable.update { it.copy(reply = text, replyKind = kind, replyId = it.replyId + 1) }
         onOverlaySync(state.value)
-        if (clipped.isNotBlank()) {
-            val dismissMs = if (clipped.length > 60) 7_000L else 4_500L
-            replyClearJob = scope.launch {
-                delay(dismissMs)
-                if (mutable.value.reply == clipped) {
-                    mutable.update { it.copy(reply = "") }
-                    onOverlaySync(state.value)
-                }
-            }
-        }
+    }
+
+    // Only the bar knows when the last line has actually been visible long enough.
+    fun dismissReply(id: Long) {
+        mutable.update { if (it.replyId == id) it.copy(reply = "") else it }
     }
 
     fun notice(value: ConversationState.Notice) {

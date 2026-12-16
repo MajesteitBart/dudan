@@ -333,9 +333,6 @@ fn main() {
                         ticket = None;
                         out_queue.block_stream(&capture);
                     }
-                    if result.is_err() {
-                        guard.clear_typing_progress();
-                    }
                     nudger.nudge();
                     let response = match result {
                         Ok(data) => Response::ok(id, data),
@@ -626,45 +623,11 @@ fn main() {
                     }),
                 )
             }
-            Command::OverlayUpdate {
-                state,
-                caption,
-                target_x,
-                target_y,
-                from_x,
-                from_y,
-                highlight,
-                countdown_ms,
-                countdown_total_ms,
-                monitor,
-                sub_pill,
-                bubble_text,
-                bubble_typing,
-                annotations,
-                toast_title,
-                toast_body,
-                toast_badge,
-                active_rules,
-                mic_paused,
-            } => {
+            Command::OverlayUpdate { target_x, target_y, highlight, annotations, .. } => {
                 overlay.update(OverlaySpec {
-                    state,
-                    caption: caption.unwrap_or_default(),
                     target: target_x.zip(target_y),
-                    from: from_x.zip(from_y),
                     highlight,
-                    countdown_ms,
-                    countdown_total_ms,
-                    monitor,
-                    sub_pill,
-                    bubble_text,
-                    bubble_typing,
                     annotations,
-                    toast_title,
-                    toast_body,
-                    toast_badge,
-                    active_rules,
-                    mic_paused,
                 });
                 Response::ok(id, json!({ "updated": true }))
             }
@@ -674,7 +637,6 @@ fn main() {
                 Response::ok(id, json!({ "updated": true, "count": count }))
             }
             Command::OverlayAudio { level } => {
-                overlay.set_audio_level(level);
                 if id.is_none() {
                     continue;
                 }

@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED,
-    MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONUP,
 };
 
@@ -257,7 +257,6 @@ struct HookContext {
     emit: EventEmitter,
     hotkey: HotkeyState,
     last_esc_ms: AtomicU64,
-    swallow_next_lbutton_up: AtomicBool,
 }
 
 static CTX: OnceLock<Arc<HookContext>> = OnceLock::new();
@@ -283,7 +282,6 @@ impl HookHandle {
                     emit,
                     hotkey: HotkeyState::new(default_spec),
                     last_esc_ms: AtomicU64::new(0),
-                    swallow_next_lbutton_up: AtomicBool::new(false),
                 })
             })
             .clone();
@@ -444,24 +442,6 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 return LRESULT(1);
             }
             if !injected {
-                let msg = wparam.0 as u32;
-                if msg == WM_LBUTTONUP && ctx.swallow_next_lbutton_up.swap(false, Ordering::AcqRel)
-                {
-                    return LRESULT(1);
-                }
-                if msg == WM_LBUTTONDOWN && ctx.guard.hit_stop_button(ms.pt.x, ms.pt.y) {
-                    if ctx.guard.acting.load(Ordering::Acquire) {
-                        ctx.guard.abort();
-                    }
-                    ctx.swallow_next_lbutton_up.store(true, Ordering::Release);
-                    (ctx.emit)(json!({
-                        "event": "overlay_stop_click",
-                        "x": ms.pt.x,
-                        "y": ms.pt.y,
-                        "ts_ms": now_ms()
-                    }));
-                    return LRESULT(1);
-                }
                 if ctx.guard.acting.load(Ordering::Acquire) {
                     // Even a small physical movement or a wheel event invalidates ownership.
                     ctx.guard.abort();

@@ -334,13 +334,7 @@ internal fun startDesktop() {
             }
         }
 
-        LiveControlWindows(
-            vm = vm,
-            onOpenClarkThread = { sessionId ->
-                vm.openLiveClarkThread(sessionId)
-                showMain()
-            },
-        )
+        LiveControlWindows(vm)
         if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) })
         }
     } finally {

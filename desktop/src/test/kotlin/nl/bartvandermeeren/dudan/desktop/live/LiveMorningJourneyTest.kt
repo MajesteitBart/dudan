@@ -97,7 +97,7 @@ class LiveMorningJourneyTest {
             val live = LiveSessionController(
                 scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
                 prefsProvider = { prefs }, handoff = binding,
-                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } }, readDelayMsProvider = { 1L },
+                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
             suspend fun until(condition: () -> Boolean) {
                 withTimeout(2500) { while (!condition()) delay(5) }
@@ -349,7 +349,7 @@ class LiveMorningJourneyTest {
             val live = LiveSessionController(
                 scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
                 prefsProvider = { prefs }, handoff = binding,
-                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } }, readDelayMsProvider = { 1L },
+                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
             suspend fun until(condition: () -> Boolean) {
                 withTimeout(2500) { while (!condition()) delay(5) }

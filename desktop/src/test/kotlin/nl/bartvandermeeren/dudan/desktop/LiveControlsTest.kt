@@ -9,12 +9,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasClickAction
+import kotlinx.coroutines.flow.MutableStateFlow
+import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -24,7 +28,6 @@ import androidx.compose.ui.unit.dp
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
-import java.util.Base64
 import java.util.Locale
 import javax.imageio.ImageIO
 import kotlinx.coroutines.CoroutineScope
@@ -35,7 +38,6 @@ import kotlinx.coroutines.runBlocking
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptOAuth
 import nl.bartvandermeeren.dudan.desktop.live.ConversationState
-import nl.bartvandermeeren.dudan.desktop.live.HelperFrame
 import nl.bartvandermeeren.dudan.desktop.live.LiveApproval
 import nl.bartvandermeeren.dudan.desktop.live.LiveClarkNotification
 import nl.bartvandermeeren.dudan.desktop.live.LiveClarkNotificationKind
@@ -75,81 +77,69 @@ class LiveControlsTest {
     }.toByteArray()
 
     @Test
-    fun noPersistentSessionBarWindowOpensDuringNormalLiveListening() {
-        val listening = ConversationState(
-            active = true,
-            connected = true,
-            sharing = true,
-            transcript = "Open GitHub pull requests",
-        )
-        val idleVisibility = resolveLiveFloatingVisibility(listening, pendingApproval = null)
-        assertFalse("Normal active Live listening must not open any Compose popup window", idleVisibility.anyVisible)
-
-        val withReply = listening.copy(reply = "Opened pull requests.")
-        assertTrue(resolveLiveFloatingVisibility(withReply, null).showAnswerOrNotice)
-        assertFalse(resolveLiveFloatingVisibility(withReply, null, dismissedReply = "Opened pull requests.").showAnswerOrNotice)
-
-        val withNotice = listening.copy(notice = ConversationState.Notice.ShareFirst)
-        assertTrue(resolveLiveFloatingVisibility(withNotice, null).showAnswerOrNotice)
-
-        val withClark = listening.copy(
-            clarkNotifications = listOf(
-                LiveClarkNotification(
-                    id = "n1",
-                    assignmentId = "s1",
-                    sessionId = "s1",
-                    title = "Deployment failure",
-                    kind = LiveClarkNotificationKind.Accepted,
-                    previewText = "Investigating deployment logs",
-                    timestampMs = 1L,
-                ),
-            ),
-        )
-        assertTrue(resolveLiveFloatingVisibility(withClark, null).showClarkNotifications)
-        assertFalse(resolveLiveFloatingVisibility(withClark, null).showAnswerOrNotice)
+    fun barPrioritizesApprovalsAndKeepsMessagesIntact() {
+        val session = ConversationState(active = true, connected = true)
+        val signal = LiveSessionController.Overlay("acting", "Summarize the page", null)
+        assertEquals(BarMode.Listening, agentBarState(session, null, null)?.mode)
+        assertEquals(BarMode.Working, agentBarState(session, null, signal)?.mode)
+        val long = "A very long report. ".repeat(120)
+        val clark = LiveClarkNotification("one", "job", "chat", "Report", LiveClarkNotificationKind.Reply, long, 1)
+        val arrival = session.copy(clarkNotifications = listOf(clark))
+        assertEquals(AgentBarState(BarMode.Clark, long, notification = "one"), agentBarState(arrival, null, signal))
+        val asking = arrival.copy(reply = long, replyKind = ConversationState.ReplyKind.Question)
+        assertEquals(AgentBarState(BarMode.Question, long), agentBarState(asking, null, signal))
+        val hearing = asking.copy(transcript = "Actually, wait")
+        assertEquals(BarMode.Hearing, agentBarState(hearing, null, signal)?.mode)
+        val approval = LiveApproval(42, "Send to Sam", null)
+        assertEquals(approval, agentBarState(hearing, approval, signal)?.approval)
+        assertEquals(BarMode.Done, agentBarState(session.copy(reply = "Typed", replyKind = ConversationState.ReplyKind.Completed), null, signal)?.mode)
+        assertNull(agentBarState(ConversationState(), null, null))
     }
 
     @Test
-    fun framelessApprovalRecallAnswerAndClarkCardsRenderInEnglishAndDutch() {
+    fun clickThroughBarAndRecallRenderInEnglishAndDutch() {
         val original = Locale.getDefault()
         try {
             for (nl in listOf(false, true)) {
                 Locale.setDefault(if (nl) Locale.forLanguageTag("nl-NL") else Locale.US)
                 val tag = Locale.getDefault().language
                 val jpeg = syntheticJpeg(if (nl) "Eerder scherm" else "Earlier screen")
-
-                // 1. Frameless approval card (target ring, voice code, Cancel & Allow once)
-                runDesktopComposeUiTest(width = 560, height = 460) {
-                    val detail = if (nl) "Klik op Versturen" else "Click Send email"
-                    val recipient = if (nl) "Aan: alex@example.test" else "To: alex@example.test"
-                    val request = LiveApproval(
-                        id = 13L,
-                        detail = detail,
-                        frame = HelperFrame(jpegB64 = Base64.getEncoder().encodeToString(jpeg)),
-                        target = 320 to 180,
-                        code = 4821,
-                        recipientOrContent = recipient,
-                    )
-                    var approved: Boolean? = null
+                runDesktopComposeUiTest(width = 464, height = 220) {
+                    mainClock.autoAdvance = false
+                    var bar by mutableStateOf(agentBarState(ConversationState(active = true, connected = true), null, null)!!)
+                    val audio = MutableStateFlow(.5f)
+                    var closed = false
                     setContent {
-                        DudanTheme {
-                            Box(Modifier.fillMaxSize().padding(14.dp)) {
-                                ApprovalContent(request) { approved = it }
-                            }
+                        Box(Modifier.fillMaxSize().padding(top = 16.dp), contentAlignment = Alignment.TopCenter) {
+                            AgentBar(bar, audio) { closed = true }
                         }
                     }
-                    waitForText(detail)
-                    onNodeWithText(recipient).assertIsDisplayed()
-                    onNodeWithText(if (nl) "Bevestig 4821" else "Approve 4821", substring = true).assertIsDisplayed()
-                    shot("live-approval-frameless-$tag")
-                    assertNull(approved)
-                    onNodeWithText(if (nl) "Annuleren" else "Cancel").performClick()
-                    assertEquals(false, approved)
-                    onNodeWithText(if (nl) "Een keer toestaan" else "Allow once").performClick()
-                    assertEquals(true, approved)
+                    fun show(next: AgentBarState, ms: Long = 640) {
+                        runOnIdle { bar = next }
+                        mainClock.advanceTimeBy(ms)
+                        shot("live-bar-$tag-${next.mode}")
+                        onAllNodes(hasClickAction()).assertCountEquals(0)
+                    }
+                    show(bar)
+                    show(AgentBarState(BarMode.Hearing, "Open Obsidian and write a summary of the report on Meadow Ferry"))
+                    show(AgentBarState(BarMode.Working, if (nl) "Verslag samenvatten" else "Summarize report"))
+                    val detail = if (nl) "Verstuur het verslag\nNaar Sam\nPostvak" else "Send the report\nTo Sam\nMailbox"
+                    val longDetail = detail + if (nl) "\nRapport\nReis\nVeerboot\nVrijdag" else "\nReport\nTrip\nFerry\nFriday"
+                    show(AgentBarState(BarMode.Confirm, longDetail, LiveApproval(5L, longDetail, null, code = 1234)), 9000L)
+                    onNodeWithText(longDetail).assertIsDisplayed()
+                    onNodeWithText("1234", substring = true).assertIsDisplayed()
+                    show(AgentBarState(BarMode.Error, ConversationState.Notice.Connection.message()))
+                    val question = if (nl) "In welke map?" else "Which folder?"
+                    show(AgentBarState(BarMode.Question, question), 9000L)
+                    assertFalse(closed)
+                    val report = (1..9).joinToString("\n") { if (nl) "Regel $it" else "Line $it" }
+                    show(AgentBarState(BarMode.Clark, report), 5000L)
+                    onNodeWithText(report).assertIsDisplayed()
+                    assertFalse(closed)
+                    mainClock.advanceTimeBy(4000)
+                    assertTrue(closed)
                 }
 
-                // 2. Frameless recall preview (no internal model names like Astra)
                 runDesktopComposeUiTest(width = 600, height = 430) {
                     val frame = RecalledFrame(1L, jpeg)
                     var dismissed = false
@@ -176,88 +166,6 @@ class LiveControlsTest {
                     assertTrue(dismissed)
                 }
 
-                // 3. Discreet Answer / Notice card (Share screen shown ONLY on ShareFirst)
-                runDesktopComposeUiTest(width = 460, height = 220) {
-                    var notice by mutableStateOf<ConversationState.Notice?>(ConversationState.Notice.ShareFirst)
-                    var reply by mutableStateOf("")
-                    var shared = false
-                    var dismissed = false
-                    setContent {
-                        DudanTheme {
-                            Box(Modifier.fillMaxSize().padding(14.dp)) {
-                                LiveAnswerNoticeCard(
-                                    notice = notice,
-                                    reply = reply,
-                                    connected = true,
-                                    onShareScreen = { shared = true },
-                                    onDismiss = { dismissed = true },
-                                )
-                            }
-                        }
-                    }
-                    val shareBtn = if (nl) "Scherm delen" else "Share screen"
-                    waitForText(shareBtn)
-                    shot("live-notice-share-$tag")
-                    onNodeWithText(shareBtn).performClick()
-                    assertTrue(shared)
-
-                    runOnIdle {
-                        notice = null
-                        reply = if (nl) "De eerste tab is actief." else "The first tab is active."
-                    }
-                    waitForText(reply)
-                    onNodeWithText(shareBtn).assertDoesNotExist()
-                    shot("live-answer-card-$tag")
-                    onNodeWithText(if (nl) "Sluiten" else "Close").performClick()
-                    assertTrue(dismissed)
-                }
-
-                // 4. Discreet Clark notification card (title, preview, click-to-open, dismiss)
-                runDesktopComposeUiTest(width = 400, height = 260) {
-                    val notif1 = LiveClarkNotification(
-                        id = "clark-1",
-                        assignmentId = "thread-deploy",
-                        sessionId = "thread-deploy",
-                        title = if (nl) "Deployment-onderzoek" else "Deployment investigation",
-                        kind = LiveClarkNotificationKind.Reply,
-                        previewText = if (nl) "Gevonden in migratie van gisteren." else "Found root cause in yesterday's migration.",
-                        timestampMs = 100L,
-                    )
-                    val notif2 = LiveClarkNotification(
-                        id = "clark-2",
-                        assignmentId = "thread-fix",
-                        sessionId = "thread-fix",
-                        title = if (nl) "Bugfix klaarzetten" else "Prepare bug fix",
-                        kind = LiveClarkNotificationKind.ApprovalNeeded,
-                        previewText = if (nl) "Wacht op goedkeuring voor testrun." else "Waiting for approval to run tests.",
-                        timestampMs = 200L,
-                    )
-                    var openedSession: String? = null
-                    var dismissedId: String? = null
-                    setContent {
-                        DudanTheme {
-                            Box(Modifier.fillMaxSize().padding(14.dp)) {
-                                ClarkNotificationStack(
-                                    notifications = listOf(notif1, notif2),
-                                    onOpen = { openedSession = it.sessionId },
-                                    onDismiss = { dismissedId = it.id },
-                                )
-                            }
-                        }
-                    }
-                    waitForText(notif1.title)
-                    onNodeWithText(notif1.previewText).assertIsDisplayed()
-                    onNodeWithText(notif2.title).assertIsDisplayed()
-                    onNodeWithText(if (nl) "Goedkeuring nodig" else "Approval needed", substring = true).assertIsDisplayed()
-                    shot("live-clark-notifications-$tag")
-
-                    onNodeWithText(notif1.title).performClick()
-                    assertEquals("thread-deploy", openedSession)
-
-                    val dismissLabel = if (nl) "Sluiten" else "Dismiss"
-                    onAllNodes(hasContentDescription(dismissLabel))[0].performClick()
-                    assertEquals("clark-1", dismissedId)
-                }
             }
         } finally {
             Locale.setDefault(original)

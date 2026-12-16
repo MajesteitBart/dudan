@@ -1147,13 +1147,6 @@ class DudanLiveTest {
             LiveCommand.TaskTitle("Build a Minecraft house"),
             CommandDslParser.parseLine("""task "Build a Minecraft house""""),
         )
-        // Dynamic read-time delay scales comfortably from 2.0s for short notes up to 6.5s for long messages.
-        val shortRead = LiveSessionController.computeReadDelayMs("Hi, live viewers!")
-        val longRead = LiveSessionController.computeReadDelayMs(
-            "I drafted your reply and stopped right before Send so you can check the attachment first.",
-        )
-        assertTrue("Short message should linger at least 2s (was $shortRead)", shortRead in 2_000L..2_800L)
-        assertTrue("Longer message should get proportionally longer read time (was $longRead)", longRead in 5_000L..6_500L)
     }
 
     @Test
@@ -1426,7 +1419,6 @@ class DudanLiveTest {
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             // 1. Initial command without app name lands on active Monitor 0.
@@ -1516,7 +1508,6 @@ class DudanLiveTest {
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             // Generic prompt starts on Monitor 0, planner calls focus "T3 Code" + stale click.
@@ -1624,7 +1615,6 @@ class DudanLiveTest {
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             controller.runCommandPipeline("open mijn notitie in Obsidian", sttMs = 10)
@@ -1660,12 +1650,15 @@ class DudanLiveTest {
             assertTrue(reply3 is MonitorNavigator.MonitorCorrection.SwitchMonitor)
             assertEquals(2, (reply3 as MonitorNavigator.MonitorCorrection.SwitchMonitor).monitorIndex)
 
-            // Scenario C: Planner emits `ask "..."` -> stops clicking immediately and shows question bubble!
+            // A standalone question stays in the bar until the next utterance.
             helper.actions.clear()
             controller.runCommandPipeline("open mijn document", sttMs = 10)
             assertTrue("Must not click after planner emits ask", helper.actions.none { it.startsWith("click:") })
             assertEquals("monitor_clarify", controller.state.value.lastTelemetry?.route)
             assertEquals("Welk scherm bedoel je?", controller.state.value.statusText)
+            val pending = controller.conversation.state.value
+            assertEquals(BarMode.Question, agentBarState(pending, null, null)?.mode)
+            assertEquals("Welk scherm bedoel je?", pending.reply)
         } finally {
             scope.cancel()
             server.shutdown()
@@ -1804,7 +1797,6 @@ class DudanLiveTest {
                 transcriber = SpeechTranscriber(http),
                 alwaysOn = alwaysOn,
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             controller.applyPrefs(prefs)
@@ -1887,7 +1879,6 @@ class DudanLiveTest {
                 transcriber = SpeechTranscriber(http),
                 alwaysOn = alwaysOn,
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             controller.applyPrefs(prefs)
@@ -1998,14 +1989,14 @@ class DudanLiveTest {
                 alwaysOn = alwaysOn,
                 budget = budget,
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             controller.applyPrefs(prefs)
             waitUntil { alwaysOn.isRunning() && helper.isRunning }
 
             controller.submitTextCommand("open slow panel")
-            waitUntil(timeoutMs = 4_000L) { controller.state.value.statusText == "Stopped. You have control." }
+            val stopped = liveText("Stopped. You have control.", "Gestopt. Jij hebt de controle.")
+            waitUntil(timeoutMs = 4_000L) { controller.state.value.statusText == stopped }
             // Wait past slow STT #1 (350ms) to verify stale STT #1 NEVER runs planner or clicks!
             delay(450)
             assertEquals("Stale STT #1 must NOT trigger a second planner call", 1, plannerCalls.get())
@@ -2135,7 +2126,6 @@ class DudanLiveTest {
                 planner = defaultPlanner,
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { pttPrefs },
-                readDelayMsProvider = { 0L },
             )
             controller.applyPrefs(pttPrefs)
             delay(100)
@@ -2459,7 +2449,6 @@ class DudanLiveTest {
                 mic = mic,
                 alwaysOn = alwaysOn,
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             // 1. Push-to-talk: Right Ctrl down starts mic, then Right-Ctrl+C emits HotkeyCancel -> mic stops, overlay clears, zero STT.

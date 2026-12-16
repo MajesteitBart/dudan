@@ -1929,7 +1929,6 @@ class RealDesktopKpiBenchmarkTest {
                     config = RealtimeSpeechConfig(),
                 )
             },
-            readDelayMsProvider = { 50L },
         )
 
         private var telemetryCollectorJob: Job? = null

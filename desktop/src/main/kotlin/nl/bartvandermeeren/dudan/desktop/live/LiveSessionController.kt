@@ -23,8 +23,7 @@ import okhttp3.OkHttpClient
  * Coordinates the unified Dudan Live engine on Windows:
  * - Single low-latency realtime conversation engine (`gpt-live-transcribe` + `gpt-6-luna` Decisions +
  *   `gpt-6.1-terra` warm persistent WebSocket planner + Windows UI Automation + native multi-step leases)
- * - Discreet native overlay pill, live audio waveform, window-anchored annotations, active rule chips,
- *   and non-intrusive Clark notifications
+ * - One Compose status bar plus a native cursor companion and window-anchored annotations
  * - Tier 1 (~1 ms) local grammar, URL/app launch, window tiling, back-navigation & temporary rules
  * - Tier 2.5 (~180-250 ms) UIA + Luna target selector with live bounds validation
  * - Tier 3 streaming Terra / Astra planner with fluid multi-step execution & bounded token budget
@@ -53,7 +52,6 @@ class LiveSessionController(
             config = RealtimeSpeechConfig(microphoneDevice = prefsProvider().microphoneDevice),
         )
     },
-    private val readDelayMsProvider: (String) -> Long = ::computeReadDelayMs,
     targetSelector: LunaTargetSelector? = null,
 ) {
     private val mic: MicRecorder = mic ?: MicRecorder { openAlwaysOnPcmSource(prefsProvider().microphoneDevice) }
@@ -66,6 +64,15 @@ class LiveSessionController(
         targetSelector ?: LunaTargetSelector(OkHttpClient())
     }
 
+    internal data class Overlay(
+        val state: String,
+        val caption: String,
+        val monitor: HelperMonitor?,
+        val progress: Float? = null,
+    )
+
+    internal val overlay = MutableStateFlow<Overlay?>(null)
+    internal val audioLevel = MutableStateFlow(0f)
     private val _state = MutableStateFlow(LiveUiState())
     val state: StateFlow<LiveUiState> = _state.asStateFlow()
 
@@ -96,7 +103,6 @@ class LiveSessionController(
     private val speechActive = AtomicBoolean(false)
     private val transcriptionInFlight = AtomicBoolean(false)
     private var hotkeyOverlayJob: Job? = null
-    private var overlayFadeJob: Job? = null
     private var eventCollectorJob: Job? = null
     private var idleWatchdogJob: Job? = null
 
@@ -123,7 +129,7 @@ class LiveSessionController(
         handoff = handoff,
         grammar = grammar,
         budget = budget,
-        onAudioLevel = { level -> helper.overlayAudio(level) },
+        onAudioLevel = { level -> audioLevel.value = level },
         executeLocal = ::executeEarlyLocalAction,
         onOverlaySync = ::syncUnifiedOverlayFromConversation,
         onPrewarm = { scope.launch { planner.prewarm(sessionPrefs()) } },
@@ -134,6 +140,7 @@ class LiveSessionController(
         cancelActive("changed_plan")
         // Never close StreamingPlanner's persistent warm WebSocket during mid-stream redirects!
         if (!conversation.active) {
+            overlay.value = null
             planner.close()
         }
         if (!conversation.state.value.sharing) {
@@ -171,8 +178,6 @@ class LiveSessionController(
         hotkeyGeneration.incrementAndGet()
         hotkeyOverlayJob?.cancel()
         hotkeyOverlayJob = null
-        overlayFadeJob?.cancel()
-        overlayFadeJob = null
         hotkeyStartedPttMic = false
         hotkeyTemporarilyUnpaused = false
         alwaysOnPaused = false
@@ -202,8 +207,6 @@ class LiveSessionController(
         val wasActive = conversation.active
         lastConversationPrefs = null
         lastConversationAllowApi = false
-        overlayFadeJob?.cancel()
-        overlayFadeJob = null
         hotkeyTemporarilyUnpaused = false
         alwaysOnPaused = false
         conversation.stop()
@@ -221,7 +224,7 @@ class LiveSessionController(
             scope.launch {
                 runCatching { helper.ringClear() }
                 runCatching { helper.overlayAnnotations(emptyList(), mode = "clear") }
-                runCatching { helper.overlayClear() }
+                runCatching { clearOverlay() }
             }
         }
     }
@@ -272,54 +275,39 @@ class LiveSessionController(
     }
 
     private fun syncUnifiedOverlayFromConversation(conv: ConversationState) {
-        if (!conv.active || !helper.isRunning) return
-        val rules = conv.activeRules.map { r ->
-            when (r.kind) {
-                LiveRuleKind.VoiceTrigger -> "\"${r.trigger}\""
-                else -> r.action.take(28)
-            }
-        }.take(4)
-        val latestNote = conv.clarkNotifications.lastOrNull()
-        val toastTitle = latestNote?.title?.take(44)
-        val toastBody = latestNote?.previewText?.take(96)
-        val toastBadge = latestNote?.let {
-            when (it.kind) {
-                LiveClarkNotificationKind.Accepted -> "Clark"
-                LiveClarkNotificationKind.Reply -> "Clark"
-                LiveClarkNotificationKind.ApprovalNeeded -> liveText("Approval", "Goedkeuring")
-                LiveClarkNotificationKind.Paused -> liveText("Paused", "Gepauzeerd")
-                LiveClarkNotificationKind.Error -> liveText("Notice", "Melding")
-            }
-        }
-        val actingNow = activeJob?.isActive == true
-        if (actingNow && latestNote == null) return
-
-        val stateStr = when {
-            actingNow -> "acting"
-            conv.paused -> "waiting"
-            else -> "listening"
-        }
-        val caption = when {
-            actingNow -> activeTaskTitle.ifBlank { liveText("Working", "Bezig") }
-            conv.paused -> liveText("Paused", "Gepauzeerd")
-            conv.transcript.isNotBlank() -> conv.transcript.takeLast(64)
-            else -> liveText("Listening", "Luisteren")
-        }
+        if (!conv.active || !helper.isRunning || activeJob?.isActive == true) return
         scope.launch {
-            if (!conversation.active) return@launch
+            if (!conversation.active || activeJob?.isActive == true) return@launch
             runCatching {
                 helper.overlayUpdateRich(
-                    state = stateStr,
-                    caption = caption,
+                    state = if (conv.paused) "waiting" else "listening",
+                    caption = "",
                     monitor = lastCapturedMonitor,
-                    toastTitle = toastTitle,
-                    toastBody = toastBody,
-                    toastBadge = toastBadge,
-                    activeRules = rules,
                     micPaused = conv.paused,
                 )
             }
         }
+    }
+
+    private suspend fun clearOverlay() {
+        overlay.value = null
+        audioLevel.value = 0f
+        helper.overlayClear()
+    }
+
+    private suspend fun updateOverlay(
+        state: String, caption: String,
+        targetX: Int? = null, targetY: Int? = null,
+        highlight: IntArray? = null,
+        countdownMs: Long? = null, countdownTotalMs: Long? = null,
+        subPill: String? = null,
+        monitor: Int? = null,
+    ) {
+        val screen = knownMonitors.find { it.index == (monitor ?: lastCapturedMonitor) }
+        val progress = countdownMs?.let { it.toFloat() / (countdownTotalMs ?: it).coerceAtLeast(1L) }
+        val title = if (state == "acting" || state == "working") activeTaskTitle.ifBlank { caption } else caption
+        overlay.value = Overlay(state, subPill ?: title, screen, progress)
+        helper.overlayUpdate(state, caption, targetX, targetY, highlight = highlight, monitor = monitor)
     }
 
     private fun nextExecutionGen(): Long =
@@ -345,8 +333,6 @@ class LiveSessionController(
     }
 
     private suspend fun executeEarlyLocalAction(action: LocalActionResult, clause: String) {
-        overlayFadeJob?.cancel()
-        overlayFadeJob = null
         val exec = nextExecutionGen()
         val prefs = sessionPrefs()
         val started = System.nanoTime()
@@ -362,6 +348,7 @@ class LiveSessionController(
         } finally {
             if (exec == executionGeneration.get()) {
                 activeTaskTitle = ""
+                overlay.value = null
             }
         }
     }
@@ -512,10 +499,10 @@ class LiveSessionController(
                 idleWatchdogJob = null
                 val note = reasonCaption ?: "Listening paused"
                 _state.update { it.copy(phase = LivePhase.Idle, statusText = note, distilledTask = "") }
-                runCatching { helper.overlayUpdate("done", note) }
+                runCatching { updateOverlay("done", note) }
                 delay(900)
                 if (alwaysOnPaused && activeJob?.isActive != true) {
-                    runCatching { helper.overlayClear() }
+                    runCatching { clearOverlay() }
                 }
             } else {
                 syncAlwaysOnState(prefs)
@@ -547,6 +534,7 @@ class LiveSessionController(
 
     fun stopService() {
         stopConversation()
+        clearStandaloneReply()
         serviceGeneration.incrementAndGet()
         executionGeneration.incrementAndGet()
         sttGeneration.incrementAndGet()
@@ -557,8 +545,6 @@ class LiveSessionController(
         transcriptionInFlight.set(false)
         hotkeyOverlayJob?.cancel()
         hotkeyOverlayJob = null
-        overlayFadeJob?.cancel()
-        overlayFadeJob = null
         hotkeyStartedPttMic = false
         hotkeyTemporarilyUnpaused = false
         hotkeyDownAtMs = 0L
@@ -588,6 +574,8 @@ class LiveSessionController(
             }
         }
         helper.close()
+        overlay.value = null
+        audioLevel.value = 0f
         _state.update {
             it.copy(
                 phase = LivePhase.Off,
@@ -601,6 +589,7 @@ class LiveSessionController(
 
     /** Stops any running command sequence immediately and yields control back to the user. */
     fun cancelActive(reason: String = "manual") {
+        clearStandaloneReply()
         if (reason != "changed_plan" && conversation.active) conversation.invalidatePending()
         approvals.invalidate()
         val cancelExecGen = executionGeneration.incrementAndGet()
@@ -609,8 +598,6 @@ class LiveSessionController(
         cancelledReason = reason
         speechActive.set(false)
         transcriptionInFlight.set(false)
-        overlayFadeJob?.cancel()
-        overlayFadeJob = null
         transcriptionJob?.cancel()
         transcriptionJob = null
         activeJob?.cancel()
@@ -621,13 +608,13 @@ class LiveSessionController(
             runCatching { helper.setActing(false, gen = cancelActionGen) }
             if (reason == "esc_twice" || reason == "mouse" || reason == "keyboard" || reason == "stop_button" || reason == "voice_stop") {
                 val msg = when (reason) {
-                    "esc_twice", "stop_button", "voice_stop" -> "Stopped. You have control."
-                    "mouse" -> "Paused. You moved the mouse."
-                    "keyboard" -> "Paused. You pressed a key."
+                    "esc_twice", "stop_button", "voice_stop" -> liveText("Stopped. You have control.", "Gestopt. Jij hebt de controle.")
+                    "mouse" -> liveText("Paused. You moved the mouse.", "Gepauzeerd. Je bewoog de muis.")
+                    "keyboard" -> liveText("Paused. You pressed a key.", "Gepauzeerd. Je drukte op een toets.")
                     else -> "Stopped."
                 }
                 _state.update { it.copy(phase = LivePhase.Idle, statusText = msg, distilledTask = "") }
-                runCatching { helper.overlayUpdate("error", msg, monitor = lastCapturedMonitor) }
+                runCatching { updateOverlay("error", msg, monitor = lastCapturedMonitor) }
                 delay(700)
                 if (cancelExecGen == executionGeneration.get() && !speechActive.get() && !transcriptionInFlight.get()) {
                     returnToRestingOverlay(expectedExecGen = cancelExecGen)
@@ -655,8 +642,6 @@ class LiveSessionController(
         precomputedDecision: DecisionOutput? = null,
     ): Job {
         approvals.invalidate()
-        overlayFadeJob?.cancel()
-        overlayFadeJob = null
         val execGen = nextExecutionGen()
         val cancelPrevGen = actionGeneration.incrementAndGet()
         val hadActiveWork = activeJob?.isActive == true || activeTaskTitle.isNotBlank()
@@ -680,7 +665,7 @@ class LiveSessionController(
                     if (activeJob === coroutineContext[Job]) {
                         activeJob = null
                     }
-                    if (!speechActive.get() && !transcriptionInFlight.get() && overlayFadeJob?.isActive != true) {
+                    if (!speechActive.get() && !transcriptionInFlight.get()) {
                         returnToRestingOverlay(expectedExecGen = execGen)
                     }
                 }
@@ -701,13 +686,13 @@ class LiveSessionController(
             }
             if (!alwaysOn.isRunning()) {
                 val res = alwaysOn.start(
-                    onLevel = { level -> helper.overlayAudio(level.toFloat()) },
+                    onLevel = { level -> audioLevel.value = level.toFloat() },
                     onSpeechStart = { onAlwaysOnSpeechStart() },
                     onSpeechDiscarded = { onAlwaysOnSpeechDiscarded() },
                     onUtterance = { audio -> onAlwaysOnUtterance(audio) },
                 )
                 if (res.isFailure) {
-                    val msg = "Couldn't access your microphone. Check Windows microphone permissions."
+                    val msg = microphoneAccessError()
                     _state.update {
                         it.copy(
                             phase = LivePhase.Error,
@@ -715,7 +700,7 @@ class LiveSessionController(
                             statusText = msg,
                         )
                     }
-                    runCatching { helper.overlayUpdate("error", msg) }
+                    runCatching { updateOverlay("error", msg) }
                     return
                 }
                 lastAlwaysOnMicDevice = prefs.microphoneDevice
@@ -732,7 +717,7 @@ class LiveSessionController(
                         sessionUsage = budget.snapshot(),
                     )
                 }
-                runCatching { helper.overlayUpdate("waiting", "Talk or type") }
+                runCatching { updateOverlay("waiting", "Talk or type") }
             }
         } else {
             alwaysOn.stop()
@@ -751,7 +736,7 @@ class LiveSessionController(
                         sessionUsage = budget.snapshot(),
                     )
                 }
-                runCatching { helper.overlayClear() }
+                runCatching { clearOverlay() }
             }
         }
     }
@@ -772,6 +757,7 @@ class LiveSessionController(
         if (expectedExecGen != null && expectedExecGen != executionGeneration.get()) return
         if (speechActive.get() || transcriptionInFlight.get()) return
         if (conversation.active) {
+            overlay.value = null
             conversation.clearSettledTranscript()
             val conv = conversation.state.value
             _state.update {
@@ -800,7 +786,7 @@ class LiveSessionController(
                     sessionUsage = budget.snapshot(),
                 )
             }
-            runCatching { helper.overlayUpdate("waiting", "Talk or type") }
+            runCatching { updateOverlay("waiting", "Talk or type") }
         } else {
             _state.update {
                 it.copy(
@@ -810,7 +796,7 @@ class LiveSessionController(
                     sessionUsage = budget.snapshot(),
                 )
             }
-            runCatching { helper.overlayClear() }
+            runCatching { clearOverlay() }
         }
     }
 
@@ -869,7 +855,7 @@ class LiveSessionController(
                 } else if (prefsProvider().activationMode == LiveActivationMode.AlwaysOn && !alwaysOnPaused) {
                     setAlwaysOnPaused(true)
                 } else {
-                    scope.launch { runCatching { helper.overlayClear() } }
+                    scope.launch { runCatching { clearOverlay() } }
                 }
             }
             is HelperEvent.UserTakeover -> if (conversation.active && event.reason == "capture_blocked") {
@@ -913,6 +899,16 @@ class LiveSessionController(
             msg.contains("planning frame required")
     }
 
+    private fun microphoneAccessError() = liveText(
+        "Couldn't access your microphone. Check Windows microphone permissions.",
+        "Geen toegang tot de microfoon. Controleer de microfoonmachtigingen in Windows.",
+    )
+
+    private fun clearStandaloneReply() {
+        val session = conversation.state.value
+        if (!session.active && session.reply.isNotEmpty()) conversation.dismissReply(session.replyId)
+    }
+
     /**
      * `plan.md`: "Voice activity alone must never pause the task."
      * Raw VAD onset updates idle listening visuals ONLY and never freezes or cancels desktop work.
@@ -921,6 +917,7 @@ class LiveSessionController(
         if (conversation.active) return
         val prefs = prefsProvider()
         if (!prefs.enabled || prefs.activationMode != LiveActivationMode.AlwaysOn || alwaysOnPaused) return
+        clearStandaloneReply()
         speechActive.set(true)
         if (activeJob?.isActive == true) {
             return
@@ -928,7 +925,7 @@ class LiveSessionController(
         _state.update { it.copy(phase = LivePhase.Listening, statusText = "Listening") }
         scope.launch {
             if (speechActive.get() && activeJob?.isActive != true) {
-                runCatching { helper.overlayUpdate("listening", "Listening", monitor = lastCapturedMonitor) }
+                runCatching { updateOverlay("listening", "Listening", monitor = lastCapturedMonitor) }
             }
         }
     }
@@ -974,6 +971,7 @@ class LiveSessionController(
             return
         }
 
+        clearStandaloneReply()
         hotkeyStartedPttMic = false
 
         // Starting explicit push-to-talk immediately interrupts any running action or in-flight transcription.
@@ -1002,7 +1000,7 @@ class LiveSessionController(
 
         alwaysOn.setPttCaptureActive(true)
         val started = mic.start { level ->
-            helper.overlayAudio(level.toFloat())
+            audioLevel.value = level.toFloat()
         }
         if (started.isSuccess) {
             hotkeyStartedPttMic = true
@@ -1011,15 +1009,15 @@ class LiveSessionController(
             hotkeyOverlayJob?.cancel()
             hotkeyOverlayJob = scope.launch {
                 if (hkGen != hotkeyGeneration.get() || !hotkeyStartedPttMic) return@launch
-                runCatching { helper.overlayUpdate("listening", "Listening", monitor = lastCapturedMonitor) }
+                runCatching { updateOverlay("listening", "Listening", monitor = lastCapturedMonitor) }
             }
         } else {
             alwaysOn.setPttCaptureActive(false)
-            val msg = "Couldn't access your microphone. Check Windows microphone permissions."
+            val msg = microphoneAccessError()
             _state.update { it.copy(phase = LivePhase.Error, statusText = msg) }
             val snapExecGen = executionGeneration.get()
             scope.launch {
-                runCatching { helper.overlayUpdate("error", msg, monitor = lastCapturedMonitor) }
+                runCatching { updateOverlay("error", msg, monitor = lastCapturedMonitor) }
                 delay(1800)
                 returnToRestingOverlay(expectedExecGen = snapExecGen)
             }
@@ -1043,7 +1041,7 @@ class LiveSessionController(
         hotkeyDownAtMs = 0L
         if (!wasPttMic) return
 
-        helper.overlayAudio(0f)
+        audioLevel.value = 0f
         mic.cancel()
         alwaysOn.setPttCaptureActive(false)
         val snapExecGen = executionGeneration.get()
@@ -1092,7 +1090,7 @@ class LiveSessionController(
                 return
             }
             if (alwaysOnPaused && heldMs < 380L) {
-                helper.overlayAudio(0f)
+                audioLevel.value = 0f
                 mic.cancel()
                 alwaysOn.setPttCaptureActive(false)
                 hotkeyStartedPttMic = false
@@ -1101,7 +1099,7 @@ class LiveSessionController(
             }
         }
 
-        helper.overlayAudio(0f)
+        audioLevel.value = 0f
         alwaysOn.setPttCaptureActive(false)
         hotkeyStartedPttMic = false
         val audio = mic.stop()
@@ -1308,17 +1306,13 @@ class LiveSessionController(
         state: String,
         caption: String,
         subPill: String? = null,
-        bubbleText: String? = null,
-        bubbleTyping: Boolean? = null,
         monitor: Int? = null,
     ) {
         runCatching {
-            helper.overlayUpdate(
+            updateOverlay(
                 state = state,
                 caption = caption,
                 subPill = subPill,
-                bubbleText = bubbleText,
-                bubbleTyping = bubbleTyping,
                 monitor = monitor,
             )
         }
@@ -1329,12 +1323,10 @@ class LiveSessionController(
         state: String,
         caption: String,
         subPill: String? = null,
-        bubbleText: String? = null,
-        bubbleTyping: Boolean? = null,
         monitor: Int? = null,
     ) {
         if (!isExecutionCurrent(execGen)) return
-        safeOverlay(state, caption, subPill, bubbleText, bubbleTyping, monitor)
+        safeOverlay(state, caption, subPill, monitor)
     }
 
     private suspend fun safeStopActing() {
@@ -1371,12 +1363,11 @@ class LiveSessionController(
         decisionMs: Long,
         turnStarted: Long,
     ) {
+        conversation.reply(question, ConversationState.ReplyKind.Question)
         _state.update { it.copy(phase = LivePhase.Idle, statusText = question) }
         safeOverlay(
             state = "done",
             caption = taskTitle,
-            bubbleText = question,
-            bubbleTyping = false,
             monitor = monitor,
         )
         recordTelemetry(
@@ -1389,10 +1380,6 @@ class LiveSessionController(
                 commandsRun = 0,
             ),
         )
-        val linger = readDelayMsProvider(question)
-        if (linger > 0L && !conversation.active) {
-            delay(linger)
-        }
     }
 
     internal suspend fun runCommandPipeline(
@@ -1409,6 +1396,7 @@ class LiveSessionController(
         if (utterance.isBlank()) return
         checkExecutionCurrent(execGen)
 
+        clearStandaloneReply()
         var taskTitle = TaskDistiller.distill(utterance)
         activeTaskTitle = taskTitle
         _state.update { it.copy(lastTranscript = utterance, distilledTask = taskTitle) }
@@ -1735,7 +1723,7 @@ class LiveSessionController(
             val replyText = liveText("Back to ${focused.title.take(48)}", "Terug naar ${focused.title.take(48)}")
             memory.operator(replyText)
             if (conversation.active) {
-                conversation.reply(replyText)
+                conversation.reply(replyText, ConversationState.ReplyKind.Completed)
             }
             _state.update { it.copy(phase = LivePhase.Idle, statusText = replyText) }
         } finally {
@@ -1875,7 +1863,7 @@ class LiveSessionController(
                 val doneMsg = liveText("Already on screen.", "Staat al op het scherm.")
                 if (conversation.active) {
                     memory.operator(doneMsg)
-                    conversation.reply(doneMsg)
+                    conversation.reply(doneMsg, ConversationState.ReplyKind.Completed)
                 }
                 recordTelemetry(
                     SixClockSample(
@@ -1922,13 +1910,13 @@ class LiveSessionController(
                 }
                 helper.guardedLeaseStep(lease, myActionGen) {
                     checkExecutionCurrent(execGen)
-                    helper.overlayUpdate("acting", taskTitle, targetX = x, targetY = y, monitor = lastCapturedMonitor)
+                    updateOverlay("acting", taskTitle, targetX = x, targetY = y, monitor = lastCapturedMonitor)
                     helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen)
                 }
             } else {
                 runWithTurnLease(myActionGen, maxSteps = 2, allowHwndChange = false) {
                     checkExecutionCurrent(execGen)
-                    helper.overlayUpdate("acting", taskTitle, targetX = x, targetY = y, monitor = lastCapturedMonitor)
+                    updateOverlay("acting", taskTitle, targetX = x, targetY = y, monitor = lastCapturedMonitor)
                     helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen)
                 }
             }
@@ -1945,7 +1933,7 @@ class LiveSessionController(
         if (conversation.active) {
             memory.operator(caption)
             memory.add("Dudan", caption)
-            conversation.reply(caption)
+            conversation.reply(caption, ConversationState.ReplyKind.Completed)
         }
         _state.update { it.copy(phase = LivePhase.Idle, statusText = caption, sessionUsage = budget.snapshot()) }
         recordTelemetry(
@@ -2288,7 +2276,7 @@ class LiveSessionController(
                     val caption = liveText("Opened ${action.displayLabel}", "${action.displayLabel} geopend")
                     if (conversation.active) {
                         memory.operator(caption)
-                        conversation.reply(caption)
+                        conversation.reply(caption, ConversationState.ReplyKind.Completed)
                     }
                     _state.update { it.copy(phase = LivePhase.Idle, statusText = caption) }
                 } finally {
@@ -2353,7 +2341,7 @@ class LiveSessionController(
                     val caption = liveText("Opened ${action.displayLabel}", "${action.displayLabel} geopend")
                     if (conversation.active) {
                         memory.operator(caption)
-                        conversation.reply(caption)
+                        conversation.reply(caption, ConversationState.ReplyKind.Completed)
                     }
                     _state.update { it.copy(phase = LivePhase.Idle, statusText = caption) }
                 } finally {
@@ -2427,14 +2415,14 @@ class LiveSessionController(
                 }
                 is LiveCommand.SetSpeed -> {
                     onUpdateSpeed(cmd.speed)
-                    val caption = "Cursor speed ${cmd.speed.id}"
+                    val caption = liveText("Cursor speed", "Cursorsnelheid") + " · " + cmd.speed.id
                     _state.update { it.copy(phase = LivePhase.Idle, statusText = caption) }
                     safeOverlayIfCurrent(execGen, "done", caption)
                     count++
                 }
                 is LiveCommand.LearnMacro -> {
                     grammar.learnMacro(cmd.trigger, cmd.commandLine)
-                    val caption = "Saved shortcut: \"${cmd.trigger}\""
+                    val caption = liveText("Saved shortcut", "Snelkoppeling opgeslagen") + " · " + cmd.trigger
                     _state.update { it.copy(phase = LivePhase.Idle, statusText = caption) }
                     safeOverlayIfCurrent(execGen, "done", caption)
                     appendLog(caption)
@@ -2467,7 +2455,7 @@ class LiveSessionController(
                             }
                         }
                     } else {
-                        helper.overlayUpdate("acting", taskTitle)
+                        updateOverlay("acting", taskTitle)
                         helper.press(cmd.chord, gen = myActionGen)
                     }
                     count++
@@ -2535,7 +2523,9 @@ class LiveSessionController(
             }
             if (conversation.active && count > 0) {
                 memory.operator(taskTitle)
-                conversation.reply(taskTitle)
+                if (localCmds.any { it is LiveCommand.SetSpeed || it is LiveCommand.LearnMacro }) {
+                    conversation.reply(_state.value.statusText)
+                } else conversation.reply(taskTitle, ConversationState.ReplyKind.Completed)
             }
         } finally {
             if (execGen == executionGeneration.get()) {
@@ -2913,9 +2903,7 @@ class LiveSessionController(
             }
             is LiveCommand.TaskTitle -> {
                 run.taskTitle = TaskDistiller.distill(cmd.title)
-                activeTaskTitle = run.taskTitle
                 _state.update { it.copy(distilledTask = run.taskTitle, statusText = run.taskTitle) }
-                safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = frame.monitorIndex)
             }
             is LiveCommand.Done -> {
                 if (conversation.active && run.actedOnFrame) {
@@ -2925,7 +2913,6 @@ class LiveSessionController(
                     return
                 }
                 run.finished = true
-                if (conversation.active) run.lastMessageText = null
                 run.finalCaption = cmd.summary
                 run.discardRemainingInTurn = true
             }
@@ -3138,11 +3125,7 @@ class LiveSessionController(
         }
 
         run.sawAnyActionInTurn = true
-        when (cmd) {
-            is LiveCommand.TypeText -> if (!conversation.active) run.lastMessageText = cmd.text
-            is LiveCommand.Say -> run.lastMessageText = cmd.text
-            else -> Unit
-        }
+        if (cmd is LiveCommand.Say) run.lastMessageText = cmd.text
         try {
             val risky = run.decisionRisk == ActionRisk.Irreversible ||
                 (resolvedElementLabel != null && CommandDslParser.isRiskyLabel(resolvedElementLabel))
@@ -3280,66 +3263,22 @@ class LiveSessionController(
         else -> false
     }
 
-    private suspend fun finishTier3Overlay(run: PlannerRunState) {
+    private fun finishTier3Overlay(run: PlannerRunState) {
         if (!isExecutionCurrent(run.execGen)) return
-        val question = run.askedQuestion
-        val msgToRead = run.lastMessageText
+        val result = run.askedQuestion ?: run.lastMessageText ?: run.finalCaption
         if (conversation.active) {
-            val result = question ?: msgToRead ?: run.finalCaption
             memory.operator(result)
             memory.add("Dudan", result)
-            conversation.reply(result)
         }
-        val myExecGen = run.execGen
-        when {
-            question != null -> {
-                _state.update { it.copy(phase = LivePhase.Idle, statusText = question) }
-                safeOverlayIfCurrent(
-                    myExecGen,
-                    state = "done",
-                    caption = run.taskTitle,
-                    bubbleText = question,
-                    bubbleTyping = false,
-                    monitor = lastCapturedMonitor,
-                )
-            }
-            msgToRead != null -> {
-                _state.update { it.copy(phase = LivePhase.Idle, statusText = run.finalCaption) }
-            }
-            run.finalCaption.trim().length > 14 && !run.escalatedToAgent -> {
-                _state.update { it.copy(phase = LivePhase.Idle, statusText = run.finalCaption) }
-                safeOverlayIfCurrent(
-                    myExecGen,
-                    state = "done",
-                    caption = run.taskTitle,
-                    bubbleText = run.finalCaption,
-                    bubbleTyping = false,
-                    monitor = lastCapturedMonitor,
-                )
-            }
-            else -> {
-                _state.update { it.copy(phase = LivePhase.Idle, statusText = run.finalCaption) }
-                safeOverlayIfCurrent(myExecGen, state = "done", caption = run.finalCaption, monitor = lastCapturedMonitor)
-            }
+        val kind = when {
+            run.askedQuestion != null -> ConversationState.ReplyKind.Question
+            run.lastMessageText != null || run.escalatedToAgent || !run.finished || run.lastInput == null ->
+                ConversationState.ReplyKind.Message
+            else -> ConversationState.ReplyKind.Completed
         }
-
-        // Non-blocking short fade back to resting/listening overlay so activeJob completes immediately
-        // and NEVER blocks the next voice command for 2-6.5s!
-        val fadeMs = when {
-            question != null -> minOf(readDelayMsProvider(question), 2_200L)
-            msgToRead != null -> minOf(readDelayMsProvider(msgToRead), 1_200L)
-            run.finalCaption.trim().length > 14 && !run.escalatedToAgent -> minOf(readDelayMsProvider(run.finalCaption), 1_500L)
-            else -> 650L
-        }.coerceAtLeast(0L)
-        if (fadeMs > 0L) {
-            overlayFadeJob?.cancel()
-            overlayFadeJob = scope.launch {
-                delay(fadeMs)
-                if (myExecGen == executionGeneration.get() && activeJob?.isActive != true) {
-                    returnToRestingOverlay(expectedExecGen = myExecGen)
-                }
-            }
-        }
+        // The bar owns reading time, including push-to-talk replies, independently of the input job.
+        conversation.reply(result, kind)
+        _state.update { it.copy(phase = LivePhase.Idle, statusText = result) }
     }
 
     private fun buildApprovalFingerprint(frame: HelperFrame, uiElements: List<HelperUiElement>): String {
@@ -3377,8 +3316,9 @@ class LiveSessionController(
             is LiveCommand.ClickElement -> resolvedElementPoint?.let { (sx, sy) -> frame.toImagePoint(sx, sy) }
             else -> null
         }
-        val detail = listOf(cmd.approvalLabel(), frame.activeWindow, run.effectiveGoal).joinToString("\n")
         val fingerprint = buildApprovalFingerprint(frame, run.currentUiElements)
+        val detail = listOf(cmd.approvalLabel(), fingerprint.ifBlank { frame.activeWindow }, run.effectiveGoal)
+            .filter { it.isNotBlank() }.distinct().joinToString("\n")
         helper.setActing(false, gen = run.actionGen)
         checkExecutionCurrent(run.execGen)
         _state.update { it.copy(phase = LivePhase.Confirming) }
@@ -3440,10 +3380,10 @@ class LiveSessionController(
 
         if (needsConfirm) {
             val label = when (cmd) {
-                is LiveCommand.Click -> cmd.label.ifBlank { "Click (${cmd.x}, ${cmd.y})" }
-                is LiveCommand.ClickElement -> cmd.label.ifBlank { "Click #${cmd.elementId}" }
-                is LiveCommand.Press -> cmd.label.ifBlank { "Press ${cmd.chord}" }
-                else -> "Action"
+                is LiveCommand.Click -> cmd.label.ifBlank { cmd.approvalLabel() }
+                is LiveCommand.ClickElement -> cmd.label.ifBlank { cmd.approvalLabel() }
+                is LiveCommand.Press -> cmd.label.ifBlank { cmd.approvalLabel() }
+                else -> liveText("Action", "Actie")
             }
             val target = when (cmd) {
                 is LiveCommand.Click -> mapPoint(cmd.x, cmd.y)
@@ -3491,40 +3431,40 @@ class LiveSessionController(
         when (cmd) {
             is LiveCommand.Click -> {
                 val (sx, sy) = mapPoint(cmd.x, cmd.y)
-                helper.overlayUpdate("acting", taskTitle, targetX = sx, targetY = sy, monitor = frame?.monitorIndex)
+                updateOverlay("acting", taskTitle, targetX = sx, targetY = sy, monitor = frame?.monitorIndex)
                 helper.click(sx, sy, cmd.button, cmd.count, speed, gen = effectiveGen)
             }
             is LiveCommand.ClickElement -> {
                 val (sx, sy) = resolvedElementPoint ?: return
-                helper.overlayUpdate("acting", taskTitle, targetX = sx, targetY = sy, monitor = frame?.monitorIndex)
+                updateOverlay("acting", taskTitle, targetX = sx, targetY = sy, monitor = frame?.monitorIndex)
                 helper.click(sx, sy, cmd.button, cmd.count, speed, gen = effectiveGen)
             }
             is LiveCommand.Move -> {
                 val (sx, sy) = mapPoint(cmd.x, cmd.y)
-                helper.overlayUpdate("acting", taskTitle, targetX = sx, targetY = sy, monitor = frame?.monitorIndex)
+                updateOverlay("acting", taskTitle, targetX = sx, targetY = sy, monitor = frame?.monitorIndex)
                 helper.move(sx, sy, speed, gen = effectiveGen)
             }
             is LiveCommand.Drag -> {
                 val (x1, y1) = mapPoint(cmd.x1, cmd.y1)
                 val (x2, y2) = mapPoint(cmd.x2, cmd.y2)
-                helper.overlayUpdate("acting", taskTitle, targetX = x2, targetY = y2, fromX = x1, fromY = y1, monitor = frame?.monitorIndex)
+                updateOverlay("acting", taskTitle, targetX = x2, targetY = y2, monitor = frame?.monitorIndex)
                 helper.drag(x1, y1, x2, y2, cmd.button, speed, gen = effectiveGen)
             }
             is LiveCommand.Scroll -> {
                 val pt = if (cmd.x != null && cmd.y != null) mapPoint(cmd.x, cmd.y) else null
-                helper.overlayUpdate("acting", taskTitle, targetX = pt?.first, targetY = pt?.second, monitor = frame?.monitorIndex)
+                updateOverlay("acting", taskTitle, targetX = pt?.first, targetY = pt?.second, monitor = frame?.monitorIndex)
                 helper.scroll(cmd.dx, cmd.dy, pt?.first, pt?.second, gen = effectiveGen)
             }
             is LiveCommand.TypeText -> {
-                helper.overlayUpdate("acting", "Working", monitor = frame?.monitorIndex)
+                updateOverlay("acting", "Working", monitor = frame?.monitorIndex)
                 helper.typeText(cmd.text, gen = effectiveGen)
             }
             is LiveCommand.Press -> {
-                helper.overlayUpdate("acting", taskTitle, monitor = frame?.monitorIndex)
+                updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
                 helper.press(cmd.chord, gen = effectiveGen)
             }
             is LiveCommand.FocusWindow -> {
-                helper.overlayUpdate("acting", taskTitle, monitor = frame?.monitorIndex)
+                updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
                 val focused = helper.focusWindow(cmd.query, gen = effectiveGen)
                 memory.recordLocation(focused.title, focused.process, focused.hwnd)
             }
@@ -3544,7 +3484,7 @@ class LiveSessionController(
                     targetWindowMonitor = targetWindow?.monitorIndex,
                     fallbackMonitor = frame?.monitorIndex,
                 )
-                helper.overlayUpdate("acting", taskTitle, monitor = preferredMonitor ?: frame?.monitorIndex)
+                updateOverlay("acting", taskTitle, monitor = preferredMonitor ?: frame?.monitorIndex)
                 val arranged = helper.arrangeWindow(
                     layout = mappedLayout,
                     hwnd = targetWindow?.hwnd,
@@ -3560,7 +3500,7 @@ class LiveSessionController(
                 }
             }
             is LiveCommand.LaunchApp -> {
-                helper.overlayUpdate("acting", taskTitle, monitor = frame?.monitorIndex)
+                updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
                 helper.launchApp(normalizeLaunchTarget(cmd.target), gen = effectiveGen)
             }
             is LiveCommand.Annotate -> {
@@ -3601,7 +3541,7 @@ class LiveSessionController(
             is LiveCommand.Highlight -> {
                 val (sx, sy) = mapPoint(cmd.x, cmd.y)
                 val (ex, ey) = mapPoint(cmd.x + cmd.width, cmd.y + cmd.height)
-                helper.overlayUpdate(
+                updateOverlay(
                     "acting",
                     taskTitle,
                     highlight = intArrayOf(sx, sy, (ex - sx).coerceAtLeast(12), (ey - sy).coerceAtLeast(12)),
@@ -3609,19 +3549,13 @@ class LiveSessionController(
                 )
                 delay(400)
             }
-            is LiveCommand.Say -> {
-                helper.overlayUpdate("acting", "Working", bubbleText = cmd.text, bubbleTyping = false, monitor = frame?.monitorIndex)
-                if (!conversation.active) {
-                    delay(minOf(readDelayMsProvider(cmd.text), 1_500L))
-                }
-            }
             else -> Unit
         }
     }
 
     /**
      * Non-blocking 3-second countdown pill before risky actions (Send, Delete, Pay).
-     * Esc twice, clicking Stop, voice barge-in, or any physical mouse/keyboard input stops immediately.
+     * Esc twice or physical mouse/keyboard input stops the countdown.
      */
     private suspend fun runConfirmationCountdown(
         label: String,
@@ -3634,10 +3568,10 @@ class LiveSessionController(
         val tick = 100L
         while (remaining > 0L) {
             checkExecutionCurrent(execGen)
-            val secs = String.format(java.util.Locale.US, "%.1fs", remaining / 1000.0)
+            val secs = String.format("%.1f s", remaining / 1000.0)
             val caption = "$label in $secs"
             _state.update { it.copy(phase = LivePhase.Confirming, statusText = caption) }
-            helper.overlayUpdate(
+            updateOverlay(
                 state = "confirm",
                 caption = caption,
                 targetX = target?.first,
@@ -3732,18 +3666,5 @@ class LiveSessionController(
         private val DIRECT_UI_EXCLUSIONS = Regex(
             """(?i)\b(?:type|typ|write|schrijf|drag|draw|teken|sleep|highlight|circle|cirkel|markeer|annotate|tile|naast elkaar|what|wat|why|waarom|show me differences|monitor|screen|scherm|left|right|links|rechts)\b""",
         )
-
-        /**
-         * Calculates a comfortable on-screen reading-time delay (~185 WPM plus reaction buffer,
-         * clamped between 2.0 s and 6.5 s) so messages written on screen remain legible after typing finishes.
-         */
-        internal fun computeReadDelayMs(text: String): Long {
-            val clean = text.trim()
-            if (clean.isEmpty()) return 1_200L
-            val words = clean.split(Regex("\\s+")).count { it.isNotBlank() }
-            val byWords = 1_200L + words * 320L
-            val byChars = 1_200L + clean.length * 52L
-            return maxOf(byWords, byChars).coerceIn(2_000L, 6_500L)
-        }
     }
 }

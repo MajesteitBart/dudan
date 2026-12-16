@@ -278,7 +278,6 @@ class LiveAudioDevicesTest {
                     }
                 }
             },
-            readDelayMsProvider = { 0L },
         )
         try {
             controller.startConversation(allowApiPlanning = true, shareImmediately = true)

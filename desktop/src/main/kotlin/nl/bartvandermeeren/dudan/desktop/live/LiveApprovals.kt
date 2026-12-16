@@ -19,6 +19,8 @@ data class LiveApproval(
     val target: Pair<Int, Int>? = null,
     val code: Int = java.security.SecureRandom().nextInt(9000) + 1000,
     val recipientOrContent: String = "",
+    val timeoutMs: Long = 60_000,
+    val startedNanos: Long = System.nanoTime(),
 ) {
     /**
      * Verifies that this approval still applies to [currentFrame] and [currentRecipientOrContent].
@@ -60,7 +62,7 @@ internal class LiveApprovals {
         val previous = synchronized(this) {
             val old = answer
             answer = result
-            state.value = LiveApproval(++nextId, detail, frame, target, recipientOrContent = recipientOrContent)
+            state.value = LiveApproval(++nextId, detail, frame, target, recipientOrContent = recipientOrContent, timeoutMs = timeout)
             old
         }
         previous?.complete(false)

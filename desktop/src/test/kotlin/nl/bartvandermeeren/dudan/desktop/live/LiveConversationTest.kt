@@ -410,7 +410,6 @@ class LiveConversationTest {
                     override fun close() {}
                 }
             },
-            readDelayMsProvider = { 0L },
         )
         try {
             // startConversation calls cancelActive("changed_plan"); first early-clause action MUST clear cancelledReason!
@@ -720,7 +719,6 @@ class LiveConversationTest {
             planner = StreamingPlanner(http),
             transcriber = SpeechTranscriber(http),
             prefsProvider = { prefs },
-            readDelayMsProvider = { 0L },
         )
         try {
             // "Zet de browser links" -> focuses Zen (hwnd 20) and arranges it left on primary monitor (0)!
@@ -1027,7 +1025,6 @@ class LiveConversationTest {
             planner = StreamingPlanner(http),
             transcriber = SpeechTranscriber(http),
             prefsProvider = { prefs },
-            readDelayMsProvider = { 0L },
         )
         try {
             // 1. "Set the browser links" -> tiles Zen on Monitor 0 left.
@@ -1292,7 +1289,6 @@ class LiveConversationTest {
                     override fun close() {}
                 }
             },
-            readDelayMsProvider = { 0L },
         )
         try {
             controller.startConversation(allowApiPlanning = true, shareImmediately = true)
@@ -1403,7 +1399,6 @@ class LiveConversationTest {
             planner = StreamingPlanner(http),
             transcriber = SpeechTranscriber(http),
             prefsProvider = { prefs },
-            readDelayMsProvider = { 0L },
         )
         try {
             // 1. Open de browser (Zen on Monitor 0) -> Open Kladblok (Notepad on Monitor 1, sets lastCapturedMonitor = 1!).
@@ -1578,7 +1573,6 @@ class LiveConversationTest {
             planner = StreamingPlanner(http, preferWebSocket = false),
             transcriber = SpeechTranscriber(http),
             prefsProvider = { LivePrefs(enabled = true, openAiApiKey = "fake", confirmIrreversible = false) },
-            readDelayMsProvider = { 0L },
         )
         try {
             controller.runCommandPipeline("Add a bar chart", sttMs = 0L)

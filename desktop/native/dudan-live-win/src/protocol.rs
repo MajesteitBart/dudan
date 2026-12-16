@@ -217,43 +217,14 @@ pub enum Command {
         target: String,
     },
     OverlayUpdate {
-        state: String,
-        #[serde(default)]
-        caption: Option<String>,
         #[serde(default)]
         target_x: Option<i32>,
         #[serde(default)]
         target_y: Option<i32>,
         #[serde(default)]
-        from_x: Option<i32>,
-        #[serde(default)]
-        from_y: Option<i32>,
-        #[serde(default)]
         highlight: Option<RectDto>,
         #[serde(default)]
-        countdown_ms: Option<u64>,
-        #[serde(default)]
-        countdown_total_ms: Option<u64>,
-        #[serde(default)]
-        monitor: Option<usize>,
-        #[serde(default)]
-        sub_pill: Option<String>,
-        #[serde(default)]
-        bubble_text: Option<String>,
-        #[serde(default)]
-        bubble_typing: Option<bool>,
-        #[serde(default)]
         annotations: Option<Vec<AnnotationDto>>,
-        #[serde(default)]
-        toast_title: Option<String>,
-        #[serde(default)]
-        toast_body: Option<String>,
-        #[serde(default)]
-        toast_badge: Option<String>,
-        #[serde(default)]
-        active_rules: Option<Vec<String>>,
-        #[serde(default)]
-        mic_paused: Option<bool>,
     },
     OverlayAnnotations {
         #[serde(default)]
