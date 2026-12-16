@@ -69,7 +69,7 @@ sealed interface SpeechEvent {
 }
 
 /** Ensures TCP_NODELAY so small WebSocket frames (`commit`, 20 ms `append`) never hit Nagle / Delayed-ACK stalls. */
-private object NoDelaySocketFactory : SocketFactory() {
+internal object NoDelaySocketFactory : SocketFactory() {
     private val delegate = getDefault()
 
     private fun Socket.configure(): Socket = apply { tcpNoDelay = true }
@@ -218,8 +218,27 @@ class OpenAiRealtimeSpeech internal constructor(
 
     private fun send(payload: String) {
         val ws = checkNotNull(socket)
-        // Outgoing JSON is compact UTF-8/ASCII. Abort instead of delivering a backlog of old commands.
-        check(ws.queueSize() + payload.length <= 64 * 1024 && ws.send(payload))
+        // Abort instead of delivering a backlog of old commands.
+        check(ws.queueSize() + utf8ByteLength(payload) <= 64 * 1024 && ws.send(payload))
+    }
+
+    private fun utf8ByteLength(text: String): Long {
+        var bytes = 0L
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            when {
+                ch.code < 0x80 -> bytes += 1
+                ch.code < 0x800 -> bytes += 2
+                Character.isHighSurrogate(ch) && i + 1 < text.length && Character.isLowSurrogate(text[i + 1]) -> {
+                    bytes += 4
+                    i++
+                }
+                else -> bytes += 3
+            }
+            i++
+        }
+        return bytes
     }
 
     private fun buildSessionUpdate(includeOptional: Boolean): String = buildJsonObject {

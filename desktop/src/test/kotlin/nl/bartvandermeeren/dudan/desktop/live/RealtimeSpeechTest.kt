@@ -430,6 +430,64 @@ class RealtimeSpeechTest {
         assertEquals("Open GitHub", BilingualClauseAnalyzer.analyze("Open GitHub", isSettling = true).stableText)
     }
 
+    @Test fun phrasalVerbsInEnglishAndDutchSettleAndCommitFastWhilePrepositionsHold() {
+        // Complete EN/NL phrasal commands settle and use CompletePhrase (280 ms), not Hesitation (560 ms).
+        for (phrase in listOf("Zoom in", "Zoom uit", "Log uit", "Zet aan", "Ga door", "Hold on")) {
+            val analysis = BilingualClauseAnalyzer.analyze(phrase, isSettling = true)
+            assertEquals("Expected CompletePhrase for '$phrase'", EndpointHint.CompletePhrase, analysis.endpointHint)
+            assertEquals("Expected stableClause for '$phrase'", phrase, analysis.stableClause)
+        }
+        // Terminal punctuation always allows phrasal/particle clauses immediately.
+        assertEquals(
+            "Actually, hold on.",
+            BilingualClauseAnalyzer.analyze("Actually, hold on. That comment looks interesting", isSettling = false).stableClause,
+        )
+        assertEquals(
+            "Zoom in.",
+            BilingualClauseAnalyzer.analyze("Zoom in.", isSettling = false).stableClause,
+        )
+        // Genuine preposition-dangling fragments still hold for the object!
+        for (dangling in listOf("Click on", "Klik op", "Open de", "Ga naar", "Send to")) {
+            val analysis = BilingualClauseAnalyzer.analyze(dangling, isSettling = true)
+            assertEquals("Expected Hesitation for '$dangling'", EndpointHint.Hesitation, analysis.endpointHint)
+            assertEquals("", analysis.stableClause)
+        }
+    }
+
+    @Test fun discardPendingWhenPreAckFinalAlreadyArrivedPreservesAckChain() = Session().use { s ->
+        s.ready()
+        // Turn 1 committed & acked.
+        s.feed(speech, 8)
+        s.feed(silence, 18)
+        s.receive(ack("a"))
+        // Turn 2 committed, and its `completed` arrives BEFORE `ack("b")`.
+        s.feed(speech, 8)
+        s.feed(silence, 18)
+        s.receive(final("b", "stale b"))
+        // Turn 3 starts speaking, then user cancels!
+        s.feed(speech, 5)
+        s.receive(delta("c", "interrupted"))
+        s.client.discardPending()
+
+        // Delayed ack("b") MUST still advance `previous` to "b" so turn 4's ack("d", previous="b") succeeds!
+        s.receive(ack("b", "\"a\""))
+        s.feed(speech, 8)
+        s.feed(silence, 18)
+        s.receive(ack("d", "\"b\""))
+        s.receive(final("d", "Recovered correction"))
+
+        val finals = s.events.filterIsInstance<SpeechEvent.Final>()
+        assertEquals(listOf("Recovered correction"), finals.map { it.text })
+        assertEquals(listOf("d"), finals.map { it.itemId })
+        assertFalse(s.cancelled)
+    }
+
+    @Test fun noDelaySocketFactoryEnablesTcpNoDelay() {
+        NoDelaySocketFactory.createSocket().use { socket ->
+            assertTrue("Expected TCP_NODELAY enabled", socket.tcpNoDelay)
+        }
+    }
+
     @Test fun commitNowAndUpdateContextWorkCleanlyMidSession() = Session().use { s ->
         s.ready()
         // No-op when idle

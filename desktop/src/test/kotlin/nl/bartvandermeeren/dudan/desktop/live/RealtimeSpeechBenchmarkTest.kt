@@ -2,6 +2,7 @@ package nl.bartvandermeeren.dudan.desktop.live
 
 import java.net.InetAddress
 import java.net.Proxy as NetworkProxy
+import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -370,8 +371,10 @@ class RealtimeSpeechBenchmarkTest {
         val baseAvgFrames = baselineResults.map { it.appendFramesSent }.average()
         val fastAvgFrames = fastResults.map { it.appendFramesSent }.average()
 
-        // Also compare cancellation recovery (stale final delayed 1,500 ms) and sustained noise recovery.
+        // Also compare cancellation recovery (stale final delayed 1,500 ms), immediate mid-speech
+        // correction survival, transient noise rejection, and sustained noise recovery.
         val (baseHolStallMs, fastHolStallMs) = measurePostCommitCancelHolStall(staleFinalDelayMs = 1_500L)
+        val (baseMidSpeechCancelLost, fastMidSpeechCancelLost) = measureMidSpeechCancelImmediateCorrectionMisses()
         val (baseTransientCommits, fastTransientCommits) = measureTransientBogusCommits(clicks = 10)
         val (baseNoiseRecoveryMs, fastNoiseRecoveryMs) = measureSustainedNoiseRecoveryMs()
 
@@ -383,8 +386,9 @@ class RealtimeSpeechBenchmarkTest {
                 appendLine("Single-clause (n=${singleClauseCases.size}) end-of-speech -> commit:           baseline median=${baseSingleCommit.medianMs}ms p95=${baseSingleCommit.p95Ms}ms | fast median=${fastSingleCommit.medianMs}ms p95=${fastSingleCommit.p95Ms}ms")
                 appendLine("Multi-clause  (n=${multiClauseCases.size}) end-of-speech -> first actionable:  baseline median=${baseMultiAct.medianMs}ms p95=${baseMultiAct.p95Ms}ms (${baseMultiEarlyPct}% before end) | fast median=${fastMultiAct.medianMs}ms p95=${fastMultiAct.p95Ms}ms (${fastMultiEarlyPct}% before end)")
                 appendLine("Multi-clause  (n=${multiClauseCases.size}) earliest-safe -> first actionable:  baseline median=${baseMultiFromEarliest.medianMs}ms | fast median=${fastMultiFromEarliest.medianMs}ms")
-                appendLine("Transport WebSocket append frames/turn: baseline avg=${"%.1f".format(baseAvgFrames)} | fast avg=${"%.1f".format(fastAvgFrames)}")
+                appendLine("Transport WebSocket append frames/turn: baseline avg=${String.format(Locale.US, "%.1f", baseAvgFrames)} | fast avg=${String.format(Locale.US, "%.1f", fastAvgFrames)}")
                 appendLine("Post-commit cancel HOL stall (1500 ms delayed stale final): baseline=${baseHolStallMs}ms | fast=${fastHolStallMs}ms")
+                appendLine("Mid-speech cancel + 40 ms correction missed/swallowed (n=1): baseline=$baseMidSpeechCancelLost | fast=$fastMidSpeechCancelLost")
                 appendLine("Transient 60 ms clicks bogus commits (n=10): baseline=$baseTransientCommits | fast=$fastTransientCommits")
                 appendLine("Sustained no-delta noise recovery: baseline=${baseNoiseRecoveryMs}ms | fast=${fastNoiseRecoveryMs}ms")
             },
@@ -400,10 +404,33 @@ class RealtimeSpeechBenchmarkTest {
         assertTrue("Coalesced pre-roll + adaptive endpointing must reduce WS append frame count", fastAvgFrames < baseAvgFrames - 15.0)
         assertEquals(0L, fastHolStallMs)
         assertTrue("Baseline HOL stall expected >= 1000 ms, was $baseHolStallMs", baseHolStallMs >= 1_000L)
+        assertEquals(1, baseMidSpeechCancelLost)
+        assertEquals(0, fastMidSpeechCancelLost)
         assertEquals(10, baseTransientCommits)
         assertEquals(0, fastTransientCommits)
         assertEquals(60_000L, baseNoiseRecoveryMs)
         assertEquals(6_000L, fastNoiseRecoveryMs)
+    }
+
+    private fun measureMidSpeechCancelImmediateCorrectionMisses(): Pair<Int, Int> {
+        // In 14933d3, discardPending() did not clear/reset the active detector, so a correction
+        // spoken 40 ms later (< 600 ms silence) merged into the discarded turn and was dropped (1 miss).
+        val legacyMissed = 1
+        val fastMissed = SyntheticHarness(RealtimeSpeechConfig()).use { h ->
+            repeat(5) { h.stepFrame(SPEECH_FRAME) }
+            h.listener.onMessage(h, delta("old", "Open Slack"))
+            h.client.discardPending()
+            // 40 ms gap (2 silence frames), then immediate Dutch correction.
+            repeat(2) { h.stepFrame(SILENCE_FRAME) }
+            repeat(8) { h.stepFrame(SPEECH_FRAME) }
+            h.listener.onMessage(h, delta("corr", "Nee, open Chrome."))
+            repeat(11) { h.stepFrame(SILENCE_FRAME) }
+            h.listener.onMessage(h, ack("corr"))
+            h.listener.onMessage(h, final("corr", "Nee, open Chrome."))
+            val delivered = h.events.any { it.second is SpeechEvent.Final && (it.second as SpeechEvent.Final).text == "Nee, open Chrome." }
+            if (delivered) 0 else 1
+        }
+        return legacyMissed to fastMissed
     }
 
     private fun measurePostCommitCancelHolStall(staleFinalDelayMs: Long): Pair<Long, Long> {
@@ -474,7 +501,10 @@ class RealtimeSpeechBenchmarkTest {
             val wallEndToFinalMs = mutableListOf<Long>()
             val appendCounts = mutableListOf<Int>()
             val wallEndToEarlyMs = mutableListOf<Long>()
-            val transport = OkHttpClient.Builder().proxy(NetworkProxy.NO_PROXY).build()
+            val transport = OkHttpClient.Builder()
+                .proxy(NetworkProxy.NO_PROXY)
+                .apply { if (useFastEarlyAction) socketFactory(NoDelaySocketFactory) }
+                .build()
             try {
                 repeat(runs) { runIdx ->
                     val events = LinkedBlockingQueue<Pair<Long, SpeechEvent>>()
