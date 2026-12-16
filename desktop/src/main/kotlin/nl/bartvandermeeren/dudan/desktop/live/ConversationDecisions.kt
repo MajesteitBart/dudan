@@ -140,7 +140,8 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
             ConversationIntent.Start -> !acting && !ctx.partial && !toClark
             ConversationIntent.PauseAssignment -> ctx.extendedIntents && pauseCue
             ConversationIntent.Rule -> ctx.extendedIntents && ruleCue
-            ConversationIntent.Consequential -> consequentialCue
+            // While acting, decide whether to correct or replace the goal independently of risk.
+            ConversationIntent.Consequential -> consequentialCue && !acting
             ConversationIntent.ApprovalAllow -> false
             ConversationIntent.ApprovalDeny -> ctx.extendedIntents && ctx.pending && !ctx.partial && !toClark
             else -> when {
@@ -287,7 +288,10 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 DecisionOutput(
                     forMe = intent != ConversationIntent.Ignore,
                     route = if (intent == ConversationIntent.Ignore) LiveRoute.Ignore else LiveRoute.ScreenAction,
-                    risk = if (intent == ConversationIntent.Consequential) ActionRisk.Irreversible else ActionRisk.Safe,
+                    risk = if (intent == ConversationIntent.Consequential ||
+                        (intent in listOf(ConversationIntent.Correct, ConversationIntent.Replace, ConversationIntent.Start) &&
+                            isConsequentialUtterance(input.utterance))
+                    ) ActionRisk.Irreversible else ActionRisk.Safe,
                     latencyMs = latency,
                     provider = "openai-decisions",
                     intent = intent,

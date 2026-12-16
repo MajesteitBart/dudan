@@ -10,11 +10,29 @@ object CommandDslParser {
     /** A literal line break inside a payload is text, even when the next line resembles a command. */
     internal fun awaitingClosingQuote(line: String): Boolean {
         val opening = quotedPayload.find(line) ?: return false
-        val end = line.lastIndex
-        if (end <= opening.range.last || line[end] != opening.value.last()) return true
-        var i = end - 1
-        while (line[i] == '\\') i--
-        return (end - 1 - i) % 2 != 0
+        val start = opening.range.last
+        val quote = line[start]
+        // Dutch elisions like 's middags are unquoted text. Keep legacy single-quoted payloads.
+        if (quote == '\'' && line.getOrNull(start + 2)?.isWhitespace() == true &&
+            line[start + 1].lowercaseChar() in "stn") return false
+        var open = true
+        var lastQuote = start
+        var i = start + 1
+        while (i < line.length) {
+            when (line[i]) {
+                '\\' -> i++ // skip the escaped character, including a literal backslash
+                quote -> {
+                    if (quote == '"' || i == line.lastIndex) {
+                        open = !open
+                        lastQuote = i
+                    }
+                }
+            }
+            i++
+        }
+        // A malformed suffix must never absorb the next command into a note.
+        check(open || lastQuote == line.lastIndex) { "Unexpected text after quoted payload" }
+        return open
     }
 
     private val RISKY_KEYWORDS_REGEX = Regex(

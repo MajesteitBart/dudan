@@ -1212,7 +1212,6 @@ class DudanLiveTest {
                 maxSessionAgeMs = 10 * 60_000L,
                 idleDisconnectMs = 180_000L,
                 softWarningUsd = 0.05,
-                hardCapUsd = 0.15,
             ),
             clockMs = { nowMs },
         )
@@ -1989,9 +1988,7 @@ class DudanLiveTest {
                 plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
                 decisionProvider = DecisionProvider.LocalOnly,
             )
-            val budget = LiveTokenBudget(
-                config = LiveSessionBudgetConfig(softWarningUsd = 0.05, hardCapUsd = 0.20),
-            )
+            val budget = LiveTokenBudget()
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
@@ -2038,10 +2035,13 @@ class DudanLiveTest {
             controller.setAlwaysOnPaused(false)
             waitUntil { alwaysOn.isRunning() && !controller.state.value.alwaysOnPaused }
 
-            // Budget hard cap auto-pauses always-on cleanly on next utterance.
-            budget.recordSttAudio(10_000_000L) // pushes estimated cost above $0.20 hardCapUsd
+            // Usage remains visible without muting the next utterance.
+            budget.recordSttAudio(40_000_000L)
+            val previousCalls = sttCall.get()
             activePcmSource.get().pushSpeechUtterance(loudFrames = 6, silenceFrames = 5)
-            waitUntil { controller.state.value.alwaysOnPaused && !alwaysOn.isRunning() }
+            waitUntil { sttCall.get() > previousCalls }
+            assertTrue(controller.state.value.sessionUsage.estimatedCostUsd > 1.50)
+            assertTrue(alwaysOn.isRunning() && !controller.state.value.alwaysOnPaused)
         } finally {
             alwaysOn.stop()
             scope.cancel()

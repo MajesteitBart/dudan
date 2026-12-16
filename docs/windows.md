@@ -51,7 +51,9 @@ When **Allow screen control** is on, changed frames stay in local memory for up 
 
 Try “Open Mail and find the proposal.” If a single matching Mail window is already open, Dudan can switch to it while you finish speaking. While working, Live waits for the full utterance and uses the current goal to decide whether to keep going, stop, revise the task or switch tasks. Speak naturally in English or Dutch. You can say “Nee, het andere voorstel” without a wake word. Live interprets meaning and can mistake another speaker's instructions for yours. For immediate takeover, move the mouse or press a key.
 
-For tasks like summarizing a page in a new note, Live can send the task's original screenshot alongside the current screen to the planner. It keeps that source and working notes in memory across corrections and clears them on a new goal, voice cancellation, or ending screen sharing. Long passages can take more than ten seconds to type. If typing is interrupted, check the last line before asking it to continue.
+For tasks like summarizing a page in a new note, Live can send a source screenshot alongside the current screen to the planner. Live keeps working notes as it scrolls. It retains the source and notes across corrections and clears them on a new goal, voice cancellation, or ending screen sharing. If you ask for an Obsidian note and the window is missing, Live can open Obsidian and continue. If typing is interrupted, check the last line before asking it to continue.
+
+**Live has no automatic spending limit.** One request can take several planner calls, including a final check of the result. Live settings show the session's planner calls, screenshots sent and estimated cost. The estimate uses local rates and can differ from your provider's bill. Stop Live when you're finished.
 
 Address [Clark assignments](windows-live-handoff.md) to Clark directly. “Hey Clark, investigate failed build 42. Meanwhile open the second pull request” sends only the first part to Booper and runs the desktop step locally. Live does not forward your screen to Clark.
 

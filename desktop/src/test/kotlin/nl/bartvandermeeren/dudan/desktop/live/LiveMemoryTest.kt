@@ -425,6 +425,13 @@ class LiveMemoryTest {
         }
     }
 
+    @Test fun quotedPayloadsRespectEscapesAndNeverConsumeFollowingCommandsAfterASuffix() {
+        assertTrue(CommandDslParser.awaitingClosingQuote("type \"The sign said \\\"hello\\\""))
+        assertFalse(CommandDslParser.awaitingClosingQuote("type \"The sign said \\\"hello\\\"\""))
+        assertFalse(CommandDslParser.awaitingClosingQuote("type 's middags"))
+        assertTrue(runCatching { CommandDslParser.awaitingClosingQuote("type \"Hello\" # trailing text") }.isFailure)
+    }
+
     @Test fun dslParserParsesNewUiAnnotationTileAndLaunchCommandsAndGuardsKeywords() {
         assertEquals(
             LiveCommand.ClickElement(4, "left", 1, "Address bar", risky = false),

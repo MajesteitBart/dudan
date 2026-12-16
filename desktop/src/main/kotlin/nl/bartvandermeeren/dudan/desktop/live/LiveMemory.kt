@@ -19,6 +19,13 @@ internal class LiveMemory {
         @Volatile var source: HelperFrame? = null
         @Volatile var notes: String = ""
 
+        fun remember(update: String) {
+            val next = update.trim()
+            if (next.isEmpty() || notes == next || notes.endsWith("\n$next")) return
+            notes = if (next.startsWith(notes)) next.takeLast(8_000)
+            else "$notes\n$next".takeLast(8_000)
+        }
+
         fun sourceFor(frame: HelperFrame): String? = source?.takeIf {
             frame.jpegB64.isNotBlank() && it.jpegB64 != frame.jpegB64 &&
                 (it.foregroundHwnd != frame.foregroundHwnd || it.monitorIndex != frame.monitorIndex ||

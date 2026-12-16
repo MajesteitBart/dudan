@@ -609,7 +609,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
                         }
                     }
                     Text(
-                        stringResource(Res.string.desktop_live_budget_detail),
+                        stringResource(Res.string.desktop_live_budget_detail, liveState.sessionUsage.turns, liveState.sessionUsage.imageFrames),
                         style = MaterialTheme.typography.bodySmall,
                         color = Palette.TextTertiary,
                     )

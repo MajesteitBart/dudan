@@ -140,8 +140,8 @@
     <string name="desktop_live_resume_listening">Hervatten</string>
     <string name="desktop_live_tray_always_on">Altijd luisteren</string>
     <string name="desktop_live_tray_paused">Gepauzeerd</string>
-    <string name="desktop_live_budget_title">Sessiecontext en kostenbudget</string>
-    <string name="desktop_live_budget_detail">Lange sessies comprimeren automatisch bij 24k tokens, resetten elke 10 min en pauzeren bij $1.50.</string>
+    <string name="desktop_live_budget_title">Sessieverbruik en geschatte kosten</string>
+    <string name="desktop_live_budget_detail">Planneraanvragen (%1$d) · Verstuurde schermafbeeldingen (%2$d)\nLive heeft geen uitgavenlimiet. Stop Live om de sessie te beëindigen.</string>
     <string name="desktop_live_reset_context">Reset context</string>
     <string name="desktop_live_state_waiting">Luistert</string>
     <string name="desktop_live_state_paused">Microfoon gepauzeerd</string>

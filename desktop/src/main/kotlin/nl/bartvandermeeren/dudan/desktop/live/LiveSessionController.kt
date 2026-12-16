@@ -956,12 +956,6 @@ class LiveSessionController(
         budget.recordSttAudio(audio.durationMs)
         _state.update { it.copy(sessionUsage = budget.snapshot()) }
 
-        if (budget.snapshot().alertLevel == BudgetAlertLevel.HardCapReached) {
-            cancelActive("budget_cap")
-            setAlwaysOnPaused(true, "Session budget cap reached")
-            return
-        }
-
         // Keep always-on mic/VAD running continuously; transcribe on a decoupled lane without freezing work.
         launchDecoupledTranscription(audio, fromAlwaysOn = true)
     }
@@ -1295,10 +1289,12 @@ class LiveSessionController(
         var consecutiveFocusErrors = 0
         var sawAnyActionInTurn = false
         var retryEmpty = false
+        var consecutiveNoteUpdates = 0
         var actedOnFrame = false
         var discardRemainingInTurn = false
         var needsNavigationSettle = false
         var pendingLaunchFromHwnd: Long? = null
+        val launchedApps = mutableSetOf<String>()
         var completedApprovedAction = false
         var lastInput: Pair<LiveCommand, HelperFrame>? = null
         var unusedPlanningFrame: HelperFrame? = null
@@ -2655,15 +2651,14 @@ class LiveSessionController(
             var iteration = 0
             while (scope.isActive && isExecutionCurrent(execGen)) {
                 iteration++
+                val previousNotes = run.task.notes
                 runSinglePlannerIteration(run, iteration, prefs)
                 if (run.finished || run.escalatedToAgent) break
-                if (budget.snapshot().alertLevel == BudgetAlertLevel.HardCapReached) {
-                    run.askedQuestion = liveText(
-                        "Session budget cap reached. Should I keep going?",
-                        "Budgetlimiet van deze sessie bereikt. Zal ik doorgaan?",
-                    )
-                    run.finished = true
-                    break
+                // Reading can make progress without sending input. Don't let a model rewrite
+                // notes indefinitely while looking at the same screen.
+                if (run.sawAnyActionInTurn) run.consecutiveNoteUpdates = 0
+                else if (run.task.notes != previousNotes && ++run.consecutiveNoteUpdates <= 2) {
+                    run.sawAnyActionInTurn = true
                 }
                 if (!run.sawAnyActionInTurn && (!conversation.active || run.retryEmpty)) {
                     if (conversation.active) {
@@ -2694,7 +2689,7 @@ class LiveSessionController(
                     if (conversation.active && !run.finished) {
                         run.finalCaption = liveText("I couldn't verify completion.", "Ik kon de uitkomst niet controleren.")
                     }
-                    finishTier3Overlay(run, prefs)
+                    finishTier3Overlay(run)
                     if (conversation.active && run.completedApprovedAction) {
                         conversation.fireApprovalEventRules()
                     }
@@ -2888,8 +2883,10 @@ class LiveSessionController(
         val cmd = event.command
         if (conversation.active && isNativeInput(cmd)) {
             val previous = run.lastInput
+            // Caret movement is invisible at this tolerance. Enter and Space can submit a form.
             val repeatedInput = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement ||
-                cmd is LiveCommand.TypeText || cmd is LiveCommand.Press) &&
+                cmd is LiveCommand.TypeText || (cmd is LiveCommand.Press &&
+                    !NAVIGATION_CHORD.matches(cmd.chord))) &&
                 previous != null &&
                 previous.first == cmd &&
                 previous.second !== frame &&
@@ -2910,7 +2907,10 @@ class LiveSessionController(
         if (run.firstActionMs == 0L) run.firstActionMs = elapsedMs(run.turnStarted)
 
         when (cmd) {
-            is LiveCommand.Remember -> run.task.notes = cmd.notes.take(8_000)
+            is LiveCommand.Remember -> {
+                if (run.task.notes.isEmpty() && frame.jpegB64.isNotBlank()) run.task.source = frame
+                run.task.remember(cmd.notes)
+            }
             is LiveCommand.TaskTitle -> {
                 run.taskTitle = TaskDistiller.distill(cmd.title)
                 activeTaskTitle = run.taskTitle
@@ -2953,7 +2953,7 @@ class LiveSessionController(
                     run.discardRemainingInTurn = true
                 }
             }
-            is LiveCommand.FocusWindow -> handleFocusWindowCommand(run, cmd, event.rawLine, frame)
+            is LiveCommand.FocusWindow -> handleFocusWindowCommand(run, cmd, event.rawLine, frame, prefs)
             is LiveCommand.AskAgent -> {
                 run.escalatedToAgent = true
                 run.finished = true
@@ -2992,6 +2992,7 @@ class LiveSessionController(
         cmd: LiveCommand.FocusWindow,
         rawLine: String,
         frame: HelperFrame,
+        prefs: LivePrefs,
     ) {
         checkExecutionCurrent(run.execGen)
         safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = frame.monitorIndex)
@@ -3045,6 +3046,16 @@ class LiveSessionController(
 
         run.consecutiveFocusErrors++
         run.history.add("$rawLine failed (window not found)")
+        // A missing Obsidian window doesn't mean the app is unavailable. Use the same
+        // allowlisted app as a direct voice request, then observe where it opened.
+        if (conversation.active && run.consecutiveFocusErrors == 1 &&
+            normalizeLaunchTarget(cmd.query).equals("obsidian", ignoreCase = true) &&
+            run.effectiveGoal.contains("obsidian", ignoreCase = true) &&
+            "obsidian" !in run.launchedApps
+        ) {
+            handleDirectActionCommand(run, LiveCommand.LaunchApp("obsidian"), "launch \"obsidian\"", frame, prefs)
+            return
+        }
         run.discardRemainingInTurn = true
         if (run.consecutiveFocusErrors <= 2) {
             run.sawAnyActionInTurn = true
@@ -3176,6 +3187,7 @@ class LiveSessionController(
             if (usedApproval || cmd is LiveCommand.LaunchApp) {
                 run.discardRemainingInTurn = true
                 if (cmd is LiveCommand.LaunchApp) {
+                    run.launchedApps.add(normalizeLaunchTarget(cmd.target).lowercase())
                     run.needsNavigationSettle = true
                     run.pendingLaunchFromHwnd = frame.foregroundHwnd
                 }
@@ -3268,7 +3280,7 @@ class LiveSessionController(
         else -> false
     }
 
-    private suspend fun finishTier3Overlay(run: PlannerRunState, prefs: LivePrefs) {
+    private suspend fun finishTier3Overlay(run: PlannerRunState) {
         if (!isExecutionCurrent(run.execGen)) return
         val question = run.askedQuestion
         val msgToRead = run.lastMessageText
@@ -3327,14 +3339,6 @@ class LiveSessionController(
                     returnToRestingOverlay(expectedExecGen = myExecGen)
                 }
             }
-        }
-
-        val usage = budget.snapshot()
-        if (usage.alertLevel == BudgetAlertLevel.HardCapReached &&
-            (conversation.active || prefs.activationMode == LiveActivationMode.AlwaysOn) &&
-            !alwaysOnPaused
-        ) {
-            setAlwaysOnPaused(true, "Session budget cap reached")
         }
     }
 
@@ -3679,6 +3683,9 @@ class LiveSessionController(
     private fun elapsedMs(startNanos: Long): Long = (System.nanoTime() - startNanos) / 1_000_000L
 
     companion object {
+        private val NAVIGATION_CHORD = Regex(
+            """(?i)(?:shift\+)?(?:(?:arrow_?)?(?:left|right|up|down)|tab|home|end|page_?(?:up|down)|pgup|pgdn)""",
+        )
         private const val DEFAULT_TURN_LEASE_STEPS = 12
         private const val ARRANGE_LAUNCH_POLL_TIMEOUT_MS = 1_200L
         private const val ARRANGE_LAUNCH_POLL_INTERVAL_MS = 60L

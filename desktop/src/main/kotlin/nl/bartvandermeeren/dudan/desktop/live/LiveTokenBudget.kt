@@ -22,8 +22,6 @@ data class LiveSessionBudgetConfig(
     val idleDisconnectMs: Long = 3 * 60_000L,
     /** Soft warning threshold for a single session (USD). */
     val softWarningUsd: Double = 0.50,
-    /** Hard auto-pause cap for a single session (USD) so an open mic can never burn runaway spend. */
-    val hardCapUsd: Double = 1.50,
     /** Maximum verbatim recent tasks kept before folding older turns into the compressed summary. */
     val maxRecentTasks: Int = 6,
 )
@@ -31,7 +29,6 @@ data class LiveSessionBudgetConfig(
 enum class BudgetAlertLevel {
     Normal,
     SoftWarning,
-    HardCapReached,
 }
 
 data class LiveSessionUsageSnapshot(
@@ -238,7 +235,6 @@ class LiveTokenBudget(
 
     fun snapshot(): LiveSessionUsageSnapshot = synchronized(lock) {
         val alert = when {
-            estimatedCostUsd >= config.hardCapUsd -> BudgetAlertLevel.HardCapReached
             estimatedCostUsd >= config.softWarningUsd -> BudgetAlertLevel.SoftWarning
             else -> BudgetAlertLevel.Normal
         }
