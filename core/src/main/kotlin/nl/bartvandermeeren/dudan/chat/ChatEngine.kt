@@ -4,6 +4,7 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -39,6 +40,7 @@ import nl.bartvandermeeren.dudan.data.RunOutcome
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SkillInfo
 import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.data.placementAccount
 
 /** An image ready to send: JPEG bytes plus the data: URL Hermes expects. */
 class PreparedImage(val bytes: ByteArray, val dataUrl: String)
@@ -79,6 +81,7 @@ class ChatEngine(
         var review: ReviewRequest? = null,
         /** Set when this turn carries queued follow-ups; the same batch always admits the same run. */
         val batch: FollowUpQueue.Batch? = null,
+        val live: LiveAdmission? = null,
     ) {
         val input: String = AttachmentNotes.compose(text, files)
         val startedAt = System.currentTimeMillis()
@@ -165,8 +168,7 @@ class ChatEngine(
 
     /** Starts a local chat. Assistant chats carry their origin in the id, so it survives app restarts. */
     fun startNew(profile: ModelProfile = ModelProfile.Chats): String {
-        val prefix = if (profile == ModelProfile.Assistant) ASSISTANT_PREFIX else CHAT_PREFIX
-        val id = prefix + UUID.randomUUID().toString().replace("-", "").take(20)
+        val id = newSessionId(profile)
         flowFor(id).value = Conversation(id, isNew = true, loaded = true)
         return id
     }
@@ -326,6 +328,52 @@ class ChatEngine(
         origin: TurnOrigin = TurnOrigin(device = device),
     ): Boolean {
         return startTurn(sessionId, text, images, files, origin)
+    }
+
+    /** A locally reserved thread, never the chat that happens to be open. Safe to allocate off-main. */
+    class LiveThread {
+        val id = newSessionId(ModelProfile.Assistant)
+    }
+
+    enum class LiveDelivery { Accepted, Uncertain, Unavailable }
+
+    private class LiveAdmission(val key: String, val current: (AppSettings) -> Boolean) {
+        val receipt = CompletableDeferred<LiveDelivery>()
+        var posting = false
+    }
+
+    /**
+     * Called on the engine dispatcher. Wait only for this thread's previous turn, then for a run
+     * receipt. The engine owns streaming, recovery, approvals and background results as usual.
+     */
+    suspend fun handoffLive(
+        thread: LiveThread,
+        create: Boolean,
+        account: String,
+        requestId: String,
+        text: String,
+        stillCurrent: () -> Boolean,
+    ): LiveDelivery {
+        val refused = LiveDelivery.Unavailable
+        if (device != TurnOrigin.Device.Desktop || requestId.isBlank() || text.isBlank()) return refused
+        val id = thread.id
+        val live = LiveAdmission("live-" + UUID.nameUUIDFromBytes(requestId.toByteArray())) { settings ->
+            settings.isConfigured && settings.harness == Harness.Booper &&
+                settings.server.placementAccount() == account && stillCurrent()
+        }
+        if (!create) turns[id]?.job?.join()
+        if (!live.current(currentSettings())) return refused
+        if (create) {
+            if (id in conversations) return refused
+            flowFor(id).value = Conversation(id, isNew = true, loaded = true)
+        } else {
+            val chat = conversations[id]?.value ?: return refused
+            if (chat.isNew || !chat.loaded || chat.loading || chat.loadError != null || chat.reviewing ||
+                chat.followUps.stopped || chat.followUpError != null) return refused
+        }
+        val origin = TurnOrigin(TurnOrigin.Surface.Live, device = device)
+        if (!startTurn(id, text, origin = origin, live = live)) return refused
+        return live.receipt.await()
     }
 
     private fun save(flow: MutableStateFlow<Conversation>, queue: FollowUpQueue, error: FollowUpNotice? = null) {
@@ -501,6 +549,7 @@ class ChatEngine(
         origin: TurnOrigin = TurnOrigin(device = device),
         review: ReviewRequest? = null,
         batch: FollowUpQueue.Batch? = null,
+        live: LiveAdmission? = null,
     ): Boolean {
         val flow = flowFor(sessionId)
         if (flow.value.isBusy || flow.value.checkingQueue || (store != null && flow.value.loading) || sessionId in turns ||
@@ -515,10 +564,13 @@ class ChatEngine(
         val wasNew = flow.value.isNew
         flow.update { it.copy(messages = it.messages + user + assistant, loaded = true, loadError = null) }
         if (wasNew) addOptimisticSession(sessionId, text.ifBlank { files.joinToString(", ") { it.name } })
-        val turn = Turn(sessionId, user.id, assistant.id, text, images, files, origin, review, batch)
+        val turn = Turn(sessionId, user.id, assistant.id, text, images, files, origin, review, batch, live)
         turns[sessionId] = turn
         syncActivity()
         turn.job = scope.launch { runTurn(turn) }
+        if (live != null) turn.job?.invokeOnCompletion {
+            live.receipt.complete(if (live.posting) LiveDelivery.Uncertain else LiveDelivery.Unavailable)
+        }
         return true
     }
 
@@ -724,9 +776,11 @@ class ChatEngine(
         try {
             try {
                 val settings = currentSettings()
+                val live = turn.live
+                if (live != null && !live.current(settings)) return
                 turn.client = api.forServer(settings.server)
                 if (conversations[sessionId]?.value?.isNew == true) {
-                    turn.client.createSession(sessionId)
+                    turn.client.createSession(sessionId, requireFresh = live != null)
                     conversations[sessionId]?.update { it.copy(isNew = false) }
                 }
                 // A retried review asks the way it asked before.
@@ -736,6 +790,13 @@ class ChatEngine(
                 val events: Flow<AgentEvent> = if (turn.usesRuns) {
                     val flow = conversations.getValue(sessionId)
                     val runId = turn.runId ?: when {
+                        live != null -> {
+                            // Send only the approved brief. Never resolve $skill tags from quoted context.
+                            if (!live.current(currentSettings()) || turn.stopRequested || turns[sessionId] !== turn) return
+                            val body = api.runBody(sessionId, turn.input, model, instructions)
+                            live.posting = true
+                            turn.client.admitRun(body, live.key, oneShot = true).runId.also { check(it.isNotBlank()) }
+                        }
                         turn.review != null -> admitReview(turn, model, rich, settings)
                         turn.batch != null -> {
                             val body = turn.batch.body ?: api.runBody(sessionId, turn.input, model, withSkills(instructions, turn.text))
@@ -748,6 +809,7 @@ class ChatEngine(
                     if (turns[sessionId] !== turn) return
                     save(flow, flow.value.followUps.copy(runId = runId, admitting = null, stopped = turn.stopRequested))
                     flow.update { it.copy(activeRunId = runId) }
+                    live?.receipt?.complete(LiveDelivery.Accepted)
                     if (turn.stopRequested) sendStop(turn)
                     turn.client.runEvents(runId)
                 } else {
@@ -796,7 +858,11 @@ class ChatEngine(
             if (!cancelled && (delegated || watches.containsKey(sessionId))) scope.launch { refreshAfterTurn(sessionId) }
             val flow = conversations[sessionId] ?: return
             val queue = flow.value.followUps
-            if (turn.batch != null && turn.runId == null) {
+            if (turn.live != null && turn.runId == null) {
+                // Never offer a failed-turn retry for an uncertain POST. Read the transcript instead.
+                flow.update { c -> c.copy(messages = c.messages.filterNot { it.id == turn.userMessageId || it.id == turn.messageId }) }
+                if (!cancelled && turn.live.posting) sync(sessionId)
+            } else if (turn.batch != null && turn.runId == null) {
                 // A lost acknowledgement leaves exactly one retry control and the original request.
                 flow.update { c -> c.copy(messages = c.messages.filterNot { it.id == turn.userMessageId || it.id == turn.messageId }) }
                 save(flow, queue.copy(stopped = true), FollowUpNotice.AdmissionFailed)
@@ -1102,6 +1168,11 @@ class ChatEngine(
     companion object {
         private const val CHAT_PREFIX = "dudan_"
         private const val ASSISTANT_PREFIX = "dudan_assist_"
+
+        private fun newSessionId(profile: ModelProfile): String {
+            val prefix = if (profile == ModelProfile.Assistant) ASSISTANT_PREFIX else CHAT_PREFIX
+            return prefix + UUID.randomUUID().toString().replace("-", "").take(20)
+        }
 
         /** How long after its last sign background work is polled for. */
         private const val WATCH_MS = 60 * 60 * 1000L
