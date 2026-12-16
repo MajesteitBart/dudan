@@ -125,8 +125,8 @@
     <string name="desktop_live_session_title">Live session with OpenAI</string>
     <string name="desktop_live_session_start">Start live session</string>
     <string name="desktop_live_session_stop">End live session</string>
-    <string name="desktop_live_session_detail">OpenAI transcribes your microphone audio in real time. Dudan captures your active screen about once a second. When you give a command, Dudan sends Astra a recent, relevant screenshot if available. You can pause screen sharing at any time.</string>
-    <string name="desktop_live_session_tray">Mic audio goes to OpenAI. Dudan captures your screen about once a second and sends Astra a recent image when relevant to a command.</string>
+    <string name="desktop_live_session_detail">OpenAI transcribes your speech as you talk. Dudan captures your screen about once a second. Luna gets the latest image with each finished phrase. Astra answers questions and works on your screen. You can pause sharing anytime.</string>
+    <string name="desktop_live_session_tray">OpenAI gets your mic audio and the latest screen image with each phrase. Astra answers and acts.</string>
     <string name="desktop_live_session_key">Save your OpenAI API key under API keys to start.</string>
     <string name="desktop_live_session_enable">Turn on Dudan Live to start.</string>
     <string name="desktop_live_session_wait">Waiting for the Windows helper…</string>

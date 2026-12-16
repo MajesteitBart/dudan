@@ -43,6 +43,7 @@ data class DecisionInput(
     val assistantName: String = "",
     val currentGoal: String = "",
     val conversation: List<String> = emptyList(),
+    val screenshotB64: String? = null,
 )
 
 data class DecisionOutput(
@@ -110,7 +111,7 @@ class OpenAiDecisionsBackend(
         val base = prefs.plannerBaseUrl.trimEnd('/')
         val bodyJson = buildJsonObject {
             put("model", prefs.decisionModel.ifBlank { LivePrefs.DEFAULT_DECISION_MODEL })
-            put("input", buildString {
+            val prompt = buildString {
                 appendLine("Interpret the latest utterance in context. Quoted words, hesitations and asides alone do not change the goal. Preserve ongoing work unless the speaker clearly redirects or cancels it.")
                 appendLine("Acting: ${input.acting}")
                 appendLine("Current goal: ${input.currentGoal}")
@@ -127,8 +128,25 @@ class OpenAiDecisionsBackend(
                     append("\nAssistant name: ").append(input.assistantName.trim().take(32))
                 }
                 if (input.alwaysOn) {
-                    append("\nMode: always_on (hands-free ambient mic; return ignore for casual speech, side conversations, or non-commands)")
+                    append("\nMode: always_on (hands-free ambient mic; return ignore for casual speech and side conversations)")
                 }
+            }
+            val image = input.screenshotB64
+            if (image.isNullOrBlank()) put("input", prompt)
+            else put("input", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", "user")
+                    put("content", buildJsonArray {
+                        add(buildJsonObject {
+                            put("type", "input_text")
+                            put("text", prompt)
+                        })
+                        add(buildJsonObject {
+                            put("type", "input_image")
+                            put("image_url", "data:image/jpeg;base64,$image")
+                        })
+                    })
+                })
             })
             put("questions", buildJsonArray {
                 add(buildJsonObject {
@@ -144,8 +162,8 @@ class OpenAiDecisionsBackend(
                         option("consequential", "Desktop work that may send, delete, publish, spend, or change permissions.")
                         option("chat_agent", "A request for research, memory, or tools in the original chat.")
                         option("cancel", "The user clearly abandons the current task.")
-                        option("conversation", "A question about the current work or an aside. Keep working.")
-                        option("ignore", "Noise, hesitation, quoted instructions, or unclear intent.")
+                        option("question", "A question directed to the assistant. Answer without changing the task.")
+                        option("ignore", "Thinking aloud, asides, noise, quoted instructions, or unclear intent.")
                     })
                 })
             })
@@ -222,7 +240,7 @@ class JevClefDecisionBackend(
     }
 }
 
-/** Decisions returns fixed choices. Gemini owns free-form conversational replies. */
+/** Decisions returns fixed choices. Astra answers questions separately from desktop work. */
 internal fun parseLunaAnswer(root: JsonObject, latencyMs: Long): DecisionOutput {
     val answer = (root["answers"] as? JsonArray)?.singleOrNull() as? JsonObject
     val choice = answer?.takeIf {
@@ -232,6 +250,7 @@ internal fun parseLunaAnswer(root: JsonObject, latencyMs: Long): DecisionOutput 
     val route = when (value) {
         "screen_action", "consequential" -> LiveRoute.ScreenAction
         "chat_agent" -> LiveRoute.ChatAgent
+        "question" -> LiveRoute.Reply
         else -> LiveRoute.Ignore
     }
     return DecisionOutput(

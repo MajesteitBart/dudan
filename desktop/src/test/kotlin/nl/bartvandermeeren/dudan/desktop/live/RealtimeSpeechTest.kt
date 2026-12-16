@@ -114,6 +114,39 @@ class RealtimeSpeechTest {
         assertEquals(listOf(SpeechEvent.Ready), s.events)
     }
 
+    @Test fun quietLaptopSpeechAndBackgroundHumUseDifferentOnsetLevels() {
+        fun pcm(sample: Int) = ByteArray(960) { if (it % 2 == 0) sample.toByte() else (sample shr 8).toByte() }
+        var commits = 0
+        val detector = RealtimeVoiceDetector({}, { commits++ })
+        repeat(70) { detector.capture(pcm(15)) }
+        repeat(12) { detector.capture(pcm(110)) }
+        repeat(30) { detector.capture(pcm(15)) }
+        assertEquals(1, commits)
+        val fan = RealtimeVoiceDetector({}, { commits++ })
+        repeat(80) { fan.capture(pcm(120)) }
+        repeat(10) { fan.capture(pcm(190)) }
+        assertFalse(fan.speaking)
+        repeat(10) { fan.capture(pcm(600)) }
+        repeat(30) { fan.capture(pcm(120)) }
+        assertEquals(2, commits)
+    }
+
+    @Test fun takeoverDiscardsBothCommittedAndStillSpokenTurns() = Session().use { s ->
+        s.ready()
+        s.sound.phrase()
+        repeat(5) { s.sound.capture(speech) }
+        s.client.discardPending()
+        repeat(30) { s.sound.capture(silence) }
+        s.sound.phrase()
+        s.receive(ack("a"))
+        s.receive(final("a", "old"))
+        s.receive(ack("b", "\"a\""))
+        s.receive(final("b", "also old"))
+        s.receive(ack("c", "\"b\""))
+        s.receive(final("c", "new"))
+        assertEquals(listOf(SpeechEvent.Ready, SpeechEvent.Final("new")), s.events)
+    }
+
     @Test fun cumulativePartialsAndOnlyAuthoritativeFinalsInCommitOrder() = Session().use { s ->
         s.ready()
         repeat(5) { s.sound.capture(speech) }

@@ -42,17 +42,16 @@ Dudan Live uses the local keyboard, mouse and screen. Enable it in Settings when
 
 ### Talk while Windows works
 
-In Settings > Dudan Live, enable Live and save your Gemini key. Gemini handles the voice and screen conversation. OpenAI Decisions uses Luna to route screen requests, and Astra uses ChatGPT sign-in by default (see [Windows Live billing](live-billing.md)). The existing push-to-talk and local speech detection modes still use their own transcription provider.
+In Settings > Dudan Live, turn on Live, sign in with ChatGPT and save your OpenAI API key. Choose **Start live session** here or in the system tray. The floating controls show your transcript and Astra's answers. Live no longer plays spoken replies.
 
-Choose **Start with microphone** (or **Start Gemini Live mic** from the system tray) to talk with Gemini while it sees your active screen. You can ask questions, think aloud, or change direction while Dudan works. Move the mouse or press a key to take over immediately, or press Escape twice / click **End session** to stop.
-
-Live samples changed frames from your active screen at about 1 fps and pauses capture when Windows is locked or a password manager is focused. Click **Pause screen** in the floating controls anytime to switch to audio-only, and **Share screen** to resume.
-
-For a warning that disappeared, ask about it or use the `-3 s`, `-10 s`, or `-30 s` buttons in the floating controls. The local recall buffer keeps up to five minutes of recent frames in memory; clicking **Ask Gemini about this image** sends that recalled frame. Pausing screen sharing clears the local buffer.
+- OpenAI [Realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription) streams English and Dutch speech. Words appear as you speak. After about 600 ms of silence, Dudan submits the finished phrase for a decision.
+- Dudan samples your active screen about once a second. With sharing on, [Luna Decisions](https://developers.openai.com/api/docs/guides/decisions) receives the latest available screenshot with each phrase, including asides. Silence alone sends no screen requests. Luna can ignore an aside, identify a correction, route a question to Astra, start desktop work or hand off to chat.
+- Astra 6.3 uses Low reasoning and requests priority service. Questions run separately from actions. Desktop work uses a fresh checked frame for each step. See [Windows Live billing](live-billing.md) for account choices.
+- Choose **Pause screen** to clear recent images and stop screen actions. The microphone stays on. Choose **Resume screen** to capture images again. Locking Windows ends the session.
+- Use **Look back** to review an image from 3, 10 or 30 seconds ago. Dudan keeps up to five minutes of images in memory, subject to a 24 MiB limit. **Ask Astra about this image** sends that image for a read-only explanation.
+- Move the mouse or press a key to take over. Press Escape twice or choose **End live session** to stop. Individual push-to-talk and always-on commands still use the separate speech provider you select.
 
 Normal navigation, clicks, typing, and window switches run immediately. When **Ask before risky actions** is on (the default), Dudan pauses for explicit confirmation (**Allow once** / **Cancel**) before irreversible steps like sending, deleting, paying, or publishing. Silence never approves an action. Deeper tasks hand off to Clark in your current chat when one is open, or start a new chat otherwise (see [Windows Live handoff](windows-live-handoff.md)).
-
-Windows connects directly to [Gemini 4 Live](https://aistudio.google.com/docs/live-api/get-started-websocket) with server-side [context compression](https://aistudio.google.com/docs/live-api/session-management) (24,000 tokens toward 8,000) and seamless session resumption across provider refreshes. Live suppresses quiet audio locally and disconnects after 5 minutes of inactivity. Check [Google's billing guidance](https://aistudio.google.com/docs/live-api/best-practices#pricing-billing) for repeated context charges.
 
 ### One-shot questions
 

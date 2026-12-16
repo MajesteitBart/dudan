@@ -33,7 +33,7 @@ class LiveSessionController(
     private val onUpdateSpeed: (CursorSpeed) -> Unit = {},
     private val onAskAgent: (prompt: String, screen: PreparedImage?) -> Unit = { _, _ -> },
     private val confirmCountdownMs: Long = 45_000L,
-    geminiFactory: (String, (GeminiEvent) -> Unit) -> GeminiLiveClient = ::GeminiLiveClient,
+    speechFactory: (String, (SpeechEvent) -> Unit) -> RealtimeSpeech = ::OpenAiRealtimeSpeech,
     private val bindHandoff: (() -> LiveHandoff?)? = null,
     private val readDelayMsProvider: (String) -> Long = ::computeReadDelayMs,
 ) {
@@ -71,10 +71,26 @@ class LiveSessionController(
     private var eventCollectorJob: Job? = null
     private var idleWatchdogJob: Job? = null
 
+    private var answerJob: Job? = null
     internal val conversation = LiveConversation(
-        scope, helper, memory, budget, geminiFactory, ::steer, { cancelActive("privacy") },
-        { _state.update { it.copy(sessionUsage = budget.snapshot()) } },
+        scope, helper, memory, speechFactory,
+        { text, image -> routeSpeech(text, 0, true, sttGeneration.get(), image) },
+        ::answerQuestion, { cancelActive("privacy") },
     )
+
+    // Older hotkey preferences remain available outside the streaming session.
+    private fun routingPrefs(): LivePrefs {
+        val prefs = prefsProvider()
+        return if (!conversation.active) prefs else prefs.copy(
+            // Streaming speech and its frames always go directly to OpenAI. A custom hotkey
+            // server is not permission to send it continuous-session context or credentials.
+            plannerBaseUrl = LivePrefs.DEFAULT_OPENAI_BASE_URL,
+            decisionProvider = DecisionProvider.OpenAiDecisions,
+            decisionModel = LivePrefs.DEFAULT_DECISION_MODEL,
+            plannerModel = LivePrefs.DEFAULT_PLANNER_MODEL,
+            plannerServiceTier = LivePrefs.DEFAULT_PLANNER_TIER,
+        )
+    }
 
     fun startConversation() {
         val prefs = prefsProvider()
@@ -91,7 +107,7 @@ class LiveSessionController(
         mic.cancel()
         hotkeyStartedPttMic = false
         alwaysOnPaused = true
-        _state.update { it.copy(alwaysOnPaused = true, lastTranscript = "") }
+        _state.update { it.copy(alwaysOnPaused = true, lastTranscript = "", sessionUsage = budget.snapshot()) }
         conversation.start(prefs)
     }
 
@@ -102,27 +118,55 @@ class LiveSessionController(
 
     private fun reportOperator(text: String) {
         memory.operator(text)
-        conversation.context()
     }
 
-    private fun steer(change: Steering) {
-        if (change.kind == "cancel") {
-            lastActiveGoal = ""
-            pendingClarificationGoal = null
-            cancelActive("changed_plan")
-            return
-        }
-        if (change.kind == "correct") cancelActive("corrected")
-        val generation = sttGeneration.incrementAndGet()
-        transcriptionJob?.cancel()
-        transcriptionJob = scope.launch {
-            if (change.kind == "handoff") {
-                startExecution(change.instruction, 0, true,
-                    DecisionOutput(true, LiveRoute.ChatAgent, ActionRisk.Safe, provider = "gemini"))
-            } else {
-                routeSpeech(change.instruction, 0, true, generation)
+    private fun answerQuestion(question: String, image: String?) {
+        val generation = sttGeneration.get()
+        val prefs = routingPrefs()
+        answerJob?.cancel()
+        answerJob = scope.launch {
+            val request = PlannerRequest(
+                goal = question, frame = HelperFrame(jpegB64 = image.orEmpty()),
+                windows = emptyList(), history = memory.recent(), iteration = 0,
+                sessionSummary = memory.plannerContext(lastActiveGoal), readOnly = true,
+            )
+            try {
+                var response = ""
+                planner.streamPlan(request, prefs).collect { event ->
+                    if (generation != sttGeneration.get()) return@collect
+                    when (event) {
+                        is PlannerEvent.Command -> when (val cmd = event.command) {
+                            is LiveCommand.Done -> response = cmd.summary
+                            is LiveCommand.Say -> response = cmd.text
+                            is LiveCommand.AskUser -> response = cmd.question
+                            else -> Unit // Never forward model output from this stream to the helper.
+                        }
+                        is PlannerEvent.Complete -> {
+                            budget.recordPlannerTurn("", event.inputTokens, event.outputTokens, if (image == null) 0 else 1)
+                            _state.update { it.copy(sessionUsage = budget.snapshot()) }
+                        }
+                        else -> Unit
+                    }
+                }
+                if (generation != sttGeneration.get()) return@launch
+                check(response.isNotBlank())
+                showAnswer(response)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (generation != sttGeneration.get()) return@launch
+                if (conversation.active) conversation.notice(ConversationState.Notice.Routing)
+                else safeOverlay("error", liveText("Could not get an answer. Check Live settings.",
+                    "Geen antwoord ontvangen. Controleer de Live-instellingen."))
             }
         }
+    }
+
+    private suspend fun showAnswer(text: String) {
+        memory.add("reply", text)
+        _state.update { it.copy(lastTranscript = text) }
+        if (conversation.active) conversation.reply(text)
+        if (activeJob?.isActive != true) safeOverlay("done", activeTaskTitle, bubbleText = text)
     }
 
     fun applyPrefs(prefs: LivePrefs) {
@@ -227,6 +271,8 @@ class LiveSessionController(
 
     fun stopService() {
         conversation.stop()
+        answerJob?.cancel()
+        answerJob = null
         approvals.invalidate()
         handoff = null
         memory.clear()
@@ -279,7 +325,9 @@ class LiveSessionController(
     /** Stops any running command sequence immediately and yields control back to the user. */
     fun cancelActive(reason: String = "manual") {
         approvals.invalidate()
-        memory.invalidate()
+        conversation.invalidatePending()
+        answerJob?.cancel()
+        answerJob = null
         val cancelExecGen = executionGeneration.incrementAndGet()
         sttGeneration.incrementAndGet()
         val cancelActionGen = actionGeneration.incrementAndGet()
@@ -760,7 +808,9 @@ class LiveSessionController(
         routeSpeech(text, sttMs, fromAlwaysOn, mySttGen)
     }
 
-    private suspend fun routeSpeech(text: String, sttMs: Long, handsFree: Boolean, generation: Long) {
+    private suspend fun routeSpeech(
+        text: String, sttMs: Long, handsFree: Boolean, generation: Long, image: String? = null,
+    ) {
         val running = activeJob?.isActive == true
         val goal = lastActiveGoal
         val decision = runCatching {
@@ -768,21 +818,32 @@ class LiveSessionController(
                 DecisionInput(
                     utterance = text, currentGoal = goal, conversation = memory.recent(),
                     acting = running, alwaysOn = handsFree, assistantName = assistantNameProvider(),
-                ), prefsProvider(),
+                    screenshotB64 = image, recentActions = listOf(memory.status()),
+                ), routingPrefs(),
             )
-        }.getOrNull() ?: return
+        }.getOrElse {
+            if (it is CancellationException) throw it
+            DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, provider = "unavailable")
+        }
         if (generation != sttGeneration.get()) return
         memory.add("user", text)
         when {
-            decision.cancelTask -> cancelActive("changed_plan")
-            decision.reply.isNotBlank() || decision.route == LiveRoute.Reply -> {
-                memory.add("reply", decision.reply)
-                _state.update { it.copy(lastTranscript = decision.reply) }
-                safeOverlay("done", activeTaskTitle, bubbleText = decision.reply)
+            decision.cancelTask -> {
+                lastActiveGoal = ""
+                pendingClarificationGoal = null
+                cancelActive("changed_plan")
+            }
+            decision.forMe && decision.reply.isNotBlank() -> showAnswer(decision.reply)
+            decision.forMe && decision.route == LiveRoute.Reply -> answerQuestion(text, image)
+            decision.route == LiveRoute.ScreenAction && conversation.active &&
+                (!conversation.state.value.sharing || image == null) -> {
+                conversation.notice(if (conversation.state.value.sharing) ConversationState.Notice.Protected
+                    else ConversationState.Notice.ShareFirst)
             }
             !decision.forMe || decision.route == LiveRoute.Ignore -> {
                 recordTelemetry(SixClockSample(utterance = text, route = "ignored", sttMs = sttMs, decisionMs = decision.latencyMs))
                 if (decision.provider == "unavailable") {
+                    if (conversation.active) conversation.notice(ConversationState.Notice.Routing)
                     reportOperator("Routing unavailable. Check Decisions API key and connection.")
                     if (!running) safeOverlay("error", liveText("Check Decisions in Live settings", "Controleer Decisions in de Live-instellingen"))
                 } else if (!running) returnToRestingOverlay()
@@ -909,7 +970,7 @@ class LiveSessionController(
         execGen: Long = executionGeneration.incrementAndGet(),
         precomputedDecision: DecisionOutput? = null,
     ) {
-        val prefs = prefsProvider()
+        val prefs = routingPrefs()
         val turnStarted = System.nanoTime()
         if (utterance.isBlank()) return
         checkExecutionCurrent(execGen)
@@ -979,7 +1040,9 @@ class LiveSessionController(
         checkExecutionCurrent(execGen)
 
         if (decision.route == LiveRoute.Reply || decision.cancelTask) {
-            safeOverlayIfCurrent(execGen, "done", decision.reply)
+            if (decision.forMe && !decision.cancelTask) {
+                if (decision.reply.isBlank()) answerQuestion(utterance, null) else showAnswer(decision.reply)
+            }
             return
         }
         if (!decision.forMe || decision.route == LiveRoute.Ignore) {
@@ -1270,7 +1333,6 @@ class LiveSessionController(
         turnStarted: Long,
     ) {
         lastActiveGoal = effectiveGoal
-        memory.goal(effectiveGoal)
         reportOperator("Planning")
         val run = PlannerRunState(
             execGen = execGen,
@@ -1345,6 +1407,7 @@ class LiveSessionController(
         prefs: LivePrefs,
     ) {
         checkExecutionCurrent(run.execGen)
+        check(!conversation.active || conversation.state.value.sharing)
         val frame = helper.guardedSnapshot(gen = run.actionGen,
             maxWidth = 1280,
             quality = 78,

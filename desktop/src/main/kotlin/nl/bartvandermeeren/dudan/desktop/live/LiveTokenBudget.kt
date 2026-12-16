@@ -1,16 +1,13 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import java.util.Locale
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 /**
  * Guardrails against runaway token usage and turn-by-turn context re-billing in long-running
- * always-on and Gemini Live sessions.
+ * Live planner sessions.
  */
 data class LiveSessionBudgetConfig(
-    /** Compress rolling context (and Gemini Live sliding window) once active context hits this size. */
+    /** Compress rolling context once active context hits this size. */
     val compressionTriggerTokens: Int = 24_000,
     /** Target window size retained after compression. */
     val compressionTargetTokens: Int = 8_000,
@@ -65,8 +62,7 @@ data class LiveSessionUsageSnapshot(
 
 /**
  * Tracks real and estimated token consumption, maintains a strictly bounded rolling context
- * across consecutive Live turns, triggers periodic compression and session resets, and produces
- * Gemini Live's `contextWindowCompression` + `sessionResumption` setup config.
+ * across consecutive Live turns, triggers periodic compression and session resets.
  */
 class LiveTokenBudget(
     val config: LiveSessionBudgetConfig = LiveSessionBudgetConfig(),
@@ -102,7 +98,6 @@ class LiveTokenBudget(
         actualOutputTokens: Long? = null,
         framesSent: Int = 1,
         audioSecs: Double = 0.0,
-        isGeminiLive: Boolean = false,
     ): Boolean = synchronized(lock) {
         val now = clockMs()
         lastActivityMs = now
@@ -124,13 +119,8 @@ class LiveTokenBudget(
         activeContextTokens = (activeContextTokens + (framesSent * TOKENS_PER_FRAME).toInt() +
             (audioSecs * TOKENS_PER_AUDIO_SEC).toInt() + outTok.toInt() + 120)
 
-        estimatedCostUsd += estimateTurnCostUsd(
-            inputTokens = inTok,
-            outputTokens = outTok,
-            framesSent = framesSent,
-            audioSecs = audioSecs,
-            isGeminiLive = isGeminiLive,
-        )
+        // Planner estimate only. A ChatGPT subscription does not incur this API charge.
+        estimatedCostUsd += inTok * 1.25 / 1_000_000 + outTok * 5.0 / 1_000_000
 
         val cleanTask = distilledTask.trim()
         if (cleanTask.isNotEmpty()) {
@@ -159,24 +149,6 @@ class LiveTokenBudget(
         // OpenAI gpt-4o-mini-transcribe ~$0.003/min ($0.00005/sec).
         estimatedCostUsd += secs * 0.00005
         lastActivityMs = clockMs()
-    }
-
-    /** Records a Gemini Live media burst (changed frames + active speech) with turn re-billing accounting. */
-    fun recordGeminiLiveBurst(
-        distilledTask: String,
-        audioSecs: Double,
-        changedFrames: Int,
-        outputAudioSecs: Double = 0.0,
-    ): Boolean {
-        val outTok = (outputAudioSecs.coerceAtLeast(0.0) * TOKENS_PER_AUDIO_SEC).toLong() + 48L
-        return recordPlannerTurn(
-            distilledTask = distilledTask,
-            actualInputTokens = null,
-            actualOutputTokens = outTok,
-            framesSent = changedFrames,
-            audioSecs = audioSecs,
-            isGeminiLive = true,
-        )
     }
 
     /** Returns a compact, strictly bounded rolling context snippet for the planner prompt. */
@@ -235,20 +207,6 @@ class LiveTokenBudget(
         compressedSummary = ""
     }
 
-    /**
-     * Builds the exact Gemini Live `setup` payload fields that enforce server-side sliding-window
-     * context compression and seamless session resumption from frame 1.
-     */
-    fun geminiLiveSetupExtensions(): JsonObject = buildJsonObject {
-        put("contextWindowCompression", buildJsonObject {
-            put("triggerTokens", config.compressionTriggerTokens.toString())
-            put("slidingWindow", buildJsonObject {
-                put("targetTokens", config.compressionTargetTokens.toString())
-            })
-        })
-        put("sessionResumption", buildJsonObject {})
-    }
-
     private fun compressLocked() {
         val folded = mutableListOf<String>()
         if (compressedSummary.isNotBlank()) folded.add(compressedSummary)
@@ -271,23 +229,5 @@ class LiveTokenBudget(
     companion object {
         const val TOKENS_PER_FRAME = 258L
         const val TOKENS_PER_AUDIO_SEC = 25.0
-
-        internal fun estimateTurnCostUsd(
-            inputTokens: Long,
-            outputTokens: Long,
-            framesSent: Int,
-            audioSecs: Double,
-            isGeminiLive: Boolean,
-        ): Double {
-            return if (isGeminiLive) {
-                // Without modality details, estimate at the higher audio rates. The ledger
-                // separately holds the verified ceiling, including rebilled context.
-                val minimumInput = (audioSecs * TOKENS_PER_AUDIO_SEC).toLong() + framesSent * TOKENS_PER_FRAME
-                maxOf(inputTokens, minimumInput) * 3.0 / 1_000_000 + outputTokens * 12.0 / 1_000_000
-            } else {
-                // Conservative OpenAI multimodal planner estimate (when metered via API key rather than ChatGPT plan).
-                (inputTokens / 1_000_000.0) * 1.25 + (outputTokens / 1_000_000.0) * 5.0
-            }
-        }
     }
 }

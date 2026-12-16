@@ -1,274 +1,220 @@
 package nl.bartvandermeeren.dudan.desktop
 
-import kotlinx.coroutines.ExperimentalCoroutinesApi
+import java.net.InetAddress
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.*
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.*
 import nl.bartvandermeeren.dudan.desktop.live.*
-import okhttp3.*
-import okio.ByteString
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
-import org.junit.Rule
 import org.junit.Test
-import org.junit.rules.TemporaryFolder
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LiveConversationJourneyTest {
-    @get:Rule val folder = TemporaryFolder()
-
-    private class Audio : GeminiAudio {
-        lateinit var capture: (ByteArray) -> Unit
+    private class Speech(val emit: (SpeechEvent) -> Unit) : RealtimeSpeech {
         var closed = false
-        val playback = mutableListOf<ByteArray>()
-        override fun start(capture: (ByteArray) -> Unit, failed: () -> Unit) { this.capture = capture }
-        override fun play(pcm: ByteArray) { playback.add(pcm) }
-        override fun interruptPlayback() = Unit
+        override fun start() = emit(SpeechEvent.Ready)
         override fun close() { closed = true }
     }
 
-    private class Wire(private val request: Request, private val listener: WebSocketListener) : WebSocket {
-        val sent = mutableListOf<JsonObject>()
-        var cancelled = false
-        override fun request() = request
-        var backlog = 0L
-        override fun queueSize() = backlog
-        override fun send(text: String): Boolean {
-            sent.add(Json.parseToJsonElement(text).jsonObject)
-            return true
-        }
-        override fun send(bytes: ByteString) = error("Expected JSON")
-        override fun close(code: Int, reason: String?) = error("Expected immediate cancellation")
-        override fun cancel() { cancelled = true }
-        fun receive(text: String) = listener.onMessage(this, text)
-        fun connect() {
-            listener.onOpen(this, Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
-                .code(101).message("Switching Protocols").build())
-            assertTrue("setup" in sent.single())
-            receive("""{"setupComplete":{}}""")
-        }
-
-        fun inputs() = sent.mapNotNull { it["realtimeInput"]?.jsonObject }
-
-        fun revision(): Long {
-            val content = sent.last { "clientContent" in it }.getValue("clientContent").jsonObject
-            val turn = content.getValue("turns").jsonArray.single().jsonObject
-            val text = turn.getValue("parts").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content
-            return Json.parseToJsonElement(text.substring(text.indexOf('{'))).jsonObject.getValue("revision").jsonPrimitive.long
-        }
-
-        private var nextId = 0
-        fun steer(kind: String, instruction: String, revision: Long = revision()) {
-            val args = buildJsonObject {
-                put("kind", kind)
-                put("instruction", instruction)
-                put("revision", revision)
-            }
-            receive("""{"toolCall":{"functionCalls":[{"id":"call-${++nextId}","name":"steer","args":$args}]}}""")
-        }
-    }
-
     private class Journey(val scope: TestScope) {
-        val helper = FakeLiveHelper(frame = HelperFrame(
-            frameId = 1, foregroundHwnd = 42L, hash = "synthetic", jpegB64 = "/9j/2Q==",
-            activeWindow = "Zen Browser",
-        ))
+        val helper = FakeLiveHelper().apply { isRunning = true }
         var unlocked = true
-        val decisions = mutableListOf<String>()
+        var sample: String? = "AQ=="
+        var captures = 0
+        val decisions = mutableListOf<DecisionInput>()
         val submissions = mutableListOf<String>()
-        val fallbackAsks = mutableListOf<String>()
-        var bindTarget: Boolean = true
-        lateinit var wire: Wire
-        lateinit var audio: Audio
+        lateinit var speech: Speech
+        var answer: suspend () -> DecisionOutput = { DecisionOutput(true, LiveRoute.ChatAgent, ActionRisk.Safe) }
         private val http = OkHttpClient.Builder().addInterceptor { error("Unexpected provider call") }.build()
-        private val prefs = LivePrefs(
-            enabled = true,
-            activationMode = LiveActivationMode.PushToTalk,
-            geminiApiKey = "synthetic-gemini-key",
-        )
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture",
+            decisionProvider = DecisionProvider.LocalOnly, plannerModel = "old", plannerServiceTier = "default")
         val controller = LiveSessionController(
             scope = scope.backgroundScope,
             helper = object : LiveHelper by helper {
                 override suspend fun isDesktopUnlocked() = unlocked
+                override suspend fun snapshot(maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?): HelperFrame {
+                    assertFalse(includeWindows)
+                    captures++
+                    return HelperFrame(jpegB64 = checkNotNull(sample))
+                }
             },
             decisionGate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
-                    decisions.add(input.utterance)
-                    return DecisionOutput(true, LiveRoute.ChatAgent, ActionRisk.Safe, provider = "synthetic")
+                    assertEquals(DecisionProvider.OpenAiDecisions, prefs.decisionProvider)
+                    assertEquals("gpt-6-luna", prefs.decisionModel)
+                    assertEquals("gpt-6.3-astra", prefs.plannerModel)
+                    assertEquals("priority", prefs.plannerServiceTier)
+                    decisions.add(input)
+                    return answer()
                 }
             },
             planner = StreamingPlanner(http, preferWebSocket = false),
             transcriber = SpeechTranscriber(http),
             prefsProvider = { prefs },
-            onAskAgent = { prompt, _ -> fallbackAsks.add(prompt) },
-            bindHandoff = { if (bindTarget) LiveHandoff { submissions.add(it) } else null },
-            geminiFactory = { key, callback ->
-                GeminiLiveClient(key, callback, object : WebSocket.Factory {
-                    override fun newWebSocket(request: Request, listener: WebSocketListener) =
-                        Wire(request, listener).also { wire = it }
-                }, { Audio().also { audio = it } }, { scope.testScheduler.currentTime })
-            },
+            bindHandoff = { LiveHandoff { submissions.add(it) } },
+            speechFactory = { _, callback -> Speech(callback).also { speech = it } },
         )
         val conversation get() = controller.conversation
         val state get() = conversation.state.value
         fun drain() = scope.testScheduler.runCurrent()
-
-        fun start() {
-            controller.applyPrefs(prefs)
-            drain()
-            controller.startConversation()
-            drain()
-            assertTrue(state.toString(), state.active)
-            assertFalse(state.connected)
-            wire.connect()
-            drain()
-            assertTrue(state.connected)
-        }
+        fun advance(ms: Long) { scope.testScheduler.advanceTimeBy(ms); drain() }
+        fun final(text: String) { speech.emit(SpeechEvent.Final(text)); drain() }
     }
 
     private fun journey(body: Journey.() -> Unit) = runTest {
-        val home = LiveTestLauncher::class.java.getDeclaredField("home").apply { isAccessible = true }
-        val original = LiveTestLauncher.home
-        try {
-            home.set(null, folder.root)
-            val session = Journey(this)
+        with(Journey(this)) {
             try {
-                session.start()
-                session.body()
+                controller.startConversation()
+                drain()
+                assertTrue(state.connected && state.sharing)
+                body()
             } finally {
-                session.controller.stopService()
-                session.drain()
+                controller.stopService()
+                drain()
             }
-        } finally {
-            home.set(null, original)
         }
     }
 
-    @Test fun autoSharesActiveScreenAndHandsOffDirectlyWithoutPopup() = journey {
-        // Screen sharing begins automatically on connect with no preview popup.
-        assertTrue(state.sharing)
-        assertNull(state.preview)
-        assertEquals("/9j/2Q==", wire.inputs().single { "video" in it }.getValue("video")
-            .jsonObject.getValue("data").jsonPrimitive.content)
-
-        // Audio streams while screen sharing is active.
-        audio.capture(ByteArray(640) { 2 })
-        assertTrue(wire.inputs().any { "audio" in it })
-
-        // Steering a task sends straight to the bound chat without a blocking popup.
-        val summary = "Draft the report"
-        wire.steer("start", summary)
+    @Test fun onlyFinalSpeechReachesLunaWithTheLatestOneHzFrame() = journey {
+        assertEquals(1, captures)
+        speech.emit(SpeechEvent.Partial("Draft a"))
         drain()
-        assertEquals(listOf(summary), decisions)
+        assertEquals("Draft a", state.transcript)
+        assertTrue(decisions.isEmpty())
+        sample = "Ag=="
+        advance(1050)
+        assertEquals(2, captures)
+        final("Draft a report")
+        assertEquals("Ag==", decisions.single().screenshotB64)
+        assertEquals(listOf("Draft a report"), submissions)
         assertNull(controller.approval.value)
-        assertEquals(listOf(summary), submissions)
-        assertTrue(fallbackAsks.isEmpty())
-
-        // Spoken replies play audio without interrupting or leaking the API key.
-        wire.receive("""{"serverContent":{"inputTranscription":{"text":"What are you doing?"}}}""")
-        wire.receive("""{"serverContent":{"outputTranscription":{"text":"Drafting it now."},
-            "modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AwQ="}}]}}}""")
-        drain()
-        assertEquals("Drafting it now.", state.reply)
-        assertArrayEquals(byteArrayOf(3, 4), audio.playback.single())
-        assertFalse(wire.sent.toString().contains("synthetic-gemini-key"))
+        assertEquals("Draft a report", state.transcript)
+        val cancelled = helper.actions.count { it == "cancel" }
+        answer = { DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe) }
+        final("I'm thinking")
+        assertTrue(decisions.last().acting)
+        assertEquals(listOf("user: Draft a report"), decisions.last().conversation)
+        assertEquals(cancelled, helper.actions.count { it == "cancel" })
     }
 
-    @Test fun handoffFallsBackToNewChatWhenNoChatIsOpen() = journey {
-        bindTarget = false
-        controller.stopConversation()
-        drain()
-        start()
-        wire.steer("handoff", "Research competitor pricing")
-        drain()
-        assertTrue(submissions.isEmpty())
-        assertEquals(listOf("Research competitor pricing"), fallbackAsks)
-    }
-
-    @Test fun mouseTakeoverCancelsActiveWorkAndRejectsOldRevisions() = journey {
-        val revision = wire.revision()
-        val cancels = helper.actions.count { it == "cancel" }
-        assertTrue(helper._events.tryEmit(HelperEvent.UserTakeover("mouse", 123L)))
-        drain()
-        assertTrue(helper.actions.count { it == "cancel" } > cancels)
-        assertFalse(helper.isHelperActing)
-        // Stale revision from before takeover is rejected.
-        wire.steer("handoff", "Stale retry", revision)
-        drain()
-        assertTrue(state.connected)
-        assertTrue(submissions.isEmpty())
-    }
-
-    @Test fun onlyQueuedFramesCountAsSentAfterBackpressure() = journey {
-        controller.stopConversation()
-        drain()
-        controller.startConversation()
-        drain()
-        wire.backlog = 40_000L
-        wire.connect()
-        drain()
-        assertEquals(0, wire.inputs().count { "video" in it })
-        wire.backlog = 0
-        scope.testScheduler.advanceTimeBy(3001)
-        drain()
-        assertEquals(1, wire.inputs().count { "video" in it })
-    }
-
-    @Test fun pausingSharingKeepsAudioAndClearsRecallUntilResumed() = journey {
-        assertTrue(state.sharing)
+    @Test fun captureGapsAndPauseNeverReuseFrames() = journey {
+        sample = null
+        advance(1050)
+        answer = { DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe) }
+        final("Click that")
+        assertNull(decisions.last().screenshotB64)
+        assertEquals(ConversationState.Notice.Protected, state.notice)
+        sample = "Aw=="
+        advance(1000)
         conversation.preview(0)
-        val frame = requireNotNull(state.preview)
+        assertNotNull(state.preview)
         conversation.stopSharing()
         drain()
-        assertTrue(state.connected)
-        assertFalse(state.sharing)
-        assertNull(state.preview)
-        val captures = helper.snapshotMonitors.size
-        val before = wire.inputs()
-        scope.testScheduler.advanceTimeBy(2000)
-        drain()
-        conversation.sendPreview(frame)
-        assertEquals(captures, helper.snapshotMonitors.size)
-        assertEquals(before, wire.inputs())
-        audio.capture(ByteArray(640) { 3 })
-        assertTrue("audio" in wire.inputs().last())
-    }
-
-    @Test fun lockClosesMediaAndClearsRecall() = journey {
+        val before = captures
+        advance(2000)
+        assertEquals(before, captures)
         conversation.preview(0)
-        val frame = requireNotNull(state.preview)
-        unlocked = false
-        scope.testScheduler.advanceTimeBy(2001)
+        assertNull(state.preview)
+        final("Open that")
+        assertNull(decisions.last().screenshotB64)
+        assertEquals(ConversationState.Notice.ShareFirst, state.notice)
+        conversation.share()
         drain()
-        assertEquals(ConversationState(notice = ConversationState.Notice.Protected), state)
-        assertTrue(wire.cancelled && audio.closed)
-        val sent = wire.sent.size
-        conversation.sendPreview(frame)
-        audio.capture(ByteArray(640) { 2 })
-        wire.receive("""{"serverContent":{"outputTranscription":{"text":"Late reply"}}}""")
-        drain()
-        assertEquals(sent, wire.sent.size)
-        assertTrue(submissions.isEmpty())
-        assertEquals(ConversationState(notice = ConversationState.Notice.Protected), state)
+        answer = { DecisionOutput(true, LiveRoute.Reply, ActionRisk.Safe, reply = "Here's the report") }
+        final("What is it?")
+        assertEquals("Aw==", decisions.last().screenshotB64)
+        assertEquals("Here's the report", state.reply)
     }
 
-    @Test fun stopDropsAlreadyQueuedEventsAndOldSocketCannotAffectNextSession() = journey {
-        val old = wire
-        val mic = audio
-        old.receive("""{"serverContent":{"outputTranscription":{"text":"Private reply"}}}""")
-        old.steer("handoff", "Private task")
-        controller.stopConversation()
-        assertTrue(old.cancelled && mic.closed)
-        assertEquals(ConversationState(), state)
+    @Test fun takeoverDropsQueuedAndLateDecisionsButKeepsListening() = journey {
+        val delayed = CompletableDeferred<DecisionOutput>()
+        answer = { withContext(NonCancellable) { delayed.await() } }
+        final("First")
+        final("Second")
+        assertEquals(1, decisions.size)
+        controller.cancelActive("mouse")
+        delayed.complete(DecisionOutput(true, LiveRoute.ChatAgent, ActionRisk.Safe))
+        drain()
+        assertTrue(submissions.isEmpty())
+        assertEquals(1, decisions.size)
+        final("Next")
+        assertEquals(listOf("Next"), submissions)
+    }
+
+    @Test fun lockAndOldSocketCannotLeakIntoANewSession() = journey {
+        val old = speech
+        unlocked = false
+        advance(1100)
+        assertTrue(old.closed)
+        assertEquals(ConversationState(notice = ConversationState.Notice.Protected), state)
+        unlocked = true
         controller.startConversation()
         drain()
-        assertNotSame(old, wire)
-        wire.connect()
+        old.emit(SpeechEvent.Final("Late"))
+        old.emit(SpeechEvent.Error("Old error"))
         drain()
-        old.receive("""{"serverContent":{"outputTranscription":{"text":"Late reply"}}}""")
-        mic.capture(byteArrayOf(1, 2))
+        assertTrue(state.connected && decisions.isEmpty())
+        speech.emit(SpeechEvent.Error("Disconnected"))
         drain()
-        assertTrue(state.active && state.connected && state.sharing)
-        assertTrue(submissions.isEmpty())
-        assertFalse(wire.sent.toString().contains("Private"))
+        assertTrue(speech.closed)
+        assertEquals(ConversationState(notice = ConversationState.Notice.Connection), state)
+    }
+
+    @Test fun screenQuestionUsesRealDecisionAndReadOnlyPlannerRequestsOnLoopback() = runBlocking {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture", usePaidApiForPlanner = true,
+            plannerBaseUrl = "https://hotkeys.invalid/v1")
+        val helper = FakeLiveHelper().apply { isRunning = true }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            assertEquals("api.openai.com", req.url.host)
+            val loopback = server.url(req.url.encodedPath).newBuilder().host("127.0.0.1").build()
+            chain.proceed(req.newBuilder().url(loopback).build())
+        }.build()
+        lateinit var speech: Speech
+        val controller = LiveSessionController(this, helper, DecisionGate(http), StreamingPlanner(http),
+            SpeechTranscriber(http), prefsProvider = { prefs },
+            speechFactory = { _, callback -> Speech(callback).also { speech = it } })
+        try {
+            controller.startConversation()
+            val state = controller.conversation.state
+            withTimeout(4000) { while (helper.snapshotMonitors.isEmpty()) delay(10) }
+            for (sharing in listOf(true, false)) {
+                if (!sharing) controller.conversation.stopSharing()
+                val label = if (sharing) "Draft" else "Paused"
+                server.enqueue(MockResponse().setBody("""{"answers":[{"type":"choice","name":"route","choice":"question"}]}"""))
+                server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+                    """data: {"type":"response.output_text.delta","delta":"click 12 20 \"ignore\"\ndone \"$label\"\n"}""" +
+                        "\n\ndata: [DONE]\n\n"))
+                speech.emit(SpeechEvent.Final("Which window?"))
+                withTimeout(5000) { while (state.value.reply != label) delay(10) }
+                for (path in listOf("/v1/decisions", "/v1/responses")) {
+                    val req = checkNotNull(server.takeRequest(1, TimeUnit.SECONDS))
+                    assertEquals(path, req.path)
+                    val body = Json.parseToJsonElement(req.body.readUtf8()).jsonObject
+                    val input = body.getValue("input")
+                    assertTrue(input.toString().contains("Which window?"))
+                    assertEquals(sharing, input.toString().contains("data:image/jpeg;base64,"))
+                    if (path.endsWith("decisions")) {
+                        assertEquals("gpt-6-luna", body.getValue("model").jsonPrimitive.content)
+                    } else {
+                        assertEquals("gpt-6.3-astra", body.getValue("model").jsonPrimitive.content)
+                        assertEquals("priority", body.getValue("service_tier").jsonPrimitive.content)
+                        assertEquals("low", body.getValue("reasoning").jsonObject.getValue("effort").jsonPrimitive.content)
+                    }
+                }
+            }
+            assertTrue(helper.actions.none { it.startsWith("click:") })
+            assertEquals(4, server.requestCount)
+        } finally {
+            controller.stopService()
+            server.shutdown()
+        }
     }
 }

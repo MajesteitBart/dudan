@@ -17,6 +17,7 @@ import okio.ByteString
 
 interface RealtimeSpeech : AutoCloseable {
     fun start()
+    fun discardPending() {}
 }
 
 sealed interface SpeechEvent {
@@ -82,6 +83,10 @@ class OpenAiRealtimeSpeech internal constructor(
         lastActivity = now()
         socket = factory.newWebSocket(request, Listener())
         watchdog.scheduleWithFixedDelay(::checkTimeout, 1, 1, TimeUnit.SECONDS)
+    }
+
+    override fun discardPending() = synchronized(lock) {
+        transcripts.discardPending(detector.speaking)
     }
 
     internal fun checkTimeout() = guarded(::checkDeadlines)

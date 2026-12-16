@@ -49,6 +49,7 @@ internal class RealtimeVoiceDetector(
     private val commit: () -> Unit,
 ) {
     private val lead = ArrayDeque<ByteArray>()
+    private var noiseRms = 70.0
     private var voiced = 0
     private var quiet = 0
     private var frames = 0
@@ -61,8 +62,13 @@ internal class RealtimeVoiceDetector(
             val sample = (frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 255)
             energy += sample * sample
         }
-        val speech = energy >= 160L * 160 * (frame.size / 2) // about -46 dBFS
+        // Let quiet rooms lower the onset threshold. Use hysteresis so softer syllables
+        // inside a phrase survive. Only learn the ambient level between utterances.
+        val rms = kotlin.math.sqrt(energy.toDouble() / (frame.size / 2))
+        val threshold = if (speaking) maxOf(44.0, noiseRms * 1.5) else maxOf(70.0, noiseRms * 2.4)
+        val speech = rms >= threshold
         if (!speaking) {
+            if (!speech) noiseRms = (0.95 * noiseRms + 0.05 * rms).coerceIn(16.0, 400.0)
             voiced = if (speech) voiced + 1 else 0
             if (voiced < 3) {
                 // Keep 200 ms of onset, including quiet consonants. Java Sound reuses its buffer.

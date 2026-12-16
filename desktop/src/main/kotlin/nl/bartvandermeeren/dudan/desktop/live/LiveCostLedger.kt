@@ -26,13 +26,13 @@ enum class LiveService(val provider: String) {
     OpenAiSpeech("OpenAI"),
     MistralSpeech("Mistral"),
     JevClef("Jev/Clef"),
-    Gemini("Google");
+    Gemini("Google"); // Decode historical ledger entries only.
 
     fun account(prefs: LivePrefs): String? = with(prefs) {
         val key = when (this@LiveService) {
             Planner, Luna, OpenAiSpeech -> openAiApiKey
             MistralSpeech -> sttApiKey
-            Gemini -> geminiApiKey
+            Gemini -> return null
             JevClef -> decisionApiKey
         }.trim()
         if (key.isEmpty()) return null
@@ -47,7 +47,7 @@ enum class LiveService(val provider: String) {
             OpenAiSpeech -> listOf(plannerBaseUrl, "gpt-4o-mini-transcribe", "whisper-1")
             MistralSpeech -> listOf("api.mistral.ai", "voxtral-mini-latest")
             JevClef -> listOf(decisionEndpoint)
-            Gemini -> listOf(geminiModel)
+            Gemini -> return null
         }
         if (destination.any { it.isBlank() }) return null
         digest(Json.encodeToString(listOf(name, account) + destination))
@@ -155,11 +155,6 @@ class LiveCostLedger(
     fun usedMicros(billing: LiveBilling): Long = access(billing.ledgerId) { it to it.used("$month/") }
 
     internal fun charges(billing: LiveBilling): Map<String, LiveCharges> = access(billing.ledgerId) { it to it.charges }
-
-    fun reserveGemini(prefs: LivePrefs, model: String): LiveReservation {
-        guard(model == prefs.geminiModel, "Gemini model differs from the verified price.")
-        return reserve(prefs, LiveService.Gemini)
-    }
 
     fun reserve(prefs: LivePrefs, service: LiveService): LiveReservation {
         val policy = prefs.billing

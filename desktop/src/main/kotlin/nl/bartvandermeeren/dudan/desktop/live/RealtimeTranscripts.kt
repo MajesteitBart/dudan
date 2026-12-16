@@ -21,6 +21,13 @@ internal class RealtimeTranscripts {
     private val turns = mutableMapOf<String, Turn>()
     private val finished = mutableSetOf<String>()
     private var previous: String? = null
+    private var discarded = 0
+
+    // A final transcript can arrive well after the user takes over. Keep matching its
+    // acknowledgment to maintain protocol order, but never turn it into a new command.
+    fun discardPending(speaking: Boolean) {
+        discarded = pending.size + if (speaking) 1 else 0
+    }
 
     fun committedLocally(now: Long) {
         check(pending.size < 8)
@@ -84,7 +91,7 @@ internal class RealtimeTranscripts {
                 // Keep tombstones for this session so even replayed acks cannot revive old items.
                 check(finished.size < 8192)
                 finished.add(head)
-                if (text.isNotEmpty()) add(SpeechEvent.Final(text))
+                if (discarded > 0) discarded-- else if (text.isNotEmpty()) add(SpeechEvent.Final(text))
             }
         }
     }

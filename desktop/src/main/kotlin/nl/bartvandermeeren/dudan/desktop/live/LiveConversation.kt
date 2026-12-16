@@ -2,9 +2,11 @@ package nl.bartvandermeeren.dudan.desktop.live
 
 import java.util.Base64
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import nl.bartvandermeeren.dudan.desktop.liveText
 
 data class ConversationState(
     val active: Boolean = false,
@@ -14,158 +16,155 @@ data class ConversationState(
     val missed: Boolean = false,
     val notice: Notice? = null,
     val reply: String = "",
+    val transcript: String = "",
 ) {
-    enum class Notice { Idle, Funding, Connection, Protected, Expired, ShareFirst, Limit }
+    enum class Notice { Funding, Connection, Protected, ShareFirst, Routing }
 }
 
-/** Lives on the controller's UI scope. A callback from any older socket loses its lease on close. */
+/** UI-scope owner of the microphone, the 1 Hz sample buffer and ordered final transcripts. */
 internal class LiveConversation(
     private val scope: CoroutineScope,
     private val helper: LiveHelper,
     private val memory: LiveMemory,
-    private val budget: LiveTokenBudget,
-    private val factory: (String, (GeminiEvent) -> Unit) -> GeminiLiveClient,
-    private val steer: (Steering) -> Unit,
+    private val factory: (String, (SpeechEvent) -> Unit) -> RealtimeSpeech,
+    private val route: suspend (String, String?) -> Unit,
+    private val explain: (String, String?) -> Unit,
     private val release: () -> Unit,
-    private val usageChanged: () -> Unit,
 ) {
     private val mutable = MutableStateFlow(ConversationState())
     val state = mutable.asStateFlow()
     val active get() = state.value.active
     private var epoch = 0L
+    @Volatile private var inputGeneration = 0L
     private var prefs: LivePrefs? = null
-    private var client: GeminiLiveClient? = null
+    private var client: RealtimeSpeech? = null
     private var watchdog: Job? = null
     private var sharing: Job? = null
     private val recall = ScreenRecall()
-    private var frames = 0
-    private var userPausedSharing = false
+    private var finals: Channel<String>? = null
+    private var routing: Job? = null
 
     fun matches(value: LivePrefs) = prefs?.let {
-        it.enabled == value.enabled && it.geminiApiKey == value.geminiApiKey &&
-            it.geminiModel == value.geminiModel &&
-            it.activationMode == value.activationMode && it.chatGpt.subject == value.chatGpt.subject &&
-            it.openAiApiKey == value.openAiApiKey && it.meteredPlanner == value.meteredPlanner
+        it.enabled == value.enabled && it.activationMode == value.activationMode &&
+            it.chatGpt.subject == value.chatGpt.subject && it.openAiApiKey == value.openAiApiKey &&
+            it.meteredPlanner == value.meteredPlanner && it.plannerBaseUrl == value.plannerBaseUrl
     } == true
 
-    fun indicator() = if (state.value.sharing) "Gemini Live • Mic + screen" else "Gemini Live • Mic"
+    fun indicator() = if (state.value.sharing) liveText("Mic and screen", "Microfoon en scherm")
+        else liveText("Microphone on", "Microfoon aan")
+
+    private suspend fun unlocked() = helper.isRunning &&
+        runCatching { helper.isDesktopUnlocked() }.getOrDefault(false)
 
     fun start(value: LivePrefs) {
         if (active || !value.enabled || !helper.isRunning) return
         val id = ++epoch
         memory.clear()
         prefs = value
-        userPausedSharing = false
         mutable.value = ConversationState(active = true)
         watchdog = scope.launch {
-            if (value.geminiApiKey.isBlank()) {
-                stop(ConversationState.Notice.Funding)
-                return@launch
-            }
-            if (!runCatching { helper.isDesktopUnlocked() }.getOrDefault(true)) {
-                if (epoch == id) stop(ConversationState.Notice.Protected)
-                return@launch
-            }
-            if (id != epoch) return@launch
+            if (value.openAiApiKey.isBlank()) return@launch stop(ConversationState.Notice.Funding)
             try {
-                client = factory(value.geminiApiKey) { event ->
-                    scope.launch { if (epoch == id) receive(event) }
-                }
-                client?.start()
                 while (isActive && epoch == id) {
-                    delay(2000)
-                    val unlocked = runCatching { helper.isDesktopUnlocked() }.getOrDefault(true)
+                    val safe = unlocked()
                     if (epoch != id) return@launch
-                    if (!unlocked || !helper.isRunning) return@launch stop(ConversationState.Notice.Protected)
+                    if (!safe) return@launch stop(ConversationState.Notice.Protected)
+                    if (client == null) {
+                        val speech = factory(value.openAiApiKey.trim()) { event ->
+                            val generation = inputGeneration
+                            scope.launch callback@{
+                                if (epoch != id) return@callback
+                                if (generation == inputGeneration || event is SpeechEvent.Error || event == SpeechEvent.Ready) {
+                                    receive(event)
+                                }
+                            }
+                        }
+                        client = speech
+                        speech.start()
+                    }
+                    delay(1000)
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
             } catch (_: Exception) {
                 if (epoch == id) stop(ConversationState.Notice.Connection)
             }
         }
     }
 
-    private fun receive(event: GeminiEvent) {
+    private fun receive(event: SpeechEvent) {
         when (event) {
-            is GeminiEvent.Ready -> {
+            SpeechEvent.Ready -> if (!state.value.connected) {
                 mutable.update { it.copy(connected = true, notice = null) }
-                context()
-                if (!userPausedSharing && !state.value.sharing) {
-                    startSharingLoop()
-                }
+                share()
             }
-            is GeminiEvent.User -> memory.add("user", event.text)
-            is GeminiEvent.Reply -> {
-                memory.add("assistant", event.text)
-                mutable.update { it.copy(reply = (it.reply + event.text).takeLast(300)) }
-            }
-            is GeminiEvent.Directive -> {
-                val change = memory.accept(event.json) ?: return
-                steer(change)
-                context()
-            }
-            is GeminiEvent.Recall -> preview(event.secondsAgo)
-            is GeminiEvent.Usage -> {
-                budget.recordPlannerTurn("", event.inputTokens, event.outputTokens, frames, isGeminiLive = true)
-                frames = 0
-                usageChanged()
-            }
-            is GeminiEvent.Error -> stop(if (event.idle) ConversationState.Notice.Idle else ConversationState.Notice.Connection)
+            is SpeechEvent.Partial -> mutable.update { it.copy(transcript = event.text.takeLast(600)) }
+            is SpeechEvent.Final -> text(event.text)
+            is SpeechEvent.Error -> stop(ConversationState.Notice.Connection)
         }
     }
 
-    fun context() { if (state.value.connected) client?.sendContext(memory.context()) }
+    fun invalidatePending() {
+        inputGeneration++
+        client?.discardPending()
+        finals?.cancel()
+        finals = null
+        routing?.cancel()
+        routing = null
+    }
+
     fun text(text: String) {
         if (!state.value.connected || text.isBlank()) return
-        memory.add("user", text)
-        client?.sendText(text)
+        mutable.update { it.copy(transcript = text.takeLast(600), notice = null) }
+        val queue = finals ?: Channel<String>(8).also { turns ->
+            finals = turns
+            routing = scope.launch {
+                for (utterance in turns) {
+                    // A queued utterance never carries an old screenshot across a capture gap.
+                    val frame = if (state.value.sharing) recall.at(0) else null
+                    route(utterance, frame?.let { Base64.getEncoder().encodeToString(it.jpeg) })
+                }
+            }
+        }
+        if (queue.trySend(text.trim()).isFailure) {
+            release()
+            notice(ConversationState.Notice.Routing)
+        }
     }
 
-    fun allows(frame: HelperFrame) = true
+    fun reply(text: String) { mutable.update { it.copy(reply = text.take(1200)) } }
+    fun notice(value: ConversationState.Notice) { mutable.update { it.copy(notice = value) } }
+    fun dismissNotice() { mutable.update { it.copy(notice = null) } }
 
     fun share() {
-        if (!state.value.connected) return
-        userPausedSharing = false
-        if (!state.value.sharing) startSharingLoop()
-    }
-
-    private fun startSharingLoop() {
         if (!state.value.connected || state.value.sharing) return
-        sharing?.cancel()
         mutable.update { it.copy(sharing = true, preview = null, notice = null) }
         val id = epoch
         sharing = scope.launch {
-            try {
-                while (isActive && epoch == id && state.value.sharing) {
-                    val frame = runCatching {
-                        helper.snapshot(maxWidth = 1024, quality = 72, includeWindows = false)
-                    }.getOrNull()
-                    ensureActive()
-                    if (id != epoch || !state.value.sharing) return@launch
-                    if (frame != null && frame.jpegB64.isNotBlank()) {
-                        val jpeg = Base64.getDecoder().decode(frame.jpegB64)
-                        recall.changed(jpeg)
-                        if (client?.sendFrame(jpeg) == true) frames++
-                        val preview = state.value.preview
-                        if (preview != null && !recall.contains(preview)) dismissPreview()
-                    }
-                    delay(1000)
-                }
-            } catch (cancel: CancellationException) {
-                throw cancel
+            while (isActive && epoch == id && state.value.sharing) {
+                val started = System.nanoTime()
+                val jpeg = runCatching {
+                    val frame = helper.snapshot(maxWidth = 1024, quality = 72, includeWindows = false)
+                    Base64.getDecoder().decode(frame.jpegB64)
+                }.getOrNull()
+                ensureActive()
+                if (id != epoch || !state.value.sharing) return@launch
+                recall.changed(jpeg ?: byteArrayOf())
+                val preview = state.value.preview
+                if (preview != null && !recall.contains(preview)) dismissPreview()
+                // Include native capture time in the interval. Never try to catch up with a burst.
+                delay((1000 - (System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L))
             }
         }
     }
 
-    fun confirmWindow(preview: RecalledFrame) {
-        share()
-    }
-
-    fun stopSharing(notice: ConversationState.Notice? = null) {
-        userPausedSharing = true
+    fun stopSharing() {
+        if (!state.value.sharing) return
         sharing?.cancel()
         sharing = null
         recall.clear()
-        mutable.update { it.copy(sharing = false, preview = null, missed = false, notice = notice) }
+        mutable.update { it.copy(sharing = false, preview = null, missed = false, notice = null) }
+        release()
     }
 
     fun preview(secondsAgo: Int) {
@@ -173,17 +172,14 @@ internal class LiveConversation(
         mutable.update { it.copy(preview = frame, missed = frame == null) }
     }
 
-    fun dismissNotice() { mutable.update { it.copy(notice = null) } }
-
     fun dismissPreview() {
         mutable.update { it.copy(preview = null, missed = false) }
     }
 
     fun sendPreview(frame: RecalledFrame) {
-        if (state.value.preview !== frame || !recall.contains(frame)) return
-        if (client?.sendRecalledFrame(frame.jpeg) != true) return
-        frames++
-        client?.sendText("This is an earlier screen frame. Explain what was shown here.")
+        if (!state.value.sharing || state.value.preview !== frame || !recall.contains(frame)) return
+        explain(liveText("What was shown in this earlier image?", "Wat was er op dit eerdere beeld te zien?"),
+            Base64.getEncoder().encodeToString(frame.jpeg))
         dismissPreview()
     }
 
@@ -192,7 +188,6 @@ internal class LiveConversation(
         epoch++
         watchdog?.cancel()
         sharing?.cancel()
-        userPausedSharing = false
         mutable.value = ConversationState(notice = notice)
         release()
         val previous = client
@@ -200,7 +195,6 @@ internal class LiveConversation(
         prefs = null
         recall.clear()
         memory.clear()
-        frames = 0
         runCatching { previous?.close() }
     }
 }

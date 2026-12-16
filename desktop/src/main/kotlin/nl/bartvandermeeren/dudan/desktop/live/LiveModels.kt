@@ -54,7 +54,6 @@ data class LivePrefs(
     val hotkey: String = DEFAULT_HOTKEY,
     val chatGpt: ChatGptAuth = ChatGptAuth(),
     val openAiApiKey: String = "",
-    val geminiApiKey: String = "",
     val decisionProvider: DecisionProvider = DecisionProvider.OpenAiDecisions,
     val decisionEndpoint: String = "",
     val decisionApiKey: String = "",
@@ -72,7 +71,6 @@ data class LivePrefs(
     val rollingContextDir: String = "",
     val billing: LiveBilling = LiveBilling(),
     val usePaidApiForPlanner: Boolean = false,
-    val geminiModel: String = "gemini-4-live",
 ) {
     val meteredPlanner: Boolean get() = usePaidApiForPlanner || LiveService.Planner in billing.grants
     val hasPlannerCredentials: Boolean

@@ -124,8 +124,8 @@
     <string name="desktop_live_session_title">Livesessie met OpenAI</string>
     <string name="desktop_live_session_start">Livesessie starten</string>
     <string name="desktop_live_session_stop">Livesessie stoppen</string>
-    <string name="desktop_live_session_detail">OpenAI zet het geluid van je microfoon direct om in tekst. Dudan maakt ongeveer elke seconde een opname van je actieve scherm. Bij een opdracht stuurt Dudan een recente, relevante opname naar Astra als die beschikbaar is. Je kunt scherm delen altijd pauzeren.</string>
-    <string name="desktop_live_session_tray">Microfoongeluid gaat naar OpenAI. Dudan legt je scherm circa elke seconde vast. Bij opdrachten krijgt Astra zo nodig een recent beeld.</string>
+    <string name="desktop_live_session_detail">OpenAI zet je spraak direct om in tekst. Dudan legt je scherm ongeveer elke seconde vast. Luna krijgt bij elke uitgesproken zin het laatste beeld. Astra beantwoordt vragen en voert opdrachten uit. Je kunt scherm delen altijd pauzeren.</string>
+    <string name="desktop_live_session_tray">OpenAI krijgt je microfoongeluid en bij elke zin het laatste schermbeeld. Astra beantwoordt vragen en voert opdrachten uit.</string>
     <string name="desktop_live_session_key">Sla je OpenAI API-sleutel op bij API-sleutels om te starten.</string>
     <string name="desktop_live_session_enable">Zet Dudan Live aan om te starten.</string>
     <string name="desktop_live_session_wait">Wachten op de Windows-helper…</string>

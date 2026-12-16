@@ -31,7 +31,7 @@ class LiveCostLedgerTest {
     @get:Rule val folder = TemporaryFolder()
     private val dir get() = folder.root
     private val ledger by lazy { LiveCostLedger(dir) }
-    private val prefs = LivePrefs(openAiApiKey = "synthetic-key", sttApiKey = "fake-speech", geminiApiKey = "fake-google")
+    private val prefs = LivePrefs(openAiApiKey = "synthetic-key", sttApiKey = "fake-speech")
     private val plan = PlannerRequest("test", HelperFrame(jpegB64 = "AA=="), emptyList(), emptyList(), 1)
 
     private fun funded(service: LiveService, base: LivePrefs = prefs, cap: Long = 100, funds: Long = cap) =
@@ -58,8 +58,8 @@ class LiveCostLedgerTest {
         results[2].close()
         assertEquals(82L, LiveCostLedger(dir).usedMicros(paid.billing))
         assertEquals(20L, ledger.charges(paid.billing).values.single().inputTokens)
-        val other = funded(LiveService.Gemini, paid)
-        LiveCostLedger(dir).reserveGemini(other, "gemini-4-live").use { it.settle(10, 90, 50, 2000) }
+        val other = funded(LiveService.MistralSpeech, paid)
+        LiveCostLedger(dir).reserve(other, LiveService.MistralSpeech).use { it.settle(10, 90, 50, 2000) }
         assertThrows(LiveCostException::class.java) { ledger.reserve(paid, LiveService.Luna) }
         assertFalse(File(dir, "live-costs.json").readText().contains("synthetic-key"))
         Unit
@@ -86,7 +86,7 @@ class LiveCostLedgerTest {
         val changed = funded(LiveService.Luna, paid.copy(openAiApiKey = "another"), funds = 10)
         assertThrows(LiveCostException::class.java) { ledger.reserve(changed, LiveService.Luna) }
         assertThrows(LiveCostException::class.java) { ledger.approve(prefs, LiveService.Luna, 100, 100, 0) }
-        assertThrows(LiveCostException::class.java) { ledger.reserveGemini(funded(LiveService.Gemini), "different") }
+        assertNull(LiveService.Gemini.account(prefs))
     }
 
     @Test fun expiredFundingCorruptHistoryAndMissingLedgerFailClosed() {

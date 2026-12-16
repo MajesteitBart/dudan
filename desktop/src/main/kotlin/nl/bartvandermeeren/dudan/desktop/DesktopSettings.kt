@@ -119,7 +119,6 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val sttApiKey: String = "",
         val billing: LiveBilling = LiveBilling(),
         val usePaidApiForPlanner: Boolean = false,
-        val geminiModel: String = "gemini-4-live",
         val plannerModel: String = LivePrefs.DEFAULT_PLANNER_MODEL,
         val plannerServiceTier: String = LivePrefs.DEFAULT_PLANNER_TIER,
         val plannerBaseUrl: String = LivePrefs.DEFAULT_OPENAI_BASE_URL,
@@ -265,7 +264,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
             val linked = if (next.billing.ledgerId.isEmpty() && before.billing.ledgerId.isNotEmpty()) {
                 next.copy(billing = LiveBilling(ledgerId = before.billing.ledgerId))
             } else next
-            current.copy(live = linked.toStored())
+            // Preserve the retired credential as opaque encrypted data on upgrades.
+            current.copy(live = linked.toStored().copy(geminiApiKey = current.live.geminiApiKey))
         }
     }
 
@@ -323,7 +323,6 @@ class DesktopSettings(val dir: File = defaultDir()) {
             scopes = chatGpt.scopes,
         ),
         openAiApiKey = unprotect(openAiApiKey),
-        geminiApiKey = unprotect(geminiApiKey),
         decisionProvider = DecisionProvider.fromId(decisionProvider),
         decisionEndpoint = decisionEndpoint,
         decisionApiKey = unprotect(decisionApiKey),
@@ -331,7 +330,6 @@ class DesktopSettings(val dir: File = defaultDir()) {
         sttApiKey = unprotect(sttApiKey),
         billing = billing,
         usePaidApiForPlanner = usePaidApiForPlanner,
-        geminiModel = geminiModel,
         plannerModel = plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
         plannerServiceTier = plannerServiceTier.ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },
         plannerBaseUrl = plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL },
@@ -359,7 +357,6 @@ class DesktopSettings(val dir: File = defaultDir()) {
             scopes = chatGpt.scopes,
         ),
         openAiApiKey = protect(openAiApiKey.trim()),
-        geminiApiKey = protect(geminiApiKey.trim()),
         decisionProvider = decisionProvider.id,
         decisionEndpoint = decisionEndpoint.trim(),
         decisionApiKey = protect(decisionApiKey.trim()),
@@ -367,7 +364,6 @@ class DesktopSettings(val dir: File = defaultDir()) {
         sttApiKey = protect(sttApiKey.trim()),
         billing = billing,
         usePaidApiForPlanner = usePaidApiForPlanner,
-        geminiModel = geminiModel,
         plannerModel = plannerModel.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
         plannerServiceTier = plannerServiceTier.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },
         plannerBaseUrl = plannerBaseUrl.trim().ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL },

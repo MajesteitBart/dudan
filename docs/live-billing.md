@@ -1,10 +1,9 @@
 # Windows Live billing and credentials
 
-Screen actions default to ChatGPT sign-in (`gpt-6.3-astra` at low reasoning with `priority` tier). Saving an OpenAI API key does not switch Astra to the paid API automatically. To bill screen actions to your OpenAI API key instead of ChatGPT, turn on **Use OpenAI API key for screen actions** under **ChatGPT account** in Settings > Dudan Live.
+A live session uses your OpenAI API key for [streaming transcription](https://developers.openai.com/api/docs/guides/realtime-transcription) (`gpt-live-transcribe`) and [Decisions](https://developers.openai.com/api/docs/guides/decisions) (`gpt-6-luna`). With sharing on, each finished phrase includes the latest available screen image. The session connects directly to OpenAI. Custom transcription and routing endpoints apply only to individual commands.
 
-Saved API keys are encrypted locally with Windows DPAPI and connect directly to each provider:
-- **Gemini API key:** Gemini Live voice and screen conversation (`gemini-4-live`).
-- **OpenAI API key:** Luna command routing (`gpt-6-luna`), OpenAI speech transcription (`gpt-4o-mini-transcribe` / `whisper-1`), and optional API-billed screen planning when explicitly toggled on.
-- **Mistral API key (optional):** Mistral speech transcription (`voxtral-mini-latest`).
+Astra answers questions and plans screen actions through your ChatGPT sign-in by default. Live requests `gpt-6.3-astra` with low reasoning and the `priority` tier. To use API billing for Astra, turn on **Use OpenAI API key for screen actions** in Settings > Dudan Live. Dudan never switches to API billing on its own.
 
-An informational session token and cost counter stays visible under **Providers and models** and can be reset at any time.
+Individual commands can use OpenAI speech transcription (`gpt-4o-mini-transcribe` or `whisper-1`) or a separate Mistral key (`voxtral-mini-latest`). Windows encrypts saved keys using DPAPI. An upgrade leaves the retired Google key encrypted and unused.
+
+The local meter estimates planner usage and individual speech clips. It excludes streaming transcription and Luna charges. Check your provider account for actual costs. Resetting the meter clears only local estimates.

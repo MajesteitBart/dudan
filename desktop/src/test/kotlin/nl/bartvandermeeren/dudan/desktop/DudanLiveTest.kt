@@ -306,7 +306,6 @@ class DudanLiveTest {
                         scopes = listOf("openid", ChatGptOAuth.SHARING_SCOPE),
                     ),
                     openAiApiKey = "sk-live-secret-openai-999",
-                    geminiApiKey = "test-stored-key",
                     rollingContextDir = "demo-folder",
                     decisionProvider = DecisionProvider.JevClef,
                     decisionEndpoint = "https://clef.example.test/decide",
@@ -321,10 +320,24 @@ class DudanLiveTest {
             assertFalse("ChatGPT access token leaked", "oauth-access-secret-111" in raw)
             assertFalse("ChatGPT refresh token leaked", "oauth-refresh-secret-222" in raw)
             assertFalse("OpenAI key leaked in plaintext", "sk-live-secret-openai-999" in raw)
-            assertFalse("test-stored-key" in raw)
             assertFalse("Decision key leaked in plaintext", "clef-secret-444" in raw)
             assertFalse("Mistral key leaked in plaintext", "mistral-secret-333" in raw)
 
+            // Simulate upgrading a profile containing a retired, opaque encrypted key.
+            val oldSettings = Json.parseToJsonElement(raw).jsonObject
+            val oldLive = oldSettings.getValue("live").jsonObject
+            val upgraded = buildJsonObject {
+                oldSettings.forEach { (key, value) -> put(key, value) }
+                put("live", buildJsonObject {
+                    oldLive.forEach { (key, value) -> put(key, value) }
+                    put("geminiApiKey", "opaque-old-ciphertext")
+                    put("geminiModel", "retired")
+                })
+            }
+            File(dir, "settings.json").writeText(upgraded.toString())
+            val opened = DesktopSettings(dir)
+            opened.setLivePrefs { it.copy(overlayAccentHex = "#123456") }
+            assertTrue(File(dir, "settings.json").readText().contains("opaque-old-ciphertext"))
             val reloaded = DesktopSettings(dir).prefs.value.live
             assertTrue(reloaded.enabled)
             assertEquals(LiveActivationMode.AlwaysOn, reloaded.activationMode)
@@ -336,7 +349,6 @@ class DudanLiveTest {
             assertEquals("oauth-access-secret-111", reloaded.chatGpt.accessToken)
             assertEquals("oauth-refresh-secret-222", reloaded.chatGpt.refreshToken)
             assertEquals("sk-live-secret-openai-999", reloaded.openAiApiKey)
-            assertEquals("test-stored-key", reloaded.geminiApiKey)
             assertEquals("demo-folder", reloaded.rollingContextDir)
             assertEquals(DecisionProvider.JevClef, reloaded.decisionProvider)
             assertEquals("https://clef.example.test/decide", reloaded.decisionEndpoint)
@@ -847,7 +859,7 @@ class DudanLiveTest {
             val store = DesktopSettings(root)
             runBlocking {
                 store.saveSetup("http://127.0.0.1:9", "demo", "Demo User", "Nova")
-                store.setLivePrefs { it.copy(geminiApiKey = "synthetic-only") }
+                store.setLivePrefs { it.copy(openAiApiKey = "synthetic-only") }
             }
             Locale.setDefault(Locale.US)
             runDesktopComposeUiTest(width = 1180, height = 820) {
@@ -857,8 +869,8 @@ class DudanLiveTest {
                     vm.openLiveSettings()
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
-                waitForText("Start with microphone")
-                onNodeWithText("Start with microphone").performScrollTo()
+                waitForText("Start live session")
+                onNodeWithText("Start live session").performScrollTo()
                 shot("live-session-en")
                 waitForText("Sign in with ChatGPT")
                 onNodeWithText("API keys").performScrollTo()
@@ -894,8 +906,8 @@ class DudanLiveTest {
                     vm.openLiveSettings()
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
-                waitForText("Start met microfoon")
-                onNodeWithText("Start met microfoon").performScrollTo()
+                waitForText("Livesessie starten")
+                onNodeWithText("Livesessie starten").performScrollTo()
                 shot("live-session-nl")
                 waitForText("Ingelogd als user@example.test")
                 onNodeWithText("OpenAI API-sleutel gebruiken voor schermacties").performScrollTo()
@@ -923,7 +935,6 @@ class DudanLiveTest {
                     it.copy(
                         enabled = false,
                         openAiApiKey = "sk-synthetic-openai",
-                        geminiApiKey = "synthetic-gemini-key",
                     )
                 }
             }
@@ -934,7 +945,7 @@ class DudanLiveTest {
                 val overlay = OverlayHost()
                 runOnIdle { vm.openLiveSettings() }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
-                waitForText("Gemini Live")
+                waitForText("Livesessie met OpenAI")
                 assertTrue(onAllNodes(androidx.compose.ui.test.hasText("Betaalde Live-diensten", substring = true)).fetchSemanticsNodes().isEmpty())
 
                 // Astra stays on ChatGPT by default; opting into the API key toggles cleanly.
@@ -959,7 +970,7 @@ class DudanLiveTest {
                 val overlay = OverlayHost()
                 runOnIdle { vm.openLiveSettings() }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
-                waitForText("Gemini Live")
+                waitForText("Live session with OpenAI")
                 assertTrue(onAllNodes(androidx.compose.ui.test.hasText("Paid Live services", substring = true)).fetchSemanticsNodes().isEmpty())
                 onNodeWithText("Use OpenAI API key for screen actions").performScrollTo()
                 onNodeWithText("Ask before risky actions").performScrollTo()
@@ -1113,7 +1124,7 @@ class DudanLiveTest {
     }
 
     @Test
-    fun liveTokenBudgetCompressesRotatesAndGuardsGeminiLiveCosts() {
+    fun liveTokenBudgetCompressesAndRotatesPlannerContext() {
         var nowMs = 1_000_000L
         val budget = LiveTokenBudget(
             config = LiveSessionBudgetConfig(
@@ -1128,18 +1139,11 @@ class DudanLiveTest {
             clockMs = { nowMs },
         )
 
-        // Gemini Live setup payload enforces server-side sliding-window compression & resumption.
-        val setup = budget.geminiLiveSetupExtensions()
-        val comp = setup["contextWindowCompression"]!!.jsonObject
-        assertEquals("10000", comp["triggerTokens"]!!.jsonPrimitive.content)
-        assertEquals("3000", comp["slidingWindow"]!!.jsonObject["targetTokens"]!!.jsonPrimitive.content)
-        assertNotNull(setup["sessionResumption"])
-
         // Recording turns triggers compression before unbounded growth, then rotates session on cumulative cap.
         var rotated = false
         for (i in 1..8) {
             nowMs += 15_000L
-            if (budget.recordGeminiLiveBurst("Task $i", audioSecs = 6.0, changedFrames = 14, outputAudioSecs = 2.0)) {
+            if (budget.recordPlannerTurn("Task $i", actualInputTokens = 4200, framesSent = 1)) {
                 rotated = true
             }
         }

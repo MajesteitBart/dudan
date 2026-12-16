@@ -4,73 +4,30 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.*
 
 /** Only text needed for continuity survives a context rotation. Nothing is persisted. */
 internal class LiveMemory {
     private val turns = ArrayDeque<Pair<String, String>>()
-    private var goal = ""
-    private var correction = ""
     private var operator = "Idle"
-    private var revision = 0L
 
     @Synchronized fun add(role: String, text: String) {
         if (text.isEmpty()) return
-        val last = turns.lastOrNull()
-        val previous = if (last?.first == role) turns.removeLast().second else ""
-        turns.addLast(role to (previous + text.takeLast(420)).takeLast(420))
+        turns.addLast(role to text.takeLast(420))
         while (turns.size > 12) turns.removeFirst()
     }
 
     @Synchronized fun recent() = turns.map { (role, text) -> "$role: $text" }
     @Synchronized fun operator(status: String) { operator = status.take(240) }
-    @Synchronized fun goal(value: String) { goal = value.take(800) }
-    @Synchronized fun invalidate() { revision++ }
+    @Synchronized fun status() = operator
     @Synchronized fun clear() {
         turns.clear()
-        goal = ""
-        correction = ""
         operator = "Idle"
-        revision++
     }
-
-    @Synchronized fun context() = buildJsonObject {
-        put("revision", revision)
-        put("goal", goal)
-        put("correction", correction)
-        put("operator", operator)
-    }.toString()
 
     @Synchronized fun plannerContext(summary: String) =
         "Prior steps (context only): ${operator.take(140)} | ${summary.takeLast(120)}"
 
-    /** Consume a revision only for a task change. Replayed calls cannot act twice. */
-    @Synchronized fun accept(json: String): Steering? {
-        val args = runCatching { Json.parseToJsonElement(json).jsonObject }.getOrNull() ?: return null
-        val version = args["revision"] as? JsonPrimitive ?: return null
-        if (version.isString || version.longOrNull != revision) return null
-        val kind = (args["kind"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
-        val raw = args["instruction"]
-        if (raw != null && (raw !is JsonPrimitive || !raw.isString)) return null
-        val text = raw?.content?.trim().orEmpty()
-        if (text.length > 2000 || (kind != "cancel" && text.isBlank())) return null
-        val instruction = when (kind) {
-            "start", "handoff" -> text
-            "correct" -> {
-                correction = text.take(600)
-                if (goal.isEmpty()) text else "Keep unfinished parts of: $goal\nCorrection: $text\nAlready done: $operator"
-            }
-            "cancel" -> ""
-            else -> return null
-        }
-        if (kind != "correct") correction = ""
-        if (kind == "start" || kind == "cancel") goal(instruction)
-        revision++
-        return Steering(kind, instruction)
-    }
 }
-
-internal data class Steering(val kind: String, val instruction: String)
 
 class RecalledFrame private constructor(val capturedMs: Long, private val image: Image) {
     private class Image(val bytes: ByteArray)

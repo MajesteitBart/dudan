@@ -29,7 +29,7 @@ internal fun liveText(en: String, nl: String) = if (Locale.getDefault().language
 internal fun ConversationState.Notice.message() = when (this) {
     ConversationState.Notice.Funding -> liveText("Save your OpenAI API key in Dudan Live settings.", "Sla je OpenAI API-sleutel op bij Dudan Live.")
     ConversationState.Notice.Connection -> liveText("Check your microphone, OpenAI key and internet connection, then try again.", "Controleer je microfoon, OpenAI-sleutel en internetverbinding en probeer het opnieuw.")
-    ConversationState.Notice.Protected -> liveText("Windows blocked screen access. Unlock your PC and try again.", "Windows blokkeert schermtoegang. Ontgrendel je pc en probeer het opnieuw.")
+    ConversationState.Notice.Protected -> liveText("No screen image available. Check that Windows is unlocked and the active window allows capture.", "Geen schermbeeld beschikbaar. Controleer of Windows ontgrendeld is en het actieve venster opnames toestaat.")
     ConversationState.Notice.ShareFirst -> liveText("Resume screen sharing to use a screenshot.", "Hervat scherm delen om een schermafbeelding te gebruiken.")
     ConversationState.Notice.Routing -> liveText("Dudan couldn't process your request. Try again or check your Live settings.", "Dudan kon je verzoek niet verwerken. Probeer het opnieuw of controleer je Live-instellingen.")
 }
@@ -130,8 +130,8 @@ internal fun ConversationBar(session: ConversationState, live: LiveSessionContro
                 session.missed -> liveText("No image for that moment.", "Geen beeld van dat moment.")
                 !session.connected -> null
                 session.sharing -> liveText(
-                    "Dudan captures your active screen about once a second and sends Astra a recent image when relevant to your command.",
-                    "Dudan legt je actieve scherm ongeveer elke seconde vast en stuurt Astra een recent beeld als dat bij je opdracht past.",
+                    "Dudan captures your screen every second. OpenAI gets the latest image with each finished phrase.",
+                    "Dudan legt elke seconde je scherm vast. OpenAI krijgt bij elke uitgesproken zin het laatste beeld.",
                 )
                 else -> liveText("OpenAI still transcribes your microphone audio.", "OpenAI blijft je microfoongeluid omzetten in tekst.")
             }
