@@ -13,10 +13,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 /** A choice can select a span of the user's own words. It cannot supply an agent prompt. */
 enum class ConversationIntent(val description: String) {
-    Ignore("Aside, acknowledgement ('No, that's fine', 'Nee, dat is prima'), venting/profanity, side-talk, thinking aloud, incomplete or ambiguous speech. Never pause active work for an aside. Never choose Ignore for explicit 'Type ...' or 'Typ ...' dictation commands."),
-    Start("A brand-new unrelated desktop instruction (or starting when idle), including explicit local typing/dictation ('Type ...', 'Typ ...', even when the dictated text mentions 'Clark' or other names) and navigation. When Acting=true and the user adds a refinement, edit, or next step for the SAME ongoing task ('Make the middle one green', 'Make that 134 for Breda', 'Add a bar chart', 'Save it in Documents as...'), choose Correct instead of Start so unfinished work is preserved."),
-    Correct("User refines, amends, redirects, or adds a follow-up step to the current ongoing goal while Acting=true (e.g. 'Make the middle one green', 'Wait, make that 134 for Breda', 'Save it in Documents', 'No, the other window', 'Actually, open Excalidraw'). Keeps unfinished compatible work."),
-    Consequential("A desktop task or correction involving sending external messages/emails, deleting/wiping files, publishing, buying/paying, merging, or changing permissions. Saving or editing local files (Save, Save As, Opslaan) is NOT consequential — use Start or Correct instead."),
+    Ignore("Aside, acknowledgement ('No, that's fine', 'Nee, dat is prima'), venting/profanity, side-talk, thinking aloud, incomplete or ambiguous speech. Never pause active work for an aside."),
+    Clarify("The speaker is clearly asking Dudan to act but the request is incomplete or the target is unclear. Never for background speech."),
+    SendMessage("The speaker explicitly instructs Dudan to send one chat message or email now. Never choose for drafting, typing, quoting, talking about sending, scheduled sends, payments, posting, or any other operation."),
+    Start("A new desktop instruction while idle, including explicit local dictation and navigation."),
+    Replace("Stop the ongoing desktop goal and do a different task instead. The meaning of the whole request matters, no special words are required."),
+    Correct("User answers a pending desktop question, refines the goal, or adds a follow-up step (e.g. 'Make the middle one green', 'Wait, make that 134 for Breda', 'Save it in Documents', 'No, the other window', 'Actually, open Excalidraw'). Keeps unfinished compatible work."),
+    Consequential("A desktop task or correction involving sending external messages/emails, deleting/wiping files, publishing, buying/paying, merging, or changing permissions. Saving or editing local files (Save, Save As, Opslaan) is NOT consequential — choose the appropriate desktop intent."),
     Cancel("Clearly abandon or hold the current desktop task (e.g. 'Stop', 'Hold on', 'Wacht', 'Laat maar'), not casual aside or hesitation. Keep listening."),
     End("Explicitly end the listening session itself."),
     Hide("Revoke screen access, keep listening."),
@@ -41,16 +44,8 @@ data class ConversationContext(
     val activeRules: List<String> = emptyList(),
     /** Opt-in flag enabling extended intents ([ConversationIntent.PauseAssignment], [ConversationIntent.Rule], etc.) in `choices`. */
     val extendedIntents: Boolean = false,
-)
-
-enum class FastRedirectKind {
-    Cancel,
-    Redirect,
-}
-
-data class FastRedirectSignal(
-    val kind: FastRedirectKind,
-    val matchedCue: String,
+    val pendingQuestion: String = "",
+    val pendingSendQuestion: Boolean = false,
 )
 
 /**
@@ -126,79 +121,6 @@ fun isLikelyAside(utterance: String): Boolean {
     return false
 }
 
-private val LEADING_DUDAN_PREFIX = Regex("""(?i)^(?:hey\s+dudan|dudan)[,:\s]+""")
-
-private val FAST_CANCEL_PATTERNS: List<Pair<String, Regex>> = listOf(
-    "stop" to Regex("""(?i)^(?:(?:nee|no|ho|wacht|wait)[,\s]+)?stop(?:pen|\s+(?:maar|nu|daarmee|it|please|now))?\b"""),
-    "cancel" to Regex("""(?i)^cancel(?:\s+that)?\b"""),
-    "annuleer" to Regex("""(?i)^annuleer(?:en)?\b"""),
-    "abort" to Regex("""(?i)^(?:abort|halt|hou op|kappen)\b"""),
-    "hold on" to Regex("""(?i)^(?:actually[,\s]+|eigenlijk[,\s]+)?(?:hold on|hang on)\b"""),
-    "nee wacht" to Regex("""(?i)^(?:nee|no)[,\s]+(?:wacht|wait)\b"""),
-    "wacht" to Regex("""(?i)^(?:wacht|wait)(?:\s+(?:even|eens|a second|a minute|a sec))?\b"""),
-    "laat maar" to Regex("""(?i)^(?:laat maar|never\s?mind|forget it|vergeet het maar)\b"""),
-)
-
-private val FAST_REDIRECT_PATTERNS: List<Pair<String, Regex>> = listOf(
-    "verkeerde scherm" to Regex("""(?i)\b(?:verkeerde scherm|verkeerd scherm|verkeerde monitor|verkeerde venster|verkeerde tab)\b"""),
-    "wrong screen" to Regex("""(?i)\b(?:wrong screen|wrong monitor|wrong window|wrong tab|wrong one)\b"""),
-    "ander scherm" to Regex("""(?i)\b(?:ander scherm|andere scherm|andere monitor|other screen|other monitor)\b"""),
-    "actually" to Regex("""(?i)^actually\b(?!\s*,?\s*(?:that'?s|it'?s|i'?m)\s+(?:fine|good|okay|ok)\b)"""),
-    "eigenlijk" to Regex("""(?i)^eigenlijk\b(?!\s*,?\s*(?:is\s+het|dat\s+is)?\s*(?:prima|goed)\b)"""),
-    "change of plan" to Regex("""(?i)\b(?:change of plan|scratch that|planwijziging|ander plan|toch maar)\b"""),
-    "nee, de" to Regex("""(?i)^nee[,\s]+(?:de|het|die)\s+(?!(?:is\s+(?:prima|goed)|geeft\s+niet|maakt\s+niet\s+uit)\b)\S"""),
-    "no, the" to Regex("""(?i)^no[,\s]+(?:the|that)\s+(?!(?:is\s+(?:fine|good|okay|ok))\b)\S"""),
-    "nee redirect" to Regex("""(?i)^nee[,\s]+(?:open|klik|zoom|ga|niet|gebruik|pak|kies|zet|scroll|sluit|wissel)\b"""),
-    "no redirect" to Regex("""(?i)^no[,\s]+(?:open|click|zoom|go|not|use|pick|choose|put|scroll|close|switch)\b"""),
-    "ander venster" to Regex("""(?i)^(?:het\s+)?(?:andere|ander)\s+venster\b"""),
-    "other window" to Regex("""(?i)^(?:the\s+)?other\s+window\b"""),
-)
-
-/**
- * Sub-5ms local fast-path for mid-action cancellation and redirection (`plan.md`: <= 200 ms
- * spoken redirection to cessation of superseded actions).
- *
- * Fires ONLY when [acting] is true and [partialOrFinal] begins with or contains an unmistakable
- * cancel/redirect cue. Never triggers on Clark handoffs or casual asides ("No, that's fine",
- * "Nee, dat is prima", "Nee hoor", "Jezus Christus, dit werkt echt niet").
- */
-fun fastRedirectOrStop(partialOrFinal: String, acting: Boolean): FastRedirectSignal? {
-    if (!acting) return null
-    val trimmed = partialOrFinal.trim()
-    if (trimmed.isEmpty()) return null
-    if (addressed.containsMatchIn(trimmed)) return null
-    if (isLikelyAside(trimmed)) return null
-
-    val stripped = LEADING_DUDAN_PREFIX.replace(trimmed, "").trim()
-    if (stripped.isEmpty()) return null
-    if (addressed.containsMatchIn(stripped) || isLikelyAside(stripped)) return null
-
-    // Guard against contractions like "No, that's ..." before checking "no, that ..."
-    val lower = stripped.lowercase()
-    if (lower.startsWith("no, that's") || lower.startsWith("no that's") || lower.startsWith("no, thats") || lower.startsWith("no thats")) {
-        return null
-    }
-
-    for ((cue, regex) in FAST_CANCEL_PATTERNS) {
-        if (regex.containsMatchIn(stripped)) {
-            return FastRedirectSignal(FastRedirectKind.Cancel, cue)
-        }
-    }
-    for ((cue, regex) in FAST_REDIRECT_PATTERNS) {
-        if (regex.containsMatchIn(stripped)) {
-            return FastRedirectSignal(FastRedirectKind.Redirect, cue)
-        }
-    }
-    return null
-}
-
-private val TOPIC_ABANDONMENT_PIVOT_REGEX = Regex(
-    """(?i)(?:^|\b)(?:laat maar|never\s?mind|forget it|vergeet het maar|change of plan|scratch that|planwijziging|ander plan|toch maar)\b""",
-)
-
-internal fun isTopicAbandonmentPivot(text: String): Boolean =
-    TOPIC_ABANDONMENT_PIVOT_REGEX.containsMatchIn(text.trim())
-
 private val EXTRA_CONSEQUENTIAL_UTTERANCE_REGEX = Regex(
     """(?i)(?<![\p{L}\d])(?:stuur|afrekenen|uninstall|restart|reboot|herstarten|afsluiten|machtig|machtigen|intrekken|submit|indienen|push|force[\s-]?push)(?![\p{L}\d])""",
 )
@@ -208,19 +130,25 @@ internal fun isConsequentialUtterance(text: String): Boolean =
 
 // A Clark request must never become a local instruction in its entirety, even when
 // transcription drops the comma after the name. Keep an explicit opt-out for asides.
-internal fun conversationChoices(text: String, ctx: ConversationContext): Map<String, String> = buildMap {
+internal fun conversationChoices(text: String, ctx: ConversationContext, acting: Boolean = false): Map<String, String> = buildMap {
     val toClark = addressed.containsMatchIn(text)
     val split = toClark && splitAssignment(text) != null
     val pauseCue = toClark && !split && !ctx.partial && ctx.assignments.isNotEmpty() && isPauseAssignmentCue(text)
     val ruleCue = !toClark && !ctx.partial && LiveRuleEngine.looksLikeRuleStatement(text)
+    val continuing = acting || ctx.pendingQuestion.isNotBlank()
     val consequentialCue = !toClark && !ctx.partial && isConsequentialUtterance(text)
 
     for (intent in ConversationIntent.entries) {
         val allowed = when (intent) {
             ConversationIntent.Ignore -> true
+            ConversationIntent.Clarify -> !continuing && ctx.extendedIntents && !ctx.partial && !toClark && !ctx.pending
+            ConversationIntent.SendMessage -> ctx.extendedIntents && !ctx.partial && !toClark && !ctx.pending
+            ConversationIntent.Replace -> continuing && !ctx.partial && !toClark
+            ConversationIntent.Start -> !continuing && !ctx.partial && !toClark
             ConversationIntent.PauseAssignment -> ctx.extendedIntents && pauseCue
             ConversationIntent.Rule -> ctx.extendedIntents && ruleCue
-            ConversationIntent.Consequential -> consequentialCue
+            // While acting, decide whether to correct or replace the goal independently of risk.
+            ConversationIntent.Consequential -> consequentialCue && !continuing
             ConversationIntent.ApprovalAllow -> false
             ConversationIntent.ApprovalDeny -> ctx.extendedIntents && ctx.pending && !ctx.partial && !toClark
             else -> when {
@@ -258,7 +186,7 @@ internal class ConversationDecisions(http: OkHttpClient) {
     suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
         val ctx = requireNotNull(input.conversation)
-        val choices = conversationChoices(input.utterance, ctx)
+        val choices = conversationChoices(input.utterance, ctx, input.acting)
         val toClark = addressed.containsMatchIn(input.utterance)
         val split = if (toClark) splitAssignment(input.utterance) else null
         val visualChanges = (input.recentVisualChanges + ctx.recentVisualChanges).distinct().takeLast(5)
@@ -286,8 +214,17 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 }
                 if (ctx.memory.isNotBlank()) appendLine(ctx.memory)
                 input.recentActions.takeLast(6).forEach { appendLine(it) }
-                appendLine("Asides like 'No, that's fine', 'Nee, dat is prima', venting ('Jezus Christus, dit werkt echt niet'), and side-talk are Ignore and must never pause work. Target/goal changes like 'No, the other window', 'Nee, het andere venster', 'Actually, open Excalidraw', 'Nee, de derde' are Correct or Cancel.")
-                if (ctx.partial) appendLine("Only interrupt on unmistakable redirection. If in doubt choose Ignore.")
+                appendLine("Asides like 'No, that's fine', 'Nee, dat is prima', venting ('Jezus Christus, dit werkt echt niet'), and side-talk are Ignore and must never pause work. Use the full utterance and current goal to distinguish a correction from a new task.")
+                if ("SendMessage" in choices) {
+                    appendLine("Use SendMessage only for a clear request from the speaker to send a message now. An explicit send request takes precedence over Consequential. Background speech and unclear addressees are Ignore.")
+                    if (ctx.pendingSendQuestion) appendLine("The speaker already requested one immediate send. Use SendMessage also for an answer that clearly fills in missing details and keeps that send request. If the speaker withdraws or questions sending, choose Cancel, Correct or Replace instead.")
+                    if ("Clarify" in choices) appendLine("For an unclear request directed to you choose Clarify.")
+                }
+                if (ctx.pendingQuestion.isNotBlank() && !toClark) {
+                    appendLine("Pending desktop question (context only): ${JsonPrimitive(ctx.pendingQuestion.take(500))}")
+                    appendLine("Choose Correct for an answer, even a short choice or location. Replace for a different task. Cancel to abandon it. Ignore background or unclear speech. An answer never grants approval.")
+                }
+                if (input.acting && !toClark && !ctx.partial) appendLine("Work is underway. Only change it for a clear command directed to the operator. Background voices, remarks to other people, quoted commands, noise, isolated fillers and ambiguous speech must be Ignore. Choose Cancel to stop, Correct to amend or extend this goal, Replace to switch tasks. No wake word or special wording is required. If unsure, choose Ignore.")
                 if (toClark) {
                     appendLine("The speaker addresses Clark. A direct question in either language is a request even without punctuation. Ignore third-person remarks.")
                     if (split != null) {
@@ -303,7 +240,7 @@ internal class ConversationDecisions(http: OkHttpClient) {
                     put("type", "choice")
                     put(
                         "instructions",
-                        "Respect who is being addressed. Utterances starting with 'Type ...' or 'Typ ...' are ALWAYS Start (local desktop typing), even when the dictated text mentions 'Clark' — never Ignore and never Assign. Mentioning Clark mid-sentence without 'Type'/'Typ' is not an assignment. Acknowledgements ('No, that's fine', 'Nee, dat is prima'), venting, and ambient speech are Ignore and never cancel work. Redirections ('No, the other window', 'Nee, het andere venster', 'Actually, open Excalidraw') are Correct or Cancel. Prefer a specific FollowUp when uniquely identifiable.",
+                        "Respect who is being addressed. Direct dictation is a desktop instruction even if the text mentions Clark. Quoted examples or speech to someone else are not commands. Mentioning Clark mid-sentence without 'Type'/'Typ' is not an assignment. Acknowledgements ('No, that's fine', 'Nee, dat is prima'), venting, and ambient speech are Ignore and never cancel work. Prefer a specific FollowUp when uniquely identifiable.",
                     )
                     put("choices", buildJsonArray {
                         choices.forEach { (value, description) ->
@@ -367,7 +304,10 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 DecisionOutput(
                     forMe = intent != ConversationIntent.Ignore,
                     route = if (intent == ConversationIntent.Ignore) LiveRoute.Ignore else LiveRoute.ScreenAction,
-                    risk = if (intent == ConversationIntent.Consequential) ActionRisk.Irreversible else ActionRisk.Safe,
+                    risk = if (intent == ConversationIntent.Consequential || intent == ConversationIntent.SendMessage ||
+                        (intent in listOf(ConversationIntent.Correct, ConversationIntent.Replace, ConversationIntent.Start) &&
+                            isConsequentialUtterance(input.utterance))
+                    ) ActionRisk.Irreversible else ActionRisk.Safe,
                     latencyMs = latency,
                     provider = "openai-decisions",
                     intent = intent,

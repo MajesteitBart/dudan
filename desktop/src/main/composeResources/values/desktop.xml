@@ -141,8 +141,8 @@
     <string name="desktop_live_resume_listening">Resume</string>
     <string name="desktop_live_tray_always_on">Always-on listening</string>
     <string name="desktop_live_tray_paused">Paused</string>
-    <string name="desktop_live_budget_title">Session context &amp; cost budget</string>
-    <string name="desktop_live_budget_detail">Long sessions auto-compress at 24k tokens, reset every 10 min, and cap at $1.50.</string>
+    <string name="desktop_live_budget_title">Session usage and estimated cost</string>
+    <string name="desktop_live_budget_detail">Planner calls (%1$d) · Screenshots sent (%2$d)\nLive has no spending limit. Stop Live to end the session.</string>
     <string name="desktop_live_reset_context">Reset context</string>
     <string name="desktop_live_state_waiting">Listening</string>
     <string name="desktop_live_state_paused">Microphone paused</string>
@@ -188,7 +188,7 @@
     <string name="desktop_live_speed_fast">Fast</string>
     <string name="desktop_live_speed_instant">Instant</string>
     <string name="desktop_live_confirm_risky">Confirm sensitive actions</string>
-    <string name="desktop_live_confirm_risky_detail">Always ask before sending, deleting, paying, publishing, or merging.</string>
+    <string name="desktop_live_confirm_risky_detail">Ask before sensitive actions in push-to-talk mode. Hands-free Live always uses its own checks.</string>
     <string name="desktop_live_advanced">Advanced</string>
     <string name="desktop_live_advanced_detail">Planner model, reasoning effort, speed tier, routing, and timings</string>
     <string name="desktop_live_reasoning_effort">Reasoning effort</string>

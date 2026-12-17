@@ -140,6 +140,16 @@ fun LiveSettingsSection(vm: MainViewModel) {
             vm.update { setLivePrefs { it.copy(enabled = on) } }
         }
 
+        val demoMode by vm.live.demoMode.collectAsState()
+        Toggle(
+            liveText("Demo mode for OBS", "Demomodus voor OBS"),
+            liveText(
+                "Show the Live bar, speech and cursor in screen recordings. Applies to all recording apps until Dudan closes.",
+                "Toon de Live-balk, spraaktekst en cursor in schermopnames. Geldt voor alle opname-apps tot je Dudan afsluit.",
+            ),
+            demoMode,
+        ) { vm.live.setDemoMode(it) }
+
         LiveSessionControls(
             session = session,
             prefs = live,
@@ -609,7 +619,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
                         }
                     }
                     Text(
-                        stringResource(Res.string.desktop_live_budget_detail),
+                        stringResource(Res.string.desktop_live_budget_detail, liveState.sessionUsage.turns, liveState.sessionUsage.imageFrames),
                         style = MaterialTheme.typography.bodySmall,
                         color = Palette.TextTertiary,
                     )

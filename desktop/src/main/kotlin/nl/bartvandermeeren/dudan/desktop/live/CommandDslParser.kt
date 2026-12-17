@@ -5,6 +5,36 @@ package nl.bartvandermeeren.dudan.desktop.live
  * Each line is parsed and executed the millisecond its newline arrives over SSE.
  */
 object CommandDslParser {
+    private val quotedPayload = Regex("""(?i)^(?:(?:[-*•]|\d+[.)])\s+)?(?:confirm\s+)?(?:type|write|remember)\s+(["'])""")
+
+    /** A literal line break inside a payload is text, even when the next line resembles a command. */
+    internal fun awaitingClosingQuote(line: String): Boolean {
+        val opening = quotedPayload.find(line) ?: return false
+        val start = opening.range.last
+        val quote = line[start]
+        // Dutch elisions like 's middags are unquoted text. Keep legacy single-quoted payloads.
+        if (quote == '\'' && line.getOrNull(start + 2)?.isWhitespace() == true &&
+            line[start + 1].lowercaseChar() in "stn") return false
+        var open = true
+        var lastQuote = start
+        var i = start + 1
+        while (i < line.length) {
+            when (line[i]) {
+                '\\' -> i++ // skip the escaped character, including a literal backslash
+                quote -> {
+                    if (quote == '"' || i == line.lastIndex) {
+                        open = !open
+                        lastQuote = i
+                    }
+                }
+            }
+            i++
+        }
+        // A malformed suffix must never absorb the next command into a note.
+        check(open || lastQuote == line.lastIndex) { "Unexpected text after quoted payload" }
+        return open
+    }
+
     private val RISKY_KEYWORDS_REGEX = Regex(
         """(?i)(?<![\p{L}\d])(?:""" + listOf(
             "send", "resend", "verstuur", "versturen", "verzend", "verzenden",
@@ -66,6 +96,7 @@ object CommandDslParser {
                 LiveCommand.Drag(nums[0], nums[1], nums[2], nums[3])
             }
             "scroll" -> parseScroll(rest)
+            "remember" -> unquote(rest).takeIf { it.isNotBlank() }?.let { LiveCommand.Remember(it) }
             "type", "write" -> {
                 val text = unquote(rest)
                 if (text.isEmpty()) null else LiveCommand.TypeText(text)

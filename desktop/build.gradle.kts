@@ -82,6 +82,7 @@ val buildLiveHelper by tasks.registering(Exec::class) {
     }
 }
 tasks.processResources {
+    from(liveHelperDir.file("src/live-face.json"))
     from(rootProject.file("app/src/main/res/font")) { into("fonts") }
     if (OperatingSystem.current().isWindows) {
         dependsOn(buildLiveHelper)
@@ -166,7 +167,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Msi)
             packageName = if (liveTest) "Dudan Live Test" else "dudan"
-            packageVersion = liveTestVersion ?: "0.2.0"
+            packageVersion = liveTestVersion ?: "0.2.10"
             description = "Your Hermes agent, one shortcut away"
             vendor = "Bart van der Meeren"
             copyright = "MIT License"

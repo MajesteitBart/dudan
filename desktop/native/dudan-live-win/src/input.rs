@@ -1,6 +1,5 @@
-use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -87,51 +86,6 @@ impl CursorSpeed {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct TrailPoint {
-    pub x: f32,
-    pub y: f32,
-    pub at: Instant,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct RippleEvent {
-    pub x: i32,
-    pub y: i32,
-    pub button: ClickButton,
-    pub at: Instant,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClickButton {
-    Left,
-    Right,
-    Middle,
-}
-
-impl ClickButton {
-    pub fn parse(raw: Option<&str>) -> Self {
-        match raw.unwrap_or("left").trim().to_ascii_lowercase().as_str() {
-            "right" | "secondary" => Self::Right,
-            "middle" => Self::Middle,
-            _ => Self::Left,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct TypingProgress {
-    pub text: String,
-    pub typing: bool,
-    pub updated_at: Instant,
-}
-
-#[derive(Default)]
-struct MotionQueue {
-    trail: VecDeque<TrailPoint>,
-    ripples: Vec<RippleEvent>,
-    typing: Option<TypingProgress>,
-}
 
 pub struct InputGuard {
     pub aborted: AtomicBool,
@@ -141,10 +95,7 @@ pub struct InputGuard {
     dispatch: Mutex<()>,
     injecting: AtomicU64,
     revoked: AtomicU64,
-    stop_btn_x: AtomicI32,
-    stop_btn_y: AtomicI32,
-    stop_btn_r: AtomicI32,
-    motion: Mutex<MotionQueue>,
+    pub last_click: Mutex<Option<Instant>>,
 }
 
 impl InputGuard {
@@ -157,10 +108,7 @@ impl InputGuard {
             dispatch: Mutex::new(()),
             injecting: AtomicU64::new(0),
             revoked: AtomicU64::new(0),
-            stop_btn_x: AtomicI32::new(0),
-            stop_btn_y: AtomicI32::new(0),
-            stop_btn_r: AtomicI32::new(0),
-            motion: Mutex::new(MotionQueue::default()),
+            last_click: Mutex::new(None),
         }
     }
 
@@ -176,7 +124,6 @@ impl InputGuard {
             }
         }
         self.abort();
-        self.clear_typing_progress();
         self.current_gen()
     }
 
@@ -193,7 +140,6 @@ impl InputGuard {
             self.min_gen
                 .fetch_max(gen.unwrap_or_default(), Ordering::AcqRel);
             self.abort();
-            self.clear_typing_progress();
             return Ok(true);
         }
         let g = gen.ok_or("missing instruction")?;
@@ -239,87 +185,6 @@ impl InputGuard {
             .is_ok()
     }
 
-    pub fn set_stop_button(&self, x: i32, y: i32, r: i32) {
-        self.stop_btn_x.store(x, Ordering::Release);
-        self.stop_btn_y.store(y, Ordering::Release);
-        self.stop_btn_r.store(r.max(0), Ordering::Release);
-    }
-
-    pub fn clear_stop_button(&self) {
-        self.stop_btn_r.store(0, Ordering::Release);
-    }
-
-    pub fn hit_stop_button(&self, x: i32, y: i32) -> bool {
-        let r = self.stop_btn_r.load(Ordering::Acquire);
-        if r <= 0 {
-            return false;
-        }
-        let cx = self.stop_btn_x.load(Ordering::Acquire);
-        let cy = self.stop_btn_y.load(Ordering::Acquire);
-        let dx = (x - cx) as i64;
-        let dy = (y - cy) as i64;
-        let hit_r = (r + 5) as i64;
-        dx * dx + dy * dy <= hit_r * hit_r
-    }
-
-    pub fn set_typing_progress(&self, text: String, typing: bool) {
-        if let Ok(mut q) = self.motion.lock() {
-            q.typing = Some(TypingProgress {
-                text,
-                typing,
-                updated_at: Instant::now(),
-            });
-        }
-    }
-
-    pub fn clear_typing_progress(&self) {
-        if let Ok(mut q) = self.motion.lock() {
-            q.typing = None;
-        }
-    }
-
-    pub fn typing_snapshot(&self) -> Option<TypingProgress> {
-        self.motion.lock().ok().and_then(|q| q.typing.clone())
-    }
-
-    pub fn record_trail(&self, x: i32, y: i32) {
-        if let Ok(mut q) = self.motion.lock() {
-            q.trail.push_back(TrailPoint {
-                x: x as f32,
-                y: y as f32,
-                at: Instant::now(),
-            });
-            while q.trail.len() > 48 {
-                q.trail.pop_front();
-            }
-        }
-    }
-
-    pub fn record_ripple(&self, x: i32, y: i32, button: Option<&str>) {
-        if let Ok(mut q) = self.motion.lock() {
-            q.ripples.push(RippleEvent {
-                x,
-                y,
-                button: ClickButton::parse(button),
-                at: Instant::now(),
-            });
-            if q.ripples.len() > 16 {
-                let extra = q.ripples.len() - 16;
-                q.ripples.drain(0..extra);
-            }
-        }
-    }
-
-    pub fn drain_motion(
-        &self,
-        out_trail: &mut Vec<TrailPoint>,
-        out_ripples: &mut Vec<RippleEvent>,
-    ) {
-        if let Ok(mut q) = self.motion.lock() {
-            out_trail.extend(q.trail.drain(..));
-            out_ripples.append(&mut q.ripples);
-        }
-    }
 
     pub fn abort(&self) {
         self.revoked.fetch_add(1, Ordering::AcqRel);
@@ -527,7 +392,6 @@ fn key_input(
 pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<(), String> {
     guard.check_start()?;
     let (sx, sy) = checked_cursor()?;
-    guard.record_trail(sx, sy);
     let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
     let (steps, delay_ms) = speed.steps_and_delay(dist);
     let (vx, vy, vw, vh) = virtual_desktop_bounds();
@@ -540,7 +404,6 @@ pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Re
         let eased = 1.0 - (1.0 - t).powi(2);
         let cx = sx + ((x - sx) as f64 * eased).round() as i32;
         let cy = sy + ((y - sy) as f64 * eased).round() as i32;
-        guard.record_trail(cx, cy);
         let (ax, ay) = to_abs_virtual_in_bounds(cx, cy, vx, vy, vw, vh);
         guard.send(
             &[mouse_input(
@@ -556,7 +419,6 @@ pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Re
             thread::sleep(Duration::from_millis(delay_ms));
         }
     }
-    guard.record_trail(x, y);
     Ok(())
 }
 
@@ -608,7 +470,9 @@ pub fn click(
     let (ax, ay) = to_abs_virtual(x, y);
     let inputs = click_batch(ax, ay, button, count);
     guard.send(&inputs, Some((x, y)), true)?;
-    guard.record_ripple(x, y, button);
+    if let Ok(mut click) = guard.last_click.lock() {
+        *click = Some(Instant::now());
+    }
     Ok(())
 }
 
@@ -630,7 +494,9 @@ fn mouse_down(
     guard: &Action<'_>,
 ) -> Result<(), String> {
     move_cursor(x, y, speed, guard)?;
-    guard.record_ripple(x, y, button);
+    if let Ok(mut click) = guard.last_click.lock() {
+        *click = Some(Instant::now());
+    }
     let (down, _) = button_flags(button);
     let (ax, ay) = to_abs_virtual(x, y);
     guard.send(
@@ -890,7 +756,13 @@ fn send_paced_vk_sequence(inputs: &[INPUT], guard: &Action<'_>) -> Result<(), St
     deliver_paced_vk_sequence(
         inputs,
         || guard.is_aborted(),
-        |slice| guard.send(slice, None, false),
+        |slice| {
+            guard.commit(|| {
+                let hwnd = unsafe { GetForegroundWindow() }.0 as usize as u64;
+                guard.ticket.validate_foreground(hwnd)?;
+                deliver(slice, raw_send)
+            })
+        },
         |slice| {
             let _ = raw_send(slice);
         },
@@ -898,38 +770,45 @@ fn send_paced_vk_sequence(inputs: &[INPUT], guard: &Action<'_>) -> Result<(), St
     )
 }
 
+// Only this already-authorized string may outlive the planning frame. A pause in delivery,
+// takeover, lock or foreground change must stop it. Never renew the original multi-step ticket.
+fn advance_typing(ticket: &mut Ticket, foreground: u64) -> Result<(), String> {
+    if !ticket.fresh() || foreground == 0 || ticket.bound_hwnd != Some(foreground) {
+        return Err("typing_interrupted".into());
+    }
+    ticket.started = Instant::now();
+    Ok(())
+}
+
 /// Lossless per-character typing with native virtual-key injection for standard layout characters
 /// (paced key-hold + Shift-settle with 1ms timer resolution) and paced `KEYEVENTF_UNICODE`
 /// fallback (22ms/code-unit) for dead keys, accented/non-ASCII characters, and surrogate pairs so
 /// Windows 11 WinUI 3 / RichEditD2DPT editors (such as Notepad) never drop, shift-corrupt, or
 /// coalesce `VK_PACKET` bursts.
-pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
-    guard.check_start()?;
-    let visible: String = text
-        .chars()
-        .map(|c| {
-            if c == '\n' || c == '\r' || c == '\t' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let show_bubble = visible.trim().chars().count() >= 1;
+pub fn type_text(text: &str, action: &Action<'_>, foreground: u64) -> Result<(), String> {
+    action.check_start()?;
+    let mut typing = Ticket::lease(
+        action.ticket.id,
+        action.ticket.gen,
+        1,
+        Duration::from_secs(2),
+        foreground,
+        false,
+    );
     let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
     let total_chars = chars.len();
     let hkl = foreground_keyboard_layout();
     let caps_lock_on = unsafe { (GetKeyState(0x14) & 1) != 0 };
-    let mut shown = String::with_capacity(visible.len().min(64));
-
-    if show_bubble {
-        guard.set_typing_progress(String::new(), true);
-    }
 
     let mut prev_was_vk = false;
     for (idx, &ch) in chars.iter().enumerate() {
+        let hwnd = unsafe { GetForegroundWindow() }.0 as usize as u64;
+        advance_typing(&mut typing, hwnd)?;
+        let guard = &Action {
+            guard: action.guard,
+            ticket: &typing,
+        };
         if guard.is_aborted() {
-            guard.clear_typing_progress();
             return Err("aborted".to_string());
         }
         let is_last = idx + 1 == total_chars;
@@ -940,10 +819,6 @@ pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
                 let inputs = line_break_inputs();
                 send_paced_vk_sequence(&inputs, guard)?;
                 prev_was_vk = true;
-                shown.push(' ');
-                if show_bubble {
-                    guard.set_typing_progress(format_typing_tail(&shown, 42), !is_last);
-                }
                 if !is_last {
                     thread::sleep(Duration::from_millis(VK_GAP_MS));
                 }
@@ -957,10 +832,6 @@ pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
                 ];
                 send_paced_vk_sequence(&inputs, guard)?;
                 prev_was_vk = true;
-                shown.push(' ');
-                if show_bubble {
-                    guard.set_typing_progress(format_typing_tail(&shown, 42), !is_last);
-                }
                 if !is_last {
                     thread::sleep(Duration::from_millis(VK_GAP_MS));
                 }
@@ -974,10 +845,6 @@ pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
                 if let Some(char_inputs) = vk_inputs {
                     send_paced_vk_sequence(&char_inputs, guard)?;
                     prev_was_vk = true;
-                    shown.push(ch);
-                    if show_bubble {
-                        guard.set_typing_progress(format_typing_tail(&shown, 42), !is_last);
-                    }
                     if !is_last {
                         thread::sleep(Duration::from_millis(VK_GAP_MS));
                     }
@@ -987,7 +854,6 @@ pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
                     if prev_was_vk {
                         thread::sleep(Duration::from_millis(VK_GAP_MS));
                         if guard.is_aborted() {
-                            guard.clear_typing_progress();
                             return Err("aborted".to_string());
                         }
                     }
@@ -995,7 +861,6 @@ pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
                     let units = ch.encode_utf16(&mut buf);
                     for (u_idx, &unit) in units.iter().enumerate() {
                         if u_idx > 0 && guard.is_aborted() {
-                            guard.clear_typing_progress();
                             return Err("aborted".to_string());
                         }
                         let unit_inputs = [
@@ -1003,24 +868,12 @@ pub fn type_text(text: &str, guard: &Action<'_>) -> Result<(), String> {
                             key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
                         ];
                         send_paced_vk_sequence(&unit_inputs, guard)?;
-                        if u_idx + 1 == units.len() {
-                            shown.push(ch);
-                            if show_bubble {
-                                guard.set_typing_progress(
-                                    format_typing_tail(&shown, 42),
-                                    !is_last,
-                                );
-                            }
-                        }
                         thread::sleep(Duration::from_millis(UNICODE_TYPE_PAUSE_MS));
                     }
                     prev_was_vk = false;
                 }
             }
         }
-    }
-    if show_bubble {
-        guard.set_typing_progress(format_typing_tail(&shown, 42), false);
     }
     Ok(())
 }
@@ -1034,16 +887,6 @@ fn line_break_inputs() -> [INPUT; 4] {
     ]
 }
 
-fn format_typing_tail(raw: &str, max_chars: usize) -> String {
-    let clean = raw.trim_start();
-    let count = clean.chars().count();
-    if count <= max_chars {
-        clean.to_string()
-    } else {
-        let tail: String = clean.chars().skip(count - (max_chars - 1)).collect();
-        format!("…{tail}")
-    }
-}
 
 /// Complete Win32 virtual key parser supporting any keyboard chord (modifiers + key).
 pub fn parse_vk(token: &str) -> Option<(u16, bool)> {
@@ -2238,6 +2081,19 @@ mod tests {
         })
         .is_err());
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn typing_progress_renews_only_while_active_in_the_same_window() {
+        let mut ticket = Ticket::lease(7, 42, 1, Duration::from_secs(2), 123, false);
+        for _ in 0..20 {
+            ticket.started -= Duration::from_secs(1);
+            advance_typing(&mut ticket, 123).unwrap();
+        }
+        assert!(advance_typing(&mut ticket, 456).is_err());
+        assert!(advance_typing(&mut ticket, 0).is_err());
+        ticket.started -= Duration::from_secs(3);
+        assert!(advance_typing(&mut ticket, 123).is_err());
     }
 
     #[test]

@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -294,6 +295,7 @@ sealed interface HelperEvent {
     data class HotkeyDown(val tsMs: Long) : HelperEvent
     data class HotkeyUp(val tsMs: Long) : HelperEvent
     data class HotkeyCancel(val reason: String, val tsMs: Long) : HelperEvent
+    data class SendNow(val request: Long) : HelperEvent
     data class KillEscTwice(val tsMs: Long) : HelperEvent
     data class UserTakeover(val reason: String, val tsMs: Long) : HelperEvent
     data class OverlayStopClick(val tsMs: Long) : HelperEvent
@@ -458,6 +460,8 @@ interface LiveHelper {
         monitor = monitor,
     )
     fun overlayAudio(level: Float) {}
+    suspend fun sendKey(request: Long, enabled: Boolean) {}
+    suspend fun overlayCapture(enabled: Boolean) {}
     suspend fun overlayClear()
     fun close()
 }
@@ -524,6 +528,20 @@ fun HelperFrame.sameTargetAs(planned: HelperFrame): Boolean =
         monitorIndex == planned.monitorIndex && originX == planned.originX && originY == planned.originY &&
         screenWidth == planned.screenWidth && screenHeight == planned.screenHeight &&
         imageWidth == planned.imageWidth && imageHeight == planned.imageHeight
+
+// The helper paces individual keys, including Shift and Unicode. Allow for scheduling jitter
+// on top of that work. Takeover and cancellation still preempt a write immediately.
+internal fun typingTimeoutMs(text: String): Long = 10_000L + 60L * text.length
+
+internal class TypingInterrupted(cause: Throwable) : Exception("Typing interrupted", cause)
+
+// Rust reports window/lease rejection before sending any keys. Only uncertain delivery
+// (including a broken connection) needs the non-replayable typing error.
+internal fun typingFailure(error: Exception): Exception = when {
+    error is java.io.IOException || error is HelperCaptureBlockedException ||
+        error.message == "typing_interrupted" -> TypingInterrupted(error)
+    else -> error
+}
 
 /**
  * Process supervisor and JSONL RPC client for Dudan's native Windows helper (`dudan-live-helper.exe`).
@@ -663,6 +681,7 @@ class NativeHelperClient(
                 val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "chord"
                 _events.tryEmit(HelperEvent.HotkeyCancel(reason, ts))
             }
+            "send_now" -> obj["request"]?.jsonPrimitive?.longOrNull?.let { _events.tryEmit(HelperEvent.SendNow(it)) }
             "kill_esc_twice" -> _events.tryEmit(HelperEvent.KillEscTwice(ts))
             "user_takeover" -> {
                 val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "input"
@@ -681,7 +700,7 @@ class NativeHelperClient(
     private fun failAllPending(reason: String) {
         val keys = pending.keys().toList()
         for (k in keys) {
-            pending.remove(k)?.completeExceptionally(IllegalStateException(reason))
+            pending.remove(k)?.completeExceptionally(java.io.IOException(reason))
         }
     }
 
@@ -722,7 +741,10 @@ class NativeHelperClient(
                     w.flush()
                 }
             }
-            withTimeout(timeoutMs) { deferred.await() }
+            if (cmdName == "type_text") {
+                withTimeoutOrNull(timeoutMs) { deferred.await() }
+                    ?: throw java.io.IOException("Typing timed out")
+            } else withTimeout(timeoutMs) { deferred.await() }
         } finally {
             pending.remove(id)
         }
@@ -1148,11 +1170,15 @@ class NativeHelperClient(
     }
 
     override suspend fun typeText(text: String, gen: Long?) {
-        call(buildJsonObject {
-            put("cmd", "type_text")
-            if (gen != null) put("gen", gen)
-            put("text", text)
-        })
+        try {
+            call(buildJsonObject {
+                put("cmd", "type_text")
+                if (gen != null) put("gen", gen)
+                put("text", text)
+            }, timeoutMs = typingTimeoutMs(text))
+        } catch (e: Exception) {
+            throw typingFailure(e)
+        }
     }
 
     override suspend fun press(chord: String, gen: Long?) {
@@ -1311,6 +1337,21 @@ class NativeHelperClient(
                 w.flush()
             }
         }
+    }
+
+    override suspend fun sendKey(request: Long, enabled: Boolean) {
+        call(buildJsonObject {
+            put("cmd", "send_key")
+            put("request", request)
+            put("enabled", enabled)
+        }, timeoutMs = 1000)
+    }
+
+    override suspend fun overlayCapture(enabled: Boolean) {
+        call(buildJsonObject {
+            put("cmd", "overlay_capture")
+            put("enabled", enabled)
+        })
     }
 
     override suspend fun overlayClear() {

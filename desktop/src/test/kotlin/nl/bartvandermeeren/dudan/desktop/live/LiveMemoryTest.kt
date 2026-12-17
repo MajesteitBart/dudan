@@ -26,6 +26,34 @@ class LiveMemoryTest {
     private var time = 0L
     private val recall = ScreenRecall { time }
 
+    @Test fun taskSourceAndNotesSurviveCorrectionsButNeverCrossTasksOrScreenConsent() {
+        val memory = LiveMemory()
+        memory.steer("start", "Write a summary")
+        val first = memory.task
+        val page = HelperFrame(activeWindow = "Browser", foregroundHwnd = 1, jpegB64 = "page")
+        first.source = page
+        assertNull(first.sourceFor(page.copy(jpegB64 = "scrolled")))
+        assertEquals("page", first.sourceFor(page.copy(activeWindow = "Notes", jpegB64 = "editor")))
+        first.notes = "Opening in April"
+        memory.steer("correct", "Include the date")
+        assertSame(first, memory.task)
+        assertFalse(memory.context().contains("Opening in April"))
+        memory.operator("Summary saved")
+        memory.steer("start", "Find my calendar")
+        val answer = checkNotNull(memory.steer("correct", "The work calendar"))
+        assertTrue(answer.instruction.contains("Find my calendar"))
+        assertFalse(answer.instruction.contains("Summary saved"))
+        first.notes = "late response"
+        assertNull(memory.task.source)
+        assertEquals("", memory.task.notes)
+        memory.task.source = page
+        memory.clearScreenMemory()
+        assertNull(memory.task.source)
+        memory.task.notes = "draft"
+        memory.steer("cancel", "")
+        assertEquals("", memory.task.notes)
+    }
+
     @Test fun disappearedWarningIsAvailableOnlyAtItsOriginalTime() {
         val normal = byteArrayOf(1)
         val warning = byteArrayOf(2)
@@ -401,6 +429,13 @@ class LiveMemoryTest {
         }
     }
 
+    @Test fun quotedPayloadsRespectEscapesAndNeverConsumeFollowingCommandsAfterASuffix() {
+        assertTrue(CommandDslParser.awaitingClosingQuote("type \"The sign said \\\"hello\\\""))
+        assertFalse(CommandDslParser.awaitingClosingQuote("type \"The sign said \\\"hello\\\"\""))
+        assertFalse(CommandDslParser.awaitingClosingQuote("type 's middags"))
+        assertTrue(runCatching { CommandDslParser.awaitingClosingQuote("type \"Hello\" # trailing text") }.isFailure)
+    }
+
     @Test fun dslParserParsesNewUiAnnotationTileAndLaunchCommandsAndGuardsKeywords() {
         assertEquals(
             LiveCommand.ClickElement(4, "left", 1, "Address bar", risky = false),
@@ -562,7 +597,7 @@ class LiveMemoryTest {
         assertNotNull(approvals.pending.value)
         assertTrue(approvals.invalidateIfTargetChanged(baseFrame.copy(frameId = 3, jpegB64 = cursorBlinkJpeg), "to:sam@example.com"))
         assertNull(approvals.pending.value)
-        assertFalse(pendingTask.await())
+        assertEquals(ApprovalResult.TargetChanged, pendingTask.await())
     }
 
     @Test fun tokenBudgetMetersTerraCachedTokensLunaDecisionsAndRealtimeAudio() {

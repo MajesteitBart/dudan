@@ -1147,13 +1147,6 @@ class DudanLiveTest {
             LiveCommand.TaskTitle("Build a Minecraft house"),
             CommandDslParser.parseLine("""task "Build a Minecraft house""""),
         )
-        // Dynamic read-time delay scales comfortably from 2.0s for short notes up to 6.5s for long messages.
-        val shortRead = LiveSessionController.computeReadDelayMs("Hi, live viewers!")
-        val longRead = LiveSessionController.computeReadDelayMs(
-            "I drafted your reply and stopped right before Send so you can check the attachment first.",
-        )
-        assertTrue("Short message should linger at least 2s (was $shortRead)", shortRead in 2_000L..2_800L)
-        assertTrue("Longer message should get proportionally longer read time (was $longRead)", longRead in 5_000L..6_500L)
     }
 
     @Test
@@ -1202,17 +1195,14 @@ class DudanLiveTest {
     }
 
     @Test
-    fun liveTokenBudgetCompressesRotatesAndGuardsGeminiLiveCosts() {
+    fun liveTokenBudgetKeepsUsageAcrossLongTasksAndDisconnectsOnlyWhenIdle() {
         var nowMs = 1_000_000L
         val budget = LiveTokenBudget(
             config = LiveSessionBudgetConfig(
                 compressionTriggerTokens = 10_000,
                 compressionTargetTokens = 3_000,
-                maxSessionCumulativeTokens = 25_000,
-                maxSessionAgeMs = 10 * 60_000L,
                 idleDisconnectMs = 180_000L,
                 softWarningUsd = 0.05,
-                hardCapUsd = 0.15,
             ),
             clockMs = { nowMs },
         )
@@ -1224,19 +1214,18 @@ class DudanLiveTest {
         assertEquals("3000", comp["slidingWindow"]!!.jsonObject["targetTokens"]!!.jsonPrimitive.content)
         assertNotNull(setup["sessionResumption"])
 
-        // Recording turns triggers compression before unbounded growth, then rotates session on cumulative cap.
-        var rotated = false
-        for (i in 1..8) {
+        repeat(51) {
             nowMs += 15_000L
-            if (budget.recordGeminiLiveBurst("Task $i", audioSecs = 6.0, changedFrames = 14, outputAudioSecs = 2.0)) {
-                rotated = true
-            }
+            budget.recordPlannerTurn("One goal", 5000L, 84L, framesSent = if (it < 37) 2 else 1)
         }
         val snap = budget.snapshot()
-        assertTrue("Must compress context window", snap.compressionCount >= 1)
-        assertTrue("Must rotate long session", rotated && snap.sessionResetCount >= 1)
-        assertTrue("Active context must remain strictly bounded", snap.activeContextTokens <= 10_000)
-        assertTrue("Bounded summary must stay compact", budget.boundedContextSummary().length <= 260)
+        assertEquals(51, snap.turns)
+        assertEquals(88, snap.imageFrames)
+        assertEquals(51 * 5084L, snap.totalTokens)
+        assertEquals("Recent: One goal", budget.boundedContextSummary())
+        repeat(8) { budget.recordGeminiLiveBurst("Task $it", audioSecs = 6.0, changedFrames = 14) }
+        assertEquals("Recent: Task 4 -> Task 5 -> Task 6 -> Task 7", budget.boundedContextSummary())
+        assertTrue(budget.snapshot().estimatedCostUsd > snap.estimatedCostUsd)
 
         // Idle watchdog triggers after 3 minutes of silence.
         assertFalse(budget.shouldDisconnectIdle())
@@ -1427,7 +1416,6 @@ class DudanLiveTest {
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             // 1. Initial command without app name lands on active Monitor 0.
@@ -1517,7 +1505,6 @@ class DudanLiveTest {
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             // Generic prompt starts on Monitor 0, planner calls focus "T3 Code" + stale click.
@@ -1625,7 +1612,6 @@ class DudanLiveTest {
                 planner = StreamingPlanner(http, preferWebSocket = false),
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             controller.runCommandPipeline("open mijn notitie in Obsidian", sttMs = 10)
@@ -1661,12 +1647,15 @@ class DudanLiveTest {
             assertTrue(reply3 is MonitorNavigator.MonitorCorrection.SwitchMonitor)
             assertEquals(2, (reply3 as MonitorNavigator.MonitorCorrection.SwitchMonitor).monitorIndex)
 
-            // Scenario C: Planner emits `ask "..."` -> stops clicking immediately and shows question bubble!
+            // A standalone question stays in the bar until the next utterance.
             helper.actions.clear()
             controller.runCommandPipeline("open mijn document", sttMs = 10)
             assertTrue("Must not click after planner emits ask", helper.actions.none { it.startsWith("click:") })
             assertEquals("monitor_clarify", controller.state.value.lastTelemetry?.route)
             assertEquals("Welk scherm bedoel je?", controller.state.value.statusText)
+            val pending = controller.conversation.state.value
+            assertEquals(BarMode.Question, agentBarState(pending, null, null)?.mode)
+            assertEquals("Welk scherm bedoel je?", pending.reply)
         } finally {
             scope.cancel()
             server.shutdown()
@@ -1805,7 +1794,6 @@ class DudanLiveTest {
                 transcriber = SpeechTranscriber(http),
                 alwaysOn = alwaysOn,
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             controller.applyPrefs(prefs)
@@ -1888,7 +1876,6 @@ class DudanLiveTest {
                 transcriber = SpeechTranscriber(http),
                 alwaysOn = alwaysOn,
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             controller.applyPrefs(prefs)
@@ -1989,9 +1976,7 @@ class DudanLiveTest {
                 plannerBaseUrl = server.url("/v1").toString().trimEnd('/'),
                 decisionProvider = DecisionProvider.LocalOnly,
             )
-            val budget = LiveTokenBudget(
-                config = LiveSessionBudgetConfig(softWarningUsd = 0.05, hardCapUsd = 0.20),
-            )
+            val budget = LiveTokenBudget()
             val controller = LiveSessionController(
                 scope = scope,
                 helper = helper,
@@ -2001,14 +1986,14 @@ class DudanLiveTest {
                 alwaysOn = alwaysOn,
                 budget = budget,
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             controller.applyPrefs(prefs)
             waitUntil { alwaysOn.isRunning() && helper.isRunning }
 
             controller.submitTextCommand("open slow panel")
-            waitUntil(timeoutMs = 4_000L) { controller.state.value.statusText == "Stopped. You have control." }
+            val stopped = liveText("Stopped. You have control.", "Gestopt. Jij hebt de controle.")
+            waitUntil(timeoutMs = 4_000L) { controller.state.value.statusText == stopped }
             // Wait past slow STT #1 (350ms) to verify stale STT #1 NEVER runs planner or clicks!
             delay(450)
             assertEquals("Stale STT #1 must NOT trigger a second planner call", 1, plannerCalls.get())
@@ -2038,10 +2023,13 @@ class DudanLiveTest {
             controller.setAlwaysOnPaused(false)
             waitUntil { alwaysOn.isRunning() && !controller.state.value.alwaysOnPaused }
 
-            // Budget hard cap auto-pauses always-on cleanly on next utterance.
-            budget.recordSttAudio(10_000_000L) // pushes estimated cost above $0.20 hardCapUsd
+            // Usage remains visible without muting the next utterance.
+            budget.recordSttAudio(40_000_000L)
+            val previousCalls = sttCall.get()
             activePcmSource.get().pushSpeechUtterance(loudFrames = 6, silenceFrames = 5)
-            waitUntil { controller.state.value.alwaysOnPaused && !alwaysOn.isRunning() }
+            waitUntil { sttCall.get() > previousCalls }
+            assertTrue(controller.state.value.sessionUsage.estimatedCostUsd > 1.50)
+            assertTrue(alwaysOn.isRunning() && !controller.state.value.alwaysOnPaused)
         } finally {
             alwaysOn.stop()
             scope.cancel()
@@ -2135,7 +2123,6 @@ class DudanLiveTest {
                 planner = defaultPlanner,
                 transcriber = SpeechTranscriber(http),
                 prefsProvider = { pttPrefs },
-                readDelayMsProvider = { 0L },
             )
             controller.applyPrefs(pttPrefs)
             delay(100)
@@ -2459,7 +2446,6 @@ class DudanLiveTest {
                 mic = mic,
                 alwaysOn = alwaysOn,
                 prefsProvider = { prefs },
-                readDelayMsProvider = { 0L },
             )
 
             // 1. Push-to-talk: Right Ctrl down starts mic, then Right-Ctrl+C emits HotkeyCancel -> mic stops, overlay clears, zero STT.

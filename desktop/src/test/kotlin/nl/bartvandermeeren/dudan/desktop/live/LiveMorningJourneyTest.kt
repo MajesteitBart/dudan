@@ -41,6 +41,7 @@ class LiveMorningJourneyTest {
     private class Script : Interceptor {
         val prompts = CopyOnWriteArrayList<String>()
         val plans = CopyOnWriteArrayList<String>()
+        val images = CopyOnWriteArrayList<List<String>>()
         val responses = java.util.concurrent.ConcurrentLinkedQueue<String>()
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
@@ -56,10 +57,15 @@ class LiveMorningJourneyTest {
                         text.startsWith("Clark, investigate") -> "Assign"
                         text.startsWith("No, that's") -> "Ignore"
                         text.startsWith("Nee, zoom") -> "Correct"
+                        text.startsWith("En stuur") -> "Correct"
                         text.startsWith("What") -> "Question"
-                        text.startsWith("Send") -> "Consequential"
+                        text.startsWith("Send") -> "SendMessage"
+                        text == "Doe even die" -> "Clarify"
                         text.startsWith("Laat maar") -> "Cancel"
                         text.startsWith("Dat was") -> "End"
+                        text == "In de map Reizen" || text == "Leave it as a draft" -> "Correct"
+                        text == "Sam from work" && "keeps that send request" in context -> "SendMessage"
+                        context.contains("Pending desktop question") || context.contains("Acting=true") -> "Replace"
                         else -> "Start"
                     }
                     val choices = body["questions"]!!.jsonArray.single().jsonObject["choices"]!!.jsonArray
@@ -69,8 +75,11 @@ class LiveMorningJourneyTest {
                 "/v1/responses" -> {
                     val prompt = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray
                     check(prompt.any { it.jsonObject["type"] == JsonPrimitive("input_image") })
+                    images.add(prompt.mapNotNull { it.jsonObject["image_url"]?.jsonPrimitive?.content?.substringAfter(',') })
                     plans += prompt.first().jsonObject["text"]!!.jsonPrimitive.content
                     val commands = checkNotNull(responses.poll()) { "Unexpected planner call" }
+                    if (commands == "<full>") return Response.Builder().request(req).code(400).message("Full")
+                        .protocol(Protocol.HTTP_1_1).body("""{"error":{"code":"context_length_exceeded"}}""".toResponseBody()).build()
                     val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
                     "data: $delta\n\ndata: {\"type\":\"response.completed\"}\n\n"
                 }
@@ -79,6 +88,20 @@ class LiveMorningJourneyTest {
             return Response.Builder().request(req).code(200).message("OK")
                 .protocol(Protocol.HTTP_1_1).body(result.toResponseBody()).build()
         }
+    }
+
+    @Test fun onlyMessageDeliveryCanUseTheCountdown() {
+        assertTrue(LiveCommand.Press("ctrl+enter", "Send").isMessageSend())
+        assertTrue(LiveCommand.ClickElement(4, label = "Send").isMessageSend("Verzenden"))
+        assertFalse(LiveCommand.ClickElement(4, label = "Send").isMessageSend("Pay"))
+        assertFalse(LiveCommand.Press("enter").isMessageSend())
+        assertFalse(LiveCommand.Press("enter", "Delete").isMessageSend())
+        assertFalse(LiveCommand.TypeText("Send").isMessageSend())
+        assertFalse(LiveCommand.Click(1, 2, label = "Send").isMessageSend())
+        assertFalse(LiveCommand.ClickElement(4, label = "Send").isMessageSend(""))
+        val ctx = ConversationContext("", false, false, extendedIntents = true)
+        assertFalse("Clarify" in conversationChoices("The other one", ctx, acting = true))
+        assertFalse("Clarify" in conversationChoices("The other one", ctx.copy(pendingQuestion = "Which?")))
     }
 
     @Test fun oneMorningAcrossDesktopAndTwoClarkThreads() {
@@ -93,7 +116,7 @@ class LiveMorningJourneyTest {
             val live = LiveSessionController(
                 scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
                 prefsProvider = { prefs }, handoff = binding,
-                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } }, readDelayMsProvider = { 1L },
+                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
             suspend fun until(condition: () -> Boolean) {
                 withTimeout(2500) { while (!condition()) delay(5) }
@@ -119,7 +142,7 @@ class LiveMorningJourneyTest {
                 speech.partial(original)
                 until { helper.actions.contains("focus:Mail.exe") }
                 assertTrue(script.plans.isEmpty())
-                script.responses.add("done \"Build 42 failed overnight\"")
+                script.responses.add("say \"Build 42 failed overnight\"\ndone \"Checked\"")
                 speech.finish(original)
                 until { session.state.value.reply.contains("Build 42") }
                 assertTrue(script.plans.first().startsWith("Goal: show overnight reviews"))
@@ -145,7 +168,7 @@ class LiveMorningJourneyTest {
                 assertTrue(helper.isHelperActing)
                 assertEquals(before, helper.actions.count { it == "cancel" })
                 speech.partial("Nee, zoom eerst op die opmerking")
-                until { !helper.isHelperActing }
+                assertTrue(helper.isHelperActing)
                 assertFalse(helper.actions.any { it.startsWith("click:") })
                 script.responses.add("press ctrl+plus")
                 script.responses.add("done \"Ingezoomd\"")
@@ -173,21 +196,54 @@ class LiveMorningJourneyTest {
                 speech.finish("What is on screen?")
                 until { session.state.value.reply == "The proposal is a draft" }
                 helper.clickDelayMs = 0
-                script.responses.add("confirm click 300 230 \"Send\"")
+                for (command in listOf("click 300 230", "click 300 230 \"Send\"", "press alt+s")) {
+                    script.responses.add(command)
+                    speech.finish("Send the proposal to Alex")
+                    until { live.approval.value != null }
+                    val guarded = live.approval.value!!
+                    assertFalse(guarded.sendMessage)
+                    live.sendNow(guarded.id)
+                    assertEquals(guarded.id, live.approval.value?.id)
+                    live.respond(guarded.id, false)
+                    until { live.state.value.phase != LivePhase.Confirming }
+                }
+                assertFalse("press:alt+s" in helper.actions)
+                script.responses.add("confirm press enter \"Send\"")
                 speech.finish("Send the proposal to Alex")
                 until { live.approval.value != null }
                 val obsolete = live.approval.value!!
+                assertTrue(obsolete.sendMessage)
                 speech.finish("Laat maar, ik wil er nog eens naar kijken")
                 until { live.approval.value == null }
                 live.respond(obsolete.id, true)
                 assertFalse(helper.actions.any { it.startsWith("click:") })
-                script.responses.add("confirm click 300 230 \"Send\"")
-                script.responses.add("done \"Sent to Sam\"")
-                speech.finish("Send the proposal to Sam")
+                script.responses.add("ask \"Which Alex?\"")
+                speech.finish("Send the proposal to Alex")
+                until { session.state.value.pendingQuestion == "Which Alex?" }
+                script.responses.add("confirm press enter \"Send\"")
+                speech.finish("Leave it as a draft")
                 until { live.approval.value != null }
-                speech.finish("Bevestig ${live.approval.value!!.code}")
+                assertFalse(live.approval.value!!.sendMessage)
+                live.respond(live.approval.value!!.id, false)
+                until { live.state.value.phase == LivePhase.Listening }
+                script.responses.add("ask \"Which Sam?\"")
+                speech.finish("Send the proposal to Sam")
+                until { session.state.value.pendingQuestion == "Which Sam?" }
+                script.responses.add("confirm press ctrl+enter \"Send\"")
+                script.responses.add("done \"Sent to Sam\"")
+                speech.finish("Sam from work")
+                until { live.approval.value != null }
+                val pending = live.approval.value!!
+                assertTrue(pending.sendMessage)
+                helper._events.emit(HelperEvent.SendNow(obsolete.id))
+                helper._events.emit(HelperEvent.SendNow(pending.id))
+                live.sendNow(pending.id)
                 until { session.state.value.reply == "Sent to Sam" }
-                assertEquals(1, helper.actions.count { it.startsWith("click:") })
+                assertEquals(1, helper.actions.count { it == "press:ctrl+enter" })
+                script.responses.add("annotate circle 20 30 40 50 \"Error\"\ndone \"Marked\"")
+                speech.finish("Circle the error on screen")
+                until { session.state.value.reply == "Marked" }
+                assertEquals(1, helper.actions.count { it == "annotate:upsert:1" })
                 assertEquals(3, mock.runs.size)
                 speech.finish("Dat was het voor vandaag, je mag de microfoon uitzetten")
                 until { speech.closed }
@@ -201,6 +257,203 @@ class LiveMorningJourneyTest {
                 mock.release.countDown()
                 live.stopService()
             }
+        }
+    }
+
+    @Test fun slowAccessibilityAndAnAsideDoNotLoseAClarificationOrItsSource() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val page = HelperFrame(activeWindow = "Browser", jpegB64 = "page", foregroundHwnd = 7)
+        val note = page.copy(activeWindow = "Notes", jpegB64 = "note", foregroundHwnd = 8, monitorIndex = 1)
+        val base = FakeLiveHelper(frame = page, framesByMonitor = mapOf(1 to note),
+            allWindows = listOf(HelperWindow(7, "Browser", "browser.exe"), HelperWindow(8, "Notes", "notes.exe", monitorIndex = 1)))
+        val helper = object : LiveHelper by base {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult =
+                withTimeout(1L) { awaitCancellation() }
+        }
+        val script = Script()
+        val http = OkHttpClient.Builder().addInterceptor(script).build()
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+        lateinit var speech: TranscriptReplay
+        val live = LiveSessionController(
+            scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+            prefsProvider = { prefs }, speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+        )
+        val session = live.conversation.state
+        suspend fun until(condition: () -> Boolean) {
+            withTimeout(5000) { while (!condition()) delay(5) }
+        }
+        try {
+            live.applyPrefs(prefs)
+            until { live.state.value.helperRunning }
+            live.startConversation(allowApiPlanning = true)
+            until { session.value.sharing }
+            script.responses.add("remember \"April opening\"\nfocus \"Notes\"")
+            script.responses.add("ask \"Which folder?\"")
+            speech.finish("Summarize this page in my notes")
+            until { session.value.pendingQuestion == "Which folder?" }
+            assertTrue(live.state.value.recentLogs.count { "UI Automation" in it } >= 2)
+            speech.partial("No, that's")
+            until { session.value.transcript.isNotEmpty() }
+            assertEquals("Which folder?", session.value.reply)
+            speech.finish("No, that's fine")
+            until { script.prompts.size == 2 && session.value.thinking == 0 }
+            assertEquals("Which folder?", session.value.reply)
+            assertEquals(2, script.plans.size)
+            script.responses.add("focus \"Notes\"")
+            script.responses.add("type \"April opening\"")
+            script.responses.add("done \"Saved\"")
+            speech.finish("In de map Reizen")
+            until { session.value.reply == "Saved" }
+            assertTrue("Which folder?" in script.prompts.last())
+            assertTrue(script.plans.last().let { "Summarize this page" in it && "In de map Reizen" in it && "April opening" in it })
+            assertEquals(listOf("note", "page"), script.images.last())
+            assertEquals(1, base.actions.count { it == "type:April opening" })
+            assertEquals("", session.value.pendingQuestion)
+            assertFalse(live.state.value.recentLogs.any { "Keep unfinished parts" in it })
+            script.responses.add("press alt+f4")
+            speech.finish("Je mag Rukoo weer sluiten")
+            until { live.approval.value != null }
+            live.respond(live.approval.value!!.id, false)
+            until { live.state.value.lastTelemetry?.cancelledReason == "approval Declined" }
+            assertTrue(session.value.reply.isNotEmpty())
+            assertFalse("press:alt+f4" in base.actions)
+        } finally {
+            live.stopService()
+            scope.cancel()
+        }
+    }
+
+    @Test fun pageToNoteSurvivesWindowChangeEmptyPlanAndPrematureDone() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val windows = listOf(HelperWindow(7, "Browser", "browser.exe"), HelperWindow(8, "Notes", "notes.exe", monitorIndex = 1))
+        val page = HelperFrame(activeWindow = "Browser", jpegB64 = "page", foregroundHwnd = 7)
+        val note = page.copy(activeWindow = "Notes", jpegB64 = "note", foregroundHwnd = 8, monitorIndex = 1)
+        val helper = FakeLiveHelper(frame = page, framesByMonitor = mapOf(1 to note), allWindows = windows)
+        val script = Script()
+        val http = OkHttpClient.Builder().addInterceptor(script).build()
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+        lateinit var speech: TranscriptReplay
+        val live = LiveSessionController(
+            scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+            prefsProvider = { prefs }, speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+        )
+        suspend fun until(condition: () -> Boolean) {
+            withTimeout(4000) { while (!condition()) delay(5) }
+        }
+        try {
+            live.applyPrefs(prefs)
+            until { live.state.value.helperRunning }
+            live.startConversation(allowApiPlanning = true)
+            until { live.conversation.state.value.sharing }
+            val text = "The reserve opens in April. ".repeat(50) + "They said \"one more week\"\n\npress enter\nEnd of note."
+            // This passage takes over 20s at the native 6ms hold + 8ms gap, even before Shift.
+            assertTrue(typingTimeoutMs(text) > 21_000L)
+            script.responses.add("remember \"April opening. Write the note.\"\nfocus \"Notes\"")
+            script.responses.add("")
+            script.responses.add("type \"$text\"\ndone \"Premature\"")
+            script.responses.add("done \"Checked the note\"")
+            speech.finish("Summarize this page in my notes")
+            until { live.conversation.state.value.reply == "Checked the note" }
+            assertEquals(4, script.plans.size)
+            assertEquals(listOf("page"), script.images.first())
+            assertEquals(listOf("note", "page"), script.images.last())
+            assertTrue(script.plans.last().contains("April opening"))
+            assertTrue(script.plans[2].contains("No usable command"))
+            assertEquals(listOf("type:$text"), helper.actions.filter { it.startsWith("type:") || it.startsWith("press:") })
+
+            // The verification request must not repeat the same text on an unchanged screen.
+            repeat(2) { script.responses.add("type \"Appendix\"\ndone \"Ready\"") }
+            speech.finish("Add a short appendix to the note")
+            until { script.plans.size == 6 && !helper.isHelperActing &&
+                live.conversation.state.value.reply.let { "last line" in it || "laatste regel" in it } }
+            assertEquals(1, helper.actions.count { it == "type:Appendix" })
+            assertFalse(script.plans.last().contains("April opening"))
+            assertEquals(1, script.images.last().size)
+
+            script.responses.add("done \"Already finished\"")
+            script.responses.add("stop")
+            speech.finish("Find a different proposal")
+            until { script.plans.size == 8 && live.conversation.state.value.pendingQuestion.isNotBlank() }
+            assertTrue("No usable command" in script.plans.last())
+            script.responses.addAll(listOf("<full>", "press right", "done \"Next field\""))
+            speech.finish("Open more fields")
+            until { live.conversation.state.value.reply == "Next field" }
+            assertTrue("Recent conversation" in script.plans[8])
+            assertFalse("Recent conversation" in script.plans[9])
+            assertTrue("Open more fields" in script.plans[9])
+            assertEquals(1, helper.actions.count { it == "press:right" })
+            speech.finish("Doe even die")
+            until { live.conversation.state.value.pendingQuestion.isNotBlank() }
+            assertEquals(11, script.plans.size)
+        } finally {
+            live.stopService()
+            scope.cancel()
+        }
+    }
+
+    @Test fun closedObsidianAndExpensiveSessionStillAllowProgressAndSafeCorrection() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val page = HelperFrame(activeWindow = "Browser", jpegB64 = "page", foregroundHwnd = 7)
+        val note = page.copy(activeWindow = "Obsidian", jpegB64 = "note", foregroundHwnd = 8, monitorIndex = 1)
+        val base = FakeLiveHelper(frame = page, framesByMonitor = mapOf(1 to note))
+        val helper = object : LiveHelper by base {
+            override suspend fun listWindows() = if ("launch:obsidian" in base.actions) {
+                listOf(HelperWindow(8, "Obsidian", "Obsidian.exe", monitorIndex = 1, focused = true))
+            } else emptyList()
+        }
+        val script = Script()
+        val http = OkHttpClient.Builder().addInterceptor(script).build()
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+        val budget = LiveTokenBudget()
+        lateinit var speech: TranscriptReplay
+        val live = LiveSessionController(
+            scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+            budget = budget, prefsProvider = { prefs },
+            speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+        )
+        suspend fun until(condition: () -> Boolean) {
+            withTimeout(5000) { while (!condition()) delay(5) }
+        }
+        try {
+            live.applyPrefs(prefs)
+            until { live.state.value.helperRunning }
+            live.startConversation(allowApiPlanning = true)
+            until { live.conversation.state.value.sharing }
+            budget.recordPlannerTurn("prior work", 310_000, 100, model = "gpt-6.3-astra")
+            script.responses.addAll(listOf(
+                "remember \"Opened in April\"", "remember \"Grant of 12000\"",
+                "focus \"Obsidian\"", "press right", "press right", "type 's middags", "done \"Note complete\"",
+            ))
+            speech.finish("Summarize this in a new Obsidian note")
+            until { live.conversation.state.value.reply == "Note complete" }
+            assertEquals(1, base.actions.count { it == "launch:obsidian" })
+            assertEquals(2, base.actions.count { it == "press:right" })
+            assertTrue("type:'s middags" in base.actions)
+            assertTrue(script.plans.none { "No usable command" in it })
+            assertTrue(script.plans.last().let { "Opened in April" in it && "Grant of 12000" in it })
+            assertEquals(listOf("note", "page"), script.images.last())
+            assertTrue(live.state.value.sessionUsage.estimatedCostUsd > 1.50)
+            assertFalse(live.conversation.state.value.paused)
+
+            script.responses.addAll(listOf("press enter", "press enter"))
+            speech.finish("Choose the highlighted option")
+            until { script.responses.isEmpty() && !base.isHelperActing }
+            assertEquals(1, base.actions.count { it == "press:enter" })
+
+            val clicking = CompletableDeferred<Unit>()
+            base.onClickStarted = { clicking.complete(Unit) }
+            base.clickDelayMs = 10_000
+            script.responses.add("remember \"Fare is 2 euros\"\nclick 10 20 \"Editor\"")
+            speech.finish("Write a second summary")
+            until { clicking.isCompleted }
+            script.responses.add("press right")
+            speech.finish("En stuur die samenvatting naar Jan")
+            until { live.approval.value != null }
+            assertTrue(script.plans.last().let { "Write a second summary" in it && "Fare is 2 euros" in it })
+            assertEquals(2, base.actions.count { it == "press:right" })
+        } finally {
+            live.stopService()
+            scope.cancel()
         }
     }
 
@@ -221,7 +474,7 @@ class LiveMorningJourneyTest {
             val live = LiveSessionController(
                 scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
                 prefsProvider = { prefs }, handoff = binding,
-                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } }, readDelayMsProvider = { 1L },
+                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
             suspend fun until(condition: () -> Boolean) {
                 withTimeout(2500) { while (!condition()) delay(5) }
@@ -233,6 +486,20 @@ class LiveMorningJourneyTest {
                 // Default shareImmediately = true connects and immediately activates screen sharing!
                 live.startConversation(allowApiPlanning = true)
                 until { session.state.value.connected && session.state.value.sharing }
+
+                // A tiny change under the old button must invalidate even an otherwise identical frame.
+                val send = HelperUiElement(id = 3, name = "Verzenden", controlType = "button", centerX = -1200, centerY = 460)
+                helper.uiElements.add(send)
+                script.responses.add("confirm click_el 3 \"Send\"")
+                speech.finish("Send the proposal to Sam")
+                until { live.approval.value != null }
+                val request = live.approval.value!!
+                assertTrue(request.sendMessage)
+                helper.uiElements[0] = send.copy(name = "Pay")
+                live.sendNow(request.id)
+                until { live.state.value.lastTelemetry?.cancelledReason == "approval TargetChanged" }
+                assertFalse(helper.actions.any { it.startsWith("click:") })
+                helper.uiElements.clear()
 
                 // Escx2 while acting cancels ONLY the active desktop task while keeping Live listening!
                 val clickStarted = CompletableDeferred<Unit>()

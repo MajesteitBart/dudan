@@ -163,6 +163,7 @@ sealed interface LiveCommand {
     ) : LiveCommand
 
     data class TypeText(val text: String) : LiveCommand
+    data class Remember(val notes: String) : LiveCommand
 
     data class Press(val chord: String, val label: String = "", val risky: Boolean = false) : LiveCommand
 

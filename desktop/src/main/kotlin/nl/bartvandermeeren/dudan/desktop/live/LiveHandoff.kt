@@ -15,6 +15,7 @@ import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.desktop.ChatWork
 import nl.bartvandermeeren.dudan.desktop.WorkState
 import nl.bartvandermeeren.dudan.desktop.liveWork
+import nl.bartvandermeeren.dudan.desktop.liveText
 
 enum class LiveAssignmentState {
     Active,
@@ -435,7 +436,7 @@ internal class LiveHandoffBinding(
                 sessionId = id,
                 title = target.title,
                 kind = LiveClarkNotificationKind.Paused,
-                previewText = "Paused: ${concisePreview(target.title)}",
+                previewText = liveText("Paused", "Gepauzeerd") + " · " + target.title,
                 timestampMs = System.currentTimeMillis(),
             ),
         )
@@ -516,9 +517,9 @@ internal class LiveHandoffBinding(
                                     title = target.title,
                                     kind = LiveClarkNotificationKind.Accepted,
                                     previewText = if (request.followUp) {
-                                        "Follow-up sent: ${concisePreview(request.brief)}"
+                                        liveText("Follow-up sent", "Vervolgvraag verstuurd") + " · " + request.brief
                                     } else {
-                                        "Clark accepted: ${concisePreview(target.title)}"
+                                        liveText("Accepted", "Geaccepteerd") + " · " + target.title
                                     },
                                     timestampMs = System.currentTimeMillis(),
                                 ),
@@ -537,7 +538,7 @@ internal class LiveHandoffBinding(
                                     sessionId = id,
                                     title = target.title,
                                     kind = LiveClarkNotificationKind.Error,
-                                    previewText = "Check the chat before asking again.",
+                                    previewText = liveText("Check the chat before asking again.", "Controleer de chat voordat je het opnieuw vraagt."),
                                     timestampMs = System.currentTimeMillis(),
                                 ),
                             )
@@ -581,7 +582,7 @@ internal class LiveHandoffBinding(
                 sessionId = completed.sessionId,
                 title = target.title,
                 kind = LiveClarkNotificationKind.Reply,
-                previewText = concisePreview(replyText),
+                previewText = replyText,
                 timestampMs = System.currentTimeMillis(),
             ),
         )
@@ -605,7 +606,7 @@ internal class LiveHandoffBinding(
                 sessionId = failed.sessionId,
                 title = target.title,
                 kind = LiveClarkNotificationKind.Error,
-                previewText = concisePreview(failed.error),
+                previewText = failed.error,
                 timestampMs = System.currentTimeMillis(),
             ),
         )
@@ -631,7 +632,7 @@ internal class LiveHandoffBinding(
                 sessionId = arrival.sessionId,
                 title = target.title,
                 kind = if (isFailure) LiveClarkNotificationKind.Error else LiveClarkNotificationKind.Reply,
-                previewText = concisePreview(text),
+                previewText = text,
                 timestampMs = System.currentTimeMillis(),
             ),
         )
@@ -665,13 +666,11 @@ internal class LiveHandoffBinding(
                         val approvalKey = approval?.requestId?.takeIf { it.isNotBlank() }
                             ?: work.request?.takeIf { it.isNotBlank() }
                             ?: "${approval?.runId.orEmpty()}:${approval?.command.orEmpty()}"
-                        val preview = concisePreview(
-                            approval?.description?.takeIf { it.isNotBlank() }
-                                ?: approval?.command?.takeIf { it.isNotBlank() }
-                                ?: "Approval needed",
-                        )
+                        val preview = approval?.description?.takeIf { it.isNotBlank() }
+                            ?: approval?.command?.takeIf { it.isNotBlank() }
+                            ?: liveText("Approval needed", "Goedkeuring nodig")
                         target.status = LiveAssignmentState.NeedsApproval
-                        target.summary = preview
+                        target.summary = concisePreview(preview)
                         emitNotificationLocked(
                             LiveClarkNotification(
                                 id = "approval:$sessionId:$approvalKey",

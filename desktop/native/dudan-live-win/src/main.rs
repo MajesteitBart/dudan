@@ -60,7 +60,7 @@ impl Drop for HighResTimerGuard {
 fn is_protected_control_event(val: &serde_json::Value) -> bool {
     matches!(
         val.get("event").and_then(|v| v.as_str()),
-        Some("hotkey_up" | "hotkey_cancel" | "kill_esc_twice" | "overlay_stop_click")
+        Some("hotkey_up" | "hotkey_cancel" | "kill_esc_twice" | "send_now" | "overlay_stop_click")
     ) || val["reason"] == privacy::BLOCKED
 }
 
@@ -332,9 +332,6 @@ fn main() {
                         guard.cancel_for_generation(Some(generation));
                         ticket = None;
                         out_queue.block_stream(&capture);
-                    }
-                    if result.is_err() {
-                        guard.clear_typing_progress();
                     }
                     nudger.nudge();
                     let response = match result {
@@ -626,45 +623,11 @@ fn main() {
                     }),
                 )
             }
-            Command::OverlayUpdate {
-                state,
-                caption,
-                target_x,
-                target_y,
-                from_x,
-                from_y,
-                highlight,
-                countdown_ms,
-                countdown_total_ms,
-                monitor,
-                sub_pill,
-                bubble_text,
-                bubble_typing,
-                annotations,
-                toast_title,
-                toast_body,
-                toast_badge,
-                active_rules,
-                mic_paused,
-            } => {
+            Command::OverlayUpdate { target_x, target_y, highlight, annotations, .. } => {
                 overlay.update(OverlaySpec {
-                    state,
-                    caption: caption.unwrap_or_default(),
                     target: target_x.zip(target_y),
-                    from: from_x.zip(from_y),
                     highlight,
-                    countdown_ms,
-                    countdown_total_ms,
-                    monitor,
-                    sub_pill,
-                    bubble_text,
-                    bubble_typing,
                     annotations,
-                    toast_title,
-                    toast_body,
-                    toast_badge,
-                    active_rules,
-                    mic_paused,
                 });
                 Response::ok(id, json!({ "updated": true }))
             }
@@ -674,11 +637,23 @@ fn main() {
                 Response::ok(id, json!({ "updated": true, "count": count }))
             }
             Command::OverlayAudio { level } => {
-                overlay.set_audio_level(level);
                 if id.is_none() {
                     continue;
                 }
                 Response::ok(id, json!({ "level": level }))
+            }
+            Command::SendKey { request, enabled } => {
+                if hooks.send_key(request, enabled) {
+                    Response::ok(id, json!({}))
+                } else {
+                    Response::err(id, "Enter unavailable")
+                }
+            }
+            Command::OverlayCapture { enabled } => {
+                capture.demo_mode.store(enabled, std::sync::atomic::Ordering::Release);
+                theme.allow_capture = enabled;
+                overlay.set_theme(theme.clone());
+                Response::ok(id, json!({}))
             }
             Command::OverlayClear => {
                 overlay.clear();
@@ -866,7 +841,15 @@ fn worker_command(
             json!({})
         }
         Command::TypeText { text } => {
-            type_text(&text, &action)?;
+            // After typing starts, a failure may mean partial delivery. Never classify it as a
+            // stale planning frame that the caller can retry from the beginning.
+            type_text(&text, &action, fg_hwnd).map_err(|err| {
+                if err == privacy::BLOCKED {
+                    err
+                } else {
+                    "typing_interrupted".to_string()
+                }
+            })?;
             json!({})
         }
         Command::Press { chord } => {

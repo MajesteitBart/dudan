@@ -419,6 +419,7 @@ fn capture_gdi_rect(
     width: i32,
     height: i32,
     out_bgra: &mut Vec<u8>,
+    layered: bool,
 ) -> Result<(u32, u32), String> {
     let w = width.max(1);
     let h = height.max(1);
@@ -461,7 +462,7 @@ fn capture_gdi_rect(
             Some(screen_dc),
             x,
             y,
-            SRCCOPY | CAPTUREBLT,
+            if layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY },
         )
         .is_ok();
         let total = (w as usize) * (h as usize) * 4;
@@ -481,7 +482,7 @@ fn capture_gdi_rect(
 }
 
 fn capture_gdi_monitor(mon: &MonitorInfo, out_bgra: &mut Vec<u8>) -> Result<(u32, u32), String> {
-    capture_gdi_rect(mon.x, mon.y, mon.width, mon.height, out_bgra)
+    capture_gdi_rect(mon.x, mon.y, mon.width, mon.height, out_bgra, true)
 }
 
 /// Computes a 32x18 luma fingerprint directly from a raw BGRA buffer (576 pixel samples, ~2us),
@@ -761,6 +762,7 @@ pub struct CaptureService {
     ring_bytes: Mutex<usize>,
     dxgi: Mutex<HashMap<usize, DxgiSlot>>,
     gdi_scratch: Mutex<Vec<u8>>,
+    pub demo_mode: AtomicBool,
     stream_running: Arc<AtomicBool>,
     stream_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -773,6 +775,7 @@ impl CaptureService {
             ring_bytes: Mutex::new(0),
             dxgi: Mutex::new(HashMap::new()),
             gdi_scratch: Mutex::new(Vec::new()),
+            demo_mode: AtomicBool::new(false),
             stream_running: Arc::new(AtomicBool::new(false)),
             stream_thread: Mutex::new(None),
         })
@@ -845,6 +848,12 @@ impl CaptureService {
         f: impl FnOnce(&[u8], u32, u32, bool, &'static str) -> Result<R, String>,
     ) -> Result<R, String> {
         let mon = &monitors[idx];
+        // Keep the recorded layered bar and cursor out of our own planning snapshots.
+        if self.demo_mode.load(Ordering::Acquire) {
+            let mut scratch = self.gdi_scratch.lock().unwrap();
+            let (w, h) = capture_gdi_rect(mon.x, mon.y, mon.width, mon.height, &mut scratch, false)?;
+            return f(&scratch, w, h, false, "gdi");
+        }
         let mut dxgi_map = self.dxgi.lock().unwrap();
         dxgi_map.retain(|&k, _| k < monitors.len());
 
@@ -920,7 +929,7 @@ impl CaptureService {
         drop(dxgi_map);
         let mut scratch = self.gdi_scratch.lock().unwrap();
         if let Some((cx, cy, cw, ch)) = gdi_crop {
-            let (w, h) = capture_gdi_rect(cx, cy, cw as i32, ch as i32, &mut scratch)?;
+            let (w, h) = capture_gdi_rect(cx, cy, cw as i32, ch as i32, &mut scratch, true)?;
             f(&scratch, w, h, true, "gdi")
         } else {
             let (w, h) = capture_gdi_monitor(mon, &mut scratch)?;

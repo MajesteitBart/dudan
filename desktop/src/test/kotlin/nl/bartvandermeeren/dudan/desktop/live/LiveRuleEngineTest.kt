@@ -317,51 +317,13 @@ class LiveRuleEngineTest {
     }
 
     @Test
-    fun fastRedirectOrStopTriggersInSub5MsWithoutFalseTriggeringOnAsides() {
-        val cancelCases = listOf("stop", "hold on", "wacht", "nee wacht", "cancel", "annuleer", "Dudan, stop")
-        val redirectCases = listOf(
-            "eigenlijk",
-            "actually",
-            "Actually, open Excalidraw",
-            "verkeerde scherm",
-            "wrong screen",
-            "No, the other window",
-            "Nee, het andere venster",
-            "Nee, de derde",
-            "Nee, zoom eerst op die opmerking",
-        )
-
-        val startedNanos = System.nanoTime()
-        for (c in cancelCases) {
-            val sig = fastRedirectOrStop(c, acting = true)
-            assertNotNull("Expected fast cancel for '$c'", sig)
-            assertEquals("Expected Cancel for '$c'", FastRedirectKind.Cancel, sig!!.kind)
+    fun activeWorkOffersSemanticSteeringWithoutRequiringTriggerWords() {
+        val ctx = ConversationContext(memory = "Writing a note", partial = false, pending = false)
+        for (text in listOf("That is enough for today", "Dat mag wel wat korter", "I was talking to my colleague")) {
+            val choices = conversationChoices(text, ctx, acting = true)
+            assertTrue(choices.keys.containsAll(listOf("Ignore", "Correct", "Cancel", "Replace")))
+            assertFalse("Start is ambiguous while already acting", "Start" in choices)
         }
-        for (r in redirectCases) {
-            val sig = fastRedirectOrStop(r, acting = true)
-            assertNotNull("Expected fast redirect for '$r'", sig)
-            assertEquals("Expected Redirect for '$r'", FastRedirectKind.Redirect, sig!!.kind)
-        }
-        val elapsedMs = (System.nanoTime() - startedNanos) / 1_000_000.0
-        assertTrue("All 16 fast-path checks must stay well below 5ms (took ${elapsedMs}ms)", elapsedMs < 5.0)
-
-        // MUST NOT trigger on asides, venting, Clark handoffs, ambiguous single "No,", or when not acting.
-        val nonTriggerCases = listOf(
-            "No, that's fine",
-            "No, that's fine with me",
-            "Nee, dat is prima",
-            "Nee hoor",
-            "Jezus Christus, dit werkt echt niet",
-            "No,",
-            "Nee,",
-            "Clark, investigate the editor bug",
-            "Actually Clark, leave the fix for now",
-        )
-        for (safe in nonTriggerCases) {
-            assertNull("Must NOT trigger fast redirect/stop for '$safe'", fastRedirectOrStop(safe, acting = true))
-        }
-        assertNull(fastRedirectOrStop("stop", acting = false))
-        assertNull(fastRedirectOrStop("actually, open Excalidraw", acting = false))
     }
 
     @Test

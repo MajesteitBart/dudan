@@ -19,6 +19,9 @@ data class LiveApproval(
     val target: Pair<Int, Int>? = null,
     val code: Int = java.security.SecureRandom().nextInt(9000) + 1000,
     val recipientOrContent: String = "",
+    val timeoutMs: Long = 60_000,
+    val startedNanos: Long = System.nanoTime(),
+    val sendMessage: Boolean = false,
 ) {
     /**
      * Verifies that this approval still applies to [currentFrame] and [currentRecipientOrContent].
@@ -43,11 +46,13 @@ data class LiveApproval(
 
 typealias LiveApprovalRequest = LiveApproval
 
+internal enum class ApprovalResult { Allowed, Declined, TimedOut, TargetChanged, Invalidated }
+
 internal class LiveApprovals {
     private var nextId = 0L
     private val state = MutableStateFlow<LiveApproval?>(null)
     val pending = state.asStateFlow()
-    private var answer: CompletableDeferred<Boolean>? = null
+    private var answer: CompletableDeferred<ApprovalResult>? = null
 
     suspend fun ask(
         detail: String,
@@ -55,24 +60,25 @@ internal class LiveApprovals {
         timeout: Long,
         target: Pair<Int, Int>? = null,
         recipientOrContent: String = "",
-    ): Boolean {
-        val result = CompletableDeferred<Boolean>()
+        sendMessage: Boolean = false,
+    ): ApprovalResult {
+        val result = CompletableDeferred<ApprovalResult>()
         val previous = synchronized(this) {
             val old = answer
             answer = result
-            state.value = LiveApproval(++nextId, detail, frame, target, recipientOrContent = recipientOrContent)
+            state.value = LiveApproval(++nextId, detail, frame, target, recipientOrContent = recipientOrContent, timeoutMs = timeout, sendMessage = sendMessage)
             old
         }
-        previous?.complete(false)
+        previous?.complete(ApprovalResult.Invalidated)
         return try {
-            withTimeoutOrNull(timeout) { result.await() } == true
+            withTimeoutOrNull(timeout) { result.await() } ?: ApprovalResult.TimedOut
         } finally {
             synchronized(this) { if (answer === result) detach() }
         }
     }
 
     // Completing a deferred can immediately resume a caller that asks for another approval.
-    private fun detach(): CompletableDeferred<Boolean>? {
+    private fun detach(): CompletableDeferred<ApprovalResult>? {
         val old = answer
         answer = null
         state.value = null
@@ -83,11 +89,11 @@ internal class LiveApprovals {
         synchronized(this) {
             if (state.value?.id != id) return
             detach()
-        }?.complete(allow)
+        }?.complete(if (allow) ApprovalResult.Allowed else ApprovalResult.Declined)
     }
 
     fun invalidate() {
-        synchronized(this) { detach() }?.complete(false)
+        synchronized(this) { detach() }?.complete(ApprovalResult.Invalidated)
     }
 
     /** Immediately invalidates any pending approval if the target window, scene, or recipient changed. */
@@ -104,9 +110,19 @@ internal class LiveApprovals {
             if (matches) return false
             detach()
         }
-        stale?.complete(false)
+        stale?.complete(ApprovalResult.TargetChanged)
         return stale != null
     }
+}
+
+// The spoken intent authorizes only the message send, never a generic "confirm" action.
+private val sendLabel = Regex("""(?i)(send|send message|send email|verzend|verzenden|verstuur|versturen|bericht verzenden|bericht versturen)(\s*\((ctrl\+)?enter\))?""")
+
+internal fun LiveCommand.isMessageSend(elementLabel: String? = null): Boolean = when (this) {
+    is LiveCommand.Press -> chord.lowercase() in setOf("enter", "return", "ctrl+enter", "ctrl+return") &&
+        sendLabel.matches(label.trim())
+    is LiveCommand.ClickElement -> count == 1 && button == "left" && sendLabel.matches(elementLabel.orEmpty().trim())
+    else -> false
 }
 
 private val MESSAGING_WINDOW_HINTS = listOf(
