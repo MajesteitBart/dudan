@@ -442,7 +442,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     fun visibleGroups(query: String): Set<ChatGroup> = when {
         chatFilter != null -> setOfNotNull(chatFilter)
         query.isNotBlank() -> ChatGroup.entries.toSet()
-        else -> setOfNotNull(ChatGroup.Active, expandedFolder)
+        else -> setOfNotNull(ChatGroup.Active, ChatGroup.Working, expandedFolder)
     }
 
     fun closeSearch(): Boolean {

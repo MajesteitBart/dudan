@@ -112,7 +112,9 @@ class WindowsChatJourneyTest {
         composer().performTextInput(followUp)
         composer().performKeyInput { pressKey(Key.Enter) }
         waitUntil(timeoutMillis = 5_000) { vm.allChats.value.row(id)?.activity != null }
-        assertEquals(ChatGroup.Active, vm.allChats.value.row(id)?.group)
+        assertEquals(ChatGroup.Working, vm.allChats.value.row(id)?.group)
+        waitForText("Working", substring = false)
+        shot("windows-working")
         waitUntil(timeoutMillis = 20_000) { vm.engine.completedTurns.value?.sessionId == id && !vm.sessions.value.loading }
         runOnIdle { mobile.load(id) }
         waitUntil(timeoutMillis = 10_000) { mobile.conversation(id).value.messages.any { it.text == followUp } }
@@ -273,12 +275,17 @@ class WindowsChatJourneyTest {
             }
         }
         waitForText("Autumn school break")
+        waitForText("The autumn break for region Central runs from Saturday 17 October to Sunday 25 October 2026.", substring = false)
         onNodeWithText("Autumn school break").performClick()
         waitForText("Shall I put it in your calendar?")
         composer().performTextInput("Which days should I take off?")
+        val other = vm.sessions.value.items.first { it.id != vm.currentId.value }
+        runOnIdle { vm.markUnread(other.id) }
+        waitUntil(timeoutMillis = 5_000) { vm.allChats.value.row(other.id)?.unread == true }
         shot("windows-compact")
         onNodeWithContentDescription("Hide chats").performClick()
         waitUntil(timeoutMillis = 5_000) { !vm.sidebarOpen }
+        shot("windows-compact-unread")
         composer().performClick().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.B) } }
         waitUntil(timeoutMillis = 5_000) { vm.sidebarOpen }
         assertEquals("Which days should I take off?", vm.composerText)

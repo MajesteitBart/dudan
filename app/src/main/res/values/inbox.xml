@@ -2,7 +2,7 @@
     <string name="inbox_title">Chats</string>
     <string name="sidebar_hide">Hide sidebar</string>
     <string name="sidebar_show">Show sidebar</string>
-    <string name="inbox_active">Active</string>
+    <string name="inbox_working">Working</string>
     <string name="inbox_name">Inbox</string>
     <string name="inbox_snoozed">Snoozed</string>
     <string name="inbox_settled">Settled</string>

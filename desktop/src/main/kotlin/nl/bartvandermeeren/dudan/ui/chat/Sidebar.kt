@@ -74,6 +74,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -109,6 +110,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import nl.bartvandermeeren.dudan.chat.SidebarPreviews
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.desktop.ChatGroup
 import nl.bartvandermeeren.dudan.desktop.ChatRow
@@ -143,6 +145,7 @@ import org.jetbrains.compose.resources.stringResource
 /** The Fold sidebar: active threads, pinned Snoozed & Settled folders, and bottom section tools. */
 @Composable
 fun Sidebar(
+    previews: SidebarPreviews,
     docked: Boolean,
     vm: MainViewModel,
     onChats: () -> Unit,
@@ -205,8 +208,13 @@ fun Sidebar(
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val pinned = filter == null && maxHeight >= 240.dp
-            val folderLimit = minOf(maxHeight * .48f, (maxHeight - 184.dp).coerceAtLeast(0.dp))
-            val mainRows = if (pinned) groups.active else groups.visible(shown)
+            val pinWork = pinned && groups.working.isNotEmpty() && maxHeight >= 420.dp
+            val workLimit = if (pinWork) minOf(maxHeight * .35f, maxHeight - 300.dp) else 0.dp
+            val folderLimit = minOf(maxHeight * .48f, (maxHeight - 184.dp - workLimit).coerceAtLeast(0.dp))
+            val mainGroups = shown.filterTo(mutableSetOf()) {
+                !pinned || it == ChatGroup.Active || (it == ChatGroup.Working && !pinWork)
+            }
+            val mainRows = groups.visible(mainGroups)
             val list = rememberLazyListState()
             LaunchedEffect(filter) { list.scrollToItem(0) }
             LaunchedEffect(currentId) {
@@ -224,14 +232,16 @@ fun Sidebar(
                     ) {
                         ChatGroup.entries.forEach { group ->
                             if (filter != null && filter != group) return@forEach
-                            if (pinned && group != ChatGroup.Active) return@forEach
                             val rows = groups.rows(group)
-                            if (filter != null) {
+                            val working = group == ChatGroup.Working
+                            if (working && (rows.isEmpty() || pinWork)) return@forEach
+                            if (pinned && group != ChatGroup.Active && !working) return@forEach
+                            if (filter != null || working || (group == ChatGroup.Active && groups.working.isNotEmpty())) {
                                 item(key = "group:$group") { GroupHeading(group, rows.size) }
                             } else if (group != ChatGroup.Active) {
                                 item(key = "group:$group") { Folder(vm, group, rows.size) }
                             }
-                            if (group in shown) chatRows(vm, rows, currentId, docked, now, onOpenSession)
+                            if (group in shown) chatRows(vm, previews, rows, currentId, docked, now, onOpenSession)
                         }
                         if (mainRows.isEmpty() && sessions.loadedOnce && !sessions.loading && sessions.error == null) {
                             item {
@@ -254,12 +264,14 @@ fun Sidebar(
                 }
                 if (pinned) {
                     Column(Modifier.padding(horizontal = 12.dp)) {
-                        for (group in listOf(ChatGroup.Snoozed, ChatGroup.Settled)) {
+                        for (group in listOf(ChatGroup.Working, ChatGroup.Snoozed, ChatGroup.Settled)) {
+                            val working = group == ChatGroup.Working
+                            if (working && !pinWork) continue
                             val rows = groups.rows(group)
-                            Folder(vm, group, rows.size)
+                            if (working) GroupHeading(group, rows.size) else Folder(vm, group, rows.size)
                             key(group) {
                                 AnimatedVisibility(
-                                    visible = vm.expandedFolder == group,
+                                    visible = working || vm.expandedFolder == group,
                                     enter = expandVertically(tween(230), expandFrom = Alignment.Top) + fadeIn(tween(180)),
                                     exit = shrinkVertically(tween(190), shrinkTowards = Alignment.Top) + fadeOut(tween(145)),
                                 ) {
@@ -270,7 +282,7 @@ fun Sidebar(
                                             folderState.scrollToItem(index)
                                         }
                                     }
-                                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = folderLimit), state = folderState) {
+                                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = if (working) workLimit - 44.dp else folderLimit), state = folderState) {
                                         if (rows.isEmpty()) item {
                                             Text(
                                                 stringResource(Res.string.inbox_empty_folder),
@@ -279,7 +291,7 @@ fun Sidebar(
                                                 color = Palette.TextSecondary,
                                             )
                                         }
-                                        chatRows(vm, rows, currentId, docked, now, onOpenSession)
+                                        chatRows(vm, previews, rows, currentId, docked, now, onOpenSession)
                                     }
                                 }
                             }
@@ -294,6 +306,7 @@ fun Sidebar(
 
 private fun LazyListScope.chatRows(
     vm: MainViewModel,
+    previews: SidebarPreviews,
     rows: List<ChatRow>,
     currentId: String,
     docked: Boolean,
@@ -302,6 +315,7 @@ private fun LazyListScope.chatRows(
 ) {
     items(rows, key = { it.session.id }) { row ->
         ChatRowItem(
+            previews = previews,
             vm = vm,
             row = row,
             selected = row.session.id == currentId && (!docked || vm.screen == Screen.Chat),
@@ -380,6 +394,7 @@ internal fun HoverLabel(label: String, content: @Composable () -> Unit) {
 private val ChatGroup.label
     get() = when (this) {
         ChatGroup.Active -> Res.string.inbox_name
+        ChatGroup.Working -> Res.string.inbox_working
         ChatGroup.Snoozed -> Res.string.inbox_snoozed
         ChatGroup.Settled -> Res.string.inbox_settled
     }
@@ -482,7 +497,7 @@ private fun Folder(vm: MainViewModel, group: ChatGroup, count: Int) {
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun ChatRowItem(vm: MainViewModel, row: ChatRow, selected: Boolean, now: Long, onClick: () -> Unit) {
+private fun ChatRowItem(vm: MainViewModel, previews: SidebarPreviews, row: ChatRow, selected: Boolean, now: Long, onClick: () -> Unit) {
     val session = row.session
     val marks by vm.marks.current.collectAsState()
     val mark = marks.of(session.id)
@@ -491,7 +506,14 @@ private fun ChatRowItem(vm: MainViewModel, row: ChatRow, selected: Boolean, now:
     var menu by remember { mutableStateOf(false) }
     val accent = LocalAccent.current.soft
     val title = session.chatTitle.ifBlank { stringResource(Res.string.untitled_chat) }
-    val status = statusLine(vm, row, live?.state, now)
+    val status = statusLine(row, live?.state, now) ?: run {
+        val chat = if (selected || session.local) vm.engine.conversation(session.id).collectAsState().value else null
+        key(previews, session.id) {
+            produceState(previews.cached(session), session, chat?.messages) {
+                value = previews.load(session, chat, session.chatPreview)
+            }.value
+        } ?: if (session.jobId != null) stringResource(Res.string.session_scheduled_task) else null
+    }
     val unreadLabel = stringResource(Res.string.activity_new)
     val options = stringResource(Res.string.activity_options, title)
     Box {
@@ -567,7 +589,7 @@ private fun ChatRowItem(vm: MainViewModel, row: ChatRow, selected: Boolean, now:
 
 /** What the second line says: what the chat is doing while it works, snooze deadline, or preview. */
 @Composable
-private fun statusLine(vm: MainViewModel, row: ChatRow, workState: WorkState?, now: Long): String? {
+private fun statusLine(row: ChatRow, workState: WorkState?, now: Long): String? {
     val activity = row.activity
     if (activity != null || workState != null) {
         return when (workState) {
@@ -585,8 +607,6 @@ private fun statusLine(vm: MainViewModel, row: ChatRow, workState: WorkState?, n
         }
     }
     row.snoozedUntil?.let { return stringResource(Res.string.desktop_until, snoozeTime(it, now)) }
-    row.session.chatPreview?.let { return it }
-    if (row.session.jobId != null) return stringResource(Res.string.session_scheduled_task)
     return null
 }
 
