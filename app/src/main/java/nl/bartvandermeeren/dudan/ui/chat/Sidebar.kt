@@ -77,6 +77,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -124,6 +125,7 @@ import nl.bartvandermeeren.dudan.chat.SessionsState
 import nl.bartvandermeeren.dudan.data.InboxGroup
 import nl.bartvandermeeren.dudan.data.InboxPlacement
 import nl.bartvandermeeren.dudan.data.InboxRow
+import nl.bartvandermeeren.dudan.chat.SidebarPreviews
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SnoozeFor
 import nl.bartvandermeeren.dudan.data.WorkState
@@ -148,6 +150,7 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 
 @Composable
 fun Sidebar(
+    previews: SidebarPreviews,
     docked: Boolean,
     showTabs: Boolean,
     vm: MainViewModel,
@@ -229,7 +232,7 @@ fun Sidebar(
                     style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
             }
             items(visibleRows, key = { row -> "chat:" + row.id }) { row ->
-                SessionItem(vm, row, row.id == currentSessionId && (!docked || vm.screen == Screen.Chat), revealed == row.id,
+                SessionItem(vm, previews, row, row.id == currentSessionId && (!docked || vm.screen == Screen.Chat), revealed == row.id,
                     onReveal = { revealed = if (it) row.id else null },
                     onSwipeStart = { if (revealed != null && revealed != row.id) revealed = null },
                     onClick = { revealed = null; onOpenSession(row.id) },
@@ -274,9 +277,27 @@ fun Sidebar(
                 onSearch = onSearch, filterMenu = filterMenu)
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 // In short windows keep everything reachable in one list, even with the keyboard up.
+                val working = groups[InboxGroup.Active].orEmpty()
                 val pinFolders = maxHeight >= 240.dp && filter == null
-                // Leave both folder headers and at least one inbox row visible when expanded.
-                val folderLimit = minOf(maxHeight * .5f, (maxHeight - 192.dp).coerceAtLeast(0.dp))
+                val pinWork = pinFolders && working.isNotEmpty() && maxHeight >= 420.dp
+                // Leave room for the inbox, both folders and an expanded folder's first row.
+                val workLimit = if (pinWork) minOf(maxHeight * .35f, maxHeight - 300.dp) else 0.dp
+                val folderLimit = minOf(maxHeight * .5f, (maxHeight - 192.dp - workLimit).coerceAtLeast(0.dp))
+                fun LazyListScope.workingChats() {
+                    item(key = "working") {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(stringResource(R.string.inbox_working), Modifier.weight(1f).semantics { heading() },
+                                color = Palette.TextSecondary, style = MaterialTheme.typography.labelLarge)
+                            TextButton(onClick = onActivity) {
+                                Text(working.size.toString(), Modifier.semantics {
+                                    contentDescription = context.getString(R.string.activity_active_count, working.size)
+                                })
+                            }
+                        }
+                    }
+                    chats(InboxGroup.Active)
+                }
                 Column(Modifier.fillMaxSize()) {
                     RefreshList(sessions.loading, vm::refreshSessions, Modifier.weight(1f).fillMaxWidth()) {
                         LazyColumn(
@@ -292,39 +313,27 @@ fun Sidebar(
                                     }
                                 }
                             }
-                            InboxGroup.entries.forEach { group ->
-                                val rows = groups[group].orEmpty()
-                                val archive = group == InboxGroup.Settled || group == InboxGroup.Snoozed
-                                if (group == InboxGroup.Active && rows.isEmpty()) return@forEach
-                                if (archive && (pinFolders || filter != null)) return@forEach
-                                val visibleGroup = if (group == InboxGroup.Inbox) filter ?: group else group
-                                // With the filter in the toolbar, a lone inbox needs no heading.
-                                val loneInbox = group == InboxGroup.Inbox && filter == null &&
-                                    groups[InboxGroup.Active].isNullOrEmpty()
-                                if (!loneInbox) item(key = "group:$group") {
-                                    if (archive) {
-                                        folderHeader(group)
-                                    } else Row(
-                                        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        val active = group == InboxGroup.Active
-                                        Text(stringResource(visibleGroup.label), Modifier.weight(1f).semantics { heading() },
-                                            color = Palette.TextSecondary, style = MaterialTheme.typography.labelLarge)
-                                        if (active) {
-                                            TextButton(onClick = onActivity) {
-                                                Text(rows.size.toString(), Modifier.semantics {
-                                                    contentDescription = context.getString(R.string.activity_active_count, rows.size)
-                                                })
-                                            }
-                                        }
-                                    }
+                            val main = filter ?: InboxGroup.Inbox
+                            if (filter != null || working.isNotEmpty()) item(key = "group:$main") {
+                                Text(stringResource(main.label), Modifier.padding(start = 8.dp, top = 14.dp, bottom = 14.dp)
+                                    .semantics { heading() }, color = Palette.TextSecondary,
+                                    style = MaterialTheme.typography.labelLarge)
+                            }
+                            chats(main)
+                            if (!pinWork && working.isNotEmpty()) workingChats()
+                            if (!pinFolders && filter == null) {
+                                for (group in listOf(InboxGroup.Snoozed, InboxGroup.Settled)) {
+                                    item(key = "group:$group") { folderHeader(group) }
+                                    if (folder == group) chats(group)
                                 }
-                                if (archive && folder != group) return@forEach
-                                chats(visibleGroup)
                             }
                         }
                         SnackbarHost(host, Modifier.align(Alignment.BottomCenter))
+                    }
+                    if (pinWork) {
+                        LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 12.dp).heightIn(max = workLimit)) {
+                            workingChats()
+                        }
                     }
                     if (pinFolders) {
                         Column(Modifier.padding(horizontal = 12.dp)) {
@@ -352,7 +361,7 @@ fun Sidebar(
 private data class Move(val id: String, val title: String, val previous: InboxPlacement?, val destination: InboxPlacement?)
 
 private val InboxGroup.label get() = when (this) {
-    InboxGroup.Active -> R.string.inbox_active
+    InboxGroup.Active -> R.string.inbox_working
     InboxGroup.Inbox -> R.string.inbox_name
     InboxGroup.Snoozed -> R.string.inbox_snoozed
     InboxGroup.Settled -> R.string.inbox_settled
@@ -440,6 +449,7 @@ internal fun LongPressLabel(label: String, content: @Composable () -> Unit) {
 @Composable
 private fun SessionItem(
     vm: MainViewModel,
+    previews: SidebarPreviews,
     row: InboxRow,
     current: Boolean,
     revealed: Boolean,
@@ -475,7 +485,14 @@ private fun SessionItem(
         WorkState.Background -> stringResource(R.string.activity_background)
         null -> row.mark.placement?.wakeAt?.let {
             stringResource(R.string.inbox_until, displayDeadline(LocalContext.current, it))
-        } ?: row.preview
+        } ?: session?.let {
+            val chat = if (current || session.local) vm.engine.conversation(session.id).collectAsStateWithLifecycle().value else null
+            key(previews, session.id) {
+                produceState(previews.cached(session, row.mark.changed), session, chat?.messages, row.mark.changed) {
+                    value = previews.load(session, chat, row.preview, row.mark.changed)
+                }.value
+            }
+        }
     }
 
     SwipeableThread(canMove, open, onReveal, onSwipeStart, settle, snooze) { stack ->

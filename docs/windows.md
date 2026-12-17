@@ -6,7 +6,7 @@ dudan for Windows brings the same Hermes chats to a PC. It talks to Hermes the w
 
 ## What it does
 
-- Today shows a place to start a chat. Open the sidebar for active, snoozed and settled chats. Running chats stay visible. A new message brings a settled chat back. Snoozed chats return when their time is up.
+- Today shows a place to start a chat. Open the sidebar to read the first sentence of each chat’s latest agent reply. Running chats appear under Working, above Snoozed. When the sidebar is closed, a dot signals an unread message in another chat. A new message brings a settled chat back. Snoozed chats return when their time is up.
 - Choose Chats at the bottom of the sidebar to return to your conversation. New chat sits beside the five tabs.
 - Right-click a chat to settle, reopen or snooze it. [Sync chat status](placement-sync.md) with Android through a paired relay. Read state stays on this PC.
 - Select text in a message to cite it in a reply. Copy a thread link to refer to another chat, then use Back to return to the draft. Queue a follow-up while a reply is still streaming.

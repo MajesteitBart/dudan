@@ -65,7 +65,7 @@ class InboxRowsTest {
         assertEquals(settled, next["c"])
     }
 
-    @Test fun activeWorkSurfacesFirstAndEachChatAppearsOnce() {
+    @Test fun approvalsLeadWorkingAndEachChatAppearsOnce() {
         val work = mapOf("new" to ChatWork(WorkState.Running, 12, question = "Hi"), "a" to ChatWork(WorkState.Approval, 6))
         val groups = inboxRows(listOf(chat, chat.copy(id = "c")), mapOf("a" to later, "b" to settled), work)
         assertEquals(listOf("a", "new"), groups.getValue(InboxGroup.Active).map { it.id })

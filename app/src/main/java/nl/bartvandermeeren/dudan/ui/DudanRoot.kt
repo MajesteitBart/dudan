@@ -47,6 +47,7 @@ import java.io.File
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
+import nl.bartvandermeeren.dudan.chat.SidebarPreviews
 import nl.bartvandermeeren.dudan.ui.chat.Sidebar
 import nl.bartvandermeeren.dudan.ui.chat.SidebarTools
 import nl.bartvandermeeren.dudan.ui.extras.ActivityScreen
@@ -262,9 +263,11 @@ private fun DudanScreens(vm: MainViewModel) {
         BackHandler(screen == Screen.Chat && !cover && vm.canReturnToThread) { vm.returnToThread() }
 
         Column(Modifier.fillMaxSize().then(if (tab != null || bottomTools) Modifier.navigationBarsPadding() else Modifier)) {
+            val previews = remember(settings.server) { SidebarPreviews(vm.api.forServer(settings.server)) }
             val chatList: @Composable () -> Unit = {
                 pages.SaveableStateProvider("inbox") {
                     Sidebar(
+                        previews = previews,
                         docked = wide,
                         showTabs = wide && !bottomTools,
                         vm = vm, sessions = sessions, currentSessionId = currentId,

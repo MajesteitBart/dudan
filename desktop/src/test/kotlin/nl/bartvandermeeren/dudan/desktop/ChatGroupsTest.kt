@@ -40,7 +40,7 @@ class ChatGroupsTest {
     }
 
     @Test
-    fun runningChatsRemainActiveWithNoDuplicateOrSnoozeClock() {
+    fun workingChatsFollowInboxWithNoDuplicateOrSnoozeClock() {
         val sessions = listOf(chat("open", 60.0), chat("running", 30.0), chat("snoozed", 600.0), chat("settled", 3600.0), chat("snoozedAndRunning", 10.0))
         val marks = ServerMarks(
             baseline = nowS - 10_000,
@@ -52,9 +52,11 @@ class ChatGroupsTest {
         )
         val activity = mapOf("running" to ChatEngine.Activity(now - 5_000, turn = true), "snoozedAndRunning" to ChatEngine.Activity(now, turn = false))
         val groups = ChatGroups.arrange(sessions, marks, activity, now, ThreadSort.Activity)
-        assertEquals(listOf("snoozedAndRunning", "running", "open"), groups.active.map { it.session.id })
-        assertEquals(null, groups.active.first().snoozedUntil)
-        assertTrue(groups.active.first().activity != null)
+        assertEquals(listOf("open"), groups.active.map { it.session.id })
+        assertEquals(listOf("snoozedAndRunning", "running"), groups.working.map { it.session.id })
+        assertEquals(null, groups.working.first().snoozedUntil)
+        assertEquals(listOf("open", "snoozedAndRunning", "running", "snoozed", "settled"),
+            groups.visible(ChatGroup.entries.toSet()).map { it.session.id })
         assertEquals(listOf("snoozed"), groups.snoozed.map { it.session.id })
         assertEquals(listOf("settled"), groups.settled.map { it.session.id })
     }
