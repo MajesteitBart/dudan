@@ -235,6 +235,8 @@ pub enum Command {
     OverlayAudio {
         level: f32,
     },
+    SendKey { request: u64, enabled: bool },
+    OverlayCapture { enabled: bool },
     OverlayClear,
     Shutdown,
 }

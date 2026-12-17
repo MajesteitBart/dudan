@@ -14,6 +14,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 /** A choice can select a span of the user's own words. It cannot supply an agent prompt. */
 enum class ConversationIntent(val description: String) {
     Ignore("Aside, acknowledgement ('No, that's fine', 'Nee, dat is prima'), venting/profanity, side-talk, thinking aloud, incomplete or ambiguous speech. Never pause active work for an aside."),
+    Clarify("The speaker is clearly asking Dudan to act but the request is incomplete or the target is unclear. Never for background speech."),
+    SendMessage("The speaker explicitly instructs Dudan to send one chat message or email now. Never choose for drafting, typing, quoting, talking about sending, scheduled sends, payments, posting, or any other operation."),
     Start("A new desktop instruction while idle, including explicit local dictation and navigation."),
     Replace("Stop the ongoing desktop goal and do a different task instead. The meaning of the whole request matters, no special words are required."),
     Correct("User answers a pending desktop question, refines the goal, or adds a follow-up step (e.g. 'Make the middle one green', 'Wait, make that 134 for Breda', 'Save it in Documents', 'No, the other window', 'Actually, open Excalidraw'). Keeps unfinished compatible work."),
@@ -43,6 +45,7 @@ data class ConversationContext(
     /** Opt-in flag enabling extended intents ([ConversationIntent.PauseAssignment], [ConversationIntent.Rule], etc.) in `choices`. */
     val extendedIntents: Boolean = false,
     val pendingQuestion: String = "",
+    val pendingSendQuestion: Boolean = false,
 )
 
 /**
@@ -138,6 +141,8 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
     for (intent in ConversationIntent.entries) {
         val allowed = when (intent) {
             ConversationIntent.Ignore -> true
+            ConversationIntent.Clarify -> !continuing && ctx.extendedIntents && !ctx.partial && !toClark && !ctx.pending
+            ConversationIntent.SendMessage -> ctx.extendedIntents && !ctx.partial && !toClark && !ctx.pending
             ConversationIntent.Replace -> continuing && !ctx.partial && !toClark
             ConversationIntent.Start -> !continuing && !ctx.partial && !toClark
             ConversationIntent.PauseAssignment -> ctx.extendedIntents && pauseCue
@@ -210,6 +215,11 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 if (ctx.memory.isNotBlank()) appendLine(ctx.memory)
                 input.recentActions.takeLast(6).forEach { appendLine(it) }
                 appendLine("Asides like 'No, that's fine', 'Nee, dat is prima', venting ('Jezus Christus, dit werkt echt niet'), and side-talk are Ignore and must never pause work. Use the full utterance and current goal to distinguish a correction from a new task.")
+                if ("SendMessage" in choices) {
+                    appendLine("Use SendMessage only for a clear request from the speaker to send a message now. An explicit send request takes precedence over Consequential. Background speech and unclear addressees are Ignore.")
+                    if (ctx.pendingSendQuestion) appendLine("The speaker already requested one immediate send. Use SendMessage also for an answer that clearly fills in missing details and keeps that send request. If the speaker withdraws or questions sending, choose Cancel, Correct or Replace instead.")
+                    if ("Clarify" in choices) appendLine("For an unclear request directed to you choose Clarify.")
+                }
                 if (ctx.pendingQuestion.isNotBlank() && !toClark) {
                     appendLine("Pending desktop question (context only): ${JsonPrimitive(ctx.pendingQuestion.take(500))}")
                     appendLine("Choose Correct for an answer, even a short choice or location. Replace for a different task. Cancel to abandon it. Ignore background or unclear speech. An answer never grants approval.")
@@ -294,7 +304,7 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 DecisionOutput(
                     forMe = intent != ConversationIntent.Ignore,
                     route = if (intent == ConversationIntent.Ignore) LiveRoute.Ignore else LiveRoute.ScreenAction,
-                    risk = if (intent == ConversationIntent.Consequential ||
+                    risk = if (intent == ConversationIntent.Consequential || intent == ConversationIntent.SendMessage ||
                         (intent in listOf(ConversationIntent.Correct, ConversationIntent.Replace, ConversationIntent.Start) &&
                             isConsequentialUtterance(input.utterance))
                     ) ActionRisk.Irreversible else ActionRisk.Safe,

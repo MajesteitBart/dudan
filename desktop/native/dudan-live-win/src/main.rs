@@ -60,7 +60,7 @@ impl Drop for HighResTimerGuard {
 fn is_protected_control_event(val: &serde_json::Value) -> bool {
     matches!(
         val.get("event").and_then(|v| v.as_str()),
-        Some("hotkey_up" | "hotkey_cancel" | "kill_esc_twice" | "overlay_stop_click")
+        Some("hotkey_up" | "hotkey_cancel" | "kill_esc_twice" | "send_now" | "overlay_stop_click")
     ) || val["reason"] == privacy::BLOCKED
 }
 
@@ -641,6 +641,19 @@ fn main() {
                     continue;
                 }
                 Response::ok(id, json!({ "level": level }))
+            }
+            Command::SendKey { request, enabled } => {
+                if hooks.send_key(request, enabled) {
+                    Response::ok(id, json!({}))
+                } else {
+                    Response::err(id, "Enter unavailable")
+                }
+            }
+            Command::OverlayCapture { enabled } => {
+                capture.demo_mode.store(enabled, std::sync::atomic::Ordering::Release);
+                theme.allow_capture = enabled;
+                overlay.set_theme(theme.clone());
+                Response::ok(id, json!({}))
             }
             Command::OverlayClear => {
                 overlay.clear();

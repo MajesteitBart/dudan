@@ -1322,6 +1322,7 @@ class LiveVisualObserver internal constructor(
                     }
                 }
             }
+            is HelperEvent.SendNow,
             is HelperEvent.HotkeyDown,
             is HelperEvent.HotkeyUp,
             is HelperEvent.HotkeyCancel,

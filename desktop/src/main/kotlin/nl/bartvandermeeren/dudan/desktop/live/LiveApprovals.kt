@@ -21,6 +21,7 @@ data class LiveApproval(
     val recipientOrContent: String = "",
     val timeoutMs: Long = 60_000,
     val startedNanos: Long = System.nanoTime(),
+    val sendMessage: Boolean = false,
 ) {
     /**
      * Verifies that this approval still applies to [currentFrame] and [currentRecipientOrContent].
@@ -59,12 +60,13 @@ internal class LiveApprovals {
         timeout: Long,
         target: Pair<Int, Int>? = null,
         recipientOrContent: String = "",
+        sendMessage: Boolean = false,
     ): ApprovalResult {
         val result = CompletableDeferred<ApprovalResult>()
         val previous = synchronized(this) {
             val old = answer
             answer = result
-            state.value = LiveApproval(++nextId, detail, frame, target, recipientOrContent = recipientOrContent, timeoutMs = timeout)
+            state.value = LiveApproval(++nextId, detail, frame, target, recipientOrContent = recipientOrContent, timeoutMs = timeout, sendMessage = sendMessage)
             old
         }
         previous?.complete(ApprovalResult.Invalidated)
@@ -111,6 +113,16 @@ internal class LiveApprovals {
         stale?.complete(ApprovalResult.TargetChanged)
         return stale != null
     }
+}
+
+// The spoken intent authorizes only the message send, never a generic "confirm" action.
+private val sendLabel = Regex("""(?i)(send|send message|send email|verzend|verzenden|verstuur|versturen|bericht verzenden|bericht versturen)(\s*\((ctrl\+)?enter\))?""")
+
+internal fun LiveCommand.isMessageSend(elementLabel: String? = null): Boolean = when (this) {
+    is LiveCommand.Press -> chord.lowercase() in setOf("enter", "return", "ctrl+enter", "ctrl+return") &&
+        sendLabel.matches(label.trim())
+    is LiveCommand.ClickElement -> count == 1 && button == "left" && sendLabel.matches(elementLabel.orEmpty().trim())
+    else -> false
 }
 
 private val MESSAGING_WINDOW_HINTS = listOf(

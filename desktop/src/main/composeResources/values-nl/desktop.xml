@@ -187,7 +187,7 @@
     <string name="desktop_live_speed_fast">Snel</string>
     <string name="desktop_live_speed_instant">Direct</string>
     <string name="desktop_live_confirm_risky">Bevestig gevoelige acties</string>
-    <string name="desktop_live_confirm_risky_detail">Vraag altijd om bevestiging voor verzenden, verwijderen, betalen, publiceren of mergen.</string>
+    <string name="desktop_live_confirm_risky_detail">Laat gevoelige acties bevestigen als je de spreektoets gebruikt. Handsfree Live gebruikt altijd eigen controles.</string>
     <string name="desktop_live_advanced">Geavanceerd</string>
     <string name="desktop_live_advanced_detail">Plannermodel, redeneerdiepte, snelheidsniveau, routering en tijden</string>
     <string name="desktop_live_reasoning_effort">Redeneerdiepte</string>

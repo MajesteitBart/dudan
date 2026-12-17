@@ -100,6 +100,38 @@ class LiveControlsTest {
     }
 
     @Test
+    fun sendBarOffersOneActionAndExpiresOnlyWhileShown() {
+        for (locale in listOf(Locale.US, Locale.forLanguageTag("nl-NL"))) {
+            val original = Locale.getDefault()
+            try {
+                Locale.setDefault(locale)
+                runDesktopComposeUiTest(width = 464, height = 240) {
+                    mainClock.autoAdvance = false
+                    var id by mutableStateOf(1L)
+                    val sent = mutableListOf<Long>()
+                    val audio = MutableStateFlow(0f)
+                    setContent {
+                        val request = LiveApproval(id, "Mail • Sam", null, sendMessage = true)
+                        AgentBar(AgentBarState(BarMode.Confirm, request.detail, request), audio, { sent.add(it) }) {}
+                    }
+                    mainClock.advanceTimeBy(800)
+                    onAllNodes(hasClickAction()).assertCountEquals(1)
+                    onNodeWithText("Enter", substring = true).assertIsEnabled().performClick()
+                    runOnIdle { assertEquals(listOf(1L), sent); id = 2L }
+                    mainClock.advanceTimeBy(3000)
+                    shot("live-send-" + locale.language)
+                    mainClock.advanceTimeBy(2200)
+                    runOnIdle { assertEquals(listOf(1L), sent) }
+                    mainClock.advanceTimeBy(500)
+                    runOnIdle { assertEquals(listOf(1L, 2L), sent) }
+                }
+            } finally {
+                Locale.setDefault(original)
+            }
+        }
+    }
+
+    @Test
     fun clickThroughBarAndRecallRenderInEnglishAndDutch() {
         val original = Locale.getDefault()
         try {

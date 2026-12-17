@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -21,6 +22,8 @@ import com.sun.jna.Native
 import java.awt.GraphicsEnvironment
 import java.awt.MouseInfo
 import java.awt.Toolkit
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
@@ -95,6 +98,9 @@ internal fun ApplicationScope.AgentBarWindow(
     monitor: HelperMonitor?,
     scale: Float,
     audioLevel: StateFlow<Float>,
+    demoMode: Boolean,
+    sendNow: (Long) -> Unit,
+    armSendKey: suspend (Long, Boolean) -> Unit,
     onRead: () -> Unit,
 ) {
     // Animate within one transparent peer. Resizing the HWND per frame causes Windows to flicker.
@@ -111,15 +117,18 @@ internal fun ApplicationScope.AgentBarWindow(
         onCloseRequest = {}, title = "Dudan Live", state = state, undecorated = true,
         transparent = true, resizable = false, focusable = false, alwaysOnTop = true,
     ) {
-        LaunchedEffect(window) {
+        val timed = bar.approval?.sendMessage == true
+        val recordable = demoMode && (bar.approval == null || timed)
+        LaunchedEffect(window, timed, recordable) {
             runCatching {
                 val api = Native.load("user32", CaptureAffinity::class.java)
                 val hwnd = Native.getWindowPointer(window)
                 // GWL_EXSTYLE is a DWORD even on Win64. Preserve AWT's other style bits.
                 val style = api.GetWindowLongW(hwnd, -20)
                 // WS_EX_LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW
-                api.SetWindowLongW(hwnd, -20, style or 0x80000 or 0x20 or 0x08000000 or 0x80)
-                api.SetWindowDisplayAffinity(hwnd, 0x11)
+                val base = style or 0x80000 or 0x08000000 or 0x80
+                api.SetWindowLongW(hwnd, -20, if (timed) base and 0x20.inv() else base or 0x20)
+                api.SetWindowDisplayAffinity(hwnd, if (recordable) 0 else 0x11)
             }.onFailure {
                 // Never leave an unconfigured always-on-top peer intercepting desktop clicks.
                 unavailable = true
@@ -129,7 +138,7 @@ internal fun ApplicationScope.AgentBarWindow(
         val density = LocalDensity.current
         CompositionLocalProvider(LocalDensity provides Density(density.density * scale, 1f)) {
             Box(Modifier.fillMaxSize().padding(top = 16.dp), contentAlignment = Alignment.TopCenter) {
-                AgentBar(bar, audioLevel, onRead)
+                AgentBar(bar, audioLevel, sendNow, armSendKey, onRead)
             }
         }
     }
@@ -140,7 +149,13 @@ private val label = TextStyle(color = Color.White, fontWeight = FontWeight.Mediu
 private val message = TextStyle(color = Color.White, fontSize = 15.sp, lineHeight = 20.625.sp)
 
 @Composable
-internal fun AgentBar(bar: AgentBarState, audioLevel: StateFlow<Float>, onRead: () -> Unit) {
+internal fun AgentBar(
+    bar: AgentBarState,
+    audioLevel: StateFlow<Float>,
+    sendNow: (Long) -> Unit = {},
+    armSendKey: suspend (Long, Boolean) -> Unit = { _, _ -> },
+    onRead: () -> Unit,
+) {
     val mode = bar.mode
     val meter = mode == BarMode.Listening || mode == BarMode.Hearing
     val expanded = mode in listOf(BarMode.Message, BarMode.Question, BarMode.Clark, BarMode.Error, BarMode.Confirm)
@@ -159,7 +174,8 @@ internal fun AgentBar(bar: AgentBarState, audioLevel: StateFlow<Float>, onRead: 
         mode == BarMode.Done -> 54.dp
         else -> with(density) { layout.size.width.toDp() } + if (meter) 119.dp else 78.dp
     }
-    val codeHeight = if (bar.approval != null) 26.dp else 0.dp
+    val timed = bar.approval?.sendMessage == true
+    val codeHeight = if (timed) 52.dp else if (bar.approval != null) 26.dp else 0.dp
     val targetHeight = if (expanded) maxOf(66.dp, 38.dp + textHeight) + codeHeight else 54.dp
     val width by animateDpAsState(targetWidth, tween(400))
     val height by animateDpAsState(targetHeight, tween(400))
@@ -180,13 +196,15 @@ internal fun AgentBar(bar: AgentBarState, audioLevel: StateFlow<Float>, onRead: 
             key(bar.copy(progress = null)) {
                 AgentMessage(bar, layout, textHeight, maxWidth) { read() }
             }
-            bar.approval?.let { request ->
+            if (timed) {
+                SendButton(bar.approval.id, sendNow, armSendKey, Modifier.offset(16.dp, targetHeight - 60.dp))
+            } else bar.approval?.let { request ->
                 val code = request.code
                 BasicText(liveText("Say “Approve $code”", "Zeg “Bevestig $code”"),
                     Modifier.offset(63.dp, targetHeight - 34.dp).wrapContentWidth(Alignment.Start, unbounded = true),
                     style = label.copy(color = Color(0xffb3b3b3), fontWeight = FontWeight.Normal, fontSize = 12.sp))
             }
-            if (mode == BarMode.Confirm) ApprovalClock(bar, Modifier.align(Alignment.BottomCenter))
+            if (mode == BarMode.Confirm && !timed) ApprovalClock(bar, Modifier.align(Alignment.BottomCenter))
         } else if (mode != BarMode.Done) {
             // Keep the text between the face and the meter even mid-transition.
             val available = (width - if (meter) 119.dp else 78.dp).coerceAtLeast(0.dp)
@@ -287,5 +305,42 @@ private fun ApprovalClock(bar: AgentBarState, modifier: Modifier) {
             transformOrigin = TransformOrigin(0f, .5f)
             scaleX = bar.progress ?: remaining.value
         }.background(Color(0x99ff9650)))
+    }
+}
+
+@Composable
+private fun SendButton(
+    id: Long,
+    sendNow: (Long) -> Unit,
+    armSendKey: suspend (Long, Boolean) -> Unit,
+    modifier: Modifier,
+) {
+    var progress by remember(id) { mutableFloatStateOf(0f) }
+    var ready by remember(id) { mutableStateOf(false) }
+    LaunchedEffect(id) {
+        try {
+            armSendKey(id, true)
+            ready = true
+            delay(400) // Let the bar finish expanding before starting the five visible seconds.
+            val start = withFrameNanos { it }
+            while (progress < 1f) {
+                progress = withFrameNanos { ((it - start) / 5_000_000_000f).coerceIn(0f, 1f) }
+            }
+            sendNow(id)
+        } finally {
+            withContext(NonCancellable) { armSendKey(id, false) }
+        }
+    }
+    Row(modifier.requiredSize(320.dp, 44.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween) {
+        val seconds = kotlin.math.ceil((1f - progress) * 5).toInt().coerceAtLeast(1)
+        BasicText(liveText("Auto-send in $seconds s\n2× Esc to stop", "Automatisch over $seconds s\n2× Esc om te stoppen"),
+            style = label.copy(color = Color(0xffc7c7c7), fontSize = 12.sp, lineHeight = 17.sp))
+        Box(Modifier.size(172.dp, 44.dp).clip(RoundedCornerShape(22.dp)).background(Color(0xff154832))
+            .drawBehind { drawRect(Color(0xff187647), size = size.copy(width = size.width * progress)) }
+            .clickable(enabled = ready, role = androidx.compose.ui.semantics.Role.Button) { sendNow(id) },
+            contentAlignment = Alignment.Center) {
+            BasicText(liveText("Send now   ↵ Enter", "Nu versturen   ↵ Enter"), style = label)
+        }
     }
 }

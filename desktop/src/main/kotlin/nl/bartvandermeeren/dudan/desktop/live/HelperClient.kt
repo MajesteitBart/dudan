@@ -295,6 +295,7 @@ sealed interface HelperEvent {
     data class HotkeyDown(val tsMs: Long) : HelperEvent
     data class HotkeyUp(val tsMs: Long) : HelperEvent
     data class HotkeyCancel(val reason: String, val tsMs: Long) : HelperEvent
+    data class SendNow(val request: Long) : HelperEvent
     data class KillEscTwice(val tsMs: Long) : HelperEvent
     data class UserTakeover(val reason: String, val tsMs: Long) : HelperEvent
     data class OverlayStopClick(val tsMs: Long) : HelperEvent
@@ -459,6 +460,8 @@ interface LiveHelper {
         monitor = monitor,
     )
     fun overlayAudio(level: Float) {}
+    suspend fun sendKey(request: Long, enabled: Boolean) {}
+    suspend fun overlayCapture(enabled: Boolean) {}
     suspend fun overlayClear()
     fun close()
 }
@@ -678,6 +681,7 @@ class NativeHelperClient(
                 val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "chord"
                 _events.tryEmit(HelperEvent.HotkeyCancel(reason, ts))
             }
+            "send_now" -> obj["request"]?.jsonPrimitive?.longOrNull?.let { _events.tryEmit(HelperEvent.SendNow(it)) }
             "kill_esc_twice" -> _events.tryEmit(HelperEvent.KillEscTwice(ts))
             "user_takeover" -> {
                 val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "input"
@@ -1333,6 +1337,21 @@ class NativeHelperClient(
                 w.flush()
             }
         }
+    }
+
+    override suspend fun sendKey(request: Long, enabled: Boolean) {
+        call(buildJsonObject {
+            put("cmd", "send_key")
+            put("request", request)
+            put("enabled", enabled)
+        }, timeoutMs = 1000)
+    }
+
+    override suspend fun overlayCapture(enabled: Boolean) {
+        call(buildJsonObject {
+            put("cmd", "overlay_capture")
+            put("enabled", enabled)
+        })
     }
 
     override suspend fun overlayClear() {

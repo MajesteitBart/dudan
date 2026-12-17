@@ -59,10 +59,12 @@ class LiveMorningJourneyTest {
                         text.startsWith("Nee, zoom") -> "Correct"
                         text.startsWith("En stuur") -> "Correct"
                         text.startsWith("What") -> "Question"
-                        text.startsWith("Send") -> "Consequential"
+                        text.startsWith("Send") -> "SendMessage"
+                        text == "Doe even die" -> "Clarify"
                         text.startsWith("Laat maar") -> "Cancel"
                         text.startsWith("Dat was") -> "End"
-                        text == "In de map Reizen" -> "Correct"
+                        text == "In de map Reizen" || text == "Leave it as a draft" -> "Correct"
+                        text == "Sam from work" && "keeps that send request" in context -> "SendMessage"
                         context.contains("Pending desktop question") || context.contains("Acting=true") -> "Replace"
                         else -> "Start"
                     }
@@ -76,6 +78,8 @@ class LiveMorningJourneyTest {
                     images.add(prompt.mapNotNull { it.jsonObject["image_url"]?.jsonPrimitive?.content?.substringAfter(',') })
                     plans += prompt.first().jsonObject["text"]!!.jsonPrimitive.content
                     val commands = checkNotNull(responses.poll()) { "Unexpected planner call" }
+                    if (commands == "<full>") return Response.Builder().request(req).code(400).message("Full")
+                        .protocol(Protocol.HTTP_1_1).body("""{"error":{"code":"context_length_exceeded"}}""".toResponseBody()).build()
                     val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
                     "data: $delta\n\ndata: {\"type\":\"response.completed\"}\n\n"
                 }
@@ -84,6 +88,20 @@ class LiveMorningJourneyTest {
             return Response.Builder().request(req).code(200).message("OK")
                 .protocol(Protocol.HTTP_1_1).body(result.toResponseBody()).build()
         }
+    }
+
+    @Test fun onlyMessageDeliveryCanUseTheCountdown() {
+        assertTrue(LiveCommand.Press("ctrl+enter", "Send").isMessageSend())
+        assertTrue(LiveCommand.ClickElement(4, label = "Send").isMessageSend("Verzenden"))
+        assertFalse(LiveCommand.ClickElement(4, label = "Send").isMessageSend("Pay"))
+        assertFalse(LiveCommand.Press("enter").isMessageSend())
+        assertFalse(LiveCommand.Press("enter", "Delete").isMessageSend())
+        assertFalse(LiveCommand.TypeText("Send").isMessageSend())
+        assertFalse(LiveCommand.Click(1, 2, label = "Send").isMessageSend())
+        assertFalse(LiveCommand.ClickElement(4, label = "Send").isMessageSend(""))
+        val ctx = ConversationContext("", false, false, extendedIntents = true)
+        assertFalse("Clarify" in conversationChoices("The other one", ctx, acting = true))
+        assertFalse("Clarify" in conversationChoices("The other one", ctx.copy(pendingQuestion = "Which?")))
     }
 
     @Test fun oneMorningAcrossDesktopAndTwoClarkThreads() {
@@ -124,7 +142,7 @@ class LiveMorningJourneyTest {
                 speech.partial(original)
                 until { helper.actions.contains("focus:Mail.exe") }
                 assertTrue(script.plans.isEmpty())
-                script.responses.add("done \"Build 42 failed overnight\"")
+                script.responses.add("say \"Build 42 failed overnight\"\ndone \"Checked\"")
                 speech.finish(original)
                 until { session.state.value.reply.contains("Build 42") }
                 assertTrue(script.plans.first().startsWith("Goal: show overnight reviews"))
@@ -178,21 +196,54 @@ class LiveMorningJourneyTest {
                 speech.finish("What is on screen?")
                 until { session.state.value.reply == "The proposal is a draft" }
                 helper.clickDelayMs = 0
-                script.responses.add("confirm click 300 230 \"Send\"")
+                for (command in listOf("click 300 230", "click 300 230 \"Send\"", "press alt+s")) {
+                    script.responses.add(command)
+                    speech.finish("Send the proposal to Alex")
+                    until { live.approval.value != null }
+                    val guarded = live.approval.value!!
+                    assertFalse(guarded.sendMessage)
+                    live.sendNow(guarded.id)
+                    assertEquals(guarded.id, live.approval.value?.id)
+                    live.respond(guarded.id, false)
+                    until { live.state.value.phase != LivePhase.Confirming }
+                }
+                assertFalse("press:alt+s" in helper.actions)
+                script.responses.add("confirm press enter \"Send\"")
                 speech.finish("Send the proposal to Alex")
                 until { live.approval.value != null }
                 val obsolete = live.approval.value!!
+                assertTrue(obsolete.sendMessage)
                 speech.finish("Laat maar, ik wil er nog eens naar kijken")
                 until { live.approval.value == null }
                 live.respond(obsolete.id, true)
                 assertFalse(helper.actions.any { it.startsWith("click:") })
-                script.responses.add("confirm click 300 230 \"Send\"")
-                script.responses.add("done \"Sent to Sam\"")
-                speech.finish("Send the proposal to Sam")
+                script.responses.add("ask \"Which Alex?\"")
+                speech.finish("Send the proposal to Alex")
+                until { session.state.value.pendingQuestion == "Which Alex?" }
+                script.responses.add("confirm press enter \"Send\"")
+                speech.finish("Leave it as a draft")
                 until { live.approval.value != null }
-                speech.finish("Bevestig ${live.approval.value!!.code}")
+                assertFalse(live.approval.value!!.sendMessage)
+                live.respond(live.approval.value!!.id, false)
+                until { live.state.value.phase == LivePhase.Listening }
+                script.responses.add("ask \"Which Sam?\"")
+                speech.finish("Send the proposal to Sam")
+                until { session.state.value.pendingQuestion == "Which Sam?" }
+                script.responses.add("confirm press ctrl+enter \"Send\"")
+                script.responses.add("done \"Sent to Sam\"")
+                speech.finish("Sam from work")
+                until { live.approval.value != null }
+                val pending = live.approval.value!!
+                assertTrue(pending.sendMessage)
+                helper._events.emit(HelperEvent.SendNow(obsolete.id))
+                helper._events.emit(HelperEvent.SendNow(pending.id))
+                live.sendNow(pending.id)
                 until { session.state.value.reply == "Sent to Sam" }
-                assertEquals(1, helper.actions.count { it.startsWith("click:") })
+                assertEquals(1, helper.actions.count { it == "press:ctrl+enter" })
+                script.responses.add("annotate circle 20 30 40 50 \"Error\"\ndone \"Marked\"")
+                speech.finish("Circle the error on screen")
+                until { session.state.value.reply == "Marked" }
+                assertEquals(1, helper.actions.count { it == "annotate:upsert:1" })
                 assertEquals(3, mock.runs.size)
                 speech.finish("Dat was het voor vandaag, je mag de microfoon uitzetten")
                 until { speech.closed }
@@ -319,11 +370,21 @@ class LiveMorningJourneyTest {
             assertFalse(script.plans.last().contains("April opening"))
             assertEquals(1, script.images.last().size)
 
-            script.responses.add("")
-            script.responses.add("task \"Unclear\"")
+            script.responses.add("done \"Already finished\"")
+            script.responses.add("stop")
             speech.finish("Find a different proposal")
-            until { script.plans.size == 8 && !helper.isHelperActing }
-            assertTrue(live.conversation.state.value.reply.isNotBlank())
+            until { script.plans.size == 8 && live.conversation.state.value.pendingQuestion.isNotBlank() }
+            assertTrue("No usable command" in script.plans.last())
+            script.responses.addAll(listOf("<full>", "press right", "done \"Next field\""))
+            speech.finish("Open more fields")
+            until { live.conversation.state.value.reply == "Next field" }
+            assertTrue("Recent conversation" in script.plans[8])
+            assertFalse("Recent conversation" in script.plans[9])
+            assertTrue("Open more fields" in script.plans[9])
+            assertEquals(1, helper.actions.count { it == "press:right" })
+            speech.finish("Doe even die")
+            until { live.conversation.state.value.pendingQuestion.isNotBlank() }
+            assertEquals(11, script.plans.size)
         } finally {
             live.stopService()
             scope.cancel()
@@ -425,6 +486,20 @@ class LiveMorningJourneyTest {
                 // Default shareImmediately = true connects and immediately activates screen sharing!
                 live.startConversation(allowApiPlanning = true)
                 until { session.state.value.connected && session.state.value.sharing }
+
+                // A tiny change under the old button must invalidate even an otherwise identical frame.
+                val send = HelperUiElement(id = 3, name = "Verzenden", controlType = "button", centerX = -1200, centerY = 460)
+                helper.uiElements.add(send)
+                script.responses.add("confirm click_el 3 \"Send\"")
+                speech.finish("Send the proposal to Sam")
+                until { live.approval.value != null }
+                val request = live.approval.value!!
+                assertTrue(request.sendMessage)
+                helper.uiElements[0] = send.copy(name = "Pay")
+                live.sendNow(request.id)
+                until { live.state.value.lastTelemetry?.cancelledReason == "approval TargetChanged" }
+                assertFalse(helper.actions.any { it.startsWith("click:") })
+                helper.uiElements.clear()
 
                 // Escx2 while acting cancels ONLY the active desktop task while keeping Live listening!
                 val clickStarted = CompletableDeferred<Unit>()

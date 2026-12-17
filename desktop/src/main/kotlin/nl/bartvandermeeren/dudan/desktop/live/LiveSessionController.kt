@@ -112,6 +112,27 @@ class LiveSessionController(
     private val memory = LiveMemory()
     private val approvals = LiveApprovals()
     val approval = approvals.pending
+    internal val demoMode = MutableStateFlow(false)
+
+    fun setDemoMode(enabled: Boolean) {
+        demoMode.value = enabled
+        if (helper.isRunning) scope.launch { runCatching { helper.overlayCapture(enabled) } }
+    }
+
+    fun sendNow(id: Long) {
+        if (approval.value?.let { it.id == id && it.sendMessage } == true) approvals.respond(id, true)
+    }
+
+    suspend fun armSendKey(id: Long, enabled: Boolean) {
+        if (enabled && approval.value?.id != id) return
+        try {
+            helper.sendKey(id, enabled)
+        } catch (e: Exception) {
+            if (enabled) approvals.respond(id, false)
+            if (e is CancellationException) throw e
+        }
+    }
+
     fun respond(id: Long, allow: Boolean) = approvals.respond(id, allow)
     fun respond(approvalId: String, allow: Boolean) {
         approvalId.toLongOrNull()?.let { approvals.respond(it, allow) }
@@ -245,6 +266,7 @@ class LiveSessionController(
             scope.launch {
                 val started = helper.start()
                 if (started && !conversation.active && prefsProvider().enabled) {
+                    if (demoMode.value) runCatching { helper.overlayCapture(true) }
                     if (eventCollectorJob?.isActive != true) {
                         eventCollectorJob = scope.launch {
                             helper.events.collect { onHelperEvent(it) }
@@ -461,6 +483,7 @@ class LiveSessionController(
                 if (!prefsProvider().enabled) helper.close()
                 return@launch
             }
+            if (demoMode.value) runCatching { helper.overlayCapture(true) }
             syncAlwaysOnState(prefsProvider())
         }
     }
@@ -817,6 +840,7 @@ class LiveSessionController(
             is HelperEvent.HotkeyDown -> onHotkeyDown()
             is HelperEvent.HotkeyUp -> onHotkeyUp()
             is HelperEvent.HotkeyCancel -> onHotkeyCancel()
+            is HelperEvent.SendNow -> sendNow(event.request)
             is HelperEvent.KillEscTwice -> {
                 if (conversation.active) {
                     if (activeJob?.isActive == true) {
@@ -1290,6 +1314,9 @@ class LiveSessionController(
         var consecutiveFocusErrors = 0
         var sawAnyActionInTurn = false
         var retryEmpty = false
+        val sendingMessage = task.sendingMessage
+        var messageSent = false
+        var drewAnnotation = false
         var consecutiveNoteUpdates = 0
         var actedOnFrame = false
         var discardRemainingInTurn = false
@@ -2723,6 +2750,11 @@ class LiveSessionController(
                     reportTypingInterrupted(execGen)
                     return
                 }
+                if (e is PlannerContextFull && conversation.active) {
+                    run.askedQuestion = liveText("I ran out of context. Which step should I continue with?", "Mijn context is vol. Met welke stap zal ik verdergaan?")
+                    finishTier3Overlay(run)
+                    return
+                }
                 if (conversation.active) conversation.notice(ConversationState.Notice.Routing)
                 val msg = if (conversation.active) liveText("Action interrupted.", "Actie onderbroken.") else e.message?.take(100) ?: "Couldn't complete that action. Try again."
                 val detail = e.message?.take(120)?.let { " (${e.javaClass.simpleName}: $it)" }.orEmpty()
@@ -2831,7 +2863,7 @@ class LiveSessionController(
             goal = run.effectiveGoal,
             frame = frame,
             windows = frame.windows.orEmpty(),
-            history = run.history.toList(),
+            history = run.history.takeLast(8),
             iteration = iteration,
             sessionSummary = if (conversation.active) {
                 "Hands-free conversation. " + memory.plannerContext(budget.boundedContextSummary()) +
@@ -2846,6 +2878,7 @@ class LiveSessionController(
             sourceJpeg = run.task.sourceFor(frame),
             taskNotes = run.task.notes,
             retryEmpty = run.retryEmpty,
+            sendingMessage = run.sendingMessage,
             activeRules = conversation.ruleEngine.activeContextRules().map { it.action },
         )
 
@@ -2890,6 +2923,13 @@ class LiveSessionController(
         checkExecutionCurrent(run.execGen)
         val cmd = event.command
         if (conversation.active && isNativeInput(cmd)) {
+            if (run.messageSent) {
+                // A send is a single operation. Only observation is allowed afterwards.
+                run.finished = true
+                run.askedQuestion = liveText("Did that send the message?", "Is het bericht daarmee verstuurd?")
+                run.discardRemainingInTurn = true
+                return
+            }
             val previous = run.lastInput
             // Caret movement is invisible at this tolerance. Enter and Space can submit a form.
             val repeatedInput = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement ||
@@ -2912,7 +2952,13 @@ class LiveSessionController(
                 return
             }
         }
-        if (run.firstActionMs == 0L) run.firstActionMs = elapsedMs(run.turnStarted)
+        if (conversation.active && (cmd is LiveCommand.Done || cmd == LiveCommand.Stop) &&
+            run.lastInput == null && run.lastMessageText.isNullOrBlank() && !run.drewAnnotation
+        ) {
+            // A bare completion cannot establish that a requested action happened.
+            run.discardRemainingInTurn = true
+            return
+        }
 
         when (cmd) {
             is LiveCommand.Remember -> {
@@ -3006,6 +3052,7 @@ class LiveSessionController(
         val focused = try {
             executeUnderGrant(inputFrame, lease, run.actionGen) {
                 try {
+                    if (run.firstActionMs == 0L) run.firstActionMs = elapsedMs(run.turnStarted)
                     helper.focusWindow(cmd.query, gen = run.actionGen)
                 } catch (e: IllegalStateException) {
                     // A lookup miss sends no input. Consume the frame/lease but keep the generation
@@ -3139,20 +3186,34 @@ class LiveSessionController(
                 return
             }
             resolvedElementPoint = check?.element?.let { it.centerX to it.centerY } ?: (el.centerX to el.centerY)
-            resolvedElementLabel = el.name.ifBlank { cmd.label }
+            resolvedElementLabel = el.name
         }
 
         run.sawAnyActionInTurn = true
         if (cmd is LiveCommand.Say) run.lastMessageText = cmd.text
         try {
-            val risky = run.decisionRisk == ActionRisk.Irreversible ||
+            val timedSend = run.sendingMessage && cmd.isMessageSend(resolvedElementLabel)
+            if (timedSend && run.actedOnFrame) {
+                run.discardRemainingInTurn = true
+                run.needsNavigationSettle = true
+                return
+            }
+            // Only known preparation steps may bypass the irreversible-task gate. A planner
+            // label cannot establish what a coordinate click or an app shortcut will do.
+            val preparing = run.sendingMessage && when (cmd) {
+                is LiveCommand.ClickElement -> !resolvedElementLabel.isNullOrBlank()
+                is LiveCommand.Press -> NAVIGATION_CHORD.matches(cmd.chord)
+                is LiveCommand.TypeText -> cmd.text.none { it == '\n' || it == '\r' }
+                else -> false
+            }
+            val risky = timedSend || (!preparing && (run.sendingMessage || run.decisionRisk == ActionRisk.Irreversible)) ||
                 (resolvedElementLabel != null && CommandDslParser.isRiskyLabel(resolvedElementLabel))
             var usedApproval = false
             val (inputFrame, lease) = when {
                 !isNativeInput(cmd) -> null to null
                 conversation.active && cmd.requiresLiveApproval(risky, frame.activeWindow) -> {
                     usedApproval = true
-                    approvedFrame(run, frame, cmd, resolvedElementPoint) to null
+                    approvedFrame(run, frame, cmd, resolvedElementPoint, timedSend) to null
                 }
                 else -> {
                     val grant = inputGrantFor(run, frame)
@@ -3160,6 +3221,11 @@ class LiveSessionController(
                     grant
                 }
             }
+            if (run.sendingMessage && usedApproval) {
+                run.messageSent = true
+                if (timedSend) run.task.sendingMessage = false
+            }
+            if (isNativeInput(cmd) && run.firstActionMs == 0L) run.firstActionMs = elapsedMs(run.turnStarted)
             executeSingleCommand(
                 cmd = cmd,
                 frame = frame,
@@ -3174,6 +3240,9 @@ class LiveSessionController(
                 resolvedElementPoint = resolvedElementPoint,
             )
             checkExecutionCurrent(run.execGen)
+            if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight || cmd == LiveCommand.ClearAnnotations) {
+                run.drewAnnotation = true
+            }
             if (conversation.active) {
                 memory.operator(rawLine.take(220))
                 if (isNativeInput(cmd)) {
@@ -3327,7 +3396,8 @@ class LiveSessionController(
         run: PlannerRunState,
         frame: HelperFrame,
         cmd: LiveCommand,
-        resolvedElementPoint: Pair<Int, Int>? = null,
+        resolvedElementPoint: Pair<Int, Int>?,
+        sendMessage: Boolean,
     ): HelperFrame {
         val target = when (cmd) {
             is LiveCommand.Click -> cmd.x to cmd.y
@@ -3335,12 +3405,15 @@ class LiveSessionController(
             else -> null
         }
         val fingerprint = buildApprovalFingerprint(frame, run.currentUiElements)
-        val detail = listOf(cmd.approvalLabel(), fingerprint.ifBlank { frame.activeWindow }, run.effectiveGoal)
+        val detail = if (sendMessage) {
+            listOf(frame.activeWindow.take(62), run.effectiveGoal.substringAfterLast("Correction: ").substringBefore("\nAlready done:").take(110))
+                .filter { it.isNotBlank() }.joinToString("\n")
+        } else listOf(cmd.approvalLabel(), fingerprint.ifBlank { frame.activeWindow }, run.effectiveGoal)
             .filter { it.isNotBlank() }.distinct().joinToString("\n")
         helper.setActing(false, gen = run.actionGen)
         checkExecutionCurrent(run.execGen)
         _state.update { it.copy(phase = LivePhase.Confirming) }
-        val approval = approvals.ask(detail, frame, 60_000, target, recipientOrContent = fingerprint)
+        val approval = approvals.ask(detail, frame, 60_000, target, recipientOrContent = fingerprint, sendMessage = sendMessage)
         checkExecutionCurrent(run.execGen)
         if (approval != ApprovalResult.Allowed) throw ApprovalStopped(approval)
         run.actionGen = actionGeneration.incrementAndGet()
@@ -3359,7 +3432,11 @@ class LiveSessionController(
         val currentFingerprint = if (currentUi.isNotEmpty()) buildApprovalFingerprint(current, currentUi) else fingerprint
         val fingerprintChanged = fingerprint.isNotEmpty() && currentFingerprint.isNotEmpty() &&
             !fingerprint.equals(currentFingerprint, ignoreCase = true)
-        if (!frame.sameApprovalTarget(current) || fingerprintChanged) {
+        val missingRecipientCheck = sendMessage && run.currentUiElements.isNotEmpty() && currentUi.isEmpty()
+        val sendButtonChanged = sendMessage && cmd is LiveCommand.ClickElement && currentUi.none {
+            (it.centerX to it.centerY) == resolvedElementPoint && cmd.isMessageSend(it.name)
+        }
+        if (!frame.sameApprovalTarget(current) || fingerprintChanged || missingRecipientCheck || sendButtonChanged) {
             throw ApprovalStopped(ApprovalResult.TargetChanged)
         }
         return current

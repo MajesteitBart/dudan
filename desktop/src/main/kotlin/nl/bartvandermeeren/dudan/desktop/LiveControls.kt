@@ -107,7 +107,8 @@ internal fun ApplicationScope.LiveControlWindows(vm: MainViewModel) {
     val signal by live.overlay.collectAsState()
     val bar = agentBarState(session, pending, signal)
     if (bar != null) {
-        AgentBarWindow(bar, signal?.monitor, scale, live.audioLevel) {
+        val demoMode by live.demoMode.collectAsState()
+        AgentBarWindow(bar, signal?.monitor, scale, live.audioLevel, demoMode, live::sendNow, live::armSendKey) {
             when {
                 bar.notification != null -> live.conversation.dismissClarkNotification(bar.notification)
                 session.notice != null -> live.conversation.dismissNotice()

@@ -252,7 +252,48 @@ impl HotkeyState {
     }
 }
 
+// Consume one physical Enter press (including repeats and key-up) while a send is visible.
+// Injected input, including our eventual guarded Enter, never goes through this latch.
+#[derive(Default)]
+struct SendKey {
+    request: AtomicU64,
+    expires: AtomicU64,
+    held: AtomicBool,
+}
+
+impl SendKey {
+    fn set(&self, id: u64, enabled: bool) {
+        if enabled {
+            // The UI can wait at most a minute. Don't capture Enter forever if it disconnects.
+            self.expires.store(now_ms() + 60_000, Ordering::Release);
+            self.request.store(id, Ordering::Release);
+        } else {
+            let _ = self.request.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    fn armed(&self) -> bool {
+        self.request.load(Ordering::Acquire) != 0 && now_ms() < self.expires.load(Ordering::Acquire)
+    }
+
+    fn handle(&self, down: bool) -> Option<u64> {
+        if !down {
+            return self.held.swap(false, Ordering::AcqRel).then_some(0);
+        }
+        if self.held.load(Ordering::Acquire) {
+            return Some(0);
+        }
+        let id = self.request.load(Ordering::Acquire);
+        if id == 0 || now_ms() >= self.expires.load(Ordering::Acquire) {
+            return None;
+        }
+        self.held.store(true, Ordering::Release);
+        Some(id)
+    }
+}
+
 struct HookContext {
+    send_key: SendKey,
     guard: Arc<InputGuard>,
     emit: EventEmitter,
     hotkey: HotkeyState,
@@ -282,6 +323,7 @@ impl HookHandle {
                     emit,
                     hotkey: HotkeyState::new(default_spec),
                     last_esc_ms: AtomicU64::new(0),
+                    send_key: SendKey::default(),
                 })
             })
             .clone();
@@ -324,6 +366,14 @@ impl HookHandle {
             join: Some(join),
             ctx,
         }
+    }
+
+    pub fn send_key(&self, request: u64, enabled: bool) -> bool {
+        if enabled && (!self.ctx.guard.hooks_ready.load(Ordering::Acquire) || unsafe { is_down(0x0D) }) {
+            return false;
+        }
+        self.ctx.send_key.set(request, enabled);
+        true
     }
 
     pub fn set_hotkey(&self, raw: &str) -> Result<(), String> {
@@ -378,7 +428,17 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 let is_key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
                 let ts = now_ms();
 
+                if vk == 0x0D && (kb.flags & LLKHF_INJECTED).0 == 0 && (is_key_down || is_key_up) {
+                    if let Some(request) = ctx.send_key.handle(is_key_down) {
+                        if request != 0 {
+                            (ctx.emit)(json!({"event":"send_now", "request":request}));
+                        }
+                        return LRESULT(1);
+                    }
+                }
+
                 // 1. Esc twice within 1000 ms is the hard kill switch regardless of state.
+                let send_escape = vk == 0x1B && (kb.flags & LLKHF_INJECTED).0 == 0 && ctx.send_key.armed();
                 if is_key_down && vk == 0x1B {
                     let prev = ctx.last_esc_ms.swap(ts, Ordering::AcqRel);
                     if prev > 0 && ts.saturating_sub(prev) <= 1000 {
@@ -386,6 +446,11 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                         ctx.guard.abort();
                         (ctx.emit)(json!({ "event": "kill_esc_twice", "ts_ms": ts }));
                     }
+                }
+
+                // Keep Esc from dismissing the draft while the user is stopping a send.
+                if send_escape {
+                    return LRESULT(1);
                 }
 
                 // 2. Live push-to-talk hotkey (with bare-modifier chord cancellation).
@@ -462,6 +527,21 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_does_not_leak_or_repeat_across_send_prompts() {
+        let key = SendKey::default();
+        assert_eq!(key.handle(true), None);
+        key.set(7, true);
+        assert_eq!(key.handle(true), Some(7));
+        key.set(7, false);
+        assert_eq!(key.handle(true), Some(0));
+        assert_eq!(key.handle(false), Some(0));
+        assert_eq!(key.handle(true), None);
+        key.set(8, true);
+        key.set(7, false);
+        assert_eq!(key.handle(true), Some(8));
+    }
 
     #[test]
     fn parses_hotkey_specs() {

@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
     IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
     SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, UpdateLayeredWindow, MSG,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_QUIT, WM_TIMER,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_QUIT, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
@@ -159,6 +159,7 @@ impl ResolvedAnnotation {
 
 #[derive(Clone, Debug)]
 pub struct OverlayTheme {
+    pub allow_capture: bool,
     pub ink_rgb: u32,
     pub bg_rgb: u32,
     pub accent_rgb: u32,
@@ -167,6 +168,7 @@ pub struct OverlayTheme {
 impl Default for OverlayTheme {
     fn default() -> Self {
         Self {
+            allow_capture: std::env::var("DUDAN_LIVE_ALLOW_CAPTURE_OVERLAY").as_deref() == Ok("1"),
             ink_rgb: 0xF3F5F8,
             bg_rgb: 0x12151C,
             accent_rgb: 0x0285FF,
@@ -217,7 +219,7 @@ pub struct OverlayHandle {
     join: Option<thread::JoinHandle<()>>,
 }
 
-unsafe fn create_overlay_hwnd(hinst: HINSTANCE) -> HWND {
+unsafe fn create_overlay_hwnd(hinst: HINSTANCE, allow_capture: bool) -> HWND {
     let hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         w!("DudanLiveOverlayClass"),
@@ -236,8 +238,7 @@ unsafe fn create_overlay_hwnd(hinst: HINSTANCE) -> HWND {
 
     // Exclude from screen capture by default so snapshots never see Dudan's own overlay.
     // Opt-in demo recordings can set DUDAN_LIVE_ALLOW_CAPTURE_OVERLAY=1 to capture the live overlay on video.
-    if !hwnd.0.is_null() && std::env::var("DUDAN_LIVE_ALLOW_CAPTURE_OVERLAY").as_deref() != Ok("1")
-    {
+    if !hwnd.0.is_null() && !allow_capture {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     }
     hwnd
@@ -261,7 +262,7 @@ impl OverlayHandle {
                 };
                 let _ = RegisterClassW(&wc);
 
-                let hwnd = create_overlay_hwnd(hinst);
+                let hwnd = create_overlay_hwnd(hinst, OverlayTheme::default().allow_capture);
                 let _ = ready_tx.send(hwnd.0 as usize);
                 let mut runner = OverlayRunner::new(hinst, hwnd, guard);
                 let mut msg = MSG::default();
@@ -272,6 +273,12 @@ impl OverlayHandle {
                         while let Ok(item) = rx.try_recv() {
                             match item {
                                 OverlayMsg::SetTheme(t) => {
+                                    if runner.theme.allow_capture != t.allow_capture {
+                                        let affinity = if t.allow_capture { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+                                        for slot in &runner.slots {
+                                            let _ = SetWindowDisplayAffinity(slot.hwnd, affinity);
+                                        }
+                                    }
                                     runner.theme = t;
                                     if runner.is_active() {
                                         should_render = true;
@@ -1437,7 +1444,7 @@ impl OverlayRunner {
 
     unsafe fn ensure_monitor_slots(&mut self, count: usize) {
         while self.slots.len() < count {
-            let hwnd = create_overlay_hwnd(self.hinst);
+            let hwnd = create_overlay_hwnd(self.hinst, self.theme.allow_capture);
             self.slots.push(MonitorSurfaceSlot {
                 hwnd,
                 owned_hwnd: true,

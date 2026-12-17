@@ -434,7 +434,7 @@ internal class LiveConversation(
         approvalResponse.matchEntire(text)?.let {
             pendingClarkLead = null
             val approval = turn.approval
-            if (approval != null && approvals.pending.value === approval &&
+            if (approval != null && !approval.sendMessage && approvals.pending.value === approval &&
                 approval.code == it.groupValues[1].filter(Char::isDigit).toInt()) {
                 approvals.respond(approval.id, true)
             }
@@ -605,6 +605,7 @@ internal class LiveConversation(
             activeRules = activeRules,
             extendedIntents = true,
             pendingQuestion = state.value.pendingQuestion,
+            pendingSendQuestion = memory.task.sendingMessage && state.value.pendingQuestion.isNotBlank(),
         )
         val input = DecisionInput(
             utterance = text,
@@ -804,6 +805,15 @@ internal class LiveConversation(
     private fun apply(turn: Utterance, text: String, decision: DecisionOutput) {
         when (val intent = decision.intent) {
             null -> notice(ConversationState.Notice.Routing)
+            ConversationIntent.Clarify -> {
+                // A vague aside must never cancel or redirect an action in progress.
+                if (acting() || state.value.pendingQuestion.isNotEmpty()) return
+                accepted = turn.number
+                memory.steer("start", text)
+                currentRisk = if (isConsequentialUtterance(text)) ActionRisk.Irreversible else decision.risk
+                memory.add("user", text)
+                reply(liveText("What should I do with that?", "Wat wil je dat ik daarmee doe?"), ConversationState.ReplyKind.Question)
+            }
             ConversationIntent.Ignore -> {
                 clearSettledTranscript()
                 onOverlaySync(state.value)
@@ -952,6 +962,7 @@ internal class LiveConversation(
             grammar.matchAction(text) != null
         val correction = when {
             decision.intent == ConversationIntent.Replace -> false
+            decision.intent == ConversationIntent.SendMessage -> currentlyActing || state.value.pendingQuestion.isNotBlank()
             decision.intent == ConversationIntent.Correct ->
                 state.value.pendingQuestion.isNotBlank() || !standaloneLocal || currentlyActing
             currentlyActing && decision.intent == ConversationIntent.Start && !standaloneLocal -> true
@@ -959,6 +970,9 @@ internal class LiveConversation(
         }
         visuals.invalidateActions("steering")
         val goal = memory.steer(if (correction) "correct" else "start", text) ?: return
+        // An ordinary correction can withdraw the request. Only the semantic send decision
+        // can keep the countdown on a clarification, never the previous risk level alone.
+        memory.task.sendingMessage = decision.intent == ConversationIntent.SendMessage
         accepted = turn.number
         mutable.update { it.copy(pendingQuestion = "", reply = "", notice = null) }
         replies?.cancel()

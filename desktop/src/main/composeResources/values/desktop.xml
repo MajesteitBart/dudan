@@ -188,7 +188,7 @@
     <string name="desktop_live_speed_fast">Fast</string>
     <string name="desktop_live_speed_instant">Instant</string>
     <string name="desktop_live_confirm_risky">Confirm sensitive actions</string>
-    <string name="desktop_live_confirm_risky_detail">Always ask before sending, deleting, paying, publishing, or merging.</string>
+    <string name="desktop_live_confirm_risky_detail">Ask before sensitive actions in push-to-talk mode. Hands-free Live always uses its own checks.</string>
     <string name="desktop_live_advanced">Advanced</string>
     <string name="desktop_live_advanced_detail">Planner model, reasoning effort, speed tier, routing, and timings</string>
     <string name="desktop_live_reasoning_effort">Reasoning effort</string>
