@@ -213,7 +213,6 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
                         docked = wide,
                         vm = vm,
                         onNewChat = ::today,
-                        onChats = ::inbox,
                         onActivity = { vm.screen = Screen.Activity },
                         onSearch = { vm.screen = Screen.Search },
                         navigate = { vm.screen = it },

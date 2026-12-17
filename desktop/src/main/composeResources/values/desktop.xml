@@ -227,4 +227,18 @@
     <string name="desktop_live_session_stop">Stop Live</string>
     <string name="desktop_live_session_metered">Use my API key for desktop control</string>
     <string name="desktop_live_session_metered_detail">Uses your OpenAI API key for fastest priority speed.</string>
+    <string name="desktop_chat_list_options">Chat list options</string>
+    <string name="desktop_setup_live">Set up Live</string>
+    <string name="draft_format">Formatting</string>
+    <string name="draft_bold">Bold</string>
+    <string name="draft_italic">Italic</string>
+    <string name="draft_code">Code</string>
+    <string name="draft_strike">Strikethrough</string>
+    <string name="draft_list">Bulleted list</string>
+    <string name="draft_heading">Heading</string>
+    <string name="draft_quote">Quote</string>
+    <string name="draft_expand">Expand editor</string>
+    <string name="draft_collapse">Collapse editor</string>
+    <string name="draft_preview">Preview message</string>
+    <string name="draft_edit">Edit message</string>
 </resources>

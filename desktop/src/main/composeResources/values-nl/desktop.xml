@@ -226,4 +226,18 @@
     <string name="desktop_live_session_stop">Stop Live</string>
     <string name="desktop_live_session_metered">Gebruik mijn API-sleutel voor schermbesturing</string>
     <string name="desktop_live_session_metered_detail">Gebruikt je OpenAI API-sleutel voor de hoogste snelheid.</string>
+    <string name="desktop_chat_list_options">Opties voor chatlijst</string>
+    <string name="desktop_setup_live">Live instellen</string>
+    <string name="draft_format">Opmaak</string>
+    <string name="draft_bold">Vet</string>
+    <string name="draft_italic">Cursief</string>
+    <string name="draft_code">Code</string>
+    <string name="draft_strike">Doorhalen</string>
+    <string name="draft_list">Opsomming</string>
+    <string name="draft_heading">Kop</string>
+    <string name="draft_quote">Citaat</string>
+    <string name="draft_expand">Editor vergroten</string>
+    <string name="draft_collapse">Editor verkleinen</string>
+    <string name="draft_preview">Voorbeeld bekijken</string>
+    <string name="draft_edit">Bericht bewerken</string>
 </resources>

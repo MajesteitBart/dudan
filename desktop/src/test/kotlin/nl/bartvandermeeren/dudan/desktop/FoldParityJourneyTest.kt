@@ -174,9 +174,9 @@ class FoldParityJourneyTest {
             onNodeWithContentDescription("Back to previous chat").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.currentId.value == fromId }
 
-            // Activity screen: bookmark a chat and open Activity via Filter menu.
+            // Activity screen: bookmark a chat and open Activity via chat list options.
             runOnIdle { vm.toggleSaved(codeChat.id, codeChat.displayTitle) }
-            onNodeWithContentDescription("Filter chats").performClick()
+            onNodeWithContentDescription("Chat list options").performClick()
             onNodeWithText("Activity").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Activity }
             waitForText("Saved")

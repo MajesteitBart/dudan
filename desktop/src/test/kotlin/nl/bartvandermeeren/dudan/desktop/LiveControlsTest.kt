@@ -49,6 +49,7 @@ import nl.bartvandermeeren.dudan.desktop.live.LiveRuleKind
 import nl.bartvandermeeren.dudan.desktop.live.LiveUiState
 import nl.bartvandermeeren.dudan.desktop.live.RecalledFrame
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
+import nl.bartvandermeeren.dudan.ui.chat.LiveAction
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.components.GlassBackdrop
@@ -83,6 +84,9 @@ class LiveControlsTest {
         val signal = LiveSessionController.Overlay("acting", "Summarize the page", null)
         assertEquals(BarMode.Listening, agentBarState(session, null, null)?.mode)
         assertEquals(BarMode.Working, agentBarState(session, null, signal)?.mode)
+        assertFalse(agentBarState(session, null, signal)!!.pointing)
+        assertFalse(agentBarState(session, null, signal.copy(state = "working"))!!.pointing)
+        assertTrue(agentBarState(session, null, signal, pointing = true)!!.pointing)
         val long = "A very long report. ".repeat(120)
         val clark = LiveClarkNotification("one", "job", "chat", "Report", LiveClarkNotificationKind.Reply, long, 1)
         val arrival = session.copy(clarkNotifications = listOf(clark))
@@ -269,6 +273,15 @@ class LiveControlsTest {
                         DudanTheme {
                             GlassBackdrop(Modifier.fillMaxSize())
                             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                                LiveAction(
+                                    LivePrefs(enabled = true, openAiApiKey = if (keyDirty) "" else "sk-synthetic", shareScreenOnStart = shareImmediately),
+                                    session, LivePhase.Idle, compact = false,
+                                    onSetup = { keyDirty = false }, onStop = { session = ConversationState() },
+                                ) { share ->
+                                    startCalls++
+                                    lastShareFlag = share
+                                    session = ConversationState(active = true, connected = true, sharing = share)
+                                }
                                 LiveSessionControls(
                                     session = session,
                                     prefs = LivePrefs(enabled = true, openAiApiKey = "sk-synthetic"),
@@ -276,11 +289,6 @@ class LiveControlsTest {
                                     keyChanged = keyDirty,
                                     shareImmediately = shareImmediately,
                                     onShareImmediatelyChange = { shareImmediately = it },
-                                    onStart = { _, share ->
-                                        startCalls++
-                                        lastShareFlag = share
-                                        session = ConversationState(active = true, connected = true, sharing = share)
-                                    },
                                     onStop = { session = ConversationState() },
                                     onTogglePause = {
                                         pauseToggled++
@@ -298,9 +306,11 @@ class LiveControlsTest {
                     }
                     val allowScreen = if (nl) "Schermbesturing toestaan" else "Allow screen control"
                     onNodeWithText(allowScreen).assertIsDisplayed()
-                    onNodeWithText("Start Live").assertIsNotEnabled()
-                    runOnIdle { keyDirty = false }
-                    onNodeWithText("Start Live").assertIsEnabled().performClick()
+                    onNodeWithText("Start Live").assertDoesNotExist()
+                    onNodeWithText(if (nl) "Live instellen" else "Set up Live").performClick()
+                    assertEquals(0, startCalls)
+                    onNodeWithText("Start Live").assertDoesNotExist()
+                    onNodeWithContentDescription("Start Live").assertIsEnabled().performClick()
                     assertEquals(1, startCalls)
                     assertEquals(true, lastShareFlag)
                     onNodeWithText("Stop Live").assertIsDisplayed()
@@ -317,8 +327,8 @@ class LiveControlsTest {
                     onAllNodes(hasText(removeLabel))[0].performClick()
                     assertEquals("rule_1", removedRuleId)
 
-                    onNodeWithText("Stop Live").performClick()
-                    onNodeWithText("Start Live").assertIsDisplayed()
+                    onNodeWithContentDescription("Stop Live").performClick()
+                    onNodeWithContentDescription("Start Live").assertIsDisplayed()
                 }
 
                 // Full LiveSettingsSection: no competing listening modes, one unified Live card, Advanced collapsed
@@ -337,6 +347,7 @@ class LiveControlsTest {
                         val openAiTitle = if (nl) "OpenAI-verbinding" else "OpenAI connection"
                         val advancedTitle = if (nl) "Geavanceerd" else "Advanced"
                         waitForText(enableLabel)
+                        onNodeWithText("Start Live").assertDoesNotExist()
                         onNodeWithText(openAiTitle).performScrollTo().assertIsDisplayed()
                         onNodeWithText(if (nl) "Microfoon" else "Microphone").performScrollTo().assertIsDisplayed()
                         onNodeWithText(if (nl) "Standaard microfoon" else "System default").performScrollTo().assertIsDisplayed()

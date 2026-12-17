@@ -22,6 +22,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextInputSelection
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.rightClick
@@ -126,7 +128,8 @@ class WindowsChatJourneyTest {
         onNodeWithText("Save").performClick()
         waitForText(renamed)
         waitUntil(timeoutMillis = 5_000) { runBlocking { phoneApi.listSessions(null).single { it.id == id }.title == renamed } }
-        onNodeWithContentDescription("Refresh chats").performClick()
+        onNodeWithContentDescription("Chat list options").performClick()
+        onNodeWithText("Refresh chats").performClick()
         waitUntil(timeoutMillis = 10_000) { !vm.sessions.value.loading && vm.allChats.value.row(id)?.session?.chatTitle == renamed }
 
         // Put it away, then receive a turn from the second client and reload the open transcript.
@@ -193,12 +196,12 @@ class WindowsChatJourneyTest {
             waitForText("Reopen", substring = false)
             onNodeWithText("Reopen").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.allChats.value.settled.isEmpty() }
-            onNodeWithContentDescription("Filter chats").performClick()
+            onNodeWithContentDescription("Chat list options").performClick()
             onAllNodesWithText("Snoozed").let { it[it.fetchSemanticsNodes().lastIndex].performClick() }
             waitUntil(timeoutMillis = 5_000) { vm.chatFilter == ChatGroup.Snoozed }
             menu(snoozed, "Unsnooze")
             waitUntil(timeoutMillis = 5_000) { vm.allChats.value.snoozed.isEmpty() }
-            onNodeWithContentDescription("Filter chats").performClick()
+            onNodeWithContentDescription("Chat list options").performClick()
             onNodeWithText("All chats").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.chatFilter == null }
             assertEquals(null, vm.chatFilter)
@@ -261,8 +264,11 @@ class WindowsChatJourneyTest {
         setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
         waitForText("Gesnoozed", substring = false)
         waitForText("Afgerond", substring = false)
-        onNodeWithContentDescription("Gesprekken filteren").performClick()
+        onNodeWithContentDescription("Opties voor chatlijst").performClick()
         onNodeWithText("Alle gesprekken").performClick()
+        onNodeWithText("Live instellen").performClick()
+        waitForText("Dudan Live aanzetten")
+        onNodeWithText("Start Live").assertDoesNotExist()
     }
 
     @Test
@@ -279,6 +285,11 @@ class WindowsChatJourneyTest {
         onNodeWithText("Autumn school break").performClick()
         waitForText("Shall I put it in your calendar?")
         composer().performTextInput("Which days should I take off?")
+        composer().performTextInputSelection(TextRange(0, 5))
+        composer().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.B) } }
+        assertEquals("**Which** days should I take off?", vm.composerText)
+        composer().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.B) } }
+        composer().performTextInputSelection(TextRange(vm.composerText.length))
         val other = vm.sessions.value.items.first { it.id != vm.currentId.value }
         runOnIdle { vm.markUnread(other.id) }
         waitUntil(timeoutMillis = 5_000) { vm.allChats.value.row(other.id)?.unread == true }

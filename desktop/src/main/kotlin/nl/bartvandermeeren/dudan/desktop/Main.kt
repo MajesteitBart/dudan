@@ -374,6 +374,9 @@ internal fun mainWindowKeys(event: KeyEvent, vm: MainViewModel, overlay: Overlay
             }
             else -> false
         }
+        // Ctrl+B formats a selection. With just a caret it still toggles the sidebar.
+        shortcut == ShortcutAction.ToggleSidebar && vm.composerSelection &&
+            event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && event.key == Key.B -> false
         shortcut != null -> {
             vm.perform(shortcut)
             true

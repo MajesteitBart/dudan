@@ -82,7 +82,6 @@ val buildLiveHelper by tasks.registering(Exec::class) {
     }
 }
 tasks.processResources {
-    from(liveHelperDir.file("src/live-face.json"))
     from(rootProject.file("app/src/main/res/font")) { into("fonts") }
     if (OperatingSystem.current().isWindows) {
         dependsOn(buildLiveHelper)

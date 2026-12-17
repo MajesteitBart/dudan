@@ -77,6 +77,7 @@ class LiveSessionController(
         val progress: Float? = null,
     )
 
+    internal val pointerVisible = helper.pointerVisible
     internal val overlay = MutableStateFlow<Overlay?>(null)
     internal val audioLevel = MutableStateFlow(0f)
     private val _state = MutableStateFlow(LiveUiState())

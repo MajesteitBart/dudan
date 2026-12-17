@@ -105,7 +105,8 @@ internal fun ApplicationScope.LiveControlWindows(vm: MainViewModel) {
     val session by live.conversation.state.collectAsState()
     val pending by live.approval.collectAsState()
     val signal by live.overlay.collectAsState()
-    val bar = agentBarState(session, pending, signal)
+    val pointing by live.pointerVisible.collectAsState()
+    val bar = agentBarState(session, pending, signal, pointing)
     if (bar != null) {
         val demoMode by live.demoMode.collectAsState()
         AgentBarWindow(bar, signal?.monitor, scale, live.audioLevel, demoMode, live::sendNow, live::armSendKey) {

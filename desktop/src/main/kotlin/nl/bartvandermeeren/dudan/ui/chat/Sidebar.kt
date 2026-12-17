@@ -38,7 +38,7 @@ import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
-import androidx.compose.material.icons.outlined.FilterList
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Link
@@ -148,7 +148,6 @@ fun Sidebar(
     previews: SidebarPreviews,
     docked: Boolean,
     vm: MainViewModel,
-    onChats: () -> Unit,
     onActivity: () -> Unit,
     onSearch: () -> Unit,
     navigate: (Screen) -> Unit,
@@ -162,36 +161,12 @@ fun Sidebar(
     val now by vm.now.collectAsState()
     val filter = vm.chatFilter
     val shown = vm.visibleGroups("")
-    val accent = LocalAccent.current.soft
-
     Column(modifier.fillMaxHeight().background(Palette.Background)) {
         SidebarHeader(
             docked = docked,
-            onChats = {
-                vm.chatFilter = null
-                vm.expandedFolder = null
-                onChats()
-            },
             onSearch = onSearch,
-            filterMenu = {
-                if (docked) {
-                    val label = stringResource(Res.string.desktop_refresh)
-                    HoverLabel(label) {
-                        Box(
-                            Modifier.size(44.dp).clip(CircleShape)
-                                .clickable(enabled = !sessions.loading, role = Role.Button, onClick = vm::refreshChats)
-                                .semantics { contentDescription = label },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (sessions.loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = accent)
-                            else Icon(Icons.Rounded.Refresh, null, tint = Palette.Icon, modifier = Modifier.size(21.dp))
-                        }
-                    }
-                } else if (sessions.loading) {
-                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
-                }
-                FilterButton(vm, onActivity = onActivity)
-            },
+            liveAction = { LiveAction(vm) },
+            options = { ChatListOptions(vm, onActivity, sessions.loading) },
         )
         if (sessions.error != null) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -328,9 +303,10 @@ private fun LazyListScope.chatRows(
 @Composable
 internal fun SidebarHeader(
     docked: Boolean,
-    onChats: () -> Unit,
+    onChats: (() -> Unit)? = null,
     onSearch: (() -> Unit)?,
-    filterMenu: (@Composable () -> Unit)? = null,
+    liveAction: (@Composable () -> Unit)? = null,
+    options: (@Composable () -> Unit)? = null,
 ) {
     val chromeEnd = if (docked) 0.dp else LocalWindowChrome.current.controlsWidth
     Row(
@@ -338,8 +314,9 @@ internal fun SidebarHeader(
             .padding(start = if (docked) 10.dp else 20.dp, end = 6.dp + chromeEnd),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val chats = stringResource(Res.string.inbox_title)
-        if (docked) {
+        liveAction?.invoke()
+        if (onChats != null) {
+            val chats = stringResource(Res.string.inbox_title)
             HoverLabel(chats) {
                 Box(
                     Modifier.size(44.dp).clip(CircleShape)
@@ -350,27 +327,15 @@ internal fun SidebarHeader(
                     DudanMark(30.dp)
                 }
             }
-            Spacer(Modifier.weight(1f).heightIn(min = 52.dp).windowDragRegion())
-            filterMenu?.invoke()
-        } else {
-            Box(Modifier.weight(1f).heightIn(min = 52.dp).windowDragRegion(), contentAlignment = Alignment.CenterStart) {
-                Text(
-                    chats,
-                    Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = Palette.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
+        Spacer(Modifier.weight(1f).heightIn(min = 52.dp).windowDragRegion())
         if (onSearch != null) {
             val search = stringResource(Res.string.search_chats)
             HoverLabel(search) {
                 PlainIconButton(Icons.Rounded.Search, search, onClick = onSearch, iconSize = 22.dp, tint = Palette.Icon)
             }
         }
-        if (!docked) filterMenu?.invoke()
+        options?.invoke()
     }
 }
 
@@ -400,15 +365,15 @@ private val ChatGroup.label
     }
 
 @Composable
-private fun FilterButton(vm: MainViewModel, onActivity: () -> Unit) {
+private fun ChatListOptions(vm: MainViewModel, onActivity: () -> Unit, loading: Boolean) {
     var open by remember { mutableStateOf(false) }
     val prefs by vm.prefs.collectAsState()
-    val label = stringResource(Res.string.inbox_filter)
+    val label = stringResource(Res.string.desktop_chat_list_options)
     val accent = LocalAccent.current.soft
     Box {
         HoverLabel(label) {
             PlainIconButton(
-                Icons.Outlined.FilterList,
+                Icons.Rounded.MoreHoriz,
                 label,
                 { open = true },
                 iconSize = 21.dp,
@@ -416,6 +381,12 @@ private fun FilterButton(vm: MainViewModel, onActivity: () -> Unit) {
             )
         }
         GlassDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(Res.string.desktop_refresh)) },
+                enabled = !loading,
+                leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
+                onClick = { open = false; vm.refreshChats() },
+            )
             DropdownMenuItem(
                 text = { Text(stringResource(Res.string.activity), color = Palette.TextPrimary) },
                 onClick = { open = false; onActivity() },

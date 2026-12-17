@@ -181,6 +181,7 @@ fun ChatPane(
                 onMenu = onMenu,
                 title = session?.chatTitle?.takeIf { it.isNotBlank() } ?: settings.assistantName,
             ) {
+                if (dockedPanel != true) LiveAction(vm, compact = true)
                 if (dockedPanel == false) {
                     PlainIconButton(DudanIcons.NewChat, stringResource(Res.string.new_chat), onClick = { vm.newChat() }, size = 44.dp, iconSize = 23.dp)
                 }
@@ -260,20 +261,16 @@ fun ChatPane(
                 quote = quote?.let { selected -> { QuoteChip(selected) { showQuote = true } } },
                 iris = LocalDark.current && LocalAccent.current == Accent.Blue,
                 onTextChange = { vm.composerText = it },
+                onSelection = { vm.composerSelection = it },
                 placeholder = if (conversation.isBusy) stringResource(Res.string.chat_followup_hint)
                 else stringResource(Res.string.chat_draft_hint, settings.assistantName),
                 attachments = vm.attachments,
                 onRemoveAttachment = vm::removeAttachment,
-                listening = false,
-                voiceLevel = 0f,
                 busy = conversation.isBusy || vm.preparingSend,
                 queueEnabled = conversation.isBusy || !conversation.followUps.isEmpty,
                 onAddClick = { showAddMenu = true },
-                onMicClick = null,
-                onStopListening = {},
                 onSend = vm::send,
                 onStop = { if (conversation.isBusy) confirmStop = true else vm.stop() },
-                onLiveClick = null,
                 modifier = Modifier
                     .align(Alignment.CenterHorizontally)
                     .widthIn(max = 760.dp)

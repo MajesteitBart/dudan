@@ -422,6 +422,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     /** Set to move the keyboard focus to the prompt bar, for instance after New chat or Cite. */
     var focusComposer by mutableStateOf(false)
+    internal var composerSelection = false
 
     /** True while pictures are being encoded or uploads are being finalized for send. */
     val preparingSend: Boolean get() = encoding > 0 || sendingPending

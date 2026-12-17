@@ -40,12 +40,14 @@ internal data class AgentBarState(
     val notification: String? = null,
     val progress: Float? = null,
     val replyId: Long = 0,
+    val pointing: Boolean = false,
 )
 
 internal fun agentBarState(
     session: ConversationState,
     approval: LiveApproval?,
     signal: LiveSessionController.Overlay?,
+    pointing: Boolean = false,
 ): AgentBarState? {
     if (approval != null) return AgentBarState(BarMode.Confirm, approval.detail, approval)
     val working = signal?.state == "acting" || signal?.state == "working"
@@ -70,7 +72,7 @@ internal fun agentBarState(
         } else note.previewText.ifBlank { note.title }
         return AgentBarState(BarMode.Clark, text, notification = note.id)
     }
-    if (working) return AgentBarState(BarMode.Working, signal.caption)
+    if (working) return AgentBarState(BarMode.Working, signal.caption, pointing = pointing)
     if (!session.active) {
         when (signal?.state) {
             null -> return null
@@ -171,10 +173,12 @@ internal fun AgentBar(
     }
     val visible = minOf(5, layout.lineCount)
     val textHeight = if (expanded && visible > 0) with(density) { layout.getLineBottom(visible - 1).toDp() } else 0.dp
+    val away = bar.pointing
     val targetWidth = when {
         expanded -> 352.dp
         mode == BarMode.Done -> 54.dp
         meter -> 96.dp
+        away -> with(density) { layout.size.width.toDp() } + 42.dp
         else -> with(density) { layout.size.width.toDp() } + 78.dp
     }
     val timed = bar.approval?.sendMessage == true
@@ -188,13 +192,13 @@ internal fun AgentBar(
     val read by rememberUpdatedState(onRead)
     LaunchedEffect(bar) {
         if (mode == BarMode.Done) {
-            delay(600)
+            delay(800)
             read()
         }
     }
     Box(Modifier.size(width, height).shadow(10.dp, shape).clip(shape).background(surface)
         .border(1.dp, Color(0xff212121), shape)) {
-        AgentFace(mode, Modifier.offset(inset, if (expanded) inset else (height - 36.dp) / 2).requiredSize(36.dp))
+        if (!away) AgentFace(mode, Modifier.offset(inset, if (expanded) inset else (height - 36.dp) / 2).requiredSize(36.dp))
         if (expanded) {
             key(bar.copy(progress = null)) {
                 AgentMessage(bar, layout, textHeight, maxWidth) { read() }
@@ -212,9 +216,10 @@ internal fun AgentBar(
             LevelMeter(audioLevel, Modifier.align(Alignment.CenterStart).offset(x = 57.dp).size(21.dp, 16.dp)
                 .semantics { contentDescription = liveText("Listening", "Luisteren") })
         } else if (mode != BarMode.Done) {
-            val available = (width - 78.dp).coerceAtLeast(0.dp)
+            val available = (width - if (away) 42.dp else 78.dp).coerceAtLeast(0.dp)
             val rowWidth = minOf(available, with(density) { layout.size.width.toDp() })
-            val row = Modifier.align(Alignment.CenterStart).offset(x = 57.dp).width(rowWidth).clipToBounds()
+            val row = Modifier.align(if (away) Alignment.Center else Alignment.CenterStart)
+                .offset(x = if (away) 0.dp else 57.dp).width(rowWidth).clipToBounds()
             if (rowWidth > 0.dp) {
                 BasicText(bar.text, row, style = label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }

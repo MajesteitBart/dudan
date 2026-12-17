@@ -22,9 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
     IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
     SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, UpdateLayeredWindow, MSG,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_QUIT, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_QUIT,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::capture::enumerate_monitors;
@@ -245,7 +245,7 @@ unsafe fn create_overlay_hwnd(hinst: HINSTANCE, allow_capture: bool) -> HWND {
 }
 
 impl OverlayHandle {
-    pub fn start(guard: Arc<InputGuard>) -> Self {
+    pub fn start(guard: Arc<InputGuard>, emit: crate::hooks::EventEmitter) -> Self {
         let (tx, rx) = mpsc::channel::<OverlayMsg>();
         let (ready_tx, ready_rx) = mpsc::channel::<usize>();
 
@@ -265,6 +265,7 @@ impl OverlayHandle {
                 let hwnd = create_overlay_hwnd(hinst, OverlayTheme::default().allow_capture);
                 let _ = ready_tx.send(hwnd.0 as usize);
                 let mut runner = OverlayRunner::new(hinst, hwnd, guard);
+                let mut pointing = false;
                 let mut msg = MSG::default();
 
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -274,7 +275,11 @@ impl OverlayHandle {
                             match item {
                                 OverlayMsg::SetTheme(t) => {
                                     if runner.theme.allow_capture != t.allow_capture {
-                                        let affinity = if t.allow_capture { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+                                        let affinity = if t.allow_capture {
+                                            WDA_NONE
+                                        } else {
+                                            WDA_EXCLUDEFROMCAPTURE
+                                        };
                                         for slot in &runner.slots {
                                             let _ = SetWindowDisplayAffinity(slot.hwnd, affinity);
                                         }
@@ -318,6 +323,10 @@ impl OverlayHandle {
                     } else {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
+                    }
+                    if pointing != runner.pointing {
+                        pointing = runner.pointing;
+                        emit(serde_json::json!({"event": "pointer_visible", "visible": pointing}));
                     }
                 }
                 runner.shutdown();
@@ -497,7 +506,7 @@ impl LayeredSurface {
         }
     }
 
-    unsafe fn present(&self, hwnd: HWND, dst_x: i32, dst_y: i32) {
+    unsafe fn present(&self, hwnd: HWND, dst_x: i32, dst_y: i32) -> bool {
         let screen_dc = GetDC(None);
         let dst = POINT { x: dst_x, y: dst_y };
         let src = POINT { x: 0, y: 0 };
@@ -512,7 +521,7 @@ impl LayeredSurface {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = UpdateLayeredWindow(
+        let presented = UpdateLayeredWindow(
             hwnd,
             Some(screen_dc),
             Some(&dst),
@@ -524,6 +533,7 @@ impl LayeredSurface {
             ULW_ALPHA,
         );
         let _ = ReleaseDC(None, screen_dc);
+        presented.is_ok()
     }
 
     unsafe fn destroy(&mut self) {
@@ -1195,108 +1205,99 @@ fn draw_annotation(
     }
 }
 
-// The Compose bar and the native companion use the same 100-unit cubic silhouette.
-#[derive(serde::Deserialize)]
-struct Face {
-    purple: String,
-    edge: String,
-    radius: f32,
-    handle: f32,
-    eye_y: f32,
-    gap: f32,
-    tilt: f32,
-    eye_width: f32,
-    eye_height: f32,
+// Dudan Soft is a 32-bit Windows CUR with a 40-byte BITMAPINFOHEADER.
+// Draw it on the click-through surface only while the helper owns the pointer.
+// Its hotspot stays fixed through a press, including at non-integer display scales.
+const POINTER: &[u8; 4286] = include_bytes!("dudan.cur");
+const TIP_X: f32 = POINTER[10] as f32;
+const TIP_Y: f32 = POINTER[12] as f32;
+
+// The OS renders its cursor above all layered windows. Leave room for it without
+// changing the user's cursor scheme. Mirror the offset at the monitor's right edge.
+fn companion_tip(x: i32, y: i32, w: i32, h: i32, scale: f32) -> (i32, i32) {
+    let dp = |n: f32| (n * scale).ceil() as i32;
+    let left = if x + dp(54.0) <= w {
+        x + dp(22.0)
+    } else {
+        x - dp(46.0)
+    };
+    (
+        left.max(dp(1.0)),
+        (y - dp(6.0)).clamp(dp(9.0), (h - dp(23.0)).max(dp(9.0))),
+    )
 }
 
-impl Face {
-    fn half_width(&self, y: f32) -> f32 {
-        // Invert the quarter curve once per scanline, not once per pixel.
-        let axis = |t: f32| {
-            self.radius * t * t * (3.0 - 2.0 * t) + 3.0 * self.handle * t * (1.0 - t).powi(2)
-        };
-        let (mut lo, mut hi) = (0.0, 1.0);
-        for _ in 0..11 {
-            let t = (lo + hi) / 2.0;
-            if axis(t) < y.abs() {
-                lo = t;
-            } else {
-                hi = t;
+// Interpolate premultiplied samples so the transparent rim stays smooth at laptop DPI.
+fn pointer_pixel(u: f32, v: f32) -> (u32, f32) {
+    let (x, y) = (u as usize, v as usize);
+    let (fx, fy) = (u.fract(), v.fract());
+    let mut color = [0.0; 3];
+    let mut alpha = 0.0;
+    for (row, wy) in [(y, 1.0 - fy), ((y + 1).min(31), fy)] {
+        for (col, wx) in [(x, 1.0 - fx), ((x + 1).min(31), fx)] {
+            let i = 62 + ((31 - row) * 32 + col) * 4;
+            let weight = POINTER[i + 3] as f32 * wx * wy;
+            alpha += weight;
+            for k in 0..3 {
+                color[k] += POINTER[i + k] as f32 * weight;
             }
         }
-        axis(1.0 - hi)
     }
+    let [b, g, r] = color.map(|c| (c / alpha.max(0.001)).round() as u8);
+    (u32::from_be_bytes([0, r, g, b]), alpha / 255.0)
 }
 
-// Eye tracker attribution: desktop/src/main/resources/licenses/bencho-eye-tracker.txt
-fn draw_companion(
+fn draw_pointer(
     canvas: &mut Canvas<'_>,
-    center: (f32, f32),
-    size: f32,
+    target: (i32, i32),
+    scale: f32,
     gaze: (f32, f32),
     blink: f32,
     press: f32,
 ) {
-    static FACE: std::sync::OnceLock<Face> = std::sync::OnceLock::new();
-    let face = FACE.get_or_init(|| serde_json::from_str(include_str!("live-face.json")).unwrap());
-    let (cx, cy) = center;
-    let sx = size * (1.0 + press * 0.06) / 100.0;
-    let sy = size * (1.0 - press * 0.15) / 100.0;
-    let r = (size * 0.65).ceil() as i32;
-    canvas.mark_dirty(cx as i32 - r, cy as i32 - r, cx as i32 + r, cy as i32 + r);
-    for (rgb, scale_y, offset, opacity) in [
-        (0, 1.08, 5.0, 0.12),
-        (parse_color_hex(Some(&face.edge), 0x50349e), 1.0, 0.0, 1.0),
-        (
-            parse_color_hex(Some(&face.purple), 0x7753db),
-            0.956,
-            -1.8,
-            1.0,
-        ),
-    ] {
-        for y in cy as i32 - r..=cy as i32 + r {
-            let dy = ((y as f32 + 0.5 - cy) / sy - offset).abs() / scale_y;
-            let v = ((face.radius - dy) * sy + 0.5).clamp(0.0, 1.0);
-            if v == 0.0 {
+    let zoom = scale * (1.0 - press * 0.095);
+    let (tx, ty) = target;
+    let left = tx - (TIP_X * zoom).ceil() as i32;
+    let top = ty - (TIP_Y * zoom).ceil() as i32;
+    let right = tx + ((32.0 - TIP_X) * zoom).ceil() as i32;
+    let bottom = ty + ((32.0 - TIP_Y) * zoom).ceil() as i32;
+    canvas.mark_dirty(left, top, right, bottom);
+    for y in top..bottom {
+        let v = (y - ty) as f32 / zoom + TIP_Y;
+        if !(0.0..32.0).contains(&v) {
+            continue;
+        }
+        for x in left..right {
+            let u = (x - tx) as f32 / zoom + TIP_X;
+            if !(0.0..32.0).contains(&u) {
                 continue;
             }
-            let w = face.half_width(dy.min(face.radius - 0.2)) * sx;
-            for x in (cx - w).floor() as i32..=(cx + w).ceil() as i32 {
-                let a = (w + 0.5 - (x as f32 + 0.5 - cx).abs()).clamp(0.0, 1.0);
-                canvas.blend_pixel(x, y, rgb, a * v * opacity);
+            // Bottom-up BGRA. Use the original texture, replacing only the moving eyes.
+            let (mut rgb, alpha) = pointer_pixel(u, v);
+            let (cx, radius) = if u < 15.6 { (11.8, 3.8) } else { (19.1, 3.4) };
+            let dx = (u - cx) / radius;
+            let dy = (v - 13.15) / (radius * 1.14);
+            if dx * dx + dy * dy < 1.08 {
+                let open_y = dy / blink.max(0.08);
+                let px = dx - 0.43 * gaze.0;
+                let py = open_y - 0.41 * gaze.1;
+                rgb = if dx * dx + open_y * open_y > 1.0 {
+                    0x201397
+                } else if (px - 0.16).hypot(py + 0.26) < 0.165 {
+                    0xffffff
+                } else if px * px + py * py < 0.36 {
+                    0x211b25
+                } else if dy > 0.62 {
+                    0xdbcac6
+                } else {
+                    0xfff6ec
+                };
             }
-        }
-    }
-    let (gx, gy) = gaze;
-    let (sin, cos) = (face.tilt * gx * gy).to_radians().sin_cos();
-    for dir in [-1.0, 1.0] {
-        let x = dir * face.gap * 1.28;
-        let z = (1.0 - x * x).sqrt();
-        let yaw_cos = (1.0 - gx * gx).sqrt();
-        let turned_z = z * yaw_cos - x * gx;
-        let near = turned_z * (1.0 - gy * gy).sqrt();
-        let k = 0.45 + 0.55 * near;
-        let ex = cx + 50.0 * sx * (x * yaw_cos + z * gx);
-        let ey = cy + sy * (face.eye_y - 50.0 + 50.0 * turned_z * gy);
-        let w = sx * face.eye_width * 0.8 * k * (0.7 + 0.3 * near);
-        let h = (sy * face.eye_height * 0.8 * k * blink).max(0.5);
-        let radius = w.min(h);
-        let reach = (w + h + 1.0).ceil() as i32;
-        for py in ey as i32 - reach..=ey as i32 + reach {
-            for px in ex as i32 - reach..=ex as i32 + reach {
-                let (dx, dy) = (px as f32 + 0.5 - ex, py as f32 + 0.5 - ey);
-                let u = ((cos * dx + sin * dy).abs() - w + radius).max(0.0);
-                let v = ((cos * dy - sin * dx).abs() - h + radius).max(0.0);
-                canvas.blend_pixel(
-                    px,
-                    py,
-                    0xffffff,
-                    (radius + 0.5 - u.hypot(v)).clamp(0.0, 1.0),
-                );
-            }
+            canvas.blend_pixel(x, y, rgb, alpha);
         }
     }
 }
+
 struct OverlayRunner {
     hinst: HINSTANCE,
     primary_hwnd: HWND,
@@ -1308,6 +1309,7 @@ struct OverlayRunner {
     slots: Vec<MonitorSurfaceSlot>,
     text_cache: TextCache,
     timer_running: bool,
+    pointing: bool,
     glance: Option<(Instant, f32, f32)>,
     gaze: (f32, f32),
 }
@@ -1332,6 +1334,7 @@ impl OverlayRunner {
             slots: vec![primary_slot],
             text_cache: TextCache::new(),
             timer_running: false,
+            pointing: false,
             glance: None,
             gaze: (0.0, 0.0),
         }
@@ -1413,6 +1416,7 @@ impl OverlayRunner {
     }
 
     unsafe fn clear(&mut self) {
+        self.pointing = false;
         self.spec = None;
         self.annotations.clear();
         self.gaze = (0.0, 0.0);
@@ -1468,6 +1472,7 @@ impl OverlayRunner {
     }
 
     unsafe fn tick_and_render(&mut self) {
+        self.pointing = false;
         if self.primary_hwnd.0.is_null() {
             return;
         }
@@ -1640,32 +1645,21 @@ impl OverlayRunner {
 
             if let Some((x, y)) = on_monitor {
                 let scale = (mon.dpi_x as f32 / 96.0).clamp(1.0, 4.0);
-                let offset = |v: i32, limit: i32| {
-                    if (v as f32 + 42.0 * scale) < limit as f32 {
-                        21.0 * scale
-                    } else {
-                        -21.0 * scale
-                    }
-                };
-                let (px, py) = (x - mon.x, y - mon.y);
-                let center = (
-                    px as f32 + offset(px, mon.width),
-                    py as f32 + offset(py, mon.height),
-                );
+                let target = companion_tip(x - mon.x, y - mon.y, mon.width, mon.height, scale);
                 let (dx, dy) = self
                     .glance
                     .filter(|(at, _, _)| now.saturating_duration_since(*at).as_millis() < 500)
                     .map(|(_, dx, dy)| (dx, dy))
-                    .unwrap_or((px as f32 - center.0, py as f32 - center.1));
+                    .unwrap_or((-60.0 * scale, -24.0 * scale));
                 let distance = dx.hypot(dy).max(1.0);
                 let reach = 0.63 * (distance / (42.0 * scale)).tanh();
                 self.gaze.0 += (reach * dx / distance - self.gaze.0) * 0.27;
                 self.gaze.1 += (reach * dy / distance - self.gaze.1) * 0.27;
-                draw_companion(&mut canvas, center, 30.0 * scale, self.gaze, blink, press);
+                draw_pointer(&mut canvas, target, scale, self.gaze, blink, press);
             }
             drop(canvas);
-            surface.present(slot.hwnd, mon.x, mon.y);
-            slot.visible = true;
+            slot.visible = surface.present(slot.hwnd, mon.x, mon.y);
+            self.pointing |= slot.visible && on_monitor.is_some();
         }
     }
 }
@@ -1805,20 +1799,43 @@ mod tests {
     }
 
     #[test]
-    fn cursor_has_white_eyes_and_a_purple_body_with_no_trail() {
-        let mut px = vec![0u8; 100 * 100 * 4];
-        let mut dirty = Vec::new();
-        let mut c = Canvas {
-            w: 100,
-            h: 100,
-            px: &mut px,
-            dirty: &mut dirty,
-        };
-        draw_companion(&mut c, (50.0, 50.0), 30.0, (0.0, 0.0), 1.0, 0.0);
-        let pixel = |x: usize, y: usize| &px[(y * 100 + x) * 4..(y * 100 + x + 1) * 4];
-        assert_eq!(pixel(50, 50), &[0xdb, 0x53, 0x77, 255]);
-        assert_eq!(pixel(46, 50), &[255; 4]);
-        assert_eq!(pixel(53, 50), &[255; 4]);
-        assert!(dirty.iter().all(|d| d.x0 >= 30 && d.x1 <= 70));
+    fn companion_keeps_clear_of_windows_cursor_and_screen_edges() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (x, y) in [(0, 0), (799, 599), (400, 300)] {
+                let (tx, ty) = companion_tip(x, y, 800, 600, scale);
+                assert!(tx >= scale.ceil() as i32 && tx + (31.0 * scale).ceil() as i32 <= 800);
+                assert!(
+                    ty >= (9.0 * scale).ceil() as i32 && ty + (23.0 * scale).ceil() as i32 <= 600
+                );
+                assert!(tx > x + (18.0 * scale) as i32 || tx + ((31.0 * scale) as i32) < x);
+            }
+        }
+    }
+
+    #[test]
+    fn soft_cursor_preserves_the_tip_through_scaling_and_press() {
+        assert_eq!((TIP_X, TIP_Y), (1.0, 9.0));
+        for (x, y) in [(12, 40), (0, 0), (99, 99)] {
+            for zoom in [1.0, 1.25, 2.0] {
+                for press in [0.0, 1.0] {
+                    let mut px = vec![0u8; 100 * 100 * 4];
+                    let mut dirty = Vec::new();
+                    let mut canvas = Canvas {
+                        w: 100,
+                        h: 100,
+                        px: &mut px,
+                        dirty: &mut dirty,
+                    };
+                    draw_pointer(&mut canvas, (x, y), zoom, (0.0, 0.0), 1.0, press);
+                    let tip = ((y * 100 + x) * 4) as usize;
+                    assert!(px[tip] > px[tip + 2] && px[tip + 3] > 240);
+                    assert_eq!(dirty.len(), 1);
+                    assert!(dirty[0].x0 >= 0 && dirty[0].x1 < 100);
+                    if (x, y) == (12, 40) {
+                        assert!(px.chunks_exact(4).any(|p| p[2] == 255 && p[1] > 235));
+                    }
+                }
+            }
+        }
     }
 }

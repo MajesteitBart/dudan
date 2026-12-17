@@ -38,6 +38,7 @@ object WindowChrome {
     private interface User32Ex : StdCallLibrary {
         fun SetWindowLongPtrW(hwnd: HWND, index: Int, newLong: Pointer): Pointer?
         fun CallWindowProcW(prevWndFunc: Pointer, hwnd: HWND, msg: Int, wParam: WPARAM, lParam: LPARAM): LRESULT
+        fun SystemParametersInfoW(action: Int, param: Int, result: IntByReference, flags: Int): Boolean
         fun IsZoomed(hwnd: HWND): Boolean
         fun IsIconic(hwnd: HWND): Boolean
         fun ScreenToClient(hwnd: HWND, pt: POINT): Boolean
@@ -66,6 +67,12 @@ object WindowChrome {
     private val dwm: Dwm? by lazy { runCatching { Native.load("dwmapi", Dwm::class.java) }.getOrNull() }
     private val user32Ex: User32Ex? by lazy {
         runCatching { Native.load("user32", User32Ex::class.java, W32APIOptions.DEFAULT_OPTIONS) }.getOrNull()
+    }
+
+    fun reduceMotion(): Boolean {
+        val enabled = IntByReference()
+        return user32Ex?.SystemParametersInfoW(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, enabled, 0) == true &&
+            enabled.value == 0
     }
 
     private val installed = ConcurrentHashMap<Long, Installed>()

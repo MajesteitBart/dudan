@@ -25,6 +25,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.withContext
@@ -307,6 +309,7 @@ class HelperCaptureBlockedException : IllegalStateException("Screen capture bloc
 
 interface LiveHelper {
     val events: SharedFlow<HelperEvent>
+    val pointerVisible: StateFlow<Boolean> get() = MutableStateFlow(false)
     val isRunning: Boolean
     val capabilities: Set<String> get() = emptySet()
     val supportsLease: Boolean get() = "authorize_turn" in capabilities
@@ -587,6 +590,7 @@ class NativeHelperClient(
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
     override val events: SharedFlow<HelperEvent> = _events.asSharedFlow()
+    override val pointerVisible = MutableStateFlow(false)
 
     @Volatile private var process: Process? = null
     @Volatile private var writer: BufferedWriter? = null
@@ -617,6 +621,7 @@ class NativeHelperClient(
                 return@withContext false
             }
             session = null
+            pointerVisible.value = false
             activeToken = null
             _capabilities = emptySet()
             process = proc
@@ -633,7 +638,11 @@ class NativeHelperClient(
                     val obj = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull() ?: continue
                     if (process !== proc) break
                     val eventName = obj["event"]?.jsonPrimitive?.contentOrNull
-                    if (eventName != null) {
+                    if (eventName == "pointer_visible") {
+                        synchronized(writeLock) {
+                            if (process === proc) pointerVisible.value = obj["visible"]?.jsonPrimitive?.booleanOrNull == true
+                        }
+                    } else if (eventName != null) {
                         handleEvent(eventName, obj, ready)
                     } else {
                         val id = obj["id"]?.jsonPrimitive?.longOrNull
@@ -648,6 +657,7 @@ class NativeHelperClient(
                 synchronized(writeLock) {
                     if (process === proc) {
                         session = null
+                        pointerVisible.value = false
                         activeToken = null
                         _capabilities = emptySet()
                         failAllPending("Helper process exited ($code)")
@@ -1382,6 +1392,7 @@ class NativeHelperClient(
             val previous = process
             process = null
             session = null
+            pointerVisible.value = false
             activeToken = null
             _capabilities = emptySet()
             runCatching {

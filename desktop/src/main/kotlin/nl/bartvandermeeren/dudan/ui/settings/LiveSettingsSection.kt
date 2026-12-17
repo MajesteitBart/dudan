@@ -125,7 +125,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
         }
     }
 
-    // Card 1: Dudan Live (unified switch + inline screen access + Start/Stop + status + try command)
+    // Card 1: Dudan Live (unified switch + inline screen access + session controls + status + try command)
     Section {
         Text(
             stringResource(Res.string.desktop_live_intro),
@@ -159,7 +159,6 @@ fun LiveSettingsSection(vm: MainViewModel) {
             onShareImmediatelyChange = { allow ->
                 vm.update { setLivePrefs { it.copy(shareScreenOnStart = allow) } }
             },
-            onStart = { allowApi, share -> vm.live.startConversation(allowApi, share) },
             onStop = vm.live::stopConversation,
             onTogglePause = vm.live::toggleAlwaysOnPaused,
             onShareScreen = vm.live.conversation::share,

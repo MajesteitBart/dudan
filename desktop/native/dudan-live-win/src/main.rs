@@ -301,7 +301,7 @@ fn main() {
     let capture = CaptureService::new();
     let uia = Arc::new(UiaService::new());
     let hooks = HookHandle::start(Arc::clone(&guard), hook_emit, "rctrl");
-    let overlay = OverlayHandle::start(Arc::clone(&guard));
+    let overlay = OverlayHandle::start(Arc::clone(&guard), stdout.hook_emitter());
     let mut theme = OverlayTheme::default();
 
     // Slow PrintWindow, UI Automation and OCR calls must never delay a cancel

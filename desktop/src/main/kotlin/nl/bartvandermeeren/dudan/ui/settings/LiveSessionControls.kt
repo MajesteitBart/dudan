@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -35,11 +34,7 @@ import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import org.jetbrains.compose.resources.stringResource
 
-/**
- * Unified Dudan Live session controls: inline screen-control toggle, live status indicator right
- * next to the single Start/Stop Live CTA, optional Pause/Resume mic while active, and live
- * telemetry / cost summary.
- */
+/** Settings configure the session. Start Live is in the chat workspace. */
 @Composable
 internal fun LiveSessionControls(
     session: ConversationState,
@@ -48,7 +43,6 @@ internal fun LiveSessionControls(
     keyChanged: Boolean,
     shareImmediately: Boolean,
     onShareImmediatelyChange: (Boolean) -> Unit,
-    onStart: (allowApiPlanning: Boolean, shareImmediately: Boolean) -> Unit,
     onStop: () -> Unit,
     onTogglePause: () -> Unit,
     onShareScreen: () -> Unit,
@@ -111,7 +105,6 @@ internal fun LiveSessionControls(
             }
         }
 
-        // State and control together in one row (single primary CTA).
         Row(
             Modifier.fillMaxWidth().padding(vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -151,13 +144,6 @@ internal fun LiveSessionControls(
                     stringResource(Res.string.desktop_live_stop_live),
                     onClick = onStop,
                     icon = Icons.Outlined.Stop,
-                )
-            } else {
-                CtaButton(
-                    stringResource(Res.string.desktop_live_start),
-                    enabled = readinessHint == null,
-                    icon = Icons.Outlined.Mic,
-                    onClick = { onStart(true, shareImmediately) },
                 )
             }
         }
