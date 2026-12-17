@@ -396,6 +396,9 @@ interface LiveHelper {
     suspend fun move(x: Int, y: Int, speed: CursorSpeed, gen: Long? = null)
     suspend fun click(x: Int, y: Int, button: String = "left", count: Int = 1, speed: CursorSpeed, gen: Long? = null)
     suspend fun drag(x1: Int, y1: Int, x2: Int, y2: Int, button: String = "left", speed: CursorSpeed, gen: Long? = null)
+    suspend fun stroke(points: List<Pair<Int, Int>>, speed: CursorSpeed, gen: Long? = null) {
+        throw UnsupportedOperationException("Helper does not support strokes")
+    }
     suspend fun scroll(dx: Int, dy: Int, x: Int? = null, y: Int? = null, gen: Long? = null)
     suspend fun typeText(text: String, gen: Long? = null)
     suspend fun press(chord: String, gen: Long? = null)
@@ -568,6 +571,14 @@ class NativeHelperClient(
     @Volatile private var session: Any? = null
     private val lifecycle = AtomicLong()
     @Volatile private var activeToken: ActiveInputToken? = null
+
+    // Match the native input worker. Teardown from an interrupted command can finish
+    // after its replacement has already claimed a fresh frame or turn lease.
+    private fun releaseTokenThrough(gen: Long?, owner: Any? = session) = synchronized(writeLock) {
+        val token = activeToken ?: return@synchronized
+        if (token.owner === owner && (gen == null || token.gen <= gen)) activeToken = null
+    }
+
     @Volatile private var _capabilities: Set<String> = emptySet()
 
     private val _events = MutableSharedFlow<HelperEvent>(
@@ -750,11 +761,7 @@ class NativeHelperClient(
         }
         val ok = resp["ok"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
         if (!ok) {
-            if (isGuardedInput) {
-                synchronized(writeLock) {
-                    if (activeToken?.owner === owner) activeToken = null
-                }
-            }
+            if (isGuardedInput) releaseTokenThrough(payload["gen"]?.jsonPrimitive?.longOrNull, owner)
             val err = resp["error"]?.jsonPrimitive?.contentOrNull ?: "Unknown helper error"
             if (err == "capture_blocked") throw HelperCaptureBlockedException()
             error(err)
@@ -774,7 +781,7 @@ class NativeHelperClient(
 
     override suspend fun setActing(acting: Boolean, gen: Long?) {
         if (!acting) {
-            synchronized(writeLock) { activeToken = null }
+            releaseTokenThrough(gen)
             if (!isRunning) return
         }
         call(buildJsonObject {
@@ -785,7 +792,7 @@ class NativeHelperClient(
     }
 
     override suspend fun cancel(gen: Long?) {
-        synchronized(writeLock) { activeToken = null }
+        releaseTokenThrough(gen)
         if (!isRunning) return
         runCatching {
             call(
@@ -837,6 +844,7 @@ class NativeHelperClient(
         check(tokenId > 0L) { "Invalid turn lease" }
         synchronized(writeLock) {
             check(owner === session) { "Helper session changed" }
+            check((activeToken?.gen ?: gen) <= gen) { "Stale turn lease" }
             activeToken = ActiveInputToken(
                 owner = owner,
                 gen = gen,
@@ -888,7 +896,6 @@ class NativeHelperClient(
         return try {
             withContext(permit) { block() }
         } catch (failure: Throwable) {
-            synchronized(writeLock) { if (activeToken?.owner === owner) activeToken = null }
             withContext(NonCancellable) { if (owner === session) cancel(gen) }
             throw failure
         }
@@ -913,7 +920,6 @@ class NativeHelperClient(
         return try {
             withContext(permit) { block() }
         } catch (failure: Throwable) {
-            synchronized(writeLock) { if (activeToken?.owner === owner) activeToken = null }
             withContext(NonCancellable) { if (owner === session) cancel(gen) }
             throw failure
         }
@@ -940,7 +946,6 @@ class NativeHelperClient(
         return try {
             withContext(permit) { block() }
         } catch (failure: Throwable) {
-            synchronized(writeLock) { if (activeToken?.owner === owner) activeToken = null }
             withContext(NonCancellable) { if (owner === session) cancel(gen) }
             throw failure
         }
@@ -1009,6 +1014,7 @@ class NativeHelperClient(
         synchronized(writeLock) {
             check(owner === session) { "Helper session changed" }
             if (gen != null) {
+                check((activeToken?.gen ?: gen) <= gen) { "Stale planning frame" }
                 val effectiveSteps = if (supportsLease && leaseSteps != null) leaseSteps.coerceIn(1, 64) else 1
                 activeToken = ActiveInputToken(
                     owner = owner,
@@ -1154,6 +1160,17 @@ class NativeHelperClient(
             put("x2", x2)
             put("y2", y2)
             put("button", button)
+            put("speed", speed.id)
+        })
+    }
+
+    override suspend fun stroke(points: List<Pair<Int, Int>>, speed: CursorSpeed, gen: Long?) {
+        check("stroke" in capabilities) { "Helper does not support strokes" }
+        require(points.size in 2..64)
+        call(buildJsonObject {
+            put("cmd", "stroke")
+            if (gen != null) put("gen", gen)
+            put("points", json.encodeToJsonElement(points.map { (x, y) -> listOf(x, y) }))
             put("speed", speed.id)
         })
     }
@@ -1389,7 +1406,7 @@ class NativeHelperClient(
     companion object {
         private const val EXE_NAME = "dudan-live-helper.exe"
         private val GUARDED_INPUT_COMMANDS = setOf(
-            "click", "move", "drag", "scroll", "type_text", "press",
+            "click", "move", "drag", "stroke", "scroll", "type_text", "press",
             "focus_window", "arrange_window", "launch_app",
         )
 

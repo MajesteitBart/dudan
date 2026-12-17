@@ -461,15 +461,18 @@ pub fn control_type_label(id: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
 }
 
 #[allow(non_upper_case_globals)]
-fn is_non_container_leaf(id: UIA_CONTROLTYPE_ID) -> bool {
-    matches!(
-        id,
-        UIA_TextControlTypeId
-            | UIA_ImageControlTypeId
-            | UIA_SeparatorControlTypeId
-            | UIA_ScrollBarControlTypeId
-            | UIA_ThumbControlTypeId
-    )
+fn is_non_container_leaf(id: UIA_CONTROLTYPE_ID, resolved: bool) -> bool {
+    // A resolved push button already represents its text and icon. A COM call
+    // per button can exhaust the scan before reaching a sibling form.
+    (resolved && id == UIA_ButtonControlTypeId)
+        || matches!(
+            id,
+            UIA_TextControlTypeId
+                | UIA_ImageControlTypeId
+                | UIA_SeparatorControlTypeId
+                | UIA_ScrollBarControlTypeId
+                | UIA_ThumbControlTypeId
+        )
 }
 
 pub fn clean_element_name(raw: &str) -> String {
@@ -705,7 +708,9 @@ unsafe fn collect_window_elements(
                 .CachedControlType()
                 .unwrap_or(UIA_CONTROLTYPE_ID(0));
 
-            if let Some((mut dto, _)) = extract_cached_element(&child, hwnd_val, desk) {
+            let element = extract_cached_element(&child, hwnd_val, desk);
+            let leaf = is_non_container_leaf(ct, element.is_some());
+            if let Some((mut dto, _)) = element {
                 let dedup_key = (
                     dto.control_type.clone(),
                     dto.name.clone(),
@@ -720,10 +725,7 @@ unsafe fn collect_window_elements(
                 }
             }
 
-            if depth + 1 < MAX_TREE_DEPTH
-                && !is_non_container_leaf(ct)
-                && queue.len() < 400
-            {
+            if depth + 1 < MAX_TREE_DEPTH && !leaf && queue.len() < 400 {
                 queue.push_back((child, depth + 1));
             }
         }
@@ -813,6 +815,21 @@ unsafe fn run_find_element(
     })
 }
 
+fn matches_enclosing_control(
+    element: &UiElementDto,
+    name: &str,
+    role: &str,
+    x: i32,
+    y: i32,
+) -> bool {
+    let rect = &element.rect;
+    !name.is_empty()
+        && element.control_type.eq_ignore_ascii_case(role)
+        && element.name.eq_ignore_ascii_case(name)
+        && (rect.x..rect.x.saturating_add(rect.width)).contains(&x)
+        && (rect.y..rect.y.saturating_add(rect.height)).contains(&y)
+}
+
 unsafe fn run_validate_element(
     auto: &IUIAutomation,
     hwnd: HWND,
@@ -872,6 +889,44 @@ unsafe fn run_validate_element(
         let ct = elem
             .CachedControlType()
             .unwrap_or(UIA_CONTROLTYPE_ID(0));
+        // A button's center often hits its text or icon. Resolve only the first
+        // interactive ancestor, within the original time budget and hit bounds.
+        if enabled && !offscreen && (ct == UIA_TextControlTypeId || ct == UIA_ImageControlTypeId) {
+            if let (Some(expected), Some(role), Ok(walker)) = (name, control_type, auto.ControlViewWalker()) {
+                let mut child = elem.clone();
+                for _ in 0..4 {
+                    if started.elapsed() >= budget {
+                        break;
+                    }
+                    let Ok(parent) = walker.GetParentElementBuildCache(&child, &req) else {
+                        break;
+                    };
+                    if let Ok(native) = parent.CachedNativeWindowHandle() {
+                        if !native.0.is_null() && GetAncestor(native, GA_ROOT) != hwnd {
+                            break;
+                        }
+                    }
+                    if parent.CachedControlType().ok().and_then(control_type_label).is_some() {
+                        if let Some((mut control, _)) = extract_cached_element(&parent, hwnd_val, desk) {
+                            if matches_enclosing_control(&control, expected.trim(), role.trim(), x, y) {
+                                let ms = started.elapsed().as_millis() as u64;
+                                control.id = 1;
+                                return Ok(ValidateUiElementResult {
+                                    valid: true,
+                                    hwnd: hwnd_val,
+                                    element: Some(control),
+                                    reason: None,
+                                    uia_ms: ms,
+                                    capture_ms: ms,
+                                });
+                            }
+                        }
+                        break;
+                    }
+                    child = parent;
+                }
+            }
+        }
         let ct_label = control_type_label(ct).unwrap_or("unknown").to_string();
         let clean_name = clean_element_name(
             &elem
@@ -1009,6 +1064,14 @@ mod tests {
     }
 
     #[test]
+    fn scan_skips_resolved_button_contents_but_keeps_nested_controls() {
+        assert!(is_non_container_leaf(UIA_ButtonControlTypeId, true));
+        assert!(!is_non_container_leaf(UIA_ButtonControlTypeId, false));
+        assert!(!is_non_container_leaf(UIA_SplitButtonControlTypeId, true));
+        assert!(!is_non_container_leaf(UIA_TreeItemControlTypeId, true));
+    }
+
+    #[test]
     fn cleans_and_truncates_element_names_safely_on_unicode() {
         assert_eq!(clean_element_name("  Save\n\tDraft  "), "Save Draft");
         let long = "é".repeat(150);
@@ -1048,6 +1111,24 @@ mod tests {
         let tabs_only = rank_ui_matches(list, "pull", Some("tab"), 10);
         assert_eq!(tabs_only.len(), 1);
         assert_eq!(tabs_only[0].id, 4);
+    }
+
+    #[test]
+    fn nested_label_must_match_parent_role_name_and_bounds() {
+        let parent = UiElementDto {
+            id: 1,
+            name: "Open report".into(),
+            control_type: "button".into(),
+            rect: RectDto { x: -40, y: 10, width: 80, height: 24 },
+            center_x: 0,
+            center_y: 22,
+            focused: false,
+            hwnd: 4,
+        };
+        assert!(matches_enclosing_control(&parent, "Open report", "button", -10, 22));
+        assert!(!matches_enclosing_control(&parent, "Open", "button", -10, 22));
+        assert!(!matches_enclosing_control(&parent, "Open report", "link", -10, 22));
+        assert!(!matches_enclosing_control(&parent, "Open report", "button", 40, 22));
     }
 
     #[test]

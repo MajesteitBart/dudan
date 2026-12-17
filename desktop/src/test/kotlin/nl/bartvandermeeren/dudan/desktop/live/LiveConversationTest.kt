@@ -194,7 +194,10 @@ class LiveConversationTest {
             execute = { goal, _ -> working = true; desktopGoals.add(goal) },
             focus = { _, _ -> },
             answer = { _, _ -> "" },
-            executeLocal = { action, clause -> localExecuted.add(action to clause) },
+            executeLocal = { action, clause ->
+                localExecuted.add(action to clause)
+                LocalActionOutcome.Ready
+            },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
@@ -311,7 +314,10 @@ class LiveConversationTest {
             focus = { _, _ -> },
             answer = { _, _ -> "" },
             handoff = fakeHandoff,
-            executeLocal = { _, clause -> localExecuted.add(clause) },
+            executeLocal = { _, clause ->
+                localExecuted.add(clause)
+                LocalActionOutcome.Ready
+            },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
@@ -459,6 +465,7 @@ class LiveConversationTest {
         val scope2 = CoroutineScope(coroutineContext + SupervisorJob())
         val helper2 = FakeLiveHelper().apply { start() }
         val desktopGoals = mutableListOf<String>()
+        var attempts = 0
         val conversation = LiveConversation(
             scope = scope2,
             helper = helper2,
@@ -479,7 +486,10 @@ class LiveConversationTest {
             execute = { goal, _ -> desktopGoals.add(goal) },
             focus = { _, _ -> },
             answer = { _, _ -> "" },
-            executeLocal = { _, _ -> throw IllegalStateException("transient early failure") },
+            executeLocal = { _, _ ->
+                attempts++
+                throw IllegalStateException("transient early failure")
+            },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
@@ -494,6 +504,9 @@ class LiveConversationTest {
                 earlyActionableClause = "Open GitHub",
             )
             yield()
+            conversation.speech("Open GitHub and check PRs.", false, "recover1", revision = 2, earlyActionableClause = "Open GitHub")
+            yield()
+            assertEquals(1, attempts)
             conversation.speech(raw = "Open GitHub and check PRs", final = true, id = "recover1")
             yield()
             assertEquals(listOf("Open GitHub and check PRs"), desktopGoals)
@@ -532,7 +545,10 @@ class LiveConversationTest {
             execute = { goal, _ -> desktopGoals.add(goal) },
             focus = { _, _ -> },
             answer = { _, _ -> "" },
-            executeLocal = { action, clause -> localExecuted.add(action to clause) },
+            executeLocal = { action, clause ->
+                localExecuted.add(action to clause)
+                LocalActionOutcome.Ready
+            },
             nowMs = { clockMs },
         )
         try {
@@ -815,7 +831,10 @@ class LiveConversationTest {
             focus = { _, _ -> },
             answer = { _, _ -> "" },
             handoff = fakeHandoff,
-            executeLocal = { action, clause -> localExecuted.add(action to clause) },
+            executeLocal = { action, clause ->
+                localExecuted.add(action to clause)
+                LocalActionOutcome.Ready
+            },
             nowMs = { clockMs },
         )
         try {
@@ -861,7 +880,8 @@ class LiveConversationTest {
             clockMs += 5_000L
             conversation.speech("Open Kladblok", final = true, id = "vc4")
             yield()
-            assertEquals("Open Kladblok", decisionCalls.last())
+            assertEquals("Open Kladblok", desktopGoals.last())
+            assertEquals(1, decisionCalls.size)
             assertEquals(1, submittedRequests.size)
         } finally {
             conversation.stop()
@@ -919,7 +939,10 @@ class LiveConversationTest {
             execute = { goal, _ -> working = true; desktopGoals.add(goal) },
             focus = { _, _ -> },
             answer = { _, _ -> "" },
-            executeLocal = { action, clause -> localExecuted.add(action to clause) },
+            executeLocal = { action, clause ->
+                localExecuted.add(action to clause)
+                LocalActionOutcome.Ready
+            },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
@@ -1122,7 +1145,10 @@ class LiveConversationTest {
             focus = { _, _ -> },
             answer = { _, _ -> "" },
             handoff = fakeHandoff,
-            executeLocal = { action, clause -> localExecuted.add(action to clause) },
+            executeLocal = { action, clause ->
+                localExecuted.add(action to clause)
+                LocalActionOutcome.Ready
+            },
             nowMs = { clockMs },
         )
         try {
@@ -1202,7 +1228,8 @@ class LiveConversationTest {
             clockMs += 400L
             conversation.speech("Open Kladblok", final = true, id = "idle2")
             yield()
-            assertEquals("Open Kladblok", decisionCalls.last())
+            assertEquals("Open Kladblok", desktopGoals.last())
+            assertEquals(2, decisionCalls.size)
             assertEquals(2, submittedRequests.size)
 
             // 4. Long rule body started 1s after rule lead and finishing 6s later (7s total <= 15s) stitches cleanly!

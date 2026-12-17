@@ -16,10 +16,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    SHGetFolderPathW, ShellExecuteW, CSIDL_COMMON_PROGRAMS, CSIDL_PROGRAMS, SHGFP_TYPE_CURRENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
@@ -552,6 +554,19 @@ pub fn drag(
     speed: CursorSpeed,
     guard: &Action<'_>,
 ) -> Result<(), String> {
+    with_drag(x1, y1, button, speed, guard, |drag_speed| {
+        move_cursor(x2, y2, drag_speed, guard)
+    })
+}
+
+fn with_drag(
+    x1: i32,
+    y1: i32,
+    button: Option<&str>,
+    speed: CursorSpeed,
+    guard: &Action<'_>,
+    motion: impl FnOnce(CursorSpeed) -> Result<(), String> + Send,
+) -> Result<(), String> {
     validate_button(button)?;
     mouse_down(x1, y1, button, speed, guard)?;
     let drag_speed = if speed == CursorSpeed::Instant {
@@ -562,7 +577,7 @@ pub fn drag(
     with_release(
         || {
             thread::sleep(Duration::from_millis(15));
-            move_cursor(x2, y2, drag_speed, guard)
+            motion(drag_speed)
         },
         || !guard.ticket.fresh() || guard.check_action_allowed(Some(guard.ticket.gen)).is_err(),
         || {
@@ -570,6 +585,56 @@ pub fn drag(
             deliver(&[mouse_input(0, 0, 0, up)], raw_send)
         },
     )
+}
+
+// Validate the full path before pressing the button. Preserve each bend even if Windows
+// would normally combine consecutive mouse moves into a single WM_MOUSEMOVE.
+fn stroke_moves(
+    points: &[(i32, i32)],
+    (vx, vy, vw, vh): (i32, i32, i32, i32),
+) -> Result<Vec<INPUT>, String> {
+    if !(2..=64).contains(&points.len()) {
+        return Err("invalid stroke length".into());
+    }
+    if points.iter().any(|&(x, y)| {
+        !(0..vw).contains(&x.saturating_sub(vx)) || !(0..vh).contains(&y.saturating_sub(vy))
+    }) {
+        return Err("stroke outside desktop".into());
+    }
+    let flags = MOUSEEVENTF_MOVE
+        | MOUSEEVENTF_ABSOLUTE
+        | MOUSEEVENTF_VIRTUALDESK
+        | MOUSEEVENTF_MOVE_NOCOALESCE;
+    Ok(points[1..]
+        .iter()
+        .map(|&(x, y)| {
+            let (ax, ay) = to_abs_virtual_in_bounds(x, y, vx, vy, vw, vh);
+            mouse_input(ax, ay, 0, flags)
+        })
+        .collect())
+}
+
+pub fn stroke(points: &[(i32, i32)], speed: CursorSpeed, guard: &Action<'_>) -> Result<(), String> {
+    let moves = stroke_moves(points, virtual_desktop_bounds())?;
+    let (x, y) = points[0];
+    with_drag(x, y, None, speed, guard, |drag_speed| {
+        let delay_ms = match drag_speed {
+            CursorSpeed::Slow => 6,
+            CursorSpeed::Normal => 4,
+            CursorSpeed::Fast | CursorSpeed::Instant => 2,
+        };
+        for (i, event) in moves.iter().enumerate() {
+            if i > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            guard.commit(|| {
+                let hwnd = unsafe { GetForegroundWindow() }.0 as usize as u64;
+                guard.ticket.validate_foreground(hwnd)?;
+                deliver(std::slice::from_ref(event), raw_send)
+            })?;
+        }
+        Ok(())
+    })
 }
 
 pub fn scroll(
@@ -1562,6 +1627,36 @@ fn resolve_obsidian() -> String {
     find_first_existing(&candidates).unwrap_or_else(|| "obsidian://".to_string())
 }
 
+fn resolve_tldraw(is_file: impl Fn(&Path) -> bool) -> Result<String, String> {
+    for folder in [CSIDL_PROGRAMS, CSIDL_COMMON_PROGRAMS] {
+        let mut path = [0u16; 260];
+        let result = unsafe {
+            SHGetFolderPathW(
+                None,
+                folder as i32,
+                None,
+                SHGFP_TYPE_CURRENT.0 as u32,
+                &mut path,
+            )
+        };
+        if result.is_err() {
+            continue;
+        }
+        let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+        let programs = String::from_utf16_lossy(&path[..len]);
+        if !Path::new(&programs).is_absolute() {
+            continue;
+        }
+        for name in ["tldraw office.lnk", "tldraw offline.lnk"] {
+            let shortcut = Path::new(&programs).join(name);
+            if is_file(&shortcut) {
+                return Ok(shortcut.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Err("tldraw Start Menu shortcut not found".into())
+}
+
 /// Validates and maps a `launch_app` target to a safe `ShellExecuteW` target.
 /// Allows ONLY `https://` / `http://` URLs, `ms-settings:` URIs, and explicitly allowlisted
 /// safe desktop app aliases. Rejects shell metacharacters, script extensions, arbitrary paths,
@@ -1657,6 +1752,7 @@ pub fn validate_launch_target(raw: &str) -> Result<ValidatedLaunch, String> {
         "wt" | "terminal" | "windows terminal" => Some("wt.exe".into()),
         "code" | "vscode" | "vs code" => Some(resolve_vscode()),
         "obsidian" => Some(resolve_obsidian()),
+        "tldraw" | "tldraw office" | "tldraw offline" => Some(resolve_tldraw(Path::is_file)?),
         "settings" | "instellingen" => Some("ms-settings:".into()),
         "spotify" => Some("spotify:".into()),
         "slack" => Some("slack:".into()),
@@ -1860,6 +1956,24 @@ mod tests {
     }
 
     #[test]
+    fn tldraw_only_resolves_known_start_menu_shortcuts() {
+        assert!(resolve_tldraw(|_| false).is_err());
+        for name in ["tldraw office.lnk", "tldraw offline.lnk"] {
+            let target = resolve_tldraw(|path| path.ends_with(name)).unwrap();
+            assert!(Path::new(&target).is_absolute());
+            assert!(Path::new(&target).ends_with(name));
+            assert!(validate_launch_target(&target).is_err());
+            assert!(validate_launch_target(name).is_err());
+        }
+        for alias in ["tldraw", "tldraw office", "tldraw offline"] {
+            assert_eq!(
+                validate_launch_target(alias).map(|launch| launch.shell_target),
+                resolve_tldraw(Path::is_file)
+            );
+        }
+    }
+
+    #[test]
     fn launch_app_safety_validation_allows_safe_targets_and_rejects_injection() {
         for safe in [
             "https://github.com/MajesteitBart/dudan/pulls?state=open&sort=updated",
@@ -2034,6 +2148,34 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(releases, vec![0x0d, 0x10]);
+    }
+
+    #[test]
+    fn stroke_keeps_bends_and_validates_every_point_before_pressing() {
+        let bounds = (-100, 0, 200, 100);
+        let path = [(-50, 20), (10, 30), (40, 50), (-50, 20)];
+        let moves = stroke_moves(&path, bounds).unwrap();
+        assert_eq!(moves.len(), path.len() - 1);
+        for (event, &(x, y)) in moves.iter().zip(&path[1..]) {
+            let mouse = unsafe { event.Anonymous.mi };
+            assert_eq!(
+                (mouse.dx, mouse.dy),
+                to_abs_virtual_in_bounds(x, y, -100, 0, 200, 100)
+            );
+            assert_eq!(
+                mouse.dwFlags,
+                MOUSEEVENTF_MOVE
+                    | MOUSEEVENTF_ABSOLUTE
+                    | MOUSEEVENTF_VIRTUALDESK
+                    | MOUSEEVENTF_MOVE_NOCOALESCE
+            );
+        }
+        assert!(stroke_moves(&path[..1], bounds).is_err());
+        assert!(stroke_moves(&path[..2], bounds).is_ok());
+        assert!(stroke_moves(&[(0, 0); 64], bounds).is_ok());
+        assert!(stroke_moves(&[(0, 0); 65], bounds).is_err());
+        assert!(stroke_moves(&[(0, 0), (100, 0), (0, 0)], bounds).is_err());
+        assert!(stroke_moves(&[(i32::MAX, 0), (0, 0)], bounds).is_err());
     }
 
     #[test]

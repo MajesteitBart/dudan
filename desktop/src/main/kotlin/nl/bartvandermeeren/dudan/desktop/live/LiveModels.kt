@@ -155,6 +155,8 @@ sealed interface LiveCommand {
         val button: String = "left",
     ) : LiveCommand
 
+    data class Stroke(val points: List<Pair<Int, Int>>) : LiveCommand
+
     data class Scroll(
         val dx: Int = 0,
         val dy: Int = 0,

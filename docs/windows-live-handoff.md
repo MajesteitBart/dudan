@@ -1,13 +1,17 @@
 # Clark assignments in Windows Live
 
-Each new assignment starts its own Booper chat. You can keep typing in the current window or switch apps. A follow-up goes to the assignment's chat, even if another chat is open. If two jobs could fit, choose one before sending. You can open either chat from the normal chat list.
+Say “Hey Clark, investigate that deployment failure. Meanwhile, open the second pull request.” Clark gets the investigation in a new Booper chat. Dudan opens the pull request while Clark works. You can pause briefly after “Hey Clark” or switch languages mid-request.
 
-Windows Live sends the assignment text and any specific context approved for that assignment. It leaves out your draft, screenshots, other Live turns and the local desktop task. A handoff gives Clark no control over your PC.
+After switching apps, ask “Clark, hoe staat het met de deployment?” A follow-up goes to the assignment's chat, even if another chat is open. If two jobs could fit, name the job in your question. Say “Typ Clark in de titel” to dictate the name. You can open the chats from the normal chat list.
+
+Live can route a clear first request or a recognizable follow-up directly after transcription. It uses the decision model for less clear requests, including whether a second assignment belongs in a new chat.
+
+Windows Live sends Clark the assignment text. While you share your screen it can include the active window title, application and a short description of recent changes, captured before Dudan switches windows. Live leaves out screenshots, other Live turns and the local desktop task. Clark gets no control over your PC.
 
 ## Delivery
 
-- **Queued** means the request is still on this PC. Follow-ups wait for the preceding reply in the same chat. Other chats can keep working. Closing Windows before admission can lose queued speech.
-- **Accepted** means Booper returned a run ID. The server can finish after you leave. If the reply stream breaks, Dudan checks the run by ID.
+- **Queued** means the request is still on this PC. If you add a detail while Dudan creates the chat, it waits for the first receipt. Dudan sends the follow-up into the running job when Booper supports it. Otherwise it waits for that reply. Other chats can keep working. Closing Windows before admission can lose queued speech.
+- **Accepted** means Booper returned a run ID. **Follow-up sent** means Booper accepted the extra instruction. The server can finish after you leave. If the reply stream breaks, Dudan checks the run by ID.
 - **Uncertain** means Dudan could not confirm whether Booper received the assignment. Check the chat before asking again. Live reads the transcript and blocks further automatic delivery to that thread. It never submits a replacement request.
 
 The Windows process keeps the assignment IDs and short titles for routing. Changing accounts or restarting clears that list. The Booper chats remain on the server.

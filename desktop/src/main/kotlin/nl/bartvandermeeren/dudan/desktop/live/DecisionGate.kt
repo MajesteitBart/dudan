@@ -64,6 +64,8 @@ data class DecisionOutput(
     val ruleUtterance: String? = null,
     val isAside: Boolean = false,
     val confidence: Double? = null,
+    // Set by the conversation after an early launch, never inferred by the classifier.
+    val pendingLaunch: String? = null,
 )
 
 interface DecisionBackend {
@@ -461,15 +463,6 @@ class LunaTargetSelector(http: OkHttpClient) {
                 if (activeWindow.isNotBlank()) append("\nActive window: ").append(activeWindow.trim().take(120))
                 if (recentActions.isNotEmpty()) {
                     append("\nRecent actions: ").append(recentActions.takeLast(4).joinToString("; "))
-                }
-                append("\nLive UI controls:")
-                if (bounded.isEmpty()) {
-                    append("\n(none)")
-                } else {
-                    bounded.forEachIndexed { idx, ctrl ->
-                        append("\n").append(idx + 1).append(" (c").append(idx + 1).append("): ")
-                            .append(ctrl.compactDescription())
-                    }
                 }
             })
             put("questions", buildJsonArray {

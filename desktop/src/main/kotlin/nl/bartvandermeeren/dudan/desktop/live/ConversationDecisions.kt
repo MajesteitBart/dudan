@@ -17,8 +17,8 @@ enum class ConversationIntent(val description: String) {
     Clarify("The speaker is clearly asking Dudan to act but the request is incomplete or the target is unclear. Never for background speech."),
     SendMessage("The speaker explicitly instructs Dudan to send one chat message or email now. Never choose for drafting, typing, quoting, talking about sending, scheduled sends, payments, posting, or any other operation."),
     Start("A new desktop instruction while idle, including explicit local dictation and navigation."),
-    Replace("Stop the ongoing desktop goal and do a different task instead. The meaning of the whole request matters, no special words are required."),
-    Correct("User answers a pending desktop question, refines the goal, or adds a follow-up step (e.g. 'Make the middle one green', 'Wait, make that 134 for Breda', 'Save it in Documents', 'No, the other window', 'Actually, open Excalidraw'). Keeps unfinished compatible work."),
+    Replace("Stop the ongoing desktop goal and do a different task instead ('Actually, open Excalidraw', 'Nee, open toch Kladblok'). No special words are required."),
+    Correct("The speaker answers a desktop question, refines the target or adds a step ('Make the middle one green', 'Wait, make that 134 for Breda', 'No, the other window', 'Niet opslaan'). Keeps unfinished compatible work."),
     Consequential("A desktop task or correction involving sending external messages/emails, deleting/wiping files, publishing, buying/paying, merging, or changing permissions. Saving or editing local files (Save, Save As, Opslaan) is NOT consequential — choose the appropriate desktop intent."),
     Cancel("Clearly abandon or hold the current desktop task (e.g. 'Stop', 'Hold on', 'Wacht', 'Laat maar'), not casual aside or hesitation. Keep listening."),
     End("Explicitly end the listening session itself."),
@@ -53,13 +53,67 @@ data class ConversationContext(
  * "Clark, ...", "Hey Clark, ...", "Actually Clark, ...", "Vraag Clark om...", "Ask Clark to...".
  * Never matches dictation ("Type Clark...", "Typ Clark...", "Write Clark...") or mid-sentence mentions.
  */
+private const val GREETING = """(?:(?:hey|hi|hello|hé|he|hoi|hallo|yo|actually|eigenlijk|oh|o|ok|okay|oké|wait|wacht|and|en|ja|yes|so|dus|nou|please|alsjeblieft)[,.:!?\s]+)*"""
+private const val ASK_PREFIX = """(?:(?:dudan|can you|could you|would you|kun je|kan je|wil je|zou je|even|ook|please)[,:\s]+)*"""
 internal val addressed = Regex(
-    """(?i)^\s*(?:""" +
-        """(?:(?:hey|hi|hello|hé|he|hoi|hallo|yo|actually|eigenlijk|oh|o|ok|okay|oké|wait|wacht|and|en|ja|yes|so|dus|nou|please|alsjeblieft)[,.\s]+)*clark\b""" +
-        """|(?:(?:hey|hi|hé|hoi|hallo|actually|eigenlijk|oh|ok|okay|oké|please|can you|could you|kun je|wil je|even|ook|dudan)[,\s]+)*(?:ask|vraag(?:\s+aan)?)\s+clark\b""" +
-        """|(?:kun je|wil je|can you|could you)\s+clark\s+(?:vragen|ask)\b""" +
-        """)""",
+    """(?i)^\s*$GREETING(?:(clark)\b|$ASK_PREFIX(?:(?:ask|vraag(?:\s+aan)?)\s+clark\b|(?:aan\s+)?clark\s+(?:kunnen\s+)?vragen\b))""",
 )
+
+internal fun isClarkLead(text: String): Boolean =
+    addressed.matchEntire(text.trimEnd(' ', ',', '.', ':', ';', '!', '?')) != null
+
+private val directRequest = Regex(
+    """(?i)^(?:please\s+)?(?:can you|could you|would you|will you|kun je|kan je|kun jij|kan jij|wil je|zou je|""" +
+        """what(?:['’]s)?|when|where|why|how|who|wat|wanneer|waar|waarom|hoe|wie|ben je|hoor je|are you|""" +
+        """check|investigate|review|summarize|explain|reply|confirm|find|look into|take a look|write|tell me|""" +
+        """onderzoek|controleer|bekijk|zoek|kijk|schrijf|vertel|leg|bevestig|antwoord)\s+[\p{L}\d]""",
+)
+private val followUpRequest = Regex(
+    """(?i)^(?:what did you find|any updates?|how is it going|what(?:['’]s| is) the status|wat heb je gevonden|hoe staat het|wat is de status)\b""",
+)
+private val possibleFollowUp = Regex(
+    """(?i)^(?:also|check (?:whether|if|ook|of)|kijk (?:ook|of)|controleer (?:ook|of))\b""",
+)
+private val incompleteOrRevised = Regex(
+    """(?i)\b(?:never mind|forget it|laat maar|actually|eigenlijk|instead|toch niet)\b|\b(?:to|om|and|en|of|the|de|het|een|also|ook|whether|if)[.,!?]*$""",
+)
+
+/** Skip the routing round trip only when both the recipient and the thread are clear. */
+internal fun directClarkDecision(text: String, ctx: ConversationContext): DecisionOutput? {
+    if (ctx.partial) return null
+    val lead = addressed.find(text) ?: return null
+    val split = splitAssignment(text)
+    val brief = split?.first ?: text
+    val body = brief.drop(lead.value.length).trimStart(' ', ',', '.', ':', ';', '!', '?')
+    if (body.isBlank() || isPauseAssignmentCue(body) || isLikelyAside(body) || incompleteOrRevised.containsMatchIn(body)) return null
+    val target = when {
+        ctx.assignments.isEmpty() -> {
+            if (lead.groups[1] != null && !directRequest.containsMatchIn(body)) return null
+            null
+        }
+        followUpRequest.containsMatchIn(body) || possibleFollowUp.containsMatchIn(body) -> {
+            val jobs = ctx.assignments.map { (id, title) -> LiveAssignment(id, title) }
+            // “Check whether…” can start an unrelated job. “Any updates?” refers to existing work.
+            val statusOnly = followUpRequest.matchEntire(body.trimEnd('.', '!', '?')) != null
+            val match = matchAssignment(body, jobs, allowSingleFallback = statusOnly) as? AssignmentMatch.Single ?: return null
+            match.assignment.id
+        }
+        else -> return null
+    }
+    return DecisionOutput(
+        forMe = true,
+        route = LiveRoute.ScreenAction,
+        risk = if (split != null && isConsequentialUtterance(split.second)) ActionRisk.Irreversible else ActionRisk.Safe,
+        intent = when {
+            split != null -> ConversationIntent.Both
+            target != null -> ConversationIntent.FollowUp
+            else -> ConversationIntent.Assign
+        },
+        assignmentId = target,
+        clarkPart = brief,
+        desktopPart = split?.second,
+    )
+}
 
 private val PAUSE_ASSIGNMENT_CUE = Regex(
     """(?i)\b(?:leave\b.*for now|pause|hold off|stop working|drop|cancel|laat\b.*(?:even|maar)|pauzeer|stop met|annuleer|wacht even met)\b""",
@@ -183,7 +237,12 @@ internal class ConversationDecisions(http: OkHttpClient) {
     private val client = http.newBuilder().retryOnConnectionFailure(false).followRedirects(false)
         .callTimeout(5, TimeUnit.SECONDS).build()
 
-    suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput = withContext(Dispatchers.IO) {
+    suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+        directClarkDecision(input.utterance, requireNotNull(input.conversation))?.let { return it }
+        return evaluateRemote(input, prefs)
+    }
+
+    private suspend fun evaluateRemote(input: DecisionInput, prefs: LivePrefs): DecisionOutput = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
         val ctx = requireNotNull(input.conversation)
         val choices = conversationChoices(input.utterance, ctx, input.acting)
@@ -337,13 +396,13 @@ internal class ConversationDecisions(http: OkHttpClient) {
 // 1. Dutch V2 sentence/clause where the desktop verb precedes "ondertussen"/"intussen":
 //    e.g. "Hey Clark, onderzoek die deployment failure. Open ondertussen de tweede pull request."
 private val dutchV2Meanwhile = Regex(
-    """(?i)(?:[,;]\s+(?:en|and)|[,.?!;]|\s+(?:en|and))\s+((?:open|sluit|zet|ga|wissel|scroll|zoom|klik|typ|zoek|bekijk|kijk|toon|vind|markeer|cirkel|minimaliseer|maximaliseer|focus|verplaats)\s+(?:ondertussen|intussen)\b.*)$""",
+    """(?i)[,.?!;]?(?:\s+(?:en|and))?\s+((?:open|sluit|zet|ga|wissel|scroll|zoom|klik|typ|zoek|bekijk|kijk|toon|vind|markeer|cirkel|minimaliseer|maximaliseer|focus|verplaats)\s+(?:ondertussen|intussen)\b.*)$""",
 )
 
 // 2. Explicit temporal / addressee boundary between Clark and local desktop clauses:
 //    e.g. "Hey Clark, investigate that deployment failure. Meanwhile open the second pull request."
 private val explicitBoundary = Regex(
-    """(?i)[,.?!;]?\s+(?:(?:and\s+)?meanwhile|(?:and\s+)?in the meantime|while you(?:'re| are) (?:at it|doing that)|(?:en\s+)?ondertussen|(?:en\s+)?intussen|dudan)\b[,:]?\s+""",
+    """(?i)[,.?!;]?\s+(?:(?:and\s+)?meanwhile|(?:and\s+)?in the meantime|while you(?:'re| are) (?:at it|doing that)|(?:en\s+)?ondertussen|(?:en\s+)?intussen|(?:and\s+|en\s+)?dudan(?=[,:]|\s+(?:open|switch|focus|ga|zoom|scroll|klik|click|typ|type)\b))\b[,:]?\s+""",
 )
 
 // 3. Coordinating conjunction ("and"/"en") followed directly by an unambiguous local desktop action verb:
@@ -360,7 +419,8 @@ internal fun splitAssignment(text: String): Pair<String, String>? {
         if (before.isNotEmpty() && after.isNotEmpty()) return before to after
     }
 
-    val explicitMatches = explicitBoundary.findAll(text).toList()
+    val bodyStart = addressed.find(text)?.value?.length ?: 0
+    val explicitMatches = explicitBoundary.findAll(text, bodyStart).toList()
     if (explicitMatches.size == 1) {
         val split = explicitMatches.single()
         val before = text.take(split.range.first).trim()

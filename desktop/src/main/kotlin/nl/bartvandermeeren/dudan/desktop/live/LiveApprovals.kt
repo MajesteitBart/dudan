@@ -187,7 +187,7 @@ internal fun LiveCommand.requiresLiveApproval(
     is LiveCommand.ClickElement -> forceRisky || risky || CommandDslParser.isRiskyLabel(label)
     is LiveCommand.Press -> forceRisky || risky || CommandDslParser.isRiskyLabel(label) ||
         isDestructiveKeyChord(chord, activeWindow)
-    is LiveCommand.Drag -> forceRisky
+    is LiveCommand.Drag, is LiveCommand.Stroke -> forceRisky
     is LiveCommand.TypeText -> forceRisky
     else -> false
 }
@@ -306,5 +306,6 @@ internal fun LiveCommand.approvalLabel(): String = when (this) {
     is LiveCommand.Press -> liveText("Press $chord", "Druk op $chord")
     is LiveCommand.TypeText -> liveText("Type “$text”", "Typ “$text”")
     is LiveCommand.Drag -> liveText("Drag", "Sleep") + " ($x1, $y1) → ($x2, $y2)"
+    is LiveCommand.Stroke -> liveText("Draw a stroke", "Teken een lijn")
     else -> error("Unsupported approval")
 }

@@ -144,8 +144,8 @@ fun LiveSettingsSection(vm: MainViewModel) {
         Toggle(
             liveText("Demo mode for OBS", "Demomodus voor OBS"),
             liveText(
-                "Show the Live bar, speech and cursor in screen recordings. Applies to all recording apps until Dudan closes.",
-                "Toon de Live-balk, spraaktekst en cursor in schermopnames. Geldt voor alle opname-apps tot je Dudan afsluit.",
+                "Show the Live bar, cursor and annotations in screen recordings. Applies to all recording apps until Dudan closes.",
+                "Toon de Live-balk, cursor en markeringen in schermopnames. Geldt voor alle opname-apps tot je Dudan afsluit.",
             ),
             demoMode,
         ) { vm.live.setDemoMode(it) }

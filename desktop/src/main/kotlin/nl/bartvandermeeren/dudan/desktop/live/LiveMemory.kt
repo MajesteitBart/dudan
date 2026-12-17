@@ -19,6 +19,14 @@ internal class LiveMemory {
         @Volatile var sendingMessage = false
         @Volatile var source: HelperFrame? = null
         @Volatile var notes: String = ""
+        private val inputs = ArrayDeque<String>()
+
+        @Synchronized fun recordInput(step: String) {
+            inputs.addLast(step.take(220))
+            if (inputs.size > 8) inputs.removeFirst()
+        }
+
+        @Synchronized fun progress(): String = inputs.joinToString(" → ")
 
         fun remember(update: String) {
             val next = update.trim()
@@ -283,7 +291,8 @@ internal class LiveMemory {
                 corrections.addLast(text)
                 while (corrections.size > 8) corrections.removeFirst()
                 val changes = corrections.joinToString("\nCorrection: ")
-                if (goal.isEmpty()) changes else "Keep unfinished parts of: $goal\nCorrection: $changes\nAlready done: $operator"
+                val progress = task.progress().ifBlank { operator }
+                if (goal.isEmpty()) changes else "Keep unfinished parts of: $goal\nCorrection: $changes\nAlready done: $progress"
             }
             "cancel" -> ""
             else -> return null

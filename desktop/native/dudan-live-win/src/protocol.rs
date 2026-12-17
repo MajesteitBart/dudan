@@ -184,6 +184,11 @@ pub enum Command {
         #[serde(default)]
         speed: Option<String>,
     },
+    Stroke {
+        points: Vec<(i32, i32)>,
+        #[serde(default)]
+        speed: Option<String>,
+    },
     Scroll {
         #[serde(default)]
         x: Option<i32>,

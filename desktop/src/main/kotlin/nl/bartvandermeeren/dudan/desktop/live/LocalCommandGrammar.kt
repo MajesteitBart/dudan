@@ -118,7 +118,8 @@ class LocalCommandGrammar {
         // Direct key chord: "press ctrl+shift+t" / "druk op alt+tab"
         PRESS_PREFIX.matchEntire(cleanCommand)?.let { m ->
             val chord = m.groupValues[2].trim().replace(' ', '+')
-            if (chord.isNotEmpty()) return listOf(LiveCommand.Press(chord))
+            // "Press Downloads" and "druk op de knop" refer to controls, not keys.
+            if (chord.split('+').all { KEY_NAME.matches(it) }) return listOf(LiveCommand.Press(chord))
         }
 
         // Check fixed EN/NL command phrases (including filler-cleaned variant such as "scroll even naar beneden").
@@ -323,6 +324,12 @@ class LocalCommandGrammar {
         private val LEARN_NL = Regex("""(?i)^als ik zeg ["']?(.+?)["']?\s+(?:doe|voer uit)\s+(.+)$""")
         private val TYPE_PREFIX = Regex("""(?i)^(type|typ)\s+(.+)$""")
         private val PRESS_PREFIX = Regex("""(?i)^(press|hit|druk op)\s+([a-z0-9_+ -]{1,32})$""")
+        private val KEY_NAME = Regex(
+            """(?i)[a-z0-9-]|f(?:[1-9]|1\d|2[0-4])|(?:right_?|r|l)?(?:ctrl|alt|shift|win)|control|option|altgr|meta|super|cmd|command|""" +
+                """enter|ret(?:urn)?|esc(?:ape)?|tab|space(?:bar)?|backspace|bksp|bs|del(?:ete)?|ins(?:ert)?|home|end|page_?(?:up|down)|""" +
+                """pgup|pgdn|(?:arrow_?)?(?:up|down|left|right)|plus|equals?|minus|dash|comma|period|dot|slash|backslash|semicolon|""" +
+                """quote|apostrophe|[lr]bracket|(?:open|close)bracket|grave|backquote|tilde|caps_?lock|printscreen|prtsc|snapshot|pause|break""",
+        )
         private val FOCUS_PREFIX = Regex("""(?i)^(switch to|focus|go to window|ga naar|wissel naar)\s+(.+)$""")
         private val URL_NAV_PREFIX = Regex("""(?i)^(ga naar|naar|go to|navigate to|open|browse to)\s+(.+)$""")
         private val OPEN_APP_PREFIX = Regex("""(?i)^(open|start|launch|openen)\s+(.+)$""")
@@ -338,7 +345,7 @@ class LocalCommandGrammar {
             """(?i)^(?:hey\s+dudan|dudan|ja|oké|oke|okay|ok|nou|eh|uh|um|well|so|dus|kun\s+je|kan\s+je|wil\s+je|zou\s+je|can\s+you|could\s+you|would\s+you|please|alsjeblieft|alstublieft|even|nu|just)(?:[,:\s]+|$)""",
         )
         private val TRAILING_POLITE_FILLER = Regex(
-            """(?i)[,\s]+(?:please|alsjeblieft|alstublieft|even|eens|maar|voor\s+mij|for\s+me)[.?!]*$""",
+            """(?i)[,\s]+(?:please|alsjeblieft|alstublieft|even|eens|maar|nu|now|voor\s+mij|for\s+me)[.?!]*$""",
         )
         private val INNER_SOFT_FILLER = Regex("""(?i)\b(?:even|eens|please|alsjeblieft|alstublieft|maar)\b""")
         private val CONTAINS_MULTI_CLAUSE = Regex("""(?i)\b(?:and|en|meanwhile|ondertussen|intussen|then|daarna)\b""")
@@ -360,7 +367,11 @@ class LocalCommandGrammar {
             "chatgpt" to ("https://chatgpt.com" to "ChatGPT"),
         )
 
+        private val tldraw = LocalActionResult.LaunchApp("tldraw", "tldraw", listOf("tldraw office", "tldraw offline", "tldraw"), "tldraw")
         private val KNOWN_APPS: Map<String, LocalActionResult.LaunchApp> = mapOf(
+            "tldraw" to tldraw,
+            "tldraw office" to tldraw,
+            "tldraw offline" to tldraw,
             "browser" to LocalActionResult.LaunchApp(
                 appId = "browser",
                 executableOrUri = "https://",

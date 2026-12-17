@@ -1066,7 +1066,7 @@ impl CaptureService {
             .unwrap_or_else(|| monitor_for_point(&monitors, cx, cy));
         let mon = &monitors[idx];
 
-        let encoded = self.with_monitor_bgra(&monitors, idx, 0, None, |bgra, w, h, _, backend| {
+        let changed = self.with_monitor_bgra(&monitors, idx, 0, None, |bgra, w, h, _, backend| {
             let thumb = compute_luma_thumb_from_bgra(bgra, w, h);
             if !should_encode_stream_frame(
                 last_monitor,
@@ -1082,14 +1082,15 @@ impl CaptureService {
             }
             let (rgb, out_w, out_h, hash, _) =
                 downscale_bgra_region_to_rgb_and_fingerprints(bgra, w, h, 0, 0, w, h, max_width);
-            let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
-            Ok(Some((jpeg, out_w, out_h, hash, thumb, backend)))
+            Ok(Some((rgb, out_w, out_h, hash, thumb, backend)))
         })?;
 
-        let Some((jpeg, out_w, out_h, hash, thumb, backend)) = encoded else {
+        let Some((rgb, out_w, out_h, hash, thumb, backend)) = changed else {
             return Ok(None);
         };
 
+        // Release the duplication surface before compressing so the next action can capture.
+        let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
         let frame_id = self.next_frame_id();
         let payload = FramePayload {
             foreground_hwnd: active_hwnd,

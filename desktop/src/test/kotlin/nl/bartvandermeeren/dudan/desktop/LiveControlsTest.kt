@@ -20,6 +20,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -89,8 +90,8 @@ class LiveControlsTest {
         val asking = arrival.copy(reply = long, replyKind = ConversationState.ReplyKind.Question)
         assertEquals(AgentBarState(BarMode.Question, long), agentBarState(asking, null, signal))
         val hearing = asking.copy(transcript = "Actually, wait")
-        assertEquals(BarMode.Hearing, agentBarState(hearing, null, null)?.mode)
-        assertEquals(BarMode.Working, agentBarState(session.copy(transcript = "Hmm"), null, signal)?.mode)
+        assertEquals(AgentBarState(BarMode.Hearing), agentBarState(hearing, null, null))
+        assertEquals(AgentBarState(BarMode.Working, signal.caption), agentBarState(session.copy(transcript = "Hmm"), null, signal))
         assertEquals(BarMode.Working, agentBarState(session.copy(thinking = 1), null, signal)?.mode)
         assertEquals(BarMode.Thinking, agentBarState(session.copy(thinking = 1), null, null)?.mode)
         val approval = LiveApproval(42, "Send to Sam", null)
@@ -141,7 +142,8 @@ class LiveControlsTest {
                 val jpeg = syntheticJpeg(if (nl) "Eerder scherm" else "Earlier screen")
                 runDesktopComposeUiTest(width = 464, height = 220) {
                     mainClock.autoAdvance = false
-                    var bar by mutableStateOf(agentBarState(ConversationState(active = true, connected = true), null, null)!!)
+                    val listening = ConversationState(active = true, connected = true)
+                    var bar by mutableStateOf(agentBarState(listening, null, null)!!)
                     val audio = MutableStateFlow(.5f)
                     var closed = false
                     setContent {
@@ -156,9 +158,17 @@ class LiveControlsTest {
                         onAllNodes(hasClickAction()).assertCountEquals(0)
                     }
                     show(bar)
-                    show(AgentBarState(BarMode.Hearing, "Open Obsidian and write a summary of the report on Meadow Ferry"))
+                    val meter = if (nl) "Luisteren" else "Listening"
+                    onNodeWithContentDescription(meter).assertIsDisplayed()
+                    val hearing = listening.copy(transcript = if (nl) "Open de map" else "Open the folder")
+                    show(agentBarState(hearing, null, null)!!)
+                    onNodeWithContentDescription(meter).assertIsDisplayed()
+                    onNodeWithText(hearing.transcript).assertDoesNotExist()
                     show(agentBarState(ConversationState(active = true, connected = true, thinking = 1), null, null)!!)
-                    show(AgentBarState(BarMode.Working, if (nl) "Verslag samenvatten" else "Summarize report"))
+                    val title = if (nl) "Verslag samenvatten" else "Summarize report"
+                    show(agentBarState(hearing, null, LiveSessionController.Overlay("working", title, null))!!)
+                    onNodeWithText(title).assertIsDisplayed()
+                    onNodeWithText(hearing.transcript).assertDoesNotExist()
                     val detail = if (nl) "Verstuur het verslag\nNaar Sam\nPostvak" else "Send the report\nTo Sam\nMailbox"
                     val longDetail = detail + if (nl) "\nRapport\nReis\nVeerboot\nVrijdag" else "\nReport\nTrip\nFerry\nFriday"
                     show(AgentBarState(BarMode.Confirm, longDetail, LiveApproval(5L, longDetail, null, code = 1234)), 9000L)

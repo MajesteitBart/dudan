@@ -1,0 +1,87 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** Reading controls can overlap speech and classification. Only final instructions can use them. */
+internal class LiveControlsLookup(
+    private val helper: LiveHelper,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    private var prepared: Deferred<UiElementListResult?>? = null
+    private var started = 0L
+
+    fun prepare(scope: CoroutineScope, text: String) {
+        if ("uia" !in helper.capabilities || directControlName(text) == null) return
+        if (prepared != null && clock() - started <= MAX_AGE_MS) return
+        clear()
+        started = clock()
+        prepared = scope.async { query(0L) }
+    }
+
+    fun clear() {
+        prepared?.cancel()
+        prepared = null
+    }
+
+    suspend fun take(hwnd: Long): UiElementListResult? {
+        val probe = prepared ?: return query(hwnd)
+        prepared = null
+        if (!probe.isCancelled && clock() - started <= MAX_AGE_MS) {
+            val result = probe.await()
+            if (hwnd != 0L && result?.hwnd == hwnd) return result
+        }
+        return query(hwnd)
+    }
+
+    /** A slow app must not hold screenshot planning behind the helper's transport timeout. */
+    suspend fun query(hwnd: Long): UiElementListResult? = try {
+        withTimeoutOrNull(95L) {
+            helper.listUiElements(hwnd.takeIf { it != 0L }, maxElements = 60, timeoutMs = 65L)
+        } ?: UiElementListResult(hwnd = hwnd, timedOut = true)
+    } catch (timeout: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        UiElementListResult(hwnd = hwnd, timedOut = true)
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        null
+    }
+
+    private companion object {
+        const val MAX_AGE_MS = 450L
+    }
+}
+
+private val controlRequest = Regex(
+    """(?i)^(?:click(?:\s+on)?|tap|press|select|open|klik(?:\s+op)?|selecteer|druk\s+op)\s+(?:(?:the|de|het)\s+)?(.+)$""",
+)
+private val clickVerb = Regex("""(?i)^(?:click|tap|klik)\s+""")
+internal fun isDirectClick(text: String): Boolean =
+    clickVerb.containsMatchIn(LocalCommandGrammar.stripLeadingFillers(text))
+
+private val compoundRequest = Regex(
+    """(?i)[\n;!?]|[.,]\s|\b(?:and|en|then|dan|daarna|vervolgens|also|ook|meanwhile|ondertussen|instead|toch|type|typ|write|schrijf|drag|draw|teken|sleep|highlight|circle|cirkel|markeer|annotate|tile|naast elkaar|monitor|screen|scherm|left|right|links|rechts)\b""",
+)
+
+internal fun directControlName(goal: String): String? {
+    if (goal.length !in 3..120) return null
+    val command = LocalCommandGrammar.stripTrailingPoliteFillers(LocalCommandGrammar.stripLeadingFillers(goal.trim()))
+        .trimEnd('.', '?', '!')
+    if (compoundRequest.containsMatchIn(command)) return null
+    return controlRequest.matchEntire(command)?.groupValues?.get(1)?.trim()?.takeIf { it.length >= 2 }
+}
+
+internal fun List<HelperUiElement>.forSelection(target: String): List<UiControlCandidate> {
+    val limit = LunaTargetSelector.MAX_CONTROLS
+    if (size <= limit) return map { it.toControlCandidate() }
+    val words = LocalCommandGrammar.normalize(target).split(' ').filter { it.length >= 3 }.distinct()
+    return sortedByDescending { element -> words.count { element.name.contains(it, ignoreCase = true) } }
+        .take(limit).map { it.toControlCandidate() }
+}

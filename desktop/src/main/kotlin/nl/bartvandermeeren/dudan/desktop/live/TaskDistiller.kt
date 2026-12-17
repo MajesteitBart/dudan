@@ -1,27 +1,22 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
-/**
- * Distills messy spoken Dutch or English utterances into a crisp 2-6 word task title
- * in sub-millisecond time so the overlay never flashes raw voice transcriptions.
- */
-object TaskDistiller {
-    private val LEADING_FILLERS = listOf(
-        "uhh ", "uh ", "um ", "umm ", "eh ", "ehm ", "nou ", "dus ", "oké ", "okay ", "ok ",
-        "hey dudan ", "hi dudan ", "dudan ", "hey ", "hoi ", "hallo ",
-        "can you please ", "could you please ", "would you please ", "please ",
-        "can you just ", "could you just ", "can you ", "could you ", "would you ", "just ",
-        "i want you to ", "i need you to ", "help me ", "go ahead and ",
-        "kun je alsjeblieft ", "zou je alsjeblieft ", "wil je alsjeblieft ",
-        "kun je heel even ", "zou je heel even ", "wil je heel even ",
-        "kun je even ", "zou je even ", "wil je even ",
-        "kun je ", "zou je ", "wil je ", "mag je ", "ga even ", "doe even ", "even ", "heel even ",
-        "alsjeblieft ", "effe ",
-    )
+import nl.bartvandermeeren.dudan.desktop.liveText
 
-    private val TRAILING_FILLERS = listOf(
-        " for me please", " for me", " please", " thanks", " thank you",
-        " voor mij alsjeblieft", " voor mij", " alsjeblieft", " dank je", " bedankt", " graag",
+/** Short provisional labels while the planner prepares a title. Never used to choose an action. */
+object TaskDistiller {
+    private val SPACE = Regex("""\s+""")
+    private val SENTENCE_END = Regex("""[.!?;]+\s+""")
+    private val LEADING_FILLER = Regex(
+        """(?i)^(?:uh+|um+|ehm?|nou|dus|ok[ée]?|okay|well|so|hey|hi|hoi|hallo|dudan|actually|eigenlijk|""" +
+            """(?:can|could|would) you|please|just|i (?:want|need) you to|help me|go ahead and|let['’]s|""" +
+            """(?:kun|kan|zou|wil|mag) je|ik wil (?:graag )?dat je|laten we|ga even|doe even|(?:heel )?even|""" +
+            """alsjeblieft|alstublieft|effe|graag)(?:[,: ]+|$)""",
     )
+    private val TRAILING_FILLER = Regex(
+        """(?i)(?:^|[, ]+)(?:for me|please|thanks|thank you|voor mij|alsjeblieft|dank je|bedankt|graag|nu)$""",
+    )
+    private val CONVERSATIONAL_START = Regex("""(?i)^(?:i|we|you|ik|wij|jij|je|man|nee|no|ja|yes|hmm+)\b""")
+    private val DUTCH_CREATION = Regex("""(?i)^een (.+?) maakt (van .+)$""")
 
     private val PRESERVE_ACRONYMS = mapOf(
         "captcha" to "CAPTCHA",
@@ -47,46 +42,30 @@ object TaskDistiller {
     )
 
     fun distill(rawUtterance: String, maxWords: Int = 6, maxChars: Int = 38): String {
-        // A resumed hands-free instruction also carries corrections and prior step details.
-        var text = rawUtterance.removePrefix("Keep unfinished parts of: ").substringBefore("\nCorrection: ")
-            .replace(Regex("""[\r\n\t]+"""), " ")
-            .replace(Regex("""\s+"""), " ")
-            .trim()
-            .trimEnd('.', '!', '?', ',', ';')
+        // LiveMemory appends refinements in order. Never use an earlier goal or completed step as the new title.
+        val request = rawUtterance.substringBefore("\nAlready done:")
+            .substringAfterLast("\nCorrection: ")
+            .removePrefix("Keep unfinished parts of: ")
+            .trim().replace(SPACE, " ")
+        val sentence = SENTENCE_END.split(request).lastOrNull { !TRAILING_FILLER.matches(it.trimEnd('.', '!', '?')) }
+            .orEmpty()
+        var text = sentence.trimEnd('.', '!', '?', ',', ';')
+        while (LEADING_FILLER.containsMatchIn(text)) text = LEADING_FILLER.replaceFirst(text, "")
+        while (TRAILING_FILLER.containsMatchIn(text)) text = TRAILING_FILLER.replaceFirst(text, "")
+        DUTCH_CREATION.matchEntire(text)?.let { text = it.groupValues[1] + " " + it.groupValues[2] }
 
-        if (text.isEmpty()) return "Working"
+        // A clipped conversational lead-in is worse than a neutral label. Wait for the planner
+        // when there isn't a complete short phrase, including after a change of direction.
+        if (text.isBlank() || text.length > maxChars || text.count { it == ' ' } >= maxWords ||
+            CONVERSATIONAL_START.containsMatchIn(text) ||
+            BilingualClauseAnalyzer.analyze(text, isSettling = true).stableClause != text
+        ) return liveText("Working…", "Bezig…")
+        return formatTitle(text, maxWords, maxChars)
+    }
 
-        // Strip repeated conversational filler prefixes ("uhh hey can you please ...").
-        var changed = true
-        while (changed) {
-            changed = false
-            val lower = text.lowercase()
-            for (prefix in LEADING_FILLERS) {
-                if (lower.startsWith(prefix) && text.length > prefix.length) {
-                    text = text.substring(prefix.length).trimStart(',', ' ')
-                    changed = true
-                    break
-                }
-            }
-        }
-
-        // Strip polite trailing tails ("... for me please").
-        changed = true
-        while (changed) {
-            changed = false
-            val lower = text.lowercase()
-            for (suffix in TRAILING_FILLERS) {
-                if (lower.endsWith(suffix) && text.length > suffix.length + 2) {
-                    text = text.substring(0, text.length - suffix.length).trimEnd(',', ' ')
-                    changed = true
-                    break
-                }
-            }
-        }
-
-        val words = text.split(' ').filter { it.isNotBlank() }
-        if (words.isEmpty()) return "Working"
-
+    /** Explicit planner titles and literal control names need formatting only. */
+    internal fun formatTitle(title: String, maxWords: Int = 6, maxChars: Int = 38): String {
+        val words = title.trim().trimEnd('.', '!', '?', ',', ';').split(SPACE)
         val normalized = words.take(maxWords).mapIndexed { idx, token ->
             val cleanLower = token.lowercase().trim(',', '.', '!', '?')
             val known = PRESERVE_ACRONYMS[cleanLower]
@@ -110,38 +89,61 @@ object TaskDistiller {
 
     fun distillLocalCommands(commands: List<LiveCommand>, fallbackUtterance: String): String {
         val first = commands.firstOrNull() ?: return distill(fallbackUtterance)
+        fun target(name: String) = formatTitle(name, maxWords = 3, maxChars = 24)
         return when (first) {
             is LiveCommand.Scroll -> when {
-                first.dy < 0 -> "Scroll down"
-                first.dy > 0 -> "Scroll up"
-                first.dx < 0 -> "Scroll left"
-                else -> "Scroll right"
+                first.dy < 0 -> liveText("Scroll down", "Omlaag scrollen")
+                first.dy > 0 -> liveText("Scroll up", "Omhoog scrollen")
+                first.dx < 0 -> liveText("Scroll left", "Naar links scrollen")
+                else -> liveText("Scroll right", "Naar rechts scrollen")
             }
-            is LiveCommand.FocusWindow -> "Switch to ${distill(first.query, maxWords = 3, maxChars = 24)}"
-            is LiveCommand.TypeText -> "Type message"
+            is LiveCommand.FocusWindow -> liveText("Switch to ${target(first.query)}", "Naar ${target(first.query)}")
+            is LiveCommand.TypeText -> liveText("Type text", "Tekst typen")
             is LiveCommand.Press -> when (first.chord.lowercase()) {
-                "ctrl+t" -> "New tab"
-                "ctrl+w" -> "Close tab"
-                "ctrl+tab" -> "Next tab"
-                "ctrl+shift+tab" -> "Previous tab"
-                "ctrl+shift+t" -> "Reopen tab"
-                "alt+left" -> "Go back"
-                "alt+right" -> "Go forward"
-                "ctrl+r" -> "Refresh page"
-                "ctrl+c" -> "Copy"
-                "ctrl+v" -> "Paste"
-                "ctrl+z" -> "Undo"
-                else -> "Press ${first.chord}"
+                "ctrl+t" -> liveText("New tab", "Nieuw tabblad")
+                "ctrl+w" -> liveText("Close tab", "Tabblad sluiten")
+                "ctrl+tab" -> liveText("Next tab", "Volgend tabblad")
+                "ctrl+shift+tab" -> liveText("Previous tab", "Vorig tabblad")
+                "ctrl+shift+t" -> liveText("Reopen tab", "Tabblad heropenen")
+                "alt+left" -> liveText("Go back", "Terug")
+                "alt+right" -> liveText("Go forward", "Vooruit")
+                "ctrl+r" -> liveText("Refresh page", "Pagina vernieuwen")
+                "ctrl+c" -> liveText("Copy", "Kopiëren")
+                "ctrl+v" -> liveText("Paste", "Plakken")
+                "ctrl+z" -> liveText("Undo", "Ongedaan maken")
+                "ctrl+plus" -> liveText("Zoom in", "Inzoomen")
+                "ctrl+minus" -> liveText("Zoom out", "Uitzoomen")
+                "ctrl+0" -> liveText("Reset zoom", "Zoom herstellen")
+                "win+left" -> liveText("Move window left", "Venster links zetten")
+                "win+right" -> liveText("Move window right", "Venster rechts zetten")
+                "pgdn" -> liveText("Page down", "Pagina omlaag")
+                "pgup" -> liveText("Page up", "Pagina omhoog")
+                "ctrl+home" -> liveText("Go to top", "Naar boven")
+                "ctrl+end" -> liveText("Go to bottom", "Naar beneden")
+                else -> liveText("Press ${first.chord}", "Druk op ${first.chord}")
             }
-            is LiveCommand.ClickElement -> if (first.label.isNotBlank()) "Click ${distill(first.label, maxWords = 3, maxChars = 24)}" else "Click control"
-            is LiveCommand.ArrangeWindow -> "Tile ${first.layout}"
-            is LiveCommand.LaunchApp -> "Open ${distill(first.target, maxWords = 3, maxChars = 24)}"
-            is LiveCommand.Annotate -> if (first.label.isNotBlank()) "Highlight ${distill(first.label, maxWords = 3, maxChars = 24)}" else "Highlight item"
-            LiveCommand.ClearAnnotations -> "Clear highlights"
-            is LiveCommand.SetSpeed -> "Cursor speed ${first.speed.id}"
-            is LiveCommand.LearnMacro -> "Save shortcut"
-            LiveCommand.PauseAlwaysOn -> "Pause listening"
-            LiveCommand.Stop -> "Stop"
+            is LiveCommand.ClickElement -> if (first.label.isNotBlank()) {
+                liveText("Click ${target(first.label)}", "Klik op ${target(first.label)}")
+            } else liveText("Click control", "Knop aanklikken")
+            is LiveCommand.ArrangeWindow -> {
+                val name = first.target.takeIf(String::isNotBlank)?.let(::target) ?: liveText("Window", "Venster")
+                when (first.layout) {
+                    "left" -> liveText("Move $name left", "$name links zetten")
+                    "right" -> liveText("Move $name right", "$name rechts zetten")
+                    "top" -> liveText("Move $name up", "$name boven zetten")
+                    "bottom" -> liveText("Move $name down", "$name onder zetten")
+                    else -> liveText("Arrange $name", "$name verplaatsen")
+                }
+            }
+            is LiveCommand.LaunchApp -> liveText("Open ${target(first.target)}", "${target(first.target)} openen")
+            is LiveCommand.Annotate -> if (first.label.isNotBlank()) {
+                liveText("Highlight ${target(first.label)}", "${target(first.label)} markeren")
+            } else liveText("Highlight item", "Onderdeel markeren")
+            LiveCommand.ClearAnnotations -> liveText("Clear highlights", "Markeringen wissen")
+            is LiveCommand.SetSpeed -> liveText("Change cursor speed", "Cursorsnelheid wijzigen")
+            is LiveCommand.LearnMacro -> liveText("Save shortcut", "Snelkoppeling opslaan")
+            LiveCommand.PauseAlwaysOn -> liveText("Pause listening", "Luisteren pauzeren")
+            LiveCommand.Stop -> liveText("Stop", "Stoppen")
             else -> distill(fallbackUtterance)
         }
     }

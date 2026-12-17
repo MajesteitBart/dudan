@@ -14,7 +14,7 @@ import org.junit.Test
 /** Only Booper uses a socket, on loopback. OpenAI traffic ends in an in-process interceptor.
  * Native calls go to a recording helper. No desktop, microphone, account or profile is used. */
 class LiveMorningJourneyTest {
-    private class TranscriptReplay(private val emit: (SpeechEvent) -> Unit) : RealtimeSpeech {
+    internal class TranscriptReplay(private val emit: (SpeechEvent) -> Unit) : RealtimeSpeech {
         private val transcripts = RealtimeTranscripts()
         private var item = 1
         var closed = false
@@ -38,7 +38,7 @@ class LiveMorningJourneyTest {
         }
     }
 
-    private class Script : Interceptor {
+    internal class Script : Interceptor {
         val prompts = CopyOnWriteArrayList<String>()
         val plans = CopyOnWriteArrayList<String>()
         val images = CopyOnWriteArrayList<List<String>>()
@@ -52,11 +52,9 @@ class LiveMorningJourneyTest {
                     prompts += context
                     val text = context.substringAfterLast("Latest utterance: ")
                     val choice = when {
-                        text.startsWith("Hey Clark") -> "Both"
-                        text.startsWith("Clark, check") -> "FollowUp0"
                         text.startsWith("Clark, investigate") -> "Assign"
                         text.startsWith("No, that's") -> "Ignore"
-                        text.startsWith("Nee, zoom") -> "Correct"
+                        text.startsWith("Nee, zoom") || text == "Nee, het andere scherm" -> "Correct"
                         text.startsWith("En stuur") -> "Correct"
                         text.startsWith("What") -> "Question"
                         text.startsWith("Send") -> "SendMessage"
@@ -184,7 +182,7 @@ class LiveMorningJourneyTest {
                 assertEquals(2, mock.runs.size)
                 assertEquals(1, helper.actions.count { it.startsWith("type:") })
                 speech.finish("Clark, check whether yesterday's migration affected deployment 42")
-                until { script.prompts.last().contains("migration") }
+                until { session.state.value.receipt == LiveReceipt(LiveStatus.Queued).caption() }
                 mock.release.countDown()
                 until { mock.runs.size == 3 }
                 assertEquals(2, mock.created.size)

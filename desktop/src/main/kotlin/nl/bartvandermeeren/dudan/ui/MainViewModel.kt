@@ -81,6 +81,7 @@ import nl.bartvandermeeren.dudan.desktop.live.DecisionGate
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
+import nl.bartvandermeeren.dudan.desktop.live.LunaTargetSelector
 import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
 import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
@@ -338,6 +339,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         scope = scope,
         helper = NativeHelperClient(),
         decisionGate = DecisionGate(http),
+        targetSelector = LunaTargetSelector(http),
         planner = StreamingPlanner(
             http = http,
             tokenResolver = { livePrefs ->

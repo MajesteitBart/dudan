@@ -347,6 +347,35 @@ class LiveHandoffTest {
         }
     }
 
+    @Test fun followUpSpokenDuringChatCreationUsesTheFirstRunExactlyOnce() {
+        val mock = Booper().apply {
+            holdCreation = true
+            supportsSteer = true
+            firstRunDrops = true
+        }
+        exercise(mock) {
+            try {
+                val first = CompletableDeferred<LiveReceipt>()
+                val next = CompletableDeferred<LiveReceipt>()
+                val queued = binding.submit(deployment) { first.complete(it) }
+                while (mock.created.isEmpty()) delay(5)
+                assertEquals(queued, binding.submit(migration) { next.complete(it) })
+                assertEquals(queued, binding.submit(migration))
+                mock.allowCreation.countDown()
+                val accepted = LiveReceipt(LiveStatus.Accepted, queued.assignmentId)
+                assertEquals(accepted, first.await())
+                assertEquals(accepted, next.await())
+                assertEquals(accepted, binding.submit(migration))
+                assertEquals(listOf(queued.assignmentId), mock.created.toList())
+                assertEquals(1, mock.runs.size)
+                assertEquals(listOf("job1" to migration.brief), mock.steers.map { it.first to it.second })
+            } finally {
+                mock.allowCreation.countDown()
+                mock.release.countDown()
+            }
+        }
+    }
+
     @Test fun missingReceiptDoesNotReplayOrReleaseQueuedFollowUp() {
         val mock = Booper().apply {
             receipt = MockResponse().setResponseCode(503).setHeader("Retry-After", "0")

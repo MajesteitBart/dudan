@@ -95,6 +95,12 @@ object CommandDslParser {
                 val nums = extractInts(rest, 4) ?: return null
                 LiveCommand.Drag(nums[0], nums[1], nums[2], nums[3])
             }
+            "stroke" -> {
+                val coords = rest.split(Regex("""\s+"""), limit = 129)
+                if (coords.size !in 4..128 || coords.size % 2 != 0) return null
+                val values = coords.map { it.toIntOrNull() ?: return null }
+                LiveCommand.Stroke(values.chunked(2) { (x, y) -> x to y })
+            }
             "scroll" -> parseScroll(rest)
             "remember" -> unquote(rest).takeIf { it.isNotBlank() }?.let { LiveCommand.Remember(it) }
             "type", "write" -> {

@@ -13,6 +13,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,7 +50,7 @@ internal fun agentBarState(
     if (approval != null) return AgentBarState(BarMode.Confirm, approval.detail, approval)
     val working = signal?.state == "acting" || signal?.state == "working"
     if (!working && !session.paused) {
-        if (session.transcript.isNotBlank()) return AgentBarState(BarMode.Hearing, session.transcript)
+        if (session.transcript.isNotBlank()) return AgentBarState(BarMode.Hearing)
         if (session.thinking > 0) return AgentBarState(BarMode.Thinking, liveText("Thinking…", "Even denken…"))
     }
     session.notice?.let { return AgentBarState(BarMode.Error, it.message()) }
@@ -77,7 +79,7 @@ internal fun agentBarState(
     }
     if (session.paused) return AgentBarState(BarMode.Paused, liveText("Paused", "Gepauzeerd"))
     if (session.active && !session.connected) return AgentBarState(BarMode.Paused, liveText("Connecting…", "Verbinden…"))
-    return AgentBarState(BarMode.Listening, liveText("Listening…", "Luisteren…"))
+    return AgentBarState(BarMode.Listening)
 }
 
 private fun barPosition(monitor: HelperMonitor?, size: DpSize): WindowPosition {
@@ -162,17 +164,18 @@ internal fun AgentBar(
     val density = LocalDensity.current
     val measure = rememberTextMeasurer()
     val style = if (expanded) message else label
-    val maxWidth = if (expanded) 274.dp else if (meter) 290.dp else 332.dp
+    val maxWidth = if (expanded) 274.dp else 332.dp
     val layout = remember(bar.text, style, maxWidth, density) {
         measure.measure(bar.text, style, constraints = Constraints(maxWidth = with(density) { maxWidth.roundToPx() }),
             softWrap = expanded, maxLines = if (expanded) Int.MAX_VALUE else 1)
     }
     val visible = minOf(5, layout.lineCount)
-    val textHeight = with(density) { layout.getLineBottom(visible - 1).toDp() }
+    val textHeight = if (expanded && visible > 0) with(density) { layout.getLineBottom(visible - 1).toDp() } else 0.dp
     val targetWidth = when {
         expanded -> 352.dp
         mode == BarMode.Done -> 54.dp
-        else -> with(density) { layout.size.width.toDp() } + if (meter) 119.dp else 78.dp
+        meter -> 96.dp
+        else -> with(density) { layout.size.width.toDp() } + 78.dp
     }
     val timed = bar.approval?.sendMessage == true
     val codeHeight = if (timed) 52.dp else if (bar.approval != null) 26.dp else 0.dp
@@ -205,23 +208,15 @@ internal fun AgentBar(
                     style = label.copy(color = Color(0xffb3b3b3), fontWeight = FontWeight.Normal, fontSize = 12.sp))
             }
             if (mode == BarMode.Confirm && !timed) ApprovalClock(bar, Modifier.align(Alignment.BottomCenter))
+        } else if (meter) {
+            LevelMeter(audioLevel, Modifier.align(Alignment.CenterStart).offset(x = 57.dp).size(21.dp, 16.dp)
+                .semantics { contentDescription = liveText("Listening", "Luisteren") })
         } else if (mode != BarMode.Done) {
-            // Keep the text between the face and the meter even mid-transition.
-            val available = (width - if (meter) 119.dp else 78.dp).coerceAtLeast(0.dp)
+            val available = (width - 78.dp).coerceAtLeast(0.dp)
             val rowWidth = minOf(available, with(density) { layout.size.width.toDp() })
             val row = Modifier.align(Alignment.CenterStart).offset(x = 57.dp).width(rowWidth).clipToBounds()
-            // Skia renders StartEllipsis as an end ellipsis on desktop. Anchor the full line to its tail.
-            val text = if (mode == BarMode.Hearing) row.drawWithContent {
-                drawContent()
-                if (layout.multiParagraph.maxIntrinsicWidth > size.width + 1) {
-                    drawRect(Brush.horizontalGradient(listOf(surface, Color.Transparent), endX = 20.dp.toPx()))
-                }
-            }.wrapContentWidth(Alignment.End, unbounded = true) else row
             if (rowWidth > 0.dp) {
-                BasicText(bar.text, text, style = label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-            }
-            if (meter && available > 0.dp) {
-                LevelMeter(audioLevel, Modifier.align(Alignment.CenterEnd).offset((-21).dp).size(21.dp, 16.dp))
+                BasicText(bar.text, row, style = label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
     }

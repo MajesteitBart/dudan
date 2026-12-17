@@ -24,7 +24,7 @@ use crate::capture::{enumerate_monitors, monitor_for_point, CaptureService, Tick
 use crate::hooks::{EventEmitter, HookHandle};
 use crate::input::{
     active_window_info, active_window_monitor, arrange_window, click, cursor_pos, drag,
-    focus_window, launch_app, list_windows, move_cursor, press_chord, scroll, type_text,
+    focus_window, launch_app, list_windows, move_cursor, press_chord, scroll, stroke, type_text,
     virtual_desktop_bounds, Action, CursorSpeed, InputGuard,
 };
 use crate::overlay::{OverlayHandle, OverlaySpec, OverlayTheme};
@@ -420,6 +420,7 @@ fn main() {
             "uia",
             "arrange_window",
             "launch_app",
+            "stroke",
             "overlay_annotations",
             "multi_monitor_overlay"
         ],
@@ -507,6 +508,7 @@ fn main() {
             | Command::Move { .. }
             | Command::Click { .. }
             | Command::Drag { .. }
+            | Command::Stroke { .. }
             | Command::Scroll { .. }
             | Command::TypeText { .. }
             | Command::Press { .. }
@@ -836,6 +838,10 @@ fn worker_command(
             )?;
             json!({})
         }
+        Command::Stroke { points, speed } => {
+            stroke(&points, CursorSpeed::parse(speed.as_deref()), &action)?;
+            json!({})
+        }
         Command::Scroll { x, y, dx, dy } => {
             scroll(x, y, dx, dy, &action)?;
             json!({})
@@ -912,6 +918,7 @@ mod tests {
             json!({"cmd":"type_text","text":"demo","source_frame":1}),
             json!({"cmd":"click","x":1,"y":1,"gen":4,"source_frame":1}),
             json!({"cmd":"drag","x1":0,"x2":1,"y1":0,"y2":1,"gen":3,"source_frame":1}),
+            json!({"cmd":"stroke","points":[[0,0],[1,1],[2,0]],"speed":"fast","gen":3,"source_frame":1}),
             json!({"cmd":"focus_window","gen":3,"source_frame":1,"query":"demo"}),
             json!({"cmd":"arrange_window","gen":3,"source_frame":1,"layout":"left"}),
             json!({"cmd":"launch_app","gen":3,"source_frame":1,"target":"notepad"}),
