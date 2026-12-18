@@ -419,7 +419,7 @@ class StreamingPlanner(
                     )
                 }
             }
-        })
+        }, planner = true)
         holder.setPendingSocket(ws)
         try {
             return withTimeoutOrNull(2_000L) { opened.await() }

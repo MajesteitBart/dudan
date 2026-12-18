@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonArray
@@ -41,6 +42,7 @@ internal data class EgressEntry(
     val width: Int? = null,
     val height: Int? = null,
     val retention: String = purpose.retention,
+    val wholeScreen: Boolean = false,
 )
 
 internal data class EgressTotal(val host: String, val kind: EgressKind, val items: Long, val bytes: Long)
@@ -86,7 +88,8 @@ class EgressGate internal constructor(private val clockMs: () -> Long = System::
         LiveTrace.current()?.event("privacy.image", "frame" to mask.frameId, "maskedRegions" to mask.maskedRegions,
             "width" to mask.width, "height" to mask.height, "wholeScreen" to mask.wholeScreen)
         return EgressEntry(clockMs(), host, purpose, EgressKind.Image, jpeg.length.toLong(),
-            rate?.let { LiveTokenBudget.TOKENS_PER_FRAME * it / 1_000_000 }, mask.width, mask.height)
+            rate?.let { LiveTokenBudget.TOKENS_PER_FRAME * it / 1_000_000 }, mask.width, mask.height,
+            wholeScreen = mask.wholeScreen)
     }
 
     // Inspect the exact JSON submitted on both transports, including a second, recalled source image.
@@ -123,8 +126,25 @@ class EgressGate internal constructor(private val clockMs: () -> Long = System::
     }
 
     // Do not let an HTTP redirect silently disclose a request to an unrecorded destination.
-    private fun direct(client: OkHttpClient) = if (!client.followRedirects && !client.retryOnConnectionFailure) client
-        else client.newBuilder().followRedirects(false).retryOnConnectionFailure(false).build()
+    private fun direct(client: OkHttpClient, planner: Boolean = false): OkHttpClient {
+        val retry = planner && client.retryOnConnectionFailure
+        if (!client.followRedirects && client.retryOnConnectionFailure == retry) return client
+        return client.newBuilder().followRedirects(false).retryOnConnectionFailure(retry).build()
+    }
+
+    // OkHttp can recover a stale pooled connection before the SSE response starts.
+    // A network interceptor sees each actual exchange, including retries within a single Call.
+    private fun plannerClient(client: OkHttpClient, items: List<EgressEntry>): OkHttpClient {
+        val attempted = AtomicBoolean()
+        val once = items.any { it.wholeScreen }
+        return direct(client, planner = !once).newBuilder().addNetworkInterceptor { chain ->
+            if (attempted.getAndSet(true)) {
+                if (once) throw java.net.ProtocolException("Whole screen approval already used")
+                record(items.map { it.copy(timeMs = clockMs(), host = chain.request().url.host) })
+            }
+            chain.proceed(chain.request())
+        }.build()
+    }
 
     internal fun modelCall(
         client: OkHttpClient, request: Request, purpose: EgressPurpose, payload: JsonObject, readOnly: Boolean = false,
@@ -132,7 +152,8 @@ class EgressGate internal constructor(private val clockMs: () -> Long = System::
         require(purpose == EgressPurpose.Planner || purpose == EgressPurpose.Decision || purpose == EgressPurpose.Research)
         val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
         val items = modelItems(request.url.host, purpose, payload, body.contentLength(), readOnly)
-        return direct(client).newCall(request.newBuilder().post(body).build()).also { record(items) }
+        val transport = if (purpose == EgressPurpose.Planner) plannerClient(client, items) else direct(client)
+        return transport.newCall(request.newBuilder().post(body).build()).also { record(items) }
     }
 
     internal fun call(client: OkHttpClient, request: Request, purpose: EgressPurpose, wavBytes: Int = 0): Call {
@@ -160,8 +181,10 @@ class EgressGate internal constructor(private val clockMs: () -> Long = System::
         return direct(client).newCall(request).also { record(items) }
     }
 
-    internal fun socket(factory: WebSocket.Factory, request: Request, listener: WebSocketListener): WebSocket {
-        val connection = if (factory is OkHttpClient) direct(factory) else factory
+    internal fun socket(
+        factory: WebSocket.Factory, request: Request, listener: WebSocketListener, planner: Boolean = false,
+    ): WebSocket {
+        val connection = if (factory is OkHttpClient) direct(factory, planner) else factory
         return connection.newWebSocket(request, listener)
     }
 

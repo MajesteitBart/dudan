@@ -15,6 +15,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.WebSocket
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import okio.ByteString
 import org.junit.Assert.*
 import org.junit.Test
@@ -69,6 +71,44 @@ class EgressGateTest {
         assertTrue(items.all { (it.estimatedUsd ?: 0.0) > 0.0 })
         for (secret in listOf("private", "secret", "sensitive", "QUJD", "ZGVm")) {
             assertFalse(items.toString().contains(secret))
+        }
+    }
+
+    @Test fun plannerRetainsConnectionRecoveryAndChargesEachExchangeWithoutFollowingRedirects() {
+        MockWebServer().use { server ->
+            server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
+            server.enqueue(MockResponse().setResponseCode(408))
+            server.enqueue(MockResponse().setResponseCode(200))
+            val request = Request.Builder().url(server.url("/planner")).build()
+            val frame = HelperFrame(jpegB64 = "cmV0cnk=").asMaskedFixture()
+            val body = payload(frame.jpegB64)
+            val call = gate.modelCall(http, request, EgressPurpose.Planner, body)
+            call.execute().use { assertEquals(200, it.code) }
+            assertEquals(2, server.requestCount)
+            val items = gate.entries()
+            assertEquals(2, items.count { it.kind == EgressKind.Text })
+            assertEquals(2, items.count { it.kind == EgressKind.Image })
+            assertEquals(server.takeRequest().bodySize + server.takeRequest().bodySize, items.sumOf { it.bytes })
+            server.enqueue(MockResponse().setResponseCode(307).addHeader("Location", server.url("/other")))
+            server.enqueue(MockResponse().setResponseCode(200))
+            gate.modelCall(http, request, EgressPurpose.Planner, body).execute().use { assertEquals(307, it.code) }
+            assertEquals(3, server.requestCount)
+        }
+    }
+
+    @Test fun wholeScreenPermissionCannotBeReusedByAConnectionRetry() {
+        MockWebServer().use { server ->
+            server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
+            server.enqueue(MockResponse().setResponseCode(408))
+            server.enqueue(MockResponse().setResponseCode(200))
+            val request = Request.Builder().url(server.url("/planner")).build()
+            val frame = FramePrivacy.acceptNative(
+                HelperFrame(foregroundHwnd = 1, jpegB64 = "d2lkZQ==", maskedRegions = 1, wholeScreen = true), true,
+            )
+            gate.modelCall(http, request, EgressPurpose.Planner, payload(frame.jpegB64), readOnly = true)
+                .execute().use { assertEquals(408, it.code) }
+            assertEquals(1, server.requestCount)
+            assertEquals(1, gate.entries().count { it.kind == EgressKind.Image })
         }
     }
 
