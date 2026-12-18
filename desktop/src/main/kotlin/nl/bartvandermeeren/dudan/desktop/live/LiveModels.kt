@@ -70,7 +70,7 @@ data class UiElementSummary(
  * Default live screen planner: Terra (`gpt-6.1-terra`) with Fast (`service_tier: "priority"`)
  * over a persistent WebSocket (`wss://api.openai.com/v1/responses`), while Astra 6.3
  * (`gpt-6.3-astra`) remains supported when selected. Decisions API and voice transcription use
- * the OpenAI API key.
+ * the OpenAI API key unless separate keys are set for conversation decisions.
  */
 data class LivePrefs(
     val enabled: Boolean = false,
@@ -100,6 +100,8 @@ data class LivePrefs(
     val shareScreenOnStart: Boolean = true,
     val fastFirst: Boolean = true,
     val localSpeechCues: Boolean = true,
+    val typeSafeApiKey: String = "",
+    val openRouterApiKey: String = "",
 ) {
     /** Preserve the chosen exception model. Never opt a Terra user into Astra charges. */
     internal fun forLiveStep(stalled: Boolean): LivePrefs =

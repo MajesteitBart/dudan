@@ -24,7 +24,8 @@ class LiveTraceTest {
         val trace = LiveTrace(this, folder.root)
         assertNull(trace.span())
         assertFalse(trace.directory.exists())
-        val prefs = LivePrefs(openAiApiKey = "synthetic-api-secret", decisionApiKey = "  synthetic-decision-secret  ")
+        val prefs = LivePrefs(openAiApiKey = "synthetic-api-secret", decisionApiKey = "  synthetic-decision-secret  ",
+            typeSafeApiKey = "fixture-secret-direct", openRouterApiKey = "fixture-secret-router")
         trace.start(prefs)
         val first = trace.latest.value!!
         val bytes = byteArrayOf(-1, -40, 0, 3, 10, 55, 127, -39)
@@ -41,6 +42,7 @@ class LiveTraceTest {
         call.response("""{"text":"synthetic-api-secret","access_token":"other-secret"}""")
         call.finish("ok")
         span.event("route.reply", "text" to "synthetic-decision-secret Bearer other-secret")
+        span.event("route.reply", "text" to "fixture-secret-direct fixture-secret-router")
         span.event("speech.final", "text" to null, "error" to "IOException")
         repeat(2) { trace.mark() }
         val drain = trace.stop("one")
@@ -64,6 +66,7 @@ class LiveTraceTest {
         assertArrayEquals(bytes, first.resolve(file).readBytes())
         assertEquals(1, first.resolve("images").listFiles()!!.size)
         val logs = trace.directory.walk().filter { it.isFile && it.extension != "jpg" }.joinToString { it.readText() }
+        assertFalse("fixture-secret-direct" in logs || "fixture-secret-router" in logs)
         for (sensitive in listOf("other-secret", "synthetic-api-secret", "synthetic-decision-secret", "user-supplied-header", encoded, "late reply")) {
             assertFalse(logs.contains(sensitive))
         }

@@ -94,6 +94,8 @@ fun LiveSettingsSection(vm: MainViewModel) {
     val scope = rememberCoroutineScope()
 
     var openAiKey by rememberSaveable(live.openAiApiKey) { mutableStateOf(live.openAiApiKey) }
+    var typeSafeKey by remember(live.typeSafeApiKey) { mutableStateOf(live.typeSafeApiKey) }
+    var openRouterKey by remember(live.openRouterApiKey) { mutableStateOf(live.openRouterApiKey) }
     var decisionUrl by rememberSaveable(live.decisionEndpoint) { mutableStateOf(live.decisionEndpoint) }
     var decisionKey by rememberSaveable(live.decisionApiKey) { mutableStateOf(live.decisionApiKey) }
     var sttKey by rememberSaveable(live.sttApiKey) { mutableStateOf(live.sttApiKey) }
@@ -106,6 +108,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
     var keyStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     val keysDirty = openAiKey != live.openAiApiKey ||
+        typeSafeKey != live.typeSafeApiKey || openRouterKey != live.openRouterApiKey ||
         decisionUrl != live.decisionEndpoint ||
         decisionKey != live.decisionApiKey ||
         sttKey != live.sttApiKey ||
@@ -117,6 +120,8 @@ fun LiveSettingsSection(vm: MainViewModel) {
             setLivePrefs {
                 it.copy(
                     openAiApiKey = openAiKey.trim(),
+                    typeSafeApiKey = typeSafeKey.trim(),
+                    openRouterApiKey = openRouterKey.trim(),
                     decisionEndpoint = decisionUrl.trim(),
                     decisionApiKey = decisionKey.trim(),
                     sttApiKey = sttKey.trim(),
@@ -265,8 +270,8 @@ fun LiveSettingsSection(vm: MainViewModel) {
         }
     }
 
-    // Card 2: OpenAI connection (API key primary + optional ChatGPT sign-in secondary)
-    Section(title = stringResource(Res.string.desktop_live_openai_title)) {
+    // API keys and optional ChatGPT sign-in.
+    Section(title = stringResource(Res.string.desktop_live_api_keys)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(Icons.Outlined.Lock, contentDescription = null, tint = Palette.TextTertiary, modifier = Modifier.size(14.dp))
             Text(stringResource(Res.string.desktop_live_keys_detail), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
@@ -291,6 +296,32 @@ fun LiveSettingsSection(vm: MainViewModel) {
                 modifier = Modifier.padding(start = 2.dp),
             )
         }
+
+        FormField(
+            value = typeSafeKey,
+            onChange = {
+                typeSafeKey = it
+                keyStatus = null
+            },
+            label = stringResource(Res.string.desktop_live_typesafe_key),
+            password = true,
+            onSubmit = { saveAllFields() },
+        )
+        FormField(
+            value = openRouterKey,
+            onChange = {
+                openRouterKey = it
+                keyStatus = null
+            },
+            label = stringResource(Res.string.desktop_live_openrouter_key),
+            password = true,
+            onSubmit = { saveAllFields() },
+        )
+        Text(
+            stringResource(Res.string.desktop_live_routing_keys_detail),
+            style = MaterialTheme.typography.bodySmall,
+            color = Palette.TextSecondary,
+        )
 
         keyStatus?.let { (ok, msg) ->
             Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
@@ -345,9 +376,9 @@ fun LiveSettingsSection(vm: MainViewModel) {
                 },
             )
         }
+    }
 
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.Hairline))
-
+    Section(title = stringResource(Res.string.desktop_live_openai_title)) {
         if (live.chatGpt.isConnected) {
             Row(
                 Modifier.fillMaxWidth(),

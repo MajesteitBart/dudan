@@ -1,9 +1,11 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import java.io.File
 import java.net.InetAddress
@@ -473,6 +475,8 @@ class DudanLiveTest {
                         scopes = listOf("openid", ChatGptOAuth.SHARING_SCOPE),
                     ),
                     openAiApiKey = "sk-live-secret-openai-999",
+                    typeSafeApiKey = "  fixture-typesafe-46 ",
+                    openRouterApiKey = " fixture-router-47 ",
                     geminiApiKey = "test-stored-key",
                     rollingContextDir = "demo-folder",
                     decisionProvider = DecisionProvider.JevClef,
@@ -488,6 +492,7 @@ class DudanLiveTest {
             assertFalse("ChatGPT access token leaked", "oauth-access-secret-111" in raw)
             assertFalse("ChatGPT refresh token leaked", "oauth-refresh-secret-222" in raw)
             assertFalse("OpenAI key leaked in plaintext", "sk-live-secret-openai-999" in raw)
+            assertFalse("fixture-typesafe-46" in raw || "fixture-router-47" in raw)
             assertFalse("test-stored-key" in raw)
             assertFalse("Decision key leaked in plaintext", "clef-secret-444" in raw)
             assertFalse("Mistral key leaked in plaintext", "mistral-secret-333" in raw)
@@ -503,6 +508,8 @@ class DudanLiveTest {
             assertEquals("oauth-access-secret-111", reloaded.chatGpt.accessToken)
             assertEquals("oauth-refresh-secret-222", reloaded.chatGpt.refreshToken)
             assertEquals("sk-live-secret-openai-999", reloaded.openAiApiKey)
+            assertEquals("fixture-typesafe-46", reloaded.typeSafeApiKey)
+            assertEquals("fixture-router-47", reloaded.openRouterApiKey)
             assertEquals("test-stored-key", reloaded.geminiApiKey)
             assertEquals("demo-folder", reloaded.rollingContextDir)
             assertEquals(DecisionProvider.JevClef, reloaded.decisionProvider)
@@ -1026,6 +1033,15 @@ class DudanLiveTest {
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
                 waitForText("Sign in with ChatGPT")
+                onNodeWithContentDescription("TypeSafe API key").performScrollTo().performTextInput("fixture-direct")
+                onNodeWithContentDescription("OpenRouter API key").performScrollTo().performTextInput("fixture-proxy")
+                onNodeWithText("Save").performScrollTo().performClick()
+                waitUntil(5_000) {
+                    store.prefs.value.live.typeSafeApiKey == "fixture-direct" &&
+                        store.prefs.value.live.openRouterApiKey == "fixture-proxy"
+                }
+                onNodeWithText("Save").performScrollTo()
+                shot("dudan-live-routing-en")
                 onNodeWithText("OpenAI connection").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-en")
@@ -1058,6 +1074,10 @@ class DudanLiveTest {
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
                 waitForText("Ingelogd als user@example.test")
+                onNodeWithContentDescription("TypeSafe API-sleutel").performScrollTo()
+                onNodeWithContentDescription("OpenRouter API-sleutel").performScrollTo()
+                onNodeWithText("Opslaan").performScrollTo()
+                shot("dudan-live-routing-nl")
                 onNodeWithText("OpenAI-verbinding").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-nl")

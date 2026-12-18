@@ -105,6 +105,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val chatGpt: StoredChatGpt = StoredChatGpt(),
         /** DPAPI-encrypted, Base64. */
         val openAiApiKey: String = "",
+        val typeSafeApiKey: String = "",
+        val openRouterApiKey: String = "",
         /** DPAPI-encrypted, Base64. */
         val geminiApiKey: String = "",
         val decisionProvider: String = DecisionProvider.OpenAiDecisions.id,
@@ -316,6 +318,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
             scopes = chatGpt.scopes,
         ),
         openAiApiKey = unprotect(openAiApiKey),
+        typeSafeApiKey = unprotect(typeSafeApiKey),
+        openRouterApiKey = unprotect(openRouterApiKey),
         geminiApiKey = unprotect(geminiApiKey),
         decisionProvider = DecisionProvider.fromId(decisionProvider),
         decisionEndpoint = decisionEndpoint,
@@ -354,6 +358,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
             scopes = chatGpt.scopes,
         ),
         openAiApiKey = protect(openAiApiKey.trim()),
+        typeSafeApiKey = protect(typeSafeApiKey.trim()),
+        openRouterApiKey = protect(openRouterApiKey.trim()),
         geminiApiKey = protect(geminiApiKey.trim()),
         decisionProvider = decisionProvider.id,
         decisionEndpoint = decisionEndpoint.trim(),

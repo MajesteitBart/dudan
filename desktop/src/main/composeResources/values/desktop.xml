@@ -162,9 +162,13 @@
     <string name="desktop_live_chatgpt_connected_primary_detail">Used for desktop control. Add an OpenAI API key above for live speech and fastest priority speed.</string>
     <string name="desktop_live_chatgpt_sign_out">Sign out</string>
     <string name="desktop_live_keys_title">API keys</string>
-    <string name="desktop_live_keys_detail">Encrypted and stored only on this PC. Requests go straight to each provider.</string>
+    <string name="desktop_live_keys_detail">Windows encrypts your keys and saves them on this PC.</string>
     <string name="desktop_live_openai_key">OpenAI API key</string>
-    <string name="desktop_live_openai_key_detail">Powers live speech, fast routing, and visual desktop control.</string>
+    <string name="desktop_live_openai_key_detail">Used for speech and screen control.</string>
+    <string name="desktop_live_api_keys">API keys</string>
+    <string name="desktop_live_typesafe_key">TypeSafe API key</string>
+    <string name="desktop_live_openrouter_key">OpenRouter API key</string>
+    <string name="desktop_live_routing_keys_detail">TypeSafe and OpenRouter are optional. Dudan sends your words and context such as window titles to TypeSafe first, then OpenRouter, then OpenAI. It skips services without a key and stops at the first valid answer.</string>
     <string name="desktop_live_save_keys">Save</string>
     <string name="desktop_live_save_changes">Save changes</string>
     <string name="desktop_live_keys_saved">Saved on this PC.</string>

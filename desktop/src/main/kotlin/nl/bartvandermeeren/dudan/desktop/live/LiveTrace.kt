@@ -41,6 +41,7 @@ internal class LiveTrace(private val scope: CoroutineScope, folder: File) {
         latest.value = path
         val keys = listOf(
             prefs.openAiApiKey, prefs.sttApiKey, prefs.decisionApiKey, prefs.geminiApiKey,
+            prefs.typeSafeApiKey, prefs.openRouterApiKey,
             prefs.chatGpt.accessToken, prefs.chatGpt.refreshToken,
         ).map(String::trim).filter(String::isNotBlank).distinct().sortedByDescending(String::length)
         val recording = TraceSession(scope, path, keys) {
