@@ -22,6 +22,8 @@ Dudan sends the picture through your configured file upload service. If that mom
 - **Accepted** means Booper returned a run ID. **Follow-up sent** means Booper accepted the extra instruction. The work can finish after you close Windows. If the connection drops, Dudan checks the run by ID.
 - **Uncertain** means Dudan can’t tell whether Booper received the request. Check that chat before asking again. Dudan blocks further automatic delivery to the thread.
 
+If a new request didn’t reach Clark, repeat the full assignment. If you ask a follow-up first, Dudan can ask for the original details. It keeps only the short title of the last unsent assignment for this purpose.
+
 The Live bar shows a short reply or question. Choose **Open chat** to read the rest. To keep your document in front, say “Clark, what did you find out about the deployment?” Dudan shows the latest answer it has for that investigation.
 
 Restarting Dudan or switching accounts clears the list used for voice routing. Open the chat on Windows or Android with the same Booper account to see later results.

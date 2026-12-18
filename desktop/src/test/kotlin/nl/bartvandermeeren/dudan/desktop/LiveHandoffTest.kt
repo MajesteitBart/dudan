@@ -422,6 +422,27 @@ class LiveHandoffTest {
         }
     }
 
+    @Test fun followUpQueuedDuringFailedCreationAsksForTheOriginalAssignment() {
+        val mock = Booper().apply {
+            holdCreation = true
+            creationReply = MockResponse().setResponseCode(503)
+        }
+        exercise(mock) {
+            val first = CompletableDeferred<LiveReceipt>()
+            val next = CompletableDeferred<LiveReceipt>()
+            val queued = binding.submit(deployment) { first.complete(it) }
+            while (mock.created.isEmpty()) delay(5)
+            assertEquals(queued, binding.submit(migration) { next.complete(it) })
+            mock.allowCreation.countDown()
+            assertEquals(LiveStatus.Unavailable, first.await().status)
+            assertEquals(LiveStatus.NotSent, next.await().status)
+            assertEquals(1, mock.created.size)
+            assertTrue(mock.runs.isEmpty())
+            binding.reset()
+            assertTrue(binding.routingAssignments().isEmpty())
+        }
+    }
+
     @Test fun missingReceiptDoesNotReplayOrReleaseQueuedFollowUp() {
         val mock = Booper().apply {
             receipt = MockResponse().setResponseCode(503).setHeader("Retry-After", "0")

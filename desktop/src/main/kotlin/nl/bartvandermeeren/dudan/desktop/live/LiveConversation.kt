@@ -1044,7 +1044,7 @@ internal class LiveConversation(
             partial = false,
             pending = approvals.pending.value != null,
             assignments = if (!addressed.containsMatchIn(text)) emptyList()
-            else handoff?.assignments().orEmpty().takeLast(8).map { it.id to it.routingSummary() },
+            else handoff?.routingAssignments().orEmpty().takeLast(8).map { it.id to it.routingSummary() },
             recentVisualChanges = recentVisuals,
             openWindows = cachedOpenWindows.take(10),
             activeRules = activeRules,
@@ -1430,7 +1430,7 @@ internal class LiveConversation(
         mutable.update { it.copy(receipt = caption) }
         // Accepted and uncertain runs already produce Clark notifications. A refused
         // submission has no run and needs its own visible feedback in the bar.
-        if (receipt.status in listOf(LiveStatus.Ambiguous, LiveStatus.Unavailable, LiveStatus.MissingScreen)) reply(caption)
+        if (receipt.status in listOf(LiveStatus.Ambiguous, LiveStatus.Unavailable, LiveStatus.MissingScreen, LiveStatus.NotSent)) reply(caption)
         else onOverlaySync(state.value)
     }
 
@@ -1622,6 +1622,10 @@ internal class LiveConversation(
 }
 
 internal fun LiveReceipt.caption() = when (status) {
+    LiveStatus.NotSent -> liveText(
+        "The earlier request didn’t reach Clark. Please repeat the full assignment.",
+        "Clark heeft het vorige verzoek niet ontvangen. Herhaal de volledige opdracht.",
+    )
     LiveStatus.StopRequested -> liveText(
         "Couldn’t send a pause. Requested a stop for this run.",
         "Pauzeren lukte niet. Ik heb gevraagd deze taak te stoppen.",

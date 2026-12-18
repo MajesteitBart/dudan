@@ -18,10 +18,12 @@ import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.UploadClient
 import nl.bartvandermeeren.dudan.data.placementAccount
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
+import nl.bartvandermeeren.dudan.desktop.LiveHandoffTest
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.mockwebserver.MockResponse
 import okio.Buffer
 import java.util.concurrent.ConcurrentLinkedQueue
 import org.junit.Assert.*
@@ -411,6 +413,41 @@ class LiveClarkRoutingTest {
         } finally {
             observer.close()
             scope.cancel()
+        }
+    }
+
+    @Test fun followUpToUnsentJobAsksForWholeRequestAndExplicitRepeatCanStartIt() {
+        val mock = LiveHandoffTest.Booper().apply { creationReply = MockResponse().setResponseCode(503) }
+        LiveHandoffTest().exercise(mock) {
+            val helper = FakeLiveHelper().apply { start() }
+            val conversation = session(scope, helper, binding) { fail("Unexpected desktop instruction") }
+            val job = "Clark, investigate the deployment failure."
+            try {
+                conversation.start(prefs, shareImmediately = true)
+                conversation.state.first { it.connected && it.sharing }
+                decisions += "Assign"
+                conversation.speech(job, final = true, id = "unavailable")
+                conversation.state.first { it.reply == LiveReceipt(LiveStatus.Unavailable).caption() }
+                assertTrue(binding.assignments().isEmpty())
+                assertEquals(LiveAssignmentState.NotSent, binding.routingAssignments().single().status)
+                mock.creationReply = null
+                decisions += "FollowUp0"
+                conversation.speech("Clark, check whether yesterday's migration had anything to do with it.", true, "follow")
+                conversation.state.first { it.reply == LiveReceipt(LiveStatus.NotSent).caption() }
+                assertTrue("$job [NotSent]" in prompts.last())
+                assertEquals(1, mock.created.size)
+                assertTrue(mock.runs.isEmpty())
+
+                decisions += "Assign"
+                conversation.speech(job, final = true, id = "explicit-retry")
+                binding.notifications.first { notes -> notes.any { it.kind == LiveClarkNotificationKind.Accepted } }
+                assertEquals(2, mock.created.size)
+                assertEquals(1, mock.runs.size)
+                assertEquals(job, mock.runs.single().getValue("input").jsonPrimitive.content)
+                assertEquals(binding.assignments(), binding.routingAssignments())
+            } finally {
+                conversation.stop()
+            }
         }
     }
 

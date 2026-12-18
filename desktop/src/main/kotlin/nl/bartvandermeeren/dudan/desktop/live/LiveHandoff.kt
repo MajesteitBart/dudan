@@ -24,6 +24,7 @@ enum class LiveAssignmentState {
     Completed,
     Paused,
     NeedsApproval,
+    NotSent,
     Uncertain,
 }
 
@@ -47,7 +48,7 @@ data class LiveAssignmentRequest(
     val screen: ClarkScreen? = null,
 )
 
-enum class LiveStatus { Queued, Accepted, Uncertain, Ambiguous, Unavailable, MissingScreen, StopRequested }
+enum class LiveStatus { Queued, Accepted, Uncertain, Ambiguous, Unavailable, MissingScreen, StopRequested, NotSent }
 data class LiveReceipt(val status: LiveStatus, val assignmentId: String? = null)
 
 enum class LiveClarkNotificationKind {
@@ -73,6 +74,9 @@ private val EmptyClarkNotifications: StateFlow<List<LiveClarkNotification>> =
 
 interface LiveHandoff {
     fun assignments(): List<LiveAssignment>
+
+    /** A recent unsent brief can disambiguate a follow-up, but is never a chat to open. */
+    fun routingAssignments(): List<LiveAssignment> = assignments()
 
     /**
      * Nonblocking. Reuse the same requestId for the same decision. Only the original submission
@@ -165,6 +169,7 @@ internal class LiveHandoffBinding(
     }
 
     private val targets = linkedMapOf<String, Target>()
+    private var lastUnsent: Pair<String, LiveAssignment>? = null
     private val receipts = mutableMapOf<String, LiveReceipt>()
     private val emittedNotificationIds = mutableSetOf<String>()
     private val _notifications = MutableStateFlow<List<LiveClarkNotification>>(emptyList())
@@ -190,6 +195,10 @@ internal class LiveHandoffBinding(
         val account = currentAccount() ?: return emptyList()
         return targets.values.filter { it.account == account }.map { it.snapshot() }
     }
+
+    @Synchronized
+    override fun routingAssignments(): List<LiveAssignment> =
+        assignments() + listOfNotNull(lastUnsent?.takeIf { it.first == currentAccount() }?.second)
 
     @Synchronized
     override fun dismissNotification(id: String) {
@@ -223,6 +232,7 @@ internal class LiveHandoffBinding(
     fun reset() {
         targets.values.forEach { it.generation++ }
         targets.clear()
+        lastUnsent = null
         // A delayed duplicate decision must not turn into a new assignment on another account.
         // Keep only the opaque request IDs, without old thread IDs, titles or delivery details.
         receipts.replaceAll { _, _ -> LiveReceipt(LiveStatus.Unavailable) }
@@ -232,6 +242,7 @@ internal class LiveHandoffBinding(
 
     @Synchronized
     fun forget(id: String) {
+        if (lastUnsent?.second?.id == id) lastUnsent = null
         targets.remove(id)?.let { it.generation++ }
         _notifications.value = _notifications.value.filterNot { it.sessionId == id }
     }
@@ -257,6 +268,10 @@ internal class LiveHandoffBinding(
             request.brief.length > MAX_BRIEF_CHARS || request.context.orEmpty().length > MAX_CONTEXT_CHARS) return refused
         receipts[request.requestId]?.let { receipt ->
             return receipt.takeIf { targets[it.assignmentId]?.account == account } ?: refused
+        }
+        val unsent = lastUnsent?.takeIf { it.first == account }?.second
+        if (request.followUp && unsent != null && (request.assignmentId == null || request.assignmentId == unsent.id)) {
+            return LiveReceipt(LiveStatus.NotSent)
         }
         val screen = request.screen
         val uploader = if (screen == null) null else uploaderFor(account)?.takeIf { screen.shared() }
@@ -316,7 +331,11 @@ internal class LiveHandoffBinding(
                 ChatEngine.LiveDelivery.StopRequested -> LiveStatus.StopRequested
                 ChatEngine.LiveDelivery.Accepted -> LiveStatus.Accepted
                 ChatEngine.LiveDelivery.Uncertain -> LiveStatus.Uncertain
-                ChatEngine.LiveDelivery.Unavailable -> if (screen != null) LiveStatus.MissingScreen else LiveStatus.Unavailable
+                ChatEngine.LiveDelivery.Unavailable -> when {
+                    request.followUp && target.status == LiveAssignmentState.NotSent && currentAccount() == account -> LiveStatus.NotSent
+                    screen != null -> LiveStatus.MissingScreen
+                    else -> LiveStatus.Unavailable
+                }
             }
             val receipt = LiveReceipt(status, id)
             synchronized(this@LiveHandoffBinding) {
@@ -325,6 +344,7 @@ internal class LiveHandoffBinding(
                     LiveStatus.Accepted, LiveStatus.StopRequested -> {
                         target.sessionCreated = true
                         if (target.account == currentAccount() && targets[id] === target) {
+                            if (!request.followUp && lastUnsent?.first == account) lastUnsent = null
                             target.paused = request.pause
                             if (request.pause) {
                                 if (status == LiveStatus.StopRequested || target.status != LiveAssignmentState.NeedsApproval) {
@@ -382,6 +402,12 @@ internal class LiveHandoffBinding(
                                 System.currentTimeMillis(),
                             ))
                         } else if (!request.followUp && !target.paused && !target.sessionCreated) {
+                            // Keep no pixels, drafts or retryable payload. The model can identify
+                            // the missing thread and ask for a new, complete instruction.
+                            if (current(target, myGeneration)) {
+                                target.status = LiveAssignmentState.NotSent
+                                lastUnsent = account to LiveAssignment(id, target.title, target.status)
+                            }
                             targets.remove(id)
                         } else if (request.followUp && !target.paused && !target.uncertain && target.latestReply.isNotBlank()) {
                             target.status = LiveAssignmentState.Completed
