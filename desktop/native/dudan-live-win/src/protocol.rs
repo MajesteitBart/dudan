@@ -161,6 +161,9 @@ pub enum Command {
         #[serde(default)]
         timeout_ms: Option<u64>,
     },
+    Reflex {
+        rule: crate::reflex::Rule,
+    },
     Move {
         x: i32,
         y: i32,

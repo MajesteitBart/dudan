@@ -2083,6 +2083,7 @@ class LiveSessionController(
         val candidates = uiList.elements.forSelection(targetPhrase)
         val sel = lunaTargetSelector.select(
             goal = effectiveGoal,
+            subStep = if ("reflex" in helper.capabilities) REFLEX_SELECTION else "",
             controls = candidates,
             prefs = prefs,
             activeWindow = uiList.activeWindow,
@@ -3132,6 +3133,9 @@ class LiveSessionController(
             run.totalCaptureMs += detail.frame.captureMs
             memory.recordAnchor(run.task, frame, detail.box)
         }
+        val allowReflex = conversation.active && conversation.state.value.sharing && !conversation.state.value.paused &&
+            "reflex" in helper.capabilities && run.decisionRisk == ActionRisk.Safe && !run.sendingMessage &&
+            !run.messageSent && !isConsequentialUtterance(run.effectiveGoal) && frame.monitorIndex !in rejectedMonitors
         val req = PlannerRequest(
             goal = run.effectiveGoal,
             frame = frame,
@@ -3140,7 +3144,8 @@ class LiveSessionController(
             iteration = iteration,
             sessionSummary = if (conversation.active) {
                 "Hands-free conversation. " + memory.plannerContext(budget.boundedContextSummary()) +
-                    "\nRecent conversation for reference only: " + memory.recentForGoal().takeLast(5).joinToString("\n")
+                    "\nRecent conversation for reference only: " + memory.recentForGoal().takeLast(5).joinToString("\n") +
+                    if (allowReflex) REFLEX_GUIDANCE else ""
             } else budget.boundedContextSummary(),
             monitors = knownMonitors,
             excludedMonitors = rejectedMonitors,
@@ -3171,6 +3176,7 @@ class LiveSessionController(
         run.discardRemainingInTurn = false
 
         trace("planner.request")
+        var reflex: ReflexCommand? = null
         planner.streamPlan(req, prefs).collect { event ->
             checkExecutionCurrent(run.execGen)
             when (event) {
@@ -3196,6 +3202,9 @@ class LiveSessionController(
                         "iteration" to iteration, "elapsedMs" to event.elapsedMs)
                     if (run.discardRemainingInTurn) {
                         LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
+                    } else if (event.command is ReflexCommand) {
+                        reflex = event.command
+                        run.discardRemainingInTurn = true
                     } else {
                         handleStreamedCommand(run, event, frame, prefs)
                         if (isNativeInput(event.command)) run.lastInputCompletedMs = System.currentTimeMillis()
@@ -3203,6 +3212,28 @@ class LiveSessionController(
                 }
             }
         }
+        // Consume the planner stream before review. No follow-up plan or replay after a rule.
+        val command = reflex ?: return
+        run.finished = true
+        run.lastMessageText = null
+        val target = command.takeIf { allowReflex && !run.actedOnFrame && run.lastInput == null }
+            ?.ground(frame, run.currentUiElements)
+        if (target == null) {
+            run.finalCaption = liveText("I can’t safely repeat that click.", "Ik kan die klik niet veilig herhalen.")
+            return
+        }
+        val reviewed = approvedFrame(run, frame, command, null, false, target)
+        checkExecutionCurrent(run.execGen)
+        check(conversation.active && conversation.state.value.sharing && !conversation.state.value.paused)
+        activeTaskTitle = target.caption
+        _state.update { it.copy(phase = LivePhase.Acting, statusText = target.caption, distilledTask = target.caption) }
+        updateOverlay("acting", target.caption, subPill = target.caption, monitor = frame.monitorIndex)
+        checkExecutionCurrent(run.execGen)
+        val (count, reason) = helper.guardedInput(reviewed, run.actionGen) { helper.reflex(target.rule, run.actionGen) }
+        checkExecutionCurrent(run.execGen)
+        LiveTrace.current()?.event("reflex.stopped", "clicks" to count, "reason" to reason)
+        run.commandsRun += count
+        run.finalCaption = liveText("Rule stopped after $count clicks.", "Regel gestopt na $count klikken.")
     }
 
     // The planner can rename a button between frames. UIA can also renumber controls.
@@ -3730,15 +3761,16 @@ class LiveSessionController(
         cmd: LiveCommand,
         resolvedElementPoint: Pair<Int, Int>?,
         sendMessage: Boolean,
+        reflex: ReflexTarget? = null,
     ): HelperFrame {
-        val target = when (cmd) {
+        val target = reflex?.point ?: when (cmd) {
             is LiveCommand.Click -> cmd.x to cmd.y
             is LiveCommand.ClickElement -> resolvedElementPoint?.let { (sx, sy) -> frame.toImagePoint(sx, sy) }
             else -> null
         }
         val fingerprint = buildApprovalFingerprint(frame, run.currentUiElements)
         val detail = listOf(
-            if (sendMessage) run.taskTitle else cmd.approvalLabel(),
+            reflex?.review ?: if (sendMessage) run.taskTitle else cmd.approvalLabel(),
             fingerprint.take(110),
         ).filter { it.isNotBlank() }.distinct().joinToString("\n")
         helper.setActing(false, gen = run.actionGen)

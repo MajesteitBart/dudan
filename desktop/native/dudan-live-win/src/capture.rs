@@ -371,7 +371,7 @@ impl DxgiMonitor {
         }
     }
 
-    fn grab(&mut self, timeout_ms: u32) -> Result<bool, ()> {
+    fn grab(&mut self, timeout_ms: u32, incremental: bool) -> Result<bool, ()> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
@@ -388,6 +388,9 @@ impl DxgiMonitor {
                 if desc.Width != self.width || desc.Height != self.height {
                     return Err(());
                 }
+                let regions = (incremental && !self.last_bgra.is_empty())
+                    .then(|| crate::reflex::damage::regions(&self.dupl, self.width, self.height))
+                    .flatten();
                 self.context.CopyResource(&self.staging, &tex);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
@@ -398,10 +401,15 @@ impl DxgiMonitor {
                 self.last_bgra.resize(total, 0);
                 let src_base = mapped.pData as *const u8;
                 let pitch = mapped.RowPitch as usize;
-                for y in 0..self.height as usize {
-                    let src = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
-                    let dst = &mut self.last_bgra[y * row_bytes..(y + 1) * row_bytes];
-                    dst.copy_from_slice(src);
+                let full = [RECT { left: 0, top: 0, right: self.width as i32, bottom: self.height as i32 }];
+                for r in regions.as_deref().unwrap_or(&full) {
+                    let offset = r.left as usize * 4;
+                    let len = (r.right - r.left) as usize * 4;
+                    for y in r.top as usize..r.bottom as usize {
+                        let src = std::slice::from_raw_parts(src_base.add(y * pitch + offset), len);
+                        let start = y * row_bytes + offset;
+                        self.last_bgra[start..start + len].copy_from_slice(src);
+                    }
                 }
                 self.context.Unmap(&self.staging, 0);
                 Ok(())
@@ -414,7 +422,7 @@ impl DxgiMonitor {
 }
 
 /// Fast GDI BitBlt capture for any virtual-desktop rectangle (respects WDA_EXCLUDEFROMCAPTURE on Win10 2004+).
-fn capture_gdi_rect(
+pub(crate) fn capture_gdi_rect(
     x: i32,
     y: i32,
     width: i32,
@@ -835,12 +843,13 @@ impl CaptureService {
     /// Acquires raw BGRA for monitor `idx` (using the per-monitor DXGI cache with GDI fallback)
     /// and invokes `f(&bgra, width, height, backend)` with zero extra full-frame copies.
     /// When `gdi_crop` is provided and DXGI is unavailable, GDI BitBlts ONLY the cropped rect.
-    fn with_monitor_bgra<R>(
+    pub(crate) fn with_monitor_bgra<R>(
         &self,
         monitors: &[MonitorInfo],
         idx: usize,
         warm_timeout_ms: u32,
         gdi_crop: Option<(i32, i32, u32, u32)>,
+        incremental: bool,
         f: impl FnOnce(&[u8], u32, u32, bool, &'static str) -> Result<R, String>,
     ) -> Result<R, String> {
         let mon = &monitors[idx];
@@ -888,7 +897,7 @@ impl CaptureService {
             } else {
                 warm_timeout_ms
             };
-            match d.grab(timeout) {
+            match d.grab(timeout, incremental) {
                 Ok(true) => {
                     return f(&d.last_bgra, d.width, d.height, false, "dxgi");
                 }
@@ -977,6 +986,7 @@ impl CaptureService {
             idx,
             4,
             gdi_crop,
+            false,
             |bgra, w, h, already_cropped, backend| {
                 let stamp = now_ms();
                 let cursor = cursor_pos();
@@ -1068,7 +1078,7 @@ impl CaptureService {
         let mon = &monitors[idx];
 
         let changed =
-            self.with_monitor_bgra(&monitors, idx, 0, None, |bgra, w, h, _, backend| {
+            self.with_monitor_bgra(&monitors, idx, 0, None, false, |bgra, w, h, _, backend| {
                 let stamp = now_ms();
                 let cursor = cursor_pos();
                 changes.sample(bgra, w, h);

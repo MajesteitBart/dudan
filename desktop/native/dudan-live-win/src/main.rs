@@ -6,6 +6,7 @@ mod motion;
 mod overlay;
 mod privacy;
 mod protocol;
+mod reflex;
 mod synthetic_smoke;
 mod uia;
 
@@ -330,7 +331,9 @@ fn main() {
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
-                    if matches!(&result, Err(error) if error == privacy::BLOCKED) {
+                    if matches!(&result, Err(error) if error == privacy::BLOCKED)
+                        || matches!(&result, Ok(data) if data["reason"] == privacy::BLOCKED)
+                    {
                         guard.cancel_for_generation(Some(generation));
                         ticket = None;
                         out_queue.block_stream(&capture);
@@ -423,6 +426,7 @@ fn main() {
             "authorize_turn",
             "uia",
             "uia_focus",
+            "reflex",
             "excel_table",
             "excel_bar_chart",
             "arrange_window",
@@ -513,6 +517,7 @@ fn main() {
             }
             cmd @ (Command::AuthorizeTurn { .. }
             | Command::Snapshot { .. }
+            | Command::Reflex { .. }
             | Command::Move { .. }
             | Command::Click { .. }
             | Command::Drag { .. }
@@ -808,6 +813,7 @@ fn worker_command(
     let mut is_launch = false;
 
     let response_data = match cmd {
+        Command::Reflex { rule } => return Ok(reflex::run(rule, &action, capture)),
         Command::Move { x, y, speed } => {
             move_cursor(x, y, CursorSpeed::parse(speed.as_deref()), &action)?;
             json!({})
@@ -940,6 +946,7 @@ mod tests {
         let capture = CaptureService::new();
         for cmd in [
             json!({"cmd":"press","gen":3,"chord":"a"}),
+            json!({"cmd":"reflex","gen":3,"rule":{"hwnd":1,"title":"Test","monitor":0,"crop":{"x":2,"y":3,"width":20,"height":20},"proof":[],"seconds":1,"limit":1,"threshold":95}}),
             json!({"cmd":"type_text","text":"demo","source_frame":1}),
             json!({"cmd":"click","x":1,"y":1,"gen":4,"source_frame":1}),
             json!({"cmd":"drag","x1":0,"x2":1,"y1":0,"y2":1,"gen":3,"source_frame":1}),

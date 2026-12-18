@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moving target | Dudan Live</title>
+<style>
+  * { box-sizing: border-box }
+  html { scrollbar-gutter: stable }
+  body { margin: 0; padding: 2vh 3vw; background: #10191e; color: #eef5f7; font: 16px system-ui, sans-serif; font-variant-numeric: tabular-nums }
+  header, footer { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.5rem }
+  h1 { font-size: 1.25rem; margin: 0 auto 0 0 }
+  p { color: #c6d6dc; margin: .6rem 0 }
+  canvas { display: block; width: 100%; height: 66vh; background: #f5f7fa; border-radius: 12px; cursor: crosshair; touch-action: manipulation }
+  footer { margin: 1rem 0 }
+  button { border: 0; background: #9af4d1; color: #10232c; font: inherit; font-weight: 600; padding: .75rem 1.2rem; border-radius: 8px; cursor: pointer }
+  pre { font-size: .85rem; color: #c6d6dc; white-space: pre-wrap }
+</style>
+<header>
+  <h1>Moving target</h1>
+  <strong id="time">60 s</strong>
+  <span id="counts">0 hits · 0 misses · 0 wrong</span>
+</header>
+<p id="hint">Click the red circle with a white ring to start. Keep clicking each new one for 60 seconds.</p>
+<canvas aria-label="Moving target practice area"></canvas>
+<footer>
+  <button id="save" hidden>Export JSON</button>
+  <button id="reset" hidden>Run again</button>
+  <span id="status">The first circle is for practice. Keep the window in view and at the same size.</span>
+</footer>
+<pre id="log"></pre>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
+const durationMs = 60000, radius = 30;
+const seed = Number(new URLSearchParams(location.search).get('seed') ?? crypto.getRandomValues(new Uint32Array(1))[0]) >>> 0;
+let state = seed;
+function random() {
+  state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+  return state / 4294967296;
+}
+
+const run = {group:'moving', id:'moving-' + seed, kind:'live', source:'app', variant:'canvas',
+  seed, durationMs, start:0, clicks:[], targets:[], expired:0, complete:false};
+let width, height, target, center, hits = 0, wrong = 0, phase = 'practice';
+function drawDisc({x, y}, style = 'target') {
+  ctx.fillStyle = style === 'orange' ? '#f38728' : '#dc2041';
+  ctx.beginPath();
+  if (style === 'square') ctx.rect(x - radius, y - radius, radius * 2, radius * 2);
+  else ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(x, y, style === 'dot' ? 8 : 15, 0, Math.PI * 2);
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = ctx.fillStyle = '#fff';
+  if (style === 'dot') ctx.fill();
+  else ctx.stroke();
+}
+function render(now) {
+  ctx.clearRect(0, 0, width, height);
+  if (!target) return;
+  const dx = Math.round(target.motion * Math.sin((now - target.appearedAt) / 160));
+  center = {x:target.x + dx, y:target.y};
+  if (target.decoy) drawDisc(target.decoy, target.decoy.style);
+  drawDisc(center);
+}
+function practice() {
+  width = canvas.clientWidth;
+  height = canvas.clientHeight;
+  const ratio = devicePixelRatio;
+  canvas.width = Math.round(width * ratio);
+  canvas.height = Math.round(height * ratio);
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  target = {x:Math.round(width / 2), y:Math.round(height / 2), motion:0, appearedAt:0};
+  render(0);
+}
+function position() {
+  return {x:Math.round(72 + random() * (width - 144)), y:Math.round(40 + random() * (height - 80))};
+}
+function next(now) {
+  // The practice disc is stationary. After that use the previous spawn point.
+  const previous = run.targets.at(-1) ?? center;
+  let pos;
+  do { pos = position(); } while (Math.hypot(pos.x - previous.x, pos.y - previous.y) < 110);
+  target = {...pos, appearedAt:now, motion:random() < .4 ? 32 : 0, lifetime:random() < .12 ? 120 : 850};
+  if (random() < .55) {
+    let other;
+    do { other = position(); } while (Math.hypot(pos.x - other.x, pos.y - other.y) < 110);
+    target.decoy = {...other, style:['square', 'dot', 'orange'][Math.floor(random() * 3)]};
+  }
+  run.targets.push(target);
+}
+function update(event) {
+  byId('counts').textContent = hits + ' hits · ' + run.expired + ' misses · ' + wrong + ' wrong';
+  byId('log').textContent = [JSON.stringify(event), ...byId('log').textContent.split('\n').slice(0, 2)].join('\n');
+}
+function expire(at) {
+  target.expiredAt = at;
+  run.expired++;
+  update(target);
+  target = null;
+}
+function finish(complete) {
+  phase = 'done';
+  run.complete = complete;
+  if (target) expire(Math.min(performance.now(), run.start + durationMs));
+  render(0);
+  byId('time').textContent = complete ? '0 s' : 'Stopped';
+  byId('hint').textContent = complete ? 'Time’s up. Export this run to score it.' : 'Run interrupted by a resize or hidden tab. Try again.';
+  byId('status').textContent = 'Seed ' + seed;
+  byId('save').hidden = byId('reset').hidden = false;
+}
+function frame() {
+  if (phase !== 'running') return;
+  const now = performance.now(), left = run.start + durationMs - now;
+  if (left <= 0) return finish(true);
+  if (target && now - target.appearedAt >= target.lifetime) expire(now);
+  if (!target) next(now);
+  render(now);
+  byId('time').textContent = Math.ceil(left / 1000) + ' s';
+  requestAnimationFrame(frame);
+}
+document.addEventListener('click', event => {
+  if (!event.isTrusted || phase === 'done') return;
+  const rect = canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left, y = event.clientY - rect.top, at = performance.now();
+  const outside = event.target !== canvas;
+  const hit = !outside && !!target && Math.hypot(x - center.x, y - center.y) <= radius;
+  if (phase === 'practice') {
+    if (!hit) return;
+    if (width < 400 || height < 240) {
+      byId('hint').textContent = 'Enlarge the window and click again.';
+      return;
+    }
+    Object.assign(run, {width, height, devicePixelRatio, start:at});
+    phase = 'running';
+    byId('status').textContent = 'Latest events in milliseconds and canvas pixels';
+    byId('hint').textContent = 'Click only the red circle with a white ring.';
+    target = null;
+    render(at);
+    requestAnimationFrame(frame);
+    return;
+  }
+  if (at >= run.start + durationMs) return finish(true);
+  const click = {at, x, y, hit, outside, appearedAt:target?.appearedAt ?? null, center:target ? center : null};
+  run.clicks.push(click);
+  if (hit) {
+    hits++;
+    target.hitAt = at;
+    target = null;
+    render(at);
+  } else wrong++;
+  update(click);
+});
+window.addEventListener('resize', () => {
+  if (phase === 'running') finish(false);
+  else if (phase === 'practice') practice();
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && phase === 'running') finish(false);
+});
+byId('reset').onclick = () => location.reload();
+byId('save').onclick = () => {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify([run])], {type:'application/json'}));
+  link.download = run.id + '.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+practice();
+</script>
+</html>
