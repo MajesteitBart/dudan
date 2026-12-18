@@ -166,7 +166,7 @@ internal class FakeLiveHelper(
                 ?: (0x10000L + ((picked.monitorIndex.toString() + "|" + picked.activeWindow).hashCode().toLong() and 0xFFFFL)),
             windows = if (includeWindows) (allWindows ?: picked.windows) else null,
             monitors = if (includeWindows) monitors.ifEmpty { picked.monitors } else null,
-        )
+        ).asMaskedFixture()
     }
 
     override suspend fun ringList(limit: Int): List<HelperRingMeta> = emptyList()
@@ -715,7 +715,7 @@ class DudanLiveTest {
             )
             val req = PlannerRequest(
                 goal = "click search",
-                frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 2560, screenHeight = 1440, jpegB64 = "AA=="),
+                frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 2560, screenHeight = 1440, jpegB64 = "AA==").asMaskedFixture(),
                 windows = emptyList(),
                 history = emptyList(),
                 iteration = 1,
@@ -1033,6 +1033,13 @@ class DudanLiveTest {
                 waitForText("Reset context")
                 onNodeWithText("Reset context").performScrollTo()
                 shot("dudan-live-settings-en-advanced")
+                waitForText("No outgoing data recorded.")
+                sampleOutgoingData(vm.live.budget.egress)
+                waitForText("Images (2)")
+                onNodeWithText("Counts include", substring = true).performScrollTo()
+                shot("dudan-live-egress-en")
+                onNodeWithText("Reset context").performScrollTo().performClick()
+                waitForText("No outgoing data recorded.")
             }
 
             runBlocking {
@@ -1061,12 +1068,26 @@ class DudanLiveTest {
                 onNodeWithText("OpenAI-verbinding").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-nl")
+                onNodeWithText("Geavanceerd").performScrollTo().performClick()
+                waitForText("Geen uitgaande gegevens geregistreerd.")
+                sampleOutgoingData(vm.live.budget.egress)
+                waitForText("Afbeeldingen (2)")
+                onNodeWithText("Ook herhaalde", substring = true).performScrollTo()
+                shot("dudan-live-egress-nl")
             }
         } finally {
             scope.cancel()
             root.deleteRecursively()
             Locale.setDefault(locale)
         }
+    }
+
+    private fun sampleOutgoingData(gate: EgressGate) = runBlocking {
+        val jpeg = FakeLiveHelper().snapshot(includeWindows = false).jpegB64
+        val screen = nl.bartvandermeeren.dudan.chat.PreparedImage(
+            Base64.getDecoder().decode(jpeg), "data:image/jpeg;base64,$jpeg",
+        )
+        repeat(2) { gate.handoff("https://chat.example.test", "Synthetic", screen) {} }
     }
 
     @Test
@@ -2099,7 +2120,7 @@ class DudanLiveTest {
             )
             val req = PlannerRequest(
                 goal = "scroll",
-                frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 1920, screenHeight = 1080, jpegB64 = "AA=="),
+                frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 1920, screenHeight = 1080, jpegB64 = "AA==").asMaskedFixture(),
                 windows = emptyList(),
                 history = emptyList(),
                 iteration = 1,

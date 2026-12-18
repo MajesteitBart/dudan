@@ -331,6 +331,8 @@ private val STOPWORDS: Set<String> = setOf(
 internal class LiveHandoffBinding(
     private val engine: ChatEngine,
     private val scope: CoroutineScope,
+    private val egress: EgressGate = EgressGate(),
+    private val destination: () -> String? = { null },
     private val currentAccount: () -> String?,
 ) : LiveHandoff {
     private class Target(val account: String, val title: String) {
@@ -441,7 +443,7 @@ internal class LiveHandoffBinding(
                 timestampMs = System.currentTimeMillis(),
             ),
         )
-        scope.launch { engine.stopLive(id) }
+        scope.launch { egress.handoff(destination(), id, null) { engine.stopLive(id) } }
         return LiveReceipt(LiveStatus.Accepted, id)
     }
 
@@ -487,14 +489,16 @@ internal class LiveHandoffBinding(
             val createSession = synchronized(this@LiveHandoffBinding) { !target.sessionCreated }
             val text = formatLiveAssignmentInput(request.brief, request.context)
             val delivery = if (!current(target, myGeneration)) ChatEngine.LiveDelivery.Unavailable else {
-                engine.handoffLive(
-                    thread = target.thread,
-                    create = createSession,
-                    account = account,
-                    requestId = request.requestId,
-                    text = text,
-                    allowResume = resuming,
-                ) { current(target, myGeneration) }
+                egress.handoff(destination(), text, null) {
+                    engine.handoffLive(
+                        thread = target.thread,
+                        create = createSession,
+                        account = account,
+                        requestId = request.requestId,
+                        text = text,
+                        allowResume = resuming,
+                    ) { current(target, myGeneration) }
+                }
             }
             val status = when (delivery) {
                 ChatEngine.LiveDelivery.Accepted -> LiveStatus.Accepted

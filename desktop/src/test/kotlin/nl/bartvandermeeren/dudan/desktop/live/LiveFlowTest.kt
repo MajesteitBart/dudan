@@ -368,7 +368,7 @@ class LiveFlowTest {
             server.start(java.net.InetAddress.getLoopbackAddress(), 0)
             val prefs = LivePrefs(openAiApiKey = "fixture", plannerBaseUrl = server.url("/v1").toString())
             val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false)
-            val request = PlannerRequest("Look here", HelperFrame(jpegB64 = "AA=="), emptyList(), emptyList(), 1)
+            val request = PlannerRequest("Look here", HelperFrame(jpegB64 = "AA==").asMaskedFixture(), emptyList(), emptyList(), 1)
             val running = launch { planner.streamPlan(request, prefs).collect {} }
             assertNotNull(withContext(Dispatchers.IO) { server.takeRequest(3, TimeUnit.SECONDS) })
             withTimeout(1_500L) { running.cancelAndJoin() }

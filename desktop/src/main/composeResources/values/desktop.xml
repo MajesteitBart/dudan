@@ -142,7 +142,14 @@
     <string name="desktop_live_tray_always_on">Always-on listening</string>
     <string name="desktop_live_tray_paused">Paused</string>
     <string name="desktop_live_budget_title">Session usage and estimated cost</string>
-    <string name="desktop_live_budget_detail">Planner calls (%1$d) · Screenshots sent (%2$d)\nLive has no spending limit. Stop Live to end the session.</string>
+    <string name="desktop_live_egress">Outgoing data this session</string>
+    <string name="desktop_live_egress_empty">No outgoing data recorded.</string>
+    <string name="desktop_live_egress_note">Counts include retries and requests that may not have arrived.</string>
+    <string name="desktop_live_egress_text">Text</string>
+    <string name="desktop_live_egress_image">Images</string>
+    <string name="desktop_live_egress_audio">Audio</string>
+    <string name="desktop_live_egress_totals">%1$s (%2$s) · %3$s bytes</string>
+    <string name="desktop_live_budget_detail">Completed planner calls (%1$d) · Planner screenshots (%2$d)\nLive has no spending limit. Stop Live to end the session.</string>
     <string name="desktop_live_reset_context">Reset context</string>
     <string name="desktop_live_state_waiting">Listening</string>
     <string name="desktop_live_state_paused">Microphone paused</string>

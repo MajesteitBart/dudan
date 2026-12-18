@@ -374,7 +374,7 @@ class LiveMemoryTest {
         val handshake = async { planner.prewarm(prefs) }
         try {
             withTimeout(3_000) { warming.await() }
-            val request = PlannerRequest("look", HelperFrame(jpegB64 = "AA=="), emptyList(), emptyList(), 1)
+            val request = PlannerRequest("look", HelperFrame(jpegB64 = "AA==").asMaskedFixture(), emptyList(), emptyList(), 1)
             val events = withTimeout(1_500) { planner.streamPlan(request, prefs).toList() }
             assertFalse(handshake.isCompleted)
             assertEquals("sse", events.filterIsInstance<PlannerEvent.Complete>().single().transport)
@@ -450,7 +450,7 @@ class LiveMemoryTest {
             assertTrue(planner.isWebSocketWarm)
             assertEquals(1, upgrades.get())
 
-            val frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 1920, screenHeight = 1080, jpegB64 = "AA==")
+            val frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 1920, screenHeight = 1080, jpegB64 = "AA==").asMaskedFixture()
             val req1 = PlannerRequest(
                 goal = "open marktplaats",
                 frame = frame,

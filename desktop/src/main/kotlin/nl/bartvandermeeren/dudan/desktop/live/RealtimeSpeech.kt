@@ -105,6 +105,7 @@ class OpenAiRealtimeSpeech internal constructor(
     private val now: () -> Long,
     private val config: RealtimeSpeechConfig = RealtimeSpeechConfig(),
     private val releaseExecutor: Executor = Executor { it.run() },
+    private val egress: EgressGate = EgressGate(),
 ) : RealtimeSpeech {
     constructor(apiKey: String, onEvent: (SpeechEvent) -> Unit) : this(
         apiKey, onEvent, RealtimeSpeechConfig(),
@@ -114,6 +115,7 @@ class OpenAiRealtimeSpeech internal constructor(
         apiKey: String,
         onEvent: (SpeechEvent) -> Unit,
         config: RealtimeSpeechConfig,
+        egress: EgressGate = EgressGate(),
     ) : this(
         apiKey = apiKey,
         onEvent = onEvent,
@@ -126,6 +128,7 @@ class OpenAiRealtimeSpeech internal constructor(
         },
         now = { System.nanoTime() / 1_000_000 },
         config = config,
+        egress = egress,
         // Closing a native capture line can block the Windows UI while the driver drains.
         releaseExecutor = Executor { task ->
             Thread(task, "Release realtime microphone").apply { isDaemon = true }.start()
@@ -190,7 +193,7 @@ class OpenAiRealtimeSpeech internal constructor(
     private val detector = RealtimeVoiceDetector(
         append = { pcm ->
             val audio = Base64.getEncoder().encodeToString(pcm)
-            send("""{"type":"input_audio_buffer.append","audio":"$audio"}""")
+            send("""{"type":"input_audio_buffer.append","audio":"$audio"}""", pcm.size)
         },
         commit = { timing ->
             transcripts.committedLocally(now(), timing)
@@ -224,7 +227,7 @@ class OpenAiRealtimeSpeech internal constructor(
         require(apiKey.isNotBlank())
         val request = Request.Builder().url(ENDPOINT).header("Authorization", "Bearer $apiKey").build()
         lastActivity = now()
-        socket = factory.newWebSocket(request, Listener())
+        socket = egress.socket(factory, request, Listener())
         watchdog.scheduleWithFixedDelay(::checkTimeout, 200, 200, TimeUnit.MILLISECONDS)
         stage(SpeechStage.Connecting)
     }
@@ -355,11 +358,11 @@ class OpenAiRealtimeSpeech internal constructor(
         config.onSessionUpdate?.invoke(update)
     }
 
-    private fun send(payload: String) {
+    private fun send(payload: String, pcmBytes: Int = 0) {
         val ws = checkNotNull(socket)
         // Abort instead of delivering a backlog of old commands.
         if (ws.queueSize() + utf8ByteLength(payload) > 64 * 1024) throw SpeechFault(SpeechFailure.Backpressure)
-        if (!ws.send(payload)) throw SpeechFault(SpeechFailure.Connection)
+        if (!egress.speech(ws, payload, pcmBytes)) throw SpeechFault(SpeechFailure.Connection)
     }
 
     private fun utf8ByteLength(text: String): Long {

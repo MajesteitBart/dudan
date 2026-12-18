@@ -11,6 +11,12 @@ import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Test
 
+/** Test doubles emulate the same mask attestation as the packaged native helper. */
+internal fun HelperFrame.asMaskedFixture(): HelperFrame {
+    FramePrivacy.acceptNative(copy(maskedRegions = 0, foregroundHwnd = 1), expectedWholeScreen = false)
+    return this
+}
+
 class NativeGuardTest {
     private val json = Json { ignoreUnknownKeys = true }
     private val payload = buildJsonObject {

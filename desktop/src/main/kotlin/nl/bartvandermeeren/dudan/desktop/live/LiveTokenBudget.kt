@@ -51,6 +51,7 @@ class LiveTokenBudget(
     val config: LiveSessionBudgetConfig = LiveSessionBudgetConfig(),
     private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
+    internal val egress = EgressGate(clockMs)
     private val lock = Any()
     private var lastActivityMs: Long = clockMs()
 
@@ -213,6 +214,7 @@ class LiveTokenBudget(
         decisionTotalLatencyMs = 0L
         estimatedCostUsd = 0.0
         recentTasks.clear()
+        egress.reset()
     }
 
     /** Legacy Gemini Live setup payload helper retained for existing budget tests. */

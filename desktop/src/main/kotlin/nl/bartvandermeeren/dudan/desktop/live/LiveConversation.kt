@@ -316,7 +316,7 @@ internal class LiveConversation(
         val windows = if (!state.value.sharing) emptyList() else runCatching { helper.listWindows() }
             .onFailure { if (it is CancellationException) throw it }
             .getOrDefault(emptyList())
-        val titles = windows.map { it.title }.filter { it.isNotBlank() }.take(16)
+        val titles = windows.filter { it.focused }.map { it.process.removeSuffix(".exe") }.filter { it.isNotBlank() }
         cachedOpenWindows = titles
         val ruleTriggers = ruleEngine.voiceTriggerRules().map { it.trigger }
         client?.updateSessionKeywords(titles, ruleTriggers)
@@ -1045,6 +1045,7 @@ internal class LiveConversation(
             openWindows = cachedOpenWindows.take(10),
             activeRules = activeRules,
             extendedIntents = true,
+            sharingScreen = state.value.sharing,
             pendingQuestion = state.value.pendingQuestion,
             pendingSendQuestion = memory.task.sendingMessage && state.value.pendingQuestion.isNotBlank(),
         )
@@ -1346,6 +1347,18 @@ internal class LiveConversation(
                 release()
                 reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
             }
+            ConversationIntent.WholeScreenQuestion -> {
+                if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
+                val consent = visuals.consentEpoch
+                replies?.cancel()
+                replies = launchRoute(thinking = true) {
+                    val image = helper.approvedMonitorImage(approvals) {
+                        state.value.sharing && !acting() && visuals.consentEpoch == consent
+                    } ?: return@launchRoute
+                    ensureActive()
+                    reply(answer(text, image))
+                }
+            }
             ConversationIntent.Question -> {
                 if (whatChangedPhrase.containsMatchIn(text)) {
                     val secs = windowSecondsPhrase.find(text)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 300) ?: 15
@@ -1559,6 +1572,9 @@ internal class LiveConversation(
     fun stopSharing() {
         if (!state.value.sharing) return
         debugTrace?.span()?.event("screen.sharing", "enabled" to false)
+        cachedOpenWindows = emptyList()
+        client?.updateSessionKeywords(emptyList())
+        FramePrivacy.clear()
         visuals.stopNow()
         recall.clear()
         scope.launch {
@@ -1646,6 +1662,7 @@ internal class LiveConversation(
         runCatching { client?.close() }
         client = null
         prefs = null
+        FramePrivacy.clear()
         recall.clear()
         memory.clear()
         cachedOpenWindows = emptyList()

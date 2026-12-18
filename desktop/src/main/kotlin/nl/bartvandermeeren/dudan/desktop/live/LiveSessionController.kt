@@ -194,7 +194,7 @@ class LiveSessionController(
     private val controls = LiveControlsLookup(helper)
 
     private val lunaTargetSelector: LunaTargetSelector by lazy {
-        targetSelector ?: LunaTargetSelector(OkHttpClient())
+        targetSelector ?: LunaTargetSelector(OkHttpClient(), budget.egress)
     }
 
     internal data class Overlay(
@@ -275,7 +275,7 @@ class LiveSessionController(
         helper = helper,
         memory = memory,
         factory = speechFactory ?: { apiKey, event ->
-            OpenAiRealtimeSpeech(apiKey = apiKey, onEvent = event, config = speechConfig())
+            OpenAiRealtimeSpeech(apiKey = apiKey, onEvent = event, config = speechConfig(), egress = budget.egress)
         },
         trace = ::trace,
         debugTrace = debugTrace,
@@ -2855,7 +2855,7 @@ class LiveSessionController(
             null
         }
         safeOverlay("done", handoffCaption())
-        onAskAgent(effectiveGoal, screen)
+        budget.egress.handoff(null, effectiveGoal, screen) { onAskAgent(effectiveGoal, screen) }
         recordTelemetry(
             SixClockSample(
                 utterance = utterance,
@@ -3329,7 +3329,7 @@ class LiveSessionController(
                 } else {
                     null
                 }
-                onAskAgent(cmd.prompt, screen)
+                budget.egress.handoff(null, cmd.prompt, screen) { onAskAgent(cmd.prompt, screen) }
                 run.finalCaption = handoffCaption()
             }
             LiveCommand.Stop -> {

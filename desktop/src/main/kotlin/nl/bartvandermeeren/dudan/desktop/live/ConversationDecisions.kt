@@ -6,10 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 
 /** A choice can select a span of the user's own words. It cannot supply an agent prompt. */
 enum class ConversationIntent(val description: String) {
@@ -24,6 +22,7 @@ enum class ConversationIntent(val description: String) {
     End("Explicitly end the listening session itself."),
     Hide("Revoke screen access, keep listening."),
     Question("Answer a question for Dudan without changing the current work."),
+    WholeScreenQuestion("Only for an explicit question about the entire current screen, including other visible windows. Never for a single window, a prior screen, dictation or a command. Ask permission before sharing."),
     Assign("Explicitly addressing Clark with a separate assignment, no local work."),
     FollowUp("Addressing Clark about one existing assignment (including follow-up questions or pausing one assignment), no local work."),
     Both("Explicit Clark assignment or follow-up combined with a separate local desktop instruction at the marked boundary."),
@@ -46,6 +45,7 @@ data class ConversationContext(
     val extendedIntents: Boolean = false,
     val pendingQuestion: String = "",
     val pendingSendQuestion: Boolean = false,
+    val sharingScreen: Boolean = false,
 )
 
 /**
@@ -214,6 +214,8 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
     for (intent in ConversationIntent.entries) {
         val allowed = when (intent) {
             ConversationIntent.Ignore -> true
+            ConversationIntent.WholeScreenQuestion ->
+                ctx.sharingScreen && !continuing && !ctx.partial && !ctx.pending && !toClark
             ConversationIntent.Clarify -> !continuing && ctx.extendedIntents && !ctx.partial && !toClark && !ctx.pending
             ConversationIntent.SendMessage -> ctx.extendedIntents && !ctx.partial && !toClark && !ctx.pending
             ConversationIntent.Replace -> continuing && !ctx.partial && !toClark
@@ -252,7 +254,7 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
 }
 
 /** Unlike hotkey routing, a missing or malformed decision has no local execution fallback. */
-internal class ConversationDecisions(http: OkHttpClient) {
+internal class ConversationDecisions(http: OkHttpClient, private val egress: EgressGate = EgressGate()) {
     private val client = http.newBuilder().retryOnConnectionFailure(false).followRedirects(false)
         .callTimeout(5, TimeUnit.SECONDS).build()
 
@@ -332,10 +334,10 @@ internal class ConversationDecisions(http: OkHttpClient) {
         val req = Request.Builder().url("$base/decisions")
             .header("Authorization", "Bearer ${prefs.openAiApiKey.trim()}")
             .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
+            .build()
         try {
             ensureActive()
-            client.decisionResponse("decision.conversation", req, payload) { raw ->
+            client.decisionResponse(egress, "decision.conversation", req, payload) { raw ->
                 val root = Json.parseToJsonElement(raw).jsonObject
                 val answer = root.getValue("answers").jsonArray.single().jsonObject
                 require(answer.requiredText("name") == "route" && answer.requiredText("type") == "choice")

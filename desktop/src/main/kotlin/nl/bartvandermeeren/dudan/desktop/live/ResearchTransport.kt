@@ -17,10 +17,8 @@ import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
 /** Anonymous page fetches and model requests share a connection pool, never headers or cookies. */
@@ -76,11 +74,10 @@ internal class ResearchTransport(
         }
         val request = Request.Builder().url("https://api.openai.com/v1/responses")
             .header("Authorization", "Bearer $key")
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()
         val start = System.nanoTime()
         return tracedModelRequest(if (simple) "research.query" else "research.summary", body) { call ->
-            val raw = read(request, 256 * 1024, modelCall = call).decodeToString()
+            val raw = read(request, 256 * 1024, modelCall = call, payload = body).decodeToString()
             call?.response(raw)
             val response = Json.parseToJsonElement(raw).jsonObject
             response["usage"]?.jsonObject?.let { usage ->
@@ -100,9 +97,12 @@ internal class ResearchTransport(
     }
 
     // Consume on OkHttp's dispatcher. A correction cancels the socket even during the body read.
-    private suspend fun read(request: Request, limit: Int, image: Boolean = false, modelCall: TraceCall? = null): ByteArray =
+    private suspend fun read(
+        request: Request, limit: Int, image: Boolean = false, modelCall: TraceCall? = null, payload: JsonObject? = null,
+    ): ByteArray =
         suspendCancellableCoroutine { continuation ->
-            val call = http.newCall(request)
+            val call = if (payload == null) budget.egress.call(http, request, EgressPurpose.Research)
+            else budget.egress.modelCall(http, request, EgressPurpose.Research, payload)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)

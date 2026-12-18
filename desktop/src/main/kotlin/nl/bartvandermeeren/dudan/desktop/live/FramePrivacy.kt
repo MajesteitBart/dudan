@@ -2,6 +2,7 @@ package nl.bartvandermeeren.dudan.desktop.live
 
 import java.security.MessageDigest
 import java.util.Base64
+import nl.bartvandermeeren.dudan.desktop.liveText
 
 internal data class FrameMask(
     val frameId: Long,
@@ -20,8 +21,10 @@ internal object FramePrivacy {
     private const val MAX_PROOFS = 8192
     private val proofs = linkedMapOf<String, FrameMask>()
 
+    fun clear() = synchronized(proofs) { proofs.clear() }
+
     private fun digest(jpeg: String) = Base64.getEncoder().encodeToString(
-        MessageDigest.getInstance("SHA-256").digest(jpeg.toByteArray(Charsets.US_ASCII)),
+        MessageDigest.getInstance("SHA-256").digest(jpeg.toByteArray(Charsets.UTF_8)),
     )
 
     fun acceptNative(frame: HelperFrame, expectedWholeScreen: Boolean): HelperFrame {
@@ -54,4 +57,32 @@ internal object FramePrivacy {
         span?.event("privacy.frame", "frame" to frame.frameId, "maskedRegions" to frame.maskedRegions,
             "width" to frame.imageWidth, "height" to frame.imageHeight, "wholeScreen" to frame.wholeScreen)
     }
+}
+
+/** Leave window discovery local. Never send background document titles as routing hints. */
+internal fun HelperWindow.plannerLabel(frame: HelperFrame): String {
+    val active = focused && (frame.foregroundHwnd == 0L || hwnd == frame.foregroundHwnd)
+    return if (active) "${title.take(70)} [$process]" else "[background window]"
+}
+
+/** A route may ask for consent. Only the user's answer may widen the next capture. */
+internal suspend fun LiveHelper.approvedMonitorImage(
+    approvals: LiveApprovals, stillSharing: () -> Boolean,
+): String? {
+    if (!stillSharing() || approvals.pending.value != null) return null
+    val task = snapshot(includeWindows = false)
+    if (!stillSharing() || approvals.pending.value != null || task.foregroundHwnd == 0L) return null
+    val result = approvals.ask(
+        liveText(
+            "Share this entire monitor with the model once, including other visible windows?",
+            "Dit hele scherm één keer met het model delen, inclusief andere zichtbare vensters?",
+        ),
+        frame = task, timeout = 60_000,
+    )
+    if (result != ApprovalResult.Allowed || !stillSharing()) return null
+    val frame = snapshotWholeScreen()
+    if (!stillSharing() || frame.monitorIndex != task.monitorIndex ||
+        frame.foregroundHwnd != task.foregroundHwnd || !frame.wholeScreen
+    ) return null
+    return frame.jpegB64
 }

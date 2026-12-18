@@ -78,6 +78,8 @@ import nl.bartvandermeeren.dudan.desktop.SnoozeOption
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptOAuth
 import nl.bartvandermeeren.dudan.desktop.live.DecisionGate
+import nl.bartvandermeeren.dudan.desktop.live.EgressPurpose
+import nl.bartvandermeeren.dudan.desktop.live.LiveTokenBudget
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
@@ -260,7 +262,8 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     internal var onLiveBringToFront: (() -> Unit)? = null
 
-    internal val liveHandoff = LiveHandoffBinding(engine, scope) {
+    private val liveBudget = LiveTokenBudget()
+    internal val liveHandoff = LiveHandoffBinding(engine, scope, liveBudget.egress, { settings.value.server.baseUrl }) {
         val config = settings.value
         if (config.isConfigured && config.harness == Harness.Booper)
             followUps.account?.takeIf { it == config.server.placementAccount() }
@@ -281,7 +284,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         onLiveBringToFront?.invoke()
     }
 
-    val chatGptOAuth = ChatGptOAuth(http)
+    val chatGptOAuth = ChatGptOAuth(http, egress = liveBudget.egress)
     var chatGptSigningIn by mutableStateOf(false)
         private set
     var chatGptError by mutableStateOf<String?>(null)
@@ -339,10 +342,12 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         scope = scope,
         helper = NativeHelperClient(),
         diagnosticsDir = store.dir,
-        decisionGate = DecisionGate(http),
-        targetSelector = LunaTargetSelector(http),
+        budget = liveBudget,
+        decisionGate = DecisionGate(http, egress = liveBudget.egress),
+        targetSelector = LunaTargetSelector(http, liveBudget.egress),
         planner = StreamingPlanner(
             http = http,
+            egress = liveBudget.egress,
             tokenResolver = { livePrefs ->
                 val latest = prefs.value.live
                 val base = livePrefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }
@@ -373,7 +378,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
                 }
             },
         ),
-        transcriber = SpeechTranscriber(http),
+        transcriber = SpeechTranscriber(http, liveBudget.egress),
         prefsProvider = { prefs.value.live },
         assistantNameProvider = { store.current().assistantName },
         onUpdateSpeed = { speed -> update { setLivePrefs { it.copy(cursorSpeed = speed) } } },
@@ -390,7 +395,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
                 .header("Authorization", "Bearer $cleanKey")
                 .get()
                 .build()
-            http.newCall(req).execute().use { resp ->
+            liveBudget.egress.call(http, req, EgressPurpose.Connection).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
                 "Connected"
             }

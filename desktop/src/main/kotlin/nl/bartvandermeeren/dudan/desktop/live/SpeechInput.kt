@@ -406,7 +406,7 @@ data class TranscriptResult(
  * - `voxtral-mini-latest` uses temperature 0 and repeated `context_bias` keyphrases.
  * - Any non-Latin script output (e.g. CJK, Korean, Cyrillic, Arabic) triggers a pinned retry and is dropped if it persists.
  */
-class SpeechTranscriber(http: OkHttpClient) {
+class SpeechTranscriber(http: OkHttpClient, private val egress: EgressGate = EgressGate()) {
     private val json = Json { ignoreUnknownKeys = true }
     private val client = http.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -541,7 +541,7 @@ class SpeechTranscriber(http: OkHttpClient) {
             }
         })
         val result = try {
-            client.newCall(req).execute().use { resp ->
+            egress.call(client, req, EgressPurpose.Transcription, wavBytes.size).execute().use { resp ->
                 call?.event("http.response", "status" to resp.code)
                 if (resp.code == 422 && provider == SttProvider.Mistral && includeBias) {
                     call?.response(resp.peekBody(256L * 1024).string())
