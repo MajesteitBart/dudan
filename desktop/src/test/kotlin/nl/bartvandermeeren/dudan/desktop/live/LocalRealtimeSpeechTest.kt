@@ -7,25 +7,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LocalRealtimeSpeechTest {
-    @Test fun nonStreamingAudioAdaptsToEarlierPausesWithoutClippingTheNextWord() {
+    @Test fun nonStreamingAudioKeepsTheAddressAndRequestTogetherAcrossAPause() {
         val vad = VoiceActivityDetector()
         val voiced = ByteArray(1280) { if (it % 2 == 0) 0 else 8 }
         val silence = ByteArray(1280)
-        repeat(10) { vad.processFrame(voiced) }
-        repeat(9) { assertEquals(VadEvent.None, vad.processFrame(silence)) }
-        assertTrue(vad.processFrame(silence) is VadEvent.SpeechEnded)
-
-        repeat(10) { vad.processFrame(voiced) }
-        repeat(9) { vad.processFrame(silence) }
+        // "Hey Dudan" ... 480 ms ... "open Notepad", then the 850 ms endpoint in 40 ms frames.
         repeat(10) { vad.processFrame(voiced) }
         repeat(12) { assertEquals(VadEvent.None, vad.processFrame(silence)) }
+        repeat(10) { vad.processFrame(voiced) }
+        repeat(21) { assertEquals(VadEvent.None, vad.processFrame(silence)) }
         val clip = (vad.processFrame(silence) as VadEvent.SpeechEnded).audio
-        assertEquals(42 * 40L, clip.durationMs)
+        assertEquals(54 * 40L, clip.durationMs)
         assertEquals(20 * 640, clip.wavBytes.drop(44).count { it == 8.toByte() })
-
-        repeat(60) { vad.processFrame(voiced) }
-        repeat(17) { assertEquals(VadEvent.None, vad.processFrame(silence)) }
-        assertTrue(vad.processFrame(silence) is VadEvent.SpeechEnded)
     }
 
     private class Input : RealtimeMicrophone {

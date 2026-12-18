@@ -1013,7 +1013,10 @@ class RealtimeSpeechTest {
     }
 
     @Test fun onlyStandaloneStopsRevokeEarlierWorkAndOnlyAfterAck() {
-        for (phrase in listOf("Stop.", "Annuleer dat!", "STOP NU!", "Cancel that.")) Session().use { s ->
+        for (phrase in listOf(
+            "Stop.", "Annuleer dat!", "STOP NU!", "Cancel that.",
+            "Never mind.", "Nevermind!", "Laat maar.", "Hey Dudan, laat maar.",
+        )) Session().use { s ->
             s.ready()
             s.sound.phrase()
             s.receive(ack("a"))
@@ -1026,7 +1029,10 @@ class RealtimeSpeechTest {
             s.receive(final("b", phrase))
             assertEquals(listOf(2L), s.events.filterIsInstance<SpeechEvent.Final>().map { it.turnSeq })
         }
-        for (phrase in listOf("Type Stop.", "Do not stop.", "No, that's fine.", "Typ: nee, wacht.", "Actually", "Stop sharing.")) {
+        for (phrase in listOf(
+            "Type Stop.", "Do not stop.", "No, that's fine.", "Typ: nee, wacht.", "Actually", "Stop sharing.",
+            "Type never mind.", "Typ: laat maar.", "Open Atlas. Actually, never mind.",
+        )) {
             assertFalse(phrase, BilingualClauseAnalyzer.isInterruptionCue(phrase))
         }
         for (phrase in listOf("Nee, wacht even!", "Hold on!", "No, wait.", "Wacht", "Hey Dudan, wacht even.")) {

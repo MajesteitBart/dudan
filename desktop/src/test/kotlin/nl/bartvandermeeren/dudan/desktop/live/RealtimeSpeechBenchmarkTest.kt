@@ -251,10 +251,15 @@ class RealtimeSpeechBenchmarkTest {
         val finalizeMs: Long = 80,
     )
 
-    private data class RoutingSample(val fromMark: Long?, val lead: Long?, val final: Long)
+    private data class RoutingSample(
+        val fromMark: Long?, val lead: Long?, val final: Long,
+        val interruptedAt: Long?, val withdrawn: Boolean,
+    )
 
     /** Real VAD, wire decoder and LiveConversation with synthetic audio, server and desktop. */
-    private suspend fun TestScope.replay(fixture: RoutingFixture, finalOnly: Boolean): RoutingSample {
+    private suspend fun TestScope.replay(
+        fixture: RoutingFixture, finalOnly: Boolean, alreadyWorking: Boolean = false,
+    ): RoutingSample {
         val case = UtteranceCase(
             fixture.id, "mixed", "routing", fixture.end, fixture.mark ?: 0L,
             fixture.deltas, fixture.deltas.joinToString("") { it.text }, "",
@@ -271,6 +276,9 @@ class RealtimeSpeechBenchmarkTest {
         var clock = 0L
         val proposed = mutableListOf<Pair<Long, String>>()
         var routed: Long? = null
+        var working = false
+        var interruptedAt: Long? = null
+        var withdrawn = false
         lateinit var emit: (SpeechEvent) -> Unit
         val conversation = LiveConversation(
             backgroundScope, helper, LiveMemory(),
@@ -285,7 +293,11 @@ class RealtimeSpeechBenchmarkTest {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) =
                     DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.Ignore)
             },
-            approvals = LiveApprovals(), acting = { false }, release = {},
+            approvals = LiveApprovals(), acting = { working },
+            release = {
+                if (working) interruptedAt = clock
+                working = false
+            },
             execute = { _, _ -> check(routed != null) { "A partial started a desktop task" } },
             focus = { window, _ -> if (routed == null) proposed += clock to window.title },
             executeLocal = { action, _ ->
@@ -297,12 +309,16 @@ class RealtimeSpeechBenchmarkTest {
                 LocalActionOutcome.Ready
             },
             answer = { _, _ -> "" }, nowMs = { clock },
-            trace = { if (it == "turn.1.final") routed = clock },
+            trace = {
+                if (it == "turn.1.final") routed = clock
+                if (it == "turn.withdrawn") withdrawn = true
+            },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fixture"), shareImmediately = true)
             runCurrent()
             check(conversation.state.value.sharing)
+            working = alreadyWorking
             for ((at, event) in events) {
                 if (event == SpeechEvent.Ready || finalOnly && event is SpeechEvent.Partial) continue
                 clock = at - onset
@@ -310,6 +326,7 @@ class RealtimeSpeechBenchmarkTest {
                 runCurrent()
             }
         } finally {
+            working = false // Closing the session must not count as a spoken interruption.
             conversation.stop()
         }
         val expected = if (finalOnly) null else fixture.target
@@ -318,9 +335,40 @@ class RealtimeSpeechBenchmarkTest {
         val sample = RoutingSample(
             first?.minus(checkNotNull(fixture.mark)), first?.minus(fixture.end),
             checkNotNull(routed) { "Missing final routing for ${fixture.id}" } - fixture.end,
+            interruptedAt, withdrawn,
         )
         if (!finalOnly) println("speech replay ${fixture.id} $sample")
         return sample
+    }
+
+    @Test fun punctuatedInterruptionReleasesWorkOnTheFirstDelta() = runTest {
+        // Independent labels for when the listener can recognize the interruption.
+        val cases = listOf(
+            RoutingFixture("stop", 360, listOf(TimedDelta(420, "Stop.")), mark = 300),
+            RoutingFixture("wait", 420, listOf(TimedDelta(500, "Wait.")), mark = 360),
+        )
+        val delays = cases.map { fixture ->
+            val sample = replay(fixture, finalOnly = false, alreadyWorking = true)
+            val released = checkNotNull(sample.interruptedAt)
+            assertEquals(fixture.deltas.single().atMsFromStart, released)
+            assertTrue(released < fixture.end + sample.final)
+            released - checkNotNull(fixture.mark)
+        }
+        println("speech replay interruption from mark ${summarize(delays)} samples=$delays")
+        assertTrue(delays.all { it in 0..200 })
+    }
+
+    @Test fun withdrawingAWindowRequestCancelsTheSameTurn() = runTest {
+        val request = RoutingFixture("withdraw", 1680, listOf(
+            TimedDelta(560, "Open Atlas. "), TimedDelta(1020, "Actually, "), TimedDelta(1720, "never mind."),
+        ))
+        assertTrue(replay(request, finalOnly = true).withdrawn)
+        val early = request.copy(mark = 520, target = "Atlas", deltas = listOf(
+            TimedDelta(560, "Open Atlas, "), TimedDelta(1020, "actually, "), TimedDelta(1720, "never mind."),
+        ))
+        assertTrue(replay(early, finalOnly = false).withdrawn)
+        val dictated = request.copy(deltas = listOf(TimedDelta(1720, "Type: Open Atlas. Actually, never mind.")))
+        assertTrue(!replay(dictated, finalOnly = true).withdrawn)
     }
 
     @Test fun timestampedSpeechThroughTheDecisionLayer() = runTest {

@@ -150,8 +150,7 @@ class VoiceActivityDetector(
     private val frameMs: Long = 40L,
     private val preRollFrames: Int = 10,
     private val onsetFramesNeeded: Int = 2,
-    /** An explicit override keeps the same fixed window, including deterministic PCM tests. */
-    private val silenceEndMs: Long? = null,
+    private val silenceEndMs: Long = 850L,
     private val minSpeechMs: Long = 260L,
     private val maxUtteranceMs: Long = 15_000L,
 ) {
@@ -162,7 +161,6 @@ class VoiceActivityDetector(
     private var speaking = false
     private var speechMs = 0L
     private var silenceMs = 0L
-    private var longestPauseMs = 0L
     private var totalMs = 0L
     private var peakRms = 0.0
 
@@ -175,7 +173,6 @@ class VoiceActivityDetector(
         speaking = false
         speechMs = 0L
         silenceMs = 0L
-        longestPauseMs = 0L
         totalMs = 0L
         peakRms = 0.0
     }
@@ -218,17 +215,12 @@ class VoiceActivityDetector(
 
         if (rms >= stopThreshold) {
             speechMs += frameMs
-            longestPauseMs = maxOf(longestPauseMs, silenceMs)
             silenceMs = 0L
         } else {
             silenceMs += frameMs
         }
 
-        // This recorder has no streaming transcript. Leave breathing room for lists and
-        // adapt to a speaker who already paused inside a short request.
-        val endpointMs = silenceEndMs ?: if (speechMs >= 2_000L) 720L
-            else (longestPauseMs + 160L).coerceIn(400L, 720L)
-        if (silenceMs >= endpointMs || totalMs >= maxUtteranceMs) {
+        if (silenceMs >= silenceEndMs || totalMs >= maxUtteranceMs) {
             val pcm = capture.toByteArray()
             val capturedSpeechMs = speechMs
             val capturedPeak = peakRms
@@ -624,17 +616,26 @@ class SpeechTranscriber(http: OkHttpClient) {
             return norm in ALLOWED_LANGUAGES || norm.startsWith("en-") || norm.startsWith("nl-")
         }
 
-        // Orthographic evidence for an STT language retry. A common word or a name in a
-        // mixed-language sentence is weak evidence on its own. Never infer command intent.
-        private val DRIFT_WORDS = setOf(
-            "yn", "myn", "sjoch", "frysk", "finster", "hjir", "dêr", "wêr", "hâld", "geane",
-            "kyk", "skerm", "skryf", "skakel", "asseblief", "baie", "hierdie", "daardie", "nie",
+        private val FRISIAN_OR_AFRIKAANS_MARKERS = listOf(
+            // West Frisian orthography markers (never valid Dutch or English)
+            Regex("""(?i)\byn\s+"""),
+            Regex("""(?i)\bmyn\s+"""),
+            Regex("""(?i)\b(?:op|yn|fan|mei)\s+'e\b"""),
+            Regex("""(?i)\b(?:sjoch|frysk|finster|hjir|dêr|wêr|hâld|geane|nei\s+de|fan\s+de|mei\s+de)\b"""),
+            // Afrikaans & shared Frisian/Afrikaans markers
+            Regex("""(?i)\bkyk\b"""),
+            Regex("""(?i)\b(?:skerm|skryf|skakel|asseblief|baie|hierdie|daardie)\b"""),
+            Regex("""(?i)\b(?:maak\s+oop|vir\s+(?:my|die|jou|ons)|ek\s+(?:wil|het|kan|sal|sien|kyk)|gaan\s+na\s+die)\b"""),
+            Regex("""(?i)\b(?:kan|werk|het|is|doen|wil)\s+nie\b"""),
         )
 
+        /**
+         * Lightweight detector for West Frisian or Afrikaans drift from bilingual Dutch/English STT,
+         * allowing [transcribe] to retry pinned to `language="nl"`.
+         */
         internal fun looksLikeFrisianOrAfrikaans(text: String): Boolean {
-            val words = text.lowercase().split(MULTI_SPACE).map { it.trim { char -> !char.isLetter() } }
-            val evidence = words.count { it in DRIFT_WORDS }
-            return evidence >= 2 || evidence == 1 && words.size <= 4
+            if (text.isBlank()) return false
+            return FRISIAN_OR_AFRIKAANS_MARKERS.any { it.containsMatchIn(text) }
         }
 
         internal fun containsUnsupportedScript(text: String): Boolean {

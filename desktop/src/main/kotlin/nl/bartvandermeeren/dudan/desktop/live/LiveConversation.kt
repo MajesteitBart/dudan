@@ -652,7 +652,7 @@ internal class LiveConversation(
                 }
                 return
             }
-            if (earlyActionableClause != null && BilingualClauseAnalyzer.isInterruptionCue(text) &&
+            if ((earlyActionableClause != null || text.endsWith('.')) && BilingualClauseAnalyzer.isInterruptionCue(text) &&
                 interrupt(text, turn.number)
             ) return
             if (earlyActionableClause != null && turn.approval == null && text.endsWith('.') && liveCountChange(text) != null &&
@@ -808,7 +808,7 @@ internal class LiveConversation(
             // Neither quoted dictation nor a mention of another app is a first command.
             val revision = localRevision(remaining)
             if (revision != null) LiveTrace.current()?.event("route.revision", "replacement" to revision)
-            if ((revision != null || focused != null) &&
+            if ((revision != null || remaining != effectiveFinalText) &&
                 BilingualClauseAnalyzer.isHardStop(revision ?: remaining.replaceFirst(redirectPrefix, ""))
             ) {
                 trace("turn.withdrawn")
@@ -906,12 +906,15 @@ internal class LiveConversation(
             val suffix = text.substring(boundary.range.last + 1)
             val marker = redirectPrefix.find(suffix) ?: continue
             val before = text.substring(0, boundary.range.first)
+            val replacement = suffix.drop(marker.value.length)
+            // A withdrawn window request needs no installed-app match, even before first focus.
+            if (bareFocusClause.matches(before) && BilingualClauseAnalyzer.isHardStop(replacement)) return replacement
             val earlier = grammar.matchAction(before) ?: return null
             if (isLikelyAside(before) || !(isSafeEarlyLocalAction(earlier) ||
                     earlier is LocalActionResult.Commands && earlier.commands.singleOrNull() is LiveCommand.ExcelTable)
             ) return null
             // The replacement still has to stand on its own in directLocalCommand.
-            return suffix.drop(marker.value.length)
+            return replacement
         }
         return null
     }

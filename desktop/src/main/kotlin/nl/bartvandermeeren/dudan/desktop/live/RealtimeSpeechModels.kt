@@ -246,6 +246,10 @@ internal object BilingualClauseAnalyzer {
     fun isHardStop(text: String): Boolean {
         val phrase = text.trim().trimEnd('.', '!', ',')
         if (phrase.length !in 1..64 || '?' in phrase) return false
+        if (isConversationHold(phrase)) {
+            return phrase.endsWith("never mind", true) || phrase.endsWith("nevermind", true) ||
+                phrase.endsWith("laat maar", true)
+        }
         return controls.match(phrase.removeSuffix(" dat"))?.singleOrNull() == LiveCommand.Stop
     }
 
