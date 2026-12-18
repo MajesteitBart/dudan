@@ -1,7 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
-import {mkdtempSync, writeFileSync, rmSync} from 'node:fs'
+import {mkdtempSync, readFileSync, writeFileSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -173,7 +173,17 @@ test('output requires two fair, alternating pairs, recorded costs, accuracy and 
   assert.equal(status([a,b],'Ten-minute'),'not measured')
   b.manual.disclosures.push({permitted:false})
   assert.equal(status([a,b],'Private'),'fail')
-  assert.notEqual(status([a,b],'Ten-minute'),'pass')
+  assert.equal(status([a,b],'Ten-minute'),'fail')
+})
+
+test('the ten-minute template starts empty and alternates, with both arms in the scorecard', () => {
+  const template = JSON.parse(readFileSync(new URL('ten-minute.template.json',import.meta.url),'utf8'))
+  const rows = readResults(template)
+  assert.deepEqual(rows.map(t => t.metrics.handsFreeFirst),[1,0])
+  assert.ok(rows.every(t => !t.correct && t.kind === 'replay' && !t.metrics.unfair))
+  const output = scorecard(readResults(template.map(t => ({...t,kind:'live'}))))
+  assert.match(output,/Measure \| Hands-free \| Normal/)
+  assert.match(output,/Cost \| not measured \| not measured/)
 })
 
 test('CLI reads JSON arrays, JSONL and saved reports without pooling variants or overwriting results', () => {

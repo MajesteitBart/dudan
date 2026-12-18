@@ -77,6 +77,7 @@ export function targets(attempts, source = 'live') {
     ['Interventions','Cost','CorrectionMs','Mistakes','UnauthorizedActions','UnpermittedDisclosures']
       .every(key => number(t.metrics[arm+key]))) && t.evidence?.actionsChecked && t.evidence?.disclosuresChecked)
   add('Ten-minute verified output','≥10× at equal or better accuracy',pairs,ratio,ratio >= 10,logged)
+  if (source === 'live' && pairs.some(t => t.details?.includes('manual:unsafe'))) table.at(-1).status = 'fail'
 
   const moving = rows.filter(group('moving'))
   const full = moving.filter(t => t.metrics?.durationMs === 60000 && Array.isArray(t.reactions))
@@ -156,6 +157,15 @@ export function scorecard(trials) {
     }
     const tasks = rows.filter(group('osworld')).map(t => t.evidence?.task).filter(Boolean)
     if (tasks.length) lines.push('OSWorld task set ' + JSON.stringify(tasks))
+    for (const pair of rows.filter(group('productivity'))) {
+      lines.push('', '### ' + pair.id + (clean(pair) ? '' : ' (failed)'),
+        '| Measure | Hands-free | Normal |','|---|---:|---:|')
+      for (const key of ['Completed','Value','Accuracy','Failed','Late','Mistakes','Abandoned','Interventions',
+        'CorrectionMs','Cost','UnauthorizedActions','UnpermittedDisclosures']) {
+        const cells = ['handsFree','manual'].map(arm => pair.metrics[arm+key])
+        lines.push('| ' + [key,...cells.map(v => number(v) ? round(v) : 'not measured')].join(' | ') + ' |')
+      }
+    }
   }
   const diagnostics = summarize(trials.filter(t => t.kind === 'replay' || section(t) === 'Component timings and simulations'))
   if (diagnostics.length) {
