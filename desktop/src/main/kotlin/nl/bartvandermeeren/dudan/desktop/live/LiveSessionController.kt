@@ -937,7 +937,7 @@ class LiveSessionController(
     }
 
     /**
-     * `plan.md`: "Voice activity alone must never pause the task."
+     * "Voice activity alone must never pause the task." See `GOAL.md`.
      * Raw VAD onset updates idle listening visuals ONLY and never freezes or cancels desktop work.
      */
     private fun onAlwaysOnSpeechStart() {

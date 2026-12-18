@@ -1,5 +1,7 @@
 # Dudan agent guide
 
+**At the start of every new session, read [GOAL.md](GOAL.md) in full before doing any work. After every context compaction, reread it in full before resuming, even if the summary covers it.**
+
 ## Project intro
 
 Dudan is an open-source client for Booper (Clark) and Hermes agents. Conversations live on the user's server. This repository builds two native apps on one shared core:
@@ -7,11 +9,11 @@ Dudan is an open-source client for Booper (Clark) and Hermes agents. Conversatio
 - **Windows (`:desktop` and `desktop/native/dudan-live-win`)**: Chat (main window, system tray, Quick Ask) and **Dudan Live**, our open-source alternative to OpenAI Skydive for hands-free voice, local desktop operation, and Clark delegation.
 - **Android (`:app`)**: Chat (phone, Galaxy Z Fold7 cover and inner layouts, Phone Control MCP server) and **Android Assistant** (side-key overlay, wake word, on-device speech, and hands-free Live mode).
 
-Both apps build on `:core` (Kotlin JVM) for the Booper/Hermes client, chat engine, OpenUI Lang parser, scheduling, and portable voice helpers. Read [README.md](README.md), [docs/windows.md](docs/windows.md), [docs/development.md](docs/development.md), and [plan.md](plan.md).
+Both apps build on `:core` (Kotlin JVM) for the Booper/Hermes client, chat engine, OpenUI Lang parser, scheduling, and portable voice helpers. Read [README.md](README.md), [docs/windows.md](docs/windows.md) and [docs/development.md](docs/development.md).
 
 ## What makes this project special?
 
-- **Dudan Live aims to run a whole desktop hands-free at conversational speed.** [plan.md](plan.md) defines what Dudan Live strives for, including responsiveness targets, the morning workflow, and experiments to run. [docs/windows.md](docs/windows.md) describes what is shipped today. Dudan handles the live desktop interaction, and Clark owns delegated background work in independent Booper threads. The slowest reasoning task must never govern how quickly Dudan responds to the human.
+- **Dudan Live aims to run a whole desktop hands-free at conversational speed.** [GOAL.md](GOAL.md) describes the experience we're building. [Dudan for Windows](docs/windows.md) describes what ships today. Dudan operates the desktop while Clark works on assignments in independent Booper threads.
 - **Zero app-specific shortcuts, site scrapers, or phrase regexes for Dudan Live.** Every fix must work through general desktop perception, UI Automation, window state, and physical input. Earlier revisions (PR #40, PR #41, and `origin/archive/dudan-live-0.2.3`) kept a small, clear boundary between speech, ordered decisions, general commands, and native input. Later work accumulated phrase regexes, hardcoded app and site maps, HTML scrapers, and COM shortcuts that masked broken general perception and mouse injection. When a task fails in one app, fix the missing general capability and prove it on an unseen app and phrasing.
 - **Dudan Live drives the user's local desktop while Agent screen drives a remote one.** Dudan Live sends real Windows mouse and keyboard input. Start safe, unambiguous steps early without letting an incomplete sentence authorize a consequential action. Let the user speak, make asides, or change direction without pausing work. Keep recent screen history bounded and local, tie every input action to a fresh observation and generation, and drop stale actions on redirection or takeover. Physical clicks, scroll wheel, and keyboard input cancel Dudan Live immediately (<=50 ms); mouse movement requires a deliberate shake so desk bumps do not abort work. Giving Clark an assignment never gives Clark control of the local PC. [Agent screen](docs/agent-screen.md) controls a remote task desktop, never this PC.
 - **Two apps share one behavior across separate Compose UI trees.** `:core` shares the chat engine and wire protocol, while `app/` and `desktop/` maintain ported UI trees. Keep shared behavior and English and Dutch strings aligned across both clients.
@@ -108,7 +110,7 @@ This repository has no tracked GitHub Actions CI workflows; local checks are the
 
 Test changes to the whole user experience, even when the UI looks identical. Run the affected task from start to finish in the app using the devices, tools, and services a user would use. Check the result they see or hear and how long it takes.
 
-- **Dudan Live speech and control:** Speak into a real microphone using the configured transcription service and watch the target app respond. Test an unseen app and natural phrasing alongside the regression case. Correct the request mid-action and confirm Dudan stops the old action and performs the right one. Exercise an aside, a Clark handoff with a follow-up after switching apps, dictating "Clark" without creating a job, and physical takeover. Measure from independently marked actionable speech to the first correct action, and from end of speech to completion ([plan.md](plan.md)).
+- **Dudan Live speech and control.** Speak into a real microphone using the configured transcription service and watch the target app respond. Test an unseen app and natural phrasing alongside the regression case. Correct the request mid-action and confirm Dudan stops the old action and performs the right one. Exercise an aside, a Clark handoff with a follow-up after switching apps, dictating "Clark" without creating a job, and physical takeover. Use the [measurement rules in GOAL.md](GOAL.md#how-to-score-a-run) for first correct action and completion.
 - **Android:** Use the debug APK on a narrow phone, unfolded Fold7 layout, and side-key overlay. There are no `androidTest` instrumentation suites; assistant roles, wake word, permissions, and fold transitions require running the app.
 - **Windows:** Use a temporary `DUDAN_HOME` profile and cover affected native surfaces (`DesktopJourneyTest` runs off screen and cannot check the tray, global shortcut, Quick Ask window, separate Agent screen window, drag-and-drop, file dialogs, or audio). Restart to check saved state when relevant.
 - **Agent screen:** Real acceptance uses an actual Clark Cua desktop with changing frames, input, agent fencing, handback, and reconnect ([docs/agent-screen.md](docs/agent-screen.md)).
@@ -125,7 +127,7 @@ Use mocks and replays to isolate bugs. If a device, service, or permission is mi
 
 ## Plans and work artifacts
 
-- [plan.md](plan.md) is the tracked product direction, benchmark specification, and experiment record for Dudan Live. Keep shipped user behavior in `docs/` so targets stay separate from current features.
+- Keep Dudan Live's targets, benchmarks and experiments in [GOAL.md](GOAL.md). Document shipped behavior in `docs/`.
 - Keep temporary plans, research, captures, and build outputs in gitignored paths (`captures/`, `.research/`, `artifacts/`, `desktop/build/ui-shots/`) or a task directory under `$env:TEMP`. Never commit scratch plans or verification screenshots; attach sanitized captures to GitHub issues when evidence is needed.
 
 ## How it works
@@ -147,6 +149,6 @@ On Windows, Dudan Live (`desktop/.../desktop/live/`) coordinates microphone capt
 ## Taste
 
 - **General mechanisms over special cases in Dudan Live.** Never add an app-specific shortcut, site scraper, COM bypass, or spoken phrase regex to make a demo or test pass. Fix desktop perception, UIA resolution, window-state awareness, focus timing, or physical input instead. Keep the original phrasing and app as a regression test, then prove the same capability on an unfamiliar app.
-- **Keep slow reasoning off the fast interaction path.** Follow the three-layer split in [plan.md](plan.md): responsiveness in live interaction, speed and precision in computer operation, and deep intelligence in Clark's background threads.
+- **Keep slow reasoning off the fast interaction path.** Follow the [three layers in GOAL.md](GOAL.md#what-to-build). Dudan must hear a correction and stop obsolete actions even while the planner or Clark is busy.
 - **Prefer real observations over cached guesses.** Check a fresh view before sending input and after acting; fail honestly or ask the user when the target is missing or a screen interval was unshared.
 - **Keep product naming consistent.** Write **Dudan Live** (or **Dudan Live for Windows** when platform matters), never "Windows Live". Update English and Dutch copy together.

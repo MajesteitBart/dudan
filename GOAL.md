@@ -1,10 +1,12 @@
-# Dudan Live: work at the speed of thought
+# Dudan Live at the speed of thought
 
 **Build the world's fastest, most natural open-source interface for operating a computer and directing AI agents through voice.**
 
 Sit down, start Dudan Live, put your hands behind your head and spend the next hour doing meaningful work across applications, conversations and agents. Start explaining what you want and see the first step happen. Change your mind halfway through. Dudan adapts without making you start over.
 
-This is the product ambition, dated 16 December 2026. The numbers below are targets. For the features available today, see [Dudan for Windows](docs/windows.md).
+This is the goal for Dudan Live, updated 18 December 2026. The numbers below are targets. For the features available today, see [Dudan for Windows](docs/windows.md).
+
+**Prove each fix in an unfamiliar app with a request phrased in a new way.** Keep the original failure as a regression case. Solve it through general desktop perception, Windows UI Automation, window state and physical input. No app-specific shortcuts, site scrapers, COM bypasses or regular expressions for spoken commands.
 
 ## The ten-minute test
 
@@ -20,7 +22,9 @@ Use equivalent tasks, the same apps and the same access to agents in both runs. 
 
 > Hey Clark, can you investigate that deployment failure? Meanwhile, open the second pull request.
 
-Dudan remembers which deployment you meant before opening the pull request. Clark gets the investigation in a new thread with the relevant deployment details. Dudan opens the pull request without waiting for Clark. The rest of the conversation stays with Dudan. Clark and any agents he uses receive only the context they need and have permission to see.
+Dudan remembers which deployment you meant before opening the pull request. Clark gets the investigation in a new thread with the relevant deployment details. Dudan opens the pull request without waiting for Clark.
+
+Clark and any agents he uses receive only the context they need and have permission to see. When screen sharing is on and the user refers to something on screen, Dudan may send Clark a relevant screenshot, including the full frame when needed. Capture it when the user points it out, before switching windows. Keep unrelated drafts and conversation private. If that moment was unshared or missing, say so and ask for the missing detail.
 
 > Clark, check whether yesterday's migration had anything to do with it.
 
@@ -110,9 +114,13 @@ The moving-target exercise measures how quickly a model sees a new target and cl
 | Unintended sensitive actions | Zero |
 | Unintended private information exposure | Zero |
 
-Mark the earliest point at which a listener can safely act on the recording, independently of when the software produces a transcript. Measure from there and also from the end of speech. A negative end-of-speech latency means the action started before the sentence finished. Label eligible requests before running the test. A partial transcript, speculative cursor motion or loading indicator doesn't count as a correct action.
+### How to score a run
 
-For corrections, mark the first words that establish a change of intent. Measure time to halt the obsolete action and count any stale input that follows. Test asides too: a system that pauses on every sound would look fast on cancellation alone. For visual understanding, require a correct identification or decision about the changed element, not merely a captured frame. Report median, 95th percentile, sample size, misses and wrong actions alongside averages.
+- **Speech.** Before running the test, label eligible requests and mark the first moment a listener could safely act, independently of the transcript. Measure from that mark to the first correct action and from the end of speech to verified completion. Also report when the first correct action landed relative to speech end. A negative value means it started early.
+- **Correctness.** Match each action to the request that caused it and check the effect in the target app. A transcript, a moving pointer or an input request alone earns no credit. A screen question can succeed without a click. A request to change something needs evidence of the resulting state.
+- **Steering.** Mark the first words that establish a change of intent. Count every obsolete input after that mark, including any between the correction and cancellation. Measure when the old action actually stops. Repeat the task with an aside and with uninterrupted speech.
+- **Vision.** Time visual reaction from the target appearing to the correct click landing. For visual understanding, require a correct identification or decision about the change. Report capture time, model response, pointer movement and app response separately.
+- **Reporting.** Include sample size, misses, wrong actions, mean, median and 95th percentile. For small samples show the individual times. Keep offline replays, component timings and live desktop results separate. A passing smoke test says only that the path worked.
 
 ## What to build
 
@@ -121,12 +129,18 @@ For corrections, mark the first words that establish a change of intent. Measure
 | Layer | Responsibility | Optimize for |
 |---|---|---|
 | Live interaction | Dudan follows speech and screen changes, identifies who each part of a request is for and gives visual feedback. | Responsiveness |
-| Computer operation | Use windows, controls, keyboard, mouse, native commands, APIs and annotations. Check the target and the result. | Speed and precision |
+| Computer operation | Find windows and controls, point, type, draw and verify the result. Keep observing while actions run. | Speed and precision |
 | Agent orchestration | Clark turns each assignment into a brief, chooses models and tools, runs independent work in parallel, coordinates dependencies and verifies the answer. | Intelligence and reliability |
 
 Keep the current goal, latest correction, observed screen state, pending steps and confirmed results distinct. Timestamp observations and associate actions with the goal and screen that justified them. Drop stale results when the user changes direction or takes control. Send, delete, purchase, publish and permission changes require clear authorization for the actual action. If the recipient or content changes, the old approval no longer applies.
 
 Keep recent screen history bounded and local. Keep a compact working summary of decisions, open tasks, references and agent threads as older context rolls out. Retrieve a specific earlier frame when needed and permitted. Track what leaves the device, how long it stays available and how much the session costs. A longer conversation must not require resending an hour of audio and video.
+
+### What must work before we compare speeds
+
+- **Physical input.** Prove that Dudan can click and drag through the real Windows input hooks without interrupting itself. A physical click, scroll or keypress must stop it immediately. Movement alone requires a deliberate shake. Start the 50 ms clock at the qualifying event or when the shake is recognized. Interrupt a drag and verify that the button is released and no queued input lands.
+- **Finding the target.** Make every open window discoverable, including minimized windows on other monitors. Give the frontmost dialog priority. Resolve a control even when the pointer lands on its child. If two targets still fit, ask.
+- **Checking the target.** Before sending input, check what the pointer or keyboard will actually affect, including the surrounding dialog. A planner's label cannot establish that a click is safe. A page can change inside the same window. If the target changes, discard the stale action and check again.
 
 ### Where this fits in the repository
 
@@ -136,16 +150,17 @@ Keep recent screen history bounded and local. Keep a compact working summary of 
 
 ## What to test first
 
-The [archived Windows 0.2.3 experiment](https://github.com/MajesteitBart/dudan/tree/archive/dudan-live-0.2.3) replaced Gemini Live with OpenAI Realtime transcription, Luna Decisions and Astra 6.3 Low with priority service requested. It shows partial words immediately but routes completed phrases after roughly 600 ms of silence. Its conversation path samples the screen about once a second. Individual operator steps can request fresher frames. These are starting conditions for comparison, not requirements for the next design.
+Start on a disposable desktop with synthetic tasks. Compare each change against the same build with that change disabled. Keep the recordings, app state and service tier the same. Record the machine, display scaling, microphone, network, model and cost. Reserve an unfamiliar app and fresh phrasing for the final run.
 
-1. **Separate microphone quality from waiting.** Replay the same English, Dutch and mixed-language requests. Compare the built-in mic, an external mic and a fixed recording. Then feed the same timestamped transcript directly to the decision layer. Measure missed words, clipping, false starts, phrase completion, routing, planning, first correct action and visible result separately. The silence threshold alone exceeds the 500 ms completion target for a command that waits for it.
-2. **Try the first safe step before the final transcript.** Compare acting on a stable clause with waiting for the full sentence. Include negations, changes of mind, dictation and background conversation. A partial instruction must never authorize a consequential action.
-3. **Measure how old the screen is when an action lands.** At one sample per second, a randomly timed change waits about 500 ms on average before that path even sees it. Compare fresh local change events and targeted captures with the existing periodic sample. Test a disappearing warning, a moving target and a window moved between monitors. Measure capture, decision and rendering separately.
-4. **Try planning once and choosing locally available actions.** Let Astra prepare the search terms, steps, success conditions, fallbacks and reasons to ask for a new plan. Give Luna a small set of current, identified controls and explicit choices: select a target, wait, finish or return to Astra. Validate the selected target in Windows before acting. Compare this with asking Astra to decide each step. Measure round trips, errors, cost and recovery when the expected control is missing.
-5. **Run the morning workflow with two Clark assignments.** Check that Dudan opens the pull request while Clark investigates the original deployment. The bug gets a second thread. Ask about the migration after switching apps and verify the follow-up reaches the deployment thread. Dictate "Clark" into the draft and check that no new job starts. Pause the fix and confirm the investigation continues.
-6. **Test delivery and takeover.** Take over mid-drag and check that no stale click lands. Close the desktop, reconnect the phone and replay a delayed result. The answer should appear once in the right Clark thread without the user repeating the brief.
+The [archived Windows 0.2.3 experiment](https://github.com/MajesteitBart/dudan/tree/archive/dudan-live-0.2.3) separated transcription, decisions and planning. It waited for roughly 600 ms of silence before routing a completed phrase. That wait alone exceeds the 500 ms target for finishing a simple command. It sampled the screen about once a second during conversation. Individual actions could request fresher frames.
 
-Start with a disposable desktop and synthetic tasks. Record the build, microphone, machine, display scaling, network, model and service tier for each run. Keep simulated results separate from live tests. The laptop experience alone cannot tell us whether the microphone, speech processing, screen sampling or planning caused the delay.
+1. **Where does speech time go?** Compare local streaming transcription with cloud transcription on the same English, Dutch and mixed-language recordings. Include the built-in and external microphones. Feed timestamped transcripts directly into routing as a control. Measure clipping, missed words, revised words, silence detection and time to the first usable clause.
+2. **What can start while the user is speaking?** Compare waiting for the final transcript with acting on a stable clause. Decide whether the user is addressing Dudan, what is already clear and which first step is safe. Include negation, dictation, background conversation and a correction halfway through. A partial request must never authorize a consequential action.
+3. **How old is the evidence behind a click?** Compare periodic sampling with continuous observation and a fresh crop of a small region on demand. Test a disappearing warning, dense text and a window moving between monitors. Track age at input time. When the relevant area changes, check whether the intended action still makes sense.
+4. **Can one plan survive a changing screen?** Compare asking Terra or Astra for each step with planning once and giving Luna current controls to choose from. Let Luna select a target, wait, finish or request a new plan. Try [a list that reorders after every click](https://github.com/Nexting-ai/open-skydive-bench/tree/465705bb2d38bec4db9cf9b75c4a9852081ae0f9/Product/policies). Find each item again, skip checked items and verify the final selection. Try [Freefall's parallel completion check](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/brain/loop.py#L2395-L2437). Plan the next step while checking the last result, but hold input until the check finishes. Measure errors, recovery, model calls and cost.
+5. **When does local pointing help?** On controls Windows cannot identify, compare the cloud planner with a local pointer model such as [Dexter](https://github.com/lymvista/DeskDive/tree/4cff13664fd46baa64ab74f3576700c4dee70ab7/engine/dexter). Include moving targets, drags, lookalikes and targets that disappear. Count wrong clicks and correct refusals. Keep the 150 ms goal tied to the whole visual reaction.
+6. **Does a realtime model handle interruptions better?** Compare the separate speech, decision and planning steps with a model that receives streaming audio and screen changes while acting. Use the same input safeguards. Measure corrections, false pauses during asides, task completion, cost and what leaves the device.
+7. **Can we finish the morning workflow?** Give Clark the deployment investigation and the bug fix in separate threads. Check that the right evidence arrives, the desktop stays usable and a follow-up after switching apps reaches the investigation. Dictate "Clark" into the draft. Pause only the fix. Close the desktop after acceptance and check that the delayed result appears once in the right thread on the phone.
 
 ## Priorities
 
@@ -171,4 +186,4 @@ Track the eight [implementation epics and the morning workflow](https://github.c
 
 The [open benchmark](https://github.com/Nexting-ai/open-skydive-bench), [community implementation research](https://github.com/leezhuuuuu/Skydive-Research) and [clone comparison](https://tokenstrom.com/posts/skydive-for-free-the-open-source-clones-compared-and-where-local-hits/) suggest three experiments. Reuse visual context instead of processing the entire desktop again. Execute each complete, validated action as it arrives. Timestamp the frame and cursor together so time already spent waiting for the model counts toward a requested delay. Treat claims about private model internals as hypotheses.
 
-Use [the mid-motion redirect comparison](https://github.com/Roboparty/skydive-RUA/blob/main/docs/transport.md) as a pattern for paired tests: repeat the same task with and without a correction. The [hands-on account](https://ahmetbalaman.com/en/blog/chatgpt-skydive-hands-on-what-it-can-do-en/) and [background conversation example](https://x.com/Atsushi07311/status/2132690355070054461) suggest measuring how often extra speech slows down or derails work. Fast clicks alone won't make a slow page load or render finish sooner. Judge Dudan by what people can actually finish.
+Repeat the same task with and without a correction, as in [the mid-motion redirect comparison](https://github.com/Roboparty/skydive-RUA/blob/main/docs/transport.md). The [hands-on account](https://ahmetbalaman.com/en/blog/chatgpt-skydive-hands-on-what-it-can-do-en/) and [background conversation example](https://x.com/Atsushi07311/status/2132690355070054461) suggest measuring how often extra speech slows down or derails work. Fast clicks alone won't make a slow page load or render finish sooner. Judge Dudan by what people can actually finish.

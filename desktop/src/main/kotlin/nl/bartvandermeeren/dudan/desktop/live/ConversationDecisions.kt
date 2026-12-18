@@ -93,7 +93,7 @@ private val HARD_CONTROL_IN_VENTING = Regex(
 
 /**
  * Recognizes casual English/Dutch asides, acknowledgements, and venting that must never
- * pause or cancel active desktop work (`plan.md`: "Let me talk while you work").
+ * pause or cancel active desktop work (see "Let me talk while you work" in `GOAL.md`).
  */
 fun isLikelyAside(utterance: String): Boolean {
     val trimmed = utterance.trim()
