@@ -75,7 +75,7 @@ internal fun agentBarState(
         } else note.previewText.ifBlank { note.title }
         return AgentBarState(BarMode.Clark, text, notification = note.id)
     }
-    if (working) return AgentBarState(BarMode.Working, signal.caption, pointing = pointing)
+    if (working && signal != null) return AgentBarState(BarMode.Working, signal.caption, pointing = pointing)
     if (!session.active) {
         when (signal?.state) {
             null -> return null
