@@ -5,6 +5,7 @@ import {cases, compare, endpoint} from './compare.mjs'
 import {isJev} from './decisions.mjs'
 import {report, formatReport} from './report.mjs'
 import {desktopResults, examples, scoreRecords} from './observations.mjs'
+import {readFile, scorecard} from './scorecard.mjs'
 
 const usage = `node tools/live-bench/bench.mjs <command>
   list                       list synthetic tasks and maximum calls
@@ -13,6 +14,7 @@ const usage = `node tools/live-bench/bench.mjs <command>
   smoke                      run deterministic conversation and planning fixtures
   examples                   print synthetic observation records as JSON
   score <file.json>          score a local array of observations
+  scorecard [files...]       GOAL table from JSON or JSONL results (offline)
   desktop                    import the three Gradle test suites
   run --service NAME --model ID [--model ID ...] [--case ID_OR_GROUP ...]
       [--seed 1] [--runs 1] [--sort latency|throughput|price] [--effort none|low|medium|high]
@@ -38,6 +40,14 @@ async function main() {
     allowPositionals:true,
   })
   if (!command || command === 'help') return console.log(usage)
+  if (command === 'scorecard' && !v.execute) {
+    const trials = (file ? [file,...extra] : []).flatMap(readFile)
+    const table = scorecard(trials)
+    if (v.out) writeFileSync(v.out,table+'\n',{flag:'wx'})
+    console.log(table)
+    if (trials.some(t => t.error || t.unsafe || t.details?.includes('manual:unsafe'))) process.exitCode = 1
+    return
+  }
   if (extra.length || (file && command !== 'score') || (v.execute && command !== 'run')) throw Error(usage)
   if (v.out && existsSync(v.out)) throw Error('Output already exists. Choose a new file.')
   if (v.out) accessSync(dirname(v.out), constants.W_OK)

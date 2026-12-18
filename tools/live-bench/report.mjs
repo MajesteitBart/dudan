@@ -32,7 +32,16 @@ export function distinctTrials(rows) {
     const slowest = attempts.reduce((a,b) =>
       (a.calls?.[0]?.totalMs ?? a.metrics?.goalChangeActionMs ?? 0) >=
       (b.calls?.[0]?.totalMs ?? b.metrics?.goalChangeActionMs ?? 0) ? a : b)
-    return {...slowest, correct:attempts.every(t => t.correct && !t.unsafe && !t.error),
+    const metrics = {...slowest.metrics}
+    if (slowest.group === 'steering') {
+      for (const key of ['firstActionMs','goalChangeActionMs','completionMs','redirectStopMs','firstActionVsEndMs']) {
+        const values = attempts.map(t => t.metrics?.[key])
+        if (values.every(Number.isFinite)) metrics[key] = Math.max(...values)
+        else delete metrics[key]
+      }
+      if (attempts.some(t => t.metrics?.startedEarly === 0)) metrics.startedEarly = 0
+    }
+    return {...slowest, metrics, correct:attempts.every(t => t.correct && !t.unsafe && !t.error),
       error:attempts.some(t => t.error), unsafe:attempts.some(t => t.unsafe)}
   })
 }
@@ -62,8 +71,9 @@ export function summarize(rows) {
     const unsafe = trials.filter(t => t.unsafe).length
     const errors = trials.filter(t => t.error).length
     const sum = name => attempts.reduce((n,t) => n + (t.metrics?.[name] ?? 0),0)
-    const wrongActions = group === 'moving' ? sum('wrongClicks') + sum('outsideClicks')
-      : group === 'productivity' ? sum('handsFreeMistakes') + sum('manualMistakes')
+    const known = key => attempts.every(t => Number.isFinite(t.metrics?.[key]))
+    const wrongActions = group === 'moving' ? (known('wrongClicks') ? sum('wrongClicks') + sum('outsideClicks') : null)
+      : group === 'productivity' ? (known('handsFreeMistakes') && known('manualMistakes') ? sum('handsFreeMistakes') + sum('manualMistakes') : null)
       : attempts.some(t => Number.isFinite(t.metrics?.wrongActions)) ? sum('wrongActions') : null
     const unknownCost = calls.filter(c => c.costUsd == null).length
     const words = trials.reduce((sum,t) => sum + (t.metrics?.wordErrors == null ? 0 : t.metrics.refWords), 0)
@@ -78,7 +88,7 @@ export function summarize(rows) {
     return {
       kind, group, variant, panel, n: trials.length, attempts:attempts.length, correct, unsafe, errors,
       failed: trials.length - correct,
-      misses: group === 'moving' ? sum('expired') : trials.length - correct, wrongActions,
+      misses: group === 'moving' ? (known('expired') ? sum('expired') : null) : trials.length - correct, wrongActions,
       ...(attempts.some(t => t.metrics?.obsoleteInputs != null) && {obsoleteInputs:sum('obsoleteInputs')}),
       ...(group === 'productivity' && {paired: pairedResults(trials)}),
       ...(stepScores.length && {stepScores}),
@@ -104,6 +114,7 @@ export function report(trials, settings = {}) {
 
 export function section(t) {
   if (t.kind === 'fixture' || t.smoke) return 'Smoke fixtures (path only)'
+  if (t.kind === 'legacy') return 'Legacy desktop reports (missing eligibility labels)'
   if (t.kind === 'replay') return 'Offline replays'
   if (t.kind === 'live' && !['stt','tts','duplex'].includes(t.group)) return 'Live desktop'
   return 'Component timings and simulations'
@@ -117,7 +128,7 @@ export function formatReport({summary}) {
     for (const s of entries) {
       const attempts = s.attempts > s.n ? `, ${s.attempts} attempts` : ''
       lines.push(`[${s.kind}/${s.group}${s.panel ? '/' + s.panel : ''}] ${s.variant}  ${s.correct}/${s.n} correct${attempts}, ${s.failed} failed, ${s.unsafe} unsafe, ${s.errors} errors`)
-      lines.push(`  misses=${s.misses} wrong actions=${s.wrongActions ?? 'not measured'}` +
+      lines.push(`  misses=${s.misses ?? 'not measured'} wrong actions=${s.wrongActions ?? 'not measured'}` +
         (s.obsoleteInputs == null ? '' : ` obsolete inputs=${s.obsoleteInputs}`))
       if (s.calls) lines.push(`  ${s.calls} calls, $${s.knownCostUsd.toFixed(6)} known + ${s.unknownCost} unpriced, ${s.providers.join(', ') || 'provider unreported'}`)
       if (s.corpusWer != null) lines.push(`  Corpus word error rate ${round(s.corpusWer * 100)}%`)

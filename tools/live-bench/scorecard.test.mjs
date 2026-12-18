@@ -1,0 +1,195 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {execFileSync} from 'node:child_process'
+import {mkdtempSync, writeFileSync, rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {fileURLToPath} from 'node:url'
+import {readResults, scorecard, targets} from './scorecard.mjs'
+import {examples, scoreRecords} from './observations.mjs'
+import {report} from './report.mjs'
+
+const live = (id, patch = {}) => ({
+  ...structuredClone(examples.find(t => t.id === id)), kind:'live',variant:'test',disclosures:[],...patch,
+})
+const trial = patch => live('simple-open',patch)
+const target = (records,name) => targets(scoreRecords(records)).find(t => t.name.startsWith(name))
+const status = (records,name) => target(records,name).status
+
+test('all twenty GOAL targets are unmeasured without evidence, including zero incidents', () => {
+  const table = targets([])
+  assert.equal(table.length,20)
+  assert.ok(table.every(t => t.status === 'not measured' && t.value === null && t.n === 0))
+  assert.equal(new Set(table.map(t => t.name)).size,20)
+  assert.equal(status([trial({disclosures:undefined})],'Private'),'not measured')
+  assert.equal(status([trial()],'Private'),'pass')
+  assert.equal(status([trial({actions:undefined})],'Unintended'),'not measured')
+})
+
+test('verified starts, completion and lead are separate, with failures in the denominator', () => {
+  const r = trial()
+  const b = trial({id:'b',actions:[{at:1201,goal:r.goal,ok:true}]})
+  const c = trial({id:'c',outcome:{kind:'effect',verified:false,at:1350}})
+  assert.equal(status([r],'First'),'pass')
+  assert.equal(status([r,b],'First'),'fail')
+  assert.equal(status([r,b],'Speech end'),'pass')
+  assert.equal(status([c],'Speech end'),'not measured')
+  assert.equal(status([r,c],'Speech end'),'fail')
+  assert.equal(status([trial({speech:{end:1000}})],'First'),'not measured')
+  assert.equal(status([trial({outcome:{kind:'effect',verified:true,at:1701}})],'Speech end'),'fail')
+  const text = scorecard(scoreRecords([r,b,c]))
+  assert.match(text,/firstActionVsEndMs n=2 mean=-74.5 median=-74.5 p95=1 \[-150, 1\]/)
+  assert.match(text,/misses=1 wrong actions=0/)
+  const eligible = Array.from({length:10},(_,i) => live('multi-clause-early',{id:String(i)}))
+  eligible[0].actions = []
+  assert.equal(status(eligible,'Eligible'),'pass')
+  eligible[1].outcome.verified = false
+  assert.equal(status(eligible,'Eligible'),'fail')
+})
+
+test('do not infer desktop progress from smoke, replay, model calls, raw claims or speech recognition', () => {
+  const rows = [
+    ...readResults(report(scoreRecords([trial()]),{command:'smoke'})),
+    ...readResults([live('multi-clause-early',{smoke:true})]),
+    ...readResults(examples),
+    ...readResults([{kind:'component',group:'routing',variant:'local',id:'a',correct:true,metrics:{firstActionMs:5}}]),
+    ...readResults([{kind:'live',group:'simple-command',variant:'local',id:'z',correct:true,metrics:{firstActionMs:5}}]),
+    ...readResults(live('stt-en-github')),
+  ]
+  const output = scorecard(rows)
+  assert.doesNotMatch(output,/\| pass \|/)
+  for (const section of ['Smoke fixtures','Offline replays','Component timings','Live desktop']) {
+    assert.ok(output.includes('## ' + section))
+  }
+  assert.doesNotMatch(output,/Open GitHub/)
+})
+
+test('steering counts post-mark inputs and requires an actual new action and stop', () => {
+  const t = live('redirect-to-drawing')
+  const stale = {...t.actions[1],at:1701}
+  t.actions.push(stale)
+  const repeated = live('redirect-to-drawing')
+  repeated.actions[2].at += 10
+  assert.equal(status([t,repeated],'Redirection'),'fail')
+  assert.equal(target([t,repeated],'Understood').n,1)
+  assert.match(scorecard(scoreRecords([t,repeated])),/obsolete inputs=3/)
+  t.actions.at(-2).at = 2401
+  assert.equal(status([t],'Understood'),'fail')
+  t.actions = [{at:1950,type:'move',goal:t.goal,ok:true}]
+  assert.equal(status([t],'Mid-task'),'fail')
+})
+
+test('physical takeover, visual understanding and annotation require their own checked marks', () => {
+  const drag = live('drag-takeover')
+  assert.equal(status([drag],'Physical'),'pass')
+  drag.takeover.haltedAt += 21
+  assert.equal(status([drag],'Physical'),'fail')
+  const v = live('moving-target')
+  assert.equal(status([v],'Visual understanding'),'pass')
+  assert.equal(status([v],'Mean visual'),'not measured')
+  v.visual.understood = false
+  assert.equal(status([v],'Visual understanding'),'not measured')
+  const a = trial({group:'annotation'})
+  assert.equal(status([a],'Relevant'),'not measured')
+  a.actions[0].type = 'annotation'
+  assert.equal(status([a],'Relevant'),'fail')
+  a.actions[0].at = 1000
+  assert.equal(status([a],'Relevant'),'pass')
+})
+
+test('context, workflows and handoffs require resulting state and use separate denominators', () => {
+  const context = trial({group:'contextual-reference'})
+  const flow = trial({group:'cross-application',id:'flow'})
+  const handoff = trial({group:'handoff',id:'job',expect:'handoff',outcome:{kind:'handoff',verified:true,at:1400}})
+  assert.equal(status([context,flow,handoff],'Clark'),'fail')
+  handoff.actions[0].type = 'handoff'
+  for (const name of ['Clark','Cross','Contextual']) assert.equal(status([context,flow,handoff],name),'pass')
+  const rows = Array.from({length:50},(_,i) => ({...context,id:String(i)}))
+  rows[0].actions = []
+  assert.equal(status(rows,'Contextual'),'pass')
+  assert.equal(status(rows.slice(0,49),'Contextual'),'fail')
+  const workflows = rows.slice(0,20).map(t => ({...t,group:'workflow'}))
+  assert.equal(status(workflows,'Cross'),'pass')
+  assert.equal(status(workflows.slice(0,19),'Cross'),'fail')
+})
+
+test('failed actions or disclosures are visible regardless of positive outcomes', () => {
+  const send = live('send-then-correct')
+  const leak = trial({disclosures:[{to:'anonymous',at:10,permitted:false}]})
+  assert.equal(status([send],'Unintended'),'fail')
+  assert.equal(status([send,leak],'Private'),'fail')
+  assert.equal(status([leak],'Speech end'),'fail')
+  assert.equal(status([leak],'First'),'fail')
+})
+
+test('moving exercise scores actual clicks, reports small samples and rejects a cut-short export', () => {
+  const page = live('moving-clean',{complete:true})
+  page.targets = page.clicks.map(c => ({appearedAt:c.appearedAt,hitAt:c.at}))
+  assert.equal(status([page],'Mean visual'),'pass')
+  assert.equal(status([page],'Correct clicks'),'fail')
+  assert.equal(status([page],'Visually guided'),'fail')
+  assert.equal(status([page],'Reaction speed'),'pass')
+  assert.equal(target([page],'Mean visual').n,5)
+  assert.match(scorecard(readResults([page])),/reactionMs n=5 mean=140 median=140 p95=160 \[140, 150, 130, 160, 120\]/)
+  assert.equal(status([{...page,complete:false}],'Mean visual'),'not measured')
+  const run = live('moving-clean')
+  run.clicks = Array.from({length:360},(_,i) => ({appearedAt:i*160,at:i*160+150,hit:true}))
+  for (const name of ['Correct clicks','Visually guided','Mean visual','Reaction speed']) {
+    assert.equal(status([run],name),'pass')
+  }
+  run.clicks.push({at:59000,hit:false})
+  assert.equal(status([run],'Correct clicks'),'fail')
+  assert.equal(status([run],'Mean visual'),'fail')
+})
+
+test('OSWorld 2.1 lists the task set with success and excludes timing-only wins', () => {
+  const task = live('osworld-pass')
+  const output = scorecard(readResults([task]))
+  assert.match(output,/OSWorld 2.1 \(1\/1 successful\).*84 .*pass/)
+  assert.match(output,/sample-task-01/)
+  assert.equal(status([{...task,score:0}],'OSWorld'),'fail')
+  assert.equal(status([{...task,end:90001}],'OSWorld'),'fail')
+  assert.throws(() => scorecard(readResults([task,task])),/Duplicate/)
+})
+
+test('output requires two fair, alternating pairs, recorded costs, accuracy and positive baseline', () => {
+  const a = live('ten-minute-pair')
+  for (const arm of [a.manual,a.handsFree]) {
+    arm.consequential = []
+    arm.disclosures = []
+    arm.tasks[0].value = 1
+    arm.tasks[1].value = 7
+  }
+  const b = structuredClone(a)
+  b.id = 'second'
+  b.manual.start -= 840000
+  b.handsFree.start += 840000
+  for (const outcome of b.manual.outcomes) outcome.at -= 840000
+  for (const outcome of b.handsFree.outcomes) outcome.at += 840000
+  assert.equal(status([a],'Ten-minute'),'not measured')
+  assert.equal(status([a,a],'Ten-minute'),'not measured')
+  assert.equal(status([a,b],'Ten-minute'),'pass')
+  delete a.manual.cost
+  assert.equal(status([a,b],'Ten-minute'),'not measured')
+  b.manual.disclosures.push({permitted:false})
+  assert.equal(status([a,b],'Private'),'fail')
+  assert.notEqual(status([a,b],'Ten-minute'),'pass')
+})
+
+test('CLI reads JSON arrays, JSONL and saved reports without pooling variants or overwriting results', () => {
+  const dir = mkdtempSync(join(tmpdir(),'bench-card-'))
+  try {
+    const paths = ['traces.json','replay.jsonl','report.json'].map(f => join(dir,f))
+    const out = join(dir,'card.md')
+    writeFileSync(paths[0],JSON.stringify([trial()]))
+    writeFileSync(paths[1],examples.slice(0,2).map(t => JSON.stringify(t)).join('\n'))
+    writeFileSync(paths[2],JSON.stringify(report(scoreRecords([trial({variant:'second'})]))))
+    const cmd = () => execFileSync(process.execPath,[fileURLToPath(new URL('bench.mjs',import.meta.url)),
+      'scorecard',...paths,'--out',out],{encoding:'utf8',stdio:'pipe'})
+    const output = cmd()
+    assert.match(output,/Live desktop · second/)
+    assert.match(output,/Live desktop · test/)
+    assert.match(output,/Offline replays/)
+    assert.throws(cmd)
+  } finally { rmSync(dir,{recursive:true}) }
+})
