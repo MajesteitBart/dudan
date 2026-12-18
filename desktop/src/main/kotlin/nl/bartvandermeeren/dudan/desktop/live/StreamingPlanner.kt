@@ -761,6 +761,10 @@ class StreamingPlanner(
         val currentMonDesc = currentMon?.let { MonitorNavigator.describeForPlanner(it, allMonitors) }
             ?: "Monitor ${req.frame.monitorIndex} (${req.frame.screenWidth}x${req.frame.screenHeight} at (${req.frame.originX},${req.frame.originY}))"
         appendLine("Current screenshot monitor: $currentMonDesc")
+        if (req.frame.maskedRegions >= 0) {
+            appendLine("Task crop at (${req.frame.originX},${req.frame.originY}) in desktop pixels, ${req.frame.screenWidth}x${req.frame.screenHeight}. " +
+                "Black masks hide other windows. Never act inside a mask. Use focus with the requested window name to find it locally.")
+        }
         appendLine(
             "Screenshot size: ${req.frame.imageWidth}x${req.frame.imageHeight} " +
                 "(emit x in 0..${req.frame.imageWidth - 1}, y in 0..${req.frame.imageHeight - 1}; " +

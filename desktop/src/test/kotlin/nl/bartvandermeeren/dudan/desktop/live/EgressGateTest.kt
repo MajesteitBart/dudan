@@ -9,8 +9,11 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.WebSocket
 import okio.ByteString
 import org.junit.Assert.*
@@ -47,6 +50,10 @@ class EgressGateTest {
         assertThrows(HelperCaptureBlockedException::class.java) {
             gate.modelCall(http, request, EgressPurpose.Planner, payload("unmasked"))
         }
+        assertThrows(HelperCaptureBlockedException::class.java) {
+            val unknown = Json.parseToJsonElement("""{"attachment":"data:image/png;base64,QUJD"}""").jsonObject
+            gate.modelCall(http, request, EgressPurpose.Decision, unknown)
+        }
         assertEquals(0, socket.sent)
         assertTrue(gate.entries().isEmpty())
 
@@ -77,6 +84,27 @@ class EgressGateTest {
         gate.handoff(server, "é", PreparedImage(Base64.getDecoder().decode(jpeg), url)) {}
         assertEquals(listOf(2L, 8L), gate.entries().map { it.bytes })
         assertTrue(gate.entries().all { it.host == "chat.example.test" && it.purpose == EgressPurpose.Clark })
+    }
+
+    @Test fun transcriptionCountsEncodedFormAndWavSeparatelyAndRejectsOtherUploads() {
+        fun upload(mime: String): Request {
+            val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("model", "test")
+                .addFormDataPart("file", "test.wav", ByteArray(32044).toRequestBody(mime.toMediaType()))
+                .build()
+            return request.newBuilder().post(body).build()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            gate.call(http, upload("image/jpeg"), EgressPurpose.Transcription, 32044)
+        }
+        val wav = upload("audio/wav")
+        gate.call(http, wav, EgressPurpose.Transcription, 32044)
+        val items = gate.entries()
+        assertEquals(2, items.size)
+        assertEquals(wav.body!!.contentLength(), items.sumOf { it.bytes })
+        val audio = items.single { it.kind == EgressKind.Audio }
+        assertEquals(32044L, audio.bytes)
+        assertEquals(LiveTokenBudget.STT_CLIP_USD_PER_SEC, audio.estimatedUsd!!, 0.00000001)
     }
 
     @Test fun sessionSummarySurvivesLedgerRolloverAndResetsWithCostMeter() {

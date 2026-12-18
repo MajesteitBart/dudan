@@ -1208,7 +1208,11 @@ pub fn active_window_info() -> (u64, String, String) {
     }
     (
         hwnd.0 as usize as u64,
-        window_title(hwnd),
+        if privacy::frame::notification(hwnd) {
+            String::new()
+        } else {
+            window_title(hwnd)
+        },
         process_name_for_hwnd(hwnd),
     )
 }

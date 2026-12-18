@@ -23,12 +23,12 @@ import okio.utf8Size
 internal enum class EgressKind { Text, Image, Audio }
 
 internal enum class EgressPurpose(val retention: String) {
-    Planner("Provider retention policy"),
-    Decision("Provider retention policy"),
-    Transcription("Provider retention policy"),
-    Research("Source or model provider retention policy"),
-    Clark("Server chat history"),
-    Connection("Service retention policy"),
+    Planner("Provider policy, duration unknown"),
+    Decision("Provider policy, duration unknown"),
+    Transcription("Provider policy, duration unknown"),
+    Research("Source or model provider policy, duration unknown"),
+    Clark("Server chat history, subject to server retention policy"),
+    Connection("Service policy, duration unknown"),
 }
 
 internal data class EgressEntry(
@@ -111,7 +111,10 @@ class EgressGate internal constructor(private val clockMs: () -> Long = System::
                         items += image(host, purpose, url.content, readOnly && items.isEmpty(), rate)
                     } else inspect(value)
                 }
-                is JsonPrimitive -> Unit
+                // New image encodings must opt into the same mask checks before use.
+                is JsonPrimitive -> if (node.content.startsWith("data:image/", ignoreCase = true)) {
+                    throw HelperCaptureBlockedException()
+                }
             }
         }
         inspect(payload)
@@ -136,7 +139,10 @@ class EgressGate internal constructor(private val clockMs: () -> Long = System::
         require(when (purpose) {
             EgressPurpose.Connection -> request.body == null || request.body is FormBody
             EgressPurpose.Research -> request.body == null
-            EgressPurpose.Transcription -> request.body is MultipartBody
+            EgressPurpose.Transcription -> (request.body as? MultipartBody)?.parts
+                ?.filter { it.body.contentType() != null }?.singleOrNull()?.body?.let {
+                    it.contentType().toString() == "audio/wav" && it.contentLength() == wavBytes.toLong()
+                } == true
             else -> false
         })
         val host = request.url.host

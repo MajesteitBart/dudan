@@ -96,9 +96,12 @@ class LiveTraceTest {
                 ).jsonObject
             }
         }
+        val budget = LiveTokenBudget()
+        val gate = budget.egress
         val live = LiveSessionController(
-            scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
-            prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http), diagnosticsDir = folder.root,
+            scope, helper, DecisionGate(http, egress = gate), StreamingPlanner(http, preferWebSocket = false, egress = gate),
+            SpeechTranscriber(http, gate), budget = budget,
+            prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http, gate), diagnosticsDir = folder.root,
             speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
         )
         suspend fun until(condition: () -> Boolean) = withTimeout(5_000) {
@@ -138,6 +141,11 @@ class LiveTraceTest {
                 "model.response", "usage.planner", "planner.end")) assertTrue("$event missing: $sameTurn", event in sameTurn)
             assertEquals(2, sameTurn.count { it == "model.request" })
             assertTrue(events.any { it.text("event") == "privacy.image" && it["maskedRegions"]!!.jsonPrimitive.int == 0 })
+            assertEquals(
+                listOf(EgressPurpose.Decision to EgressKind.Text, EgressPurpose.Planner to EgressKind.Image,
+                    EgressPurpose.Planner to EgressKind.Text),
+                live.budget.egress.entries().map { it.purpose to it.kind },
+            )
             assertTrue(events.any { it.text("event") == "input.activity" })
             val takeover = events.single { it.text("event") == "input.takeover" }
             assertEquals(38, takeover["detail"]!!.jsonObject["dx"]!!.jsonPrimitive.int)
