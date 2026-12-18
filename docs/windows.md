@@ -59,7 +59,7 @@ For tasks like summarizing a page in a new note, Live can send a source screensh
 
 With screen control on, try “Go to Wikipedia and find the Dom Tower” or “Ga naar YouTube en zoek drie video’s over een glazen vloer.” Live works in your browser and reads what appears on screen. When it opens a web address, Windows uses your default browser. The browser may already be signed in to your accounts.
 
-For an installed app, use its name as it appears in the Start menu. Live can switch to an open window or launch a matching shortcut. If several shortcuts have the same name, open the one you want first.
+For an installed app, use its name as it appears in the Start menu. Live can switch to an open window, launch a matching shortcut, or search the Start menu. It checks which window opened before continuing.
 
 For a spreadsheet, select a blank area and describe what you want. Try “Create a table of sales by store with Berlin 25, Paris 41 and London 33. Add a bar chart.” Live uses the visible controls and keyboard in your spreadsheet app. Check the cells and chart before saving, especially if you interrupted the task.
 

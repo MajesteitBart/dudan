@@ -3055,9 +3055,10 @@ class LiveSessionController(
                 run.messageSent = true
                 if (timedSend) run.task.sendingMessage = false
             }
+            val previousFirstActionMs = run.firstActionMs
             if (isNativeInput(cmd) && run.firstActionMs == 0L) run.firstActionMs = elapsedMs(run.turnStarted)
             if (conversation.active && isNativeInput(cmd)) run.task.beginInput(rawLine)
-            executeSingleCommand(
+            val executed = executeSingleCommand(
                 cmd = cmd,
                 frame = frame,
                 prefs = prefs,
@@ -3071,6 +3072,20 @@ class LiveSessionController(
                 resolvedElementPoint = resolvedElementPoint,
             )
             checkExecutionCurrent(run.execGen)
+            if (!executed) {
+                val miss = "$rawLine -> not found"
+                run.firstActionMs = previousFirstActionMs
+                run.messageSent = false
+                if (conversation.active) run.task.finishInput(miss)
+                run.discardRemainingInTurn = true
+                if (miss in run.history) {
+                    run.askedQuestion = liveText("Which app should I open?", "Welke app zal ik openen?")
+                    pendingClarificationGoal = run.effectiveGoal
+                    run.finished = true
+                }
+                run.history.add(miss)
+                return
+            }
             if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight || cmd == LiveCommand.ClearAnnotations) {
                 run.drewAnnotation = true
             }
@@ -3275,6 +3290,7 @@ class LiveSessionController(
         return current
     }
 
+    /** False only for a launch lookup rejected before Windows received any input. */
     private suspend fun executeSingleCommand(
         cmd: LiveCommand,
         frame: HelperFrame?,
@@ -3287,7 +3303,7 @@ class LiveSessionController(
         turnLease: TurnLease? = null,
         run: PlannerRunState? = null,
         resolvedElementPoint: Pair<Int, Int>? = null,
-    ) {
+    ): Boolean {
         val effectiveGen = actionGen
         checkExecutionCurrent(execGen)
 
@@ -3333,12 +3349,23 @@ class LiveSessionController(
         _state.update { it.copy(phase = LivePhase.Acting, statusText = taskTitle) }
 
         if (isNativeInput(cmd)) {
-            executeUnderGrant(guardFrame, guardLease, effectiveGen) {
+            return executeUnderGrant(guardFrame, guardLease, effectiveGen) {
                 checkExecutionCurrent(execGen)
-                dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
+                try {
+                    dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
+                    true
+                } catch (e: IllegalStateException) {
+                    // Like a focus miss, consume the grant without cancelling the generation.
+                    if (cmd !is LiveCommand.LaunchApp) throw e
+                    when (e.message) {
+                        "app not found in Start menu", "ambiguous app name", "unsupported or unsafe launch target" -> false
+                        else -> throw e
+                    }
+                }
             }
         } else {
             dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
+            return true
         }
     }
 

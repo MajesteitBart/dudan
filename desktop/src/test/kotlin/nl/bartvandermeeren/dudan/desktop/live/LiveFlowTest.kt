@@ -287,6 +287,49 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun launchLookupMissReplansThroughStartAndVerifiesTheApp() {
+        for (reason in listOf("app not found in Start menu", "ambiguous app name", "unsupported or unsafe launch target")) {
+            val base = FakeLiveHelper().apply { strictGenerations = true }
+            val helper = object : LiveHelper by base {
+                override suspend fun launchApp(target: String, gen: Long?): LaunchAppResult {
+                    base.launchApp(target, gen)
+                    error(reason)
+                }
+
+                override suspend fun guardedSnapshot(
+                    gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                    crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+                ): HelperFrame {
+                    val frame = base.snapshot(maxWidth, quality, includeWindows, monitor)
+                    return when {
+                        "press:enter" in base.actions -> frame.copy(activeWindow = "Untitled - Notepad", foregroundHwnd = 43)
+                        "press:win" in base.actions -> frame.copy(activeWindow = "Start search", foregroundHwnd = 42)
+                        "launch:Notepad" in base.actions -> frame.copy(activeWindow = "Original window after lookup")
+                        else -> frame
+                    }
+                }
+            }
+            journey(helper) { live, script, speech ->
+                script.responses.addAll(listOf(
+                    "launch \"Notepad\"\ntype \"stale\"",
+                    "press win",
+                    "type \"Notepad\"",
+                    "press enter",
+                    "done \"Opened Notepad\"",
+                ))
+                speech.finish("Open Notepad")
+                until { live.conversation.state.value.reply == "Opened Notepad" }
+                assertTrue(script.plans[1].contains("launch \"Notepad\" -> not found"))
+                assertTrue(script.plans[1].contains("Active window: Original window after lookup"))
+                assertFalse(script.plans[1].contains("outcome unknown"))
+                assertTrue(script.plans[2].contains("Active window: Start search"))
+                assertTrue(script.plans.last().contains("Active window: Untitled - Notepad"))
+                assertEquals(listOf("launch:Notepad", "press:win", "type:Notepad", "press:enter"),
+                    base.actions.filter { it.startsWith("launch:") || it.startsWith("type:") || it.startsWith("press:") })
+            }
+        }
+    }
+
     @Test fun failedLaunchCannotTypeIntoTheOldWindowOrShowSuccess() {
         val base = FakeLiveHelper()
         val helper = object : LiveHelper by base {
