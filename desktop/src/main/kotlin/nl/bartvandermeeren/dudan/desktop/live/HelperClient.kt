@@ -80,6 +80,9 @@ data class HelperWindow(
     @SerialName("monitor_index") val monitorIndex: Int = 0,
     val focused: Boolean = false,
     val minimized: Boolean = false,
+    @SerialName("z_order") val zOrder: Int = Int.MAX_VALUE,
+    val owner: Long = 0L,
+    val layer: String = "window",
 )
 
 @Serializable

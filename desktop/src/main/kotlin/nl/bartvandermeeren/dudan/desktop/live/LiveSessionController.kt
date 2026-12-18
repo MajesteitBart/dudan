@@ -3132,7 +3132,7 @@ class LiveSessionController(
         val req = PlannerRequest(
             goal = run.effectiveGoal,
             frame = frame,
-            windows = frame.windows.orEmpty(),
+            windows = MonitorNavigator.forPlanner(run.effectiveGoal, frame.windows.orEmpty()),
             history = run.history.takeLast(8),
             iteration = iteration,
             sessionSummary = if (conversation.active) {
