@@ -8,6 +8,7 @@ fn window(id: u64, pid: u32, bounds: Bounds) -> Window {
         bounds,
         visible_frame: bounds,
         private: false,
+        desktop: false,
         floating: false,
         cloaked: false,
     }
@@ -93,6 +94,19 @@ fn nonactivating_completion_popup_over_fullscreen_backdrop_is_never_shared() {
         assert_eq!(sample(-300, 920), 0);
         assert_eq!(sample(-1, 920), 0);
     }
+}
+
+#[test]
+fn desktop_focus_does_not_authorize_a_monitor_view() {
+    let display = Bounds(0, 0, 500, 300);
+    let mut desktop = window(1, 21, display);
+    desktop.desktop = true;
+    let rows = [window(2, 31, Bounds(200, 0, 500, 300)), desktop];
+    let task = Mask::plan(display, 1, &rows, false).unwrap();
+    assert_eq!(pixels(&task, &task)(100, 160), 0);
+    assert_eq!(pixels(&task, &task)(300, 160), 0);
+    let whole = Mask::plan(display, 1, &rows, true).unwrap();
+    assert_eq!(pixels(&whole, &whole)(300, 160), 231);
 }
 
 #[test]

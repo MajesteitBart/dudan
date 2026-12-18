@@ -93,6 +93,7 @@ struct Window {
     bounds: Bounds,
     visible_frame: Bounds,
     private: bool,
+    desktop: bool,
     floating: bool,
     cloaked: bool,
 }
@@ -183,8 +184,9 @@ fn windows(whole: bool) -> Result<Vec<Window>, String> {
         } else {
             bounds.inset(12)
         };
+        let class = class_name(hwnd);
         let private = !known
-            || notification(hwnd)
+            || class.as_deref().is_none_or(notification_surface)
             || !shareable(hwnd)
             || style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0
             || (state.whole && {
@@ -198,6 +200,7 @@ fn windows(whole: bool) -> Result<Vec<Window>, String> {
             bounds: bounds.union(visible_frame),
             visible_frame,
             private,
+            desktop: matches!(class.as_deref(), Some("Progman" | "WorkerW")),
             cloaked: cloaked != 0,
             floating: floating(style),
         });
@@ -250,7 +253,7 @@ impl Mask {
             let Some(rect) = w.bounds.intersect(area) else {
                 continue;
             };
-            if !w.private && task(w) && !whole {
+            if !w.private && !w.desktop && task(w) && !whole {
                 if let Some(inner) = w.visible_frame.intersect(area) {
                     crop = Some(crop.map_or(inner, |b: Bounds| b.union(inner)));
                     let mut parts = vec![inner];
