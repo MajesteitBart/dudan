@@ -38,16 +38,26 @@ use crate::capture::{
 use crate::privacy;
 use crate::protocol::{MonitorInfo, RectDto, WindowInfo};
 
-/// Magic `dwExtraInfo` tag stamped on every event Dudan injects so our low-level hooks
+/// `dwExtraInfo` tag stamped on every event Dudan injects so our low-level hooks
 /// ignore Dudan's own input and only trip on real physical user mouse/keyboard input.
 // Every low-level keyboard and mouse hook sees events from every running helper.
 // An idle instance must never discard another instance's input as its own stale work.
+// Windows keeps only the low 32 bits of MOUSEINPUT.dwExtraInfo by the time WH_MOUSE_LL
+// sees it, so the whole tag must fit in 32 bits: a 'D' marker byte plus 24 bits of the
+// process id. Windows process ids are multiples of four, so drop the two zero bits.
 fn input_tag(pid: u32) -> usize {
-    ((0x4455_4441_u64 << 32) | u64::from(pid)) as usize
+    (0x4400_0000 | ((pid >> 2) & 0x00FF_FFFF)) as usize
 }
 
 pub fn injection_tag() -> usize {
     input_tag(std::process::id())
+}
+
+/// True only for an event this helper injected itself. Compare the low 32 bits because
+/// mouse hooks never see more, and require the OS injected flag so a physical event can
+/// never pass as Dudan's own.
+pub fn is_own_injection(extra_info: usize, injected_flag: bool) -> bool {
+    injected_flag && extra_info as u32 == injection_tag() as u32
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2040,8 +2050,16 @@ mod tests {
 
     #[test]
     fn desktop_helpers_can_identify_their_own_input() {
-        assert_ne!(input_tag(44), input_tag(45));
-        assert_ne!(injection_tag(), 0x4455_4441);
+        // Windows process ids are multiples of four. Neighbouring helpers need distinct tags.
+        assert_ne!(input_tag(44), input_tag(48));
+        for pid in [4, 44, 48, std::process::id(), u32::MAX & !3] {
+            let tag = input_tag(pid);
+            assert_eq!(tag as u64 >> 32, 0, "tag {tag:#x} must survive 32-bit mouse truncation");
+            assert_eq!(tag >> 24, 0x44);
+        }
+        assert!(is_own_injection(injection_tag(), true));
+        assert!(!is_own_injection(injection_tag(), false), "physical input never passes as own");
+        assert!(!is_own_injection(input_tag(std::process::id() + 4), true));
         let url = "https://example.com/results?query=A%20B&hl=nl";
         let inputs = address_inputs(url).unwrap();
         assert_eq!(inputs.len(), url.len() * 2);
@@ -2059,6 +2077,113 @@ mod tests {
         let mouse = mouse_input(0, 0, 0, MOUSEEVENTF_MOVE);
         assert_eq!(unsafe { mouse.Anonymous.mi.dwExtraInfo }, injection_tag());
         assert!(address_inputs("https://example.com/\n").is_err());
+    }
+
+    // Struct checks cannot catch what Windows changes between SendInput and the hook.
+    // Send real tagged input through real low-level hooks and classify what they receive.
+    // The probe hooks swallow the events, so the cursor and focused app never see them.
+    #[test]
+    fn real_hooks_recognise_own_mouse_and_key_input() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+        use windows::Win32::Foundation::{LRESULT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
+            UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
+            MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
+        };
+
+        const PROBE_VK: u32 = 0x87; // F24 has no default action in Windows.
+        static MOUSE_EXTRA: AtomicUsize = AtomicUsize::new(0);
+        static LEGACY_EXTRA: AtomicUsize = AtomicUsize::new(0);
+        static MOUSE_OWN: AtomicBool = AtomicBool::new(false);
+        static KEY_OWN: AtomicBool = AtomicBool::new(false);
+        static KEY_SEEN: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "system" fn mouse_probe(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if code >= 0 {
+                let ms = &*(l.0 as *const MSLLHOOKSTRUCT);
+                let injected = (ms.flags & LLMHF_INJECTED) != 0;
+                let low = ms.dwExtraInfo as u32;
+                if injected && low == injection_tag() as u32 {
+                    MOUSE_OWN.store(is_own_injection(ms.dwExtraInfo, injected), Ordering::SeqCst);
+                    MOUSE_EXTRA.store(ms.dwExtraInfo, Ordering::SeqCst);
+                    return LRESULT(1);
+                }
+                if injected && low == std::process::id() {
+                    LEGACY_EXTRA.store(ms.dwExtraInfo, Ordering::SeqCst);
+                    return LRESULT(1);
+                }
+            }
+            CallNextHookEx(None, code, w, l)
+        }
+
+        unsafe extern "system" fn key_probe(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if code >= 0 {
+                let kb = &*(l.0 as *const KBDLLHOOKSTRUCT);
+                let injected = (kb.flags & LLKHF_INJECTED).0 != 0;
+                if injected && kb.vkCode == PROBE_VK && kb.dwExtraInfo as u32 == injection_tag() as u32 {
+                    KEY_OWN.store(is_own_injection(kb.dwExtraInfo, injected), Ordering::SeqCst);
+                    KEY_SEEN.store(true, Ordering::SeqCst);
+                    return LRESULT(1);
+                }
+            }
+            CallNextHookEx(None, code, w, l)
+        }
+
+        let (ready, hooked) = mpsc::channel();
+        let pump = thread::spawn(move || unsafe {
+            let module = GetModuleHandleW(None).ok().map(Into::into);
+            let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_probe), module, 0).unwrap();
+            let key = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_probe), module, 0).unwrap();
+            ready.send(GetCurrentThreadId()).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+            let _ = UnhookWindowsHookEx(mouse);
+            let _ = UnhookWindowsHookEx(key);
+        });
+        let pump_thread = hooked.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // A zero-distance move never reaches low-level hooks. The probe swallows this one.
+        let mut legacy = mouse_input(1, 0, 0, MOUSEEVENTF_MOVE);
+        legacy.Anonymous.mi.dwExtraInfo =
+            ((0x4455_4441_u64 << 32) | u64::from(std::process::id())) as usize;
+        let inputs = [
+            mouse_input(1, 0, 0, MOUSEEVENTF_MOVE),
+            key_input(PROBE_VK as u16, 0, KEYBD_EVENT_FLAGS(0)),
+            key_input(PROBE_VK as u16, 0, KEYEVENTF_KEYUP),
+            legacy,
+        ];
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while sent > 0
+            && Instant::now() < deadline
+            && (MOUSE_EXTRA.load(Ordering::SeqCst) == 0 || !KEY_SEEN.load(Ordering::SeqCst))
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        unsafe {
+            let _ = PostThreadMessageW(pump_thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        pump.join().unwrap();
+
+        if sent == 0 {
+            // A locked or non-interactive session refuses injection. Nothing was proven.
+            eprintln!("SKIPPED real hook check: SendInput was refused by this session");
+            return;
+        }
+        eprintln!(
+            "hook saw own mouse tag {:#x}; a 64-bit tag {:#x} arrived as {:#x}",
+            MOUSE_EXTRA.load(Ordering::SeqCst),
+            (0x4455_4441_u64 << 32) | u64::from(std::process::id()),
+            LEGACY_EXTRA.load(Ordering::SeqCst),
+        );
+        assert_ne!(MOUSE_EXTRA.load(Ordering::SeqCst), 0, "mouse hook never saw the injected move");
+        assert!(MOUSE_OWN.load(Ordering::SeqCst), "own mouse input was classified as foreign");
+        assert!(KEY_SEEN.load(Ordering::SeqCst), "keyboard hook never saw the injected key");
+        assert!(KEY_OWN.load(Ordering::SeqCst), "own key input was classified as foreign");
     }
 
     #[test]

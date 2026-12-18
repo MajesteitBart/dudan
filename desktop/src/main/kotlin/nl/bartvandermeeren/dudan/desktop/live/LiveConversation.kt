@@ -185,6 +185,8 @@ internal class LiveConversation(
         var executedPrefix: String? = null
         var executedAction: LocalActionResult? = null
         var focusing: Job? = null
+        // Spoken across a physical takeover. Only its complete final may act.
+        var takenOver = false
     }
 
     fun matches(value: LivePrefs) = prefs?.let {
@@ -479,23 +481,31 @@ internal class LiveConversation(
 
     private fun speechOrder(order: Long) = if (order > 0) order + orderOffset else 0L
 
-    fun invalidatePending() {
+    /**
+     * Drops Dudan's pending work. A physical takeover keeps the sentence the user is still
+     * saying: it is new input, and clearing the audio would turn its tail into a cut-off request.
+     */
+    fun invalidatePending(keepSpeech: Boolean = false) {
         research?.dismiss()
-        resetCues()
+        if (!keepSpeech) resetCues()
         controls?.clear()
-        client?.discardPending()
+        if (!keepSpeech) client?.discardPending()
         visuals.invalidateActions()
         generation++
         if (::routing.isInitialized) routing.cancelChildren()
         unfinished.values.forEach { it.focusing?.cancel() }
-        unfinished.clear()
-        pendingRuleLead = null
-        pendingClarkLead = null
+        if (keepSpeech) {
+            unfinished.values.forEach { it.takenOver = true }
+        } else {
+            unfinished.clear()
+            pendingRuleLead = null
+            pendingClarkLead = null
+        }
         approvals.invalidate()
-        memory.invalidate()
+        memory.pause()
         mutable.update {
             it.copy(
-                transcript = "", thinking = 0, pendingQuestion = "",
+                transcript = if (keepSpeech) it.transcript else "", thinking = 0, pendingQuestion = "",
                 reply = if (it.replyKind == ConversationState.ReplyKind.Question) "" else it.reply,
             )
         }
@@ -611,6 +621,7 @@ internal class LiveConversation(
         }
         if (!final) {
             if (turn.number < accepted) return skipped("superseded")
+            if (turn.takenOver) return
             if (state.value.localOnly) {
                 if (earlyActionableClause != null && text.startsWith(earlyActionableClause, true)) {
                     val tail = afterPrefix(text.drop(earlyActionableClause.length))
@@ -1442,8 +1453,9 @@ internal class LiveConversation(
         val correction = when {
             decision.intent == ConversationIntent.Replace -> false
             decision.intent == ConversationIntent.SendMessage -> currentlyActing || state.value.pendingQuestion.isNotBlank()
+            // After a stop there is nothing left to correct. Start fresh so the stopped work stays context only.
             decision.intent == ConversationIntent.Correct ->
-                state.value.pendingQuestion.isNotBlank() || !standaloneLocal || currentlyActing
+                state.value.pendingQuestion.isNotBlank() || currentlyActing || (!standaloneLocal && memory.hasGoal())
             currentlyActing && decision.intent == ConversationIntent.Start && !standaloneLocal -> true
             else -> false
         }

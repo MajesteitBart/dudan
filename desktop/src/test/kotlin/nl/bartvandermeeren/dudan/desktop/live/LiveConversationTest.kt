@@ -377,13 +377,14 @@ class LiveConversationTest {
             assertTrue(conversation.state.value.reply.isNotBlank())
 
             // 6. stopSharing calls ringClear() & clears screen recall while preserving conversation turns!
-            val turnsBefore = memory.recent().size
-            assertTrue(turnsBefore > 0)
+            val turnsBefore = memory.recent()
+            assertTrue(turnsBefore.isNotEmpty())
             conversation.stopSharing()
             yield()
             assertFalse(conversation.state.value.sharing)
             assertTrue("stopSharing must clear native helper ring", helper.ringClearCount.get() >= 1)
-            assertEquals("Conversation turns must survive stopSharing()", turnsBefore, memory.recent().size)
+            // Stopping mid-task adds a stop line. Every earlier turn must survive unchanged.
+            assertEquals("Conversation turns must survive stopSharing()", turnsBefore, memory.recent().take(turnsBefore.size))
         } finally {
             conversation.stop()
             scope.cancel()
@@ -1608,6 +1609,76 @@ class LiveConversationTest {
             assertNotEquals("Must not abort into Error phase after foreground_changed", LivePhase.Error, controller.state.value.phase)
         } finally {
             controller.stopService()
+            scope.cancel()
+        }
+    }
+
+    // Regression for the 18 December one-shot run. A takeover while the user was mid-sentence
+    // cleared the audio, and the router then filed each new task under the stopped goal.
+    @Test fun physicalTakeoverKeepsTheSentenceAndNewTasksStandAlone() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val helper = FakeLiveHelper().apply { start() }
+        var working = false
+        var discards = 0
+        val executedGoals = mutableListOf<String>()
+        val memory = LiveMemory()
+        val conversation = LiveConversation(
+            scope = scope,
+            helper = helper,
+            memory = memory,
+            factory = { _, callback ->
+                object : RealtimeSpeech {
+                    override fun start() = callback(SpeechEvent.Ready)
+                    override fun discardPending() { discards++ }
+                    override fun close() {}
+                }
+            },
+            gate = object : DecisionBackend {
+                // The decision model in the run labelled every new idle task a correction.
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    val intent = if (executedGoals.isEmpty()) ConversationIntent.Start else ConversationIntent.Correct
+                    return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = intent)
+                }
+            },
+            approvals = LiveApprovals(),
+            acting = { working },
+            release = { working = false },
+            execute = { goal, _ ->
+                working = true
+                executedGoals.add(goal)
+            },
+            focus = { _, _ -> },
+            answer = { _, _ -> "" },
+        )
+        try {
+            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
+            withTimeout(2000) { while (!conversation.state.value.sharing) yield() }
+            conversation.speech("On English Wikipedia, open the Dom Tower article.", final = true, id = "t1")
+            yield()
+            assertEquals(1, executedGoals.size)
+
+            conversation.speech("Open the tutorial", final = false, id = "t2", revision = 1)
+            yield()
+            val before = discards
+            // What cancelActive("mouse") does when the user grabs the mouse.
+            working = false
+            conversation.invalidatePending(keepSpeech = true)
+            assertEquals("The sentence being spoken must survive the takeover", before, discards)
+            assertEquals("Open the tutorial", conversation.state.value.transcript.trim())
+
+            conversation.speech("Open the tutorial, find the chapter on data structures", final = false, id = "t2", revision = 2)
+            conversation.speech("Open the tutorial, find the chapter on data structures.", final = true, id = "t2")
+            yield()
+            assertEquals(2, executedGoals.size)
+            assertEquals("Open the tutorial, find the chapter on data structures.", executedGoals[1])
+            assertTrue(memory.context().contains("paused_goal"))
+            assertTrue(memory.context().contains("Dom Tower"))
+
+            // An explicit stop still drops pending speech.
+            conversation.invalidatePending()
+            assertEquals(before + 1, discards)
+            assertEquals("", conversation.state.value.transcript)
+        } finally {
             scope.cancel()
         }
     }

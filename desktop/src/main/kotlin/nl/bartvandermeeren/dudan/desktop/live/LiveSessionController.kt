@@ -834,7 +834,9 @@ class LiveSessionController(
             "active" to (activeJob?.isActive == true))
         clearStandaloneReply()
         if (reason != "changed_plan") {
-            if (conversation.active) conversation.invalidatePending() else research.dismiss()
+            // Physical input stops Dudan's work. What the user is still saying is new input.
+            val physical = reason == "mouse" || reason == "keyboard"
+            if (conversation.active) conversation.invalidatePending(keepSpeech = physical) else research.dismiss()
         }
         approvals.invalidate()
         val cancelExecGen = executionGeneration.incrementAndGet()
@@ -3135,7 +3137,7 @@ class LiveSessionController(
             iteration = iteration,
             sessionSummary = if (conversation.active) {
                 "Hands-free conversation. " + memory.plannerContext(budget.boundedContextSummary()) +
-                    "\nRecent conversation for reference only: " + memory.recent().takeLast(5).joinToString("\n")
+                    "\nRecent conversation for reference only: " + memory.recentForGoal().takeLast(5).joinToString("\n")
             } else budget.boundedContextSummary(),
             monitors = knownMonitors,
             excludedMonitors = rejectedMonitors,
@@ -3532,6 +3534,7 @@ class LiveSessionController(
                 if (timedSend) run.task.sendingMessage = false
             }
             if (isNativeInput(cmd) && run.firstActionMs == 0L) run.firstActionMs = elapsedMs(run.turnStarted)
+            if (conversation.active && isNativeInput(cmd)) run.task.beginInput(rawLine)
             executeSingleCommand(
                 cmd = cmd,
                 frame = frame,
@@ -3552,7 +3555,7 @@ class LiveSessionController(
             if (conversation.active) {
                 memory.operator(rawLine.take(220))
                 if (isNativeInput(cmd)) {
-                    run.task.recordInput(rawLine)
+                    run.task.finishInput(rawLine)
                     run.actedOnFrame = true
                     run.lastInput = run.inputKey(cmd, frame) to frame
                 }
