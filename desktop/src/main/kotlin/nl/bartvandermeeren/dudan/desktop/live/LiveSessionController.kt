@@ -182,10 +182,8 @@ class LiveSessionController(
                 if (it == SpeechStage.OpeningMicrophone) local?.start()
                 trace("speech." + it.name)
             },
-            onPcmFrame = { frame ->
-                snap(frame)
-                local?.feed(frame)
-            },
+            onPcmFrame = snap,
+            onMeasuredFrame = local?.let { it::feed },
         )
     }
 

@@ -39,6 +39,9 @@ internal class RealtimeTranscripts {
         var turnSeq: Long,
         val partial: StringBuilder = StringBuilder(),
         val deltaEvents: MutableSet<String> = mutableSetOf(),
+        val clauses: SpeechClauseTracker = SpeechClauseTracker(),
+        var analysis: PartialAnalysis? = null,
+        var pauseObserved: Boolean = false,
         var revision: Int = 0,
         var lastEmittedSettling: Boolean = false,
         var final: String? = null,
@@ -63,8 +66,11 @@ internal class RealtimeTranscripts {
         val id = activeUncommittedId ?: return EndpointHint.None
         val turn = turns[id] ?: return EndpointHint.None
         if (turn.partial.isEmpty() || turn.heldPartial) return EndpointHint.None
-        return BilingualClauseAnalyzer.analyze(turn.partial.toString(), isSettling = false).endpointHint
+        return turn.analysis?.endpointHint ?: EndpointHint.None
     }
+
+    fun stableEndpoint(now: Long): Boolean =
+        activeUncommittedId?.let { turns[it]?.clauses?.settled(now) } == true
 
     /**
      * Marks all currently pending and uncommitted turns discarded without blocking future turns.
@@ -105,9 +111,9 @@ internal class RealtimeTranscripts {
 
     fun clearUncommitted(): SpeechEvent.Partial? {
         val reset = activeUncommittedId?.let { id ->
-            turns.remove(id)
+            val turn = turns.remove(id)
             addTombstone(id)
-            SpeechEvent.Partial("", itemId = id, turnSeq = activeTurnSeq)
+            SpeechEvent.Partial("", itemId = id, turnSeq = activeTurnSeq, clauseUpdate = turn?.clauses?.resolve(""))
         }
         activeUncommittedId = null
         activeTurnSeq = 0L
@@ -143,36 +149,47 @@ internal class RealtimeTranscripts {
         return drainReadyFinals(now)
     }
 
-    /**
-     * Emits a settling [SpeechEvent.Partial] once trailing silence confirms the current phrase has
-     * paused, allowing complete commands to become actionable before the commit round-trip.
-     */
-    fun onSettling(now: Long, timing: TurnAudioTiming): SpeechEvent.Partial? {
-        val id = activeUncommittedId ?: return null
+    /** The audio clock advances between provider deltas, including during uninterrupted speech. */
+    fun onAudioFrame(
+        now: Long, timing: TurnAudioTiming, settling: Boolean = false, idle: Boolean = false,
+    ): SpeechEvent.Partial? {
+        // Some providers only stream after commit. Never speculate about the owner of buffered
+        // deltas or bring back a prior turn after a new capture has started.
+        val slot = if (idle) pending.singleOrNull()?.takeIf {
+            !it.discarded && it.turnSeq == nextTurnSeq && now - it.committedAtMs < RESULT_DEADLINE_MS
+        } else null
+        val id = activeUncommittedId ?: slot?.acknowledgedId ?: return null
         val turn = turns[id] ?: return null
-        if (turn.final != null || turn.partial.isEmpty() || turn.heldPartial || turn.lastEmittedSettling) {
-            return null
-        }
+        if (turn.final != null || turn.partial.isEmpty() || turn.heldPartial) return null
+        if (settling) turn.pauseObserved = true
+        if (!idle && timing.speechEndMs == 0L) turn.pauseObserved = false
+        val paused = (slot != null || turn.pauseObserved) && !turn.lastEmittedSettling &&
+            turn.clauses.tailQuiet(now)
+        if (!paused && !turn.clauses.due(now)) return null
         val raw = turn.partial.toString()
-        val analysis = BilingualClauseAnalyzer.analyze(raw, isSettling = true)
-        turn.lastEmittedSettling = true
+        val analysis = if (paused) BilingualClauseAnalyzer.analyze(raw, isSettling = true)
+            else turn.analysis ?: return null
+        val update = turn.clauses.propose(
+            id, turn.turnSeq, turn.revision + 1, raw, now, if (paused) analysis.stableClause else "",
+        )
+        if (!paused && update == null) return null
+        if (paused) turn.lastEmittedSettling = true
         turn.revision++
         return SpeechEvent.Partial(
             text = raw,
             itemId = id,
             stableText = analysis.stableText,
-            stableClause = analysis.stableClause,
+            stableClause = update?.text.orEmpty(),
             revision = turn.revision,
             turnSeq = turn.turnSeq,
-            isSettling = true,
-            timing = SpeechTiming(
+            isSettling = paused,
+            timing = slot?.timingAt(now) ?: SpeechTiming(
                 speechStartMs = timing.speechStartMs,
                 speechEndMs = timing.speechEndMs,
                 committedMs = 0L,
                 emittedMs = now,
             ),
-            earlyActionableClause = analysis.earlyActionableClause,
-            isLikelySensitive = analysis.isLikelySensitive,
+            clauseUpdate = update,
         )
     }
 
@@ -329,6 +346,11 @@ internal class RealtimeTranscripts {
         turn.revision++
         val raw = turn.partial.toString()
         val analysis = BilingualClauseAnalyzer.analyze(raw, isSettling = false)
+        turn.analysis = analysis
+        val revision = turn.clauses.observe(raw, analysis.stableClause, now)
+        val update = revision ?: if (matchedSlot == null) {
+            turn.clauses.propose(turn.id, turn.turnSeq, turn.revision, raw, now)
+        } else null
         val timing = if (matchedSlot != null) {
             SpeechTiming(
                 speechStartMs = matchedSlot.timing.speechStartMs,
@@ -348,13 +370,12 @@ internal class RealtimeTranscripts {
             text = raw,
             itemId = turn.id,
             stableText = analysis.stableText,
-            stableClause = analysis.stableClause,
+            stableClause = update?.takeIf { it.state == SpeechClause.State.Provisional }?.text.orEmpty(),
             revision = turn.revision,
             turnSeq = turn.turnSeq,
             isSettling = false,
             timing = timing,
-            earlyActionableClause = analysis.earlyActionableClause,
-            isLikelySensitive = analysis.isLikelySensitive,
+            clauseUpdate = update,
         )
     }
 
@@ -365,7 +386,12 @@ internal class RealtimeTranscripts {
             slot.acknowledgedId?.let { turns[it]?.final }?.let(BilingualClauseAnalyzer::isHardStop) == true
         }
         if (stop != null) {
-            while (pending.first() !== stop) retire(pending.removeFirst())
+            while (pending.first() !== stop) {
+                val old = pending.removeFirst()
+                val reset = reset(old, now)
+                if (reset.clauseUpdate != null) add(reset)
+                retire(old)
+            }
         }
 
         // Empty completions revoke provisional text immediately, even behind a missing final.
@@ -387,7 +413,7 @@ internal class RealtimeTranscripts {
                 if (!expired) break
                 add(reset(head, now))
             } else {
-                add(SpeechEvent.Final(text, id, head.turnSeq, head.timingAt(now)))
+                add(SpeechEvent.Final(text, id, head.turnSeq, head.timingAt(now), turns[id]?.clauses?.resolve(text)))
             }
             retire(pending.removeFirst())
         }
@@ -398,6 +424,7 @@ internal class RealtimeTranscripts {
 
     private fun reset(slot: PendingCommit, now: Long) = SpeechEvent.Partial(
         text = "", itemId = checkNotNull(slot.acknowledgedId), turnSeq = slot.turnSeq, timing = slot.timingAt(now),
+        clauseUpdate = turns[slot.acknowledgedId]?.clauses?.resolve(""),
     )
 
     private fun retire(slot: PendingCommit) {

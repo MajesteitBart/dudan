@@ -28,6 +28,7 @@ class LiveMorningJourneyTest {
                 if (key != null) put(key, text)
             }
             transcripts.receive(payload, speaking = key == "delta").forEach(emit)
+            if (key == "delta") transcripts.onAudioFrame(120L, TurnAudioTiming(1L, 20L), settling = true)?.let(emit)
         }
         fun partial(text: String) = event("conversation.item.input_audio_transcription.delta", "delta", text)
         fun finish(text: String) {

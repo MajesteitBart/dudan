@@ -15,18 +15,28 @@ internal val countWords = listOf(
     "one two three four five six seven eight nine ten eleven twelve",
     "een twee drie vier vijf zes zeven acht negen tien elf twaalf",
 ).flatMap { words -> words.split(" ").mapIndexed { i, word -> word to i + 1 } }.toMap() + ("één" to 1)
-private val countSeparators = Regex("""[,.!]?\s+""")
-private val firstCount = Regex(
-    """(?:(?:actually|(?:no )?(?:wait|hold on)|(?:nee )?wacht(?: even)?) )?""" +
-        """(?:(?:show(?: me)?|take|keep|toon|neem|pak|houd?) )?(?:(?:just|only|alleen) )?""" +
-        """(?:(?:the )?first|(?:de )?eerste) ([a-zé]+|[1-9]|1[0-2])""",
-)
 
-/** An absolute limit on the first results. Never infer one from a number embedded in dictation. */
+/**
+ * Parse a standalone ordinal quantity for an existing result set. A sentence containing a
+ * quantity needs the full decision path. This parser never runs on the capture worker.
+ */
 internal fun liveCountChange(text: String): Int? {
-    val phrase = text.lowercase().trim().trimEnd('.', '!').replace(countSeparators, " ")
-    val number = firstCount.matchEntire(phrase)?.groupValues?.get(1) ?: return null
-    return countWords[number] ?: number.toIntOrNull()
+    val value = text.trim().trimEnd('.', '!').lowercase()
+    val boundary = value.indexOfLast { it == '.' || it == ',' || it == '!' }
+    if (boundary >= 0) {
+        val preface = value.take(boundary).trim()
+        if (preface != "actually" && !isConversationHold(preface)) return null
+    }
+    val words = value.substring(boundary + 1).split(' ', '\t').filter(String::isNotEmpty)
+    if (words.size !in 2..4) return null
+    val number = words.last()
+    val amount = countWords[number] ?: number.toIntOrNull()?.takeIf { it in 1..12 && it.toString() == number }
+        ?: return null
+    var i = words.lastIndex - 1
+    if (words[i--] !in setOf("first", "eerste")) return null
+    if (words.getOrNull(i) in setOf("the", "de")) i--
+    if (words.getOrNull(i) in setOf("only", "just", "alleen")) i--
+    return amount.takeIf { i < 0 }
 }
 
 internal interface LocalCueDecoder : AutoCloseable {
@@ -45,7 +55,7 @@ internal class LocalSpeechCues(
     constructor(modelDir: File, onCue: (String) -> Unit, onStatus: (String) -> Unit = {}) :
         this({ ParakeetDecoder(modelDir) }, onCue, onStatus)
 
-    private data class Prefix(val turn: Long, val samples: FloatArray, val at: Long = System.nanoTime())
+    private data class Prefix(val turn: Long, val revision: Long, val samples: FloatArray, val at: Long = System.nanoTime())
 
     private val pending = Channel<Prefix>(Channel.CONFLATED)
     private val audio = FloatArray(REALTIME_RATE * 5)
@@ -54,7 +64,7 @@ internal class LocalSpeechCues(
     private var started = false
     @Volatile private var closed = false
     @Volatile private var turn = 0L
-    @Volatile private var completed = -1L
+    @Volatile private var revision = 0L
 
     private val detector = RealtimeVoiceDetector(
         append = ::append,
@@ -62,8 +72,8 @@ internal class LocalSpeechCues(
         clear = { used = 0 },
         onSettling = { timing ->
             // Reject clicks. Keep the start of the phrase, so "type ... stop" stays dictation.
-            if (timing.speechEndMs - timing.speechStartMs >= 120 && used <= audio.size && completed != turn) {
-                pending.trySend(Prefix(turn, audio.copyOf(used)))
+            if (timing.speechEndMs - timing.speechStartMs >= 120 && used <= audio.size) {
+                pending.trySend(Prefix(turn, revision, audio.copyOf(used)))
             }
         },
         // The local decoder needs the settling callback before a cloud partial exists.
@@ -87,19 +97,15 @@ internal class LocalSpeechCues(
                     decoder.decode(FloatArray(REALTIME_RATE)) // warm up without publishing
                     if (closed) return@launch
                     onStatus("ready")
-                    var held = -1L
+                    var last: Pair<Long, String>? = null
                     for (prefix in pending) {
                         if (stale(prefix)) continue
                         val text = decoder.decode(prefix.samples).trim()
-                        if (stale(prefix)) continue
-                        when {
-                            liveCountChange(text) != null || BilingualClauseAnalyzer.isHardStop(text) ->
-                                completed = prefix.turn
-                            held != prefix.turn && BilingualClauseAnalyzer.isInterruptionCue(text) ->
-                                held = prefix.turn // a later pause may contain the count
-                            else -> continue
-                        }
-                        if (!closed && turn == prefix.turn) onCue(text)
+                        if (text.isEmpty() || stale(prefix) || last == (prefix.turn to text)) continue
+                        // Forward the whole prefix, including any quotation, negation or aside.
+                        // Only the conversation can decide whether it changes the current task.
+                        last = prefix.turn to text
+                        onCue(text)
                     }
                 }
             } catch (_: Exception) {
@@ -112,20 +118,21 @@ internal class LocalSpeechCues(
         }
     }
 
-    private fun stale(prefix: Prefix) = closed || turn != prefix.turn || completed == prefix.turn ||
+    private fun stale(prefix: Prefix) = closed || turn != prefix.turn || revision != prefix.revision ||
         System.nanoTime() - prefix.at > 1_000_000_000L
 
     @Synchronized
-    fun feed(pcm: ByteArray) {
+    fun feed(pcm: ByteArray, rms: Double? = null) {
         if (!started || closed) return
         if (pcm.size != FRAME_BYTES) return reset()
         audioMs += REALTIME_FRAME_MS
-        detector.capture(pcm)
+        detector.capture(pcm, rms ?: frameRms(pcm))
+        if (detector.speaking && detector.currentTiming().speechEndMs == 0L) revision++
     }
 
     private fun append(pcm: ByteArray) {
         if (used == 0) turn++
-        if (completed == turn || used > audio.size) return
+        if (used > audio.size) return
         if (used + pcm.size / 2 > audio.size) {
             // Let the regular transcription finish long turns. Never decode a detached suffix.
             used = audio.size + 1

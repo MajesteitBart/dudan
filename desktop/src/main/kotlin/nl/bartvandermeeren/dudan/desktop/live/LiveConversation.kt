@@ -41,6 +41,7 @@ private val continuation = Regex("""(?i)^[,.;:\s]*(?:(?:and|en)\s+(?:then|dan|al
 private val redirectPrefix = Regex("""(?i)^(?:actually|instead|no(?:[,.:!\s]+wait)?|nee(?:[,.:!\s]+(?:toch|wacht(?: even)?))?|toch|laat maar)[,.:!\s]+""")
 private val spokenBoundary = Regex("""[.,;!?]\s+""")
 private val holdTask = Regex("""(?i)^(?:(?:hey )?dudan[,.:!\s]+)?(?:(?:no[,.:!\s]+)?(?:hold on|wait)|never mind|nevermind|(?:nee[,.:!\s]+)?wacht(?: even)?|laat maar)[.!]?$""")
+internal fun isConversationHold(text: String): Boolean = holdTask.matches(text.trim())
 private val approvalResponse = Regex("""(?i)(?:(?:yes|ja)[,\s]+)?(?:approve|bevestig)[,\s]+(.+?)[.!]?""")
 private val spokenSeparators = Regex("""[,\s]+""")
 
@@ -429,6 +430,7 @@ internal class LiveConversation(
             }
             is SpeechEvent.Partial -> {
                 if (state.value.paused) return
+                reconcileClause(event.clauseUpdate)
                 if (event.revision == 1 && event.timing.speechStartMs > 0) {
                     trace("speech.partial.${speechOrder(event.turnSeq)}.${event.timing.fromSpeechStartMs}")
                 }
@@ -440,7 +442,8 @@ internal class LiveConversation(
                     order = speechOrder(event.turnSeq),
                     revision = event.revision,
                     stable = event.stableText,
-                    earlyActionableClause = event.earlyActionableClause,
+                    earlyActionableClause = event.clauseUpdate?.takeIf { it.state == SpeechClause.State.Provisional }?.text
+                        ?: event.earlyActionableClause,
                     isLikelySensitive = event.isLikelySensitive,
                     timing = event.timing,
                     settling = event.isSettling,
@@ -448,6 +451,7 @@ internal class LiveConversation(
             }
             is SpeechEvent.Final -> {
                 if (state.value.paused) return
+                reconcileClause(event.clauseUpdate)
                 with(event.timing) {
                     if (committedMs > 0) {
                         trace("speech.final.${speechOrder(event.turnSeq)}.${endpointWaitMs ?: 0}.${commitToEmitMs ?: 0}")
@@ -528,6 +532,15 @@ internal class LiveConversation(
                 reply = if (it.replyKind == ConversationState.ReplyKind.Question) "" else it.reply,
             )
         }
+    }
+
+    private fun reconcileClause(update: SpeechClause?) {
+        if (update?.state != SpeechClause.State.Retracted) return
+        val turn = unfinished[update.itemId] ?: return
+        turn.focusing?.cancel()
+        turn.executedPrefix = null
+        turn.focused = null
+        research?.discardPreview(turn.number)
     }
 
     private fun launchRoute(thinking: Boolean = false, block: suspend CoroutineScope.() -> Unit) = scope.launch(routing + LiveTrace.context()) {
@@ -644,6 +657,12 @@ internal class LiveConversation(
         if (!final) {
             if (turn.number < accepted) return skipped("superseded")
             if (turn.takenOver) return
+            if (!state.value.localOnly && (earlyActionableClause != null || text.endsWith('.')) &&
+                BilingualClauseAnalyzer.isInterruptionCue(text) && interrupt(text, turn.number)
+            ) return
+            if (isLikelySensitive || BilingualClauseAnalyzer.requiresFinal(text) ||
+                ruleEngine.matchesStableTrigger(clause) || ruleEngine.matchesStableTrigger(earlyActionableClause)
+            ) return
             if (state.value.localOnly) {
                 if (earlyActionableClause != null && text.startsWith(earlyActionableClause, true)) {
                     val tail = afterPrefix(text.drop(earlyActionableClause.length))
@@ -653,18 +672,15 @@ internal class LiveConversation(
                 }
                 return
             }
-            if (BilingualClauseAnalyzer.isInterruptionCue(text) && (earlyActionableClause != null || text.endsWith('.')) &&
-                interrupt(text, turn.number)
-            ) return
-            if (turn.approval == null && text.endsWith('.') && liveCountChange(text) != null &&
+            if (earlyActionableClause != null && turn.approval == null && text.endsWith('.') && liveCountChange(text) != null &&
                 research?.cue(text) == true
             ) return
-            if (!isLikelySensitive && !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) &&
+            if (earlyActionableClause != null && !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) &&
                 turn.approval == null && !acting() && state.value.pendingQuestion.isBlank() &&
                 parsingRule == null && ruleEngine.allRules().isEmpty() &&
                 research?.preview(turn.number, text, stable, allowNavigation = state.value.sharing) == true
             ) return
-            probe(turn, stable.trim(), clause, earlyActionableClause, isLikelySensitive)
+            probe(turn, stable.trim(), clause, earlyActionableClause)
             return
         }
         trace("turn.${turn.number}.final")
@@ -793,7 +809,7 @@ internal class LiveConversation(
             // Neither quoted dictation nor a mention of another app is a first command.
             val revision = localRevision(remaining)
             if (revision != null) LiveTrace.current()?.event("route.revision", "replacement" to revision)
-            if ((revision != null || focused != null) &&
+            if ((revision != null || remaining != effectiveFinalText) &&
                 BilingualClauseAnalyzer.isHardStop(revision ?: remaining.replaceFirst(redirectPrefix, ""))
             ) {
                 trace("turn.withdrawn")
@@ -892,12 +908,15 @@ internal class LiveConversation(
             val suffix = text.substring(boundary.range.last + 1)
             val marker = redirectPrefix.find(suffix) ?: continue
             val before = text.substring(0, boundary.range.first)
+            val replacement = suffix.drop(marker.value.length)
+            // A withdrawn window request needs no installed-app match, even before first focus.
+            if (bareFocusClause.matches(before) && BilingualClauseAnalyzer.isHardStop(replacement)) return replacement
             val earlier = grammar.matchAction(before) ?: return null
             if (isLikelyAside(before) || !(isSafeEarlyLocalAction(earlier) ||
                     earlier is LocalActionResult.Commands && earlier.commands.singleOrNull() is LiveCommand.ExcelTable)
             ) return null
             // The replacement still has to stand on its own in directLocalCommand.
-            return suffix.drop(marker.value.length)
+            return replacement
         }
         return null
     }
@@ -1095,18 +1114,14 @@ internal class LiveConversation(
         text: String,
         clause: String,
         earlyActionableClause: String?,
-        isLikelySensitive: Boolean,
     ) {
         if (state.value.pendingQuestion.isNotBlank() || turn.number < accepted ||
             turn.focusing?.isActive == true || turn.focusUncertain || turn.focused != null ||
             turn.executedPrefix != null || turn.executedAction != null || !state.value.sharing
         ) return
 
-        if (isLikelySensitive || addressed.containsMatchIn(turn.latest) || addressed.containsMatchIn(text) ||
-            hasActiveClarkLead(turn) || isLikelyAside(text)
-        ) return
-        if (hasActiveRuleLead(turn) || ruleEngine.matchesStableTrigger(clause) ||
-            ruleEngine.matchesStableTrigger(earlyActionableClause)
+        if (addressed.containsMatchIn(turn.latest) || addressed.containsMatchIn(text) ||
+            hasActiveClarkLead(turn) || isLikelyAside(text) || hasActiveRuleLead(turn)
         ) return
 
         if (acting()) {

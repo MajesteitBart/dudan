@@ -7,7 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 
-/** Single-use, offline transcription. Only an explicit app switch may be previewed. */
+/** Single-use offline transcription. The conversation decides what may be previewed. */
 internal class LocalRealtimeSpeech(
     private val open: () -> LocalCueDecoder,
     private val microphone: RealtimeMicrophone,
@@ -36,7 +36,9 @@ internal class LocalRealtimeSpeech(
     private var revision = 0L
     private var captureTurn = 0L
     private var sequence = 0L
-    private var previewed = false
+    private var clauses = SpeechClauseTracker()
+    private var partialRevision = 0
+    private var localHint = EndpointHint.None
     private var quiet = 0
     private var probeQueued = false
     private var started = false
@@ -50,6 +52,7 @@ internal class LocalRealtimeSpeech(
             val timing = SpeechTiming(turn.speechStartMs, turn.speechEndMs, now())
             val request = Request(generation, revision, audio.toByteArray(), captureTurn++, timing)
             audio.reset()
+            localHint = EndpointHint.None
             if (pending.trySend(request).isSuccess) stage("Committed") else fail(SpeechFailure.Backpressure)
         },
         clear = { overflow ->
@@ -58,11 +61,12 @@ internal class LocalRealtimeSpeech(
             if (overflow) fail(SpeechFailure.Backpressure)
         },
         onSettling = null,
+        endpointHint = { localHint },
         onLevel = { level?.invoke(it) },
         config = EndpointingConfig(
             // Lists of numbers need room for comma pauses. Offline recognition has no deltas
             // during speech, so the usual six-second noise cutoff would lose long instructions.
-            acousticOnlyCommitSilenceFrames = 45,
+            acousticOnlyCommitSilenceFrames = 36,
             noDeltaNoiseClearFrames = 1_500,
             maxUtteranceFrames = 1_500,
         ),
@@ -116,6 +120,7 @@ internal class LocalRealtimeSpeech(
         if (!detector.speaking) return
         if (detector.currentTiming().speechEndMs == 0L) {
             revision++
+            localHint = EndpointHint.None
             quiet = 0
         } else {
             // Decode during the endpoint wait. Long requests often have short comma pauses.
@@ -135,7 +140,7 @@ internal class LocalRealtimeSpeech(
         if (request.revision == revision) return request
         // Model startup can outlast the first pause. Re-read the current utterance
         // instead of acting on stale audio. This snapshot can never become a final.
-        if (request.turn != captureTurn || previewed || !detector.speaking) return null
+        if (request.turn != captureTurn || partialRevision != 0 || !detector.speaking) return null
         return request.copy(revision = revision, pcm = audio.toByteArray(), prefixOnly = true)
     }
 
@@ -154,34 +159,46 @@ internal class LocalRealtimeSpeech(
                 cachedText = decoder.decode(samples).trim()
                 cachedRevision = if (request.prefixOnly) -1L else request.revision
             }
-            val focus = if (request.prefixOnly) {
-                // The analyzer returns the longest complete prefix. Later commas in a
-                // list must not obscure the first, independent window switch.
-                BilingualClauseAnalyzer.analyze(cachedText, isSettling = false).earlyActionableClause
-                    ?.let { LocalCommandGrammar.leadingClause(it) ?: it }
-            } else cachedText
+            val analysis = BilingualClauseAnalyzer.analyze(cachedText, isSettling = !request.prefixOnly)
             synchronized(this) {
                 if (closed || generation != request.generation) return@synchronized
                 if (request.timing == null) {
                     if (captureTurn != request.turn || !detector.speaking) return@synchronized
-                    if (!request.prefixOnly && revision != request.revision) return@synchronized
-                    if (!request.prefixOnly && BilingualClauseAnalyzer.isHardStop(cachedText)) {
-                        detector.commitNow()
-                    } else if (!previewed && focus != null && LocalCommandGrammar.localFocusTarget(focus) != null) {
-                        previewed = true
-                        val turn = sequence + 1
-                        val audio = detector.currentTiming()
+                    if (revision != request.revision) return@synchronized
+                    if (!request.prefixOnly && request.pcm.size <= REALTIME_RATE * 2 * 3 &&
+                        cachedText.none { it in ",;:" }
+                    ) {
+                        localHint = analysis.endpointHint
+                        detector.onTranscriptUpdated()
+                        // If decoding outlasted the pause, let the queued final reconcile the
+                        // previous proposal. Do not consume a retraction without delivering it.
+                        if (!detector.speaking) return@synchronized
+                    }
+                    val turn = sequence + 1
+                    val time = now()
+                    val prefix = analysis.stableClause
+                    val change = clauses.observe(cachedText, prefix, time) ?: clauses.propose(
+                        "local-$turn", turn, partialRevision + 1, cachedText, time, prefix,
+                    )
+                    if (change != null) {
+                        val timing = detector.currentTiming()
                         onEvent(SpeechEvent.Partial(
-                            cachedText, "local-$turn", stableText = focus, stableClause = focus,
-                            turnSeq = turn, revision = 1, isSettling = !request.prefixOnly, earlyActionableClause = focus,
-                            timing = SpeechTiming(audio.speechStartMs, audio.speechEndMs, emittedMs = now()),
+                            cachedText, "local-$turn", stableText = analysis.stableText,
+                            stableClause = change.takeIf { it.state == SpeechClause.State.Provisional }?.text.orEmpty(),
+                            turnSeq = turn, revision = ++partialRevision, isSettling = !request.prefixOnly,
+                            timing = SpeechTiming(timing.speechStartMs, timing.speechEndMs, emittedMs = time),
+                            clauseUpdate = change,
                         ))
                     }
-                } else if (cachedText.isNotEmpty() || previewed) {
-                    previewed = false
-                    sequence++
-                    val timing = request.timing.copy(emittedMs = now())
-                    onEvent(SpeechEvent.Final(cachedText, "local-$sequence", sequence, timing))
+                } else {
+                    if (cachedText.isNotEmpty() || partialRevision > 0) {
+                        sequence++
+                        val timing = request.timing.copy(emittedMs = now())
+                        val update = if (partialRevision > 0) clauses.resolve(cachedText) else null
+                        onEvent(SpeechEvent.Final(cachedText, "local-$sequence", sequence, timing, update))
+                    }
+                    partialRevision = 0
+                    clauses = SpeechClauseTracker()
                 }
             }
         }
@@ -190,8 +207,10 @@ internal class LocalRealtimeSpeech(
     @Synchronized
     override fun discardPending() {
         generation++
-        if (previewed) sequence++
-        previewed = false
+        if (partialRevision > 0) sequence++
+        partialRevision = 0
+        clauses = SpeechClauseTracker()
+        localHint = EndpointHint.None
         probeQueued = false
         detector.resetForDiscard()
         audio.reset()

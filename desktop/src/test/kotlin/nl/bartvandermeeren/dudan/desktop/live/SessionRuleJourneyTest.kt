@@ -21,6 +21,7 @@ class SessionRuleJourneyTest {
     }
 
     private val next = "Make blue moon mean switch to the next tab."
+    private val navigation = "When I say scroll down, switch to the next tab."
     private val snap = "Bij een knip, send the draft to Mira."
     private val filter = "While we work, ignore records from before April."
     private val approved = "Every time I approve something, move it to Completed."
@@ -30,6 +31,7 @@ class SessionRuleJourneyTest {
     private val lead = "Whenever I say flute,"
     private val changes = mapOf(
         next to ruleJson("voice", "switch to the next tab", "blue moon"),
+        navigation to ruleJson("voice", "switch to the next tab", "scroll down"),
         snap to ruleJson("snap", "send the draft to Mira", sensitive = true),
         filter to ruleJson("filter", "ignore records from before April"),
         approved to ruleJson("approved", "move it to Completed"),
@@ -157,6 +159,20 @@ class SessionRuleJourneyTest {
         live.conversation.stop()
         assertTrue(session.activeRules.isEmpty())
         assertTrue(live.conversation.ruleEngine.allRules().isEmpty())
+    }
+
+    @Test fun aStableCommandThatMatchesARuleWaitsForItsFinal() = journey {
+        speech.finish(navigation)
+        until { session.activeRules.size == 1 && session.thinking == 0 }
+        speech.partial("Scroll down.")
+        until { session.transcript == "Scroll down." }
+        assertTrue(script.plans.isEmpty())
+        script.responses.add("press ctrl+tab")
+        script.responses.add("done \"Switched\"")
+        speech.finish("Scroll down.")
+        until { session.reply == "Switched" }
+        assertTrue(helper.actions.none { it.startsWith("scroll:") })
+        assertEquals(1, helper.actions.count { it == "press:ctrl+tab" })
     }
 
     @Test fun forgettingRunningRuleRevokesPendingApproval() = journey {

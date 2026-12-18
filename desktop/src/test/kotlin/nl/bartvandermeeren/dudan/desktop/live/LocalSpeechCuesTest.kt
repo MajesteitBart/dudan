@@ -12,9 +12,9 @@ class LocalSpeechCuesTest {
         assertEquals(2, liveCountChange("Actually, just the first two."))
         assertEquals(2, liveCountChange("Nee, wacht even. Alleen de eerste twee."))
         assertEquals(1, liveCountChange("Wacht even, de eerste één!"))
-        assertEquals(3, liveCountChange("No, wait. Show me only the first 3."))
-        assertEquals(4, liveCountChange(" Toon de eerste vier "))
-        assertEquals(5, liveCountChange("Houd alleen de eerste vijf."))
+        assertEquals(3, liveCountChange("Only the first 3."))
+        assertEquals(4, liveCountChange(" De eerste vier "))
+        assertEquals(5, liveCountChange("Alleen de eerste vijf."))
         for (text in listOf(
             "two", "first", "the first -2", "first 0", "first .2", "first 2.5", "first 2 or 3",
             "the last two", "latest 3", "de laatste twee", "niet de eerste twee",
@@ -47,7 +47,7 @@ class LocalSpeechCuesTest {
         fun nextCue() = checkNotNull(cues.poll(5, TimeUnit.SECONDS))
     }
 
-    @Test fun settlingKeepsContextAndAHoldAllowsALaterCount() {
+    @Test fun settlingKeepsContextAcrossMultiplePausesAndDeduplicatesRepeatedHypotheses() {
         val p = Probe()
         p.listener.use {
             it.start()
@@ -59,13 +59,12 @@ class LocalSpeechCuesTest {
             assertEquals("Nee, wacht even.", p.nextCue())
 
             it.phrase()
-            p.answer.add("Nee, wacht!")
+            p.answer.add("Nee, wacht even.")
             assertTrue(p.nextAudio().size > prefix.size)
             it.phrase()
             p.answer.add("Nee, wacht even. Alleen de eerste twee.")
             p.nextAudio()
             assertEquals("Nee, wacht even. Alleen de eerste twee.", p.nextCue())
-            it.phrase()
             repeat(40) { _ -> it.feed(silence) }
         }
         assertTrue(p.released.await(5, TimeUnit.SECONDS))
@@ -121,14 +120,22 @@ class LocalSpeechCuesTest {
         }
     }
 
-    @Test fun asidesAndDictationAreIgnoredAndCloseDoesNotWaitForNativeDecode() {
+    @Test fun theDecisionLayerReceivesUnabridgedObservationsAndCloseDoesNotWaitForNativeDecode() {
         val p = Probe()
         p.listener.use {
             it.start()
-            for (text in listOf("Type stop.", "No, that's fine.", "Actually.", "Open Notepad.")) {
+            for (text in listOf(
+                "Type stop.", "No, that's fine.", "Actually.", "Open Notepad.",
+                "No, wait. Show me only the first 3.", "Toon de eerste vier.", "Houd alleen de eerste vijf.",
+                "Please leave those tabs alone.", "Tel de cijfers op maar laat dit open.",
+            )) {
                 it.phrase()
                 p.nextAudio()
                 p.answer.add(text)
+                assertEquals(text, p.nextCue())
+                assertFalse(BilingualClauseAnalyzer.isInterruptionCue(text))
+                assertNull(liveCountChange(text))
+                repeat(40) { _ -> it.feed(silence) }
             }
             it.phrase()
             p.nextAudio()

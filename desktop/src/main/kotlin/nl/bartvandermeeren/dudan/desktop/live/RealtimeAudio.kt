@@ -14,6 +14,17 @@ internal const val REALTIME_RATE = 24_000
 internal const val REALTIME_FRAME_MS = 20
 internal const val FRAME_BYTES = REALTIME_RATE * 2 / (1_000 / REALTIME_FRAME_MS) // 20 ms of mono PCM16-LE (960 bytes)
 
+/** Unnormalized PCM16 RMS, shared by the independent cloud and local voice detectors. */
+internal fun frameRms(frame: ByteArray): Double {
+    require(frame.size == FRAME_BYTES)
+    var energy = 0L
+    for (i in frame.indices step 2) {
+        val sample = (frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 255)
+        energy += sample.toLong() * sample
+    }
+    return sqrt(energy.toDouble() / (FRAME_BYTES / 2))
+}
+
 internal data class CaptureSpec(
     val format: AudioFormat,
     val decimation: Int,
@@ -285,8 +296,8 @@ internal class RealtimeJavaSound private constructor(
  * Key optimizations over fixed-window endpointing:
  * - Fast 40 ms onset on strong speech (60 ms on quiet speech) with single-message coalesced pre-roll.
  * - Early settling notification (~120 ms quiet) so complete phrases surface before commit.
- * - Transcript-aware commit silence (220 ms on terminal punctuation, 280 ms on complete phrase,
- *   360 ms acoustic fallback, 720 ms when partial ends mid-thought/dangling or mid-rule).
+ * - Stable transcript tails can shorten the 220/280 ms punctuation/phrase waits by up to 60 ms.
+ *   Keep the longer acoustic and hesitation windows for missing or incomplete words.
  * - Transient click/cough rejection (`clear` instead of `commit` when voiced < 120 ms with zero deltas).
  * - Faster sustained background-noise recovery (6 s with zero deltas vs 60 s hard cap).
  */
@@ -298,6 +309,7 @@ internal class RealtimeVoiceDetector(
     private val onLevel: ((Float) -> Unit)? = null,
     private val endpointHint: () -> EndpointHint = { EndpointHint.None },
     private val hasPartialText: () -> Boolean = { false },
+    private val stableEndpoint: () -> Boolean = { false },
     private val config: EndpointingConfig = EndpointingConfig(),
     private val coalescePreRoll: Boolean = true,
     private val now: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -325,6 +337,7 @@ internal class RealtimeVoiceDetector(
     private var speechStartMs = 0L
     private var speechEndMs = 0L
     private var settlingNotified = false
+    private var longestPause = 0
 
     val speaking: Boolean get() = frames != 0
     val hasUncommittedAudio: Boolean get() = frames != 0
@@ -341,6 +354,7 @@ internal class RealtimeVoiceDetector(
         speechStartMs = 0L
         speechEndMs = 0L
         settlingNotified = false
+        longestPause = 0
     }
 
     /** Commits buffered speech immediately with zero extra silence wait (e.g. PTT key release). */
@@ -375,14 +389,8 @@ internal class RealtimeVoiceDetector(
         }
     }
 
-    fun capture(frame: ByteArray) {
+    fun capture(frame: ByteArray, rms: Double = frameRms(frame)) {
         require(frame.size == FRAME_BYTES)
-        var energy = 0L
-        for (i in frame.indices step 2) {
-            val sample = (frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 255)
-            energy += sample.toLong() * sample.toLong()
-        }
-        val rms = sqrt(energy.toDouble() / (frame.size / 2))
         recentRms += (rms - recentRms) * 0.05
         onLevel?.let { cb ->
             val normalized = sqrt(((rms / 32_768.0) * 8.5).coerceIn(0.0, 1.0)).toFloat()
@@ -441,6 +449,7 @@ internal class RealtimeVoiceDetector(
 
         if (speech) {
             voicedFrames++
+            longestPause = maxOf(longestPause, quiet)
             quiet = 0
             speechEndMs = 0L
             settlingNotified = false
@@ -474,11 +483,17 @@ internal class RealtimeVoiceDetector(
         }
     }
 
-    private fun targetSilenceFrames(): Int = when (endpointHint()) {
-        EndpointHint.TerminalPunctuation -> config.punctuationCommitSilenceFrames
-        EndpointHint.CompletePhrase -> config.completePhraseCommitSilenceFrames
-        EndpointHint.Hesitation -> config.hesitationCommitSilenceFrames
-        EndpointHint.None -> config.acousticOnlyCommitSilenceFrames
+    private fun targetSilenceFrames(): Int {
+        val target = when (endpointHint()) {
+            EndpointHint.TerminalPunctuation -> config.punctuationCommitSilenceFrames
+            EndpointHint.CompletePhrase -> config.completePhraseCommitSilenceFrames
+            EndpointHint.Hesitation -> return config.hesitationCommitSilenceFrames
+            EndpointHint.None -> return config.acousticOnlyCommitSilenceFrames
+        }
+        if (!stableEndpoint()) return target
+        // Avoid learning a short endpoint from speech that already contains longer pauses.
+        val minimum = maxOf(config.settlingSilenceFrames + 2, longestPause + 2)
+        return (target - config.stableReductionFrames).coerceIn(minOf(minimum, target), target)
     }
 
     private fun pushLead(frame: ByteArray, maxSize: Int) {
@@ -505,6 +520,7 @@ internal class RealtimeVoiceDetector(
     }
 
     private fun resetTurnCounters() {
+        longestPause = 0
         frames = 0
         voicedFrames = 0
         quiet = 0
