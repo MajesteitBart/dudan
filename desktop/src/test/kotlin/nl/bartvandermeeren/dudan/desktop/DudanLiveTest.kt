@@ -747,22 +747,18 @@ class DudanLiveTest {
     }
 
     @Test
-    fun localGrammarMatchesEnglishDutchAndLearnedMacrosInSubMillisecond() {
+    fun localGrammarAcceptsLiteralEnglishAndDutchCommandsOnly() {
         val grammar = LocalCommandGrammar()
         assertEquals(listOf(LiveCommand.Scroll(dy = -5)), grammar.match("scroll down"))
         assertEquals(listOf(LiveCommand.Scroll(dy = -5)), grammar.match("scroll naar beneden"))
-        assertEquals(listOf(LiveCommand.Press("ctrl+tab")), grammar.match("volgende tab"))
-        assertEquals(listOf(LiveCommand.Press("alt+left")), grammar.match("ga terug"))
+        assertNull(grammar.match("volgende tab"))
+        assertNull(grammar.match("ga terug"))
         assertEquals(listOf(LiveCommand.TypeText("Hello Alex")), grammar.match("type Hello Alex"))
         assertEquals(listOf(LiveCommand.Press("ctrl+shift+t")), grammar.match("press ctrl+shift+t"))
-        assertEquals(listOf(LiveCommand.FocusWindow("zen")), grammar.match("switch to zen"))
+        assertNull(grammar.match("switch to zen"))
         assertEquals(listOf(LiveCommand.Stop), grammar.match("annuleer"))
 
-        val teach = grammar.match("when I say archive do press e")
-        assertEquals(listOf(LiveCommand.LearnMacro("archive", "press e")), teach)
-        grammar.learnMacro("archive", "press e")
-        assertEquals(listOf(LiveCommand.Press("e")), grammar.match("archive"))
-
+        assertNull(grammar.match("when I say archive do press e"))
         assertNull(grammar.match("click the settings button in the top right"))
     }
 

@@ -114,7 +114,7 @@ class LiveClarkRoutingTest {
                 }
             },
             approvals = LiveApprovals(), acting = { working }, release = { releases++ },
-            execute = { goal, _ -> desktop += goal }, focus = { _, _ -> fail("Unexpected focus") },
+            execute = { goal, _ -> desktop += goal },
             answer = { _, _ -> "" }, handoff = handoff,
         )
         try {

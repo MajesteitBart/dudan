@@ -153,7 +153,6 @@ object TaskDistiller {
             } else liveText("Highlight item", "Onderdeel markeren")
             LiveCommand.ClearAnnotations -> liveText("Clear highlights", "Markeringen wissen")
             is LiveCommand.SetSpeed -> liveText("Change cursor speed", "Cursorsnelheid wijzigen")
-            is LiveCommand.LearnMacro -> liveText("Save shortcut", "Snelkoppeling opslaan")
             LiveCommand.PauseAlwaysOn -> liveText("Pause listening", "Luisteren pauzeren")
             LiveCommand.Stop -> liveText("Stop", "Stoppen")
             else -> distill(fallbackUtterance)

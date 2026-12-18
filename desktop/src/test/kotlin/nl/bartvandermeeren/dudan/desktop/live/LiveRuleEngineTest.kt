@@ -454,65 +454,13 @@ class LiveRuleEngineTest {
     }
 
     @Test
-    fun localCommandGrammarStripsFillersAndMatchesBilingualUrlsAppsTilingAndTabs() {
+    fun applicationAndSiteRequestsStayOutOfLocalRules() {
         val grammar = LocalCommandGrammar()
-
-        // Filler stripping + preserved typing case
-        assertEquals(listOf(LiveCommand.Scroll(dy = -5)), grammar.match("Ja, oké, Dudan, kun je even naar beneden scrollen?"))
-        assertEquals(listOf(LiveCommand.Scroll(dy = 5)), grammar.match("Hey Dudan, could you please scroll up"))
-        assertEquals(listOf(LiveCommand.Press("alt+left")), grammar.match("Nou, wil je even teruggaan?"))
-        assertEquals(listOf(LiveCommand.TypeText("Hello Alex")), grammar.match("Okay, Dudan, type Hello Alex"))
-
-        // Window tiling & layout (EN & NL)
-        assertEquals(listOf(LiveCommand.Press("win+left")), grammar.match("zet links"))
-        assertEquals(listOf(LiveCommand.Press("win+left")), grammar.match("put on the left"))
-        assertEquals(listOf(LiveCommand.Press("win+left")), grammar.match("tile left"))
-        assertEquals(listOf(LiveCommand.Press("win+right")), grammar.match("tile right"))
-        assertEquals(listOf(LiveCommand.Press("win+right")), grammar.match("zet rechts"))
-        assertEquals(listOf(LiveCommand.Press("win+up")), grammar.match("maximaliseer"))
-        assertEquals(listOf(LiveCommand.Press("win+down")), grammar.match("minimaliseer"))
-        assertEquals(listOf(LiveCommand.Press("ctrl+plus")), grammar.match("zoom in"))
-        assertEquals(listOf(LiveCommand.Press("ctrl+minus")), grammar.match("zoom uit"))
-        assertEquals(listOf(LiveCommand.Press("alt+tab")), grammar.match("ander venster"))
-        assertEquals(listOf(LiveCommand.Press("alt+tab")), grammar.match("other window"))
-        assertEquals(listOf(LiveCommand.Press("alt+left")), grammar.match("go back"))
-
-        // Tabs & navigation
-        assertEquals(listOf(LiveCommand.Press("ctrl+tab")), grammar.match("volgend tabblad"))
-        assertEquals(listOf(LiveCommand.Press("ctrl+shift+tab")), grammar.match("vorig tabblad"))
-        assertEquals(listOf(LiveCommand.Press("ctrl+t")), grammar.match("nieuw tabblad"))
-        assertEquals(listOf(LiveCommand.Press("ctrl+w")), grammar.match("sluit tabblad"))
-        assertEquals(listOf(LiveCommand.Scroll(dy = 5)), grammar.match("scroll naar boven"))
-
-        // URL navigation via matchAction (and NOT falsely FocusWindow in match())
-        assertEquals(
-            LocalActionResult.OpenUrl("https://marktplaats.nl", "marktplaats.nl"),
-            grammar.matchAction("Dudan, ga naar marktplaats.nl"),
-        )
-        assertNull(grammar.match("ga naar marktplaats.nl"))
-        assertEquals(
-            LocalActionResult.OpenUrl("https://marktplaats.nl", "marktplaats.nl"),
-            grammar.matchAction("ga naar marktplaats punt nl"),
-        )
-        assertEquals(
-            LocalActionResult.OpenUrl("https://github.com", "github.com"),
-            grammar.matchAction("open github.com"),
-        )
-        assertEquals(
-            LocalActionResult.OpenUrl("https://github.com", "GitHub"),
-            grammar.matchAction("go to github"),
-        )
-
-        // App launches via matchAction
-        assertEquals("browser", (grammar.matchAction("open de browser") as? LocalActionResult.LaunchApp)?.appId)
-        assertEquals("browser", (grammar.matchAction("open browser") as? LocalActionResult.LaunchApp)?.appId)
-        assertEquals("chrome", (grammar.matchAction("open chrome") as? LocalActionResult.LaunchApp)?.appId)
-        assertEquals("edge", (grammar.matchAction("open edge") as? LocalActionResult.LaunchApp)?.appId)
-        assertEquals("notepad", (grammar.matchAction("open kladblok") as? LocalActionResult.LaunchApp)?.appId)
-        assertEquals("notepad", (grammar.matchAction("open notepad") as? LocalActionResult.LaunchApp)?.appId)
-        assertEquals("obsidian", (grammar.matchAction("open obsidian") as? LocalActionResult.LaunchApp)?.appId)
-        assertEquals("excalidraw", (grammar.matchAction("open excalidraw") as? LocalActionResult.LaunchApp)?.appId)
-
+        for (request in listOf(
+            "Dudan, ga naar marktplaats.nl", "ga naar marktplaats punt nl", "open github.com",
+            "go to github", "open de browser", "open chrome", "open edge", "open kladblok",
+            "open notepad", "open obsidian", "open excalidraw", "Zet de browser links",
+        )) assertNull(request, grammar.matchAction(request))
         // Guards: monitor phrases, non-app threads, and multi-clause sentences must NOT be hijacked!
         assertNull(grammar.matchAction("ga naar het andere scherm"))
         assertNull(grammar.matchAction("open de Dudan thread"))

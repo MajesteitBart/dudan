@@ -43,7 +43,7 @@ class LiveConversationTest {
                 }
             },
             approvals = LiveApprovals(), acting = { false }, release = {},
-            focus = { _, _ -> fail("Unexpected focus") }, execute = { goal, _ -> actions.add(goal) }, answer = { _, _ -> "" },
+            execute = { goal, _ -> actions.add(goal) }, answer = { _, _ -> "" },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"))
@@ -76,7 +76,7 @@ class LiveConversationTest {
         }
     }
 
-    @Test fun oneWindowFocusIsConsumedAndAsidesDoNotBlockSteering() = runBlocking {
+    @Test fun wholeGoalReachesPlannerAndAsidesDoNotBlockSteering() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val helper = FakeLiveHelper(allWindows = listOf(HelperWindow(7, "Inbox", "Mail.exe"))).apply { start() }
         val goals = mutableListOf<String>()
@@ -100,7 +100,7 @@ class LiveConversationTest {
                 }
             },
             approvals = LiveApprovals(), acting = { working }, release = { working = false; releases.add("release") },
-            focus = { _, query -> goals.add(query) }, execute = { goal, _ -> working = true; goals.add(goal) }, answer = { _, _ -> "" },
+            execute = { goal, _ -> working = true; goals.add(goal) }, answer = { _, _ -> "" },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"))
@@ -109,10 +109,10 @@ class LiveConversationTest {
             val text = "Dudan, open Mail and find the proposal"
             conversation.speech(text, false, "item1", "Dudan, open Mail")
             yield()
-            assertEquals(listOf("Mail.exe"), goals)
+            assertTrue(goals.isEmpty())
             conversation.speech(text, true, "item1")
             yield()
-            assertEquals(listOf("Mail.exe", "find the proposal"), goals)
+            assertEquals(listOf(text), goals)
             conversation.speech("No, that's fine", false, "item2", "No, that's fine")
             yield()
             conversation.speech("No, that's fine", true, "item2")
@@ -125,7 +125,7 @@ class LiveConversationTest {
             conversation.speech("Nee, het andere voorstel", true, "item3")
             yield()
             assertTrue(working)
-            assertEquals(3, goals.size)
+            assertEquals(2, goals.size)
             assertTrue(goals.last().contains("find the proposal"))
             assertTrue(goals.last().contains("het andere voorstel"))
         } finally {
@@ -156,7 +156,7 @@ class LiveConversationTest {
         assertFalse(LiveCommand.Drag(0, 0, 50, 50).requiresLiveApproval(false, activeWindow = "Excalidraw"))
     }
 
-    @Test fun earlyMultiClauseExecutesOnceAndRedirectWaitsForFinalDecision() = runBlocking {
+    @Test fun multiClauseGoalWaitsForFinalDecisionWithoutOpeningASite() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val helper = FakeLiveHelper(
             capabilities = setOf("authorize_turn", "launch_app"),
@@ -192,7 +192,6 @@ class LiveConversationTest {
             acting = { working },
             release = { working = false; releases.add("release") },
             execute = { goal, _ -> working = true; desktopGoals.add(goal) },
-            focus = { _, _ -> },
             answer = { _, _ -> "" },
             executeLocal = { action, clause ->
                 localExecuted.add(action to clause)
@@ -203,7 +202,7 @@ class LiveConversationTest {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
             withTimeout(2000) { while (!conversation.state.value.sharing) yield() }
 
-            // 1. Multi-clause partial starts "Open GitHub" immediately; Final strips prefix so ZERO double execution!
+            // A destination can change before the final transcript.
             val full = "Open GitHub and show me the issues we missed last week"
             conversation.speech(
                 raw = "Open GitHub and show me",
@@ -216,14 +215,12 @@ class LiveConversationTest {
                 isLikelySensitive = false,
             )
             yield()
-            assertEquals(1, localExecuted.size)
-            assertTrue(localExecuted.single().first is LocalActionResult.OpenUrl)
-            assertEquals("https://github.com", (localExecuted.single().first as LocalActionResult.OpenUrl).url)
+            assertTrue(localExecuted.isEmpty())
 
             conversation.speech(raw = full, final = true, id = "t1")
             yield()
-            assertEquals("Must NOT re-execute Open GitHub on final", 1, localExecuted.size)
-            assertEquals(listOf("show me the issues we missed last week"), desktopGoals)
+            assertTrue(localExecuted.isEmpty())
+            assertEquals(listOf(full), desktopGoals)
             assertTrue(working)
 
             // 2. Casual aside while acting MUST NOT pause OR hit Decisions on partial!
@@ -311,7 +308,6 @@ class LiveConversationTest {
             acting = { false },
             release = {},
             execute = { goal, decision -> desktopCalls.add(goal to decision.risk) },
-            focus = { _, _ -> },
             answer = { _, _ -> "" },
             handoff = fakeHandoff,
             executeLocal = { _, clause ->
@@ -391,78 +387,7 @@ class LiveConversationTest {
         }
     }
 
-    @Test fun executeEarlyLocalActionSucceedsRightAfterStartConversationAndRecoversIfLocalFails() = runBlocking {
-        val scope = CoroutineScope(coroutineContext + SupervisorJob())
-        val helper = FakeLiveHelper(
-            allWindows = listOf(
-                HelperWindow(10, "GitHub - Google Chrome", "chrome.exe", focused = false, minimized = false),
-                HelperWindow(20, "Zen Browser", "zen.exe", focused = false, minimized = false),
-            ),
-            capabilities = setOf("authorize_turn", "launch_app", "arrange_window"),
-        ).apply { start() }
-        lateinit var emit: (SpeechEvent) -> Unit
-        val http = okhttp3.OkHttpClient()
-        val prefs = LivePrefs(enabled = true, openAiApiKey = "fake")
-        val controller = LiveSessionController(
-            scope = scope,
-            helper = helper,
-            decisionGate = LocalHeuristicDecisionBackend(),
-            planner = StreamingPlanner(http),
-            transcriber = SpeechTranscriber(http),
-            prefsProvider = { prefs },
-            speechFactory = { _, cb ->
-                emit = cb
-                object : RealtimeSpeech {
-                    override fun start() = cb(SpeechEvent.Ready)
-                    override fun close() {}
-                }
-            },
-        )
-        try {
-            // startConversation calls cancelActive("changed_plan"); first early-clause action MUST clear cancelledReason!
-            controller.startConversation(allowApiPlanning = true, shareImmediately = true)
-            withTimeout(2000) { while (!controller.conversation.state.value.sharing) delay(5) }
-
-            emit(
-                SpeechEvent.Partial(
-                    text = "Ga naar Marktplaats.nl en kijk in mijn favorieten",
-                    itemId = "early1",
-                    stableClause = "Ga naar Marktplaats.nl",
-                    stableText = "Ga naar Marktplaats.nl en kijk",
-                    earlyActionableClause = "Ga naar Marktplaats.nl",
-                    revision = 1,
-                ),
-            )
-            withTimeout(2000) {
-                while (!helper.actions.contains("launch:https://marktplaats.nl")) delay(5)
-            }
-            assertTrue(
-                "First early-clause local action after startConversation must succeed",
-                helper.actions.contains("launch:https://marktplaats.nl"),
-            )
-
-            // Verify "Open de browser" prioritizes Zen (hwnd 20) over Chrome (hwnd 10) instead of spawning a new browser!
-            emit(
-                SpeechEvent.Partial(
-                    text = "Open de browser",
-                    itemId = "early2",
-                    stableClause = "Open de browser",
-                    stableText = "Open de browser",
-                    earlyActionableClause = "Open de browser",
-                    revision = 1,
-                ),
-            )
-            withTimeout(2000) {
-                while (!helper.actions.contains("focus_hwnd:20")) delay(5)
-            }
-            assertTrue("Expected Zen browser (hwnd 20) focused", helper.actions.contains("focus_hwnd:20"))
-            assertFalse("Must NOT spawn another browser when Zen is open", helper.actions.contains("launch:browser"))
-        } finally {
-            controller.stopService()
-            scope.cancel()
-        }
-
-        // Also verify LiveConversation resets focusUncertain if executeLocal throws before completing so Final recovers!
+    @Test fun earlyLocalActionRecoversAfterFailure() = runBlocking {
         val scope2 = CoroutineScope(coroutineContext + SupervisorJob())
         val helper2 = FakeLiveHelper().apply { start() }
         val desktopGoals = mutableListOf<String>()
@@ -485,7 +410,6 @@ class LiveConversationTest {
             acting = { false },
             release = {},
             execute = { goal, _ -> desktopGoals.add(goal) },
-            focus = { _, _ -> },
             answer = { _, _ -> "" },
             executeLocal = { _, _ ->
                 attempts++
@@ -496,16 +420,16 @@ class LiveConversationTest {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
             withTimeout(2000) { while (!conversation.state.value.sharing) yield() }
             conversation.speech(
-                raw = "Open GitHub and check PRs",
+                raw = "Scroll down",
                 final = false,
                 id = "recover1",
-                clause = "Open GitHub",
+                clause = "Scroll down",
                 revision = 1,
-                stable = "Open GitHub and",
-                earlyActionableClause = "Open GitHub",
+                stable = "Scroll down",
+                earlyActionableClause = "Scroll down",
             )
             yield()
-            conversation.speech("Open GitHub and check PRs.", false, "recover1", revision = 2, earlyActionableClause = "Open GitHub")
+            conversation.speech("Scroll down.", false, "recover1", revision = 2, earlyActionableClause = "Scroll down")
             yield()
             assertEquals(1, attempts)
             conversation.speech(raw = "Open GitHub and check PRs", final = true, id = "recover1")
@@ -517,7 +441,7 @@ class LiveConversationTest {
         }
     }
 
-    @Test fun splitUtteranceRuleStitchingAndSpokenTldTailDedup() = runBlocking {
+    @Test fun splitUtteranceRuleStitchingAndCompleteSpokenAddresses() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val helper = FakeLiveHelper().apply { start() }
         var clockMs = 1_000L
@@ -544,7 +468,6 @@ class LiveConversationTest {
             acting = { false },
             release = {},
             execute = { goal, _ -> desktopGoals.add(goal) },
-            focus = { _, _ -> },
             answer = { _, _ -> "" },
             executeLocal = { action, clause ->
                 localExecuted.add(action to clause)
@@ -606,156 +529,21 @@ class LiveConversationTest {
             assertEquals(2, conversation.state.value.activeRules.size)
             assertEquals(listOf("Open something else"), desktopGoals)
 
-            // 2. Spoken TLD tail dedup: early "Ga naar Marktplaats" + Final "Ga naar Marktplaats punt nl." -> zero duplicate!
-            localExecuted.clear()
-            desktopGoals.clear()
-            decisionCalls.clear()
-            conversation.speech(
-                raw = "Ga naar Marktplaats",
-                final = false,
-                id = "tld1",
-                clause = "Ga naar Marktplaats",
-                revision = 1,
-                stable = "Ga naar Marktplaats",
-                earlyActionableClause = "Ga naar Marktplaats",
-            )
-            yield()
-            assertEquals(1, localExecuted.size)
-            assertEquals("https://marktplaats.nl", (localExecuted.single().first as LocalActionResult.OpenUrl).url)
-
-            conversation.speech(raw = "Ga naar Marktplaats punt nl.", final = true, id = "tld1")
-            yield()
-            assertEquals("Must not duplicate URL launch on spoken TLD tail", 1, localExecuted.size)
-            assertTrue("Spoken TLD tail 'punt nl' must NEVER trigger a second turn", desktopGoals.isEmpty())
-            assertTrue("Spoken TLD tail 'punt nl' must NEVER call decide()", decisionCalls.isEmpty())
-
-            // Same for "Open GitHub" + "Open GitHub dot com." and multi-clause "Ga naar Marktplaats punt nl en kijk in mijn favorieten"!
-            conversation.speech(
-                raw = "Open GitHub",
-                final = false,
-                id = "tld2",
-                clause = "Open GitHub",
-                revision = 1,
-                stable = "Open GitHub",
-                earlyActionableClause = "Open GitHub",
-            )
-            yield()
-            conversation.speech(raw = "Open GitHub dot com.", final = true, id = "tld2")
-            yield()
-            assertEquals(2, localExecuted.size)
-            assertTrue(desktopGoals.isEmpty())
-
-            conversation.speech(
-                raw = "Ga naar Marktplaats",
-                final = false,
-                id = "tld3",
-                clause = "Ga naar Marktplaats",
-                revision = 1,
-                stable = "Ga naar Marktplaats",
-                earlyActionableClause = "Ga naar Marktplaats",
-            )
-            yield()
-            conversation.speech(raw = "Ga naar Marktplaats punt nl en kijk in mijn favorieten", final = true, id = "tld3")
-            yield()
-            assertEquals(3, localExecuted.size)
-            assertEquals(listOf("kijk in mijn favorieten"), desktopGoals)
+            for (request in listOf(
+                "Ga naar Marktplaats punt nl.", "Open GitHub dot com.",
+                "Ga naar Marktplaats punt nl en kijk in mijn favorieten",
+            )) {
+                val prefix = request.substringBefore(" punt").substringBefore(" dot")
+                conversation.speech(prefix, false, request, earlyActionableClause = prefix)
+                yield()
+                assertTrue(localExecuted.isEmpty())
+                conversation.speech(request, true, request)
+                yield()
+                assertEquals(request, decisionCalls.last())
+                assertEquals(request, desktopGoals.last())
+            }
         } finally {
             conversation.stop()
-            scope.cancel()
-        }
-    }
-
-    @Test fun targetedWindowTilingSpokenUrlsAndLaunchThenArrangeWorkEndToEnd() = runBlocking {
-        // 1. Grammar parsing for spoken URLs, Zen browser, and targeted tiling (NL & EN).
-        val grammar = LocalCommandGrammar()
-        assertEquals(
-            LocalActionResult.OpenUrl("https://marktplaats.nl", "marktplaats.nl"),
-            grammar.matchAction("Naar Marktplaats punt nl"),
-        )
-        assertEquals(
-            LocalActionResult.OpenUrl("https://github.com", "github.com"),
-            grammar.matchAction("Naar github punt com"),
-        )
-        val browserApp = grammar.matchAction("Open de browser") as LocalActionResult.LaunchApp
-        assertEquals("zen", browserApp.windowHints.first())
-        val zenApp = grammar.matchAction("Open Zen") as LocalActionResult.LaunchApp
-        assertEquals("browser", zenApp.appId)
-        assertEquals(listOf("zen", "zen browser"), zenApp.windowHints)
-        assertEquals(zenApp, grammar.matchAction("Open Zen browser"))
-
-        assertEquals(listOf(LiveCommand.ArrangeWindow("left", "browser")), grammar.match("Zet de browser links"))
-        assertEquals(listOf(LiveCommand.ArrangeWindow("right", "Kladblok")), grammar.match("Zet Kladblok rechts"))
-        assertEquals(listOf(LiveCommand.ArrangeWindow("right", "Notepad")), grammar.match("Put Notepad on the right"))
-        assertEquals(listOf(LiveCommand.ArrangeWindow("left", "")), grammar.match("Zet dit venster links"))
-        assertEquals(listOf(LiveCommand.ArrangeWindow("right", "")), grammar.match("Put this window on the right"))
-        assertNull(grammar.match("Zet Chrome links en Kladblok rechts"))
-
-        // 2. End-to-end controller execution: existing browser prioritizes Zen, missing Notepad launches + polls + arranges!
-        val dynamicWindows = java.util.concurrent.CopyOnWriteArrayList(
-            listOf(
-                HelperWindow(10, "Docs - Google Chrome", "chrome.exe", focused = false, minimized = false),
-                HelperWindow(20, "Zen Browser", "zen.exe", focused = false, minimized = false),
-            ),
-        )
-        val baseHelper = FakeLiveHelper(
-            capabilities = setOf("authorize_turn", "launch_app", "arrange_window"),
-        ).apply { start() }
-        val helper = object : LiveHelper by baseHelper {
-            override suspend fun listWindows(): List<HelperWindow> = dynamicWindows.toList()
-            override suspend fun focusWindow(query: String, gen: Long?): HelperWindow {
-                baseHelper.actions.add("focus:$query")
-                val target = dynamicWindows.first {
-                    it.title.contains(query, ignoreCase = true) || it.process.contains(query, ignoreCase = true)
-                }
-                for (i in dynamicWindows.indices) {
-                    val w = dynamicWindows[i]
-                    dynamicWindows[i] = w.copy(focused = w.hwnd == target.hwnd)
-                }
-                return dynamicWindows.first { it.hwnd == target.hwnd }
-            }
-            override suspend fun focusWindowByHwnd(hwnd: Long, gen: Long?): HelperWindow {
-                baseHelper.actions.add("focus_hwnd:$hwnd")
-                return dynamicWindows.first { it.hwnd == hwnd }
-            }
-            override suspend fun launchApp(target: String, gen: Long?): LaunchAppResult {
-                val res = baseHelper.launchApp(target, gen)
-                if (target.equals("notepad", ignoreCase = true) && dynamicWindows.none { it.hwnd == 55L }) {
-                    dynamicWindows.add(HelperWindow(55, "Untitled - Notepad", "notepad.exe", focused = true))
-                }
-                return res
-            }
-        }
-
-        val scope = CoroutineScope(coroutineContext + SupervisorJob())
-        val http = okhttp3.OkHttpClient()
-        val prefs = LivePrefs(enabled = true, openAiApiKey = "fake")
-        val controller = LiveSessionController(
-            scope = scope,
-            helper = helper,
-            decisionGate = LocalHeuristicDecisionBackend(),
-            planner = StreamingPlanner(http),
-            transcriber = SpeechTranscriber(http),
-            prefsProvider = { prefs },
-        )
-        try {
-            // "Zet de browser links" -> focuses Zen (hwnd 20) and arranges it left on primary monitor (0)!
-            controller.runCommandPipeline("Zet de browser links", sttMs = 0)
-            assertTrue("Expected Zen (20) focused", baseHelper.actions.contains("focus_hwnd:20"))
-            assertTrue("Expected Zen (20) arranged left on monitor 0", baseHelper.actions.contains("arrange:left:20:0"))
-
-            // "Zet Kladblok rechts" when Notepad isn't open yet -> launches notepad, polls until hwnd 55 appears, focuses & arranges right on same monitor (0)!
-            controller.runCommandPipeline("Zet Kladblok rechts", sttMs = 0)
-            assertTrue("Expected notepad launched", baseHelper.actions.contains("launch:notepad"))
-            assertTrue("Expected Notepad (55) focused", baseHelper.actions.contains("focus_hwnd:55"))
-            assertTrue("Expected Notepad (55) arranged right on monitor 0", baseHelper.actions.contains("arrange:right:55:0"))
-
-            // "Put Notepad on the right" now that Notepad IS open -> focuses 55 & arranges right without launching again!
-            val launchesBefore = baseHelper.actions.count { it == "launch:notepad" }
-            controller.runCommandPipeline("Put Notepad on the right", sttMs = 0)
-            assertEquals("Must not launch Notepad a second time", launchesBefore, baseHelper.actions.count { it == "launch:notepad" })
-            assertEquals(2, baseHelper.actions.count { it == "arrange:right:55:0" })
-        } finally {
-            controller.stopService()
             scope.cancel()
         }
     }
@@ -829,7 +617,6 @@ class LiveConversationTest {
             acting = { false },
             release = {},
             execute = { goal, _ -> desktopGoals.add(goal) },
-            focus = { _, _ -> },
             answer = { _, _ -> "" },
             handoff = fakeHandoff,
             executeLocal = { action, clause ->
@@ -882,7 +669,7 @@ class LiveConversationTest {
             conversation.speech("Open Kladblok", final = true, id = "vc4")
             yield()
             assertEquals("Open Kladblok", desktopGoals.last())
-            assertEquals(1, decisionCalls.size)
+            assertEquals(2, decisionCalls.size)
             assertEquals(1, submittedRequests.size)
         } finally {
             conversation.stop()
@@ -891,22 +678,6 @@ class LiveConversationTest {
     }
 
     @Test fun nextTabRuleFiresCtrlTabAndOnlyClearCommandsInterrupt() = runBlocking {
-        // 1. Grammar matches next/previous tab phrases BEFORE FOCUS_PREFIX.
-        val grammar = LocalCommandGrammar()
-        for (phrase in listOf(
-            "switch to the next tab", "switch to next tab", "go to the next tab", "go to next tab",
-            "open the next tab", "open next tab", "wissel naar het volgende tabblad", "wissel naar volgend tabblad",
-        )) {
-            assertEquals("Expected ctrl+tab for '$phrase'", listOf(LiveCommand.Press("ctrl+tab")), grammar.match(phrase))
-        }
-        for (phrase in listOf(
-            "switch to the previous tab", "switch to previous tab", "go to the previous tab", "go to previous tab",
-            "open the previous tab", "open previous tab", "wissel naar het vorige tabblad", "wissel naar vorig tabblad",
-        )) {
-            assertEquals("Expected ctrl+shift+tab for '$phrase'", listOf(LiveCommand.Press("ctrl+shift+tab")), grammar.match(phrase))
-        }
-
-        // 2. Temporary rule "Whenever I say next, switch to the next tab" -> "next" fires Press("ctrl+tab")!
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val helper = FakeLiveHelper().apply { start() }
         val localExecuted = mutableListOf<Pair<LocalActionResult, String>>()
@@ -938,7 +709,6 @@ class LiveConversationTest {
             acting = { working },
             release = { working = false; releases.add("release") },
             execute = { goal, _ -> working = true; desktopGoals.add(goal) },
-            focus = { _, _ -> },
             answer = { _, _ -> "" },
             executeLocal = { action, clause ->
                 localExecuted.add(action to clause)
@@ -949,7 +719,7 @@ class LiveConversationTest {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
             withTimeout(2000) { while (!conversation.state.value.sharing) yield() }
 
-            conversation.speech("Whenever I say next, switch to the next tab", final = true, id = "tab1")
+            conversation.speech("Whenever I say next, press ctrl+tab", final = true, id = "tab1")
             yield()
             conversation.speech("next", final = true, id = "tab2")
             yield()
@@ -983,102 +753,6 @@ class LiveConversationTest {
             assertTrue(working)
         } finally {
             conversation.stop()
-            scope.cancel()
-        }
-    }
-
-    @Test fun setTilingTilesSameMonitorAndBackNavigationResolvesAliasesAndSkipsClosedWindows() = runBlocking {
-        val grammar = LocalCommandGrammar()
-        assertEquals(listOf(LiveCommand.ArrangeWindow("left", "browser")), grammar.match("Set the browser links"))
-        assertEquals(listOf(LiveCommand.ArrangeWindow("right", "Kladblok")), grammar.match("Set Kladblok rechts"))
-        assertEquals(listOf(LiveCommand.ArrangeWindow("right", "Notepad")), grammar.match("Set Notepad right"))
-        assertEquals(listOf(LiveCommand.ArrangeWindow("left", "browser")), grammar.match("Set the browser left"))
-
-        // Browser is on Monitor 0, Notepad starts on Monitor 1, plus a closed transient dialog (hwnd 99).
-        val dynamicWindows = java.util.concurrent.CopyOnWriteArrayList(
-            listOf(
-                HelperWindow(20, "GitHub - Zen Browser", "zen.exe", x = 0, y = 0, width = 1280, height = 1400, monitorIndex = 0, focused = true),
-                HelperWindow(55, "Untitled - Notepad", "Notepad.exe", x = 2560, y = 0, width = 1280, height = 1400, monitorIndex = 1, focused = false),
-                HelperWindow(99, "Transient Dialog", "dialog.exe", x = 100, y = 100, width = 400, height = 300, monitorIndex = 0, focused = false),
-            ),
-        )
-        val baseHelper = FakeLiveHelper(
-            capabilities = setOf("authorize_turn", "launch_app", "arrange_window"),
-        ).apply { start() }
-        val helper = object : LiveHelper by baseHelper {
-            override suspend fun listWindows(): List<HelperWindow> = dynamicWindows.toList()
-            override suspend fun focusWindow(query: String, gen: Long?): HelperWindow {
-                baseHelper.actions.add("focus:$query")
-                val target = dynamicWindows.first {
-                    it.title.contains(query, ignoreCase = true) || it.process.contains(query, ignoreCase = true)
-                }
-                for (i in dynamicWindows.indices) {
-                    val w = dynamicWindows[i]
-                    dynamicWindows[i] = w.copy(focused = w.hwnd == target.hwnd)
-                }
-                return dynamicWindows.first { it.hwnd == target.hwnd }
-            }
-            override suspend fun focusWindowByHwnd(hwnd: Long, gen: Long?): HelperWindow {
-                baseHelper.actions.add("focus_hwnd:$hwnd")
-                for (i in dynamicWindows.indices) {
-                    val w = dynamicWindows[i]
-                    dynamicWindows[i] = w.copy(focused = w.hwnd == hwnd)
-                }
-                return dynamicWindows.first { it.hwnd == hwnd }
-            }
-            override suspend fun arrangeWindow(layout: String, hwnd: Long?, monitorIndex: Int?, gen: Long?): ArrangeWindowResult {
-                val res = baseHelper.arrangeWindow(layout, hwnd, monitorIndex, gen)
-                val idx = dynamicWindows.indexOfFirst { it.hwnd == hwnd }
-                val targetMon = monitorIndex ?: dynamicWindows.getOrNull(idx)?.monitorIndex ?: 0
-                if (idx >= 0) {
-                    val updated = dynamicWindows[idx].copy(monitorIndex = targetMon)
-                    dynamicWindows[idx] = updated
-                    return res.copy(monitorIndex = targetMon, title = updated.title, process = updated.process, hwnd = updated.hwnd)
-                }
-                return res.copy(monitorIndex = targetMon)
-            }
-        }
-
-        val scope = CoroutineScope(coroutineContext + SupervisorJob())
-        val http = okhttp3.OkHttpClient()
-        val prefs = LivePrefs(enabled = true, openAiApiKey = "fake")
-        val controller = LiveSessionController(
-            scope = scope,
-            helper = helper,
-            decisionGate = LocalHeuristicDecisionBackend(),
-            planner = StreamingPlanner(http),
-            transcriber = SpeechTranscriber(http),
-            prefsProvider = { prefs },
-        )
-        try {
-            // 1. "Set the browser links" -> tiles Zen on Monitor 0 left.
-            controller.runCommandPipeline("Set the browser links", sttMs = 0)
-            assertTrue("Expected Zen tiled left on monitor 0", baseHelper.actions.contains("arrange:left:20:0"))
-
-            // 2. "Set Kladblok rechts" -> even though Notepad started on Monitor 1, it tiles onto Monitor 0 right!
-            controller.runCommandPipeline("Set Kladblok rechts", sttMs = 0)
-            assertTrue("Expected Notepad tiled right on SAME monitor 0", baseHelper.actions.contains("arrange:right:55:0"))
-            assertEquals(0, dynamicWindows.first { it.hwnd == 55L }.monitorIndex)
-
-            // 3. "Ga terug naar de browser" while Notepad is focused -> expands "browser" alias -> focuses Zen (20)!
-            baseHelper.actions.clear()
-            controller.runCommandPipeline("Ga terug naar de browser", sttMs = 0)
-            assertTrue("Expected 'Ga terug naar de browser' to focus Zen (20)", baseHelper.actions.contains("focus_hwnd:20"))
-            assertTrue(dynamicWindows.first { it.hwnd == 20L }.focused)
-
-            // 4. Close a visited dialog and verify "Go back to the previous window" skips closed HWNDs -> focuses Notepad (55)!
-            controller.runCommandPipeline("focus Transient Dialog", sttMs = 0)
-            dynamicWindows.removeAll { it.hwnd == 99L }
-            controller.runCommandPipeline("Ga terug naar de browser", sttMs = 0)
-            baseHelper.actions.clear()
-            controller.runCommandPipeline("Go back to the previous window", sttMs = 0)
-            assertTrue(
-                "Expected 'Go back to the previous window' to skip closed hwnd 99 and focus Notepad (55): ${baseHelper.actions}",
-                baseHelper.actions.contains("focus_hwnd:55"),
-            )
-            assertTrue(dynamicWindows.first { it.hwnd == 55L }.focused)
-        } finally {
-            controller.stopService()
             scope.cancel()
         }
     }
@@ -1143,7 +817,6 @@ class LiveConversationTest {
             acting = { false },
             release = {},
             execute = { goal, _ -> desktopGoals.add(goal) },
-            focus = { _, _ -> },
             answer = { _, _ -> "" },
             handoff = fakeHandoff,
             executeLocal = { action, clause ->
@@ -1230,7 +903,7 @@ class LiveConversationTest {
             conversation.speech("Open Kladblok", final = true, id = "idle2")
             yield()
             assertEquals("Open Kladblok", desktopGoals.last())
-            assertEquals(2, decisionCalls.size)
+            assertEquals(3, decisionCalls.size)
             assertEquals(2, submittedRequests.size)
 
             // 4. Long rule body started 1s after rule lead and finishing 6s later (7s total <= 15s) stitches cleanly!
@@ -1249,207 +922,6 @@ class LiveConversationTest {
             assertEquals("Long stitched rule must not hit decide()", decisionsBeforeRule, decisionCalls.size)
         } finally {
             conversation.stop()
-            scope.cancel()
-        }
-    }
-
-    @Test fun earlyGaTerugDoesNotFireAltLeftAndCorrectBackNavSwitchesLocally() = runBlocking {
-        assertFalse("Back to top must stay scroll-to-top, not window back-nav", LiveSessionController.matchesBackToLocation("Back to top"))
-        assertTrue(LiveSessionController.matchesBackToLocation("Back to the previous window."))
-        assertTrue(LiveSessionController.matchesBackToLocation("Ga terug naar de browser."))
-
-        val dynamicWindows = java.util.concurrent.CopyOnWriteArrayList(
-            listOf(
-                HelperWindow(20, "GitHub - Zen Browser", "zen.exe", x = 0, y = 0, width = 1280, height = 1400, monitorIndex = 0, focused = true),
-                HelperWindow(55, "Untitled - Notepad", "Notepad.exe", x = 2560, y = 0, width = 1280, height = 1400, monitorIndex = 1, focused = false),
-            ),
-        )
-        val baseHelper = FakeLiveHelper(
-            capabilities = setOf("authorize_turn", "launch_app", "arrange_window"),
-        ).apply { start() }
-        val helper = object : LiveHelper by baseHelper {
-            override suspend fun listWindows(): List<HelperWindow> = dynamicWindows.toList()
-            override suspend fun focusWindow(query: String, gen: Long?): HelperWindow {
-                baseHelper.actions.add("focus:$query")
-                val target = dynamicWindows.first {
-                    it.title.contains(query, ignoreCase = true) || it.process.contains(query, ignoreCase = true)
-                }
-                for (i in dynamicWindows.indices) {
-                    val w = dynamicWindows[i]
-                    dynamicWindows[i] = w.copy(focused = w.hwnd == target.hwnd)
-                }
-                return dynamicWindows.first { it.hwnd == target.hwnd }
-            }
-            override suspend fun focusWindowByHwnd(hwnd: Long, gen: Long?): HelperWindow {
-                baseHelper.actions.add("focus_hwnd:$hwnd")
-                for (i in dynamicWindows.indices) {
-                    val w = dynamicWindows[i]
-                    dynamicWindows[i] = w.copy(focused = w.hwnd == hwnd)
-                }
-                return dynamicWindows.first { it.hwnd == hwnd }
-            }
-        }
-        val scope = CoroutineScope(coroutineContext + SupervisorJob())
-        val http = okhttp3.OkHttpClient()
-        val prefs = LivePrefs(enabled = true, openAiApiKey = "fake")
-        lateinit var emit: (SpeechEvent) -> Unit
-        val controller = LiveSessionController(
-            scope = scope,
-            helper = helper,
-            decisionGate = object : DecisionBackend {
-                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
-                    val u = input.utterance.lowercase()
-                    val intent = if (u.contains("terug") || u.contains("back to")) {
-                        ConversationIntent.Correct
-                    } else {
-                        ConversationIntent.Start
-                    }
-                    return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = intent)
-                }
-            },
-            planner = StreamingPlanner(http),
-            transcriber = SpeechTranscriber(http),
-            prefsProvider = { prefs },
-            speechFactory = { _, cb ->
-                emit = cb
-                object : RealtimeSpeech {
-                    override fun start() = cb(SpeechEvent.Ready)
-                    override fun close() {}
-                }
-            },
-        )
-        try {
-            controller.startConversation(allowApiPlanning = true, shareImmediately = true)
-            withTimeout(2000) { while (!controller.conversation.state.value.sharing) delay(5) }
-
-            // Visit Zen then Notepad so both sit on LiveMemory's navigation stack and Notepad is focused.
-            emit(SpeechEvent.Final("Open de browser", itemId = "bn0"))
-            withTimeout(2000) { while (!baseHelper.actions.contains("focus_hwnd:20")) delay(5) }
-            emit(SpeechEvent.Final("Open Kladblok", itemId = "bn1"))
-            withTimeout(2000) { while (!baseHelper.actions.contains("focus_hwnd:55")) delay(5) }
-            withTimeout(2000) { while (controller.state.value.phase in setOf(LivePhase.Thinking, LivePhase.Acting)) delay(5) }
-
-            // 1. Settling partial "Ga terug" MUST NOT fire alt+left early!
-            baseHelper.actions.clear()
-            emit(
-                SpeechEvent.Partial(
-                    text = "Ga terug",
-                    itemId = "bn2",
-                    stableClause = "Ga terug",
-                    stableText = "Ga terug",
-                    earlyActionableClause = "Ga terug",
-                    isSettling = true,
-                    revision = 1,
-                ),
-            )
-            delay(50)
-            assertFalse("Partial 'Ga terug' must NOT fire alt+left early", baseHelper.actions.contains("press:alt+left"))
-
-            // 2. Final "Ga terug naar de browser." (even when gate returns Correct!) switches to Zen via local_1ms!
-            emit(SpeechEvent.Final("Ga terug naar de browser.", itemId = "bn2"))
-            withTimeout(2000) { while (!baseHelper.actions.contains("focus_hwnd:20")) delay(5) }
-            withTimeout(2000) { while (controller.state.value.lastTelemetry?.utterance != "Ga terug naar de browser.") delay(5) }
-            assertFalse("Must NOT have sent alt+left", baseHelper.actions.contains("press:alt+left"))
-            assertTrue(dynamicWindows.first { it.hwnd == 20L }.focused)
-            assertEquals("local_1ms", controller.state.value.lastTelemetry?.route)
-
-            // 3. Final "Back to the previous window." (without "go ", gate returns Correct!) switches to Notepad via local_1ms!
-            baseHelper.actions.clear()
-            emit(SpeechEvent.Final("Back to the previous window.", itemId = "bn3"))
-            withTimeout(2000) { while (!baseHelper.actions.contains("focus_hwnd:55")) delay(5) }
-            withTimeout(2000) { while (controller.state.value.lastTelemetry?.utterance != "Back to the previous window.") delay(5) }
-            assertTrue(dynamicWindows.first { it.hwnd == 55L }.focused)
-            assertEquals("local_1ms", controller.state.value.lastTelemetry?.route)
-
-            // 4. Even when wrapped inside a multi-line Correction goal, tryMemoryBackNavigation STILL extracts the Correction line!
-            baseHelper.actions.clear()
-            controller.runCommandPipeline(
-                "Keep unfinished parts of: Open Chrome\nCorrection: Back to the previous window.\nAlready done: Opened Notepad",
-                sttMs = 0L,
-            )
-            assertTrue("Expected Correction-line back-nav to focus Zen (20): ${baseHelper.actions}", baseHelper.actions.contains("focus_hwnd:20"))
-            assertEquals("local_1ms", controller.state.value.lastTelemetry?.route)
-
-            // 5. "Back to top" still hits LocalCommandGrammar (ctrl+home), NOT window back-navigation.
-            baseHelper.actions.clear()
-            controller.runCommandPipeline("Back to top", sttMs = 0L)
-            assertTrue("Expected ctrl+home for 'Back to top': ${baseHelper.actions}", baseHelper.actions.contains("press:ctrl+home"))
-        } finally {
-            controller.stopService()
-            scope.cancel()
-        }
-    }
-
-    @Test fun sideBySideTilingPairsOntoSameMonitorEvenAfterOpeningSecondAppOnOtherMonitor() = runBlocking {
-        // Exact Pass 2 bench04 setup: Zen on Monitor 0, Notepad on Monitor 1.
-        val dynamicWindows = java.util.concurrent.CopyOnWriteArrayList(
-            listOf(
-                HelperWindow(20, "GitHub - Zen Browser", "zen.exe", x = 0, y = 0, width = 1280, height = 1400, monitorIndex = 0, focused = false),
-                HelperWindow(55, "Untitled - Notepad", "Notepad.exe", x = 2560, y = 0, width = 1280, height = 1400, monitorIndex = 1, focused = false),
-            ),
-        )
-        val baseHelper = FakeLiveHelper(
-            monitors = listOf(
-                HelperMonitor(index = 0, x = 0, y = 0, width = 2560, height = 1440, primary = true),
-                HelperMonitor(index = 1, x = 2560, y = 0, width = 1920, height = 1080, primary = false),
-            ),
-            capabilities = setOf("authorize_turn", "launch_app", "arrange_window"),
-        ).apply { start() }
-        val helper = object : LiveHelper by baseHelper {
-            override suspend fun listWindows(): List<HelperWindow> = dynamicWindows.toList()
-            override suspend fun focusWindowByHwnd(hwnd: Long, gen: Long?): HelperWindow {
-                baseHelper.actions.add("focus_hwnd:$hwnd")
-                for (i in dynamicWindows.indices) {
-                    val w = dynamicWindows[i]
-                    dynamicWindows[i] = w.copy(focused = w.hwnd == hwnd)
-                }
-                return dynamicWindows.first { it.hwnd == hwnd }
-            }
-            override suspend fun arrangeWindow(layout: String, hwnd: Long?, monitorIndex: Int?, gen: Long?): ArrangeWindowResult {
-                val res = baseHelper.arrangeWindow(layout, hwnd, monitorIndex, gen)
-                val idx = dynamicWindows.indexOfFirst { it.hwnd == hwnd }
-                val targetMon = monitorIndex ?: dynamicWindows.getOrNull(idx)?.monitorIndex ?: 0
-                if (idx >= 0) {
-                    val updated = dynamicWindows[idx].copy(monitorIndex = targetMon)
-                    dynamicWindows[idx] = updated
-                    return res.copy(monitorIndex = targetMon, title = updated.title, process = updated.process, hwnd = updated.hwnd)
-                }
-                return res.copy(monitorIndex = targetMon)
-            }
-        }
-        val scope = CoroutineScope(coroutineContext + SupervisorJob())
-        val http = okhttp3.OkHttpClient()
-        val prefs = LivePrefs(enabled = true, openAiApiKey = "fake")
-        val controller = LiveSessionController(
-            scope = scope,
-            helper = helper,
-            decisionGate = LocalHeuristicDecisionBackend(),
-            planner = StreamingPlanner(http),
-            transcriber = SpeechTranscriber(http),
-            prefsProvider = { prefs },
-        )
-        try {
-            // 1. Open de browser (Zen on Monitor 0) -> Open Kladblok (Notepad on Monitor 1, sets lastCapturedMonitor = 1!).
-            controller.runCommandPipeline("Open de browser", sttMs = 0L)
-            controller.runCommandPipeline("Open Kladblok", sttMs = 0L)
-
-            // 2. "Zet de browser links" -> uses Zen's Monitor 0 (NOT lastCapturedMonitor = 1!) and records lastTiledMonitor = 0!
-            controller.runCommandPipeline("Zet de browser links", sttMs = 0L)
-            assertTrue(
-                "Expected Zen (20) tiled left on its own Monitor 0, not Monitor 1: ${baseHelper.actions}",
-                baseHelper.actions.contains("arrange:left:20:0"),
-            )
-
-            // 3. "Zet Kladblok rechts" -> pairs Notepad onto lastTiledMonitor = 0 even though Notepad sits on Monitor 1!
-            controller.runCommandPipeline("Zet Kladblok rechts", sttMs = 0L)
-            assertTrue(
-                "Expected Notepad (55) tiled right on SAME Monitor 0: ${baseHelper.actions}",
-                baseHelper.actions.contains("arrange:right:55:0"),
-            )
-            assertEquals(0, dynamicWindows.first { it.hwnd == 20L }.monitorIndex)
-            assertEquals(0, dynamicWindows.first { it.hwnd == 55L }.monitorIndex)
-        } finally {
-            controller.stopService()
             scope.cancel()
         }
     }
@@ -1487,7 +959,6 @@ class LiveConversationTest {
                 working = true
                 executedGoals.add(goal)
             },
-            focus = { _, _ -> },
             answer = { _, _ -> "" },
         )
         try {
@@ -1535,9 +1006,9 @@ class LiveConversationTest {
         val grammar = LocalCommandGrammar()
         assertNull("Move it left must reach visual planner, not tile window", grammar.matchAction("Move it left."))
         assertNull("Schuif hem naar links must reach visual planner", grammar.matchAction("Schuif hem naar links"))
-        assertTrue(grammar.matchAction("Tile it left") is LocalActionResult.Commands)
-        assertTrue(grammar.matchAction("Move this window left") is LocalActionResult.Commands)
-        assertTrue(grammar.matchAction("Zet de browser links") is LocalActionResult.Commands)
+        assertNull(grammar.matchAction("Tile it left"))
+        assertNull(grammar.matchAction("Move this window left"))
+        assertNull(grammar.matchAction("Zet de browser links"))
 
         val choices = conversationChoices(
             "Yes, go ahead",
@@ -1647,7 +1118,6 @@ class LiveConversationTest {
                 working = true
                 executedGoals.add(goal)
             },
-            focus = { _, _ -> },
             answer = { _, _ -> "" },
         )
         try {
@@ -1706,7 +1176,6 @@ class LiveConversationTest {
             acting = { false },
             release = {},
             execute = { goal, _ -> desktopGoals.add(goal) },
-            focus = { _, _ -> },
             answer = { _, _ -> "" },
             // Windows already has the input when the takeover cancels the step.
             executeLocal = { _, _ ->
@@ -1717,13 +1186,13 @@ class LiveConversationTest {
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
             withTimeout(2000) { while (!conversation.state.value.sharing) yield() }
-            conversation.speech("Open GitHub and check PRs", false, "early", clause = "Open GitHub", revision = 1,
-                stable = "Open GitHub and", earlyActionableClause = "Open GitHub")
+            conversation.speech("Scroll down", false, "early", clause = "Scroll down", revision = 1,
+                stable = "Scroll down", earlyActionableClause = "Scroll down")
             yield()
             assertEquals(1, attempts)
             conversation.invalidatePending(keepSpeech = true)
             yield()
-            conversation.speech("Open GitHub and check PRs.", final = true, id = "early")
+            conversation.speech("Scroll down and check PRs.", final = true, id = "early")
             yield()
             yield()
             assertEquals("A step cut off by takeover is never retried", 1, attempts)
@@ -1733,8 +1202,8 @@ class LiveConversationTest {
             // Speech that began before the takeover cannot act early when its first words arrive later.
             val startedBefore = System.nanoTime() / 1_000_000 - 500
             conversation.invalidatePending(keepSpeech = true)
-            conversation.speech("Open GitHub and check PRs", false, "late", clause = "Open GitHub", revision = 1,
-                stable = "Open GitHub and", earlyActionableClause = "Open GitHub",
+            conversation.speech("Scroll down", false, "late", clause = "Scroll down", revision = 1,
+                stable = "Scroll down", earlyActionableClause = "Scroll down",
                 timing = SpeechTiming(speechStartMs = startedBefore))
             yield()
             assertEquals(1, attempts)
@@ -1747,56 +1216,4 @@ class LiveConversationTest {
         }
     }
 
-    @Test fun takeoverNeverRepeatsAnEarlyWindowReturn() = runBlocking {
-        val scope = CoroutineScope(coroutineContext + SupervisorJob())
-        val helper = FakeLiveHelper().apply { start() }
-        val desktopGoals = mutableListOf<String>()
-        var returns = 0
-        val conversation = LiveConversation(
-            scope = scope,
-            helper = helper,
-            memory = LiveMemory(),
-            factory = { _, cb ->
-                object : RealtimeSpeech {
-                    override fun start() = cb(SpeechEvent.Ready)
-                    override fun close() {}
-                }
-            },
-            gate = object : DecisionBackend {
-                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput =
-                    DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
-            },
-            approvals = LiveApprovals(),
-            acting = { false },
-            release = {},
-            execute = { goal, _ -> desktopGoals.add(goal) },
-            focus = { _, _ -> },
-            answer = { _, _ -> "" },
-            // Windows has already switched when the takeover cancels the step.
-            returnToWindow = { _ ->
-                returns++
-                awaitCancellation()
-            },
-        )
-        try {
-            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
-            withTimeout(2000) { while (!conversation.state.value.sharing) yield() }
-            conversation.speech("Go back to the previous window and zoom in", false, "back",
-                clause = "Go back to the previous window", revision = 1, stable = "Go back to the previous window and",
-                earlyActionableClause = "Go back to the previous window")
-            yield()
-            assertEquals(1, returns)
-            conversation.invalidatePending(keepSpeech = true)
-            yield()
-            conversation.speech("Go back to the previous window and zoom in.", final = true, id = "back")
-            yield()
-            yield()
-            assertEquals("A window switch cut off by takeover is never repeated", 1, returns)
-            assertTrue(desktopGoals.isEmpty())
-            assertTrue(conversation.state.value.reply.isNotBlank())
-        } finally {
-            conversation.stop()
-            scope.cancel()
-        }
-    }
 }

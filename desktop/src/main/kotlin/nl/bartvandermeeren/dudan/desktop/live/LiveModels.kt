@@ -227,7 +227,6 @@ sealed interface LiveCommand {
     data object Stop : LiveCommand
     data object PauseAlwaysOn : LiveCommand
     data class SetSpeed(val speed: CursorSpeed) : LiveCommand
-    data class LearnMacro(val trigger: String, val commandLine: String) : LiveCommand
 }
 
 /** Six-clock timing breakdown for a single Dudan Live turn (never stores screenshots or raw audio). */

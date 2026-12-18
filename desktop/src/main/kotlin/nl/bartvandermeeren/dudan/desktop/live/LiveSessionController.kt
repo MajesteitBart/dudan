@@ -35,7 +35,7 @@ import okhttp3.OkHttpClient
  * - Single low-latency realtime conversation engine (`gpt-live-transcribe` + `gpt-6-luna` Decisions +
  *   `gpt-6.1-terra` warm persistent WebSocket planner + Windows UI Automation + native multi-step leases)
  * - One Compose status bar plus a native cursor companion and window-anchored annotations
- * - Tier 1 (~1 ms) local grammar, URL/app launch, window tiling, back-navigation & temporary rules
+ * - Tier 1 local commands for the active window
  * - Tier 2.5 (~180-250 ms) UIA + Luna target selector with live bounds validation
  * - Tier 3 streaming Terra / Astra planner with fluid multi-step execution & bounded token budget
  * - Local safety: Esc×2 instant kill, physical mouse/keyboard takeover, real approval gates for
@@ -275,16 +275,12 @@ class LiveSessionController(
         acting = { activeJob?.isActive == true },
         release = ::releaseOperator,
         execute = { goal, decision -> startExecution(goal, 0, false, decision) },
-        focus = ::focusEarly,
         answer = { text, image -> answerQuestion(text, image) },
         handoff = handoff,
         grammar = grammar,
         budget = budget,
         onAudioLevel = { level -> audioLevel.value = level },
         executeLocal = ::executeEarlyLocalAction,
-        returnToWindow = { clause ->
-            earlyAction { tryMemoryBackNavigation(clause, clause, 0L, System.nanoTime(), nextExecutionGen()) }
-        },
         controls = controls,
         onOverlaySync = ::syncUnifiedOverlayFromConversation,
         onRuleEvent = ::onApprovalRuleEvent,
@@ -487,25 +483,6 @@ class LiveSessionController(
             return block()
         } finally {
             if (activeJob === job) activeJob = null
-        }
-    }
-
-    private suspend fun focusEarly(target: HelperWindow, query: String) = earlyAction {
-        val exec = nextExecutionGen()
-        val gen = actionGeneration.incrementAndGet()
-        try {
-            helper.setActing(true, gen)
-            checkExecutionCurrent(exec)
-            val window = runWithTurnLease(gen, maxSteps = 2, allowHwndChange = true) {
-                checkExecutionCurrent(exec)
-                helper.focusWindow(query, gen)
-            }
-            checkExecutionCurrent(exec)
-            check(window.hwnd == target.hwnd) { "Focus target changed" }
-            lastCapturedMonitor = window.monitorIndex
-            memory.recordLocation(window.title, window.process, window.hwnd)
-        } finally {
-            if (isExecutionCurrent(exec)) runCatching { helper.setActing(false, gen) }
         }
     }
 
@@ -1508,7 +1485,6 @@ class LiveSessionController(
         var discardRemainingInTurn = false
         var needsNavigationSettle = false
         var pendingLaunchFromHwnd: Long? = null
-        val launchedApps = mutableSetOf<String>()
         var completedApprovedAction = false
         var lastInput: Pair<LiveCommand, HelperFrame>? = null
         var unusedPlanningFrame: HelperFrame? = null
@@ -1653,19 +1629,16 @@ class LiveSessionController(
             _state.update { it.copy(distilledTask = taskTitle, statusText = taskTitle) }
         }
 
-        // ==================== TIER 1: ~1 ms Local Actions, Back-Navigation, URL/App Launch & Tiling ====================
+        // ==================== TIER 1: Local commands ====================
         val riskIsSafe = (precomputedDecision?.risk ?: ActionRisk.Safe) != ActionRisk.Irreversible &&
             !isConsequentialUtterance(effectiveGoal)
         // A slow launch can leave the old window in front. Inspect a fresh view before
         // interpreting a continuation like "type hello" or "click Downloads".
         val waitingForWindow = precomputedDecision?.pendingLaunch != null
         if (!waitingForWindow && !step.bypassLocalAndDecision && riskIsSafe) {
-            if ((conversation.active || memory.visitedLocations().isNotEmpty()) &&
-                tryMemoryBackNavigation(effectiveGoal, utterance, sttMs, turnStarted, execGen)
-            ) {
-                return
+            val matchedAction = grammar.matchAction(effectiveGoal)?.takeUnless { action ->
+                action.commands.any { it.requiresLiveApproval(false) }
             }
-            val matchedAction = resolveSafeTier1Action(effectiveGoal, handsFree)
             if (matchedAction != null) {
                 executeLocalActionTurn(matchedAction, utterance, sttMs, turnStarted, prefs, execGen)
                 return
@@ -1826,149 +1799,6 @@ class LiveSessionController(
             turnStarted = turnStarted,
             prefetchedUia = prefetchedUia,
         )
-    }
-
-    private suspend fun resolveSafeTier1Action(goal: String, handsFree: Boolean): LocalActionResult? {
-        val action = grammar.matchAction(goal) ?: return null
-        if (action is LocalActionResult.Commands) {
-            // Avoid hijacking "Type <text> into the draft" / "Typ <text> in het zoekveld" as literal typing.
-            if (action.commands.size == 1 && action.commands.first() is LiveCommand.TypeText &&
-                !isDirectDictation(goal)
-            ) {
-                return null
-            }
-            // In hands-free mode, only focus a window locally when it actually exists; otherwise let planner handle.
-            if (handsFree && action.commands.size == 1 && action.commands.first() is LiveCommand.FocusWindow) {
-                val query = (action.commands.first() as LiveCommand.FocusWindow).query
-                val windows = runCatching { helper.listWindows() }.getOrDefault(emptyList())
-                val matches = windows.filter {
-                    it.title.contains(query, ignoreCase = true) || it.process.contains(query, ignoreCase = true)
-                }
-                if (matches.isEmpty()) return null
-            }
-            // Only accept targeted window tiling at Tier 1 when the target is a known app or open window,
-            // so canvas/in-app targets like "Move that box left" fall through to the visual planner.
-            if (action.commands.size == 1 && action.commands.first() is LiveCommand.ArrangeWindow) {
-                val target = (action.commands.first() as LiveCommand.ArrangeWindow).target.trim()
-                if (target.isNotEmpty() && LocalCommandGrammar.lookupKnownApp(target) == null) {
-                    val windows = runCatching { helper.listWindows() }.getOrDefault(emptyList())
-                    val hints = listOf(target)
-                    if (findBestMatchingWindow(windows, hints) == null) return null
-                }
-            }
-            // Guard destructive chords out of Tier 1.
-            if (action.commands.any { it.requiresLiveApproval(false) }) return null
-        }
-        return action
-    }
-
-    private suspend fun tryMemoryBackNavigation(
-        goal: String,
-        utterance: String,
-        sttMs: Long,
-        turnStarted: Long,
-        execGen: Long,
-    ): Boolean {
-        val hint = extractBackToLocationHint(goal)
-            ?: goal.takeIf { it.contains("\nCorrection:") }
-                ?.lineSequence()
-                ?.filter { it.startsWith("Correction:") }
-                ?.lastOrNull()
-                ?.removePrefix("Correction:")
-                ?.trim()
-                ?.let(::extractBackToLocationHint)
-            ?: return false
-        val hintNorm = LocalCommandGrammar.normalize(hint)
-
-        val windows = runCatching { helper.listWindows() }
-            .onFailure { if (it is CancellationException) throw it }
-            .getOrDefault(emptyList())
-        if (windows.isEmpty()) return false
-        val windowsByHwnd = windows.filter { it.hwnd != 0L }.associateBy { it.hwnd }
-        val currentFocused = windows.firstOrNull { it.focused }
-        val currentFocusedHwnd = currentFocused?.hwnd ?: 0L
-        val currentWinTitle = currentFocused?.title
-            ?: conversation.visuals.latestObservation()?.activeWindow
-            ?: runCatching { helper.cursorInfo().activeWindow }.getOrDefault("")
-
-        fun isCurrentWindow(w: HelperWindow): Boolean = when {
-            currentFocusedHwnd != 0L && w.hwnd != 0L -> w.hwnd == currentFocusedHwnd
-            currentWinTitle.isNotBlank() -> w.title.equals(currentWinTitle, ignoreCase = true)
-            else -> false
-        }
-
-        fun resolveStillOpenOther(loc: VisitedLocation): HelperWindow? {
-            val open = when {
-                loc.hwnd != 0L -> windowsByHwnd[loc.hwnd]
-                loc.windowTitle.isNotBlank() -> windows.firstOrNull { it.title.equals(loc.windowTitle, ignoreCase = true) }
-                else -> null
-            } ?: return null
-            return open.takeUnless(::isCurrentWindow)
-        }
-
-        val visited = memory.visitedLocations()
-        val openTarget: HelperWindow = if (hintNorm.isEmpty() || hintNorm in PREVIOUS_WINDOW_HINTS) {
-            visited.asReversed().firstNotNullOfOrNull(::resolveStillOpenOther) ?: return false
-        } else {
-            val knownApp = LocalCommandGrammar.lookupKnownApp(hint)
-            val targetHints = buildList {
-                if (knownApp != null) addAll(knownApp.windowHints)
-                if (hint.isNotBlank()) add(hint)
-            }.distinct()
-
-            // 1. Prefer the most recently visited STILL-OPEN window matching any expanded alias (skipping stale/closed HWNDs).
-            val fromMemory = visited.asReversed().firstNotNullOfOrNull { loc ->
-                val openWin = resolveStillOpenOther(loc) ?: return@firstNotNullOfOrNull null
-                if (targetHints.any { locationMatchesHint(loc, openWin, it) }) openWin else null
-            } ?: targetHints.firstNotNullOfOrNull { alias ->
-                memory.findLocation(alias, excludingTitle = currentWinTitle)?.let(::resolveStillOpenOther)
-            }
-
-            // 2. Fallback to any currently open non-focused window matching the expanded aliases.
-            fromMemory ?: findBestMatchingWindow(windows.filterNot(::isCurrentWindow), targetHints)
-                ?: return false
-        }
-
-        val taskTitle = liveText("Back to ${openTarget.title.take(24)}", "Terug naar ${openTarget.title.take(24)}")
-        var firstActionAt = 0L
-        val myActionGen = actionGeneration.incrementAndGet()
-        try {
-            checkExecutionCurrent(execGen)
-            helper.setActing(true, gen = myActionGen)
-            safeOverlayIfCurrent(execGen, "acting", taskTitle)
-            val focused = runWithTurnLease(myActionGen, maxSteps = 2, allowHwndChange = true) {
-                checkExecutionCurrent(execGen)
-                firstActionAt = elapsedMs(turnStarted)
-                if (openTarget.hwnd != 0L) helper.focusWindowByHwnd(openTarget.hwnd, gen = myActionGen)
-                else helper.focusWindow(openTarget.title, gen = myActionGen)
-            }
-            lastCapturedMonitor = focused.monitorIndex
-            memory.recordLocation(focused.title, focused.process, focused.hwnd)
-            val replyText = liveText("Back to ${focused.title.take(48)}", "Terug naar ${focused.title.take(48)}")
-            memory.operator(replyText)
-            if (conversation.active) {
-                conversation.reply(replyText, ConversationState.ReplyKind.Completed)
-            }
-            _state.update { it.copy(phase = LivePhase.Idle, statusText = replyText) }
-        } finally {
-            if (execGen == executionGeneration.get()) {
-                runCatching { helper.setActing(false, gen = myActionGen) }
-            }
-        }
-        if (execGen == executionGeneration.get()) {
-            recordTelemetry(
-                SixClockSample(
-                    utterance = utterance,
-                    route = "local_1ms",
-                    sttMs = sttMs,
-                    firstActionMs = firstActionAt,
-                    totalMs = elapsedMs(turnStarted),
-                    commandsRun = 1,
-                    cancelledReason = cancelledReason,
-                ),
-            )
-        }
-        return true
     }
 
     private suspend fun tryFastUiaTargetClick(
@@ -2290,27 +2120,6 @@ class LiveSessionController(
         }
     }
 
-    private fun resolveLaunchTarget(action: LocalActionResult.LaunchApp): String {
-        val raw = action.executableOrUri.trim()
-        val lower = raw.lowercase()
-        return when {
-            (lower.startsWith("https://") && raw.length > 8) ||
-                (lower.startsWith("http://") && raw.length > 7) ||
-                lower.startsWith("ms-settings:") -> raw
-            else -> action.appId
-        }
-    }
-
-    private fun normalizeLaunchTarget(raw: String): String {
-        val trimmed = raw.trim()
-        val lower = trimmed.lowercase()
-        return when {
-            lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("ms-settings:") -> trimmed
-            lower.endsWith(".exe") -> lower.removeSuffix(".exe")
-            else -> trimmed
-        }
-    }
-
     private fun mapArrangeLayout(layout: String): String = when (layout.trim().lowercase()) {
         "max", "maximize", "maximized" -> "maximize"
         "min", "minimize", "minimized" -> "minimize"
@@ -2318,30 +2127,6 @@ class LiveSessionController(
         "bottom", "bottom_half" -> "bottom_half"
         else -> layout.trim().lowercase()
     }
-
-    private fun resolveTargetWindowHints(rawTarget: String): Pair<LocalActionResult.LaunchApp?, List<String>> {
-        val known = LocalCommandGrammar.lookupKnownApp(rawTarget)
-        if (known != null) return known to known.windowHints
-        val cleaned = rawTarget.trim()
-            .replace(Regex("""(?i)^(?:de|het|the|my|mijn|een|a|an)\s+"""), "")
-            .trim()
-        return null to listOfNotNull(cleaned.takeIf { it.isNotEmpty() })
-    }
-
-    private fun textMatchesHint(text: String, hint: String): Boolean {
-        val trimmedHint = hint.trim()
-        if (trimmedHint.isEmpty() || text.isBlank()) return false
-        if (trimmedHint.length <= 4) {
-            return Regex("""(?i)(?:^|[^a-z0-9])${Regex.escape(trimmedHint)}(?:$|[^a-z0-9])""").containsMatchIn(text)
-        }
-        return text.contains(trimmedHint, ignoreCase = true)
-    }
-
-    private fun locationMatchesHint(loc: VisitedLocation, openWin: HelperWindow, hint: String): Boolean =
-        windowMatchesHint(openWin, hint) ||
-            textMatchesHint(loc.windowTitle, hint) ||
-            textMatchesHint(loc.processName.substringBeforeLast('.'), hint) ||
-            textMatchesHint(loc.urlHint, hint)
 
     private fun primaryOrLandscapeMonitorIndex(): Int =
         knownMonitors.firstOrNull { it.primary }?.index
@@ -2379,27 +2164,6 @@ class LiveSessionController(
         }
     }
 
-    private suspend fun launchWindows() = runCatching { helper.listWindows() }
-        .onFailure { if (it is CancellationException) throw it }
-        .getOrDefault(emptyList())
-
-    private suspend fun awaitFocusedLaunch(hints: List<String>, execGen: Long): HelperWindow? {
-        val start = System.nanoTime()
-        while (helper.isRunning && isExecutionCurrent(execGen) && elapsedMs(start) < 1_500L) {
-            delay(50)
-            checkExecutionCurrent(execGen)
-            val matches = launchWindows().filter { it.focused }
-            checkExecutionCurrent(execGen)
-            findBestMatchingWindow(matches, hints)?.let { return it }
-        }
-        return null
-    }
-
-    private fun recordLaunch(window: HelperWindow, url: String) {
-        lastCapturedMonitor = window.monitorIndex
-        memory.recordLocation(window.title, window.process, window.hwnd, urlHint = url)
-    }
-
     private fun windowMatchesHint(w: HelperWindow, hint: String): Boolean {
         val trimmedHint = hint.trim()
         if (trimmedHint.isEmpty()) return false
@@ -2430,56 +2194,6 @@ class LiveSessionController(
             )?.value
     }
 
-    private suspend fun resolveOrLaunchWindowForArrange(
-        rawTarget: String,
-        execGen: Long,
-        actionGen: Long,
-    ): HelperWindow? {
-        val (knownApp, hints) = resolveTargetWindowHints(rawTarget)
-        if (hints.isEmpty()) return null
-
-        val openWindows = runCatching { helper.listWindows() }
-            .onFailure { if (it is CancellationException) throw it }
-            .getOrDefault(emptyList())
-        val existing = findBestMatchingWindow(openWindows, hints)
-        if (existing != null) {
-            checkExecutionCurrent(execGen)
-            val focused = helper.focusWindowByHwnd(existing.hwnd, gen = actionGen)
-            lastCapturedMonitor = focused.monitorIndex
-            memory.recordLocation(focused.title, focused.process, focused.hwnd)
-            return focused
-        }
-
-        // No matching window is open yet: launch it and poll listWindows() up to 1200ms until it appears.
-        val launchTarget = knownApp?.let(::resolveLaunchTarget)
-            ?: normalizeLaunchTarget(hints.first())
-        checkExecutionCurrent(execGen)
-        val launched = runCatching { helper.launchApp(launchTarget, gen = actionGen) }
-            .onFailure { if (it is CancellationException) throw it }
-            .getOrNull()
-        if (launched == null || !launched.launched) return null
-
-        val deadlineMs = System.nanoTime() / 1_000_000L + ARRANGE_LAUNCH_POLL_TIMEOUT_MS
-        while (true) {
-            checkExecutionCurrent(execGen)
-            val currentWindows = runCatching { helper.listWindows() }
-                .onFailure { if (it is CancellationException) throw it }
-                .getOrDefault(emptyList())
-            val appeared = findBestMatchingWindow(currentWindows, hints)
-            if (appeared != null) {
-                checkExecutionCurrent(execGen)
-                val focused = helper.focusWindowByHwnd(appeared.hwnd, gen = actionGen)
-                lastCapturedMonitor = focused.monitorIndex
-                memory.recordLocation(focused.title, focused.process, focused.hwnd)
-                return focused
-            }
-            val nowMs = System.nanoTime() / 1_000_000L
-            if (nowMs >= deadlineMs) return null
-            delay(minOf(ARRANGE_LAUNCH_POLL_INTERVAL_MS, deadlineMs - nowMs))
-        }
-    }
-
-    /** Return true when the intended window is ready for the rest of a spoken command. */
     private suspend fun executeLocalActionTurn(
         action: LocalActionResult,
         utterance: String,
@@ -2488,87 +2202,12 @@ class LiveSessionController(
         prefs: LivePrefs,
         execGen: Long,
     ): LocalActionOutcome {
-        if (action is LocalActionResult.Commands) {
-            return try {
-                runLocalGrammarTurn(action.commands, utterance, sttMs, turnStarted, prefs, execGen)
-                LocalActionOutcome.Ready
-            } catch (_: TypingInterrupted) {
-                reportTypingInterrupted(execGen)
-                LocalActionOutcome.Failed
-            }
-        }
-
-        val url = action as? LocalActionResult.OpenUrl
-        val app = action as? LocalActionResult.LaunchApp
-        val label = url?.displayLabel ?: requireNotNull(app).displayLabel
-        val hints = app?.windowHints ?: LocalCommandGrammar.lookupKnownApp("browser")?.windowHints.orEmpty()
-        val taskTitle = liveText("Open $label", "$label openen")
-        activeTaskTitle = taskTitle
-        _state.update { it.copy(distilledTask = taskTitle, phase = LivePhase.Acting, statusText = taskTitle) }
-        val gen = actionGeneration.incrementAndGet()
-        var firstActionAt = 0L
-        var accepted = false
-        var window: HelperWindow? = null
-        try {
-            checkExecutionCurrent(execGen)
-            helper.setActing(true, gen = gen)
-            safeOverlayIfCurrent(execGen, "acting", taskTitle)
-            val existing = app?.let { findBestMatchingWindow(launchWindows(), hints) }
-            runWithTurnLease(gen, maxSteps = 2, allowHwndChange = true) {
-                checkExecutionCurrent(execGen)
-                firstActionAt = elapsedMs(turnStarted)
-                if (existing != null) {
-                    window = helper.focusWindowByHwnd(existing.hwnd, gen = gen)
-                    accepted = window?.hwnd == existing.hwnd
-                } else {
-                    val target = url?.url ?: resolveLaunchTarget(requireNotNull(app))
-                    accepted = helper.launchApp(target, gen = gen).launched
-                }
-            }
-        } finally {
-            if (isExecutionCurrent(execGen)) runCatching { helper.setActing(false, gen = gen) }
-        }
-        checkExecutionCurrent(execGen)
-        if (accepted && window == null) {
-            // ShellExecute can return while the old app still owns keyboard focus.
-            // Overlap this wait with speech and never type a continuation into that old app.
-            window = findBestMatchingWindow(launchWindows().filter { it.focused }, hints)
-            if (window == null && app != null && conversation.active) {
-                window = awaitFocusedLaunch(hints, execGen)
-            } else if (window == null && url != null) {
-                scope.launch { awaitFocusedLaunch(hints, execGen)?.let { recordLaunch(it, url.url) } }
-            }
-        }
-        checkExecutionCurrent(execGen)
-        val ready = accepted && window != null
-        LiveTrace.current()?.event("launch.result", "target" to label, "accepted" to accepted, "focused" to ready)
-        if (ready) recordLaunch(requireNotNull(window), url?.url.orEmpty())
-        val caption = when {
-            !accepted -> liveText("Couldn't open $label.", "Kon $label niet openen.")
-            url != null -> liveText("Opening $label", "$label wordt geopend")
-            ready -> liveText("Opened $label", "$label geopend")
-            else -> liveText("I couldn't find the $label window.", "Ik zie het venster van $label nog niet.")
-        }
-        if (conversation.active) {
-            memory.operator(caption)
-            conversation.reply(caption, if (ready && url == null) ConversationState.ReplyKind.Completed else ConversationState.ReplyKind.Message)
-        }
-        _state.update { it.copy(phase = LivePhase.Idle, statusText = caption) }
-        recordTelemetry(
-            SixClockSample(
-                utterance = utterance,
-                route = "local_1ms",
-                sttMs = sttMs,
-                firstActionMs = firstActionAt,
-                totalMs = elapsedMs(turnStarted),
-                commandsRun = if (accepted) 1 else 0,
-                cancelledReason = cancelledReason,
-            ),
-        )
-        return when {
-            !accepted -> LocalActionOutcome.Failed
-            ready -> LocalActionOutcome.Ready
-            else -> LocalActionOutcome.WaitingForWindow
+        return try {
+            runLocalGrammarTurn(action.commands, utterance, sttMs, turnStarted, prefs, execGen)
+            LocalActionOutcome.Ready
+        } catch (_: TypingInterrupted) {
+            reportTypingInterrupted(execGen)
+            LocalActionOutcome.Failed
         }
     }
 
@@ -2625,14 +2264,6 @@ class LiveSessionController(
                     safeOverlayIfCurrent(execGen, "done", caption)
                     count++
                 }
-                is LiveCommand.LearnMacro -> {
-                    grammar.learnMacro(cmd.trigger, cmd.commandLine)
-                    val caption = liveText("Saved shortcut", "Snelkoppeling opgeslagen") + " · " + cmd.trigger
-                    _state.update { it.copy(phase = LivePhase.Idle, statusText = caption) }
-                    safeOverlayIfCurrent(execGen, "done", caption)
-                    appendLog(caption)
-                    count++
-                }
                 is LiveCommand.FocusWindow -> {
                     safeOverlayIfCurrent(execGen, "acting", taskTitle)
                     val focused = helper.focusWindow(cmd.query, gen = myActionGen)
@@ -2670,7 +2301,7 @@ class LiveSessionController(
                     val mappedLayout = mapArrangeLayout(cmd.layout)
                     val prevCapturedMonitor = lastCapturedMonitor
                     val targetWindow = if (cmd.target.isNotBlank()) {
-                        resolveOrLaunchWindowForArrange(cmd.target, execGen, myActionGen)
+                        findBestMatchingWindow(helper.listWindows(), listOf(cmd.target))
                     } else {
                         null
                     }
@@ -2697,11 +2328,6 @@ class LiveSessionController(
                         }
                         count++
                     }
-                }
-                is LiveCommand.LaunchApp -> {
-                    safeOverlayIfCurrent(execGen, "acting", taskTitle)
-                    helper.launchApp(normalizeLaunchTarget(cmd.target), gen = myActionGen)
-                    count++
                 }
                 else -> {
                     dispatchCommand(cmd, frame = null, speed = prefs.cursorSpeed, taskTitle = taskTitle, effectiveGen = myActionGen, run = null)
@@ -2732,7 +2358,7 @@ class LiveSessionController(
             }
             if (conversation.active && count > 0) {
                 memory.operator(taskTitle)
-                if (localCmds.any { it is LiveCommand.SetSpeed || it is LiveCommand.LearnMacro }) {
+                if (localCmds.any { it is LiveCommand.SetSpeed }) {
                     conversation.reply(_state.value.statusText)
                 } else conversation.reply(taskTitle, ConversationState.ReplyKind.Completed)
             }
@@ -3328,15 +2954,6 @@ class LiveSessionController(
         run.consecutiveFocusErrors++
         LiveTrace.current()?.event("command.skipped", "reason" to "window_not_found", "line" to rawLine)
         run.history.add("$rawLine failed (window not found)")
-        // A named drawing or notes app can be installed but closed.
-        val app = LocalCommandGrammar.lookupKnownApp(normalizeLaunchTarget(cmd.query))?.appId
-        if (conversation.active && run.consecutiveFocusErrors == 1 &&
-            (app == "obsidian" || app == "tldraw") &&
-            run.effectiveGoal.contains(app, ignoreCase = true) && app !in run.launchedApps
-        ) {
-            handleDirectActionCommand(run, LiveCommand.LaunchApp(app), "launch \"$app\"", frame, prefs)
-            return
-        }
         run.discardRemainingInTurn = true
         if (run.consecutiveFocusErrors <= 2) {
             run.sawAnyActionInTurn = true
@@ -3489,7 +3106,6 @@ class LiveSessionController(
             if (usedApproval || cmd is LiveCommand.LaunchApp) {
                 run.discardRemainingInTurn = true
                 if (cmd is LiveCommand.LaunchApp) {
-                    run.launchedApps.add(normalizeLaunchTarget(cmd.target).lowercase())
                     run.needsNavigationSettle = true
                     run.pendingLaunchFromHwnd = frame.foregroundHwnd
                 }
@@ -3802,9 +3418,9 @@ class LiveSessionController(
             is LiveCommand.ArrangeWindow -> {
                 val mappedLayout = mapArrangeLayout(cmd.layout)
                 val targetWindow = if (cmd.target.isNotBlank()) {
-                    val (_, hints) = resolveTargetWindowHints(cmd.target)
+                    val hints = listOf(cmd.target)
                     val pool = frame?.windows ?: runCatching { helper.listWindows() }.getOrDefault(emptyList())
-                    findBestMatchingWindow(pool, hints)
+                    checkNotNull(findBestMatchingWindow(pool, hints)) { "Window not found" }
                 } else {
                     null
                 }
@@ -3832,7 +3448,7 @@ class LiveSessionController(
             }
             is LiveCommand.LaunchApp -> {
                 updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
-                helper.launchApp(normalizeLaunchTarget(cmd.target), gen = effectiveGen)
+                check(helper.launchApp(cmd.target, gen = effectiveGen).launched) { "Launch failed" }
             }
             is LiveCommand.Annotate -> {
                 val (sx, sy) = mapPoint(cmd.x, cmd.y)
@@ -3958,58 +3574,9 @@ class LiveSessionController(
             """(?i)(?:shift\+)?(?:(?:arrow_?)?(?:left|right|up|down)|tab|home|end|page_?(?:up|down)|pgup|pgdn)""",
         )
         private const val DEFAULT_TURN_LEASE_STEPS = 12
-        private const val ARRANGE_LAUNCH_POLL_TIMEOUT_MS = 1_200L
-        private const val ARRANGE_LAUNCH_POLL_INTERVAL_MS = 60L
         private const val SIDE_BY_SIDE_PAIR_WINDOW_MS = 30_000L
 
         // Native tickets expire after 15 s. Refresh well before that instead of failing the input.
         private const val PLANNING_FRAME_REUSE_MS = 10_000L
-
-        internal fun isDirectDictation(text: String) = LocalCommandGrammar.isDirectDictation(text)
-        private val BACK_TO_LOCATION_REGEX = Regex(
-            """(?i)^(?:(?:hey\s+dudan|dudan)[,\s]+)?(?:(?:go\s+)?back\s+to|return\s+to|switch\s+back\s+to|(?:ga\s+)?terug\s+naar)\s+(?:the\s+|my\s+|de\s+|het\s+|mijn\s+)?(.+)$""",
-        )
-        private val NON_LOCATION_BACK_HINTS = setOf(
-            "top", "top of page", "bottom", "bottom of page",
-            "boven", "beneden", "onder", "bovenkant", "onderkant",
-        )
-        private val PREVIOUS_WINDOW_HINTS = setOf(
-            "previous window", "last window", "other window", "previous app", "last app",
-            "previous", "before", "where we were", "what i was looking at",
-            "vorige venster", "vorig venster", "laatste venster", "andere venster", "ander venster",
-            "vorige app", "vorige", "waar we waren", "waar ik naar keek",
-        )
-
-        internal fun extractBackToLocationHint(raw: String): String? {
-            val rawTrimmed = raw.trim().trimEnd('.', '?', '!')
-            if (rawTrimmed.isEmpty()) return null
-            val cleaned = LocalCommandGrammar.stripTrailingPoliteFillers(
-                LocalCommandGrammar.stripLeadingFillers(rawTrimmed),
-            ).trimEnd('.', '?', '!')
-            val match = BACK_TO_LOCATION_REGEX.matchEntire(rawTrimmed)
-                ?: BACK_TO_LOCATION_REGEX.matchEntire(cleaned)
-                ?: run {
-                    // A bilingual transcript can lose "ga" to one stray character.
-                    // Recover only a complete return command naming a known application.
-                    val first = cleaned.substringBefore(' ')
-                    if (first.length != 1 || !SpeechTranscriber.containsUnsupportedScript(first)) return null
-                    BACK_TO_LOCATION_REGEX.matchEntire(cleaned.substringAfter(' ').trimStart())
-                        ?.takeIf { LocalCommandGrammar.lookupKnownApp(it.groupValues[1]) != null }
-                        ?: return null
-                }
-            val hint = match.groupValues[1].trim().trimEnd('.', '?', '!')
-            val hintNorm = LocalCommandGrammar.normalize(hint)
-            if (hintNorm in NON_LOCATION_BACK_HINTS) return null
-            return hint
-        }
-
-        internal fun matchesBackToLocation(raw: String): Boolean =
-            extractBackToLocationHint(raw) != null
-
-        internal fun isSimpleWindowReturn(text: String): Boolean {
-            val hint = extractBackToLocationHint(text) ?: return false
-            return LocalCommandGrammar.normalize(hint) in PREVIOUS_WINDOW_HINTS ||
-                LocalCommandGrammar.lookupKnownApp(hint) != null
-        }
     }
 }

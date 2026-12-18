@@ -120,23 +120,16 @@ internal class LiveControlsLookup(
     }
 }
 
-private val controlRequest = Regex(
-    """(?i)^(?:click(?:\s+on)?|tap|press|select|open|klik(?:\s+op)?|selecteer|druk\s+op)\s+(?:(?:the|de|het)\s+)?(.+)$""",
-)
-private val clickVerb = Regex("""(?i)^(?:click|tap|klik)\s+""")
-internal fun isDirectClick(text: String): Boolean =
-    clickVerb.containsMatchIn(LocalCommandGrammar.stripLeadingFillers(text))
-
-private val compoundRequest = Regex(
-    """(?i)[\n;!?]|[.,]\s|\b(?:and|en|then|dan|daarna|vervolgens|also|ook|meanwhile|ondertussen|instead|toch|type|typ|write|schrijf|drag|draw|teken|sleep|highlight|circle|cirkel|markeer|annotate|tile|naast elkaar|monitor|screen|scherm|left|right|links|rechts)\b""",
-)
+private val clickPrefixes = listOf("click on ", "click ", "tap ", "klik op ", "klik ")
 
 internal fun directControlName(goal: String): String? {
     if (goal.length !in 3..120) return null
-    val command = LocalCommandGrammar.stripTrailingPoliteFillers(LocalCommandGrammar.stripLeadingFillers(goal.trim()))
-        .trimEnd('.', '?', '!')
-    if (compoundRequest.containsMatchIn(command)) return null
-    return controlRequest.matchEntire(command)?.groupValues?.get(1)?.trim()?.takeIf { it.length >= 2 }
+    val command = LocalCommandGrammar.stripTrailingPoliteFillers(LocalCommandGrammar.stripLeadingFillers(goal))
+    if (LocalCommandGrammar.compound(command)) return null
+    val verb = clickPrefixes.firstOrNull { command.startsWith(it, true) } ?: return null
+    val target = command.drop(verb.length).trim()
+    val article = listOf("the ", "de ", "het ").firstOrNull { target.startsWith(it, true) }
+    return target.drop(article?.length ?: 0).trim().takeIf { it.length >= 2 }
 }
 
 internal fun List<HelperUiElement>.forSelection(target: String): List<UiControlCandidate> {
