@@ -259,6 +259,7 @@ fn to_abs_virtual(x: i32, y: i32) -> (i32, i32) {
 pub struct Action<'a> {
     pub guard: &'a InputGuard,
     pub ticket: &'a Ticket,
+    pub target_token: Option<u64>,
 }
 impl std::ops::Deref for Action<'_> {
     type Target = InputGuard;
@@ -311,16 +312,27 @@ impl Action<'_> {
         })
     }
 
+    pub fn verify_target(&self, point: Option<(i32, i32)>) -> Result<(), String> {
+        self.check_step()?;
+        // Never hold dispatch across provider calls. commit re-checks ownership
+        // and ticket freshness after UIA returns, immediately before SendInput.
+        crate::target::verify(self.ticket.gen, point, self.target_token)
+    }
+
     fn send(
         &self,
         inputs: &[INPUT],
-        _point: Option<(i32, i32)>,
-        _at_cursor: bool,
+        point: Option<(i32, i32)>,
+        button_down: bool,
     ) -> Result<(), String> {
         if inputs.is_empty() {
             return Ok(());
         }
-        self.check_step()?;
+        if button_down || point.is_none() {
+            self.verify_target(point)?;
+        } else {
+            self.check_step()?;
+        }
         self.commit(|| deliver(inputs, raw_send))
     }
 }
@@ -687,7 +699,7 @@ pub fn scroll(
         let delta = dx.checked_mul(120).ok_or("invalid scroll")? as u32;
         events.push(mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL));
     }
-    guard.send(&events, Some(point), true)
+    guard.send(&events, Some(point), false)
 }
 
 const VK_HOLD_MS: u64 = 6;
@@ -847,6 +859,9 @@ fn send_paced_vk_sequence(inputs: &[INPUT], guard: &Action<'_>) -> Result<(), St
         inputs,
         || guard.is_aborted(),
         |slice| {
+            if !unsafe { slice[0].Anonymous.ki.dwFlags }.contains(KEYEVENTF_KEYUP) {
+                guard.verify_target(None)?;
+            }
             guard.commit(|| {
                 let hwnd = unsafe { GetForegroundWindow() }.0 as usize as u64;
                 guard.ticket.validate_foreground(hwnd)?;
@@ -904,6 +919,7 @@ pub fn type_text(
     action.check_start()?;
     if browser_address {
         for batch in address_inputs(text)?.chunks(32) {
+            action.verify_target(None)?;
             action.commit(|| {
                 if foreground == 0
                     || unsafe { GetForegroundWindow() }.0 as usize as u64 != foreground
@@ -940,6 +956,7 @@ pub fn type_text(
         let guard = &Action {
             guard: action.guard,
             ticket: &typing,
+            target_token: action.target_token,
         };
         if guard.is_aborted() {
             return Err("aborted".to_string());

@@ -1,0 +1,138 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.*
+
+private const val STALE_TARGET = "stale frame: input target changed"
+
+/** The token refers to native UIA elements. Names alone cannot redeem it. */
+@Serializable
+data class LiveInputTarget(
+    val token: Long,
+    val gen: Long,
+    val hwnd: Long,
+    val foreground: Long,
+    val leaf: String,
+    val name: String,
+    val role: String,
+    val dialog: String,
+) {
+    internal fun matches(element: HelperUiElement): Boolean =
+        (element.hwnd == 0L || hwnd == element.hwnd) &&
+            name.equals(element.name, true) && role.equals(element.controlType, true)
+
+    internal fun activationRisk(chord: String? = null): Boolean {
+        if (chord != null && chord.substringAfterLast('+').lowercase() !in
+            setOf("enter", "return", "space", "spacebar")) return false
+        return CommandDslParser.isRiskyLabel(name) || CommandDslParser.isRiskyLabel(leaf) ||
+            CommandDslParser.isRiskyLabel(dialog)
+    }
+
+    internal fun approvalLabel(command: LiveCommand): String {
+        val label = listOf(name, leaf, dialog).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+        return when (command) {
+            is LiveCommand.Click -> command.copy(label = label).approvalLabel()
+            is LiveCommand.ClickElement -> command.copy(label = label).approvalLabel()
+            is LiveCommand.Press -> listOf(command.approvalLabel(), label).filter { it.isNotBlank() }.joinToString(" · ")
+            else -> command.approvalLabel()
+        }
+    }
+
+    internal fun riskyFor(command: LiveCommand) = when (command) {
+        is LiveCommand.Click, is LiveCommand.ClickElement -> activationRisk()
+        is LiveCommand.Press -> activationRisk(command.chord)
+        else -> false
+    }
+}
+
+private class TargetBinding(val target: LiveInputTarget, val approved: Boolean) :
+    AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<TargetBinding>
+}
+
+internal suspend fun <T> withInputTarget(target: LiveInputTarget?, approved: Boolean = false, block: suspend () -> T): T =
+    if (target == null) block() else withContext(TargetBinding(target, approved)) { block() }
+
+private fun HelperRect.contains(point: Pair<Int, Int>) =
+    point.first.toLong() - x in 0L until width && point.second.toLong() - y in 0L until height
+
+/** Compare against both observations that went to the planner. A page may
+ * change inside a window without changing the title or focused browser chrome. */
+internal suspend fun LiveHelper.plannedInputTarget(
+    command: LiveCommand, frame: HelperFrame, elements: List<HelperUiElement>,
+    resolved: Pair<Int, Int>?, generation: Long,
+): LiveInputTarget? {
+    if ("target_guard" !in capabilities) return null
+    val point = when (command) {
+        is LiveCommand.Click -> frame.toScreenPoint(command.x, command.y)
+        is LiveCommand.ClickElement -> checkNotNull(resolved) { STALE_TARGET }
+        is LiveCommand.Drag -> frame.toScreenPoint(command.x1, command.y1)
+        is LiveCommand.Stroke -> command.points.first().let { frame.toScreenPoint(it.first, it.second) }
+        is LiveCommand.TypeText, is LiveCommand.Press -> null
+        else -> return null
+    }
+    val target = inspectTarget(generation, point)
+    check(target.gen == generation && target.foreground == frame.foregroundHwnd && target.hwnd != 0L) { STALE_TARGET }
+    if (target.hwnd != frame.foregroundHwnd) {
+        check(point != null && frame.windows.orEmpty().any { window ->
+            window.hwnd == target.hwnd && !window.minimized &&
+                HelperRect(window.x, window.y, window.width, window.height).contains(point)
+        }) { STALE_TARGET }
+    }
+    val expected = when {
+        command is LiveCommand.ClickElement -> checkNotNull(elements.singleOrNull { it.id == command.elementId }) { STALE_TARGET }
+        point == null -> elements.filter { it.focused }.also { check(it.size <= 1) { STALE_TARGET } }.singleOrNull()
+        else -> elements.filter { it.rect.contains(point) && (it.controlType != "document" || target.role == "document") }
+            .minByOrNull { it.rect.width.toLong() * it.rect.height }
+    }
+    if (expected != null) check(target.matches(expected)) { STALE_TARGET }
+    val fresh = snapshot(LIVE_FRAME_WIDTH, LIVE_FRAME_QUALITY, includeWindows = false, monitor = frame.monitorIndex)
+    check(withContext(Dispatchers.Default) { frame.sameApprovalTarget(fresh) }) { STALE_TARGET }
+    return target
+}
+
+internal suspend fun LiveHelper.validatedClickTarget(
+    gen: Long, x: Int, y: Int, label: String, hwnd: Long,
+): LiveInputTarget? {
+    if ("target_guard" !in capabilities) return null
+    return inspectTarget(gen, x to y).also {
+        check(it.gen == gen && it.hwnd == hwnd && it.foreground == hwnd &&
+            it.name.equals(label, true) && !it.activationRisk()) { STALE_TARGET }
+    }
+}
+
+/** All input routes converge here, including commands issued without a visual
+ * planner. The helper resolves the same point or focus again at dispatch. */
+internal suspend fun LiveHelper.inputTargetToken(payload: JsonObject): Long? {
+    fun number(key: String) = payload.getValue(key).jsonPrimitive.int
+    val cmd = payload.getValue("cmd").jsonPrimitive.content
+    val point = when (cmd) {
+        "click" -> number("x") to number("y")
+        "drag" -> number("x1") to number("y1")
+        "stroke" -> payload.getValue("points").jsonArray.first().jsonArray.let {
+            it[0].jsonPrimitive.int to it[1].jsonPrimitive.int
+        }
+        "press", "type_text" -> null
+        else -> return null
+    }
+    val generation = payload.getValue("gen").jsonPrimitive.long
+    val binding = currentCoroutineContext()[TargetBinding]
+    val target = when {
+        binding == null -> inspectTarget(generation, point)
+        binding.target.gen == generation -> binding.target
+        // Approval disarms input. Only rebind if Windows still sees the same
+        // native elements, dialog, document and window after the countdown.
+        binding.approved -> inspectTarget(generation, point, binding.target.token)
+        else -> error(STALE_TARGET)
+    }
+    check(target.token > 0 && target.gen == generation) { STALE_TARGET }
+    if (binding?.approved != true && (cmd == "click" || cmd == "press")) {
+        check(!target.activationRisk(payload["chord"]?.jsonPrimitive?.content)) { STALE_TARGET }
+    }
+    return target.token
+}

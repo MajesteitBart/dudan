@@ -379,6 +379,8 @@ interface LiveHelper {
     suspend fun cursorInfo(): HelperCursorInfo
     suspend fun listWindows(): List<HelperWindow>
     suspend fun focusedUiElement(hwnd: Long): HelperUiElement? = null
+    suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long? = null): LiveInputTarget =
+        error("Input target inspection unavailable")
     suspend fun listUiElements(
         hwnd: Long? = null,
         maxElements: Int = 60,
@@ -697,6 +699,10 @@ class NativeHelperClient(
                 val caps = obj["capabilities"]?.let {
                     runCatching { json.decodeFromJsonElement<List<String>>(it).toSet() }.getOrDefault(emptySet())
                 }.orEmpty()
+                if ("target_guard" !in caps) {
+                    ready.complete(false)
+                    return
+                }
                 _capabilities = caps
                 ready.complete(true)
                 _events.tryEmit(HelperEvent.Ready(monitors))
@@ -743,6 +749,7 @@ class NativeHelperClient(
         } else {
             null
         }
+        val targetToken = if (isGuardedInput) inputTargetToken(payload) else null
         val id = seq.getAndIncrement()
         val deferred = CompletableDeferred<JsonObject>()
         pending[id] = deferred
@@ -751,6 +758,7 @@ class NativeHelperClient(
             put("id", id)
             if (source != null) {
                 put("source_frame", source)
+                if (targetToken != null) put("target_token", targetToken)
                 if (useLeaseField) put("lease_id", source)
             }
             payload.forEach { (k, v) -> put(k, v) }
@@ -1145,6 +1153,14 @@ class NativeHelperClient(
         )
         return json.decodeFromJsonElement(data)
     }
+
+    override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?): LiveInputTarget =
+        json.decodeFromJsonElement(call(buildJsonObject {
+            put("cmd", "inspect_target")
+            put("gen", gen)
+            if (point != null) put("point", JsonArray(listOf(JsonPrimitive(point.first), JsonPrimitive(point.second))))
+            if (prior != null) put("prior", prior)
+        }))
 
     override suspend fun validateUiElement(
         hwnd: Long?,

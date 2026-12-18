@@ -7,6 +7,7 @@ mod overlay;
 mod privacy;
 mod protocol;
 mod synthetic_smoke;
+mod target;
 mod uia;
 
 use std::collections::VecDeque;
@@ -417,6 +418,7 @@ fn main() {
         "capabilities": [
             "high_res_timer",
             "input_activity",
+            "target_guard",
             "dxgi_multi_monitor_cache",
             "snapshot_crop",
             "ring_clear",
@@ -512,6 +514,7 @@ fn main() {
                 Response::ok(id, json!({ "aborted": true, "gen": active_gen }))
             }
             cmd @ (Command::AuthorizeTurn { .. }
+            | Command::InspectTarget { .. }
             | Command::Snapshot { .. }
             | Command::Move { .. }
             | Command::Click { .. }
@@ -530,6 +533,7 @@ fn main() {
                         id,
                         gen,
                         cmd,
+                        target_token: env.target_token,
                         source_frame: env.source_frame,
                         lease_id: env.lease_id,
                     })
@@ -548,6 +552,7 @@ fn main() {
                         id,
                         gen,
                         cmd,
+                        target_token: None,
                         source_frame: env.source_frame,
                         lease_id: env.lease_id,
                     })
@@ -704,8 +709,16 @@ fn worker_command(
         cmd,
         source_frame,
         lease_id,
+        target_token,
         ..
     } = env;
+
+    if let Command::InspectTarget { point, prior } = cmd {
+        guard.check_action_allowed(gen)?;
+        let result = target::inspect(gen.ok_or("missing instruction")?, point, prior)?;
+        guard.check_action_allowed(gen)?;
+        return Ok(result);
+    }
 
     if let Command::AuthorizeTurn {
         max_steps,
@@ -799,10 +812,16 @@ fn worker_command(
     if checks_foreground {
         ticket.validate_foreground(fg_hwnd)?;
     }
+    if target_token.is_none() && matches!(cmd, Command::Click { .. } | Command::Drag { .. }
+        | Command::Stroke { .. } | Command::TypeText { .. } | Command::Press { .. })
+    {
+        return Err("stale frame: input target required".into());
+    }
 
     let action = Action {
         guard,
         ticket: &ticket,
+        target_token,
     };
     let mut focused_hwnd_update: Option<u64> = None;
     let mut is_launch = false;
@@ -874,6 +893,7 @@ fn worker_command(
         } => {
             // After typing starts, a failure may mean partial delivery. Never classify it as a
             // stale planning frame that the caller can retry from the beginning.
+            action.verify_target(None)?;
             type_text(&text, &action, fg_hwnd, browser_address).map_err(|err| {
                 if err == privacy::BLOCKED {
                     err

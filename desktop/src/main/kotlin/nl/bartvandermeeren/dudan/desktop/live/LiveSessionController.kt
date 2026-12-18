@@ -2163,6 +2163,7 @@ class LiveSessionController(
             checkExecutionCurrent(execGen)
             helper.setActing(true, gen = myActionGen)
             safeOverlayIfCurrent(execGen, "acting", taskTitle, monitor = lastCapturedMonitor)
+            val target = helper.validatedClickTarget(myActionGen, x, y, label, expectedHwnd)
             if (helper.supportsLease) {
                 val lease = helper.authorizeTurn(myActionGen, maxSteps = 2, ttlMs = 8_000L, allowHwndChange = false)
                 if (expectedHwnd != 0L && lease.foregroundHwnd != 0L && lease.foregroundHwnd != expectedHwnd) {
@@ -2172,14 +2173,14 @@ class LiveSessionController(
                     checkExecutionCurrent(execGen)
                     updateOverlay("acting", taskTitle, targetX = x, targetY = y, monitor = lastCapturedMonitor)
                     firstActionAt = elapsedMs(turnStarted)
-                    helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen)
+                    withInputTarget(target) { helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen) }
                 }
             } else {
                 runWithTurnLease(myActionGen, maxSteps = 2, allowHwndChange = false) {
                     checkExecutionCurrent(execGen)
                     updateOverlay("acting", taskTitle, targetX = x, targetY = y, monitor = lastCapturedMonitor)
                     firstActionAt = elapsedMs(turnStarted)
-                    helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen)
+                    withInputTarget(target) { helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen) }
                 }
             }
         } catch (t: Throwable) {
@@ -3500,7 +3501,9 @@ class LiveSessionController(
         run.sawAnyActionInTurn = true
         if (cmd is LiveCommand.Say) run.lastMessageText = cmd.text
         try {
-            val timedSend = run.sendingMessage && cmd.isMessageSend(resolvedElementLabel)
+            val target = helper.plannedInputTarget(cmd, frame, run.currentUiElements, resolvedElementPoint, run.actionGen)
+            val timedSend = run.sendingMessage && cmd.isMessageSend(resolvedElementLabel) &&
+                (target == null || cmd !is LiveCommand.Press || target.role in setOf("edit", "document") && !target.riskyFor(cmd))
             if (timedSend && run.actedOnFrame) {
                 run.discardRemainingInTurn = true
                 run.needsNavigationSettle = true
@@ -3514,14 +3517,15 @@ class LiveSessionController(
                 is LiveCommand.TypeText -> cmd.text.none { it == '\n' || it == '\r' }
                 else -> false
             }
-            val risky = timedSend || (!preparing && (run.sendingMessage || run.decisionRisk == ActionRisk.Irreversible)) ||
+            val risky = timedSend || target?.riskyFor(cmd) == true ||
+                (!preparing && (run.sendingMessage || run.decisionRisk == ActionRisk.Irreversible)) ||
                 (resolvedElementLabel != null && CommandDslParser.isRiskyLabel(resolvedElementLabel))
             var usedApproval = false
             val (inputFrame, lease) = when {
                 !isNativeInput(cmd) -> null to null
                 conversation.active && cmd.requiresLiveApproval(risky, frame.activeWindow) -> {
                     usedApproval = true
-                    approvedFrame(run, frame, cmd, resolvedElementPoint, timedSend) to null
+                    approvedFrame(run, frame, cmd, resolvedElementPoint, timedSend, target) to null
                 }
                 else -> {
                     val grant = inputGrantFor(run, frame)
@@ -3545,6 +3549,8 @@ class LiveSessionController(
                 actionGen = run.actionGen,
                 inputFrame = inputFrame,
                 turnLease = lease,
+                target = target,
+                approved = usedApproval,
                 run = run,
                 resolvedElementPoint = resolvedElementPoint,
             )
@@ -3713,6 +3719,7 @@ class LiveSessionController(
         cmd: LiveCommand,
         resolvedElementPoint: Pair<Int, Int>?,
         sendMessage: Boolean,
+        observed: LiveInputTarget?,
     ): HelperFrame {
         val target = when (cmd) {
             is LiveCommand.Click -> cmd.x to cmd.y
@@ -3721,7 +3728,7 @@ class LiveSessionController(
         }
         val fingerprint = buildApprovalFingerprint(frame, run.currentUiElements)
         val detail = listOf(
-            if (sendMessage) run.taskTitle else cmd.approvalLabel(),
+            if (sendMessage) run.taskTitle else observed?.approvalLabel(cmd) ?: cmd.approvalLabel(),
             fingerprint.take(110),
         ).filter { it.isNotBlank() }.distinct().joinToString("\n")
         helper.setActing(false, gen = run.actionGen)
@@ -3765,6 +3772,8 @@ class LiveSessionController(
         actionGen: Long,
         inputFrame: HelperFrame? = frame,
         turnLease: TurnLease? = null,
+        target: LiveInputTarget? = null,
+        approved: Boolean = false,
         run: PlannerRunState? = null,
         resolvedElementPoint: Pair<Int, Int>? = null,
     ) {
@@ -3783,7 +3792,7 @@ class LiveSessionController(
         }
 
         if (needsConfirm) {
-            val label = when (cmd) {
+            val observedLabel = target?.approvalLabel(cmd) ?: when (cmd) {
                 is LiveCommand.Click -> cmd.label.ifBlank { cmd.approvalLabel() }
                 is LiveCommand.ClickElement -> cmd.label.ifBlank { cmd.approvalLabel() }
                 is LiveCommand.Press -> cmd.label.ifBlank { cmd.approvalLabel() }
@@ -3794,7 +3803,7 @@ class LiveSessionController(
                 is LiveCommand.ClickElement -> resolvedElementPoint
                 else -> null
             }
-            runConfirmationCountdown(label, target, frame?.monitorIndex, execGen)
+            runConfirmationCountdown(observedLabel, target, frame?.monitorIndex, execGen)
         }
 
         // After a countdown, take a fresh frame and act only while the planned window is still there.
@@ -3815,7 +3824,9 @@ class LiveSessionController(
         if (isNativeInput(cmd)) {
             executeUnderGrant(guardFrame, guardLease, effectiveGen) {
                 checkExecutionCurrent(execGen)
-                dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
+                withInputTarget(target, approved || needsConfirm) {
+                    dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
+                }
             }
         } else {
             dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
