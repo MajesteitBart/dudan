@@ -3566,7 +3566,10 @@ class LiveSessionController(
                 resolvedElementPoint = resolvedElementPoint,
             )
             checkExecutionCurrent(run.execGen)
-            if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight || cmd is LiveCommand.ClearMarks || cmd == LiveCommand.ClearAnnotations) {
+            if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight) {
+                run.missedAnnotation = false
+                run.drewAnnotation = true
+            } else if (cmd is LiveCommand.ClearMarks || cmd == LiveCommand.ClearAnnotations) {
                 run.drewAnnotation = true
             }
             if (conversation.active) {

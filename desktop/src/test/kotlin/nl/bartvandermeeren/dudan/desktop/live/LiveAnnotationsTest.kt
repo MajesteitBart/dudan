@@ -58,10 +58,14 @@ class LiveAnnotationsTest {
             until { live.state.value.helperRunning }
             live.startConversation(allowApiPlanning = true)
             until { live.conversation.state.value.connected && live.conversation.visuals.state.value.framesObserved > 0 }
-            script.responses.add("annotate circle el 14 group=kilns\nannotate circle el 33 group=kilns\n" +
+            // Two target misses separated by a successful mark each get a fresh lookup.
+            script.responses.add("annotate circle el 17 group=kilns")
+            script.responses.add("annotate circle el 14 group=kilns\nannotate circle el 31 group=kilns")
+            script.responses.add("annotate circle el 33 group=kilns\n" +
                 "annotate circle el 99 group=kilns\ndone \"Marked\"")
             speech.finish("Circle the items that need attention")
             until { live.conversation.state.value.reply == "Marked" }
+            assertEquals(3, script.plans.size)
             assertEquals(listOf(40, 100, 160), helper.annotations.map { it.y })
             assertTrue(helper.annotations.all { it.group == "kilns" && it.element != null })
             script.responses.add("clear_annotations circle\ndone \"Cleared\"")

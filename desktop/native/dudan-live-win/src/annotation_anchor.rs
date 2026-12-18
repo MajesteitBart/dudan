@@ -1,5 +1,6 @@
 //! Only the worker owns UIA references. The overlay never waits for a provider, and
 //! dropping a mark invalidates even a late reply from its previous provider.
+use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,13 +17,47 @@ use crate::protocol::{AnnotationDto, AnnotationElement, RectDto};
 use crate::uia;
 
 const POLL: Duration = Duration::from_millis(25);
-const STALE: Duration = Duration::from_millis(100);
+const STABLE_POLL: Duration = Duration::from_millis(150);
+// Allow the same provider delay beyond either scheduled refresh. A stable mark
+// must not blink out between the old 100 ms stale limit and the next sample.
+const GRACE: Duration = Duration::from_millis(75);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Position {
     Visible(RectDto),
     Hidden,
     Gone,
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    window: WindowAnchorState,
+    position: Position,
+    next: Instant,
+}
+
+impl Sample {
+    fn updated(
+        previous: Option<Self>,
+        at: Instant,
+        window: WindowAnchorState,
+        position: Position,
+    ) -> Self {
+        let stable = previous.is_some_and(|p| p.window == window && p.position == position);
+        Self {
+            window,
+            position,
+            next: at + if stable { STABLE_POLL } else { POLL },
+        }
+    }
+
+    fn due(self, now: Instant, window: WindowAnchorState) -> bool {
+        now >= self.next || self.window != window
+    }
+
+    fn verified(self, rect: RectDto) -> bool {
+        self.position == Position::Visible(rect)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -34,15 +69,14 @@ impl Observation {
             return Position::Hidden;
         };
         match value.1 {
-            Position::Visible(_) if now.saturating_duration_since(value.0) > STALE => {
-                Position::Hidden
-            }
+            Position::Visible(_) if now > value.0 => Position::Hidden,
             state => state,
         }
     }
 }
 
 struct Target {
+    previous: Option<Sample>,
     owner: u32,
     hwnd: i64,
     expected: AnnotationElement,
@@ -74,6 +108,7 @@ impl Tracker {
     ) -> Observation {
         let result = Observation(Arc::new(Mutex::new((Instant::now(), Position::Hidden))));
         let target = Target {
+            previous: None,
             owner,
             hwnd: dto.anchor_hwnd.unwrap_or_default(),
             expected: expected.clone(),
@@ -100,6 +135,7 @@ unsafe fn track(rx: mpsc::Receiver<Target>) {
         return;
     };
     let mut active: Vec<(Target, Option<IUIAutomationElement>)> = Vec::new();
+    let mut windows = HashMap::new();
     let mut next = Instant::now();
     loop {
         if active.is_empty() {
@@ -114,16 +150,30 @@ unsafe fn track(rx: mpsc::Receiver<Target>) {
         }
         active.extend(rx.try_iter().map(|t| (t, None)));
         next = Instant::now() + POLL;
+        // A cheap window check wakes only the affected controls during a move.
+        // Another target moving or binding must not accelerate idle UIA providers.
+        windows.clear();
         active.retain_mut(|(target, element)| {
             if target.output.strong_count() == 0 {
                 return false;
             }
+            let window = *windows
+                .entry(target.hwnd)
+                .or_insert_with(|| query_window_anchor_state(target.hwnd));
             let at = Instant::now();
-            let position = observe(&auto, &request, target, element);
+            if target
+                .previous
+                .is_some_and(|sample| !sample.due(at, window))
+            {
+                return true;
+            }
+            let position = observe(&auto, &request, target, element, window);
+            let sample = Sample::updated(target.previous, at, window, position);
+            target.previous = Some(sample);
             let Some(output) = target.output.upgrade() else {
                 return false;
             };
-            *output.lock().unwrap() = (at, position);
+            *output.lock().unwrap() = (sample.next + GRACE, position);
             position != Position::Gone
         });
     }
@@ -225,8 +275,8 @@ unsafe fn observe(
     request: &IUIAutomationCacheRequest,
     target: &Target,
     bound: &mut Option<IUIAutomationElement>,
+    window: WindowAnchorState,
 ) -> Position {
-    let window = query_window_anchor_state(target.hwnd);
     if !window.exists || window.owner != target.owner {
         return Position::Gone;
     }
@@ -250,7 +300,8 @@ unsafe fn observe(
         };
         if rect.width <= 0
             || rect.height <= 0
-            || hit_control(auto, request, target, rect, Some(old)).is_none()
+            || (!target.previous.is_some_and(|sample| sample.verified(rect))
+                && hit_control(auto, request, target, rect, Some(old)).is_none())
         {
             return Position::Hidden;
         }
@@ -324,6 +375,63 @@ mod tests {
     }
 
     #[test]
+    fn stable_controls_back_off_independently_until_the_control_or_window_moves() {
+        let start = Instant::now();
+        let window = WindowAnchorState {
+            owner: 1,
+            exists: true,
+            visible: true,
+            minimized: false,
+            left: 10,
+            top: 20,
+            right: 900,
+            bottom: 700,
+        };
+        let rect = RectDto {
+            x: 45,
+            y: 80,
+            width: 120,
+            height: 32,
+        };
+        let visible = Position::Visible(rect);
+        let first = Sample::updated(None, start, window, visible);
+        assert_eq!(first.next - start, Duration::from_millis(25));
+        let steady = Sample::updated(Some(first), first.next, window, visible);
+        assert_eq!(steady.next - first.next, Duration::from_millis(150));
+        assert!(steady.verified(rect));
+        let observed = Observation(Arc::new(Mutex::new((steady.next + GRACE, visible))));
+        for tick in 1..6 {
+            let at = first.next + tick * POLL;
+            assert!(!steady.due(at, window));
+            assert_eq!(observed.read(at), visible);
+        }
+        assert!(steady.due(steady.next, window));
+        assert_eq!(observed.read(steady.next + GRACE + POLL), Position::Hidden);
+        let moved = WindowAnchorState {
+            left: 50,
+            right: 940,
+            ..window
+        };
+        let at = first.next + POLL;
+        assert!(steady.due(at, moved));
+        assert_eq!(
+            Sample::updated(Some(steady), at, moved, visible).next,
+            at + POLL
+        );
+        let scrolled = RectDto { y: 48, ..rect };
+        assert!(!steady.verified(scrolled));
+        let changed = Sample::updated(
+            Some(steady),
+            steady.next,
+            window,
+            Position::Visible(scrolled),
+        );
+        assert_eq!(changed.next, steady.next + POLL);
+        let hidden = Sample::updated(Some(changed), changed.next, window, Position::Hidden);
+        assert!(!hidden.verified(scrolled));
+    }
+
+    #[test]
     fn stale_provider_results_hide_and_removed_observations_cannot_be_revived() {
         let start = Instant::now();
         let rect = RectDto {
@@ -332,12 +440,15 @@ mod tests {
             width: 145,
             height: 25,
         };
-        let observed = Observation(Arc::new(Mutex::new((start, Position::Visible(rect)))));
+        let observed = Observation(Arc::new(Mutex::new((
+            start + POLL + GRACE,
+            Position::Visible(rect),
+        ))));
         let pending_reply = Arc::downgrade(&observed.0);
         assert_eq!(observed.read(start + POLL), Position::Visible(rect));
-        assert_eq!(observed.read(start + STALE + POLL), Position::Hidden);
-        *observed.0.lock().unwrap() = (start + STALE + POLL, Position::Gone);
-        assert_eq!(observed.read(start + STALE + POLL), Position::Gone);
+        assert_eq!(observed.read(start + POLL + GRACE + POLL), Position::Hidden);
+        *observed.0.lock().unwrap() = (start + POLL + GRACE + POLL, Position::Gone);
+        assert_eq!(observed.read(start + POLL + GRACE + POLL), Position::Gone);
         drop(observed);
         assert!(pending_reply.upgrade().is_none());
     }
