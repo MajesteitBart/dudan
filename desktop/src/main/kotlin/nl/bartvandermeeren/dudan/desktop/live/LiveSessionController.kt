@@ -1530,6 +1530,9 @@ class LiveSessionController(
     ) {
         val history = mutableListOf<String>()
         val checkedMonitors = mutableSetOf<Int>()
+        val inspection = RegionInspection()
+        var lastPlanningFrameId = 0L
+        var lastInputCompletedMs: Long? = null
         var currentUiElements: List<HelperUiElement> = emptyList()
         var currentWindowRect: HelperRect? = null
         var totalCaptureMs = 0L
@@ -1743,7 +1746,8 @@ class LiveSessionController(
             safeOverlayIfCurrent(execGen, "working", taskTitle, monitor = step.forcedStartMonitor)
         }
 
-        val cursor = step.prefetchedCursor ?: runCatching { helper.cursorInfo() }.getOrElse { HelperCursorInfo() }
+        val cursor = step.prefetchedCursor ?: conversation.visuals.freshCursorIfRecent()
+            ?: runCatching { helper.cursorInfo() }.getOrElse { HelperCursorInfo() }
         if (cursor.monitors.isNotEmpty()) {
             knownMonitors = cursor.monitors
         }
@@ -2924,14 +2928,18 @@ class LiveSessionController(
                 })
                 runSinglePlannerIteration(run, iteration, plannerPrefs)
                 if (run.finished || run.escalatedToAgent) break
-                // Reading can make progress without sending input. Don't let a model rewrite
-                // notes indefinitely while looking at the same screen.
+                // Close-ups and notes share a limited number of read-only turns.
                 if (run.sawAnyActionInTurn) run.consecutiveNoteUpdates = 0
-                else if (run.task.notes != previousNotes && ++run.consecutiveNoteUpdates <= 2) {
+                else if ((run.inspection.hasPending || run.task.notes != previousNotes) && ++run.consecutiveNoteUpdates <= 2) {
                     run.sawAnyActionInTurn = true
                 }
                 if (!run.sawAnyActionInTurn && (!conversation.active || run.retryEmpty)) {
-                    if (conversation.active) {
+                    if (run.inspection.hasInspected) {
+                        run.askedQuestion = liveText(
+                            "I couldn't read that. Can you show me the detail you mean?",
+                            "Ik kon dat niet lezen. Kun je laten zien welk detail je bedoelt?",
+                        )
+                    } else if (conversation.active) {
                         run.askedQuestion = liveText(
                             "I couldn't find the next step. What should I do next?",
                             "Ik kon de volgende stap niet bepalen. Wat moet ik nu doen?",
@@ -3055,8 +3063,8 @@ class LiveSessionController(
             run.prefetchedUia = null
             val lookup = if (prefetched == null) async { controls.query(0L) } else null
             val visuals = conversation.visuals
-            val candidate = if (conversation.active && iteration == 1 && helper.supportsLease) {
-                visuals.planningFrame(run.targetMonitor)
+            val candidate = if (conversation.active && helper.supportsLease) {
+                visuals.planningFrame(run.targetMonitor, afterFrameId = run.lastPlanningFrameId, afterInputMs = run.lastInputCompletedMs)
             } else null
             val reused = candidate?.takeIf { frame ->
                 val lease = helper.authorizeTurn(
@@ -3094,6 +3102,7 @@ class LiveSessionController(
             }
         }
 
+        run.lastPlanningFrameId = frame.frameId
         run.unusedPlanningFrame = frame
         run.unusedPlanningGen = frameGen
         run.unusedPlanningAtMs = System.currentTimeMillis()
@@ -3117,6 +3126,12 @@ class LiveSessionController(
         if (conversation.active && run.task.source == null && frame.jpegB64.isNotBlank()) {
             run.task.source = frame
         }
+        val detail = run.inspection.take(helper, frame)
+        checkExecutionCurrent(run.execGen)
+        if (detail != null) {
+            run.totalCaptureMs += detail.frame.captureMs
+            memory.recordAnchor(run.task, frame, detail.box)
+        }
         val req = PlannerRequest(
             goal = run.effectiveGoal,
             frame = frame,
@@ -3133,7 +3148,8 @@ class LiveSessionController(
             correctionNote = run.correctionNote,
             uiElements = run.currentUiElements.map { it.toSummary() },
             visualSummary = if (conversation.active) conversation.visuals.describeWhatChanged(15) else "",
-            sourceJpeg = run.task.sourceFor(frame),
+            sourceJpeg = detail?.frame?.jpegB64 ?: run.task.sourceFor(frame),
+            inspectedRegion = detail?.box,
             taskNotes = run.task.notes,
             retryEmpty = run.retryEmpty,
             sendingMessage = run.sendingMessage,
@@ -3182,6 +3198,7 @@ class LiveSessionController(
                         LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
                     } else {
                         handleStreamedCommand(run, event, frame, prefs)
+                        if (isNativeInput(event.command)) run.lastInputCompletedMs = System.currentTimeMillis()
                     }
                 }
             }
@@ -3283,6 +3300,12 @@ class LiveSessionController(
                 run.history.add(event.rawLine)
                 runCatching { helper.setActing(false, gen = run.actionGen) }
             }
+            is InspectRegion -> {
+                run.discardRemainingInTurn = true
+                if (run.actedOnFrame) return // Windows has already received input based on this image.
+                val accepted = run.inspection.request(frame, cmd.region)
+                run.history.add(if (accepted) event.rawLine else "Close-up unavailable. Use a smaller box or ask for help.")
+            }
             is LiveCommand.InspectMonitor -> {
                 val valid = knownMonitors.isEmpty() || knownMonitors.any { it.index == cmd.monitorIndex }
                 if (valid) {
@@ -3365,6 +3388,7 @@ class LiveSessionController(
         if (focused != null) {
             run.consecutiveFocusErrors = 0
             run.actedOnFrame = true
+            run.inspection.afterInput()
             val movedMonitor = focused.monitorIndex != frame.monitorIndex
             val changedActive = !focused.title.equals(frame.activeWindow, ignoreCase = true)
             run.targetMonitor = focused.monitorIndex
@@ -3540,8 +3564,10 @@ class LiveSessionController(
             if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight || cmd == LiveCommand.ClearAnnotations) {
                 run.drewAnnotation = true
             }
+            if (isNativeInput(cmd)) run.inspection.afterInput()
             if (conversation.active) {
                 memory.operator(rawLine.take(220))
+                memory.recordVisualTarget(run.task, frame, cmd, run.currentUiElements)
                 if (isNativeInput(cmd)) {
                     run.task.finishInput(rawLine)
                     run.actedOnFrame = true
@@ -3576,7 +3602,7 @@ class LiveSessionController(
     /**
      * Grants input for a streamed command. Under a multi-step lease (`leaseSteps = 12` or `TurnLease`),
      * consecutive safe deterministic commands (`click_el` -> `type` -> `press enter`) reuse the active
-     * lease without re-capturing 1280px JPEGs between every step, while Rust enforces `foreground_hwnd`
+     * lease without re-capturing JPEGs between every step, while Rust enforces `foreground_hwnd`
      * and `gen` on every command. Falls back to a fresh guarded snapshot only when the lease is exhausted.
      */
     private suspend fun inputGrantFor(run: PlannerRunState, planned: HelperFrame): Pair<HelperFrame?, TurnLease?> {
@@ -3597,6 +3623,8 @@ class LiveSessionController(
         }
         val fresh = helper.guardedSnapshot(
             gen = run.actionGen,
+            maxWidth = LIVE_FRAME_WIDTH,
+            quality = LIVE_FRAME_QUALITY,
             monitor = planned.monitorIndex,
             leaseSteps = DEFAULT_TURN_LEASE_STEPS,
             allowHwndChange = false,
@@ -3791,7 +3819,7 @@ class LiveSessionController(
         var guardLease = turnLease
         val planned = inputFrame
         if (isNativeInput(cmd) && planned != null && needsConfirm) {
-            val fresh = helper.guardedSnapshot(gen = effectiveGen, monitor = planned.monitorIndex)
+            val fresh = helper.guardedSnapshot(effectiveGen, LIVE_FRAME_WIDTH, LIVE_FRAME_QUALITY, monitor = planned.monitorIndex)
             checkExecutionCurrent(execGen)
             check(fresh.sameTargetAs(planned)) { "The window changed. Action skipped." }
             guardFrame = fresh

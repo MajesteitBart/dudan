@@ -1357,17 +1357,19 @@ internal class LiveConversation(
                 reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
             }
             ConversationIntent.Question -> {
+                val timed = text.split(' ').joinToString(" ") { countWords[it.lowercase()]?.toString() ?: it }
                 if (whatChangedPhrase.containsMatchIn(text)) {
-                    val secs = windowSecondsPhrase.find(text)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 300) ?: 15
-                    val summary = visuals.describeWhatChanged(sinceSeconds = secs)
+                    val secs = windowSecondsPhrase.find(timed)?.groupValues?.get(1)?.toIntOrNull()
+                    val summary = if (secs == null) visuals.compareSinceLastLook().describe()
+                    else visuals.describeWhatChanged(secs).also { visuals.markLook() }
                     memory.add("question", text)
                     memory.add("answer", summary)
                     reply(summary)
                     return
                 }
-                val seconds = secondsAgoPhrase.find(text)?.groupValues?.get(1)?.toInt()
-                val earlier = seconds?.let { recalled(it) }
-                if (seconds != null && earlier == null) mutable.update { it.copy(missed = true) }
+                val seconds = secondsAgoPhrase.find(timed)?.groupValues?.get(1)?.toInt()
+                val earlier = seconds?.let { recalled(it, (nowMs() - turn.startedAtMs).coerceAtLeast(0L)) }
+                if (seconds != null && earlier == null) missingView()
                 else explain(text, earlier)
             }
             ConversationIntent.PauseAssignment -> {
@@ -1518,6 +1520,7 @@ internal class LiveConversation(
 
     fun reply(text: String, kind: ConversationState.ReplyKind = ConversationState.ReplyKind.Message) {
         LiveTrace.current()?.event("route.reply", "kind" to kind.name, "text" to text)
+        if (active && kind == ConversationState.ReplyKind.Question) memory.rememberQuestion(text)
         mutable.update {
             val question = if (it.active && kind == ConversationState.ReplyKind.Question) text else it.pendingQuestion
             it.copy(reply = text, replyKind = kind, replyId = it.replyId + 1, pendingQuestion = question)
@@ -1564,8 +1567,19 @@ internal class LiveConversation(
         }
     }
 
-    private fun recalled(seconds: Int) =
-        (visuals.recallSecondsAgo(seconds) as? VisualRecallResult.Found)?.frame
+    private fun recalled(seconds: Int, elapsedMs: Long = 0L) =
+        (visuals.recallSecondsAgo(seconds, elapsedMs) as? VisualRecallResult.Found)?.let {
+            visuals.markLook(it.observation, it.requestedAtMs)
+            it.frame
+        }
+
+    private fun missingView() {
+        mutable.update { it.copy(missed = true) }
+        reply(liveText(
+            "I don’t have that earlier view. Can you show it again?",
+            "Ik heb dat eerdere beeld niet. Kun je het opnieuw laten zien?",
+        ))
+    }
 
     fun stopSharing() {
         if (!state.value.sharing) return
@@ -1618,11 +1632,12 @@ internal class LiveConversation(
             val context = if (frame == null && state.value.sharing) visuals.decisionContext(includeImage = true) else null
             ensureActive()
             if (frame != null && (!state.value.sharing || !recall.contains(frame))) {
-                mutable.update { it.copy(missed = true) }
+                missingView()
                 return@launchRoute
             }
-            val image = frame?.jpeg ?: context?.imageJpeg
-            val response = answer(question, image?.let { Base64.getEncoder().encodeToString(it) })
+            val image = frame?.let { Base64.getEncoder().encodeToString(it.jpeg) } ?: context?.helperFrame?.jpegB64
+            context?.observation?.let { visuals.markLook(it) }
+            val response = answer(question, image)
             ensureActive()
             memory.add("question", question)
             memory.add("answer", response)

@@ -104,6 +104,7 @@ data class HelperFrame(
     val windows: List<HelperWindow>? = null,
     val monitors: List<HelperMonitor>? = null,
     @Transient val foregroundHwnd: Long = 0,
+    @SerialName("tile_hashes") val tileHashes: List<Long> = emptyList(),
 ) {
     /**
      * Translates screenshot-space (x, y) into physical virtual-desktop coordinates using

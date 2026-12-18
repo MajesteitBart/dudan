@@ -72,7 +72,7 @@ pub fn run() {
     stdout.shutdown();
 }
 
-fn frame(
+pub(crate) fn frame(
     mon: &MonitorInfo,
     id: u64,
     max_width: u32,
@@ -85,6 +85,7 @@ fn frame(
     let mut jpeg = Vec::new();
     Encoder::new(&mut jpeg, quality.clamp(1, 100)).encode(&rgb, width, height, ColorType::Rgb)?;
     Ok(FramePayload {
+        tile_hashes: crate::capture::tile_hashes(&rgb, width.into(), height.into()),
         foreground_hwnd: 42,
         frame_id: id,
         ts_ms: SystemTime::now()
