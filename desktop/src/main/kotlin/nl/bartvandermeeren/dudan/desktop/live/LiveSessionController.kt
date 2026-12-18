@@ -8,6 +8,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -558,7 +559,8 @@ class LiveSessionController(
             checkExecutionCurrent(exec)
             val window = runWithTurnLease(gen, maxSteps = 2, allowHwndChange = true) {
                 checkExecutionCurrent(exec)
-                helper.focusWindow(query, gen)
+                if (target.hwnd != 0L && query == target.title) helper.focusWindowByHwnd(target.hwnd, gen)
+                else helper.focusWindow(query, gen)
             }
             checkExecutionCurrent(exec)
             check(window.hwnd == target.hwnd) { "Focus target changed" }
@@ -850,7 +852,7 @@ class LiveSessionController(
         activeJob?.cancel()
         activeJob = null
         activeTaskTitle = ""
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             runCatching { helper.cancel(gen = cancelActionGen) }
             runCatching { helper.setActing(false, gen = cancelActionGen) }
             if (reason == "esc_twice" || reason == "mouse" || reason == "keyboard" || reason == "stop_button" || reason == "voice_stop") {
@@ -893,15 +895,16 @@ class LiveSessionController(
         val cancelPrevGen = actionGeneration.incrementAndGet()
         val hadActiveWork = activeJob?.isActive == true || activeTaskTitle.isNotBlank()
         activeJob?.cancel()
+        // Start cancellation now. A delayed acknowledgement must not block planning. The helper
+        // ignores this cancellation if a newer generation has already acquired control.
+        if (hadActiveWork && helper.isRunning) scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            runCatching { helper.cancel(gen = cancelPrevGen) }
+        }
         val span = LiveTrace.current() ?: if (precomputedDecision == null) standaloneTrace(sttGeneration.get()) else null
         span?.event("execution.start", "execution" to execGen, "goal" to utterance,
             "intent" to precomputedDecision?.intent?.name, "replacesActive" to hadActiveWork)
         val execution = GoalExecution(execGen, ::isExecutionCurrent)
         val job = scope.launch(execution + (span?.context() ?: kotlin.coroutines.EmptyCoroutineContext)) {
-            // Preempt any in-flight helper motion from a superseded generation before starting this turn.
-            if (hadActiveWork && helper.isRunning) {
-                runCatching { helper.cancel(gen = cancelPrevGen) }
-            }
             try {
                 runCommandPipeline(
                     utterance = utterance,
