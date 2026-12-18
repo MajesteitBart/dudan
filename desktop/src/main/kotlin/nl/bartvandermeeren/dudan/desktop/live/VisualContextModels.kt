@@ -2,7 +2,7 @@ package nl.bartvandermeeren.dudan.desktop.live
 
 // Live compares streamed frames with planning and post-confirmation captures.
 // Different sampling grids and JPEG quantization can make unchanged text look edited.
-internal const val LIVE_FRAME_WIDTH = 1280
+internal const val LIVE_FRAME_WIDTH = 960
 internal const val LIVE_FRAME_QUALITY = 78
 
 /**

@@ -64,6 +64,7 @@ data class PlannerRequest(
     val supportsStroke: Boolean = false,
     val supportsExcelTable: Boolean = false,
     val supportsExcelChart: Boolean = false,
+    val inspectedRegion: HelperRect? = null,
 )
 
 internal class PlannerContextFull : IllegalStateException("Planner context full")
@@ -736,7 +737,11 @@ class StreamingPlanner(
         val currentMon = allMonitors.firstOrNull { it.index == req.frame.monitorIndex }
 
         appendLine("Goal: ${req.goal}")
-        if (req.sourceJpeg != null) {
+        if (req.sourceJpeg != null && req.inspectedRegion != null) {
+            val box = req.inspectedRegion
+            appendLine("Image 2 is a native close-up of ${box.x} ${box.y} ${box.width} ${box.height} on image 1. " +
+                "Use ONLY image 1 for coordinates. If the images disagree, request another view.")
+        } else if (req.sourceJpeg != null) {
             appendLine("Image 1 is CURRENT. Image 2 is the original source for reference ONLY. Never act on image 2.")
         }
         if (req.taskNotes.isNotBlank()) {
@@ -1128,6 +1133,7 @@ class StreamingPlanner(
             task "<action and object>"                   (for multi-step work, start with 2-5 words in the user's language describing the latest goal, omit fillers and dictation)
             remember "<new working notes>"               (append only new facts or progress, escape line breaks as \n and quotes as \")
             monitor <index>                              (switch screenshot view to Connected Monitor <index> and inspect a fresh screenshot before clicking)
+            inspect <x> <y> <width> <height>            (read small details in a tight box of image 1, then stop. Next turn includes the close-up if available. Use only overview coordinates.)
             click_el <id> "<short target label>"         (PREFERRED whenever a matching UI Automation control [id] is listed — exact coordinates, zero guesswork)
             double_click_el <id> "<short target label>"
             right_click_el <id> "<short target label>"

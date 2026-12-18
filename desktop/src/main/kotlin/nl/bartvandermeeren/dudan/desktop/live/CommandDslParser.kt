@@ -148,6 +148,7 @@ object CommandDslParser {
                 val query = unquote(rest).trim()
                 if (query.isEmpty()) null else LiveCommand.FocusWindow(query)
             }
+            "inspect" -> if (forcedRisky) null else InspectRegion.parse(rest)
             "monitor", "switch_monitor", "inspect_monitor", "screen" -> {
                 val nums = extractInts(rest, 1) ?: return null
                 val idx = nums[0]
