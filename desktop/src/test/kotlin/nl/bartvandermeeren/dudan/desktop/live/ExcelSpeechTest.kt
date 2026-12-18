@@ -22,6 +22,20 @@ class ExcelSpeechTest {
         assertFalse("excel_table" in planner.buildUserContext(request.copy(supportsExcelTable = false)))
     }
 
+    @Test fun anExistingTableNeedsOnlyAChartAction() {
+        val command = LiveCommand.ExcelBarChart()
+        assertEquals(command, CommandDslParser.parseLine("excel_bar_chart"))
+        assertEquals(command, spokenExcelChart("In Excel, voeg een staafdiagram toe."))
+        assertEquals(command, spokenExcelChart("In Excel, add a bar chart."))
+        val titled = LiveCommand.ExcelBarChart("Regional orders")
+        assertEquals(titled, CommandDslParser.parseLine("""excel_bar_chart "Regional orders" """))
+        assertEquals(titled, spokenExcelChart("In Excel, add a bar chart called Regional orders."))
+        assertNull(spokenExcelChart("In Excel, don't add a bar chart."))
+        assertNull(spokenExcelChart("In Excel, add a bar chart and clear the table."))
+        assertNull(CommandDslParser.parseLine("""excel_bar_chart "=1+2" """))
+        assertNull(CommandDslParser.parseLine("excel_bar_chart and replace it"))
+    }
+
     @Test fun plannerAcceptsLiteralTypedDataAndRejectsBrokenCharts() {
         val cmd = """excel_table {"headers":["Item","Qty"],"rows":[["001",9],["ABC",2]],"bar_title":"Sales"}"""
         assertEquals(

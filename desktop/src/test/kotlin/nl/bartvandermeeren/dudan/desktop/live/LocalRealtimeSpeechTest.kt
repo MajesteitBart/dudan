@@ -107,6 +107,43 @@ class LocalRealtimeSpeechTest {
         assertTrue(p.events.isEmpty())
     }
 
+    @Test fun aPausedSwitchPreviewsOnlyFocusAndKeepsTheSameTurnForTheRest() {
+        val p = Probe()
+        p.listen().use {
+            p.input.frames(35)
+            p.input.frames(10, voiced = false)
+            p.nextAudio()
+            p.answers.add("Switch to Excel.")
+            val early = p.nextEvent() as SpeechEvent.Partial
+            assertEquals("Switch to Excel.", early.earlyActionableClause)
+            p.input.frames(60)
+            it.commitNow()
+            p.nextAudio()
+            p.answers.add("Switch to Excel and make a table with apples 3 and pears 9.")
+            val final = p.nextEvent() as SpeechEvent.Final
+            assertEquals(early.itemId, final.itemId)
+            assertEquals(early.turnSeq, final.turnSeq)
+            assertTrue(final.text.endsWith("pears 9."))
+        }
+        assertTrue(p.events.isEmpty())
+    }
+
+    @Test fun aLateSwitchCannotMoveFocusOnceMoreSpeechHasArrived() {
+        val p = Probe()
+        p.listen().use {
+            p.input.frames(35)
+            p.input.frames(10, voiced = false)
+            p.nextAudio()
+            p.input.frames(12)
+            p.answers.add("Switch to Excel.")
+            it.commitNow()
+            p.nextAudio()
+            p.answers.add("Switch to Excel. No, cancel that.")
+            assertTrue(p.nextEvent() is SpeechEvent.Final)
+        }
+        assertTrue(p.events.isEmpty())
+    }
+
     @Test fun standaloneStopCommitsAfterShortSilenceAndDecodesOnlyOnce() {
         val p = Probe()
         p.listen().use {
@@ -170,6 +207,28 @@ class LocalRealtimeSpeechTest {
         p.answers.add("Late command")
         assertTrue(p.released.await(5, TimeUnit.SECONDS))
         assertTrue(p.events.isEmpty())
+    }
+
+    @Test fun loadingAcrossAPauseReadsTheLatestAudioAndPreviewsOnlyTheCompleteFirstClause() {
+        val p = Probe()
+        val load = CountDownLatch(1)
+        LocalRealtimeSpeech({ check(load.await(5, TimeUnit.SECONDS)); p }, p.input, { p.events.add(it) }).use {
+            it.start()
+            assertEquals(SpeechEvent.Ready, p.nextEvent())
+            p.input.frames(40)
+            p.input.frames(15, voiced = false)
+            p.input.frames(100)
+            load.countDown()
+            assertEquals(140 * FRAME_BYTES / 2, p.nextAudio().count { sample -> sample != 0f })
+            p.answers.add("Switch to Excel. Make a table of sales by day, with Monday 12 and")
+            val partial = p.nextEvent() as SpeechEvent.Partial
+            assertEquals("Switch to Excel", partial.earlyActionableClause)
+            p.input.frames(50)
+            it.commitNow()
+            p.nextAudio()
+            p.answers.add("Switch to Excel. Make a table of sales by day with Monday 12 and Tuesday 19.")
+            assertEquals(partial.itemId, (p.nextEvent() as SpeechEvent.Final).itemId)
+        }
     }
 
     @Test fun theFirstRequestIsBufferedDuringAColdModelLoad() {

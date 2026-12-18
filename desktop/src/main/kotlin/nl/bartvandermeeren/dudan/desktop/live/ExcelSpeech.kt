@@ -64,6 +64,18 @@ private val spokenAmount = Regex(
     RegexOption.IGNORE_CASE,
 )
 
+private val existingTable = Regex("""^(?:please )?$workbook,? (.+)$""", RegexOption.IGNORE_CASE)
+
+/** The active Excel table supplies both axes and, by default, the value column title. */
+internal fun spokenExcelChart(text: String): LiveCommand.ExcelBarChart? {
+    val action = existingTable.matchEntire(text.trim().trimEnd('.', '!'))?.groupValues?.get(1) ?: return null
+    if (uncertain.containsMatchIn(action)) return null
+    val bar = chart.matchEntire(" $action") ?: return null
+    val title = bar.groupValues[1].trim('"', '“', '”').ifBlank { null }
+    if (title != null && title.length > 120) return null
+    return LiveCommand.ExcelBarChart(title)
+}
+
 /** Only consume a whole, explicit Excel request with a consistent row order and at least two pairs. */
 internal fun spokenExcelTable(text: String): LiveCommand.ExcelTable? {
     val phrase = text.trim().removeSuffix(".").removeSuffix("!").replace(Regex("""\s+"""), " ")

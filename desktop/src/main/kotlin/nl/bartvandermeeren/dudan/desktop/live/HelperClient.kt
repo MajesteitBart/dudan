@@ -405,7 +405,7 @@ interface LiveHelper {
         throw UnsupportedOperationException("Helper does not support strokes")
     }
     suspend fun scroll(dx: Int, dy: Int, x: Int? = null, y: Int? = null, gen: Long? = null)
-    suspend fun excelTable(table: LiveCommand.ExcelTable, gen: Long): Unit = error("Excel is unavailable")
+    suspend fun editExcel(edit: LiveCommand.ExcelEdit, gen: Long): Unit = error("Excel is unavailable")
     suspend fun typeText(text: String, gen: Long? = null)
     suspend fun typeBrowserAddress(url: String, gen: Long) = typeText(url, gen)
     suspend fun press(chord: String, gen: Long? = null)
@@ -1215,14 +1215,23 @@ class NativeHelperClient(
         })
     }
 
-    override suspend fun excelTable(table: LiveCommand.ExcelTable, gen: Long) {
-        check("excel_table" in capabilities)
+    override suspend fun editExcel(edit: LiveCommand.ExcelEdit, gen: Long) {
         call(buildJsonObject {
-            put("cmd", "excel_table")
             put("gen", gen)
-            put("headers", JsonArray(table.headers.map { JsonPrimitive(it) }))
-            put("rows", JsonArray(table.rows.map { JsonArray(it) }))
-            table.barTitle?.let { put("bar_title", it) }
+            when (edit) {
+                is LiveCommand.ExcelTable -> {
+                    check("excel_table" in capabilities)
+                    put("cmd", "excel_table")
+                    put("headers", JsonArray(edit.headers.map { JsonPrimitive(it) }))
+                    put("rows", JsonArray(edit.rows.map { JsonArray(it) }))
+                    edit.barTitle?.let { put("bar_title", it) }
+                }
+                is LiveCommand.ExcelBarChart -> {
+                    check("excel_bar_chart" in capabilities)
+                    put("cmd", "excel_bar_chart")
+                    edit.title?.let { put("title", it) }
+                }
+            }
         })
     }
 
@@ -1451,7 +1460,7 @@ class NativeHelperClient(
     companion object {
         private const val EXE_NAME = "dudan-live-helper.exe"
         private val GUARDED_INPUT_COMMANDS = setOf(
-            "click", "move", "drag", "stroke", "scroll", "type_text", "excel_table", "press",
+            "click", "move", "drag", "stroke", "scroll", "type_text", "excel_table", "excel_bar_chart", "press",
             "focus_window", "arrange_window", "launch_app",
         )
 

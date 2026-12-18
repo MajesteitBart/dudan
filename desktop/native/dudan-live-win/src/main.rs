@@ -422,6 +422,7 @@ fn main() {
             "uia",
             "uia_focus",
             "excel_table",
+            "excel_bar_chart",
             "arrange_window",
             "launch_app",
             "stroke",
@@ -515,6 +516,7 @@ fn main() {
             | Command::Stroke { .. }
             | Command::Scroll { .. }
             | Command::ExcelTable { .. }
+            | Command::ExcelBarChart { .. }
             | Command::TypeText { .. }
             | Command::Press { .. }
             | Command::FocusWindow { .. }
@@ -857,6 +859,10 @@ fn worker_command(
             bar_title,
         } => {
             excel::insert_table(&action, fg_hwnd, &headers, &rows, bar_title.as_deref())?;
+            json!({})
+        }
+        Command::ExcelBarChart { title } => {
+            excel::chart_selected_table(&action, fg_hwnd, title.as_deref())?;
             json!({})
         }
         Command::TypeText {

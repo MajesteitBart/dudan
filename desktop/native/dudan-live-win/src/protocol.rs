@@ -207,6 +207,10 @@ pub enum Command {
         #[serde(default)]
         bar_title: Option<String>,
     },
+    ExcelBarChart {
+        #[serde(default)]
+        title: Option<String>,
+    },
     TypeText {
         text: String,
         #[serde(default)]

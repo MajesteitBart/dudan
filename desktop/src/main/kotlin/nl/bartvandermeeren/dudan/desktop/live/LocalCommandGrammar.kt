@@ -106,6 +106,7 @@ class LocalCommandGrammar {
 
         if (stripped.contains("excel", ignoreCase = true)) {
             spokenExcelTable(stripped)?.let { return listOf(it) }
+            spokenExcelChart(stripped)?.let { return listOf(it) }
         }
 
         // Literal typing: "type hello world" / "typ hallo wereld" (preserves original casing)
@@ -454,6 +455,17 @@ class LocalCommandGrammar {
         )
 
         internal val launchAliases: String by lazy { KNOWN_APPS.values.map { it.appId }.distinct().joinToString() }
+
+        private val nextClause = Regex("""(?i)[.,;!]\s+|\s+(?:and|en|then|daarna)\s+""")
+
+        internal fun leadingClause(text: String): String? =
+            nextClause.find(text)?.let { text.take(it.range.first) }
+
+        /** A local pause may move focus to an existing app, never launch it or type ahead. */
+        internal fun localFocusTarget(text: String): LocalActionResult.LaunchApp? {
+            val target = FOCUS_PREFIX.matchEntire(text.trimEnd('.', '!'))?.groupValues?.get(2) ?: return null
+            return lookupKnownApp(target)?.takeIf { it.executableOrUri.endsWith(".exe") }
+        }
 
         internal fun lookupKnownApp(rawTarget: String): LocalActionResult.LaunchApp? {
             val rawNorm = normalize(rawTarget)

@@ -7,7 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 
-/** Single-use, offline transcription. Only complete turns can reach the desktop controller. */
+/** Single-use, offline transcription. Only an explicit app switch may be previewed. */
 internal class LocalRealtimeSpeech(
     private val open: () -> LocalCueDecoder,
     private val microphone: RealtimeMicrophone,
@@ -25,14 +25,18 @@ internal class LocalRealtimeSpeech(
         val generation: Long,
         val revision: Long,
         val pcm: ByteArray,
-        val timing: SpeechTiming? = null, // A short pause only probes for a standalone stop.
+        val turn: Long,
+        val timing: SpeechTiming? = null, // No timing until commit.
+        val prefixOnly: Boolean = false,
     )
 
     private val pending = Channel<Request>(4)
     private val audio = ByteArrayOutputStream()
     private var generation = 0L
     private var revision = 0L
+    private var captureTurn = 0L
     private var sequence = 0L
+    private var previewed = false
     private var quiet = 0
     private var probeQueued = false
     private var started = false
@@ -44,7 +48,7 @@ internal class LocalRealtimeSpeech(
         append = { audio.write(it) }, // Java Sound reuses the frame on the next read.
         commit = { turn ->
             val timing = SpeechTiming(turn.speechStartMs, turn.speechEndMs, now())
-            val request = Request(generation, revision, audio.toByteArray(), timing)
+            val request = Request(generation, revision, audio.toByteArray(), captureTurn++, timing)
             audio.reset()
             if (pending.trySend(request).isSuccess) stage("Committed") else fail(SpeechFailure.Backpressure)
         },
@@ -115,27 +119,31 @@ internal class LocalRealtimeSpeech(
             quiet = 0
         } else {
             // Decode during the endpoint wait. Long requests often have short comma pauses.
-            // A probe never starts an action. More speech invalidates the cached text.
+            // More speech invalidates the cached text before it can become a final instruction.
             val probeAt = if (audio.size() <= 2 * REALTIME_RATE * 3) 10 else 20
             if (++quiet == probeAt && !probeQueued) {
-                probeQueued = pending.trySend(Request(generation, revision, audio.toByteArray())).isSuccess
+                probeQueued = pending.trySend(Request(generation, revision, audio.toByteArray(), captureTurn)).isSuccess
             }
         }
     }
 
     @Synchronized
-    private fun shouldDecode(request: Request): Boolean {
-        if (closed || generation != request.generation) return false
-        if (request.timing != null) return true
+    private fun prepare(request: Request): Request? {
+        if (closed || generation != request.generation) return null
+        if (request.timing != null) return request
         probeQueued = false
-        return request.revision == revision
+        if (request.revision == revision) return request
+        // Model startup can outlast the first pause. Re-read the current utterance
+        // instead of acting on stale audio. This snapshot can never become a final.
+        if (request.turn != captureTurn || previewed || !detector.speaking) return null
+        return request.copy(revision = revision, pcm = audio.toByteArray(), prefixOnly = true)
     }
 
     private suspend fun transcribe(decoder: LocalCueDecoder) {
         var cachedRevision = -1L
         var cachedText = ""
-        for (request in pending) {
-            if (!shouldDecode(request)) continue
+        for (queued in pending) {
+            val request = prepare(queued) ?: continue
             // Silence alone does not require decoding the same short instruction twice.
             if (cachedRevision != request.revision) {
                 val pcm = request.pcm
@@ -144,15 +152,33 @@ internal class LocalRealtimeSpeech(
                     sample / 32768f
                 }
                 cachedText = decoder.decode(samples).trim()
-                cachedRevision = request.revision
+                cachedRevision = if (request.prefixOnly) -1L else request.revision
             }
+            val focus = if (request.prefixOnly) {
+                // The analyzer returns the longest complete prefix. Later commas in a
+                // list must not obscure the first, independent window switch.
+                BilingualClauseAnalyzer.analyze(cachedText, isSettling = false).earlyActionableClause
+                    ?.let { LocalCommandGrammar.leadingClause(it) ?: it }
+            } else cachedText
             synchronized(this) {
                 if (closed || generation != request.generation) return@synchronized
                 if (request.timing == null) {
-                    if (revision == request.revision && BilingualClauseAnalyzer.isHardStop(cachedText)) {
+                    if (captureTurn != request.turn || !detector.speaking) return@synchronized
+                    if (!request.prefixOnly && revision != request.revision) return@synchronized
+                    if (!request.prefixOnly && BilingualClauseAnalyzer.isHardStop(cachedText)) {
                         detector.commitNow()
+                    } else if (!previewed && focus != null && LocalCommandGrammar.localFocusTarget(focus) != null) {
+                        previewed = true
+                        val turn = sequence + 1
+                        val audio = detector.currentTiming()
+                        onEvent(SpeechEvent.Partial(
+                            cachedText, "local-$turn", stableText = focus, stableClause = focus,
+                            turnSeq = turn, revision = 1, isSettling = !request.prefixOnly, earlyActionableClause = focus,
+                            timing = SpeechTiming(audio.speechStartMs, audio.speechEndMs, emittedMs = now()),
+                        ))
                     }
-                } else if (cachedText.isNotEmpty()) {
+                } else if (cachedText.isNotEmpty() || previewed) {
+                    previewed = false
                     sequence++
                     val timing = request.timing.copy(emittedMs = now())
                     onEvent(SpeechEvent.Final(cachedText, "local-$sequence", sequence, timing))
@@ -164,6 +190,8 @@ internal class LocalRealtimeSpeech(
     @Synchronized
     override fun discardPending() {
         generation++
+        if (previewed) sequence++
+        previewed = false
         probeQueued = false
         detector.resetForDiscard()
         audio.reset()

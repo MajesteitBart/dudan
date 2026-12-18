@@ -119,6 +119,13 @@ object CommandDslParser {
                 LiveCommand.Drag(nums[0], nums[1], nums[2], nums[3])
             }
             "excel_table" -> if (forcedRisky) null else excelTable(rest)
+            "excel_bar_chart" -> when {
+                forcedRisky -> null
+                rest.isBlank() -> LiveCommand.ExcelBarChart()
+                else -> runCatching { Json.decodeFromString<String>(rest) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() && it.length <= 120 && it.trimStart().first() !in "=+-@" && it.none(Char::isISOControl) }
+                    ?.let { LiveCommand.ExcelBarChart(it) }
+            }
             "stroke" -> {
                 val coords = rest.split(Regex("""\s+"""), limit = 129)
                 if (coords.size !in 4..128 || coords.size % 2 != 0) return null

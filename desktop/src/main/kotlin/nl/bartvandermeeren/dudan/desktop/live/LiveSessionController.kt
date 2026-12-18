@@ -2682,7 +2682,7 @@ class LiveSessionController(
                 runWithTurnLease(
                     myActionGen,
                     maxSteps = (localCmds.size * 3 + 4).coerceAtMost(32),
-                    allowHwndChange = localCmds.none { it is LiveCommand.ExcelTable },
+                    allowHwndChange = localCmds.none { it is LiveCommand.ExcelEdit },
                 ) {
                     for (cmd in localCmds) runOne(cmd)
                 }
@@ -3041,6 +3041,7 @@ class LiveSessionController(
             sendingMessage = run.sendingMessage,
             supportsStroke = "stroke" in helper.capabilities,
             supportsExcelTable = "excel_table" in helper.capabilities && frame.isExcelWindow(),
+            supportsExcelChart = "excel_bar_chart" in helper.capabilities && frame.isExcelWindow(),
             activeRules = conversation.ruleEngine.activeContextRules().map { it.action },
         )
 
@@ -3112,7 +3113,7 @@ class LiveSessionController(
             val previous = run.lastInput
             // Caret movement is invisible at this tolerance. Enter and Space can submit a form.
             val repeatedInput = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement ||
-                cmd is LiveCommand.TypeText || cmd is LiveCommand.ExcelTable || (cmd is LiveCommand.Press &&
+                cmd is LiveCommand.TypeText || cmd is LiveCommand.ExcelEdit || (cmd is LiveCommand.Press &&
                     !NAVIGATION_CHORD.matches(cmd.chord))) &&
                 previous != null &&
                 previous.first == run.inputKey(cmd, frame) &&
@@ -3438,7 +3439,7 @@ class LiveSessionController(
                 run.completedApprovedAction = true
             }
             // Fluid multi-step execution: NO 1-command cap! Replan only on approval, app launch, or unexpected window shift.
-            if (usedApproval || cmd is LiveCommand.LaunchApp || cmd is LiveCommand.ExcelTable) {
+            if (usedApproval || cmd is LiveCommand.LaunchApp || cmd is LiveCommand.ExcelEdit) {
                 run.discardRemainingInTurn = true
                 if (cmd is LiveCommand.LaunchApp) {
                     run.launchedApps.add(normalizeLaunchTarget(cmd.target).lowercase())
@@ -3527,7 +3528,7 @@ class LiveSessionController(
         is LiveCommand.Stroke,
         is LiveCommand.Scroll,
         is LiveCommand.TypeText,
-        is LiveCommand.ExcelTable,
+        is LiveCommand.ExcelEdit,
         is LiveCommand.Press,
         is LiveCommand.FocusWindow,
         is LiveCommand.ArrangeWindow,
@@ -3734,18 +3735,22 @@ class LiveSessionController(
                 updateOverlay("acting", taskTitle, targetX = pt?.first, targetY = pt?.second, monitor = frame?.monitorIndex)
                 helper.scroll(cmd.dx, cmd.dy, pt?.first, pt?.second, gen = effectiveGen)
             }
-            is LiveCommand.ExcelTable -> {
+            is LiveCommand.ExcelEdit -> {
                 updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
                 trace("excel.begin")
                 try {
                     check(frame == null || frame.isExcelWindow()) { "excel_grid_required" }
-                    helper.excelTable(cmd, effectiveGen)
+                    helper.editExcel(cmd, effectiveGen)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     trace("excel.failed")
                     // Excel may already have written cells. Never replay a failed insertion.
                     val feedback = when (e.message) {
+                        "excel_select_table" -> liveText(
+                            "Select a cell in a two-column Excel table with labels and numbers.",
+                            "Selecteer een cel in een Excel-tabel met twee kolommen voor namen en getallen.",
+                        )
                         "excel_grid_required", "excel_editable_sheet_required" -> liveText(
                             "Select a cell on an editable Excel sheet.",
                             "Selecteer een cel op een bewerkbaar Excel-werkblad.",
@@ -3756,13 +3761,16 @@ class LiveSessionController(
                             "Kies een leeg gebied in Excel met ruimte voor de tabel en grafiek.",
                         )
                         else -> liveText(
-                            "I couldn’t finish the table. Check the sheet before continuing.",
-                            "Ik kon de tabel niet afmaken. Controleer het werkblad voordat je doorgaat.",
+                            "I couldn’t finish the Excel edit. Check the sheet before continuing.",
+                            "Ik kon de bewerking in Excel niet afmaken. Controleer het werkblad voordat je doorgaat.",
                         )
                     }
                     throw ExcelActionFailed(feedback, e)
                 }
-                trace(if (cmd.barTitle == null) "excel.table" else "excel.table-chart")
+                trace(when (cmd) {
+                    is LiveCommand.ExcelBarChart -> "excel.chart"
+                    is LiveCommand.ExcelTable -> if (cmd.barTitle == null) "excel.table" else "excel.table-chart"
+                })
             }
             is LiveCommand.TypeText -> {
                 updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
@@ -3909,7 +3917,7 @@ class LiveSessionController(
         is LiveCommand.Stroke,
         is LiveCommand.Scroll,
         is LiveCommand.TypeText,
-        is LiveCommand.ExcelTable,
+        is LiveCommand.ExcelEdit,
         -> true
         else -> false
     }

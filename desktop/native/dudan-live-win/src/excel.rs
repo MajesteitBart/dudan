@@ -253,16 +253,14 @@ impl<'a> Object<'a> {
     }
 }
 
-pub fn insert_table(
+fn with_sheet(
     action: &Action<'_>,
     foreground: u64,
-    headers: &[String],
-    rows: &[Vec<Value>],
-    bar_title: Option<&str>,
+    needs_chart: bool,
+    edit: impl FnOnce(Object<'_>, Object<'_>, Object<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     action.check_start()?;
     action.ticket.validate_foreground(foreground)?;
-    validate(headers, rows, bar_title)?;
     let grid = focused_grid(foreground).ok_or("excel_grid_required")?;
     let target = Target {
         action,
@@ -287,63 +285,163 @@ pub fn insert_table(
         || window.object("SelectedSheets", &mut [])?.number("Count")? != 1.0
         || !sheet.object("Parent", &mut [])?.is_false("ReadOnly")?
         || !sheet.is_false("ProtectContents")?
-        || (bar_title.is_some() && !sheet.is_false("ProtectDrawingObjects")?)
+        || (needs_chart && !sheet.is_false("ProtectDrawingObjects")?)
     {
         return Err("excel_editable_sheet_required".into());
     }
-    // Resize fails at the actual worksheet boundary, including older workbooks.
-    let height = rows.len() as i32 + 1;
-    let width = headers.len() as i32;
-    let area = cell.object("Resize", &mut [height.into(), width.into()])?;
-    let columns = area.object("EntireColumn", &mut [])?;
-    if !columns.is_false("Hidden")? || !area.object("EntireRow", &mut [])?.is_false("Hidden")? {
-        return Err("excel_visible_cells_required".into());
-    }
-    let functions = window
-        .object("Application", &mut [])?
-        .object("WorksheetFunction", &mut [])?;
-    let lists = sheet.object("ListObjects", &mut [])?;
-    let shapes = sheet.object("Shapes", &mut [])?;
-    // Reserve room beside the table before touching the sheet. Use the actual
-    // point dimensions so a narrow column cannot push the chart over data.
-    let chart = if let Some(title) = bar_title {
-        let slot = cell
-            .object("Offset", &mut [0.into(), width.into()])?
-            .object("Resize", &mut [(height + 5).max(18).into(), 10.into()])?;
-        check_space(&slot, &functions, &lists, &shapes)?;
-        let w = (slot.number("Width")? - 16.0).min(420.0);
-        let h = slot
-            .number("Height")?
-            .min((height as f64 * 16.0 + 80.0).max(240.0));
-        if w < 260.0 || h < 170.0 {
-            return Err("excel_chart_space_required".into());
+    edit(window, cell, sheet)
+}
+
+pub fn insert_table(
+    action: &Action<'_>,
+    foreground: u64,
+    headers: &[String],
+    rows: &[Vec<Value>],
+    bar_title: Option<&str>,
+) -> Result<(), String> {
+    validate(headers, rows, bar_title)?;
+    with_sheet(
+        action,
+        foreground,
+        bar_title.is_some(),
+        |window, cell, sheet| {
+            // Resize fails at the actual worksheet boundary, including older workbooks.
+            let height = rows.len() as i32 + 1;
+            let width = headers.len() as i32;
+            let area = cell.object("Resize", &mut [height.into(), width.into()])?;
+            let columns = area.object("EntireColumn", &mut [])?;
+            if !columns.is_false("Hidden")?
+                || !area.object("EntireRow", &mut [])?.is_false("Hidden")?
+            {
+                return Err("excel_visible_cells_required".into());
+            }
+            let functions = window
+                .object("Application", &mut [])?
+                .object("WorksheetFunction", &mut [])?;
+            let lists = sheet.object("ListObjects", &mut [])?;
+            let shapes = sheet.object("Shapes", &mut [])?;
+            let chart = bar_title
+                .map(|title| {
+                    let (w, h) = chart_space(&cell, height, &functions, &lists, &shapes)?;
+                    Ok::<_, String>((title, w, h))
+                })
+                .transpose()?;
+            let values = table_values(headers, rows)?;
+            check_space(&area, &functions, &lists, &shapes, true)?;
+            // Column widths affect the whole sheet. Leave widths alone for columns
+            // that already contain data outside the new table.
+            let empty_columns =
+                functions.invoke("CountA", DISPATCH_METHOD, &mut [columns.reference()])?;
+            let fit = f64::try_from(&empty_columns) == Ok(0.0);
+            // Empty cells can still have date, text or custom display formats.
+            area.put("NumberFormat", "General".into())?;
+            area.put("Value2", values)?;
+            // xlSrcRange, Source, omitted LinkSource, xlYes (use the first row as headers).
+            lists.dispatch(
+                "Add",
+                DISPATCH_METHOD,
+                &mut [1.into(), area.reference(), omitted(), 1.into()],
+            )?;
+            if fit {
+                columns.invoke("AutoFit", DISPATCH_METHOD, &mut [])?;
+            }
+            if let Some((title, w, h)) = chart {
+                bar_chart(&sheet, &area, title, w, h)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// A later utterance may ask for a chart. Resolve it from Excel's current
+/// selection, without recreating the table or trusting an old cell address.
+pub fn chart_selected_table(
+    action: &Action<'_>,
+    foreground: u64,
+    title: Option<&str>,
+) -> Result<(), String> {
+    const SELECT: &str = "excel_select_table";
+    with_sheet(action, foreground, true, |window, cell, sheet| {
+        let table = cell.object("ListObject", &mut []).map_err(|_| SELECT)?;
+        let area = table.object("Range", &mut [])?;
+        let columns = table.object("ListColumns", &mut [])?;
+        let height = area.object("Rows", &mut [])?.number("Count")? as i32;
+        if columns.number("Count")? != 2.0
+            || !(2..=101).contains(&height)
+            || !table.is_false("ShowTotals")?
+            || table.is_false("ShowHeaders")?
+            || !area.object("EntireColumn", &mut [])?.is_false("Hidden")?
+            || !area.object("EntireRow", &mut [])?.is_false("Hidden")?
+        {
+            return Err(SELECT.into());
         }
-        Some((title, w, h))
-    } else {
-        None
-    };
-    let values = table_values(headers, rows)?;
-    check_space(&area, &functions, &lists, &shapes)?;
-    // Column widths affect the whole sheet. Leave widths alone for columns
-    // that already contain data outside the new table.
-    let empty_columns = functions.invoke("CountA", DISPATCH_METHOD, &mut [columns.reference()])?;
-    let fit = f64::try_from(&empty_columns) == Ok(0.0);
-    // Empty cells can still have date, text or custom display formats.
-    area.put("NumberFormat", "General".into())?;
-    area.put("Value2", values)?;
-    // xlSrcRange, Source, omitted LinkSource, xlYes (use the first row as headers).
-    lists.dispatch(
-        "Add",
-        DISPATCH_METHOD,
-        &mut [1.into(), area.reference(), omitted(), 1.into()],
-    )?;
-    if fit {
-        columns.invoke("AutoFit", DISPATCH_METHOD, &mut [])?;
+        let functions = window
+            .object("Application", &mut [])?
+            .object("WorksheetFunction", &mut [])?;
+        let column = |i: i32| {
+            columns.dispatch(
+                "Item",
+                DISPATCH_PROPERTYGET | DISPATCH_METHOD,
+                &mut [i.into()],
+            )
+        };
+        let values = column(2)?;
+        let data = values.object("DataBodyRange", &mut [])?;
+        let categories = column(1)?.object("DataBodyRange", &mut [])?;
+        let count = |method, range: &Object| {
+            let v = functions.invoke(method, DISPATCH_METHOD, &mut [range.reference()])?;
+            f64::try_from(&v).map_err(|_| SELECT.to_string())
+        };
+        let rows = f64::from(height - 1);
+        if count("Count", &data)? != rows
+            || count("CountA", &categories)? != rows
+            || count("Count", &categories)? != 0.0
+        {
+            return Err(SELECT.into());
+        }
+        let name = match title {
+            Some(t) => t.to_owned(),
+            None => {
+                let v = values.get("Name")?;
+                if v.vt() != windows::Win32::System::Variant::VT_BSTR {
+                    return Err(SELECT.into());
+                }
+                // VT_BSTR selects this member and the VARIANT owns it until the copy completes.
+                unsafe { v.Anonymous.Anonymous.Anonymous.bstrVal.to_string() }
+            }
+        };
+        if !valid_text(&name, 120) {
+            return Err(SELECT.into());
+        }
+        let corner = area.object("Item", &mut [1.into(), 1.into()])?;
+        let lists = sheet.object("ListObjects", &mut [])?;
+        let shapes = sheet.object("Shapes", &mut [])?;
+        let (width, height) = chart_space(&corner, height, &functions, &lists, &shapes)?;
+        bar_chart(&sheet, &area, &name, width, height)
+    })
+}
+
+fn chart_space(
+    cell: &Object,
+    height: i32,
+    functions: &Object,
+    lists: &Object,
+    shapes: &Object,
+) -> Result<(f64, f64), String> {
+    // All supported bar charts have two columns. An adjacent floating chart
+    // will not expand the source table.
+    let slot = cell
+        .object("Offset", &mut [0.into(), 2.into()])?
+        .object("Resize", &mut [(height + 5).max(18).into(), 10.into()])?;
+    check_space(&slot, functions, lists, shapes, false)?;
+    let w = (slot.number("Width")? - 16.0).min(420.0);
+    let h = slot
+        .number("Height")?
+        .min((height as f64 * 16.0 + 80.0).max(240.0));
+    if w < 260.0 || h < 170.0 {
+        return Err("excel_chart_space_required".into());
     }
-    if let Some((title, w, h)) = chart {
-        bar_chart(&sheet, &area, title, w, h)?;
-    }
-    Ok(())
+    Ok((w, h))
 }
 
 fn check_space(
@@ -351,6 +449,7 @@ fn check_space(
     functions: &Object,
     lists: &Object,
     shapes: &Object,
+    writes_cells: bool,
 ) -> Result<(), String> {
     // CountA alone misses blank cells in an existing table and floating shapes.
     // Include touching table edges because Excel can auto-expand into a write.
@@ -373,7 +472,7 @@ fn check_space(
             };
             let x = bounds.number("Left")?;
             let y = bounds.number("Top")?;
-            let gap = if table { 0.1 } else { 0.0 };
+            let gap = if table && writes_cells { 0.1 } else { 0.0 };
             if x < right + gap
                 && y < bottom + gap
                 && x + bounds.number("Width")? > left - gap

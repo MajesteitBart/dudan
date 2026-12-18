@@ -174,12 +174,16 @@ sealed interface LiveCommand {
         val y: Int? = null,
     ) : LiveCommand
 
+    sealed interface ExcelEdit : LiveCommand
+
+    data class ExcelBarChart(val title: String? = null) : ExcelEdit
+
     @Serializable
     data class ExcelTable(
         val headers: List<String>,
         val rows: List<List<JsonPrimitive>>,
         @SerialName("bar_title") val barTitle: String? = null,
-    ) : LiveCommand
+    ) : ExcelEdit
 
     data class TypeText(val text: String) : LiveCommand
     data class Remember(val notes: String) : LiveCommand
