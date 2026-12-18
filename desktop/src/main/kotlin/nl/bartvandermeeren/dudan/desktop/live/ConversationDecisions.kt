@@ -1,15 +1,11 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 
 /** A choice can select a span of the user's own words. It cannot supply an agent prompt. */
 enum class ConversationIntent(val description: String) {
@@ -126,8 +122,7 @@ private fun JsonArrayBuilder.addChoice(name: String, instructions: String, optio
 
 /** Unlike hotkey routing, a missing or malformed decision has no local execution fallback. */
 internal class ConversationDecisions(http: OkHttpClient) {
-    private val client = http.newBuilder().retryOnConnectionFailure(false).followRedirects(false)
-        .callTimeout(5, TimeUnit.SECONDS).build()
+    private val decisions = JevDecisions(http)
 
     suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
@@ -187,17 +182,9 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 addChoice("route", "Who is addressed and what should happen? Prefer a specific FollowUp when uniquely identifiable. Never send quoted or dictated words to Clark.", choices)
             })
         }
-        val base = prefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }.trimEnd('/')
-        val req = Request.Builder().url("$base/decisions")
-            .header("Authorization", "Bearer ${prefs.openAiApiKey.trim()}")
-            .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
         try {
             ensureActive()
-            client.decisionResponse("decision.conversation", req, payload) { raw ->
-                val root = Json.parseToJsonElement(raw).jsonObject
-                val answer = root.getValue("answers").jsonArray.single().jsonObject
-                require(answer.requiredText("name") == "route" && answer.requiredText("type") == "choice")
+            decisions.route(prefs, payload, choices) { answer, provider ->
                 val value = answer.requiredText("choice")
                 require(value in choices)
                 val confidence = answer["probability"]?.jsonPrimitive?.doubleOrNull
@@ -227,7 +214,7 @@ internal class ConversationDecisions(http: OkHttpClient) {
                             isConsequentialUtterance(input.utterance))
                     ) ActionRisk.Irreversible else ActionRisk.Safe,
                     latencyMs = (System.nanoTime() - started) / 1_000_000L,
-                    provider = "openai-decisions",
+                    provider = provider,
                     intent = intent,
                     assignmentId = assignment,
                     clarkPart = clarkPart,
