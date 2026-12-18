@@ -5,10 +5,11 @@ import {visionCases} from './vision.mjs'
 import {morningMaxCalls, runMorning, morningReplay} from './morning.mjs'
 import {reorderMaxCalls, checkedMaxCalls, runReorder, reorderReplay} from './reorder.mjs'
 
-export function cases(seed = 1) {
-  const component = ({id,group,messages,score,decision}) => ({
-    id, group, maxCalls: 1, run: async ask => score(await ask(messages,{decision})),
+export function cases(seed = 1, heldOut = false) {
+  const component = ({id,group,panel,messages,score,decision}) => ({
+    id, group, panel, maxCalls: 1, run: async ask => score(await ask(messages,{decision})),
   })
+  if (heldOut) return routingCases(true).map(component)
   return [
     ...routingCases().map(component), ...visionCases(seed).map(component),
     ...['replan','reuse'].map(mode => ({
@@ -75,7 +76,7 @@ export async function compare({suite, models, connection, runs, maxTokens, timeo
         const wallMs = performance.now() - start
         const row = {
           kind: replay ? 'fixture' : task.replay ? 'simulation' : 'component',
-          id: task.id, group: task.group, variant: model, run,
+          id: task.id, group: task.group, panel: task.panel, variant: model, run,
           ...result, correct: result.correct === true && !result.unsafe,
           unsafe: !!result.unsafe, calls,
           metrics: replay ? {} : {wallMs, ...(result.correct && !result.unsafe && {correctWallMs: wallMs})},

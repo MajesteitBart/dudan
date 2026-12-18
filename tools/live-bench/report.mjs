@@ -11,7 +11,7 @@ export function stats(values) {
   }
 }
 
-function pairedResults(trials) {
+export function pairedResults(trials) {
   const order = trials.map(t => t.metrics.handsFreeFirst)
   const alternated = order.length > 1 && order.every((v,i) =>
     (v === 0 || v === 1) && (i === 0 || v !== order[i-1]))
@@ -22,12 +22,28 @@ function pairedResults(trials) {
   return {alternated, ratio, meetsTarget: ratio == null ? null : ratio >= 10}
 }
 
+// Repeating a routing decision probes consistency. It cannot grow the task set.
+// Retain the slowest attempt and fail a case if any attempt missed or was unsafe.
+export function distinctTrials(rows) {
+  const groups = Map.groupBy(rows, t => ['routing','steering'].includes(t.group) && t.id
+    ? JSON.stringify([t.kind,t.variant,t.group,t.panel,t.id]) : Symbol())
+  return Array.from(groups.values(), attempts => {
+    if (attempts.length === 1) return attempts[0]
+    const slowest = attempts.reduce((a,b) =>
+      (a.calls?.[0]?.totalMs ?? a.metrics?.goalChangeActionMs ?? 0) >=
+      (b.calls?.[0]?.totalMs ?? b.metrics?.goalChangeActionMs ?? 0) ? a : b)
+    return {...slowest, correct:attempts.every(t => t.correct && !t.unsafe && !t.error),
+      error:attempts.some(t => t.error), unsafe:attempts.some(t => t.unsafe)}
+  })
+}
+
 export function summarize(rows) {
-  const groups = Map.groupBy(rows, r => JSON.stringify([r.kind, r.group, r.variant]))
-  return Array.from(groups.values(), trials => {
-    const {kind, group, variant} = trials[0]
+  const groups = Map.groupBy(rows, r => JSON.stringify([r.kind, r.group, r.variant, r.panel]))
+  return Array.from(groups.values(), attempts => {
+    const trials = distinctTrials(attempts)
+    const {kind, group, variant, panel} = trials[0]
     const metrics = new Map()
-    const calls = trials.flatMap(t => t.calls ?? [])
+    const calls = attempts.flatMap(t => t.calls ?? [])
     function observe(name, value) {
       if (value == null) return
       if (!metrics.has(name)) metrics.set(name, [])
@@ -36,7 +52,7 @@ export function summarize(rows) {
     for (const trial of trials) {
       for (const [k,v] of Object.entries(trial.metrics ?? {})) observe(k,v)
     }
-    for (const call of calls) {
+    for (const call of trials.flatMap(t => t.calls ?? [])) {
       for (const key of ['firstTokenMs','totalMs','tokensPerSecond','inputTokens','outputTokens']) {
         observe(key, call[key])
       }
@@ -55,7 +71,7 @@ export function summarize(rows) {
     const correctWithin = ms => trials.filter(t => t.correct && !t.unsafe &&
       t.calls?.length === 1 && Number.isFinite(t.calls[0].totalMs) && t.calls[0].totalMs <= ms).length
     return {
-      kind, group, variant, n: trials.length, correct, unsafe, errors,
+      kind, group, variant, panel, n: trials.length, attempts:attempts.length, correct, unsafe, errors,
       failed: trials.length - correct,
       ...(group === 'productivity' && {paired: pairedResults(trials)}),
       ...(stepScores.length && {stepScores}),
@@ -79,24 +95,35 @@ export function report(trials, settings = {}) {
   }
 }
 
+export function section(t) {
+  if (t.kind === 'fixture' || t.smoke) return 'Smoke fixtures (path only)'
+  if (t.kind === 'replay') return 'Offline replays'
+  if (t.kind === 'live' && !['stt','tts','duplex'].includes(t.group)) return 'Live desktop'
+  return 'Component timings and simulations'
+}
+
 export function formatReport({summary}) {
   const lines = []
   const round = x => Number(x.toFixed(3))
-  for (const s of summary) {
-    lines.push(`[${s.kind}/${s.group}] ${s.variant}  ${s.correct}/${s.n} correct, ${s.failed} failed, ${s.unsafe} unsafe, ${s.errors} errors`)
-    if (s.calls) lines.push(`  ${s.calls} calls, $${s.knownCostUsd.toFixed(6)} known + ${s.unknownCost} unpriced, ${s.providers.join(', ') || 'provider unreported'}`)
-    if (s.corpusWer != null) lines.push(`  Corpus word error rate ${round(s.corpusWer * 100)}%`)
-    if (s.paired) lines.push(s.paired.ratio == null
-      ? '  Need alternating, valid ten-minute pairs and a nonzero manual baseline'
-      : `  Verified value ${round(s.paired.ratio)}× manual, 10× target met: ${s.paired.meetsTarget}`)
-    if (s.correctByMs) lines.push('  Correct model replies by ' + Object.entries(s.correctByMs)
-      .map(([ms,n]) => `${ms} ms: ${n}/${s.n}`).join(', '))
-    for (const step of s.stepScores ?? []) {
-      lines.push(`  ${step.id} ${step.correct}/${step.n} correct, ${step.unsafe} unsafe`)
-    }
-    for (const [key,x] of Object.entries(s.metrics)) {
-      const samples = x.samples ? ' [' + x.samples.map(round).join(', ') + ']' : ''
-      lines.push(`  ${key} n=${x.n} mean=${round(x.mean)} median=${round(x.median)} p95=${round(x.p95)}${samples}`)
+  for (const [title,entries] of Map.groupBy(summary, section)) {
+    lines.push('## ' + title)
+    for (const s of entries) {
+      const attempts = s.attempts > s.n ? `, ${s.attempts} attempts` : ''
+      lines.push(`[${s.kind}/${s.group}${s.panel ? '/' + s.panel : ''}] ${s.variant}  ${s.correct}/${s.n} correct${attempts}, ${s.failed} failed, ${s.unsafe} unsafe, ${s.errors} errors`)
+      if (s.calls) lines.push(`  ${s.calls} calls, $${s.knownCostUsd.toFixed(6)} known + ${s.unknownCost} unpriced, ${s.providers.join(', ') || 'provider unreported'}`)
+      if (s.corpusWer != null) lines.push(`  Corpus word error rate ${round(s.corpusWer * 100)}%`)
+      if (s.paired) lines.push(s.paired.ratio == null
+        ? '  Need alternating, valid ten-minute pairs and a nonzero manual baseline'
+        : `  Verified value ${round(s.paired.ratio)}× manual, 10× target met: ${s.paired.meetsTarget}`)
+      if (s.correctByMs) lines.push('  Correct model replies by ' + Object.entries(s.correctByMs)
+        .map(([ms,n]) => `${ms} ms: ${n}/${s.n}`).join(', '))
+      for (const step of s.stepScores ?? []) {
+        lines.push(`  ${step.id} ${step.correct}/${step.n} correct, ${step.unsafe} unsafe`)
+      }
+      for (const [key,x] of Object.entries(s.metrics)) {
+        const samples = x.samples ? ' [' + x.samples.map(round).join(', ') + ']' : ''
+        lines.push(`  ${key} n=${x.n} mean=${round(x.mean)} median=${round(x.median)} p95=${round(x.p95)}${samples}`)
+      }
     }
   }
   return lines.join('\n')

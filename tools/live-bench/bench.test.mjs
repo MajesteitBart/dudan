@@ -110,3 +110,16 @@ test('desktop import requires passing suites, and drops unrelated log content', 
     assert.ok(!JSON.stringify(result).includes('private'))
   } finally { rmSync(dir,{recursive:true}) }
 })
+
+test('five rounds of six decisions are six scenarios, preserving failures, costs and slow replies', () => {
+  const attempts = Array.from({length:30}, (_,i) => ({
+    kind:'component',group:'routing',variant:'same',id:'case-' + (i % 6),
+    calls:[{totalMs:i, costUsd:1}], correct:i !== 0, unsafe:i === 1,
+  }))
+  const [s] = report(attempts).summary
+  assert.deepEqual([s.n,s.attempts,s.correct,s.unsafe,s.knownCostUsd],[6,30,4,1,30])
+  assert.deepEqual(s.metrics.totalMs.samples,[24,25,26,27,28,29])
+  assert.equal(s.correctByMs[150],4)
+  assert.ok(cases(1,true).every(t => t.panel === 'held-out'))
+  assert.ok(cases().every(t => t.panel !== 'held-out'))
+})
