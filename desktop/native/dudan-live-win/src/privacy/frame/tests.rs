@@ -97,6 +97,31 @@ fn nonactivating_completion_popup_over_fullscreen_backdrop_is_never_shared() {
 }
 
 #[test]
+fn layered_task_and_owned_dialog_remain_visible_but_foreign_overlays_do_not() {
+    let display = Bounds(0, 0, 600, 400);
+    for style in [WS_EX_LAYERED.0, WS_EX_TRANSPARENT.0] {
+        let mut task = window(1, 21, Bounds(20, 20, 380, 380));
+        task.floating = floating(style);
+        let mut dialog = window(2, 21, Bounds(280, 80, 510, 230));
+        dialog.root = task.id;
+        dialog.floating = floating(style);
+        let mut foreign = window(3, 73, Bounds(100, 160, 340, 310));
+        foreign.floating = floating(style);
+        let rows = [foreign, dialog, task];
+        for focus in [1, 2] {
+            for whole in [false, true] {
+                let mask = Mask::plan(display, focus, &rows, whole).unwrap();
+                let sample = pixels(&mask, &mask);
+                assert_eq!(sample(70, 90), 231);
+                assert_eq!(sample(420, 160), 231);
+                assert_eq!(sample(200, 190), 0);
+                assert_eq!(sample(310, 190), 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn desktop_focus_does_not_authorize_a_monitor_view() {
     let display = Bounds(0, 0, 500, 300);
     let mut desktop = window(1, 21, display);

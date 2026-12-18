@@ -131,7 +131,14 @@ pub fn notification(hwnd: HWND) -> bool {
 }
 
 fn floating(style: u32) -> bool {
-    style & (WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) != 0
+    // Layering can also be the task's own window or a dialog fading in.
+    style
+        & (WS_EX_TOPMOST.0
+            | WS_EX_NOACTIVATE.0
+            | WS_EX_TOOLWINDOW.0
+            | WS_EX_LAYERED.0
+            | WS_EX_TRANSPARENT.0)
+        != 0
 }
 
 fn windows(whole: bool) -> Result<Vec<Window>, String> {
@@ -188,7 +195,6 @@ fn windows(whole: bool) -> Result<Vec<Window>, String> {
         let private = !known
             || class.as_deref().is_none_or(notification_surface)
             || !shareable(hwnd)
-            || style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0
             || (state.whole && {
                 let process = crate::input::process_name_for_hwnd(hwnd);
                 process.is_empty() || is_protected_process(&process)
