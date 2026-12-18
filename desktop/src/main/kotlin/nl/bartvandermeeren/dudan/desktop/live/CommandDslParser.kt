@@ -140,7 +140,6 @@ object CommandDslParser {
                 if (text.isEmpty()) null else LiveCommand.TypeText(text)
             }
             "press", "key", "hotkey" -> {
-                if (rest.isEmpty()) return null
                 val (key, label) = splitFirstTokenAndLabel(rest)
                 // Preserve an invalid proposal for structured feedback. Never silently execute
                 // just its first word (e.g. "press page down" or "press enter enter").

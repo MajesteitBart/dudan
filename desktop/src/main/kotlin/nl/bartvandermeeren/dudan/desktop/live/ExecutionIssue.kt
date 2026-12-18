@@ -38,7 +38,8 @@ internal data class ExecutionIssue(
                 text == "validation_timeout" -> rejected("timeout", action)
                 error is UnknownLiveKey || text in setOf("unknown key", "unknown_key", "invalid_chord") ->
                     rejected("unknown_key", action)
-                text in setOf("missing_target", "target_missing", "window_not_found", "launch_failed") ->
+                text.startsWith("no window matching ") || text.startsWith("no window with hwnd ") ||
+                    text in setOf("missing_target", "target_missing", "window_not_found", "launch_failed") ->
                     rejected(if (text == "launch_failed") text else "missing_target", action)
                 text.contains("foreground_changed") || text.startsWith("stale frame") ||
                     text.startsWith("stale planning frame") || text.startsWith("stale turn lease") ||

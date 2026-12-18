@@ -338,7 +338,7 @@ internal class FakeLiveHelper(
         val q = query.lowercase()
         return pool.firstOrNull {
             it.title.lowercase().contains(q) || it.process.lowercase().contains(q)
-        } ?: error("no window matching \"$query\"")
+        }?.copy(focused = true) ?: error("no window matching \"$query\"")
     }
 
     override suspend fun focusWindowByHwnd(hwnd: Long, gen: Long?): HelperWindow {

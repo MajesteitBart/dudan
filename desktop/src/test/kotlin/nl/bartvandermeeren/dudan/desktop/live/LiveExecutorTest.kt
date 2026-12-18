@@ -450,6 +450,36 @@ class LiveExecutorTest {
         assertTrue("Dudan Live" in state.statusText)
     }
 
+    @Test fun localShortcutFailureFallsThroughToPlannerWithNoBlindRetry() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val helper = object : LiveHelper by base {
+            override suspend fun press(chord: String, gen: Long?) {
+                base.press(chord, gen)
+                throw java.net.SocketTimeoutException()
+            }
+        }
+        val state = exercise("Press enter", helper, false, listOf(1, 0, 0, 0)) { _, text ->
+            assertTrue(text, "\"reason\":\"timeout\"" in text && "\"outcome\":\"unknown\"" in text)
+            "ask \"Did Enter work?\""
+        }
+        assertEquals("Did Enter work?", state.statusText)
+        assertEquals(1, base.actions.count { it == "press:enter" })
+    }
+
+    @Test fun failedFocusCannotAuthorizeTypingInTheOldWindow() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val helper = object : LiveHelper by base {
+            override suspend fun focusWindow(query: String, gen: Long?) =
+                HelperWindow(28, query, "fixture", 0, 0, 320, 160, focused = false)
+        }
+        val state = exercise("Write hello in the reading journal", helper, false, listOf(2, 0, 0, 0)) { _, text ->
+            if ("\"reason\":\"stale_target\"" in text) "ask \"Can you open the journal?\""
+            else "focus \"Journal\"\ntype \"Hello\""
+        }
+        assertEquals("Can you open the journal?", state.statusText)
+        assertFalse(base.actions.any { it.startsWith("type:") })
+    }
+
     @Test fun localFocusProofNeedsTheActualEditAndUsesAFreshObservation() {
         val base = FakeLiveHelper().apply { strictGenerations = true }
         val field = HelperUiElement(7, "Folio", "edit", centerX = -206, centerY = 18)

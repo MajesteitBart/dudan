@@ -28,7 +28,7 @@ class LiveKeysTest {
     }
 
     @Test fun invalidChordsNeverFallBackToAValidPrefix() {
-        for (key in listOf("enter twice", "ctrl+", "ctrl++r", "x+y", "ctrl+ctrl+a", "f25", "sqrt")) {
+        for (key in listOf("", "enter twice", "ctrl+", "ctrl++r", "x+y", "ctrl+ctrl+a", "f25", "sqrt")) {
             val proposal = CommandDslParser.parseLine("press $key") as LiveCommand.Press
             assertNull(key, LiveKeys.normalize(proposal.chord))
         }

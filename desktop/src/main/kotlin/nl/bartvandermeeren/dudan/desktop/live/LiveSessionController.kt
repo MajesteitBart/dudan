@@ -1735,6 +1735,7 @@ class LiveSessionController(
         // A slow launch can leave the old window in front. Inspect a fresh view before
         // interpreting a continuation like "type hello" or "click Downloads".
         val waitingForWindow = precomputedDecision?.pendingLaunch != null
+        var initialIssue: ExecutionIssue? = null
         if (!waitingForWindow && !step.bypassLocalAndDecision && riskIsSafe) {
             if ((conversation.active || memory.visitedLocations().isNotEmpty()) &&
                 tryMemoryBackNavigation(effectiveGoal, utterance, sttMs, turnStarted, execGen)
@@ -1743,8 +1744,22 @@ class LiveSessionController(
             }
             val matchedAction = resolveSafeTier1Action(effectiveGoal, handsFree)
             if (matchedAction != null) {
-                executeLocalActionTurn(matchedAction, utterance, sttMs, turnStarted, prefs, execGen)
-                return
+                try {
+                    executeLocalActionTurn(matchedAction, utterance, sttMs, turnStarted, prefs, execGen)
+                    return
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    checkExecutionCurrent(execGen)
+                    if (e is CancellationException && e !is TimeoutCancellationException) throw e
+                    val problem = ExecutionIssue.from(e, taskTitle)
+                    if (e is HelperCaptureBlockedException || isHelperAbortError(e) && !isForegroundOrLeaseRevoked(e) ||
+                        !prefs.hasPlannerCredentials || handsFree && conversation.state.value.localOnly
+                    ) {
+                        reportInputFailure(execGen, problem.message)
+                        return
+                    }
+                    initialIssue = problem
+                }
             }
         }
 
@@ -1770,7 +1785,7 @@ class LiveSessionController(
             CoroutineScope(currentCoroutineContext()).prepareExecution(
                 helper, controls, effectiveGoal,
                 needWindows = step.forcedStartMonitor == null && knownMonitors.size >= 2,
-                needControls = !waitingForWindow && riskIsSafe,
+                needControls = !waitingForWindow && riskIsSafe && initialIssue == null,
             )
         } else null
         val cursor = step.prefetchedCursor ?: runCatching { helper.cursorInfo() }.getOrElse { HelperCursorInfo() }
@@ -1781,6 +1796,7 @@ class LiveSessionController(
 
         val decision = when {
             precomputedDecision != null -> precomputedDecision
+            initialIssue != null -> DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe)
             step.bypassLocalAndDecision ->
                 DecisionOutput(forMe = true, route = LiveRoute.ScreenAction, risk = ActionRisk.Safe, provider = "monitor_correction")
             else -> decisionGate.evaluate(
@@ -1859,7 +1875,7 @@ class LiveSessionController(
         lastActiveGoal = effectiveGoal
 
         // ==================== TIER 2.5: Fast UIA + Luna Target Selector (~180-250 ms) ====================
-        val targetName = if (waitingForWindow) null else directControlName(effectiveGoal)
+        val targetName = if (waitingForWindow || initialIssue != null) null else directControlName(effectiveGoal)
         val prefetchedUia = if (targetName != null && decision.risk != ActionRisk.Irreversible &&
             !isConsequentialUtterance(effectiveGoal) &&
             (targetMonitor == null || targetMonitor == cursor.activeWindowMonitor)
@@ -1871,7 +1887,6 @@ class LiveSessionController(
         }
         checkExecutionCurrent(execGen)
 
-        var initialIssue: ExecutionIssue? = null
         if (targetName != null && prefetchedUia != null && prefetchedUia.elements.isNotEmpty()) {
             try {
                 if (tryFastUiaTargetClick(
@@ -1889,7 +1904,10 @@ class LiveSessionController(
                 currentCoroutineContext().ensureActive()
                 checkExecutionCurrent(execGen)
                 if (e is CancellationException && e !is TimeoutCancellationException) throw e
-                if (e is HelperCaptureBlockedException || isHelperAbortError(e) && !isForegroundOrLeaseRevoked(e)) throw e
+                if (e is HelperCaptureBlockedException || isHelperAbortError(e) && !isForegroundOrLeaseRevoked(e)) {
+                    reportInputFailure(execGen, ExecutionIssue.from(e, taskTitle).message)
+                    return
+                }
                 initialIssue = ExecutionIssue.from(e, "click $targetName")
                 controls.clear()
             }
@@ -1926,6 +1944,7 @@ class LiveSessionController(
     private suspend fun resolveSafeTier1Action(goal: String, handsFree: Boolean): LocalActionResult? {
         val action = grammar.matchAction(goal) ?: return null
         if (action is LocalActionResult.Commands) {
+            if (action.commands.count(::isNativeInput) > 1) return null
             // Avoid hijacking "Type <text> into the draft" / "Typ <text> in het zoekveld" as literal typing.
             if (action.commands.size == 1 && action.commands.first() is LiveCommand.TypeText &&
                 !isDirectDictation(goal)
@@ -3438,6 +3457,7 @@ class LiveSessionController(
             throw e
         }
         if (focused != null) {
+            if (!focused.focused) return replanAfterTargetChange(run, rawLine)
             run.consecutiveFocusErrors = 0
             run.focusedWindow = focused
             run.actedOnFrame = true
