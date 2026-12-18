@@ -432,9 +432,9 @@ class LiveConversationTest {
             conversation.speech("Scroll down.", false, "recover1", revision = 2, earlyActionableClause = "Scroll down")
             yield()
             assertEquals(1, attempts)
-            conversation.speech(raw = "Open GitHub and check PRs", final = true, id = "recover1")
+            conversation.speech(raw = "Scroll down and check PRs", final = true, id = "recover1")
             yield()
-            assertEquals(listOf("Open GitHub and check PRs"), desktopGoals)
+            assertEquals(listOf("Scroll down and check PRs"), desktopGoals)
         } finally {
             conversation.stop()
             scope2.cancel()
@@ -1207,9 +1207,9 @@ class LiveConversationTest {
                 timing = SpeechTiming(speechStartMs = startedBefore))
             yield()
             assertEquals(1, attempts)
-            conversation.speech("Open GitHub and check PRs.", final = true, id = "late")
+            conversation.speech("Scroll down and check PRs.", final = true, id = "late")
             yield()
-            assertEquals(listOf("Open GitHub and check PRs."), desktopGoals)
+            assertEquals(listOf("Scroll down and check PRs."), desktopGoals)
         } finally {
             conversation.stop()
             scope.cancel()

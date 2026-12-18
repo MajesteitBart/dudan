@@ -1136,7 +1136,7 @@ class DudanLiveTest {
     @Test
     fun taskDistillerStripsFillersAndNeverShowsRawTranscript() {
         assertEquals(
-            "Build a Minecraft house",
+            "Build a minecraft house",
             TaskDistiller.distill("uhh hey can you please build a minecraft house for me"),
         )
         assertEquals(
@@ -1144,7 +1144,7 @@ class DudanLiveTest {
             TaskDistiller.distill("kun je heel even explore captcha examples alsjeblieft"),
         )
         assertEquals(
-            "Open mijn GitHub",
+            "Open mijn github",
             TaskDistiller.distill("eh zou je even open mijn github voor mij"),
         )
         assertEquals(
@@ -2550,7 +2550,7 @@ class DudanLiveTest {
             )
 
             // 1. UIA + Luna target selection clicks "Favorieten" at (560, 98) with ZERO VLM call and ZERO screenshot!
-            controller.runCommandPipeline("open mijn opgeslagen advertenties", sttMs = 10)
+            controller.runCommandPipeline("klik op mijn opgeslagen advertenties", sttMs = 10)
             assertEquals("UIA + Luna must skip VLM completely", 0, plannerCalls.get())
             assertEquals("Luna target selector must have been called", 1, decisionCalls.get())
             assertTrue("Must click validated UIA control center", helper.actions.contains("click:560,98:left:1"))

@@ -32,7 +32,6 @@ data class ConversationState(
 }
 
 private val continuation = Regex("""(?i)^[,.;:\s]*(?:(?:and|en)\s+(?:then|dan|also|ook)\s+|(?:and|en|daarna|then)\s+)""")
-private val redirectPrefix = Regex("""(?i)^(?:actually|instead|no(?:[,.:!\s]+wait)?|nee(?:[,.:!\s]+(?:toch|wacht(?: even)?))?|toch|laat maar)[,.:!\s]+""")
 private val holdTask = Regex("""(?i)^(?:(?:hey )?dudan[,.:!\s]+)?(?:(?:no[,.:!\s]+)?(?:hold on|wait)|never mind|nevermind|(?:nee[,.:!\s]+)?wacht(?: even)?|laat maar)[.!]?$""")
 private val approvalResponse = Regex("""(?i)(?:(?:yes|ja)[,\s]+)?(?:approve|bevestig)[,\s]+(.+?)[.!]?""")
 private val spokenSeparators = Regex("""[,\s]+""")
@@ -81,7 +80,7 @@ private val SAFE_EARLY_PRESS_CHORDS = setOf(
     "ctrl+home", "ctrl+end",
 )
 
-internal enum class LocalActionOutcome { Ready, WaitingForWindow, Failed }
+internal enum class LocalActionOutcome { Ready, Failed }
 
 /** Serialized on the desktop UI scope. The socket callback only posts events.
  * Decisions may overlap desktop work and one another. Only accepted steering supersedes work. */
@@ -164,7 +163,6 @@ internal class LiveConversation(
         var revision = 0
         var latest = ""
         var focusUncertain = false
-        var waitingForWindow = false
         var executedPrefix: String? = null
         var executedAction: LocalActionResult? = null
         var focusing: Job? = null
@@ -680,7 +678,6 @@ internal class LiveConversation(
             }
             val remaining = stripExecutedPrefix(effectiveFinalText, turn)
             if (remaining.isBlank()) return@launchRoute skipped("already_executed")
-            if (remaining == effectiveFinalText) turn.waitingForWindow = false
             // Temporary session rules: stitch split rule leads, register new rules, or expand matching voice triggers.
             val now = nowMs()
             val pendingLead = pendingRuleLead
@@ -774,16 +771,14 @@ internal class LiveConversation(
             addressed.containsMatchIn(text) || isLikelyAside(text) || isConsequentialUtterance(text) ||
             ruleEngine.activeContextRules().isNotEmpty()
         ) return null
-        val command = text.replaceFirst(redirectPrefix, "")
-        val redirect = command != text
-        if (!redirect && (acting() || approvals.pending.value != null)) return null
-        if (!state.value.localOnly && directControlName(command) != null) return command
-        val action = grammar.matchAction(command) ?: return null
+        if (acting() || approvals.pending.value != null) return null
+        if (!state.value.localOnly && directControlName(text) != null) return text
+        val action = grammar.matchAction(text) ?: return null
         if ((afterEarlyStep || state.value.localOnly) && action is LocalActionResult.Commands &&
-            action.commands.singleOrNull() is LiveCommand.TypeText && LocalCommandGrammar.isDirectDictation(command)
-        ) return command
+            action.commands.singleOrNull() is LiveCommand.TypeText && LocalCommandGrammar.isDirectDictation(text)
+        ) return text
         if (!isSafeEarlyLocalAction(action)) return null
-        return command
+        return text
     }
 
     private fun afterPrefix(tail: String) = tail.replaceFirst(continuation, "").trim(' ', '.', ',', ';', ':', '!', '?')
@@ -791,9 +786,6 @@ internal class LiveConversation(
     private fun stripExecutedPrefix(text: String, turn: Utterance): String {
         turn.executedPrefix?.let { executed ->
             if (turn.executedAction != null && grammar.matchAction(text) == turn.executedAction) return ""
-            if (redirectPrefix.containsMatchIn(executed) && redirectPrefix.containsMatchIn(text) &&
-                LocalCommandGrammar.normalize(executed) == LocalCommandGrammar.normalize(text)
-            ) return ""
             // Realtime can revise the punctuation at the clause boundary in its final text.
             val prefix = executed.trimEnd(' ', '.', ',', '!', '?', ';', ':')
             if (text.startsWith(prefix, ignoreCase = true) && text.getOrNull(prefix.length)?.isLetterOrDigit() != true) {
@@ -829,7 +821,9 @@ internal class LiveConversation(
         }
         accepted = turn.number
         memory.add("user", "\n$spoken")
-        if (match.localCommands != null && !match.requiresApproval && executeLocal != null) {
+        if (match.localCommands != null && !match.requiresApproval && executeLocal != null &&
+            match.localCommands.none { it is LiveCommand.LaunchApp }
+        ) {
             executeLocal(LocalActionResult.Commands(match.localCommands), match.expandedInstruction)
             memory.operator("Ran rule \"${match.rule.trigger}\": ${match.expandedInstruction}")
             return
@@ -957,11 +951,7 @@ internal class LiveConversation(
                     LiveTrace.current()?.event("route.early", "kind" to "local", "clause" to earlyClause)
                     val outcome = executeLocal(safeEarlyAction, earlyClause)
                     LiveTrace.current()?.event("route.early_result", "outcome" to outcome.name)
-                    when (outcome) {
-                        LocalActionOutcome.Failed -> return@launchRoute
-                        LocalActionOutcome.WaitingForWindow -> turn.waitingForWindow = true
-                        LocalActionOutcome.Ready -> Unit
-                    }
+                    if (outcome == LocalActionOutcome.Failed) return@launchRoute
                     ensureActive()
                     turn.executedPrefix = earlyClause
                     memory.operator("Started early step: $earlyClause. Do not repeat.")
@@ -1182,12 +1172,11 @@ internal class LiveConversation(
             isConsequentialUtterance(text) -> ActionRisk.Irreversible
             else -> decision.risk
         }
-        val pendingLaunch = turn.executedPrefix.takeIf { turn.waitingForWindow }
         LiveTrace.current()?.event(
             "route.desktop", "intent" to decision.intent?.name, "correction" to correction,
             "instruction" to goal.instruction, "prefix" to turn.executedPrefix, "risk" to currentRisk.name,
         )
-        execute(goal.instruction, decision.copy(risk = currentRisk, pendingLaunch = pendingLaunch))
+        execute(goal.instruction, decision.copy(risk = currentRisk))
     }
 
     fun reply(text: String, kind: ConversationState.ReplyKind = ConversationState.ReplyKind.Message) {

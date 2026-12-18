@@ -19,11 +19,13 @@ class LocalCommandGrammarTest {
         assertEquals(listOf(LiveCommand.TypeText("Hello!")), grammar.match("Type Hello!"))
         assertEquals(listOf(LiveCommand.TypeText("Ja graag.")), grammar.match("Typ Ja graag."))
     }
+
     @Test fun destinationsAndAmbiguousActionsRequirePlanning() {
         for (text in listOf(
             "Kun je Kladblok openen?", "Zou jij Kladblok even willen openen?", "Open even Microsoft Word.",
             "Would you please launch Microsoft Teams?", "Will you open Excel for me?", "Open Windows Settings",
             "Wil je GitHub even openen?", "Open https://example.org", "Kun je een nieuw tabblad openen?",
+            "No, click Delete", "Klik niet op verwijderen", "Type hello but wait", "Typ alleen maar hallo",
             "Go back", "Scroll down and click Submit", "Press ctrl tab then enter", "Type hello and wait",
             "Type hello. Actually, open Calculator.", "Klik op details en open het rapport",
         )) {

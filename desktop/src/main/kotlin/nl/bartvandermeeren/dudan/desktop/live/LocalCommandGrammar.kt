@@ -12,7 +12,7 @@ class LocalCommandGrammar {
     fun match(raw: String): List<LiveCommand>? {
         if (BilingualClauseAnalyzer.isHardStop(raw)) return listOf(LiveCommand.Stop)
         val command = stripLeadingFillers(raw)
-        if (isDirectDictation(command)) return listOf(LiveCommand.TypeText(command.substringAfter(' ').trim()))
+        if (isDirectDictation(raw)) return listOf(LiveCommand.TypeText(command.substringAfter(' ').trim()))
         val text = command.lowercase().trimEnd('.', '!', '?')
         return when (text) {
             "pause listening", "stop listening", "pauzeer luisteren", "stop met luisteren" ->
@@ -52,7 +52,8 @@ class LocalCommandGrammar {
         internal fun compound(text: String): Boolean =
             text.trimEnd('.', '!', '?').any { it in ",;.!?\n\r" } ||
                 normalize(text).split(' ').any { it in setOf("and", "then", "en", "dan", "daarna",
-                    "vervolgens", "meanwhile", "ondertussen", "instead", "toch", "or", "of") }
+                    "vervolgens", "meanwhile", "ondertussen", "instead", "toch", "or", "of",
+                    "not", "niet", "but", "maar", "also", "ook") }
 
         internal fun stripLeadingFillers(text: String): String {
             var rest = text.trim()

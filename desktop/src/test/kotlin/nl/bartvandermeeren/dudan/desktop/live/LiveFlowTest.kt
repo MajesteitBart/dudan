@@ -162,10 +162,13 @@ class LiveFlowTest {
             "Go to Wikipedia and find the Dom Tower",
             "On English Wikipedia, open the Dom Tower article.",
             "Ga naar Wikipedia en zoek de eerste drie generaties van de Volkswagen Golf variant.",
+            "Ga naar Wikipedia en zoek de eerste drie generaties van de Golf Variant. Geef per model de bouwjaren, een motor en een foto.",
             "Go to YouTube and find three videos about a glass floor.",
+            "Go to YouTube and find three videos about a glass floor. Include an installation and a test.",
             "Ga naar YouTube en zoek drie video's over infinity mirrors in de vloer.",
             "In Excel, create a table of sales by store with Berlin 25, Paris 41 and London 33. Add a bar chart called Sales by store.",
             "Maak in Excel een tabel van bezoekers per dag met maandag 36, dinsdag 18 en woensdag 42. Voeg een staafdiagram toe.",
+            "Make an Excel table with 11 apples and 7 pears and a bar chart.",
             "Switch to Excel and make a table with apples 3 and pears 9.",
             "Add a bar chart",
             "Voeg een staafdiagram toe",
@@ -239,6 +242,51 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun plannerNamesWindowsForSideBySidePlacementAcrossMonitors() {
+        val helper = FakeLiveHelper(allWindows = listOf(
+            HelperWindow(20, "Zen Browser", "zen.exe", monitorIndex = 0, focused = true),
+            HelperWindow(55, "Notepad", "notepad.exe", monitorIndex = 1),
+        ))
+        journey(helper) { live, script, speech ->
+            script.responses.addAll(listOf("tile left \"Zen Browser\"", "done \"Left\""))
+            speech.finish("Zet de browser links")
+            until { live.conversation.state.value.reply == "Left" }
+            script.responses.addAll(listOf("tile right \"Notepad\"", "done \"Right\""))
+            speech.finish("Zet Kladblok rechts")
+            until { live.conversation.state.value.reply == "Right" }
+            assertEquals(listOf("arrange:left:20:0", "arrange:right:55:0"),
+                helper.actions.filter { it.startsWith("arrange:") })
+            assertEquals(4, script.plans.size)
+        }
+    }
+
+    @Test fun ambiguousWindowNameCannotMoveTheForegroundWindow() {
+        val helper = FakeLiveHelper(allWindows = listOf(
+            HelperWindow(20, "Plan - Editor", "editor.exe", focused = true),
+            HelperWindow(55, "Report - Editor", "editor.exe"),
+        ))
+        journey(helper) { live, script, speech ->
+            script.responses.add("tile left \"Editor\"")
+            speech.finish("Move the editor to the left")
+            until { script.plans.isNotEmpty() && !helper.isHelperActing }
+            assertFalse(helper.actions.any { it.startsWith("arrange:") })
+            assertNotEquals(ConversationState.ReplyKind.Completed, live.conversation.state.value.replyKind)
+        }
+    }
+
+    @Test fun launchingFromASpokenRuleStillNeedsAPlan() {
+        val helper = FakeLiveHelper()
+        journey(helper) { live, script, speech ->
+            speech.finish("Whenever I say studio, launch FreeCAD")
+            until { live.conversation.state.value.activeRules.isNotEmpty() }
+            script.responses.add("ask \"Which drawing?\"")
+            speech.finish("studio")
+            until { live.conversation.state.value.pendingQuestion == "Which drawing?" }
+            assertTrue(script.plans.single().contains("launch FreeCAD"))
+            assertFalse(helper.actions.any { it.startsWith("launch:") })
+        }
+    }
+
     @Test fun failedLaunchCannotTypeIntoTheOldWindowOrShowSuccess() {
         val base = FakeLiveHelper()
         val helper = object : LiveHelper by base {
@@ -257,7 +305,6 @@ class LiveFlowTest {
             assertEquals(1, script.plans.size)
             assertEquals(1, base.actions.count { it.startsWith("launch:") })
             assertFalse(base.actions.any { it.startsWith("type:") })
-
         }
     }
 

@@ -2175,24 +2175,8 @@ class LiveSessionController(
         return w.process.contains(trimmedHint, ignoreCase = true) || w.title.contains(trimmedHint, ignoreCase = true)
     }
 
-    private fun bestHintIndex(w: HelperWindow, hints: List<String>): Int {
-        val idx = hints.indexOfFirst { windowMatchesHint(w, it) }
-        return if (idx >= 0) idx else Int.MAX_VALUE
-    }
-
-    private fun findBestMatchingWindow(windows: List<HelperWindow>, hints: List<String>): HelperWindow? {
-        if (hints.isEmpty() || windows.isEmpty()) return null
-        return windows.withIndex()
-            .filter { (_, w) -> w.hwnd != 0L && hints.any { windowMatchesHint(w, it) } }
-            .minWithOrNull(
-                compareBy<IndexedValue<HelperWindow>>(
-                    { it.value.minimized },
-                    { !it.value.focused },
-                    { bestHintIndex(it.value, hints) },
-                    { it.index },
-                ),
-            )?.value
-    }
+    private fun matchingWindow(windows: List<HelperWindow>, target: String): HelperWindow? =
+        windows.singleOrNull { it.hwnd != 0L && windowMatchesHint(it, target) }
 
     private suspend fun executeLocalActionTurn(
         action: LocalActionResult,
@@ -2301,7 +2285,7 @@ class LiveSessionController(
                     val mappedLayout = mapArrangeLayout(cmd.layout)
                     val prevCapturedMonitor = lastCapturedMonitor
                     val targetWindow = if (cmd.target.isNotBlank()) {
-                        findBestMatchingWindow(helper.listWindows(), listOf(cmd.target))
+                        matchingWindow(helper.listWindows(), cmd.target)
                     } else {
                         null
                     }
@@ -2858,7 +2842,7 @@ class LiveSessionController(
                     run.discardRemainingInTurn = true
                 }
             }
-            is LiveCommand.FocusWindow -> handleFocusWindowCommand(run, cmd, event.rawLine, frame, prefs)
+            is LiveCommand.FocusWindow -> handleFocusWindowCommand(run, cmd, event.rawLine, frame)
             is LiveCommand.AskAgent -> {
                 run.escalatedToAgent = true
                 run.finished = true
@@ -2897,7 +2881,6 @@ class LiveSessionController(
         cmd: LiveCommand.FocusWindow,
         rawLine: String,
         frame: HelperFrame,
-        prefs: LivePrefs,
     ) {
         checkExecutionCurrent(run.execGen)
         safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = frame.monitorIndex)
@@ -3418,9 +3401,8 @@ class LiveSessionController(
             is LiveCommand.ArrangeWindow -> {
                 val mappedLayout = mapArrangeLayout(cmd.layout)
                 val targetWindow = if (cmd.target.isNotBlank()) {
-                    val hints = listOf(cmd.target)
                     val pool = frame?.windows ?: runCatching { helper.listWindows() }.getOrDefault(emptyList())
-                    checkNotNull(findBestMatchingWindow(pool, hints)) { "Window not found" }
+                    checkNotNull(matchingWindow(pool, cmd.target)) { "Window not found or ambiguous" }
                 } else {
                     null
                 }
