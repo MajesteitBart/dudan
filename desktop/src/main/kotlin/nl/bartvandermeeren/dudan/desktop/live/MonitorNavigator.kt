@@ -333,20 +333,9 @@ object MonitorNavigator {
         val procStem = win.process.substringBeforeLast('.').lowercase().trim()
         val normTitle = normalize(win.title)
         var score = 0
-        var displayName = win.process.substringBeforeLast('.').ifBlank { win.title.take(30) }
+        val displayName = win.process.substringBeforeLast('.').ifBlank { win.title.take(30) }
 
-        // Check known app alias table first for crisp, false-positive-free matching.
-        for (alias in APP_ALIASES) {
-            val winMatchesApp = alias.processMarkers.any { procStem.contains(it) || normTitle.contains(it) }
-            if (!winMatchesApp) continue
-            if (alias.utteranceKeywords.any { containsWholePhrase(normUtterance, it) }) {
-                score = maxOf(score, 12)
-                displayName = alias.label
-            }
-        }
-
-        // Generic process stem matching (e.g. "spotify", "figma", "notepad", "linear").
-        if (score == 0 && procStem.length >= 4 && procStem !in GENERIC_PROCESS_WORDS) {
+        if (procStem.length >= 3 && procStem !in GENERIC_PROCESS_WORDS) {
             val procTokens = procStem.split(Regex("""[^a-z0-9]+""")).filter { it.length >= 4 && it !in GENERIC_PROCESS_WORDS }
             if (containsWholePhrase(normUtterance, procStem)) {
                 score = 10
@@ -505,35 +494,6 @@ object MonitorNavigator {
         if (haystack.isEmpty() || phrase.isEmpty()) return false
         return Regex("""(?:^|\s)${Regex.escape(phrase)}(?:$|\s)""").containsMatchIn(haystack)
     }
-
-    private data class AppAlias(
-        val label: String,
-        val processMarkers: List<String>,
-        val utteranceKeywords: List<String>,
-    )
-
-    private val APP_ALIASES = listOf(
-        AppAlias("T3 Code", listOf("t3 code", "t3code"), listOf("t3 code", "t3code", "t3")),
-        AppAlias("Obsidian", listOf("obsidian"), listOf("obsidian")),
-        AppAlias("Zen", listOf("zen"), listOf("zen", "zen browser")),
-        AppAlias("Outlook", listOf("olk", "outlook"), listOf("outlook", "mail")),
-        AppAlias("Chrome", listOf("chrome"), listOf("chrome", "google chrome")),
-        AppAlias("Edge", listOf("msedge", "microsoft edge"), listOf("edge", "microsoft edge")),
-        AppAlias("Firefox", listOf("firefox"), listOf("firefox")),
-        AppAlias("VS Code", listOf("visual studio code"), listOf("vs code", "vscode", "visual studio code")),
-        AppAlias("Word", listOf("winword", "microsoft word"), listOf("word", "microsoft word")),
-        AppAlias("Excel", listOf("excel"), listOf("excel")),
-        AppAlias("PowerPoint", listOf("powerpnt", "powerpoint"), listOf("powerpoint")),
-        AppAlias("Slack", listOf("slack"), listOf("slack")),
-        AppAlias("Mattermost", listOf("mattermost"), listOf("mattermost")),
-        AppAlias("Teams", listOf("ms-teams", "teams"), listOf("teams", "microsoft teams")),
-        AppAlias("WhatsApp", listOf("whatsapp"), listOf("whatsapp")),
-        AppAlias("Telegram", listOf("telegram"), listOf("telegram")),
-        AppAlias("Spotify", listOf("spotify"), listOf("spotify")),
-        AppAlias("Terminal", listOf("windowsterminal", "powershell", "cmd"), listOf("terminal", "powershell")),
-        AppAlias("Notepad", listOf("notepad"), listOf("notepad", "kladblok")),
-        AppAlias("Dudan", listOf("dudan"), listOf("dudan app")),
-    )
 
     private val NUMBERED_MONITOR_REGEX = Regex("""\b(monitor|scherm|beeldscherm|screen|display)\s*(?:nummer|number|nr|no)?\s*(\d+)\b""")
     private val MONITOR_NOUN_REGEX = Regex("""\b(monitor|monitoren|monitors|scherm|schermen|beeldscherm|beeldschermen|hoofdscherm|screen|screens|display|displays)\b""")

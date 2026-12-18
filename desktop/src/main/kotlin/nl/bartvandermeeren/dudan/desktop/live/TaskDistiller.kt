@@ -35,19 +35,6 @@ object TaskDistiller {
         "ai" to "AI",
         "llm" to "LLM",
         "vpn" to "VPN",
-        "github" to "GitHub",
-        "youtube" to "YouTube",
-        "chatgpt" to "ChatGPT",
-        "openai" to "OpenAI",
-        "minecraft" to "Minecraft",
-        "dudan" to "Dudan",
-        "notepad" to "Notepad",
-        "kladblok" to "Kladblok",
-        "outlook" to "Outlook",
-        "slack" to "Slack",
-        "chrome" to "Chrome",
-        "obsidian" to "Obsidian",
-        "powerpoint" to "PowerPoint",
     )
 
     fun distill(rawUtterance: String, maxWords: Int = 6, maxChars: Int = 38): String {

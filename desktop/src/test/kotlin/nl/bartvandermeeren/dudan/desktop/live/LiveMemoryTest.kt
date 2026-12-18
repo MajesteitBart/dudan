@@ -584,7 +584,7 @@ class LiveMemoryTest {
         assertFalse(requiresLiveApproval(LiveCommand.Click(320, 180, label = ""), ActionRisk.Safe, "Zen Browser"))
         assertFalse(requiresLiveApproval(LiveCommand.Click(320, 180, label = "Search box"), ActionRisk.Safe, "Zen Browser"))
         assertFalse(requiresLiveApproval(LiveCommand.ClickElement(4, label = "Open issue"), ActionRisk.Safe, "GitHub"))
-        assertFalse(requiresLiveApproval(LiveCommand.Press("ctrl+enter"), ActionRisk.Safe, "Excalidraw"))
+        assertTrue(requiresLiveApproval(LiveCommand.Press("ctrl+enter"), ActionRisk.Safe, "Unknown editor"))
 
         // Genuinely sensitive / irreversible actions ALWAYS require explicit approval.
         assertTrue(requiresLiveApproval(LiveCommand.Click(320, 180, label = "Send email"), ActionRisk.Safe, "Outlook"))
