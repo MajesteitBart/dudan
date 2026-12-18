@@ -55,9 +55,14 @@ internal class LiveResearch(
         if (explicit == null && (goal == null && sourceLead == null || !recent() || !continuation(text))) return false
         if (excluded.containsMatchIn(text)) return false
         val stable = stableClause.trim()
-        if (explicit != null && activeDraft == null && allowNavigation && visit != null &&
-            visitRequest.containsMatchIn(clean(stable)) && searchLead.containsMatchIn(clean(text))
-        ) openSite(explicit)
+        if (explicit != null && activeDraft == null && allowNavigation && visit != null) {
+            // "Go to Wikipedia" is a complete action, even when the last word has no trailing
+            // space yet. "Open YouTube ..." could still refer to settings or another control.
+            val phrase = clean(text)
+            if (directVisit.matches(phrase) ||
+                (visitRequest.containsMatchIn(clean(stable)) && searchLead.containsMatchIn(phrase))
+            ) openSite(explicit)
+        }
         val end = sentenceEnd.findAll(stable).lastOrNull()?.range?.last ?: return true
         val words = stable.take(end + 1)
         if (activeDraft?.words == words || words.length < 8) return true
@@ -77,6 +82,7 @@ internal class LiveResearch(
         sourceLead = source
         lastSpeech = now()
         val home = if (source == ResearchSource.YouTube) "https://www.youtube.com/" else "https://www.wikipedia.org/"
+        trace("research.destination")
         opening = scope.async { open(home, null) }
     }
 
@@ -135,7 +141,7 @@ internal class LiveResearch(
                 return cue(first)
             }
         }
-        if (explicit != null && navigation.matches(clean(text))) {
+        if (explicit != null && navigation.matches(clean(LocalCommandGrammar.stripTrailingPoliteFillers(text)))) {
             if (allowNavigation && visit != null) {
                 openSite(explicit)
                 return true
@@ -331,7 +337,10 @@ internal class LiveResearch(
         )
         val named = Regex("""\b(?:you\s?tube|wiki\s?pedia)\b""")
         val prefix = """(?:(?:could you|can you|would you|please|wil je|kun je|kan je|zou je|ga even|even)\s+)?"""
-        val navigation = Regex("""$prefix(?:go to|open|ga naar|visit|bezoek)\s+(?:you\s?tube|wiki\s?pedia)""")
+        val site = """(?:you\s?tube(?:\.com)?|wiki\s?pedia(?:\.org)?)"""
+        val go = """(?:go to|ga(?: even)? naar|visit|bezoek)"""
+        val navigation = Regex("""$prefix(?:$go|open)\s+$site""")
+        val directVisit = Regex("""$prefix$go\s+$site(?:[,.! ]+(?:and|en|then|daarna))?""")
         val visitRequest = Regex("""^${navigation.pattern}\b""")
         val searchLead = Regex("""^${navigation.pattern}[,.!? ]+(?:(?:and|en|then|daarna)\s+)?(?:find|search|look up|show|get|zoek|haal|vind|toon|geef|laat)\b""")
         val request = Regex("""^$prefix(?:go to|open|visit|find|search|look|list|show|get|give|i want|on|ga|bezoek|zoek|toon|vind|geef|laat|haal|ik wil|op|wikipedia|you\s?tube)\b""")

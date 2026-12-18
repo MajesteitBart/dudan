@@ -376,6 +376,7 @@ interface LiveHelper {
     suspend fun ringClear(): Boolean = false
     suspend fun cursorInfo(): HelperCursorInfo
     suspend fun listWindows(): List<HelperWindow>
+    suspend fun focusedUiElement(hwnd: Long): HelperUiElement? = null
     suspend fun listUiElements(
         hwnd: Long? = null,
         maxElements: Int = 60,
@@ -1076,15 +1077,30 @@ class NativeHelperClient(
         return json.decodeFromJsonElement(arr)
     }
 
+    override suspend fun focusedUiElement(hwnd: Long): HelperUiElement? {
+        if ("uia_focus" !in capabilities || hwnd <= 0L) return null
+        val focused = readUiElements(hwnd, 1, 120L, focusedOnly = true)
+        if (focused.hwnd != hwnd || focused.timedOut) return null
+        return focused.elements.singleOrNull()?.takeIf { it.hwnd == hwnd && it.focused }
+    }
+
     override suspend fun listUiElements(
         hwnd: Long?,
         maxElements: Int,
         timeoutMs: Long,
+    ) = readUiElements(hwnd, maxElements, timeoutMs, focusedOnly = false)
+
+    private suspend fun readUiElements(
+        hwnd: Long?,
+        maxElements: Int,
+        timeoutMs: Long,
+        focusedOnly: Boolean,
     ): UiElementListResult {
         if (!isRunning) return UiElementListResult()
         val data = call(
             buildJsonObject {
                 put("cmd", "list_ui_elements")
+                if (focusedOnly) put("focused_only", true)
                 if (hwnd != null && hwnd > 0L) put("hwnd", hwnd)
                 put("max_elements", maxElements.coerceIn(1, 200))
                 put("timeout_ms", timeoutMs.coerceIn(20L, 250L))

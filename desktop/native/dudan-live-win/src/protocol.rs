@@ -129,6 +129,8 @@ pub enum Command {
         #[serde(default)]
         hwnd: Option<i64>,
         #[serde(default)]
+        focused_only: bool,
+        #[serde(default)]
         max_elements: Option<usize>,
         #[serde(default)]
         timeout_ms: Option<u64>,
@@ -364,6 +366,22 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_read_is_opt_in() {
+        for expected in [false, true] {
+            let mut request = serde_json::json!({ "cmd": "list_ui_elements", "hwnd": 123 });
+            if expected {
+                request["focused_only"] = true.into();
+            }
+            let Command::ListUiElements { focused_only, .. } =
+                serde_json::from_value(request).unwrap()
+            else {
+                panic!("unexpected command");
+            };
+            assert_eq!(focused_only, expected);
+        }
+    }
 
     #[test]
     fn window_info_serializes_title_and_process_without_pid() {

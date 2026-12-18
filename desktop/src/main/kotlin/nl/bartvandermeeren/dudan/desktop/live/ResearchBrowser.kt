@@ -17,6 +17,7 @@ private val address = Regex(
  */
 internal suspend fun LiveHelper.visitPublicSource(
     url: String, target: HelperCursorInfo, gen: Long, reuseTab: Boolean = false,
+    trace: (String) -> Unit = {},
 ): Boolean {
     val page = url.toHttpUrlOrNull() ?: return false
     val isSource = when (page.host) {
@@ -31,15 +32,22 @@ internal suspend fun LiveHelper.visitPublicSource(
     if (process !in browsers) return !reuseTab && launchApp(page.toString(), gen).launched
     press("ctrl+l", gen)
     // Ctrl+T can dismiss Zen's existing floating address box. Ctrl+L works from either state.
+    fun isAddress(field: HelperUiElement) = field.focused && field.controlType in setOf("edit", "combobox") &&
+        (address.containsMatchIn(field.name) || (process == "zen" && field.controlType == "combobox" &&
+            field.name.trimEnd('…', '.', ' ').lowercase() in setOf("zoeken", "search")))
+
+    // Read the one focused control first. Providers can lag behind Ctrl+L or expose focus
+    // only through their tree, so keep the full lookup for that case and for older helpers.
+    delay(24)
+    val direct = focusedUiElement(target.foregroundHwnd)
+    val ready = direct != null && direct.hwnd == target.foregroundHwnd && isAddress(direct)
     repeat(4) { attempt ->
-        delay(if (attempt == 0) 45 else 90)
-        val ui = listUiElements(target.foregroundHwnd, maxElements = 80, timeoutMs = 145)
-        val focused = ui.hwnd == target.foregroundHwnd && ui.elements.any {
-            it.focused && it.controlType in setOf("edit", "combobox") &&
-                (address.containsMatchIn(it.name) || (process == "zen" && it.controlType == "combobox" &&
-                    it.name.trimEnd('…', '.', ' ').lowercase() in setOf("zoeken", "search")))
+        if (attempt > 0) delay(90)
+        val focused = ready || listUiElements(target.foregroundHwnd, maxElements = 80, timeoutMs = 145).let { ui ->
+            ui.hwnd == target.foregroundHwnd && ui.elements.any(::isAddress)
         }
         if (focused) {
+            trace(if (ready) "research.address-focus" else "research.address-scan")
             currentCoroutineContext().ensureActive()
             typeBrowserAddress(page.toString(), gen)
             currentCoroutineContext().ensureActive()

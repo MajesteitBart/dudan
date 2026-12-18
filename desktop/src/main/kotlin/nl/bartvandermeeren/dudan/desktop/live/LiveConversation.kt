@@ -516,7 +516,8 @@ internal class LiveConversation(
                 research?.cue(text) == true
             ) return
             if (!isLikelySensitive && !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) &&
-                turn.approval == null && !acting() && ruleEngine.allRules().isEmpty() &&
+                turn.approval == null && !acting() && state.value.pendingQuestion.isBlank() &&
+                ruleEngine.allRules().isEmpty() &&
                 research?.preview(turn.number, text, stable, allowNavigation = state.value.sharing) == true
             ) return
             probe(turn, stable.trim(), clause, earlyActionableClause, isLikelySensitive)

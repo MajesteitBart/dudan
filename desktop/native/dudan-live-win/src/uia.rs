@@ -80,6 +80,7 @@ enum UiaJob {
     List {
         hwnd: usize,
         max_elements: usize,
+        focused_only: bool,
         budget: Duration,
         reply: mpsc::Sender<Result<UiElementsResult, String>>,
     },
@@ -153,6 +154,7 @@ impl UiaService {
         hwnd_opt: Option<i64>,
         max_elements: Option<usize>,
         timeout_ms: Option<u64>,
+        focused_only: bool,
     ) -> Result<UiElementsResult, String> {
         let started = Instant::now();
         let (hwnd, title, process, win_rect) = resolve_and_guard_target_hwnd(hwnd_opt)?;
@@ -168,6 +170,7 @@ impl UiaService {
         self.send_or_respawn(UiaJob::List {
             hwnd: hwnd.0 as usize,
             max_elements: limit,
+            focused_only,
             budget,
             reply: reply_tx,
         })?;
@@ -343,6 +346,7 @@ fn spawn_uia_worker() -> Option<mpsc::Sender<UiaJob>> {
                     UiaJob::List {
                         hwnd,
                         max_elements,
+                        focused_only,
                         budget,
                         reply,
                     } => {
@@ -352,6 +356,7 @@ fn spawn_uia_worker() -> Option<mpsc::Sender<UiaJob>> {
                                 HWND(hwnd as *mut std::ffi::c_void),
                                 max_elements,
                                 budget,
+                                focused_only,
                             ),
                             None => Err("ui automation unavailable".into()),
                         };
@@ -565,11 +570,45 @@ unsafe fn extract_cached_element(
     ))
 }
 
+// Focus is global. Trace it to a native root before exposing even the element name.
+// A missing parent, another app taking focus or a slow provider yields no match.
+unsafe fn focused_in_window(
+    auto: &IUIAutomation,
+    hwnd: HWND,
+    request: &IUIAutomationCacheRequest,
+    deadline: Instant,
+) -> Option<UiElementDto> {
+    if GetForegroundWindow() != hwnd {
+        return None;
+    }
+    let focus = auto.GetFocusedElementBuildCache(request).ok()?;
+    let walker = auto.ControlViewWalker().ok()?;
+    let mut node = focus.clone();
+    for _ in 0..MAX_TREE_DEPTH {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let native = node.CachedNativeWindowHandle().ok()?;
+        if !native.0.is_null() {
+            if GetAncestor(native, GA_ROOT) != hwnd || GetForegroundWindow() != hwnd {
+                return None;
+            }
+            let (mut elem, _) =
+                extract_cached_element(&focus, hwnd.0 as usize as i64, virtual_desktop_bounds())?;
+            elem.id = 1;
+            return elem.focused.then_some(elem);
+        }
+        node = walker.GetParentElementBuildCache(&node, request).ok()?;
+    }
+    None
+}
+
 unsafe fn collect_window_elements(
     auto: &IUIAutomation,
     hwnd: HWND,
     max_elements: usize,
     budget: Duration,
+    focused_only: bool,
 ) -> Result<UiElementsResult, String> {
     let started = Instant::now();
     let deadline = started + budget;
@@ -629,6 +668,24 @@ unsafe fn collect_window_elements(
             });
         }
     };
+    if focused_only {
+        let elements: Vec<_> = focused_in_window(auto, hwnd, &elem_req, deadline)
+            .into_iter()
+            .collect();
+        let ms = started.elapsed().as_millis() as u64;
+        return Ok(UiElementsResult {
+            hwnd: hwnd_val,
+            active_window: title,
+            active_process: process,
+            window_rect: win_rect,
+            total: elements.len(),
+            elements,
+            truncated: false,
+            timed_out: Instant::now() >= deadline,
+            uia_ms: ms,
+            capture_ms: ms,
+        });
+    }
     let Ok(control_cond) = auto.ControlViewCondition() else {
         let ms = started.elapsed().as_millis() as u64;
         return Ok(UiElementsResult {
@@ -800,7 +857,13 @@ unsafe fn run_find_element(
     budget: Duration,
 ) -> Result<FindUiElementResult, String> {
     let started = Instant::now();
-    let scan = collect_window_elements(auto, hwnd, max_elements.max(80).min(MAX_ELEMENTS_CAP), budget)?;
+    let scan = collect_window_elements(
+        auto,
+        hwnd,
+        max_elements.max(80).min(MAX_ELEMENTS_CAP),
+        budget,
+        false,
+    )?;
     let matches = rank_ui_matches(scan.elements, query, control_type, max_elements);
     let matched = matches.first().cloned();
     let ms = started.elapsed().as_millis() as u64;
@@ -991,7 +1054,7 @@ unsafe fn run_validate_element(
 
     // Name/control_type validation via fast tree scan.
     let q = name.unwrap_or("").trim();
-    let scan = collect_window_elements(auto, hwnd, 80, budget)?;
+    let scan = collect_window_elements(auto, hwnd, 80, budget, false)?;
     let found = if !q.is_empty() {
         rank_ui_matches(scan.elements, q, control_type, 1)
             .into_iter()

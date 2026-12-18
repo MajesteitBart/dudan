@@ -445,7 +445,7 @@ class LiveSessionController(
                 runWithTurnLease(gen, maxSteps = 4) {
                     checkExecutionCurrent(exec)
                     currentCoroutineContext().ensureActive()
-                    helper.visitPublicSource(url, window, gen, reuseTab = reuse != null)
+                    helper.visitPublicSource(url, window, gen, reuseTab = reuse != null, trace = ::trace)
                 }
             } finally {
                 if (isExecutionCurrent(exec)) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {

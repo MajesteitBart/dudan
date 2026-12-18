@@ -365,8 +365,9 @@ fn main() {
                             hwnd,
                             max_elements,
                             timeout_ms,
+                            focused_only,
                         } => uia
-                            .list_elements(hwnd, max_elements, timeout_ms)
+                            .list_elements(hwnd, max_elements, timeout_ms, focused_only)
                             .map(|r| json!(r)),
                         Command::FindUiElement {
                             hwnd,
@@ -418,6 +419,7 @@ fn main() {
             "ring_clear",
             "authorize_turn",
             "uia",
+            "uia_focus",
             "arrange_window",
             "launch_app",
             "stroke",
