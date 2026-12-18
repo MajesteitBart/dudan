@@ -5,6 +5,8 @@ import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import nl.bartvandermeeren.dudan.desktop.liveText
 
 /** Inherited by the planner producer, buffered commands and helper writes. Native action generations
@@ -29,8 +31,15 @@ internal data class GoalAnchor(
 ) {
     data class Selection(val role: String, val name: String)
 
-    fun matches(window: HelperWindow) = hwnd != 0L && hwnd == window.hwnd &&
-        process.equals(window.process, true) && title == window.title
+    fun matchesWindow(window: HelperWindow) = hwnd != 0L && hwnd == window.hwnd &&
+        process.isNotBlank() && process.equals(window.process, true)
+
+    fun navigationTarget() = buildJsonObject {
+        put("window", hwnd)
+        put("process", process.take(100))
+        put("title", title.take(300))
+        selection?.let { put("role", it.role); put("selected", it.name) }
+    }.toString()
 
     companion object {
         fun selectionOf(item: HelperUiElement?) = item?.takeIf {
@@ -92,7 +101,7 @@ internal class GoalStack {
             current = old.copy(correction = text.take(300), pending = null)
             return
         }
-        if (returning != null) history.remove(returning)
+        if (returning != null) history.removeAll { it.id == returning.id }
         suspendCurrent()
         current = returning?.copy(pending = null) ?: Goal(++sequence, text.take(300))
     }
@@ -120,10 +129,11 @@ internal class GoalStack {
     }
 }
 
-internal enum class ReturnResult { Restored, ChangedPlace, Missing }
+internal enum class ReturnResult { Restored, Navigate, ChangedPlace, Missing }
 
 internal fun LiveConversation.reportReturn(anchor: GoalAnchor, result: ReturnResult) {
     when (result) {
+        ReturnResult.Navigate -> Unit // The planner must find and verify the place inside this window.
         ReturnResult.Restored -> {
             goals.confirm(anchor.title)
             reply(liveText("Back to ${anchor.title.take(48)}", "Terug naar ${anchor.title.take(48)}"),
@@ -163,12 +173,13 @@ private suspend fun LiveHelper.restoreObservedWindow(
         context.ensureActive()
         context[GoalExecution]?.checkCurrent()
     }
-    val target = listWindows().singleOrNull(anchor::matches) ?: return ReturnResult.Missing
+    val target = listWindows().singleOrNull(anchor::matchesWindow) ?: return ReturnResult.Missing
     checkCurrent()
-    if (!target.focused && !anchor.matches(focus(target.hwnd))) return ReturnResult.Missing
+    if (!target.focused && !anchor.matchesWindow(focus(target.hwnd))) return ReturnResult.Missing
     checkCurrent()
     val active = listWindows().singleOrNull { it.focused } ?: return ReturnResult.Missing
-    if (!anchor.matches(active)) return ReturnResult.Missing
+    if (!anchor.matchesWindow(active)) return ReturnResult.Missing
+    if (active.title != anchor.title) return ReturnResult.Navigate
     val expected = anchor.selection ?: return ReturnResult.Restored
     val actual = focusedUiElement(anchor.hwnd)?.takeIf { it.hwnd == 0L || it.hwnd == anchor.hwnd }
     checkCurrent()

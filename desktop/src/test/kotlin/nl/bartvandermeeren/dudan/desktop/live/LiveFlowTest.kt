@@ -46,15 +46,21 @@ class LiveFlowTest {
             }
         }
 
-    @Test fun twoRefinementsThenReturnToTheObservedIssueWithoutReplayingTheTask() {
+    @Test fun twoRefinementsThenReturnToTheObservedIssueWithoutReplayingTheTask() = returnToIssue(false)
+
+    @Test fun changedTabInTheSameWindowPassesTheOldTitleAndRowToThePlanner() = returnToIssue(true)
+
+    private fun returnToIssue(sameWindow: Boolean) {
         val issue = HelperWindow(17, "Issue 105", "reader.exe")
-        val canvas = HelperWindow(23, "Untitled drawing", "canvas.exe")
+        val canvas = if (sameWindow) issue.copy(title = "Untitled drawing")
+            else HelperWindow(23, "Untitled drawing", "canvas.exe")
         val row = HelperUiElement(1, "Build 21", "row", focused = true, hwnd = issue.hwnd)
         val base = FakeLiveHelper(allWindows = listOf(issue, canvas), capabilities = setOf("uia", "uia_focus"))
         var foreground = issue
         var checks = 0
         val helper = object : LiveHelper by base {
-            override suspend fun listWindows() = listOf(issue, canvas).map { it.copy(focused = it == foreground) }
+            override suspend fun listWindows() = if (sameWindow) listOf(foreground.copy(focused = true))
+                else listOf(issue, canvas).map { it.copy(focused = it == foreground) }
             override suspend fun focusedUiElement(hwnd: Long): HelperUiElement? {
                 if (hwnd != foreground.hwnd || foreground != issue) return null
                 checks++
@@ -102,7 +108,16 @@ class LiveFlowTest {
             step("Move it left.", "How far?")
             assertEquals("Move it left.", session.goals.current!!.correction)
             val before = checks
+            if (sameWindow) script.responses.add("ask \"Which tab?\"")
             speech.finish("Go back to the issue we were looking at.")
+            if (sameWindow) {
+                until { session.state.value.pendingQuestion == "Which tab?" }
+                assertEquals(5, script.plans.size)
+                val prompt = script.plans.last()
+                assertTrue(prompt.contains("Issue 105") && prompt.contains("Build 21") && prompt.contains("reader.exe"))
+                assertTrue(base.actions.none { it.startsWith("focus") })
+                return@journey
+            }
             until { session.goals.current?.confirmed?.lastOrNull() == issue.title }
             assertEquals(issue, foreground)
             assertTrue(checks > before)
@@ -280,7 +295,7 @@ class LiveFlowTest {
                 println("Offline component $words to fake helper release, ms = $elapsed")
                 val aside = words == "No, that's fine"
                 assertEquals(if (aside) 1 else 0, requests)
-                if (aside) assertTrue(live.conversation.state.value.reply.contains("correction", true))
+                if (aside) assertTrue(live.conversation.state.value.reply.contains("correcti", true))
                 assertFalse(base.actions.any { it.startsWith("click:") || it == "press:enter" })
             }
         }

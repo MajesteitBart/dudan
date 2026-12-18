@@ -52,10 +52,11 @@ class GoalStackTest {
         label = "Build 22"
         assertEquals(ReturnResult.ChangedPlace, restore())
         window = window.copy(focused = false, title = "Other page")
+        assertEquals(ReturnResult.Navigate, restore())
+        assertTrue(window.focused)
+        window = window.copy(focused = false, title = "Issue 105", process = "other.exe")
         assertEquals(ReturnResult.Missing, restore())
-        window = window.copy(title = "Issue 105", process = "other.exe")
-        assertEquals(ReturnResult.Missing, restore())
-        assertEquals(1, focusCalls)
+        assertEquals(2, focusCalls)
     }
 
     @Test fun staleGenerationCannotDispatchAfterSuspendedLookup() = runTest {

@@ -139,7 +139,7 @@ class SteeringTest {
             runCurrent()
             assertFalse(fixture.active!!.isActive)
             assertEquals(1, fixture.releases)
-            assertTrue(live.state.value.reply.contains("correction", true))
+            assertTrue(live.state.value.reply.contains("correcti", true))
             assertTrue(fixture.dispatched.isEmpty())
             live.stop()
         }
@@ -196,6 +196,35 @@ class SteeringTest {
         runCurrent()
         assertEquals(listOf("$words That blue one."), fixture.dispatched)
         live.stop()
+    }
+
+    @Test fun finalAsideRestartsOnlyTheInterruptedGoalWithItsExistingProgress() = runTest {
+        for (intent in listOf(ConversationIntent.Correct, ConversationIntent.Replace)) {
+            val fixture = Fixture()
+            val live = fixture.start(this)
+            val words = "Find the missing row"
+            fixture.decide = { ConversationIntent.Start }
+            live.speech(words, true, "first")
+            runCurrent()
+            val task = fixture.memory.task
+            task.recordInput("Scrolled to row 19")
+            val previous = fixture.memory.recent()
+            fixture.active = backgroundScope.launch { awaitCancellation() }
+            fixture.decide = { intent }
+            live.stableClauses.offer("aside", 2, 1, "No,", "No,", false)
+            runCurrent()
+            assertFalse(fixture.active!!.isActive)
+            fixture.decide = { if (intent == ConversationIntent.Correct) ConversationIntent.Ignore else ConversationIntent.SideTalk }
+            live.speech("No, that's fine", true, "aside")
+            runCurrent()
+            assertEquals(listOf(words, words), fixture.dispatched)
+            assertSame(task, fixture.memory.task)
+            assertEquals("Scrolled to row 19", fixture.memory.task.progress())
+            assertEquals(previous, fixture.memory.recent())
+            assertEquals(words, live.goals.current!!.instruction)
+            assertTrue(live.state.value.pendingQuestion.isEmpty())
+            live.stop()
+        }
     }
 
     @Test fun amendedRecipientInvalidatesCountdownBeforeTheFinalAndNeverTransfersApproval() = runTest {

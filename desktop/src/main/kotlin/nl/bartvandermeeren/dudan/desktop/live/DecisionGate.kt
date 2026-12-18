@@ -128,6 +128,8 @@ data class DecisionOutput(
     val pendingLaunch: String? = null,
     /** A local session reference selected from an offered list, never a model-supplied target. */
     val returnGoalId: Long? = null,
+    /** Re-observe after a provisional interruption. Never repeat a local command on faith. */
+    val resumeFromObservation: Boolean = false,
 )
 
 interface DecisionBackend {

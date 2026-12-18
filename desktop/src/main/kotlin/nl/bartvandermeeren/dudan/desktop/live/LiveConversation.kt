@@ -158,9 +158,13 @@ internal class LiveConversation(
     private var retriedAt: Long? = null
     private var sequence = 0L
     private val deciding = mutableMapOf<Long, Job>()
+    private data class HeldGoal(val order: Long, val instruction: String, val goal: GoalStack.Goal, val replaced: Boolean)
+    private var heldGoal: HeldGoal? = null
+    private var lastInstruction = ""
     private var accepted = 0L
         set(value) {
             field = value
+            if ((heldGoal?.order ?: value) < value) heldGoal = null
             // Acknowledgements never advance this boundary. A real correction can retire a
             // slow decision even if the provider has yet to send its first response byte.
             deciding.filterKeys { it < value }.values.toList().forEach { it.cancel() }
@@ -379,6 +383,7 @@ internal class LiveConversation(
             client?.discardPending()
         }
         if (paused) {
+            heldGoal = null
             provisional.discard()
             resetCues()
             research?.discardPreview(null)
@@ -509,6 +514,8 @@ internal class LiveConversation(
      * saying: it is new input, and clearing the audio would turn its tail into a cut-off request.
      */
     fun invalidatePending(keepSpeech: Boolean = false) {
+        heldGoal = null
+        lastInstruction = ""
         research?.dismiss()
         // Mark kept speech before cancelling, so an early step cut off mid-dispatch stays uncertain.
         if (keepSpeech) {
@@ -897,6 +904,7 @@ internal class LiveConversation(
                 unfinished.values.none { it.focusing?.isActive == true })
         ) return false
         accepted = order
+        heldGoal = null
         (LiveTrace.current() ?: debugTrace?.span(order))?.event(
             "route.interrupt", "hardStop" to BilingualClauseAnalyzer.isHardStop(text),
         )
@@ -1082,7 +1090,8 @@ internal class LiveConversation(
 
     private fun workInProgress(turn: Utterance) =
         acting() || state.value.thinking > 0 || approvals.pending.value != null ||
-            turn.focusing?.isActive == true || unfinished.values.any { it.focusing?.isActive == true }
+            heldGoal?.order == turn.number || turn.focusing?.isActive == true ||
+            unfinished.values.any { it.focusing?.isActive == true }
 
     private suspend fun decide(
         text: String, stableClause: String? = null, hadApproval: Boolean = false, working: Boolean = acting(),
@@ -1182,15 +1191,23 @@ internal class LiveConversation(
                     }
                     StableClausePolicy.Effect.Redirect -> {
                         accepted = turn.number
+                        // Keep the exact existing instruction, progress and task object. Only the
+                        // same turn can undo this interruption, and it cannot restore send authority.
+                        val canContinue = acting() && !memory.task.sendingMessage &&
+                            turn.approval == null && approvals.pending.value == null &&
+                            currentRisk == ActionRisk.Safe && lastInstruction.isNotBlank()
                         release()
                         replies?.cancel()
                         approvals.invalidate()
+                        GoalAnchor.from(visuals.latestObservation())?.let(goals::observe)
+                        if (canContinue) goals.current?.let {
+                            heldGoal = HeldGoal(turn.number, lastInstruction, it, result.intent == ConversationIntent.Replace)
+                        }
                         if (result.intent == ConversationIntent.Replace) {
-                            GoalAnchor.from(visuals.latestObservation())?.let(goals::observe)
                             goals.suspendCurrent()
                             // The final may contain only a refinement of this new request.
                             // Never feed unfinished input for the old goal back into that plan.
-                            memory.pause()
+                            if (heldGoal == null) memory.pause()
                             mutable.update { it.copy(pendingQuestion = "") }
                             currentRisk = ActionRisk.Safe
                         }
@@ -1423,6 +1440,8 @@ internal class LiveConversation(
 
     private fun withdraw(turn: Utterance, unavailable: Boolean = false) {
         accepted = turn.number
+        heldGoal = null
+        lastInstruction = ""
         approvals.invalidate()
         release()
         replies?.cancel()
@@ -1452,6 +1471,16 @@ internal class LiveConversation(
                 reply(liveText("What should I do with that?", "Wat wil je dat ik daarmee doe?"), ConversationState.ReplyKind.Question)
             }
             ConversationIntent.Ignore, ConversationIntent.SideTalk -> {
+                heldGoal?.takeIf { it.order == turn.number }?.let { held ->
+                    heldGoal = null
+                    if (!turn.takenOver && !acting() && !state.value.paused && state.value.sharing &&
+                        approvals.pending.value == null && !memory.task.sendingMessage && memory.hasGoal()
+                    ) {
+                        if (goals.current == null) goals.begin(held.instruction, false, held.goal)
+                        goals.propose(null)
+                        execute(held.instruction, localDecision(ConversationIntent.Correct).copy(resumeFromObservation = true))
+                    }
+                }
                 clearSettledTranscript()
                 onOverlaySync(state.value)
             }
@@ -1600,10 +1629,12 @@ internal class LiveConversation(
         val returning = decision.returnGoalId?.let { goals.find(it) ?: return notice(ConversationState.Notice.Routing) }
         research?.leaveForDesktop()
         val currentlyActing = acting()
+        val replaced = heldGoal?.takeIf { it.order == turn.number }?.replaced == true
+        heldGoal = null
         val standaloneLocal = LiveSessionController.matchesBackToLocation(text) ||
             grammar.matchAction(text) != null
         val correction = when {
-            returning != null -> false
+            returning != null || replaced -> false
             decision.intent == ConversationIntent.Replace || decision.intent == ConversationIntent.Retarget -> false
             decision.intent == ConversationIntent.SendMessage -> currentlyActing || state.value.pendingQuestion.isNotBlank()
             // After a stop there is nothing left to correct. Start fresh so the stopped work stays context only.
@@ -1636,6 +1667,7 @@ internal class LiveConversation(
             "route.desktop", "intent" to decision.intent?.name, "correction" to correction,
             "instruction" to goal.instruction, "prefix" to turn.executedPrefix, "risk" to currentRisk.name,
         )
+        lastInstruction = goal.instruction
         execute(goal.instruction, decision.copy(risk = currentRisk, pendingLaunch = pendingLaunch))
     }
 

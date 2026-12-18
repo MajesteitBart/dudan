@@ -51,7 +51,9 @@ Click the Dudan avatar at the top of the chat list to start or stop Live. When t
 
 You can change direction while Dudan works. “No, that’s fine” or a remark to someone else lets the task continue. “No, the other window” changes the target. Dudan can stop the old task and take a reversible step, such as switching windows, while you finish speaking. If you change the recipient during a send countdown, Dudan cancels the old countdown. The new recipient needs a fresh send request.
 
-Try “Go back to the issue we were looking at.” Dudan looks for the same open window and title. If the app kept your place, you can pick up where you left off. When Dudan can check the selected item, it tells you if that selection changed. Returning to a window never repeats the work you did there.
+Say “Stop” or “Wacht” to stop the task even if the connection drops. “Stop sharing” or “Stop met delen” also turns off screen access. If Dudan can’t tell whether you’re correcting an active task within a second, it stops the task for safety. If a sentence first sounded like a correction and turns out to be an aside, Dudan checks the screen and continues the interrupted work. An old send approval stays cancelled.
+
+Try “Go back to the issue we were looking at.” Dudan looks for the same open window. If you switched tabs there, Dudan uses the earlier title and selected item to find your place. If the app kept your place, you can pick up where you left off. When Dudan can check the selected item, it tells you if that selection changed. Returning to a window never repeats the work you did there.
 
 When **Allow screen control** is on, changed frames stay in local memory for up to five minutes so you can ask about earlier screens, while Dudan always checks a fresh view before sending input. Turning screen control off clears that history and keeps the microphone on.
 
