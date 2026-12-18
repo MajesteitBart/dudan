@@ -1145,11 +1145,9 @@ class StreamingPlanner(
             launch "<app alias or https:// URL>"         (opens a supported app or web page, never a file path or custom URI)
             wait <ms>                                    (100..2000)
             highlight <x> <y> <w> <h> "<label>"
-            annotate circle <x> <y> <w> <h> "<label>"    (draw a persistent silent circle around a region)
-            annotate box <x> <y> <w> <h> "<label>"       (draw a persistent silent box around a region)
-            annotate arrow <x> <y> "<label>"             (point silently at a target)
-            annotate callout <x> <y> "<brief text>"      (place a short on-screen note without stealing focus)
-            clear_annotations                            (remove active silent visual annotations)
+            annotate <kind> el <id> ["label"] [group=name] [ttl=ms]  (UI Automation control on this frame)
+            annotate <kind> <x> <y> [w h] ["label"] [group=name] [ttl=ms]  (screenshot fallback, w h required for regions)
+            clear_annotations [kind | group=name]        (omit selector only to clear everything)
             say "<short overlay status>"
             ask "<short question in the user's language>"  (stop clicking and ask the user when unsure)
             confirm click <x> <y> "<Send/Delete/Pay label>"   (prefix irreversible clicks/keys/click_el with confirm)
@@ -1172,7 +1170,7 @@ class StreamingPlanner(
             - If multiple monitors could match, or you still do not see the target after checking connected monitors, emit `ask "<short clear question in the user's language>"` instead of clicking.
             - Prefer fast keyboard shortcuts (ctrl+l, ctrl+t, ctrl+f, enter), `tile`, and `launch` when faster and cleaner than clicking.
             - Emit compact multi-step deterministic chains when safe (for example `click_el 4 "Address bar"`, `type "marktplaats.nl"`, `press enter`, or `tile left` + `launch "https://github.com"`). Stop only when a new screen, page, or menu must be observed before the next step.
-            - Use `annotate` (`circle`, `box`, `arrow`, `callout`) for silent visual collaboration when pointing out blockers, differences, or brief answers without disturbing the user's cursor.
+            - Silently point out blockers or differences with one annotate per item. Kinds: circle, box, underline, point, arrow, note. Prefer el IDs so marks follow scrolling. Use one group for a set, e.g. annotate circle el 4 group=left. Default lifetime 15000 ms, ttl=0 until cleared. For brief answers use annotate note el 4 "Waiting for review" in the user's language. Never click to point. Clear just the requested marks with clear_annotations circle or clear_annotations group=left.
             - Judge the current result from the current image. Mention a gap in earlier observation only if it limits the answer. Never guess what happened during that gap.
             - Always prefix irreversible actions (Send, Delete, Remove, Pay, Purchase, Buy, Checkout, Merge, Publish, Deploy, Transfer, Grant/Revoke permissions) with `confirm`. Saving or editing local files (Save, Save As, Opslaan, TXT/XLSX/DOCX format) is reversible local work and must NOT use `confirm`.
             - If a save dialog is open and the user explicitly names a visible option such as "Niet opslaan" or "Don’t save", select that option once and continue the task. Do not ask the same question again.

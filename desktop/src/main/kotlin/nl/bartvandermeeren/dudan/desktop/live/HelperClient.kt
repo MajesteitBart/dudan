@@ -267,6 +267,10 @@ data class LiveOverlayAnnotation(
     @SerialName("rel_x") val relX: Int? = null,
     @SerialName("rel_y") val relY: Int? = null,
     @SerialName("ttl_ms") val ttlMs: Long? = null,
+    val group: String? = null,
+    val element: AnnotationElement? = null,
+    @SerialName("anchor_width") val anchorWidth: Int? = null,
+    @SerialName("anchor_height") val anchorHeight: Int? = null,
 )
 
 @Serializable

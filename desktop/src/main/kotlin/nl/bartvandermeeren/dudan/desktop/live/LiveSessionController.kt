@@ -3549,7 +3549,7 @@ class LiveSessionController(
                 resolvedElementPoint = resolvedElementPoint,
             )
             checkExecutionCurrent(run.execGen)
-            if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight || cmd == LiveCommand.ClearAnnotations) {
+            if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight || cmd is LiveCommand.ClearMarks || cmd == LiveCommand.ClearAnnotations) {
                 run.drewAnnotation = true
             }
             if (conversation.active) {
@@ -3576,7 +3576,7 @@ class LiveSessionController(
             run.history.add(rawLine)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            if (isForegroundOrLeaseRevoked(t)) {
+            if (t is MissingAnnotationTarget || isForegroundOrLeaseRevoked(t)) {
                 replanAfterTargetChange(run, rawLine)
                 return
             }
@@ -3950,34 +3950,10 @@ class LiveSessionController(
                 updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
                 helper.launchApp(normalizeLaunchTarget(cmd.target), gen = effectiveGen)
             }
-            is LiveCommand.Annotate -> {
-                val (sx, sy) = mapPoint(cmd.x, cmd.y)
-                val (ex, ey) = if (cmd.w > 0 || cmd.h > 0) mapPoint(cmd.x + cmd.w, cmd.y + cmd.h) else (sx to sy)
-                val sw = if (cmd.w > 0) (ex - sx).coerceAtLeast(12) else 0
-                val sh = if (cmd.h > 0) (ey - sy).coerceAtLeast(12) else 0
-                val fgHwnd = frame?.foregroundHwnd?.takeIf { it != 0L }
-                val winRect = if (fgHwnd != null) {
-                    run?.currentWindowRect?.takeIf { it.width > 0 && it.height > 0 }
-                        ?: frame.windows?.firstOrNull { it.hwnd == fgHwnd }?.let { HelperRect(it.x, it.y, it.width, it.height) }
-                } else {
-                    null
-                }
-                val ann = LiveOverlayAnnotation(
-                    id = "ann_${annotationSeq.incrementAndGet()}",
-                    kind = cmd.kind,
-                    x = sx,
-                    y = sy,
-                    w = sw,
-                    h = sh,
-                    label = cmd.label.ifBlank { null },
-                    colorHex = cmd.colorHex.ifBlank { null },
-                    anchorHwnd = if (winRect != null) fgHwnd else null,
-                    relX = if (winRect != null) sx - winRect.x else null,
-                    relY = if (winRect != null) sy - winRect.y else null,
-                    ttlMs = 15_000L,
-                )
-                helper.overlayAnnotations(listOf(ann), mode = "upsert")
-            }
+            is LiveCommand.Annotate -> helper.showAnnotation(
+                cmd, "ann_${annotationSeq.incrementAndGet()}", frame, run?.currentUiElements.orEmpty(), run?.currentWindowRect,
+            )
+            is LiveCommand.ClearMarks -> helper.clearMarks(cmd)
             LiveCommand.ClearAnnotations -> {
                 helper.overlayAnnotations(emptyList(), mode = "clear")
             }
