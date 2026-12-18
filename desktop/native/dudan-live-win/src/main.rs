@@ -1,4 +1,5 @@
 mod capture;
+mod control;
 mod excel;
 mod hooks;
 mod input;
@@ -11,7 +12,7 @@ mod target;
 mod uia;
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -441,22 +442,7 @@ fn main() {
         "monitors": enumerate_monitors(),
     }));
 
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(raw) = line else {
-            break; // Parent closed stdin -> exit cleanly with zero orphans.
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let env: Envelope = match serde_json::from_str(trimmed) {
-            Ok(e) => e,
-            Err(_) => {
-                stdout.send(json!(Response::err(None, "invalid helper command")));
-                continue;
-            }
-        };
+    for env in control::commands(Arc::clone(&guard), stdout.rpc_queue(), overlay.nudger()) {
         let id = env.id;
         let gen = env.gen;
         let response = match env.cmd {
@@ -465,6 +451,7 @@ fn main() {
                 let unlocked = privacy::unlocked();
                 if !unlocked {
                     guard.abort();
+                    overlay.nudge();
                     stdout.queue.block_stream(&capture);
                 }
                 Response::ok(id, json!({"unlocked": unlocked}))
@@ -501,22 +488,7 @@ fn main() {
                     Err(e) => Response::err(id, e),
                 }
             }
-            Command::SetActing { acting } => match guard.begin_acting_for_generation(acting, gen) {
-                Ok(applied) => {
-                    overlay.nudge();
-                    Response::ok(
-                        id,
-                        json!({"acting": acting, "applied": applied, "gen": guard.current_gen()}),
-                    )
-                }
-                Err(e) => Response::err(id, e),
-            },
-            Command::Cancel => {
-                // Preempt any in-flight click/move/drag/type immediately without waiting on input_worker!
-                let active_gen = guard.cancel_for_generation(gen);
-                overlay.nudge();
-                Response::ok(id, json!({ "aborted": true, "gen": active_gen }))
-            }
+            Command::SetActing { .. } | Command::Cancel => unreachable!("handled on the control reader"),
             cmd @ (Command::AuthorizeTurn { .. }
             | Command::InspectTarget { .. }
             | Command::Snapshot { .. }
