@@ -348,7 +348,7 @@ fn main() {
             .expect("spawn input worker")
     };
     let input_worker = spawn_worker("dudan-live-input", input_rx);
-    // Read-only snapshots never acquire or replace the input worker's ticket.
+    // Read-only snapshots and focus probes never acquire or replace the input worker's ticket.
     let snapshot_worker = spawn_worker("dudan-live-snapshot", snapshot_rx);
 
     // Dedicated UIA RPC worker so UIA queries never block stdin `Cancel` or in-flight input.
@@ -532,7 +532,7 @@ fn main() {
             | Command::FocusWindow { .. }
             | Command::ArrangeWindow { .. }
             | Command::LaunchApp { .. }) => {
-                let queue = if is_read_only_snapshot(&cmd, gen) { &snapshot_tx } else { &input_tx };
+                let queue = if independent_observation(&cmd, gen) { &snapshot_tx } else { &input_tx };
                 if queue
                     .try_send(Envelope {
                         id,
@@ -705,8 +705,9 @@ fn main() {
     stdout.shutdown();
 }
 
-fn is_read_only_snapshot(cmd: &Command, gen: Option<u64>) -> bool {
-    gen.is_none() && matches!(cmd, Command::Snapshot { .. })
+fn independent_observation(cmd: &Command, gen: Option<u64>) -> bool {
+    (gen.is_none() && matches!(cmd, Command::Snapshot { .. }))
+        || matches!(cmd, Command::InspectTarget { point: None, prior: None })
 }
 
 fn worker_command(
@@ -970,10 +971,12 @@ mod tests {
             (json!({"cmd":"snapshot","gen":1,"lease_steps":8}), false),
             (json!({"cmd":"authorize_turn","gen":2}), false),
             (json!({"cmd":"press","chord":"home"}), false),
+            (json!({"cmd":"inspect_target","gen":3}), true),
+            (json!({"cmd":"inspect_target","gen":3,"prior":7}), false),
             (json!({"cmd":"inspect_target","gen":3,"point":[-1,12]}), false),
         ] {
             let env: Envelope = serde_json::from_value(request).unwrap();
-            assert_eq!(is_read_only_snapshot(&env.cmd, env.gen), read_only);
+            assert_eq!(independent_observation(&env.cmd, env.gen), read_only);
         }
     }
 

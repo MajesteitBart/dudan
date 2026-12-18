@@ -11,11 +11,17 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetForegroundWindow, WindowFromPoint, GA_ROOT,
+    GetAncestor, GetForegroundWindow, GetWindow, WindowFromPoint, GA_ROOT, GW_OWNER,
 };
 
 const STALE: &str = "stale frame: input target changed";
 type Point = Option<(i32, i32)>;
+const ACTION_PATTERNS: [UIA_PROPERTY_ID; 4] = [
+    UIA_IsInvokePatternAvailablePropertyId,
+    UIA_IsTogglePatternAvailablePropertyId,
+    UIA_IsSelectionItemPatternAvailablePropertyId,
+    UIA_IsExpandCollapsePatternAvailablePropertyId,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Node {
@@ -23,11 +29,13 @@ struct Node {
     name: String,
     bounds: (i32, i32, i32, i32),
     dialog: bool,
+    custom_action: bool,
 }
 
 impl Node {
     fn action(&self) -> Option<&'static str> {
         uia::control_type_label(UIA_CONTROLTYPE_ID(self.role))
+            .or(self.custom_action.then_some("custom"))
     }
 
     fn contains(&self, point: Point) -> bool {
@@ -58,9 +66,11 @@ impl Target {
             return Err(STALE.into());
         }
         let dialog = self.path.iter().find(|n| n.dialog).map(|n| n.name.as_str());
+        let (x, y, right, bottom) = control.bounds;
         Ok(json!({
             "token": token, "gen": gen, "hwnd": self.root, "foreground": self.foreground,
             "leaf": leaf.name, "name": control.name, "role": control.action().unwrap_or("unknown"),
+            "rect": {"x": x, "y": y, "width": right.saturating_sub(x), "height": bottom.saturating_sub(y)},
             "dialog": dialog.unwrap_or_default(),
         }))
     }
@@ -124,6 +134,9 @@ impl Inspector {
         ] {
             request.AddProperty(id)?;
         }
+        for id in ACTION_PATTERNS {
+            request.AddProperty(id)?;
+        }
         request.SetTreeScope(TreeScope_Element)?;
         let walker = auto.ControlViewWalker()?;
         Ok(Self {
@@ -175,12 +188,21 @@ impl Inspector {
                 .cast::<IUIAutomationElement9>()
                 .and_then(|e| e.CachedIsDialog())
                 .is_ok_and(|v| v.as_bool())
-                || role == UIA_WindowControlTypeId && hwnd != root;
+                || role == UIA_WindowControlTypeId
+                    && (hwnd != root || GetWindow(root, GW_OWNER).is_ok());
+            // Providers can expose actionable panes or custom controls. Read
+            // pattern availability only. Never invoke a pattern to click.
+            let custom_action = uia::control_type_label(role).is_none()
+                && ACTION_PATTERNS.iter().any(|id| {
+                    elem.GetCachedPropertyValue(*id)
+                        .is_ok_and(|value| bool::try_from(&value) == Ok(true))
+                });
             let node = Node {
                 role: role.0,
                 name: uia::clean_element_name(&elem.CachedName().map_err(|_| STALE)?.to_string()),
                 bounds: (r.left, r.top, r.right, r.bottom),
                 dialog,
+                custom_action,
             };
             if (path.is_empty() || node.action().is_some())
                 && elem.CachedIsOffscreen().map_err(|_| STALE)?.as_bool()
@@ -311,6 +333,7 @@ mod tests {
             name: name.into(),
             bounds: (-90, 0, 40, 100),
             dialog,
+            custom_action: false,
         };
         Observation {
             target: Target {
@@ -337,8 +360,21 @@ mod tests {
         assert_eq!(description["name"], "Tides");
         assert_eq!(description["role"], "button");
         assert_eq!(description["dialog"], "Chart settings");
+        assert_eq!(description["rect"]["x"], -90);
+        assert_eq!(description["rect"]["width"], 130);
         target.path[1].bounds.0 = 0;
         assert!(target.describe(7, 42).is_err());
+    }
+
+    #[test]
+    fn a_custom_action_is_closer_than_an_enclosing_list_item() {
+        let mut target = chart().target;
+        target.path[1].role = UIA_CustomControlTypeId.0;
+        target.path[1].custom_action = true;
+        target.path[2].role = UIA_ListItemControlTypeId.0;
+        let description = target.describe(7, 42).unwrap();
+        assert_eq!(description["name"], "Tides");
+        assert_eq!(description["role"], "custom");
     }
 
     #[test]

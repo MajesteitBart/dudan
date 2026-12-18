@@ -24,10 +24,11 @@ data class LiveInputTarget(
     val name: String,
     val role: String,
     val dialog: String,
+    val rect: HelperRect,
 ) {
     internal fun matches(element: HelperUiElement): Boolean =
         (element.hwnd == 0L || hwnd == element.hwnd) &&
-            name.equals(element.name, true) && role.equals(element.controlType, true)
+            name.equals(element.name, true) && role.equals(element.controlType, true) && rect == element.rect
 
     internal fun activationRisk(chord: String? = null): Boolean {
         if (chord != null && chord.substringAfterLast('+').lowercase() !in
@@ -64,11 +65,25 @@ internal suspend fun <T> withInputTarget(target: LiveInputTarget?, approved: Boo
 private fun HelperRect.contains(point: Pair<Int, Int>) =
     point.first.toLong() - x in 0L until width && point.second.toLong() - y in 0L until height
 
+internal data class InputObservation(val frameId: Long, val generation: Long, val focus: LiveInputTarget?)
+
+/** Observe focus alongside the planner frame. A missing focus need not prevent
+ * a click, but it can never authorize typing into a field found only later. */
+internal suspend fun LiveHelper.planningFocus(generation: Long): LiveInputTarget? {
+    if ("target_guard" !in capabilities) return null
+    return try {
+        inspectTarget(generation, null)
+    } catch (e: IllegalStateException) {
+        if (e.message != STALE_TARGET) throw e
+        null
+    }
+}
+
 /** Compare against both observations that went to the planner. A page may
  * change inside a window without changing the title or focused browser chrome. */
 internal suspend fun LiveHelper.plannedInputTarget(
     command: LiveCommand, frame: HelperFrame, elements: List<HelperUiElement>,
-    resolved: Pair<Int, Int>?, generation: Long,
+    resolved: Pair<Int, Int>?, generation: Long, observation: InputObservation?,
 ): LiveInputTarget? {
     if ("target_guard" !in capabilities) return null
     val point = when (command) {
@@ -79,7 +94,8 @@ internal suspend fun LiveHelper.plannedInputTarget(
         is LiveCommand.TypeText, is LiveCommand.Press -> null
         else -> return null
     }
-    val target = inspectTarget(generation, point)
+    check(observation != null && observation.frameId == frame.frameId && observation.generation == generation) { STALE_TARGET }
+    val target = if (point == null) checkNotNull(observation.focus) { STALE_TARGET } else inspectTarget(generation, point)
     check(target.gen == generation && target.foreground == frame.foregroundHwnd && target.hwnd != 0L) { STALE_TARGET }
     if (target.hwnd != frame.foregroundHwnd) {
         check(point != null && frame.windows.orEmpty().any { window ->
@@ -100,12 +116,13 @@ internal suspend fun LiveHelper.plannedInputTarget(
 }
 
 internal suspend fun LiveHelper.validatedClickTarget(
-    gen: Long, x: Int, y: Int, label: String, hwnd: Long,
+    gen: Long, x: Int, y: Int, label: String, before: UiElementListResult,
 ): LiveInputTarget? {
     if ("target_guard" !in capabilities) return null
+    val expected = checkNotNull(before.elements.singleOrNull { it.name.equals(label, true) }) { STALE_TARGET }
     return inspectTarget(gen, x to y).also {
-        check(it.gen == gen && it.hwnd == hwnd && it.foreground == hwnd &&
-            it.name.equals(label, true) && !it.activationRisk()) { STALE_TARGET }
+        check(it.gen == gen && it.hwnd == before.hwnd && it.foreground == before.hwnd &&
+            it.matches(expected) && !it.activationRisk()) { STALE_TARGET }
     }
 }
 

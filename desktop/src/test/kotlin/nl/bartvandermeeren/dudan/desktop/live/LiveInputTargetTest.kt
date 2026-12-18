@@ -37,7 +37,8 @@ class LiveInputTargetTest {
         id = 4, name = "Tides", controlType = "button", hwnd = 12, rect = HelperRect(4, 2, 20, 20),
     )
     private val click = LiveCommand.Click(8, 8, label = "Tides")
-    private var observed = LiveInputTarget(11, 31, 12, 12, "Wave icon", "Tides", "button", "Chart settings")
+    private var observed = LiveInputTarget(11, 31, 12, 12, "Wave icon", "Tides", "button", "Chart settings", chart.rect)
+    private val observation = InputObservation(frame.frameId, 31, null)
     private var screen = frame
     private val requests = mutableListOf<Triple<Long, Pair<Int, Int>?, Long?>>()
     private val helper = object : LiveHelper by FakeLiveHelper(capabilities = setOf("target_guard")) {
@@ -58,18 +59,20 @@ class LiveInputTargetTest {
     }
 
     @Test fun plannedClickChecksTheRealControlWindowGenerationAndPage() = runTest {
-        suspend fun inspect() = helper.plannedInputTarget(click, frame, listOf(chart), null, 31)
+        suspend fun inspect() = helper.plannedInputTarget(click, frame, listOf(chart), null, 31, observation)
         assertEquals(observed, inspect())
         assertEquals(Triple(31L, 8 to 8, null), requests.single())
         val valid = observed
         for (other in listOf(
             valid.copy(name = "Currents"), valid.copy(role = "link"), valid.copy(gen = 30),
-            valid.copy(hwnd = 21), valid.copy(foreground = 21),
+            valid.copy(hwnd = 21), valid.copy(foreground = 21), valid.copy(rect = chart.rect.copy(x = 6)),
         )) {
             observed = other
             stale { inspect() }
         }
         observed = valid
+        stale { helper.plannedInputTarget(click, frame, listOf(chart), null, 31, observation.copy(frameId = 16)) }
+        stale { helper.plannedInputTarget(click, frame, listOf(chart), null, 31, observation.copy(generation = 30)) }
         screen = frame.copy(frameId = 18, jpegB64 = page(0xffffff))
         stale { inspect() }
     }
@@ -113,7 +116,7 @@ class LiveInputTargetTest {
         val generations = mutableListOf<Long>()
         val desktop = object : LiveHelper by native {
             override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?): LiveInputTarget {
-                generations.add(gen)
+                if (point != null) generations.add(gen)
                 return observed.copy(gen = gen)
             }
             override suspend fun guardedSnapshot(
@@ -146,7 +149,9 @@ class LiveInputTargetTest {
     @Test fun keyboardUsesFocusAndTheContainerCanChangeTheRisk() = runTest {
         val key = LiveCommand.Press("enter", label = "Tides")
         val focus = chart.copy(focused = true)
-        suspend fun inspect() = helper.plannedInputTarget(key, frame, listOf(focus), null, 31)
+        suspend fun inspect() = helper.plannedInputTarget(
+            key, frame, listOf(focus), null, 31, observation.copy(focus = helper.planningFocus(31)),
+        )
         assertFalse(inspect()!!.riskyFor(key))
         assertNull(requests.single().second)
         observed = observed.copy(dialog = "Delete chart")
@@ -156,13 +161,35 @@ class LiveInputTargetTest {
         stale { inspect() }
     }
 
+    @Test fun anIdenticalScreenCannotReplaceTheKeyboardFocusSeenWhilePlanning() = runTest {
+        val key = LiveCommand.Press("enter", label = "Tides")
+        val plan = observation.copy(focus = helper.planningFocus(31))
+        observed = observed.copy(token = 22)
+        val bound = helper.plannedInputTarget(key, frame, emptyList(), null, 31, plan)
+        assertEquals(11L, bound?.token)
+        assertEquals(1, requests.size)
+        stale { helper.plannedInputTarget(key, frame, emptyList(), null, 31, observation) }
+        stale { helper.plannedInputTarget(key, frame, emptyList(), null, 32, plan) }
+    }
+
+    @Test fun directClickMustStillMatchTheOriginallySelectedControl() = runTest {
+        val controls = UiElementListResult(hwnd = 12, elements = listOf(chart))
+        suspend fun inspect() = helper.validatedClickTarget(31, 8, 8, chart.name, controls)
+        assertEquals(observed, inspect())
+        observed = observed.copy(role = "link")
+        stale { inspect() }
+        observed = observed.copy(role = "button", rect = chart.rect.copy(x = 5))
+        stale { inspect() }
+    }
+
     @Test fun plannerLabelCannotHideAPaymentButtonOrAuthorizeAnUnboundClick() = runTest {
         observed = observed.copy(name = "Pay", leaf = "Card icon")
-        val target = helper.plannedInputTarget(click, frame, emptyList(), null, 31)!!
+        val target = helper.plannedInputTarget(click, frame, emptyList(), null, 31, observation)!!
         assertTrue(target.riskyFor(click))
         assertTrue("Pay" in target.approvalLabel(click))
         assertFalse("Tides" in target.approvalLabel(click))
-        stale { helper.validatedClickTarget(31, 8, 8, "Pay", 12) }
+        val before = UiElementListResult(hwnd = 12, elements = listOf(chart.copy(name = "Pay")))
+        stale { helper.validatedClickTarget(31, 8, 8, "Pay", before) }
         val clickPayload = Json.parseToJsonElement("""{"cmd":"click","gen":31,"x":8,"y":8}""").jsonObject
         stale { helper.inputTargetToken(clickPayload) }
         stale { withInputTarget(target) { helper.inputTargetToken(clickPayload) } }

@@ -1549,6 +1549,7 @@ class LiveSessionController(
         val history = mutableListOf<String>()
         val checkedMonitors = mutableSetOf<Int>()
         var currentUiElements: List<HelperUiElement> = emptyList()
+        var inputObservation: InputObservation? = null
         var currentWindowRect: HelperRect? = null
         var totalCaptureMs = 0L
         var firstTokenMs = 0L
@@ -2166,7 +2167,11 @@ class LiveSessionController(
             checkExecutionCurrent(execGen)
             helper.setActing(true, gen = myActionGen)
             safeOverlayIfCurrent(execGen, "acting", taskTitle, monitor = lastCapturedMonitor)
-            val target = helper.validatedClickTarget(myActionGen, x, y, label, expectedHwnd)
+            val target = helper.validatedClickTarget(myActionGen, x, y, label, before)
+            suspend fun clickIfCurrent() {
+                if (target != null && !controls.isCurrent(before)) error("stale frame: controls changed")
+                withInputTarget(target) { helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen) }
+            }
             if (helper.supportsLease) {
                 val lease = helper.authorizeTurn(myActionGen, maxSteps = 2, ttlMs = 8_000L, allowHwndChange = false)
                 if (expectedHwnd != 0L && lease.foregroundHwnd != 0L && lease.foregroundHwnd != expectedHwnd) {
@@ -2176,14 +2181,14 @@ class LiveSessionController(
                     checkExecutionCurrent(execGen)
                     updateOverlay("acting", taskTitle, targetX = x, targetY = y, monitor = lastCapturedMonitor)
                     firstActionAt = elapsedMs(turnStarted)
-                    withInputTarget(target) { helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen) }
+                    clickIfCurrent()
                 }
             } else {
                 runWithTurnLease(myActionGen, maxSteps = 2, allowHwndChange = false) {
                     checkExecutionCurrent(execGen)
                     updateOverlay("acting", taskTitle, targetX = x, targetY = y, monitor = lastCapturedMonitor)
                     firstActionAt = elapsedMs(turnStarted)
-                    withInputTarget(target) { helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen) }
+                    clickIfCurrent()
                 }
             }
         } catch (t: Throwable) {
@@ -3070,6 +3075,7 @@ class LiveSessionController(
             val prefetched = run.prefetchedUia.takeIf { iteration == 1 && controls.isCurrent(it) }
             run.prefetchedUia = null
             val lookup = if (prefetched == null) async { controls.query(0L) } else null
+            val focus = async { helper.planningFocus(frameGen) }
             val visuals = conversation.visuals
             val candidate = if (conversation.active && iteration == 1 && helper.supportsLease) {
                 visuals.planningFrame(run.targetMonitor)
@@ -3104,6 +3110,7 @@ class LiveSessionController(
                 snap
             }
             val list = prefetched ?: lookup?.await()
+            run.inputObservation = InputObservation(frame.frameId, frameGen, focus.await())
             frame to list?.takeIf {
                 (it.timedOut && it.elements.isEmpty()) ||
                     frame.foregroundHwnd == 0L || it.hwnd == frame.foregroundHwnd
@@ -3504,7 +3511,9 @@ class LiveSessionController(
         run.sawAnyActionInTurn = true
         if (cmd is LiveCommand.Say) run.lastMessageText = cmd.text
         try {
-            val target = helper.plannedInputTarget(cmd, frame, run.currentUiElements, resolvedElementPoint, run.actionGen)
+            val target = helper.plannedInputTarget(
+                cmd, frame, run.currentUiElements, resolvedElementPoint, run.actionGen, run.inputObservation,
+            )
             val timedSend = run.sendingMessage && cmd.isMessageSend(resolvedElementLabel) &&
                 (target == null || cmd !is LiveCommand.Press || target.role in setOf("edit", "document") && !target.riskyFor(cmd))
             if (timedSend && run.actedOnFrame) {
@@ -3812,11 +3821,13 @@ class LiveSessionController(
         // After a countdown, take a fresh frame and act only while the planned window is still there.
         var guardFrame = inputFrame
         var guardLease = turnLease
-        val planned = inputFrame
+        val planned = if (target != null) frame else inputFrame
         if (isNativeInput(cmd) && planned != null && needsConfirm) {
             val fresh = helper.guardedSnapshot(gen = effectiveGen, monitor = planned.monitorIndex)
             checkExecutionCurrent(execGen)
-            check(fresh.sameTargetAs(planned)) { "The window changed. Action skipped." }
+            check(fresh.sameTargetAs(planned) && (target == null || fresh.sameTargetOffMain(planned))) {
+                "The window or page changed. Action skipped."
+            }
             guardFrame = fresh
             guardLease = null
         }
