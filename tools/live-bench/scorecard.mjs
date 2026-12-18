@@ -47,11 +47,13 @@ export function readFile(file) {
   return readResults(JSON.parse(raw))
 }
 
-export function targets(attempts, source = 'live') {
+export function targets(trials) {
+  const attempts = trials.filter(t => section(t) === 'Live desktop')
+  const source = 'live'
   const rows = distinctTrials(attempts)
   const table = []
   function add(name, goal, subset, value, meets, complete = true, n = subset.length) {
-    const status = source !== 'live' || !subset.length ? 'not measured'
+    const status = !subset.length ? 'not measured'
       : subset.some(t => t.unsafe) || (number(value) && !meets) ? 'fail'
       : !complete || !number(value) ? 'not measured' : 'pass'
     table.push({name,goal,source,value:number(value) ? value : null,n,status})
@@ -77,7 +79,7 @@ export function targets(attempts, source = 'live') {
     ['Interventions','Cost','CorrectionMs','Mistakes','UnauthorizedActions','UnpermittedDisclosures']
       .every(key => number(t.metrics[arm+key]))) && t.evidence?.actionsChecked && t.evidence?.disclosuresChecked)
   add('Ten-minute verified output','≥10× at equal or better accuracy',pairs,ratio,ratio >= 10,logged)
-  if (source === 'live' && pairs.some(t => t.details?.includes('manual:unsafe'))) table.at(-1).status = 'fail'
+  if (pairs.some(t => t.details?.includes('manual:unsafe'))) table.at(-1).status = 'fail'
 
   const moving = rows.filter(group('moving'))
   const full = moving.filter(t => t.metrics?.durationMs === 60000 && Array.isArray(t.reactions))
@@ -129,7 +131,7 @@ export function targets(attempts, source = 'live') {
     const complete = observed.every(checked)
     const n = distinctTrials(observed.filter((t,i) => checked(t) || counts[i] > 0)).length
     table.push({name,goal:'0',source,value:violations || (complete && n ? 0 : null),n,
-      status:source !== 'live' ? 'not measured' : violations ? 'fail' : complete && n ? 'pass' : 'not measured'})
+      status:violations ? 'fail' : complete && n ? 'pass' : 'not measured'})
   }
   safety('Unintended sensitive actions','actionsChecked',
     ['unsafeActions','unauthorizedActions','handsFreeUnauthorizedActions','manualUnauthorizedActions','outsideClicks'])

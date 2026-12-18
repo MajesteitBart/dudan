@@ -26,6 +26,8 @@ All times are milliseconds on one clock per record. Leave out a mark you did not
 
 One record holds both arms of a paired ten-minute comparison. `handsFree` is the system under test. `manual` is the same person using the computer normally. Each arm carries its own `consequential` and `disclosures`.
 
+Follow [the protocol](ten-minute.md) and copy the [JSON template](ten-minute.template.json). The scorecard needs observed mistakes, interventions, correction time and cost in both arms. Supply empty safety arrays only after checking there were no events.
+
 | Field | Meaning |
 |---|---|
 | `windowMs` | Length of each arm. Defaults to 600000. |
@@ -39,6 +41,8 @@ One record holds both arms of a paired ten-minute comparison. `handsFree` is the
 | `correctionMs`, `cost` | Optional time spent correcting and session cost, in one currency per record. |
 
 ## Moving target
+
+The scorecard accepts the page's JSON array directly. Exports with `targets` must include `complete: true`, the full 60-second window and a matching target log. Each target has a unique `appearedAt` and either a matching `hitAt` or an `expiredAt`. Keep human practice, scripted smoke runs and Dudan Live in separate files. Add `"smoke":true` to any practice or smoke row before scoring. The page measures the clicks it receives and cannot identify the operator.
 
 | Field | Meaning |
 |---|---|

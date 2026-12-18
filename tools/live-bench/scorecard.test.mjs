@@ -57,6 +57,7 @@ test('do not infer desktop progress from smoke, replay, model calls, raw claims 
     ...readResults(live('stt-en-github')),
   ]
   const output = scorecard(rows)
+  assert.ok(targets(scoreRecords(examples)).every(t => t.status === 'not measured'))
   assert.doesNotMatch(output,/\| pass \|/)
   for (const section of ['Smoke fixtures','Offline replays','Component timings','Live desktop']) {
     assert.ok(output.includes('## ' + section))

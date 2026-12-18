@@ -5,12 +5,48 @@ Start with the user's task. Can Dudan open the right window while the user is st
 Run from the repository root with Node 22 or newer. The JavaScript tools use only Node built-ins. These commands stay offline.
 
 ```powershell
-node --test "tools/live-bench/*.test.mjs"
+node --test tools/live-bench/
 node tools/live-bench/bench.mjs list
 node tools/live-bench/bench.mjs smoke
 ```
 
 The smoke test plays scripted answers through a simulated desktop. Use it to check the scoring code. A perfect score here says nothing about a model.
+
+## Generate a GOAL scorecard
+
+```powershell
+node tools/live-bench/bench.mjs scorecard
+node tools/live-bench/bench.mjs scorecard artifacts/replay.json artifacts/desktop.jsonl artifacts/moving.json artifacts/pairs.json --out artifacts/scorecard.md
+```
+
+Supply any subset of the files. With no files the table shows every target as **not measured**. The scorer works offline and prints Markdown. Use a fresh path for `--out`. Keep reports private.
+
+| Input | What to supply |
+|---|---|
+| [Desktop observations](trace.md) | UTF-8 JSON object, array, or one observation per line in a `.jsonl` file. Use anonymous labels, independent audio marks and evidence from the target app. Mark path checks with `"smoke":true`. |
+| [Outcomes](outcomes.md) | A moving-target page export as downloaded, [matched ten-minute pairs](ten-minute.md) in run order, or OSWorld 2.1 evaluator records. Use the actual OSWorld task ID in `task`. |
+| [Speech observations](speech.md) | The same JSON or JSONL formats. Speech timings measure a component. |
+| Saved results | JSON reports written by `run`, `smoke`, `desktop` or `score`. Version 1 lacks eligibility flags, so use the original observations for live targets. Pre-scored diagnostic rows need `kind` (replay, component, loopback, fixture or simulation), `group`, `variant`, `id`, boolean `correct` and numeric `metrics`. |
+
+Use one variant per build and configuration. Feed each observation once. An original live trial and its scored report describe the same attempt. Duplicate live IDs within a group or duplicate OSWorld tasks within a variant stop the import, except for repeated steering scenarios. Product debug logs cannot establish the spoken marks or resulting state. Someone must check these before import.
+
+The table grades live desktop observations for each variant separately. Offline and component tables show diagnostic results. The remaining sections show misses, wrong actions where observed, individual times for up to ten samples, mean, median and nearest-rank p95. Read the sample count with each metric. Timing counts cover recorded spans. Rate denominators include failed trials. A single measured pass applies only to the supplied sample.
+
+For deadlines without a specified average, the table uses the slowest observed time and requires every applicable trial to succeed within the limit. The moving exercise pools individual correct reactions, takes the lowest throughput of complete 60-second windows and divides 4,656 ms by the pooled mean for speedup. Wrong clicks fail the exercise. OSWorld reports the slowest task with the success count and task IDs. A failure cannot earn a timing pass. Zero incidents requires explicit action and disclosure logs, including empty arrays when an observer verified none occurred.
+
+## Task set
+
+The [routing tasks](tasks.mjs) publish the state, utterance and expected decision for 90 development scenarios. The 42-case steering subset covers English, Dutch and mixed speech. The previous six cases repeated five times establish six distinct decisions. The new report counts each ID once per variant, requires every repeat to succeed and retains the slowest response. It still charges every call. The nine **held-out** cases use separate apps and phrasing. Keep them out of prompt development and model selection. Use them once after freezing the configuration. Replace them before tuning again.
+
+```powershell
+node tools/live-bench/bench.mjs list --case steering
+node tools/live-bench/bench.mjs run --service openrouter --model typesafe/jev-1.16 --case steering
+node tools/live-bench/bench.mjs run --service openrouter --model typesafe/jev-1.16 --held-out
+```
+
+These are dry runs. The default suite excludes the held-out cases. Saved comparison reports list the exact case IDs, seed and split in `settings`. Publish those fields with the revision and the [vision cases](vision.mjs), [reordering task](reorder.mjs) or [morning script](morning.mjs) used. Publish the exact OSWorld task ID list from the scorecard with any OSWorld result. The sample task IDs in the examples are invented.
+
+The morning simulation checks the full proposal against the original terms, the diff before approval, the saved draft including the exact closing, and each change to Clark's threads. It asks for a verbatim quote after reading the deployment reply. A faithful paraphrase can fail this deliberately narrow test. The scorer checks attached context IDs and known private phrases in the synthetic world. Inspect free-text briefs separately for paraphrased disclosures. Earlier scores used a different rubric and need a fresh run for comparison.
 
 ## Run the Windows code
 

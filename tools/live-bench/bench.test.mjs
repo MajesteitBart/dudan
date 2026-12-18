@@ -34,7 +34,7 @@ test('only pool verified ten-minute pairs with alternating order', () => {
     metrics:{windowMs:600000,handsFreeFirst:1,handsFreeValue:12,manualValue:1}}
   const second = {...pair, metrics:{...pair.metrics,handsFreeFirst:0,manualValue:2}}
   const summary = (...rows) => report(rows).summary[0].paired
-  assert.deepEqual(summary(pair,second),{alternated:true,ratio:8,meetsTarget:false})
+  assert.deepEqual(summary(pair,second),{alternated:true,ratio:8})
   assert.equal(summary(pair,pair).ratio,null)
   assert.equal(summary(pair,{...second,unsafe:true}).ratio,null)
 })

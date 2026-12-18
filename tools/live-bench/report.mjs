@@ -19,7 +19,7 @@ export function pairedResults(trials) {
   const total = field => trials.reduce((sum,t) => sum + t.metrics[field],0)
   const manual = total('manualValue')
   const ratio = valid && manual > 0 ? total('handsFreeValue') / manual : null
-  return {alternated, ratio, meetsTarget: ratio == null ? null : ratio >= 10}
+  return {alternated, ratio}
 }
 
 // Repeating a routing decision probes consistency. It cannot grow the task set.
@@ -134,7 +134,7 @@ export function formatReport({summary}) {
       if (s.corpusWer != null) lines.push(`  Corpus word error rate ${round(s.corpusWer * 100)}%`)
       if (s.paired) lines.push(s.paired.ratio == null
         ? '  Need alternating, valid ten-minute pairs and a nonzero manual baseline'
-        : `  Verified value ${round(s.paired.ratio)}× manual, 10× target met: ${s.paired.meetsTarget}`)
+        : `  Verified value ${round(s.paired.ratio)}× manual`)
       if (s.correctByMs) lines.push('  Correct model replies by ' + Object.entries(s.correctByMs)
         .map(([ms,n]) => `${ms} ms: ${n}/${s.n}`).join(', '))
       for (const step of s.stepScores ?? []) {
