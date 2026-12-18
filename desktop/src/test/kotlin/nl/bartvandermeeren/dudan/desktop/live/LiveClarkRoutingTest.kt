@@ -1,6 +1,18 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import java.awt.Color
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import java.util.Base64
+import javax.imageio.ImageIO
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import nl.bartvandermeeren.dudan.chat.ChatEngine
+import nl.bartvandermeeren.dudan.chat.TurnOrigin
+import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.data.HermesApi
+import nl.bartvandermeeren.dudan.data.UploadClient
+import nl.bartvandermeeren.dudan.data.placementAccount
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -9,6 +21,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import java.util.concurrent.ConcurrentLinkedQueue
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class LiveClarkRoutingTest {
@@ -188,6 +201,162 @@ class LiveClarkRoutingTest {
         } finally {
             conversation.stop()
             scope.cancel()
+        }
+    }
+
+    private fun sharedWindow(): HelperFrame {
+        val image = BufferedImage(200, 80, BufferedImage.TYPE_INT_RGB)
+        image.createGraphics().apply {
+            color = Color.BLUE
+            fillRect(0, 0, 100, 80)
+            color = Color.RED
+            fillRect(100, 0, 100, 80)
+            dispose()
+        }
+        val bytes = ByteArrayOutputStream().apply { ImageIO.write(image, "jpg", this) }.toByteArray()
+        val window = HelperWindow(51, "Deployment 42 failed", "Builds", -400, 0, 200, 160, focused = true)
+        return HelperFrame(
+            frameId = 51, originX = -400, screenWidth = 400, screenHeight = 160, imageWidth = 200, imageHeight = 80,
+            activeWindow = window.title, activeProcess = window.process, foregroundHwnd = window.hwnd,
+            jpegB64 = Base64.getEncoder().encodeToString(bytes), hash = "deployment",
+            windows = listOf(window, HelperWindow(52, "Private draft", "Editor", -200, 0, 200, 160)),
+        )
+    }
+
+    private fun session(scope: CoroutineScope, helper: FakeLiveHelper, binding: LiveHandoff, local: (String) -> Unit) =
+        LiveConversation(
+            scope, helper, LiveMemory(),
+            factory = { _, callback -> object : RealtimeSpeech {
+                override fun start() = callback(SpeechEvent.Ready)
+                override fun close() {}
+            } },
+            gate = gate, approvals = LiveApprovals(), acting = { false }, release = {},
+            execute = { goal, _ -> local(goal) }, focus = { _, _ -> fail("Unexpected focus") },
+            answer = { _, _ -> "" }, handoff = binding,
+        )
+
+    @Test fun shareOnlyTheWindowAtReferenceTimeAndAskWhenMissing() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val helper = FakeLiveHelper(frame = sharedWindow()).apply { start() }
+        val sent = mutableListOf<LiveAssignmentRequest>()
+        val binding = object : LiveHandoff {
+            override fun assignments() = emptyList<LiveAssignment>()
+            override fun submit(request: LiveAssignmentRequest, onReceipt: (LiveReceipt) -> Unit): LiveReceipt {
+                sent += request
+                return LiveReceipt(LiveStatus.Queued, "job")
+            }
+        }
+        val local = mutableListOf<String>()
+        val conversation = session(scope, helper, binding) {
+            assertTrue("Desktop must be dispatched before Clark submission", sent.isEmpty())
+            local += it
+        }
+        val brief = "Hey Clark, can you investigate that deployment failure?"
+        try {
+            conversation.start(prefs, shareImmediately = true)
+            withTimeout(3_000) { conversation.visuals.state.first { it.framesObserved > 0 } }
+            conversation.speech(brief, final = false, id = "mixed")
+            assertTrue(sent.isEmpty())
+            delay(10)
+            helper._events.emit(HelperEvent.FrameChanged(sharedWindow().copy(
+                frameId = 52, activeWindow = "Private draft", foregroundHwnd = 52, hash = "private",
+            )))
+            withTimeout(3_000) { conversation.visuals.state.first { it.latestObservation?.frameId == 52L } }
+            decisions += "ScreenBoth"
+            conversation.speech("$brief Meanwhile, open the second pull request.", final = true, id = "mixed")
+            withTimeout(3_000) { while (sent.isEmpty()) delay(5) }
+            val request = sent.single()
+            assertEquals(brief.dropLast(1), request.brief)
+            assertEquals(listOf("open the second pull request."), local)
+            assertTrue("Deployment 42" in requireNotNull(request.context))
+            assertFalse("Private draft" in request.context)
+            val screen = requireNotNull(request.screen)
+            val image = screen.source().open(0).use { ImageIO.read(it) }
+            assertEquals(100, image.width)
+            assertEquals(80, image.height)
+            assertTrue(Color(image.getRGB(95, 10)).blue > 200)
+            conversation.stopSharing()
+            assertFalse(screen.shared())
+            decisions += "ScreenAssign"
+            conversation.speech(brief, final = true, id = "missing")
+            withTimeout(3_000) { conversation.state.first { it.reply == missingClarkScreen() } }
+            assertEquals(1, sent.size)
+        } finally {
+            conversation.stop()
+            scope.cancel()
+        }
+    }
+
+    /** Real chat and upload HTTP endpoints, synthetic speech, scripted routing, no desktop input. */
+    @Test fun mockHandoffSurvivesClosingWindowsAndDeliversOneDelayedResultToThePhone() {
+        val mock = System.getProperty("dudan.mock")
+        val uploads = System.getProperty("dudan.uploadMock")
+        assumeTrue("Set dudan.mock and dudan.uploadMock for the loopback mock journey", mock != null && uploads != null)
+        require(java.net.URI(mock).host == "127.0.0.1" && java.net.URI(uploads).host == "127.0.0.1")
+        runBlocking {
+            val windows = CoroutineScope(coroutineContext + SupervisorJob())
+            val phoneScope = CoroutineScope(coroutineContext + SupervisorJob())
+            val settings = AppSettings(mock, "dev-key-dudan-0000000000", uploadUrl = uploads)
+            val client = OkHttpClient.Builder().followRedirects(false).build()
+            val api = HermesApi(client) { settings.server }
+            val engine = ChatEngine(api, windows, device = TurnOrigin.Device.Desktop) { settings }
+            val binding = LiveHandoffBinding(engine, windows, uploaderFor = { UploadClient(client) { settings.uploads } }) {
+                settings.server.placementAccount()
+            }
+            val helper = FakeLiveHelper(frame = sharedWindow()).apply { start() }
+            val desktop = mutableListOf<String>()
+            val conversation = session(windows, helper, binding) { desktop += it }
+            try {
+                withTimeout(45_000) {
+                    conversation.start(prefs, shareImmediately = true)
+                    conversation.visuals.state.first { it.framesObserved > 0 }
+                    decisions += "ScreenBoth"
+                    conversation.speech(
+                        "Clark, investigate that failure in the background. Meanwhile, open the second pull request.",
+                        final = true, id = "one",
+                    )
+                    while (desktop.isEmpty()) delay(5)
+                    assertEquals(listOf("open the second pull request."), desktop)
+                    val id = binding.notifications.first { it.any { n -> n.kind == LiveClarkNotificationKind.Accepted } }
+                        .first { it.kind == LiveClarkNotificationKind.Accepted }.sessionId
+                    val other = CompletableDeferred<LiveReceipt>()
+                    binding.submit(LiveAssignmentRequest("other", "Make a patch and get it reviewed")) { other.complete(it) }
+                    val fix = requireNotNull(other.await().assignmentId)
+                    assertNotEquals(id, fix)
+                    decisions += "PauseAssignment1"
+                    conversation.speech("Clark, leave the fix for now, but keep looking into the deployment.", true, "pause")
+                    binding.notifications.first { it.any { n -> n.sessionId == fix && n.kind == LiveClarkNotificationKind.Paused } }
+                    assertEquals(1, desktop.size)
+                    conversation.stop()
+                    windows.cancel()
+
+                    val phone = ChatEngine(api, phoneScope) { settings }
+                    suspend fun reload(thread: String): List<nl.bartvandermeeren.dudan.chat.UiMessage> {
+                        phone.load(thread, force = true)
+                        return phone.conversation(thread).first { it.loaded && !it.loading }.messages
+                    }
+                    var rows = reload(id)
+                    while (rows.none { it.background != null }) {
+                        delay(250)
+                        rows = reload(id)
+                    }
+                    val result = rows.single { it.background != null }.background!!
+                    assertTrue(result.summary.isNotBlank())
+                    repeat(2) {
+                        val messages = reload(id)
+                        assertEquals(listOf(result.key), messages.mapNotNull { it.background?.key })
+                        val assignment = messages.single { it.files.isNotEmpty() }
+                        assertEquals("shared-window.jpg", assignment.files.single().name)
+                        assertTrue("Deployment 42 failed" in assignment.text)
+                        assertFalse("Private draft" in assignment.text || "pull request" in assignment.text)
+                        assertTrue(reload(fix).none { it.background != null || it.files.isNotEmpty() })
+                    }
+                }
+            } finally {
+                if (windows.isActive) conversation.stop()
+                windows.cancel()
+                phoneScope.cancel()
+            }
         }
     }
 }

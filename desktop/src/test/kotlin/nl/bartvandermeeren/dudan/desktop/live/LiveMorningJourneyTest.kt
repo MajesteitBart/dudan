@@ -160,7 +160,7 @@ class LiveMorningJourneyTest {
                 until { clicking.isCompleted && mock.runs.size == 1 }
                 val firstRunInput = mock.runs.single()["input"]!!.jsonPrimitive.content
                 assertTrue(firstRunInput.startsWith("Hey Clark, investigate failed deployment 42"))
-                assertTrue(firstRunInput.contains(LIVE_CONTEXT_HEADER))
+                assertFalse("A named deployment needs no screen", firstRunInput.contains(LIVE_CONTEXT_HEADER))
                 assertFalse("Must never leak raw base64 screenshots to Clark", firstRunInput.contains("data:image"))
                 val before = helper.actions.count { it == "cancel" }
                 speech.partial("No, that's fine with me")
@@ -186,13 +186,27 @@ class LiveMorningJourneyTest {
                 until { session.state.value.reply == "Draft ready" }
                 assertEquals(2, mock.runs.size)
                 assertEquals(1, helper.actions.count { it.startsWith("type:") })
-                speech.finish("Clark, check whether yesterday's migration affected deployment 42")
+                speech.finish("Clark, which one failed?")
+                until { session.state.value.reply == LiveReceipt(LiveStatus.Ambiguous).caption() }
+                assertEquals(2, mock.runs.size)
+                speech.finish("Clark, check whether yesterday's migration had anything to do with it.")
                 until { session.state.value.receipt == LiveReceipt(LiveStatus.Queued).caption() }
                 mock.release.countDown()
                 until { mock.runs.size == 3 }
                 assertEquals(2, mock.created.size)
                 assertEquals(mock.runs.first()["session_id"], mock.runs.last()["session_id"])
                 assertNotEquals(mock.runs.first()["session_id"], mock.runs[1]["session_id"])
+
+                val deployment = mock.created.first()
+                until { binding.assignments().first { it.id == deployment }.latestReply == "Answer 3" }
+                val desktopBeforeQuery = helper.actions.toList()
+                speech.finish("Clark, what did you find out about the deployment?")
+                until { session.state.value.clarkNotifications.firstOrNull()?.id?.startsWith("latest:") == true }
+                val latest = session.state.value.clarkNotifications.first()
+                assertEquals(deployment, latest.sessionId)
+                assertEquals("Answer 3", latest.previewText)
+                assertEquals(3, mock.runs.size)
+                assertEquals(desktopBeforeQuery, helper.actions.toList())
 
                 // Read-only output cannot inject an input or delegate.
                 script.responses.add("click 1 1 \"Send\"\ndone \"The proposal is a draft\"")

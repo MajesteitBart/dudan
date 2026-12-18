@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 import nl.bartvandermeeren.dudan.chat.BackgroundStatus
 import nl.bartvandermeeren.dudan.chat.ChatEngine
+import nl.bartvandermeeren.dudan.data.UploadClient
 import nl.bartvandermeeren.dudan.desktop.ChatWork
 import nl.bartvandermeeren.dudan.desktop.WorkState
 import nl.bartvandermeeren.dudan.desktop.liveWork
@@ -42,9 +43,10 @@ data class LiveAssignmentRequest(
     val assignmentId: String? = null,
     val context: String? = null,
     val pause: Boolean = false,
+    val screen: ClarkScreen? = null,
 )
 
-enum class LiveStatus { Queued, Accepted, Uncertain, Ambiguous, Unavailable }
+enum class LiveStatus { Queued, Accepted, Uncertain, Ambiguous, Unavailable, MissingScreen }
 data class LiveReceipt(val status: LiveStatus, val assignmentId: String? = null)
 
 enum class LiveClarkNotificationKind {
@@ -135,6 +137,7 @@ private fun concisePreview(text: String, maxChars: Int = MAX_PREVIEW_CHARS): Str
 internal class LiveHandoffBinding(
     private val engine: ChatEngine,
     private val scope: CoroutineScope,
+    private val uploaderFor: (String) -> UploadClient? = { null },
     private val currentAccount: () -> String?,
 ) : LiveHandoff {
     private class Target(val account: String, val title: String) {
@@ -254,6 +257,9 @@ internal class LiveHandoffBinding(
         receipts[request.requestId]?.let { receipt ->
             return receipt.takeIf { targets[it.assignmentId]?.account == account } ?: refused
         }
+        val screen = request.screen
+        val uploader = if (screen == null) null else uploaderFor(account)?.takeIf { screen.shared() }
+            ?: return LiveReceipt(LiveStatus.MissingScreen)
         val accountTargets = targets.values.filter { it.account == account }
         val target = when {
             !request.followUp -> {
@@ -282,23 +288,27 @@ internal class LiveHandoffBinding(
             // A second utterance can be queued before Booper admits the first. Only the
             // preceding receipt tells us whether this thread already exists.
             fun valid() = synchronized(this@LiveHandoffBinding) {
-                current(target, myGeneration) && (!request.followUp || target.pauseGeneration == pauseGeneration)
+                current(target, myGeneration) && (!request.followUp || target.pauseGeneration == pauseGeneration) &&
+                    screen?.shared?.invoke() != false
             }
             val createSession = synchronized(this@LiveHandoffBinding) { !target.sessionCreated }
             val text = formatLiveAssignmentInput(request.brief, request.context)
-            val delivery = if (!valid()) ChatEngine.LiveDelivery.Unavailable else {
-                engine.handoffLive(
-                    thread = target.thread,
-                    create = createSession,
-                    account = account,
-                    requestId = request.requestId,
-                    text = text,
-                ) { valid() }
+            suspend fun admit(input: String) = engine.handoffLive(
+                thread = target.thread,
+                create = createSession,
+                account = account,
+                requestId = request.requestId,
+                text = input,
+            ) { valid() }
+            val delivery = when {
+                !valid() -> ChatEngine.LiveDelivery.Unavailable
+                screen != null -> screen.deliver(requireNotNull(uploader), text, ::valid, ::admit)
+                else -> admit(text)
             }
             val status = when (delivery) {
                 ChatEngine.LiveDelivery.Accepted -> LiveStatus.Accepted
                 ChatEngine.LiveDelivery.Uncertain -> LiveStatus.Uncertain
-                ChatEngine.LiveDelivery.Unavailable -> LiveStatus.Unavailable
+                ChatEngine.LiveDelivery.Unavailable -> if (screen != null) LiveStatus.MissingScreen else LiveStatus.Unavailable
             }
             val receipt = LiveReceipt(status, id)
             synchronized(this@LiveHandoffBinding) {
@@ -351,7 +361,7 @@ internal class LiveHandoffBinding(
                             )
                         }
                     }
-                    LiveStatus.Unavailable -> {
+                    LiveStatus.Unavailable, LiveStatus.MissingScreen -> {
                         if (request.pause && valid()) {
                             emitNotificationLocked(LiveClarkNotification(
                                 "pause-failed:$id:${request.requestId}", id, id, target.title,

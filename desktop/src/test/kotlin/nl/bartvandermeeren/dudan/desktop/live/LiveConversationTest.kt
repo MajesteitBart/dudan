@@ -251,7 +251,8 @@ class LiveConversationTest {
 
     @Test fun temporaryRulesClarkPauseNotificationsAndStopSharingMemoryPreservation() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
-        val helper = FakeLiveHelper().apply { start() }
+        val source = FakeLiveHelper().snapshot().copy(foregroundHwnd = 1)
+        val helper = FakeLiveHelper(frame = source).apply { start() }
         val localExecuted = mutableListOf<String>()
         val desktopCalls = mutableListOf<Pair<String, ActionRisk>>()
         val pausedIds = mutableListOf<String>()
@@ -297,7 +298,7 @@ class LiveConversationTest {
                         )
                         text.startsWith("Clark, check") -> DecisionOutput(
                             true, LiveRoute.ScreenAction, ActionRisk.Safe,
-                            intent = ConversationIntent.Assign,
+                            intent = ConversationIntent.Assign, attachScreenForAgent = true,
                         )
                         text.startsWith("What changed") -> DecisionOutput(
                             true, LiveRoute.ScreenAction, ActionRisk.Safe,
@@ -352,7 +353,7 @@ class LiveConversationTest {
             yield()
             assertEquals(listOf("fix_1"), pausedIds)
 
-            // 3. Clark assignment attaches concise permitted context (<=400 chars, zero base64).
+            // 3. Attach only the focused window at reference time.
             conversation.speech("Clark, check the error on this page", final = true, id = "c2")
             yield()
             val req = submittedRequests.single()

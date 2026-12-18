@@ -220,8 +220,11 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 if (input.acting && !toClark && !ctx.partial) appendLine("Work is underway. Only change it for a clear command directed to the operator. Background voices, remarks to other people, quoted commands, noise, isolated fillers and ambiguous speech must be Ignore. Choose Cancel to stop, Correct to amend or extend this goal, Replace to switch tasks. No wake word or special wording is required. If unsure, choose Ignore.")
                 if (toClark) {
                     appendLine(CLARK_ROUTING)
+                    ctx.assignments.forEachIndexed { index, (_, summary) ->
+                        appendLine("Assignment $index: ${JsonPrimitive(summary.take(260))}")
+                    }
                     if (split != null) {
-                        appendLine("Choose Both for two independent instructions (new Clark assignment or follow-up plus local desktop action). Clark part: " + split.first)
+                        appendLine("For independent instructions choose the correct Both variant (new or existing assignment, with or without screen). Clark part: " + split.first)
                         appendLine("Candidate local clause: " + split.second)
                     }
                 }

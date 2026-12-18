@@ -177,6 +177,7 @@ internal class LiveConversation(
         val startedAtMs: Long,
         val span: TraceSpan?,
     ) {
+        val clark = ClarkReference()
         var omitSpeech = approval?.sendMessage == false
         var revision = 0
         var latest = ""
@@ -596,6 +597,9 @@ internal class LiveConversation(
         }
         turn.revision = revision
         turn.latest = text
+        if (!state.value.localOnly && (addressed.containsMatchIn(text) || hasActiveClarkLead(turn))) {
+            turn.clark.mark(text, timing, visuals, helper, CoroutineScope(scope.coroutineContext + routing))
+        }
         // Probes and browser previews can start synchronously. Capture the same
         // immutable turn context when their jobs outlive this callback.
         LiveTrace.withSpan(turn.span.takeUnless { turn.omitSpeech }) {
@@ -1374,48 +1378,32 @@ internal class LiveConversation(
                     return showClarkReceipt(LiveReceipt(LiveStatus.Ambiguous))
                 }
                 val split = splitAssignment(text)
+                val screen = if (decision.attachScreenForAgent) turn.clark.evidence(visuals) else null
+                fun send(brief: String, followUp: Boolean): LiveReceipt {
+                    if (decision.attachScreenForAgent && screen == null) return LiveReceipt(LiveStatus.MissingScreen)
+                    return assign(brief, decision.assignmentId, followUp, screen)
+                }
                 if (intent == ConversationIntent.Both) {
                     val clarkClause = decision.clarkPart?.takeIf { it.isNotBlank() } ?: split?.first
                     val desktopClause = decision.desktopPart?.takeIf { it.isNotBlank() } ?: split?.second
                     if (clarkClause.isNullOrBlank() || desktopClause.isNullOrBlank()) {
                         return notice(ConversationState.Notice.Handoff)
                     }
-                    // Capture the original window first. Starting local work clears old bar messages.
-                    val receipt = assign(clarkClause, decision.assignmentId, followUp = decision.assignmentId != null)
-                    desktop(turn, desktopClause, decision.copy(intent = ConversationIntent.Start))
-                    showClarkReceipt(receipt)
+                    // The view is pinned. Dispatch the local clause before any upload or chat work.
+                    desktop(turn, desktopClause, decision.copy(
+                        intent = ConversationIntent.Start, attachScreenForAgent = false, assignmentId = null, clarkPart = null,
+                    ))
+                    showClarkReceipt(send(clarkClause, followUp = decision.assignmentId != null))
                 } else {
                     if (split != null) return notice(ConversationState.Notice.Handoff)
-                    showClarkReceipt(assign(text, decision.assignmentId, followUp = intent == ConversationIntent.FollowUp))
+                    showClarkReceipt(send(text, followUp = intent == ConversationIntent.FollowUp))
                 }
             }
             else -> desktop(turn, text, decision)
         }
     }
 
-    /** Captures concise permitted screen context (active window/process + brief visual summary, <=400 chars, zero raw screenshots/drafts). */
-    internal fun capturePermittedClarkContext(): String? {
-        if (!state.value.sharing) return null
-        val obs = visuals.latestObservation() ?: return null
-        val win = obs.activeWindow.trim().take(120)
-        val proc = obs.activeProcess.trim().take(48)
-        if (win.isEmpty() && proc.isEmpty()) return null
-        val recent = visuals.recentChanges(limit = 2)
-            .filter { it.kind != VisualChangeKind.Initial }
-            .joinToString("; ") { it.detail.take(90) }
-        return buildString {
-            append("Active window: ")
-            append(win.ifBlank { proc })
-            if (proc.isNotBlank() && !win.equals(proc, ignoreCase = true)) {
-                append(" (").append(proc).append(")")
-            }
-            if (recent.isNotBlank()) {
-                append(". Recent: ").append(recent)
-            }
-        }.take(400).trim().takeIf { it.isNotEmpty() }
-    }
-
-    private fun assign(brief: String, assignmentId: String?, followUp: Boolean): LiveReceipt {
+    private fun assign(brief: String, assignmentId: String?, followUp: Boolean, screen: ClarkScreen?): LiveReceipt {
         val delivery = handoff ?: return LiveReceipt(LiveStatus.Unavailable)
         val session = epoch
         val request = LiveAssignmentRequest(
@@ -1423,14 +1411,14 @@ internal class LiveConversation(
             brief = brief,
             followUp = followUp,
             assignmentId = assignmentId,
-            context = capturePermittedClarkContext(),
+            context = screen?.context, screen = screen,
         )
         val context = LiveTrace.context()
         LiveTrace.current()?.event("route.clark", "brief" to brief, "context" to request.context, "followUp" to followUp)
         val initial = delivery.submit(request) { receipt ->
             scope.launch(context) {
                 if (session != epoch) return@launch
-                if (!followUp && receipt.status == LiveStatus.Unavailable && receipt.assignmentId != null) {
+                if (!followUp && receipt.status in listOf(LiveStatus.Unavailable, LiveStatus.MissingScreen) && receipt.assignmentId != null) {
                     memory.removeActiveThread(receipt.assignmentId)
                 }
                 showClarkReceipt(receipt)
@@ -1446,7 +1434,7 @@ internal class LiveConversation(
         mutable.update { it.copy(receipt = caption) }
         // Accepted and uncertain runs already produce Clark notifications. A refused
         // submission has no run and needs its own visible feedback in the bar.
-        if (receipt.status == LiveStatus.Ambiguous || receipt.status == LiveStatus.Unavailable) reply(caption)
+        if (receipt.status in listOf(LiveStatus.Ambiguous, LiveStatus.Unavailable, LiveStatus.MissingScreen)) reply(caption)
         else onOverlaySync(state.value)
     }
 
@@ -1638,6 +1626,7 @@ internal class LiveConversation(
 }
 
 internal fun LiveReceipt.caption() = when (status) {
+    LiveStatus.MissingScreen -> missingClarkScreen()
     LiveStatus.Queued -> liveText("Queued for Clark", "In de wachtrij voor Clark")
     LiveStatus.Accepted -> liveText("Clark accepted the task", "Clark heeft de taak aangenomen")
     LiveStatus.Ambiguous -> liveText("Which Clark task do you mean?", "Welke taak van Clark bedoel je?")

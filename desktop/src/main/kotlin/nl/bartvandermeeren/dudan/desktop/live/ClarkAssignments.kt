@@ -3,8 +3,8 @@ package nl.bartvandermeeren.dudan.desktop.live
 import nl.bartvandermeeren.dudan.desktop.liveText
 
 internal fun missingClarkScreen() = liveText(
-    "I couldn’t see that moment. What should I tell Clark?",
-    "Ik kon dat moment niet zien. Wat moet ik aan Clark doorgeven?",
+    "That view wasn’t available. Can you tell Clark what it showed?",
+    "Dat beeld was niet beschikbaar. Kun je Clark vertellen wat erop stond?",
 )
 
 /** A name is only an eligibility check. It cannot authorize a handoff or select a thread. */
@@ -21,10 +21,11 @@ internal object addressed {
     )
 
     fun containsMatchIn(text: String): Boolean {
+        if (!text.contains("lark", ignoreCase = true)) return false
         val words = text.words().dropWhile { it in greetings }
         val index = words.indexOfFirst { it == "clark" || it == "klark" }
         if (index < 0) return false
-        if (index == 0) return words.getOrNull(1) !in reports || text.contains("clark,", ignoreCase = true)
+        if (index == 0) return words.getOrNull(1) !in reports || text.contains(words.first() + ",", ignoreCase = true)
         val before = words.take(index).dropWhile { it in indirect || it in greetings }
         return before == listOf("ask") || before == listOf("vraag") || before == listOf("vraag", "aan") ||
             before == listOf("laat") || ((before.isEmpty() || before == listOf("aan")) &&
@@ -99,13 +100,12 @@ internal fun MutableMap<String, String>.clarkChoices(ctx: ConversationContext, s
     put("Screen$base", "$base with evidence from the referenced window.")
     put("MissingScreen", "The requested evidence is from another moment or the reference is unclear. Ask for details.")
     put("WhichAssignment", "An existing assignment is intended but no unique match.")
-    ctx.assignments.forEachIndexed { index, (_, summary) ->
-        val job = summary.take(260)
-        put("$follow$index", "Refine only this assignment: $job")
-        put("Screen$follow$index", "Refine with referenced screen evidence: $job")
+    for (index in ctx.assignments.indices) {
+        put("$follow$index", "Refine assignment $index.")
+        put("Screen$follow$index", "Refine assignment $index with referenced screen evidence.")
         if (!split) {
-            put("PauseAssignment$index", "Pause only this assignment: $job")
-            put("Result$index", "Show latest result or question for this assignment: $job")
+            put("PauseAssignment$index", "Pause only assignment $index.")
+            put("Result$index", "Show latest result or question for assignment $index.")
         }
     }
 }
