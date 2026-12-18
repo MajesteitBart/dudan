@@ -2410,6 +2410,48 @@ mod tests {
     }
 
     #[test]
+    fn takeover_during_drag_releases_once_and_fences_the_pending_queue() {
+        let guard = InputGuard::new();
+        guard.hooks_ready.store(true, Ordering::Release);
+        guard.begin_acting_for_generation(true, Some(41)).unwrap();
+        let delivered = Mutex::new(vec![]);
+        let dispatch = |name| guard.with_ownership(41, || {
+            delivered.lock().unwrap().push(name);
+            Ok(())
+        });
+        let (queue, worker) = std::sync::mpsc::channel();
+        for event in ["drag", "click", "key"] {
+            queue.send(event).unwrap();
+        }
+        drop(queue);
+        dispatch("down").unwrap();
+        let (released, wait) = std::sync::mpsc::channel();
+        let current = &guard;
+        let result = with_release(
+            move || {
+                dispatch("move")?;
+                current.abort();
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                // New ownership cannot revive the old worker's queued steps.
+                current.begin_acting_for_generation(true, Some(42)).unwrap();
+                for event in worker {
+                    assert!(dispatch(event).is_err());
+                }
+                Err("cancelled".into())
+            },
+            || guard.check_action_allowed(Some(41)).is_err(),
+            || {
+                delivered.lock().unwrap().push("up");
+                released.send(()).unwrap();
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(*delivered.lock().unwrap(), ["down", "move", "up"]);
+        assert!(guard.check_action_allowed(Some(42)).is_ok());
+    }
+
+    #[test]
     fn drag_releases_during_stalled_preflight() {
         let (signal, waiting) = std::sync::mpsc::channel();
         let result = with_release(
