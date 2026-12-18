@@ -1922,6 +1922,10 @@ class LiveSessionController(
                 }
             }
             // Guard destructive chords out of Tier 1.
+            for (press in action.commands.filterIsInstance<LiveCommand.Press>()) {
+                val chord = LiveKeys.normalize(press.chord) ?: return null
+                if (LiveKeys.sidedRisk(chord) || isDestructiveKeyChord(chord)) return null
+            }
             if (action.commands.any { it.requiresLiveApproval(false) }) return null
         }
         return action

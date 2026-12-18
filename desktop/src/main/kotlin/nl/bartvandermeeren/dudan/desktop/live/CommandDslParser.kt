@@ -140,9 +140,11 @@ object CommandDslParser {
             }
             "press", "key", "hotkey" -> {
                 if (rest.isEmpty()) return null
-                val (chord, label) = splitFirstTokenAndLabel(rest)
-                if (chord.isEmpty()) null
-                else LiveCommand.Press(chord, label = label, risky = forcedRisky || isRiskyLabel(label))
+                val (key, label) = splitFirstTokenAndLabel(rest)
+                // Preserve an invalid proposal for structured feedback. Never silently execute
+                // just its first word (e.g. "press page down" or "press enter enter").
+                val chord = LiveKeys.normalize(key) ?: key
+                LiveCommand.Press(chord, label = label, risky = forcedRisky || isRiskyLabel(label) || LiveKeys.sidedRisk(chord))
             }
             "focus", "window", "focus_window" -> {
                 val query = unquote(rest).trim()
@@ -341,12 +343,10 @@ object CommandDslParser {
 
     private fun splitFirstTokenAndLabel(text: String): Pair<String, String> {
         val firstQuote = text.indexOf('"')
-        return if (firstQuote >= 0) {
+        return if (firstQuote > 0) {
             text.substring(0, firstQuote).trim() to unquote(text.substring(firstQuote)).trim()
         } else {
-            val token = text.substringBefore(' ').trim()
-            val tail = text.substringAfter(' ', "").trim()
-            token to tail
+            unquote(text) to ""
         }
     }
 

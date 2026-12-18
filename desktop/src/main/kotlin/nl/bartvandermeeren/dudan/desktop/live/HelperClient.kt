@@ -1267,7 +1267,7 @@ class NativeHelperClient(
         call(buildJsonObject {
             put("cmd", "press")
             if (gen != null) put("gen", gen)
-            put("chord", chord)
+            put("chord", LiveKeys.normalize(chord) ?: throw UnknownLiveKey())
         })
     }
 
