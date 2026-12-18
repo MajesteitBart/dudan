@@ -19,6 +19,7 @@ internal class LiveMemory {
         @Volatile var sendingMessage = false
         @Volatile var source: HelperFrame? = null
         @Volatile var notes: String = ""
+        @Volatile var openQuestion: String = ""
         private val inputs = ArrayDeque<String>()
 
         @Synchronized fun recordInput(step: String) {
@@ -69,6 +70,7 @@ internal class LiveMemory {
     private val decisions = ArrayDeque<String>()
     private val openTasks = ArrayDeque<String>()
     private val references = ArrayDeque<String>()
+    private val screenAnchors = ArrayDeque<String>()
     private val activeThreads = LinkedHashMap<String, String>()
     private var boundRecall: ScreenRecall? = null
 
@@ -179,12 +181,25 @@ internal class LiveMemory {
     @Synchronized fun recordOpenTask(task: String) = addBoundedUnique(openTasks, task)
 
     @Synchronized fun completeOpenTask(task: String) {
-        val needle = task.trim()
+        val needle = task.trim().take(160)
         if (needle.isEmpty()) return
         openTasks.removeAll { it.equals(needle, ignoreCase = true) }
     }
 
     @Synchronized fun recordReference(reference: String) = addBoundedUnique(references, reference)
+
+    /** Historical context only. Resolve any target again against a current frame and current controls. */
+    @Synchronized fun recordAnchor(owner: Task, frame: HelperFrame, box: HelperRect, element: String = "") {
+        if (owner !== task || !box.fits(frame.imageWidth, frame.imageHeight)) return
+        val window = frame.activeWindow.ifBlank { frame.activeProcess }.take(40)
+        val name = element.trim().take(44)
+        val region = "M${frame.monitorIndex} ${box.x},${box.y} ${box.width}x${box.height} of ${frame.imageWidth}x${frame.imageHeight}"
+        addBoundedUnique(screenAnchors, listOf(window, name, region).filter { it.isNotBlank() }.joinToString(" / "))
+    }
+
+    @Synchronized fun rememberQuestion(question: String) {
+        task.openQuestion = question.trim().take(160)
+    }
 
     @Synchronized fun recordActiveThread(id: String, title: String) {
         val cleanId = id.trim().take(80)
@@ -202,28 +217,27 @@ internal class LiveMemory {
         activeThreads.remove(id.trim())
     }
 
-    /** Compact working summary of decisions, open tasks, references, active Clark threads, and recent places. */
-    @Synchronized fun workingSummary(): String = buildString {
-        if (decisions.isNotEmpty()) {
-            append("Decisions: ").append(decisions.joinToString("; "))
+    /** Keep room for each kind of reference even after a long run of corrections. */
+    @Synchronized fun workingSummary(): String = buildList {
+        fun section(name: String, items: List<String>, budget: Int) {
+            if (items.isEmpty()) return
+            val newest = buildString {
+                for (raw in items.asReversed()) {
+                    if (isNotEmpty() && length + raw.length + 2 > budget) break
+                    if (isNotEmpty()) append("; ")
+                    append(raw.take(budget).filterNot(Char::isISOControl))
+                }
+            }
+            add("$name: $newest")
         }
-        if (openTasks.isNotEmpty()) {
-            if (isNotEmpty()) append(" | ")
-            append("Open tasks: ").append(openTasks.joinToString("; "))
-        }
-        if (references.isNotEmpty()) {
-            if (isNotEmpty()) append(" | ")
-            append("Refs: ").append(references.joinToString("; "))
-        }
-        if (activeThreads.isNotEmpty()) {
-            if (isNotEmpty()) append(" | ")
-            append("Clark threads: ").append(activeThreads.entries.joinToString("; ") { "${it.key}:${it.value}" })
-        }
-        if (locations.isNotEmpty()) {
-            if (isNotEmpty()) append(" | ")
-            append("Places: ").append(locations.takeLast(4).joinToString(" -> ") { it.windowTitle.take(40) })
-        }
-    }.take(600)
+        section("Decisions", decisions, 160)
+        section("Open tasks", openTasks, 160)
+        if (task.openQuestion.isNotEmpty()) section("Awaiting answer", listOf(task.openQuestion), 160)
+        section("Refs", references, 120)
+        section("Earlier views", screenAnchors, 200)
+        section("Clark threads", activeThreads.entries.map { "${it.key}:${it.value}" }, 220)
+        section("Places", locations.takeLast(4).map { it.windowTitle.take(40) }, 120)
+    }.joinToString(" | ")
 
     /**
      * Clears screen-derived memory (recalled screen frames, active screen goal/corrections,
@@ -239,6 +253,7 @@ internal class LiveMemory {
         paused = ""
         operator = "Idle"
         locations.clear()
+        screenAnchors.clear()
         revision++
     }
 
@@ -248,6 +263,7 @@ internal class LiveMemory {
      */
     @Synchronized fun clearConversation() {
         turns.clear()
+        task.openQuestion = ""
         goalStart = 0
         decisions.clear()
         openTasks.clear()
@@ -265,6 +281,7 @@ internal class LiveMemory {
         paused = ""
         operator = "Idle"
         locations.clear()
+        screenAnchors.clear()
         decisions.clear()
         openTasks.clear()
         references.clear()
@@ -285,6 +302,10 @@ internal class LiveMemory {
         if (openTasks.isNotEmpty()) {
             put("open_tasks", buildJsonArray { openTasks.forEach { add(JsonPrimitive(it)) } })
         }
+        if (task.openQuestion.isNotEmpty()) put("awaiting_answer", task.openQuestion)
+        if (screenAnchors.isNotEmpty()) put("earlier_views", buildJsonArray {
+            screenAnchors.takeLast(2).forEach { add(JsonPrimitive(it)) }
+        })
         if (references.isNotEmpty()) {
             put("references", buildJsonArray { references.forEach { add(JsonPrimitive(it)) } })
         }
@@ -329,6 +350,7 @@ internal class LiveMemory {
         val instruction = when (kind) {
             "start", "handoff" -> text
             "correct" -> {
+                task.openQuestion = ""
                 // Keep whole refinements in order. Never truncate the middle of a constraint.
                 corrections.addLast(text)
                 while (corrections.size > 8) corrections.removeFirst()
@@ -340,6 +362,8 @@ internal class LiveMemory {
             else -> return null
         }
         if (kind == "start" || kind == "cancel") {
+            // Carry forward the last short user refinement as context, never as an active instruction.
+            if (kind == "start") corrections.lastOrNull()?.takeIf { it.length <= 160 }?.let { recordDecision(it) }
             task = Task()
             operator = "Idle"
             corrections.clear()

@@ -309,6 +309,74 @@ class LiveMemoryTest {
         assertEquals("", memory.workingSummary())
     }
 
+    @Test fun steeringAndConfirmedControlsSurviveRollOffWithoutCarryingScreenAnchorsAcrossConsent() {
+        val memory = LiveMemory()
+        val view = HelperFrame(activeWindow = "Orchard", monitorIndex = 2, jpegB64 = "private-pixels")
+        val button = HelperUiElement(77, "Harvest", "button", centerX = 155, centerY = 91)
+        memory.steer("start", "Prepare the chart")
+        memory.rememberQuestion("Which year should I include?")
+        assertTrue(memory.workingSummary().contains("Which year"))
+        memory.steer("correct", "Only the last complete year")
+        assertFalse(memory.workingSummary().contains("Which year"))
+        memory.recordVisualTarget(memory.task, view, LiveCommand.ClickElement(77), listOf(button))
+        memory.recordAnchor(memory.task, view, HelperRect(4, 8, 24, 48))
+        memory.recordActiveThread("topic", "Crop yields")
+        memory.recordOpenTask("Choose a reviewer")
+        memory.steer("start", "Check the totals")
+        repeat(40) {
+            memory.add("user", "Check row $it")
+            memory.add("Dudan", "Looked at row $it")
+        }
+        val summary = memory.plannerContext("")
+        for (detail in listOf("Only the last complete year", "Harvest", "Orchard", "M2 4,8 24x48", "topic:Crop yields", "Choose a reviewer")) {
+            assertTrue("Missing $detail from $summary", detail in summary)
+        }
+        assertFalse(summary.contains("private-pixels"))
+        val oldTask = memory.task
+        memory.clearScreenMemory()
+        memory.recordVisualTarget(oldTask, view, LiveCommand.ClickElement(77), listOf(button))
+        assertFalse(memory.workingSummary().contains("Orchard"))
+        assertFalse(memory.context().contains("Harvest"))
+        assertTrue(memory.context().contains("Crop yields"))
+        memory.clear()
+        assertTrue(memory.workingSummary().isBlank())
+    }
+
+    @Test fun anHourOfChangingTasksKeepsEveryCategoryAndAFlatPlannerPrompt() {
+        val memory = LiveMemory()
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false)
+        val view = HelperFrame(activeWindow = "Chart", jpegB64 = "local-only")
+        val sizes = mutableListOf<Int>()
+        // One exchange every five seconds. Fixed width labels isolate growth from input length.
+        repeat(720) { turn ->
+            val id = turn.toString().padStart(3, '0')
+            val goal = "Check column $id"
+            memory.steer("start", goal)
+            memory.add("user", goal)
+            memory.steer("correct", "Keep draft $id")
+            memory.add("user", "\nKeep draft $id")
+            memory.recordDecision("Choice $id " + "x".repeat(145))
+            memory.recordOpenTask("Review $id")
+            memory.recordReference("Range $id")
+            memory.recordAnchor(memory.task, view, HelperRect(15, 20, 90, 80), "Series $id")
+            memory.recordLocation("Sheet $id")
+            memory.recordActiveThread("work-$id", "Verify data $id")
+            memory.add("Dudan", "Checked column $id")
+            val summary = memory.plannerContext("Running") + "\nRecent conversation for reference only: " +
+                memory.recentForGoal().takeLast(5).joinToString("\n")
+            val request = PlannerRequest(goal, view, emptyList(), emptyList(), 1, sessionSummary = summary)
+            val prompt = StreamingPlanner.SYSTEM_INSTRUCTIONS + planner.buildUserContext(request)
+            sizes += prompt.toByteArray().size
+            assertFalse("local-only" in prompt)
+            for (item in listOf("Choice $id", "Review $id", "Range $id", "Series $id", "Sheet $id", "work-$id")) {
+                assertTrue(item in summary)
+            }
+        }
+        assertEquals(1, sizes.drop(12).distinct().size)
+        println("Vision planner text bytes at turns 1/120/360/720: " + listOf(0, 119, 359, 719).map { sizes[it] })
+        planner.close()
+    }
+
     @Test fun terraDefaultPriorityApiKeyAuthAndAdaptiveReasoning() {
         assertEquals("gpt-6.1-terra", LivePrefs.DEFAULT_PLANNER_MODEL)
         assertEquals("gpt-6.1-terra", LivePrefs().plannerModel)

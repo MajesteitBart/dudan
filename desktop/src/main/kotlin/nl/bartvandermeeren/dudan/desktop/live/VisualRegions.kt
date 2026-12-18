@@ -7,6 +7,21 @@ import javax.imageio.stream.MemoryCacheImageInputStream
 import javax.imageio.stream.MemoryCacheImageOutputStream
 import nl.bartvandermeeren.dudan.desktop.liveText
 
+internal fun LiveMemory.recordVisualTarget(
+    owner: LiveMemory.Task, frame: HelperFrame, command: LiveCommand, controls: List<HelperUiElement>,
+) {
+    when (command) {
+        is LiveCommand.ClickElement -> {
+            val target = controls.singleOrNull { it.id == command.elementId } ?: return
+            val (x, y) = frame.toImagePoint(target.centerX, target.centerY) ?: return
+            recordAnchor(owner, frame, HelperRect(x, y, 1, 1), target.name)
+        }
+        is LiveCommand.Highlight -> recordAnchor(owner, frame, HelperRect(command.x, command.y, command.width, command.height))
+        is LiveCommand.Annotate -> recordAnchor(owner, frame, HelperRect(command.x, command.y, maxOf(1, command.w), maxOf(1, command.h)))
+        else -> Unit
+    }
+}
+
 /** Tile coordinates are in overview pixels on the observed monitor, including clipped edge tiles. */
 internal fun VisualObservation.changedRegionsFrom(before: VisualObservation): List<HelperRect> {
     if (monitorIndex != before.monitorIndex || originX != before.originX || originY != before.originY ||

@@ -1509,6 +1509,7 @@ internal class LiveConversation(
 
     fun reply(text: String, kind: ConversationState.ReplyKind = ConversationState.ReplyKind.Message) {
         LiveTrace.current()?.event("route.reply", "kind" to kind.name, "text" to text)
+        if (active && kind == ConversationState.ReplyKind.Question) memory.rememberQuestion(text)
         mutable.update {
             val question = if (it.active && kind == ConversationState.ReplyKind.Question) text else it.pendingQuestion
             it.copy(reply = text, replyKind = kind, replyId = it.replyId + 1, pendingQuestion = question)

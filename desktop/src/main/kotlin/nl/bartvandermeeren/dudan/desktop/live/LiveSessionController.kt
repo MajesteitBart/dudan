@@ -3132,7 +3132,10 @@ class LiveSessionController(
         }
         val detail = run.inspection.take(helper, frame)
         checkExecutionCurrent(run.execGen)
-        if (detail != null) run.totalCaptureMs += detail.frame.captureMs
+        if (detail != null) {
+            run.totalCaptureMs += detail.frame.captureMs
+            memory.recordAnchor(run.task, frame, detail.box)
+        }
         val req = PlannerRequest(
             goal = run.effectiveGoal,
             frame = frame,
@@ -3564,6 +3567,7 @@ class LiveSessionController(
             }
             if (conversation.active) {
                 memory.operator(rawLine.take(220))
+                memory.recordVisualTarget(run.task, frame, cmd, run.currentUiElements)
                 if (isNativeInput(cmd)) {
                     run.task.finishInput(rawLine)
                     run.actedOnFrame = true
