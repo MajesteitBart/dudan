@@ -311,14 +311,15 @@ fn main() {
     // on stdin. The worker exclusively owns the active planning ticket / turn lease.
     let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (input_tx, input_rx) = mpsc::sync_channel::<Envelope>(16);
-    let input_worker = {
+    let (snapshot_tx, snapshot_rx) = mpsc::sync_channel::<Envelope>(4);
+    let spawn_worker = |name: &str, input_rx: mpsc::Receiver<Envelope>| {
         let guard = Arc::clone(&guard);
         let capture = Arc::clone(&capture);
         let stopping = Arc::clone(&stopping);
         let out_queue = stdout.rpc_queue();
         let nudger = overlay.nudger();
         thread::Builder::new()
-            .name("dudan-live-input".into())
+            .name(name.into())
             .spawn(move || {
                 let mut ticket: Option<Ticket> = None;
                 while let Ok(env) = input_rx.recv() {
@@ -346,6 +347,9 @@ fn main() {
             })
             .expect("spawn input worker")
     };
+    let input_worker = spawn_worker("dudan-live-input", input_rx);
+    // Read-only snapshots never acquire or replace the input worker's ticket.
+    let snapshot_worker = spawn_worker("dudan-live-snapshot", snapshot_rx);
 
     // Dedicated UIA RPC worker so UIA queries never block stdin `Cancel` or in-flight input.
     let (uia_tx, uia_rx) = mpsc::sync_channel::<Envelope>(8);
@@ -528,7 +532,8 @@ fn main() {
             | Command::FocusWindow { .. }
             | Command::ArrangeWindow { .. }
             | Command::LaunchApp { .. }) => {
-                if input_tx
+                let queue = if is_read_only_snapshot(&cmd, gen) { &snapshot_tx } else { &input_tx };
+                if queue
                     .try_send(Envelope {
                         id,
                         gen,
@@ -689,13 +694,19 @@ fn main() {
     guard.abort();
     capture.stop_stream();
     drop(input_tx);
+    drop(snapshot_tx);
     drop(uia_tx);
     let _ = input_worker.join();
+    let _ = snapshot_worker.join();
     let _ = uia_worker.join();
     uia.shutdown();
     hooks.stop();
     overlay.stop();
     stdout.shutdown();
+}
+
+fn is_read_only_snapshot(cmd: &Command, gen: Option<u64>) -> bool {
+    gen.is_none() && matches!(cmd, Command::Snapshot { .. })
 }
 
 fn worker_command(
@@ -949,6 +960,22 @@ fn worker_command(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_observations_without_an_input_ticket_bypass_the_input_queue() {
+        for (request, read_only) in [
+            (json!({"cmd":"snapshot","include_windows":true}), true),
+            (json!({"cmd":"snapshot","crop":{"x":-20,"y":0,"width":20,"height":10}}), true),
+            (json!({"cmd":"snapshot","gen":1}), false),
+            (json!({"cmd":"snapshot","gen":1,"lease_steps":8}), false),
+            (json!({"cmd":"authorize_turn","gen":2}), false),
+            (json!({"cmd":"press","chord":"home"}), false),
+            (json!({"cmd":"inspect_target","gen":3,"point":[-1,12]}), false),
+        ] {
+            let env: Envelope = serde_json::from_value(request).unwrap();
+            assert_eq!(is_read_only_snapshot(&env.cmd, env.gen), read_only);
+        }
+    }
 
     #[test]
     fn legacy_and_unbound_commands_cannot_reach_the_os() {

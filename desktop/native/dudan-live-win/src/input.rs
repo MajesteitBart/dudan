@@ -113,7 +113,8 @@ pub struct InputGuard {
     pub acting: AtomicBool,
     pub min_gen: AtomicU64,
     pub hooks_ready: AtomicBool,
-    dispatch: Mutex<()>,
+    // Serializes generation transitions only. Never held across OS calls.
+    control: Mutex<()>,
     injecting: AtomicU64,
     revoked: AtomicU64,
     pub last_click: Mutex<Option<Instant>>,
@@ -126,7 +127,7 @@ impl InputGuard {
             acting: AtomicBool::new(false),
             min_gen: AtomicU64::new(0),
             hooks_ready: AtomicBool::new(false),
-            dispatch: Mutex::new(()),
+            control: Mutex::new(()),
             injecting: AtomicU64::new(0),
             revoked: AtomicU64::new(0),
             last_click: Mutex::new(None),
@@ -138,7 +139,7 @@ impl InputGuard {
     }
 
     pub fn cancel_for_generation(&self, gen: Option<u64>) -> u64 {
-        let _lock = self.dispatch.lock().unwrap();
+        let _lock = self.control.lock().unwrap();
         if let Some(g) = gen {
             if g < self.min_gen.fetch_max(g, Ordering::AcqRel) {
                 return self.current_gen();
@@ -153,7 +154,7 @@ impl InputGuard {
         acting: bool,
         gen: Option<u64>,
     ) -> Result<bool, String> {
-        let _lock = self.dispatch.lock().unwrap();
+        let _lock = self.control.lock().unwrap();
         if !acting {
             if gen.is_some_and(|g| g < self.current_gen()) {
                 return Ok(false);
@@ -195,7 +196,8 @@ impl InputGuard {
         gen: u64,
         dispatch: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let _lock = self.dispatch.lock().unwrap();
+        // The input worker already serializes commands. Cancellation must
+        // revoke the hook's permission even if dispatch never returns.
         self.check_action_allowed(Some(gen))?;
         dispatch()
     }
@@ -2342,6 +2344,35 @@ mod tests {
         guard.abort();
         assert!(guard.begin_acting_for_generation(true, Some(3)).is_err());
         assert!(guard.check_action_allowed(Some(3)).is_err());
+    }
+
+    #[test]
+    fn cancellation_and_rearm_do_not_wait_for_a_stalled_dispatch() {
+        let guard = InputGuard::new();
+        guard.hooks_ready.store(true, Ordering::Release);
+        guard.begin_acting_for_generation(true, Some(11)).unwrap();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let current = &guard;
+            let stalled = scope.spawn(move || {
+                current.with_ownership(11, || {
+                    current.injecting.store(11, Ordering::Release);
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(2)).map_err(|_| "cancel blocked")?;
+                    assert!(!current.injection_live());
+                    Ok(())
+                })
+            });
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(guard.injection_live());
+            assert_eq!(guard.cancel_for_generation(Some(12)), 12);
+            assert!(!guard.injection_live());
+            assert!(guard.begin_acting_for_generation(true, Some(13)).unwrap());
+            resume.send(()).expect("cancel waited for the input worker");
+            stalled.join().unwrap().unwrap();
+            assert!(guard.check_action_allowed(Some(13)).is_ok());
+        });
     }
 
     #[test]

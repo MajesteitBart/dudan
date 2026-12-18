@@ -451,7 +451,8 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
                 && !ctx.guard.injection_live()
             {
-                ctx.guard.abort();
+                // This may be a delayed event from an already revoked generation.
+                // Suppress it without cancelling a replacement command.
                 return LRESULT(1);
             }
             if !injected {
@@ -534,7 +535,6 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 )
                 && !ctx.guard.injection_live()
             {
-                ctx.guard.abort();
                 return LRESULT(1);
             }
             let generation = ctx.guard.acting.load(Ordering::Acquire).then(|| ctx.guard.current_gen());
