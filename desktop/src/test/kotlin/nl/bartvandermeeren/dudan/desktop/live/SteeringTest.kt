@@ -255,6 +255,24 @@ class SteeringTest {
         live.stop()
     }
 
+    @Test fun takeoverBetweenAnInterruptionAndAnAsidePreventsRestart() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.decide = { ConversationIntent.Start }
+        live.speech("Find the next row", true, "one")
+        runCurrent()
+        fixture.active = backgroundScope.launch { awaitCancellation() }
+        fixture.decide = { ConversationIntent.Correct }
+        live.stableClauses.offer("aside", 2, 1, "No,", "No,", false)
+        runCurrent()
+        live.invalidatePending(keepSpeech = true)
+        fixture.decide = { ConversationIntent.Ignore }
+        live.speech("No, that's fine", true, "aside")
+        runCurrent()
+        assertEquals(listOf("Find the next row"), fixture.dispatched)
+        live.stop()
+    }
+
     @Test fun matchingRuleAndRetractedClauseCannotSupersedeWork() = runTest {
         val fixture = Fixture()
         val live = fixture.start(this)
