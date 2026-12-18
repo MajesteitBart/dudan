@@ -38,6 +38,8 @@ use crate::capture::{
 use crate::privacy;
 use crate::protocol::{MonitorInfo, RectDto, WindowInfo};
 
+mod apps_folder;
+
 /// `dwExtraInfo` tag stamped on every event Dudan injects so our low-level hooks
 /// ignore Dudan's own input and only trip on real physical user mouse/keyboard input.
 // Every low-level keyboard and mouse hook sees events from every running helper.
@@ -1657,6 +1659,8 @@ fn find_shortcuts(dir: &Path, name: &str, depth: u8, matches: &mut Vec<PathBuf>)
     }
 }
 
+const APP_NOT_FOUND: &str = "app not found in Start menu";
+
 fn resolve_app(name: &str, roots: &[PathBuf]) -> Result<String, String> {
     if name.len() > 120 || !name.starts_with(char::is_alphanumeric)
         || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '+'))
@@ -1675,7 +1679,7 @@ fn resolve_app(name: &str, roots: &[PathBuf]) -> Result<String, String> {
         }
     }
     let mut paths = shortcuts.into_values();
-    let path = paths.next().ok_or("app not found in Start menu")?;
+    let path = paths.next().ok_or(APP_NOT_FOUND)?;
     if paths.next().is_some() {
         return Err("ambiguous app name".into());
     }
@@ -1752,7 +1756,11 @@ fn validate_launch_target(raw: &str, roots: &[PathBuf]) -> Result<ValidatedLaunc
 
 pub fn launch_app(target: &str, guard: &Action<'_>) -> Result<serde_json::Value, String> {
     guard.check_start()?;
-    let spec = validate_launch_target(target, &start_menu_roots())?;
+    let spec = match validate_launch_target(target, &start_menu_roots()) {
+        Ok(spec) => spec,
+        Err(e) if e == APP_NOT_FOUND => return apps_folder::launch(target.trim(), guard),
+        Err(e) => return Err(e),
+    };
     let wide_target: Vec<u16> = spec
         .shell_target
         .encode_utf16()
