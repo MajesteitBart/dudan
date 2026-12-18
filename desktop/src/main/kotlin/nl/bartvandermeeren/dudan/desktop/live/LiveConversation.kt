@@ -215,6 +215,7 @@ internal class LiveConversation(
             it.chatGpt.subject == value.chatGpt.subject && it.chatGpt.hasDirectTokenSharing == value.chatGpt.hasDirectTokenSharing &&
             it.openAiApiKey == value.openAiApiKey &&
             it.typeSafeApiKey == value.typeSafeApiKey && it.openRouterApiKey == value.openRouterApiKey &&
+            it.conversationProvider == value.conversationProvider &&
             it.microphoneDevice == value.microphoneDevice
     } == true
 

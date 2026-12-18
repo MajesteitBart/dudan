@@ -52,6 +52,7 @@ internal class LiveTrace(private val scope: CoroutineScope, folder: File) {
             "planner" to prefs.plannerModel, "effort" to prefs.plannerReasoningEffort,
             "tier" to prefs.plannerServiceTier, "fastFirst" to prefs.fastFirst,
             "decisionModel" to prefs.decisionModel, "decisionProvider" to prefs.decisionProvider.name,
+            "conversationProvider" to prefs.conversationProvider.id,
             "stt" to prefs.sttProvider.name, "activation" to prefs.activationMode.name,
         ))
         session = recording

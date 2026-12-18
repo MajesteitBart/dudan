@@ -477,6 +477,7 @@ class DudanLiveTest {
                     openAiApiKey = "sk-live-secret-openai-999",
                     typeSafeApiKey = "  fixture-typesafe-46 ",
                     openRouterApiKey = " fixture-router-47 ",
+                    conversationProvider = ConversationProvider.OpenRouter,
                     geminiApiKey = "test-stored-key",
                     rollingContextDir = "demo-folder",
                     decisionProvider = DecisionProvider.JevClef,
@@ -510,6 +511,7 @@ class DudanLiveTest {
             assertEquals("sk-live-secret-openai-999", reloaded.openAiApiKey)
             assertEquals("fixture-typesafe-46", reloaded.typeSafeApiKey)
             assertEquals("fixture-router-47", reloaded.openRouterApiKey)
+            assertEquals(ConversationProvider.OpenRouter, reloaded.conversationProvider)
             assertEquals("test-stored-key", reloaded.geminiApiKey)
             assertEquals("demo-folder", reloaded.rollingContextDir)
             assertEquals(DecisionProvider.JevClef, reloaded.decisionProvider)
@@ -1035,6 +1037,8 @@ class DudanLiveTest {
                 waitForText("Sign in with ChatGPT")
                 onNodeWithContentDescription("TypeSafe API key").performScrollTo().performTextInput("fixture-direct")
                 onNodeWithContentDescription("OpenRouter API key").performScrollTo().performTextInput("fixture-proxy")
+                onNodeWithText("Jev via OpenRouter").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.conversationProvider == ConversationProvider.OpenRouter }
                 onNodeWithText("Save").performScrollTo().performClick()
                 waitUntil(5_000) {
                     store.prefs.value.live.typeSafeApiKey == "fixture-direct" &&
@@ -1076,6 +1080,8 @@ class DudanLiveTest {
                 waitForText("Ingelogd als user@example.test")
                 onNodeWithContentDescription("TypeSafe API-sleutel").performScrollTo()
                 onNodeWithContentDescription("OpenRouter API-sleutel").performScrollTo()
+                onNodeWithText("Automatisch").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.conversationProvider == ConversationProvider.Automatic }
                 onNodeWithText("Opslaan").performScrollTo()
                 shot("dudan-live-routing-nl")
                 onNodeWithText("OpenAI-verbinding").performScrollTo()

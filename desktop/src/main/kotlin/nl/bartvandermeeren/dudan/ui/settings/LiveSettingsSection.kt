@@ -58,6 +58,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.desktop.live.BudgetAlertLevel
 import nl.bartvandermeeren.dudan.desktop.live.CursorSpeed
+import nl.bartvandermeeren.dudan.desktop.live.ConversationProvider
 import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
 import nl.bartvandermeeren.dudan.desktop.live.LiveAudioDevices
 import nl.bartvandermeeren.dudan.desktop.live.LivePhase
@@ -317,8 +318,24 @@ fun LiveSettingsSection(vm: MainViewModel) {
             password = true,
             onSubmit = { saveAllFields() },
         )
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(stringResource(Res.string.desktop_live_conversation_provider), style = MaterialTheme.typography.labelMedium, color = Palette.TextSecondary)
+            Segmented(
+                options = listOf(
+                    ConversationProvider.Automatic to stringResource(Res.string.desktop_live_conversation_auto),
+                    ConversationProvider.OpenRouter to stringResource(Res.string.desktop_live_conversation_router),
+                    ConversationProvider.OpenAi to "OpenAI",
+                ),
+                selected = live.conversationProvider,
+                onSelect = { provider -> vm.update { setLivePrefs { it.copy(conversationProvider = provider) } } },
+            )
+        }
         Text(
-            stringResource(Res.string.desktop_live_routing_keys_detail),
+            stringResource(when (live.conversationProvider) {
+                ConversationProvider.Automatic -> Res.string.desktop_live_routing_keys_detail
+                ConversationProvider.OpenRouter -> Res.string.desktop_live_routing_router_detail
+                ConversationProvider.OpenAi -> Res.string.desktop_live_routing_openai_detail
+            }),
             style = MaterialTheme.typography.bodySmall,
             color = Palette.TextSecondary,
         )

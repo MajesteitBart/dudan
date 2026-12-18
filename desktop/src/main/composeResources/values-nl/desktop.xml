@@ -167,7 +167,12 @@
     <string name="desktop_live_api_keys">API-sleutels</string>
     <string name="desktop_live_typesafe_key">TypeSafe API-sleutel</string>
     <string name="desktop_live_openrouter_key">OpenRouter API-sleutel</string>
-    <string name="desktop_live_routing_keys_detail">TypeSafe en OpenRouter zijn optioneel. Dudan stuurt je woorden en context zoals venstertitels eerst naar TypeSafe, dan naar OpenRouter en daarna naar OpenAI. Dudan slaat diensten zonder sleutel over en stopt bij het eerste geldige antwoord.</string>
+    <string name="desktop_live_conversation_provider">Wie interpreteert je gesproken opdrachten?</string>
+    <string name="desktop_live_conversation_auto">Automatisch</string>
+    <string name="desktop_live_conversation_router">Jev via OpenRouter</string>
+    <string name="desktop_live_routing_keys_detail">Dudan stuurt je woorden en context zoals venstertitels eerst naar Jev bij TypeSafe, dan naar Jev via OpenRouter en daarna naar OpenAI. Dudan slaat diensten zonder sleutel over en stopt bij het eerste geldige antwoord.</string>
+    <string name="desktop_live_routing_router_detail">Dudan stuurt je woorden en context zoals venstertitels naar Jev via OpenRouter. Als de sleutel ontbreekt of de dienst uitvalt, probeert Dudan OpenAI.</string>
+    <string name="desktop_live_routing_openai_detail">Alleen OpenAI ontvangt je woorden en context zoals venstertitels om je opdrachten te begrijpen.</string>
     <string name="desktop_live_save_keys">Opslaan</string>
     <string name="desktop_live_save_changes">Wijzigingen opslaan</string>
     <string name="desktop_live_keys_saved">Opgeslagen op deze pc.</string>
