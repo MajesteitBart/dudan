@@ -260,20 +260,20 @@ impl Table {
 }
 
 pub(super) unsafe fn batch(
-    auto: &IUIAutomation,
+    auto: &Automation,
     hwnd: HWND,
     scope: Scope,
     deadline: Instant,
 ) -> windows::core::Result<Table> {
-    let req = build_cache_request(auto)?;
-    req.SetTreeScope(TreeScope_Subtree)?;
-    // Let UIA discard offscreen rows before marshalling their names and IDs.
-    // The local viewport check still clips partly visible controls and handles
-    // providers that mark an entire scrolling document as visible.
-    let visible = auto.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?;
-    req.SetTreeFilter(&auto.CreateAndCondition(&auto.ControlViewCondition()?, &visible)?)?;
-    req.SetAutomationElementMode(AutomationElementMode_None)?;
-    let root = auto.ElementFromHandleBuildCache(hwnd, &req)?;
+    if Instant::now() >= deadline {
+        return Ok(Table {
+            truncated: true,
+            ..Default::default()
+        });
+    }
+    let root = auto
+        .client
+        .ElementFromHandleBuildCache(hwnd, &auto.subtree)?;
     let mut table = Table::default();
     let mut stack = vec![(root, scope, 0usize)];
     let mut visited = 0;

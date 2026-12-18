@@ -7,7 +7,7 @@ use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 const SLOTS: usize = 3;
-const MAX_AGE: Duration = Duration::from_millis(240);
+const MAX_AGE: Duration = Duration::from_millis(150);
 pub(super) const IDLE: Duration = Duration::from_millis(500);
 static REVISIONS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 
@@ -138,7 +138,7 @@ impl Cache {
 
     pub unsafe fn read(
         &mut self,
-        auto: &IUIAutomation,
+        auto: &Automation,
         hwnd: HWND,
         scope: Scope,
         deadline: Instant,
@@ -195,9 +195,38 @@ impl Cache {
     }
 }
 
+// Do not queue more work for a stalled provider while its previous call
+// unwinds. Other HWNDs and fresh point validation remain available.
+#[derive(Default)]
+pub(super) struct Backoff(std::collections::VecDeque<(usize, Instant)>);
+
+impl Backoff {
+    pub fn blocked(&mut self, hwnd: usize, now: Instant) -> bool {
+        self.0.retain(|(_, until)| *until > now);
+        self.0.iter().any(|(target, _)| *target == hwnd)
+    }
+
+    pub fn record(&mut self, hwnd: usize, now: Instant) {
+        if self.0.len() >= 16 {
+            self.0.pop_front();
+        }
+        self.0.push_back((hwnd, now + Duration::from_millis(350)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_stalled_provider_does_not_block_another_and_can_recover() {
+        let mut backoff = Backoff::default();
+        let now = Instant::now();
+        backoff.record(4, now);
+        assert!(backoff.blocked(4, now));
+        assert!(!backoff.blocked(7, now));
+        assert!(!backoff.blocked(4, now + Duration::from_millis(351)));
+    }
 
     #[test]
     fn changed_or_expired_window_cannot_reuse_rows() {

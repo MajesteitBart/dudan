@@ -3,7 +3,7 @@ mod tree;
 
 pub use cache::invalidate;
 use std::collections::HashSet;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tree::{Node, Scope};
@@ -26,6 +26,7 @@ use crate::protocol::{RectDto, UiElementDto};
 const DEFAULT_MAX_ELEMENTS: usize = 200;
 const MAX_ELEMENTS_CAP: usize = 512;
 const DEFAULT_BUDGET_MS: u64 = 145;
+const CHECK_BUDGET_MS: u64 = 65;
 const MIN_BUDGET_MS: u64 = 20;
 const MAX_BUDGET_MS: u64 = 250;
 const MAX_VISITED_NODES: usize = 16384;
@@ -101,6 +102,7 @@ enum UiaJob {
 pub struct UiaService {
     scans: Option<mpsc::SyncSender<UiaJob>>,
     checks: Option<mpsc::SyncSender<UiaJob>>,
+    stalled: Mutex<cache::Backoff>,
 }
 
 impl UiaService {
@@ -108,6 +110,7 @@ impl UiaService {
         Self {
             scans: spawn_uia_worker(),
             checks: spawn_uia_worker(),
+            stalled: Mutex::default(),
         }
     }
 
@@ -142,7 +145,7 @@ impl UiaService {
         focused_only: bool,
     ) -> Result<UiElementsResult, String> {
         let started = Instant::now();
-        let (hwnd, title, process, win_rect) = resolve_and_guard_target_hwnd(hwnd_opt)?;
+        let hwnd = target_handle(hwnd_opt)?;
         let limit = max_elements
             .unwrap_or(DEFAULT_MAX_ELEMENTS)
             .clamp(1, MAX_ELEMENTS_CAP);
@@ -152,25 +155,41 @@ impl UiaService {
                 .clamp(MIN_BUDGET_MS, MAX_BUDGET_MS),
         );
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.send(UiaJob::List {
-            hwnd: hwnd.0 as usize,
-            max_elements: limit,
-            focused_only,
-            deadline: started + budget,
-            reply: reply_tx,
-        })?;
+        let blocked = !focused_only
+            && self
+                .stalled
+                .lock()
+                .unwrap()
+                .blocked(hwnd.0 as usize, started);
+        if !blocked {
+            self.send(UiaJob::List {
+                hwnd: hwnd.0 as usize,
+                max_elements: limit,
+                focused_only,
+                deadline: started + budget,
+                reply: reply_tx,
+            })?;
+        } else {
+            drop(reply_tx);
+        }
         match reply_rx.recv_timeout(budget.saturating_sub(started.elapsed())) {
             Ok(res) => res,
             Err(_) => {
+                if !blocked && !focused_only {
+                    self.stalled
+                        .lock()
+                        .unwrap()
+                        .record(hwnd.0 as usize, Instant::now());
+                }
                 let ms = started.elapsed().as_millis() as u64;
                 Ok(UiElementsResult {
                     hwnd: hwnd.0 as usize as i64,
-                    active_window: title,
-                    active_process: process,
-                    window_rect: win_rect,
+                    active_window: String::new(),
+                    active_process: String::new(),
+                    window_rect: RectDto::default(),
                     elements: Vec::new(),
                     total: 0,
-                    truncated: false,
+                    truncated: true,
                     timed_out: true,
                     uia_ms: ms,
                     capture_ms: ms,
@@ -192,7 +211,7 @@ impl UiaService {
         if trimmed.is_empty() {
             return Err("empty ui query".into());
         }
-        let (hwnd, _, _, _) = resolve_and_guard_target_hwnd(hwnd_opt)?;
+        let hwnd = target_handle(hwnd_opt)?;
         let limit = max_elements.unwrap_or(10).clamp(1, MAX_ELEMENTS_CAP);
         let budget = Duration::from_millis(
             timeout_ms
@@ -200,17 +219,32 @@ impl UiaService {
                 .clamp(MIN_BUDGET_MS, MAX_BUDGET_MS),
         );
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.send(UiaJob::Find {
-            hwnd: hwnd.0 as usize,
-            query: trimmed.clone(),
-            control_type,
-            max_elements: limit,
-            deadline: started + budget,
-            reply: reply_tx,
-        })?;
+        let blocked = self
+            .stalled
+            .lock()
+            .unwrap()
+            .blocked(hwnd.0 as usize, started);
+        if !blocked {
+            self.send(UiaJob::Find {
+                hwnd: hwnd.0 as usize,
+                query: trimmed.clone(),
+                control_type,
+                max_elements: limit,
+                deadline: started + budget,
+                reply: reply_tx,
+            })?;
+        } else {
+            drop(reply_tx);
+        }
         match reply_rx.recv_timeout(budget.saturating_sub(started.elapsed())) {
             Ok(res) => res,
             Err(_) => {
+                if !blocked {
+                    self.stalled
+                        .lock()
+                        .unwrap()
+                        .record(hwnd.0 as usize, Instant::now());
+                }
                 let ms = started.elapsed().as_millis() as u64;
                 Ok(FindUiElementResult {
                     hwnd: hwnd.0 as usize as i64,
@@ -236,7 +270,7 @@ impl UiaService {
         timeout_ms: Option<u64>,
     ) -> Result<ValidateUiElementResult, String> {
         let started = Instant::now();
-        let (hwnd, _, _, _) = resolve_and_guard_target_hwnd(hwnd_opt)?;
+        let hwnd = target_handle(hwnd_opt)?;
         let point = x.zip(y);
         if point.is_none()
             && name.as_deref().map(str::trim).unwrap_or("").is_empty()
@@ -250,7 +284,7 @@ impl UiaService {
         }
         let budget = Duration::from_millis(
             timeout_ms
-                .unwrap_or(DEFAULT_BUDGET_MS)
+                .unwrap_or(CHECK_BUDGET_MS)
                 .clamp(MIN_BUDGET_MS, MAX_BUDGET_MS),
         );
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -279,12 +313,7 @@ impl UiaService {
     }
 }
 
-fn resolve_and_guard_target_hwnd(
-    hwnd_opt: Option<i64>,
-) -> Result<(HWND, String, String, RectDto), String> {
-    if !privacy::unlocked() {
-        return Err(privacy::BLOCKED.into());
-    }
+fn target_handle(hwnd_opt: Option<i64>) -> Result<HWND, String> {
     let hwnd = match hwnd_opt {
         Some(h) if h > 0 => HWND(h as usize as *mut std::ffi::c_void),
         _ => unsafe { GetForegroundWindow() },
@@ -292,6 +321,16 @@ fn resolve_and_guard_target_hwnd(
     if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return Err("target window unavailable".into());
     }
+    Ok(hwnd)
+}
+
+fn resolve_and_guard_target_hwnd(
+    hwnd_opt: Option<i64>,
+) -> Result<(HWND, String, String, RectDto), String> {
+    if !privacy::unlocked() {
+        return Err(privacy::BLOCKED.into());
+    }
+    let hwnd = target_handle(hwnd_opt)?;
     let process = process_name_for_hwnd(hwnd);
     let title = window_title(hwnd);
     if process.is_empty() || !privacy::permitted(&title, &process) || !privacy::shareable(hwnd) {
@@ -324,7 +363,7 @@ fn spawn_uia_worker() -> Option<mpsc::SyncSender<UiaJob>> {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
                 return;
             }
-            let automation = create_automation();
+            let mut automation = Automation::new();
             let mut snapshots = cache::Cache::default();
             loop {
                 let received = rx.recv_timeout(cache::IDLE);
@@ -334,6 +373,9 @@ fn spawn_uia_worker() -> Option<mpsc::SyncSender<UiaJob>> {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 };
+                if automation.is_none() && !matches!(job, UiaJob::Shutdown) {
+                    automation = Automation::new();
+                }
                 match job {
                     UiaJob::Shutdown => break,
                     UiaJob::List {
@@ -437,6 +479,38 @@ unsafe fn create_automation() -> Option<IUIAutomation> {
     CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
 }
 
+// All COM objects here are created, used and released on the same MTA worker.
+struct Automation {
+    client: IUIAutomation,
+    single: IUIAutomationCacheRequest,
+    subtree: IUIAutomationCacheRequest,
+}
+
+impl Automation {
+    unsafe fn new() -> Option<Self> {
+        let client = create_automation()?;
+        let single = build_cache_request(&client).ok()?;
+        let subtree = build_cache_request(&client).ok()?;
+        subtree.SetTreeScope(TreeScope_Subtree).ok()?;
+        // Filter offscreen rows before marshalling names and IDs across processes.
+        let visible = client
+            .CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())
+            .ok()?;
+        let filter = client
+            .CreateAndCondition(&client.ControlViewCondition().ok()?, &visible)
+            .ok()?;
+        subtree.SetTreeFilter(&filter).ok()?;
+        subtree
+            .SetAutomationElementMode(AutomationElementMode_None)
+            .ok()?;
+        Some(Self {
+            client,
+            single,
+            subtree,
+        })
+    }
+}
+
 unsafe fn build_cache_request(
     auto: &IUIAutomation,
 ) -> windows::core::Result<IUIAutomationCacheRequest> {
@@ -501,7 +575,7 @@ pub fn clean_element_name(raw: &str) -> String {
 // Focus is global. Trace it to a native root before exposing even the element name.
 // A missing parent, another app taking focus or a slow provider yields no match.
 unsafe fn focused_in_window(
-    auto: &IUIAutomation,
+    auto: &Automation,
     hwnd: HWND,
     request: &IUIAutomationCacheRequest,
     deadline: Instant,
@@ -509,8 +583,8 @@ unsafe fn focused_in_window(
     if GetForegroundWindow() != hwnd {
         return None;
     }
-    let focus = auto.GetFocusedElementBuildCache(request).ok()?;
-    let walker = auto.ControlViewWalker().ok()?;
+    let focus = auto.client.GetFocusedElementBuildCache(request).ok()?;
+    let walker = auto.client.ControlViewWalker().ok()?;
     let mut node = focus.clone();
     for _ in 0..MAX_TREE_DEPTH {
         if Instant::now() >= deadline {
@@ -543,7 +617,7 @@ unsafe fn focused_in_window(
 }
 
 unsafe fn collect_window_elements(
-    auto: &IUIAutomation,
+    auto: &Automation,
     hwnd: HWND,
     max_elements: usize,
     budget: Duration,
@@ -571,8 +645,7 @@ unsafe fn collect_window_elements(
     }
 
     if focused_only {
-        let elem_req = build_cache_request(auto).map_err(|_| "uia_unavailable")?;
-        let elements: Vec<_> = focused_in_window(auto, hwnd, &elem_req, deadline)
+        let elements: Vec<_> = focused_in_window(auto, hwnd, &auto.single, deadline)
             .into_iter()
             .collect();
         let ms = started.elapsed().as_millis() as u64;
@@ -623,18 +696,24 @@ unsafe fn collect_window_elements(
         },
         ..Default::default()
     };
+    // Leave room to sort and return partial rows before the RPC deadline.
+    let scan_deadline = deadline - Duration::from_millis(8).min(budget / 3);
     let batch = if let Some(cache) = cache {
-        cache.read(auto, surface, scope, deadline)
+        cache.read(auto, surface, scope, scan_deadline)
     } else {
-        tree::batch(auto, surface, scope, deadline).map(|t| {
+        tree::batch(auto, surface, scope, scan_deadline).map(|t| {
             let partial = t.truncated;
             (t.finish(), partial)
         })
     };
-    let timed_out = Instant::now() >= deadline || batch.is_err();
+    let timed_out = Instant::now() >= deadline
+        || batch.is_err()
+        || batch
+            .as_ref()
+            .is_ok_and(|(rows, partial)| *partial && rows.is_empty());
     let (mut elements, partial) = batch.unwrap_or_default();
     let total = elements.len();
-    let truncated = partial || total > max_elements;
+    let truncated = timed_out || partial || total > max_elements;
     elements.truncate(max_elements);
     let ms = started.elapsed().as_millis() as u64;
     Ok(UiElementsResult {
@@ -699,7 +778,7 @@ fn unique_match(matches: &[UiElementDto], query: &str) -> Option<UiElementDto> {
 }
 
 unsafe fn run_find_element(
-    auto: &IUIAutomation,
+    auto: &Automation,
     hwnd: HWND,
     query: &str,
     control_type: Option<&str>,
@@ -804,7 +883,7 @@ fn resolve_hit(
 }
 
 unsafe fn point_target(
-    auto: &IUIAutomation,
+    auto: &Automation,
     hwnd: HWND,
     point: (i32, i32),
     name: Option<&str>,
@@ -823,11 +902,11 @@ unsafe fn point_target(
     }
     let (_, _, _, viewport) =
         resolve_and_guard_target_hwnd(Some(surface.0 as i64)).map_err(|_| "window_changed")?;
-    let request = build_cache_request(auto).map_err(|_| "uia_unavailable")?;
     let hit = auto
-        .ElementFromPointBuildCache(pos, &request)
+        .client
+        .ElementFromPointBuildCache(pos, &auto.single)
         .map_err(|_| "not_found")?;
-    let walker = auto.RawViewWalker().map_err(|_| "uia_unavailable")?;
+    let walker = auto.client.RawViewWalker().map_err(|_| "uia_unavailable")?;
     let mut current = Some(hit);
     let mut wrong_window = false;
     let chain = std::iter::from_fn(|| {
@@ -844,7 +923,9 @@ unsafe fn point_target(
         if native != surface
             && (matches!(node.role, "" | "heading") || node.is_composite_part(role))
         {
-            current = walker.GetParentElementBuildCache(&element, &request).ok();
+            current = walker
+                .GetParentElementBuildCache(&element, &auto.single)
+                .ok();
         }
         Some(node)
     })
@@ -860,7 +941,7 @@ unsafe fn point_target(
 }
 
 unsafe fn run_validate_element(
-    auto: &IUIAutomation,
+    auto: &Automation,
     hwnd: HWND,
     point: Option<(i32, i32)>,
     name: Option<&str>,
@@ -910,8 +991,9 @@ mod tests {
     fn document_timings() {
         let service = UiaService::new();
         let mut best = None;
-        let mut count = 0;
+        let mut count = (0, 0, 0);
         let mut scanned = 0;
+        let mut failed = 0;
         let mut timed_out = 0;
         for w in crate::input::list_windows()
             .into_iter()
@@ -919,6 +1001,7 @@ mod tests {
         {
             let hwnd = Some(w.hwnd as i64);
             let Ok(result) = service.list_elements(hwnd, Some(512), Some(250), false) else {
+                failed += 1;
                 continue;
             };
             scanned += 1;
@@ -928,12 +1011,18 @@ mod tests {
                 .iter()
                 .filter(|e| e.control_type == "link")
                 .count();
-            if links > count {
-                count = links;
+            let docs = result
+                .elements
+                .iter()
+                .filter(|e| e.control_type == "document")
+                .count();
+            let score = (links, docs, result.elements.len());
+            if score > count {
+                count = score;
                 best = hwnd;
             }
         }
-        println!("scanned={scanned} timed_out={timed_out} links={count}");
+        println!("scanned={scanned} failed={failed} timed_out={timed_out} links={} documents={} controls={}", count.0, count.1, count.2);
         service.shutdown();
         if best.is_some() {
             measure(best);
@@ -946,6 +1035,8 @@ mod tests {
         let mut counts = Vec::new();
         let mut timeouts = 0;
         let mut identified = 0;
+        let mut truncated = 0;
+        let mut links = 0;
         for _ in 0..30 {
             let start = Instant::now();
             let result = service
@@ -953,6 +1044,12 @@ mod tests {
                 .unwrap();
             times.push(start.elapsed().as_micros());
             counts.push(result.elements.len());
+            truncated += usize::from(result.truncated);
+            links += result
+                .elements
+                .iter()
+                .filter(|e| e.control_type == "link")
+                .count();
             identified += result
                 .elements
                 .iter()
@@ -964,7 +1061,7 @@ mod tests {
         service.shutdown();
         let cold = times[0];
         times.sort();
-        println!("identified={identified} n={} cold_us={} mean_us={} p50_us={} p95_us={} timeouts={} controls={}..{}",
+        println!("links={links} truncated={truncated} identified={identified} n={} cold_us={} mean_us={} p50_us={} p95_us={} timeouts={} controls={}..{}",
             times.len(), cold, times.iter().sum::<u128>() / times.len() as u128,
             times[14], times[28], timeouts, counts.iter().min().unwrap(), counts.iter().max().unwrap());
     }
