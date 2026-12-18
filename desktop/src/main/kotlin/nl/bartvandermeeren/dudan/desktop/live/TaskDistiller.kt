@@ -35,19 +35,6 @@ object TaskDistiller {
         "ai" to "AI",
         "llm" to "LLM",
         "vpn" to "VPN",
-        "github" to "GitHub",
-        "youtube" to "YouTube",
-        "chatgpt" to "ChatGPT",
-        "openai" to "OpenAI",
-        "minecraft" to "Minecraft",
-        "dudan" to "Dudan",
-        "notepad" to "Notepad",
-        "kladblok" to "Kladblok",
-        "outlook" to "Outlook",
-        "slack" to "Slack",
-        "chrome" to "Chrome",
-        "obsidian" to "Obsidian",
-        "powerpoint" to "PowerPoint",
     )
 
     fun distill(rawUtterance: String, maxWords: Int = 6, maxChars: Int = 38): String {
@@ -113,12 +100,6 @@ object TaskDistiller {
                 else -> liveText("Scroll right", "Naar rechts scrollen")
             }
             is LiveCommand.FocusWindow -> liveText("Switch to ${target(first.query)}", "Naar ${target(first.query)}")
-            is LiveCommand.ExcelBarChart -> liveText("Add a bar chart", "Staafdiagram toevoegen")
-            is LiveCommand.ExcelTable -> if (first.barTitle == null) {
-                liveText("Create Excel table", "Excel-tabel maken")
-            } else {
-                liveText("Create table and chart", "Tabel en grafiek maken")
-            }
             is LiveCommand.TypeText -> liveText("Type text", "Tekst typen")
             is LiveCommand.Press -> when (first.chord.lowercase()) {
                 "ctrl+t" -> liveText("New tab", "Nieuw tabblad")
@@ -172,7 +153,6 @@ object TaskDistiller {
             } else liveText("Highlight item", "Onderdeel markeren")
             LiveCommand.ClearAnnotations, is LiveCommand.ClearMarks -> liveText("Clear highlights", "Markeringen wissen")
             is LiveCommand.SetSpeed -> liveText("Change cursor speed", "Cursorsnelheid wijzigen")
-            is LiveCommand.LearnMacro -> liveText("Save shortcut", "Snelkoppeling opslaan")
             LiveCommand.PauseAlwaysOn -> liveText("Pause listening", "Luisteren pauzeren")
             LiveCommand.Stop -> liveText("Stop", "Stoppen")
             else -> distill(fallbackUtterance)

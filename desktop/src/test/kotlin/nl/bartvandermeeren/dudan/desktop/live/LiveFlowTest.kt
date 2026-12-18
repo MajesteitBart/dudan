@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import kotlinx.coroutines.*
+import kotlinx.serialization.json.JsonObject
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.Script
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.TranscriptReplay
@@ -18,16 +19,22 @@ class LiveFlowTest {
         while (!condition()) delay(5)
     }
 
-    private fun journey(helper: LiveHelper, block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit) =
+    private fun journey(
+        helper: LiveHelper,
+        rules: Map<String, JsonObject> = emptyMap(),
+        block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit,
+    ) =
         runBlocking {
             val scope = CoroutineScope(coroutineContext + SupervisorJob())
             val script = Script()
-            val http = OkHttpClient.Builder().addInterceptor(script).build()
+            val http = OkHttpClient.Builder().apply {
+                if (rules.isNotEmpty()) withRuleResponses(rules)
+            }.addInterceptor(script).build()
             val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
             lateinit var speech: TranscriptReplay
             val live = LiveSessionController(
                 scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
-                prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http),
+                prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http), ruleClient = http,
                 speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
             try {
@@ -61,7 +68,7 @@ class LiveFlowTest {
 
     @Test fun directControlsAreSingleExplicitTargetsOnly() {
         assertEquals("Downloads", directControlName("Dudan, klik op de Downloads."))
-        assertEquals("Downloads", directControlName("Can you open Downloads please?"))
+        assertNull(directControlName("Can you open Downloads please?"))
         for (text in listOf(
             "Draw a banana", "Open Settings and turn off sound", "Open Mail. Type hello",
             "Open Downloads en verwijder de eerste", "Maak een aap", "Summarize this page in my notes",
@@ -69,10 +76,10 @@ class LiveFlowTest {
         val grammar = LocalCommandGrammar()
         assertNull(grammar.matchAction("Druk op de knop"))
         assertEquals(listOf(LiveCommand.Press("ctrl+tab")), grammar.match("Press ctrl tab"))
-        assertEquals(listOf(LiveCommand.Press("ctrl+minus")), grammar.match("Kan je even uitzoomen nu?"))
+        assertNull(grammar.match("Kan je even uitzoomen nu?"))
         val controls = List(60) { HelperUiElement(it, if (it == 45) "Archived notices" else "Other $it") }
         assertEquals("45", controls.forSelection("my archived messages").first().id)
-        assertEquals("tldraw", (grammar.matchAction("Open tldraw office") as LocalActionResult.LaunchApp).appId)
+        assertNull(grammar.matchAction("Open tldraw office"))
     }
 
     @Test fun partialReadsOnceAndClickRequiresAFinalEvenWhenFocusChanges() {
@@ -113,11 +120,11 @@ class LiveFlowTest {
             }
         }) { now }
         runBlocking {
-            lookup.prepare(this, "Open Reports")
+            lookup.prepare(this, "Click Reports")
             yield()
             window = 4L
             assertEquals(4L, lookup.take(window)?.hwnd)
-            lookup.prepare(this, "Open Reports")
+            lookup.prepare(this, "Click Reports")
             yield()
             now += 1_000L
             lookup.take(window)
@@ -133,12 +140,12 @@ class LiveFlowTest {
         }
     }
 
-    @Test fun unchangedOpenIsCheckedWithoutReplayingEvenIfTheReadOnlyModelSuggestsIt() {
+    @Test fun unchangedClickIsCheckedWithoutReplayingEvenIfTheReadOnlyModelSuggestsIt() {
         val base = FakeLiveHelper(capabilities = setOf("uia"))
         base.uiElements.add(HelperUiElement(1, "Reports", "button", centerX = 100, centerY = 200))
         journey(base) { live, script, speech ->
             script.responses.add("click 100 200 \"Reports\"\ndone \"The reports page is still closed.\"")
-            speech.finish("Open Reports")
+            speech.finish("Click Reports")
             until { live.conversation.state.value.reply.contains("still closed") }
             assertEquals(ConversationState.ReplyKind.Message, live.conversation.state.value.replyKind)
             assertEquals(1, base.actions.count { it.startsWith("click:") })
@@ -193,44 +200,79 @@ class LiveFlowTest {
             speech.finish("No, that's fine")
             until { script.prompts.size == 2 && live.conversation.state.value.thinking == 0 }
             assertTrue(base.isHelperActing)
+            script.responses.addAll(listOf("focus \"Notepad\"", "ask \"Which note?\""))
             speech.finish("Actually, switch to Notepad.")
-            until { base.actions.any { it.startsWith("focus:") } }
-            assertEquals(2, script.prompts.size)
+            until { live.conversation.state.value.pendingQuestion == "Which note?" }
+            assertEquals(1, base.actions.count { it.startsWith("focus:") })
             script.responses.add("click 200 200 \"Invoices\"")
             speech.finish("Find yesterday's invoices")
             until { starts == 2 }
             speech.finish("Nee. Wacht.")
             until { !base.isHelperActing }
             assertTrue(live.conversation.active)
-            assertEquals(3, script.prompts.size)
+            assertEquals(4, script.prompts.size)
             assertFalse(base.actions.any { it.startsWith("click:") })
         }
     }
 
-    @Test fun aRevisedClauseBoundaryDoesNotRepeatAnEarlyStep() {
-        val base = FakeLiveHelper()
-        val ready = CompletableDeferred<Unit>()
-        val helper = object : LiveHelper by base {
-            override suspend fun listWindows() = if (ready.isCompleted) {
-                listOf(HelperWindow(7, "Notepad", "notepad.exe", focused = true))
-            } else base.listWindows()
-        }
-        journey(helper) { live, script, _ ->
-            val session = live.conversation
-            session.speech("Open Notepad.", false, "a", earlyActionableClause = "Open Notepad.")
-            until { base.actions.any { it == "launch:notepad" } }
-            session.speech("Open Notepad and type hello", true, "a")
-            delay(100)
-            assertFalse(base.actions.any { it.startsWith("type:") })
-            ready.complete(Unit)
-            until { base.actions.contains("type:hello") }
-            assertEquals(1, base.actions.count { it == "launch:notepad" })
-            assertTrue(script.prompts.isEmpty())
-            assertTrue(script.plans.isEmpty())
+    @Test fun destinationsAndSpreadsheetRequestsReachTheVisualPlannerIntact() {
+        for (request in listOf(
+            "Go to Wikipedia and find the Dom Tower",
+            "On English Wikipedia, open the Dom Tower article.",
+            "Ga naar Wikipedia en zoek de eerste drie generaties van de Volkswagen Golf variant.",
+            "Ga naar Wikipedia en zoek de eerste drie generaties van de Golf Variant. Geef per model de bouwjaren, een motor en een foto.",
+            "Go to YouTube and find three videos about a glass floor.",
+            "Go to YouTube and find three videos about a glass floor. Include an installation and a test.",
+            "Ga naar YouTube en zoek drie video's over infinity mirrors in de vloer.",
+            "In Excel, create a table of sales by store with Berlin 25, Paris 41 and London 33. Add a bar chart called Sales by store.",
+            "Maak in Excel een tabel van bezoekers per dag met maandag 36, dinsdag 18 en woensdag 42. Voeg een staafdiagram toe.",
+            "Make an Excel table with 11 apples and 7 pears and a bar chart.",
+            "Switch to Excel and make a table with apples 3 and pears 9.",
+            "Add a bar chart",
+            "Voeg een staafdiagram toe",
+            "Open GitHub and show me the issues we missed last week",
+            "Go back to the previous window and zoom in.",
+            "Open tldraw office",
+            "Bring up KiCad and zoom in on the connector.",
+            "Zet de kleurenkiezer van Krita naast het tekenvlak.",
+        )) {
+            val helper = FakeLiveHelper()
+            journey(helper) { live, script, speech ->
+                script.responses.add("ask \"Which item?\"")
+                speech.finish(request)
+                until { live.conversation.state.value.pendingQuestion == "Which item?" }
+                assertTrue(request, script.plans.single().startsWith("Goal: $request"))
+                assertEquals(request, 1, script.images.single().size)
+                assertFalse(request, helper.actions.any { it.startsWith("launch:") || it.startsWith("type:") })
+            }
         }
     }
 
-    @Test fun anExplicitCompletedSwitchCanInterruptBeforeFinalAndIsNeverRepeated() {
+    @Test fun onlyPlannerCanLaunchAndTheNextStepNeedsAnotherObservation() {
+        for ((request, target) in listOf(
+            "Ga naar Wikipedia" to "https://nl.wikipedia.org/",
+            "Go to YouTube" to "https://www.youtube.com/",
+            "Open Notepad and type hello" to "Notepad",
+            "Start FreeCAD and show the drawing" to "FreeCAD",
+        )) {
+            val helper = FakeLiveHelper(allWindows = listOf(HelperWindow(77, "Window", "app.exe", focused = true)))
+            journey(helper) { live, script, _ ->
+                val prefix = request.substringBefore(" and ")
+                live.conversation.speech(prefix, false, "item", earlyActionableClause = prefix)
+                yield()
+                assertFalse(helper.actions.any { it.startsWith("launch:") })
+                script.responses.addAll(listOf("launch \"$target\"\ntype \"stale\"", "ask \"Which item?\""))
+                live.conversation.speech(request, true, "item")
+                until { live.conversation.state.value.pendingQuestion == "Which item?" }
+                assertEquals(listOf("launch:$target"), helper.actions.filter { it.startsWith("launch:") })
+                assertFalse(helper.actions.any { it.startsWith("type:") })
+                assertEquals(2, script.images.size)
+                assertTrue(script.plans.first().startsWith("Goal: $request"))
+            }
+        }
+    }
+
+    @Test fun completedSwitchUsesPlannerAndIsNeverRepeated() {
         val base = FakeLiveHelper(allWindows = listOf(HelperWindow(7, "Notepad", "notepad.exe")))
         base.clickDelayMs = 10_000
         var started = false
@@ -247,31 +289,154 @@ class LiveFlowTest {
             val switch = "Actually, switch to Notepad."
             val clause = BilingualClauseAnalyzer.analyze(switch, isSettling = false).earlyActionableClause
             session.speech(switch, false, "change", earlyActionableClause = clause)
-            until { base.actions.any { it.startsWith("focus") } }
+            assertFalse(base.actions.any { it.startsWith("focus") })
+            script.responses.addAll(listOf("focus \"Notepad\"", "ask \"Which note?\""))
             session.speech("Actually switch to Notepad", true, "change")
             yield()
-            until { session.state.value.thinking == 0 }
+            until { session.state.value.pendingQuestion == "Which note?" }
             assertEquals(1, base.actions.count { it.startsWith("focus") })
             assertFalse(base.actions.any { it.startsWith("click:") })
-            assertEquals(1, script.prompts.size)
+            assertEquals(2, script.prompts.size)
         }
     }
 
-    @Test fun anAcceptedSlowLaunchKeepsTheRestOfTheGoalForTheNextScreen() {
-        val base = FakeLiveHelper()
-        journey(base) { live, script, _ ->
-            script.responses.add("ask \"Is Notepad still starting?\"")
-            val session = live.conversation
-            session.speech("Open Notepad", false, "slow", earlyActionableClause = "Open Notepad")
-            until { base.actions.contains("launch:notepad") }
-            session.speech("Open Notepad and type hello", true, "slow")
-            until { session.state.value.thinking == 0 && live.state.value.lastTelemetry != null }
-            assertEquals(1, base.actions.count { it.startsWith("launch:") })
-            assertFalse(base.actions.any { it.startsWith("type:") })
-            until { script.plans.isNotEmpty() || session.state.value.pendingQuestion.isNotBlank() }
-            val prompt = script.plans.single()
-            assertTrue("type hello" in prompt)
-            assertTrue("Open Notepad" in prompt && "already accepted" in prompt)
+    @Test fun plannerNamesWindowsForSideBySidePlacementAcrossMonitors() {
+        val helper = FakeLiveHelper(allWindows = listOf(
+            HelperWindow(20, "Zen Browser", "zen.exe", monitorIndex = 0, focused = true),
+            HelperWindow(55, "Notepad", "notepad.exe", monitorIndex = 1),
+        ))
+        journey(helper) { live, script, speech ->
+            script.responses.addAll(listOf("tile left \"Zen Browser\"", "done \"Left\""))
+            speech.finish("Zet de browser links")
+            until { live.conversation.state.value.reply == "Left" }
+            script.responses.addAll(listOf("tile right \"Notepad\"", "done \"Right\""))
+            speech.finish("Zet Kladblok rechts")
+            until { live.conversation.state.value.reply == "Right" }
+            assertEquals(listOf("arrange:left:20:0", "arrange:right:55:0"),
+                helper.actions.filter { it.startsWith("arrange:") })
+            assertEquals(4, script.plans.size)
+        }
+    }
+
+    @Test fun ambiguousWindowNameCannotMoveTheForegroundWindow() {
+        val helper = FakeLiveHelper(allWindows = listOf(
+            HelperWindow(20, "Plan - Editor", "editor.exe", focused = true),
+            HelperWindow(55, "Report - Editor", "editor.exe"),
+        ))
+        journey(helper) { live, script, speech ->
+            script.responses.add("tile left \"Editor\"")
+            speech.finish("Move the editor to the left")
+            until { script.plans.isNotEmpty() && !helper.isHelperActing }
+            assertFalse(helper.actions.any { it.startsWith("arrange:") })
+            assertNotEquals(ConversationState.ReplyKind.Completed, live.conversation.state.value.replyKind)
+        }
+    }
+
+    @Test fun launchingFromASpokenRuleStillNeedsAPlan() {
+        val helper = FakeLiveHelper()
+        val request = "Whenever I say studio, launch FreeCAD"
+        journey(helper, mapOf(request to ruleJson("voice", "launch FreeCAD", "studio"))) { live, script, speech ->
+            speech.finish(request)
+            until { live.conversation.state.value.activeRules.isNotEmpty() }
+            script.responses.add("ask \"Which drawing?\"")
+            speech.finish("studio")
+            until { live.conversation.state.value.pendingQuestion == "Which drawing?" }
+            assertTrue(script.plans.single().contains("launch FreeCAD"))
+            assertFalse(helper.actions.any { it.startsWith("launch:") })
+        }
+    }
+
+    @Test fun launchLookupMissReplansThroughStartAndVerifiesTheApp() {
+        for (reason in listOf("app not found in Start menu", "ambiguous app name", "unsupported or unsafe launch target")) {
+            val base = FakeLiveHelper(capabilities = setOf("authorize_turn")).apply { strictGenerations = true }
+            val helper = object : LiveHelper by base {
+                override suspend fun launchApp(target: String, gen: Long?): LaunchAppResult {
+                    base.launchApp(target, gen)
+                    error(reason)
+                }
+
+                override suspend fun guardedSnapshot(
+                    gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                    crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+                ): HelperFrame {
+                    val frame = base.snapshot(maxWidth, quality, includeWindows, monitor)
+                    return when {
+                        "press:enter" in base.actions -> frame.copy(activeWindow = "Untitled - Notepad", foregroundHwnd = 43)
+                        "press:win" in base.actions -> {
+                            if (includeWindows) base.actions.add("screen:Start search")
+                            frame.copy(activeWindow = "Start search", foregroundHwnd = 42)
+                        }
+                        "launch:Notepad" in base.actions -> frame.copy(activeWindow = "Original window after lookup")
+                        else -> frame
+                    }
+                }
+            }
+            journey(helper) { live, script, speech ->
+                script.responses.addAll(listOf(
+                    "launch \"Notepad\"\ntype \"stale\"",
+                    "press win\ntype \"Notepad\"\npress enter",
+                    "type \"Notepad\"",
+                    "press enter",
+                    "done \"Opened Notepad\"",
+                ))
+                speech.finish("Open Notepad")
+                until { live.conversation.state.value.reply == "Opened Notepad" }
+                assertTrue(script.plans[1].contains("launch \"Notepad\" -> not found"))
+                assertTrue(script.plans[1].contains("Active window: Original window after lookup"))
+                assertFalse(script.plans[1].contains("outcome unknown"))
+                assertTrue(script.plans[2].contains("Active window: Start search"))
+                assertTrue(script.plans.last().contains("Active window: Untitled - Notepad"))
+                assertTrue(base.actions.indexOf("screen:Start search") in 0 until base.actions.indexOf("type:Notepad"))
+                assertEquals(listOf("launch:Notepad", "press:win", "type:Notepad", "press:enter"),
+                    base.actions.filter { it.startsWith("launch:") || it.startsWith("type:") || it.startsWith("press:") })
+            }
+        }
+    }
+
+    @Test fun lookupOffersOnlyBoundedInstalledNamesForAnExactRetry() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val helper = object : LiveHelper by base {
+            override suspend fun launchApp(target: String, gen: Long?): LaunchAppResult {
+                val result = base.launchApp(target, gen)
+                if (target == "Kladblok") return result
+                return LaunchAppResult(
+                    target = target, kind = "not_found",
+                    candidates = listOf("Kladblok", "kladblok", "C:\\Private\\Editor.exe",
+                        "Sample.Editor_abcdefghijklm!App", "Bad\nname") + (1..20).map { "Editor $it" },
+                )
+            }
+        }
+        journey(helper) { live, script, speech ->
+            script.responses.addAll(listOf(
+                "launch \"Notepad Editor\"\ntype \"stale\"",
+                "launch \"Kladblok\"",
+                "ask \"Which file?\"",
+            ))
+            speech.finish("Open Notepad Editor")
+            until { live.conversation.state.value.pendingQuestion == "Which file?" }
+            val retry = script.plans[1]
+            assertTrue(retry.contains("launch \"Notepad Editor\" -> not found"))
+            val names = retry.lineSequence().single { it.contains("installedAppNames") }.trim()
+            val expected = listOf("Kladblok") + (1..14).map { "Editor $it" }
+            assertEquals(expected.joinToString(",", "{\"installedAppNames\":[", "]}") { "\"$it\"" }, names)
+            assertFalse(retry.contains("Private") || retry.contains("abcdefghijklm"))
+            assertEquals(listOf("launch:Notepad Editor", "launch:Kladblok"),
+                base.actions.filter { it.startsWith("launch:") || it.startsWith("type:") || it.startsWith("press:") })
+        }
+    }
+
+    @Test fun bareWindowsKeyCannotTypeOrSubmitWhenTheOriginalWindowKeepsFocus() {
+        val helper = FakeLiveHelper(capabilities = setOf("authorize_turn"))
+        journey(helper) { live, script, speech ->
+            script.responses.addAll(listOf(
+                "press win\ntype \"Notepad\"\npress enter",
+                "type \"Notepad\"\npress enter",
+            ))
+            speech.finish("Open Notepad using Start")
+            until { live.conversation.state.value.pendingQuestion.isNotBlank() }
+            assertEquals(2, script.plans.size)
+            assertTrue(script.plans[1].contains("Active window: Zen Browser"))
+            assertEquals(listOf("press:win"), helper.actions.filter { it.startsWith("press:") || it.startsWith("type:") })
         }
     }
 
@@ -286,14 +451,13 @@ class LiveFlowTest {
         journey(helper) { live, script, _ ->
             val session = live.conversation
             session.speech("Open Notepad", false, "a", earlyActionableClause = "Open Notepad")
-            until { base.actions.contains("launch:notepad") }
+            script.responses.add("launch \"notepad\"\ntype \"hello\"")
             session.speech("Open Notepad and type hello", true, "a")
-            until { session.state.value.thinking == 0 && live.state.value.lastTelemetry != null }
-            assertEquals(ConversationState.ReplyKind.Message, session.state.value.replyKind)
-            assertEquals(0, live.state.value.lastTelemetry?.commandsRun)
+            until { base.actions.contains("launch:notepad") && !base.isHelperActing }
+            assertNotEquals(ConversationState.ReplyKind.Completed, session.state.value.replyKind)
+            assertEquals(1, script.plans.size)
             assertEquals(1, base.actions.count { it.startsWith("launch:") })
             assertFalse(base.actions.any { it.startsWith("type:") })
-            assertTrue(script.plans.isEmpty() && script.prompts.isEmpty())
         }
     }
 
@@ -365,27 +529,22 @@ class LiveFlowTest {
         }
     }
 
-    @Test fun aStableNamedReturnSwitchesEarlyAndOnlyOnce() {
-        assertTrue(LiveSessionController.isSimpleWindowReturn("Ga terug naar de browser."))
-        for (phrase in listOf(
-            "Niet terug naar de browser", "Typ terug naar de browser", "Don't go back to Chrome",
-            "I return to Chrome", "发 terug naar de browser en open mail", "发 terug naar budget",
-        )) assertFalse(phrase, LiveSessionController.isSimpleWindowReturn(phrase))
+    @Test fun aRevisedReturnRequestWaitsForTheWholeInstruction() {
         val base = FakeLiveHelper(allWindows = listOf(
             HelperWindow(1, "Notes", "notepad.exe", focused = true),
             HelperWindow(2, "Zen Browser", "zen.exe"),
         ))
         journey(base) { live, script, _ ->
             val session = live.conversation
-            // The bilingual recognizer can revise an isolated first syllable in the final.
-            val back = "发 terug naar de browser."
+            val back = "\u53d1 terug naar de browser."
             session.speech(back, false, "return", earlyActionableClause = back)
-            until { base.actions.contains("focus_hwnd:2") }
-            session.speech("Ga terug naar de browser.", true, "return")
             yield()
-            until { session.state.value.thinking == 0 }
+            assertFalse(base.actions.any { it.startsWith("focus") })
+            script.responses.addAll(listOf("focus \"Zen Browser\"", "ask \"Welke pagina?\""))
+            session.speech("Ga terug naar de browser.", true, "return")
+            until { session.state.value.pendingQuestion == "Welke pagina?" }
             assertEquals(1, base.actions.count { it.startsWith("focus") })
-            assertTrue(script.prompts.isEmpty() && script.plans.isEmpty())
+            assertTrue(script.plans.first().startsWith("Goal: Ga terug naar de browser."))
         }
     }
 

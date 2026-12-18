@@ -150,19 +150,6 @@ internal fun LiveCommand.isMessageSend(elementLabel: String? = null): Boolean = 
     else -> false
 }
 
-private val MESSAGING_WINDOW_HINTS = listOf(
-    "outlook", "mail", "gmail", "proton", "thunderbird", "spark", "superhuman",
-    "slack", "teams", "whatsapp", "mattermost", "discord", "telegram", "signal",
-    "messages", "messenger", "linkedin", "compose", "draft", "concept", "reply",
-    "beantwoord", "comment", "pull request", "github", "linear", "jira", "zendesk",
-)
-
-internal fun isMessagingOrEmailWindow(activeWindow: String): Boolean {
-    if (activeWindow.isBlank()) return false
-    val lower = activeWindow.lowercase()
-    return MESSAGING_WINDOW_HINTS.any { lower.contains(it) }
-}
-
 internal fun isDestructiveKeyChord(chord: String, activeWindow: String = ""): Boolean {
     val parts = chord.lowercase().split('+').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
     if (parts.isEmpty()) return false
@@ -174,17 +161,14 @@ internal fun isDestructiveKeyChord(chord: String, activeWindow: String = ""): Bo
 
     if (hasAlt && "f4" in parts) return true
     if (hasShift && hasDelete) return true
-    // Ctrl+Enter sends messages/emails in mail & chat apps; fail closed when window context is unknown.
-    if (hasCtrl && hasEnter && (activeWindow.isBlank() || isMessagingOrEmailWindow(activeWindow))) {
-        return true
-    }
-    return false
+    // Window titles cannot establish whether Ctrl+Enter will send a message.
+    return hasCtrl && hasEnter
 }
 
 /**
  * Real human-sovereignty approval gate: requires explicit confirmation ONLY for genuinely
  * sensitive or irreversible actions, never for ordinary navigation clicks, Enter in search/URL
- * bars, Space, or normal Drags (e.g., moving shapes in Excalidraw).
+ * bars, Space, or normal Drags.
  */
 fun requiresLiveApproval(
     command: LiveCommand,
@@ -213,7 +197,7 @@ internal fun LiveCommand.requiresLiveApproval(
     is LiveCommand.Press -> forceRisky || risky || CommandDslParser.isRiskyLabel(label) ||
         isDestructiveKeyChord(chord, activeWindow)
     is LiveCommand.Drag, is LiveCommand.Stroke -> forceRisky
-    is LiveCommand.TypeText, is LiveCommand.ExcelEdit -> forceRisky
+    is LiveCommand.TypeText -> forceRisky
     else -> false
 }
 
@@ -329,7 +313,6 @@ internal fun LiveCommand.approvalLabel(): String = when (this) {
         liveText("Click $target", "Klik op $target") + " ($side × $count)"
     }
     is LiveCommand.Press -> liveText("Press $chord", "Druk op $chord")
-    is LiveCommand.ExcelEdit -> TaskDistiller.distillLocalCommands(listOf(this), "")
     is LiveCommand.TypeText -> liveText("Type “$text”", "Typ “$text”")
     is LiveCommand.Drag -> liveText("Drag", "Sleep") + " ($x1, $y1) → ($x2, $y2)"
     is LiveCommand.Stroke -> liveText("Draw a stroke", "Teken een lijn")

@@ -10,6 +10,8 @@ Live can route a clear first request or a recognizable follow-up directly after 
 
 Dudan Live sends Clark the assignment text. While you share your screen it can include the active window title, application and a short description of recent changes, captured before Dudan switches windows. Live leaves out screenshots, other Live turns and the local desktop task. Clark gets no control over your PC.
 
+To look something up in your own browser, turn on screen control and ask Dudan to open the site and find it. Dudan uses the same on-screen controls you use. Say “Clark, investigate this and report back” to give Clark the work in a separate chat while you keep using the PC.
+
 ## Delivery
 
 - **Queued** means the request is still on this PC. If you add a detail while Dudan creates the chat, it waits for the first receipt. Dudan sends the follow-up into the running job when Booper supports it. Otherwise it waits for that reply. Other chats can keep working. Closing Windows before admission can lose queued speech.

@@ -139,12 +139,13 @@ class LiveMorningJourneyTest {
                 assertEquals(50L, session.visuals.latestObservation()?.frameId)
                 val original = "Dudan open Mail and show overnight reviews"
                 speech.partial(original)
-                until { helper.actions.contains("focus:Mail.exe") }
+                assertFalse(helper.actions.any { it.startsWith("focus:") })
                 assertTrue(script.plans.isEmpty())
+                script.responses.add("focus \"Mail.exe\"")
                 script.responses.add("say \"Build 42 failed overnight\"\ndone \"Checked\"")
                 speech.finish(original)
                 until { session.state.value.reply.contains("Build 42") }
-                assertTrue(script.plans.first().startsWith("Goal: show overnight reviews"))
+                assertTrue(script.plans.first().startsWith("Goal: $original"))
                 assertEquals(1, helper.actions.count { it.startsWith("focus:") })
 
                 // A stalled deployment assignment must not delay local work or a second agent.
@@ -421,7 +422,7 @@ class LiveMorningJourneyTest {
             budget.recordPlannerTurn("prior work", 310_000, 100, model = "gpt-6.3-astra")
             script.responses.addAll(listOf(
                 "remember \"Opened in April\"", "remember \"Grant of 12000\"",
-                "focus \"Obsidian\"", "press right", "press right", "type 's middags", "done \"Note complete\"",
+                "focus \"Obsidian\"", "launch \"obsidian\"", "press right", "press right", "type 's middags", "done \"Note complete\"",
             ))
             speech.finish("Summarize this in a new Obsidian note")
             until { live.conversation.state.value.reply == "Note complete" }

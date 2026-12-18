@@ -36,7 +36,7 @@ import okhttp3.OkHttpClient
  * - Single low-latency realtime conversation engine (`gpt-live-transcribe` + `gpt-6-luna` Decisions +
  *   `gpt-6.1-terra` warm persistent WebSocket planner + Windows UI Automation + native multi-step leases)
  * - One Compose status bar plus a native cursor companion and window-anchored annotations
- * - Tier 1 (~1 ms) local grammar, URL/app launch, window tiling, back-navigation & temporary rules
+ * - Tier 1 local commands for the active window
  * - Tier 2.5 (~180-250 ms) UIA + Luna target selector with live bounds validation
  * - Tier 3 streaming Terra / Astra planner with fluid multi-step execution & bounded token budget
  * - Local safety: Esc×2 instant kill, physical mouse/keyboard takeover, real approval gates for
@@ -57,10 +57,10 @@ class LiveSessionController(
     private val onAskAgent: (prompt: String, screen: PreparedImage?) -> Unit = { _, _ -> },
     private val confirmCountdownMs: Long = 3_000L,
     private val handoff: LiveHandoff? = null,
+    ruleClient: OkHttpClient = OkHttpClient(),
     speechFactory: ((String, (SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
     targetSelector: LunaTargetSelector? = null,
     diagnosticsDir: File? = null,
-    researchClient: OkHttpClient? = null,
     private val cueModelDir: File? = System.getProperty("jpackage.app-path")?.let { File(File(it).parentFile, "app/live-asr") },
 ) {
     private val diagnostics = diagnosticsDir?.let { LiveDiagnostics(scope, it) }
@@ -136,21 +136,6 @@ class LiveSessionController(
         if (debugTrace?.span() == null) beginTrace("shortcut")
         return debugTrace?.span(turn)
     }
-
-    private val transport = ResearchTransport(prefsProvider, budget, researchClient ?: OkHttpClient(), ::trace)
-    private val research = LiveResearch(
-        scope, SourceResearch(transport, transport::complete),
-        enabled = {
-            val prefs = prefsProvider()
-            prefs.enabled && prefs.openAiApiKey.isNotBlank() && prefs.decisionProvider == DecisionProvider.OpenAiDecisions &&
-                StreamingPlanner.isOfficialOpenAiOrigin(prefs.plannerBaseUrl)
-        },
-        trace = ::trace,
-        visit = ::visitResearchSource,
-    )
-    internal val researchPanel: StateFlow<ResearchPanel?> = research.panel
-    fun dismissResearch() = research.dismiss()
-    internal suspend fun researchImage(url: String): ByteArray? = transport.image(url)
 
     private var cues: LocalSpeechCues? = null
     val hasLocalSpeechModel get() = cueModelDir?.resolve("tokens.txt")?.isFile == true
@@ -286,7 +271,6 @@ class LiveSessionController(
         },
         trace = ::trace,
         debugTrace = debugTrace,
-        research = research,
         resetCues = { cues?.reset() },
         stopCues = { cues?.close(); cues = null },
         localSpeech = cueModelDir?.takeIf { hasLocalSpeechModel }?.let { dir ->
@@ -298,8 +282,10 @@ class LiveSessionController(
         approvals = approvals,
         acting = { activeJob?.isActive == true },
         release = ::releaseOperator,
-        execute = { goal, decision -> startExecution(goal, 0, false, decision) },
-        focus = ::focusEarly,
+        execute = { goal, decision ->
+            if (decision.provisionalRedirect) releaseOperator() else startExecution(goal, 0, false, decision)
+        },
+        focus = { window, _ -> focusEarly(window) },
         answer = { text, image -> answerQuestion(text, image) },
         answerCurrent = { text, frame -> answerQuestion(text, frame.jpegB64, annotationFrame = frame) },
         handoff = handoff,
@@ -307,12 +293,9 @@ class LiveSessionController(
         budget = budget,
         onAudioLevel = { level -> audioLevel.value = level },
         executeLocal = ::executeEarlyLocalAction,
-        returnToWindow = { clause ->
-            earlyAction { tryMemoryBackNavigation(clause, clause, 0L, System.nanoTime(), nextExecutionGen()) }
-        },
         controls = controls,
         onOverlaySync = ::syncUnifiedOverlayFromConversation,
-        ruleEngine = LiveRuleEngine(OpenAiSessionRuleModel(researchClient ?: OkHttpClient(), budget)),
+        ruleEngine = LiveRuleEngine(OpenAiSessionRuleModel(ruleClient, budget)),
     )
 
     private fun releaseOperator() {
@@ -498,50 +481,7 @@ class LiveSessionController(
         }
     }
 
-    /** The source page and the result cards load concurrently. A visit never retries input. */
-    private suspend fun visitResearchSource(url: String, reuse: HelperCursorInfo?): HelperCursorInfo? {
-        if (!helper.isRunning || activeJob?.isActive == true ||
-            (conversation.active && (!conversation.state.value.sharing || conversation.state.value.paused))
-        ) return null
-        val exec = nextExecutionGen()
-        val gen = actionGeneration.incrementAndGet()
-        try {
-            val window = helper.cursorInfo()
-            checkExecutionCurrent(exec)
-            currentCoroutineContext().ensureActive()
-            if (window.foregroundHwnd == 0L) return null
-            if (reuse != null && (window.foregroundHwnd != reuse.foregroundHwnd ||
-                    window.activeWindow != reuse.activeWindow || window.activeProcess != reuse.activeProcess)
-            ) {
-                trace("research.browser-changed")
-                return null
-            }
-            val open = try {
-                helper.setActing(true, gen)
-                runWithTurnLease(gen, maxSteps = 4) {
-                    checkExecutionCurrent(exec)
-                    currentCoroutineContext().ensureActive()
-                    helper.visitPublicSource(url, window, gen, reuseTab = reuse != null, trace = ::trace)
-                }
-            } finally {
-                if (isExecutionCurrent(exec)) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                    runCatching { helper.setActing(false, gen) }
-                }
-            }
-            trace(if (open) "research.browser-input" else "research.browser-unavailable")
-            if (!open) return null
-            val loaded = helper.awaitSourceWindow(url, window)
-            trace(if (loaded == null) "research.browser-unconfirmed" else "research.browser-visible")
-            return loaded
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: Exception) {
-            trace("research.browser-failed")
-            return null
-        }
-    }
-
-    private suspend fun focusEarly(target: HelperWindow, query: String) = earlyAction {
+    private suspend fun focusEarly(target: HelperWindow) = earlyAction {
         val exec = nextExecutionGen()
         val gen = actionGeneration.incrementAndGet()
         try {
@@ -549,7 +489,7 @@ class LiveSessionController(
             checkExecutionCurrent(exec)
             val window = runWithTurnLease(gen, maxSteps = 2, allowHwndChange = true) {
                 checkExecutionCurrent(exec)
-                helper.focusWindow(query, gen)
+                helper.focusWindowByHwnd(target.hwnd, gen)
             }
             checkExecutionCurrent(exec)
             check(window.hwnd == target.hwnd) { "Focus target changed" }
@@ -779,7 +719,6 @@ class LiveSessionController(
 
     fun stopService() {
         stopTrace("service_stop")
-        research.dismiss()
         stopConversation()
         clearStandaloneReply()
         serviceGeneration.incrementAndGet()
@@ -842,7 +781,7 @@ class LiveSessionController(
         if (reason != "changed_plan") {
             // Physical input stops Dudan's work. What the user is still saying is new input.
             val physical = reason == "mouse" || reason == "keyboard"
-            if (conversation.active) conversation.invalidatePending(physical, physicalEventMs) else research.dismiss()
+            if (conversation.active) conversation.invalidatePending(physical, physicalEventMs)
         }
         approvals.invalidate()
         val cancelExecGen = executionGeneration.incrementAndGet()
@@ -1094,7 +1033,7 @@ class LiveSessionController(
             is HelperEvent.SendNow -> sendNow(event.request)
             is HelperEvent.KillEscTwice -> {
                 if (conversation.active) {
-                    if (activeJob?.isActive == true || research.working) {
+                    if (activeJob?.isActive == true) {
                         cancelActive("esc_twice")
                     } else {
                         stopConversation()
@@ -1115,7 +1054,7 @@ class LiveSessionController(
             }
             is HelperEvent.OverlayStopClick -> {
                 if (conversation.active) {
-                    if (activeJob?.isActive == true || research.working) {
+                    if (activeJob?.isActive == true) {
                         cancelActive("stop_button")
                     } else {
                         stopConversation()
@@ -1584,8 +1523,8 @@ class LiveSessionController(
         var discardRemainingInTurn = false
         var needsNavigationSettle = false
         var pendingLaunchFromHwnd: Long? = null
-        val launchedApps = mutableSetOf<String>()
         var afterApproval: LiveRule? = null
+        var startMenuFromHwnd: Long? = null
         var lastInput: Pair<LiveCommand, HelperFrame>? = null
         var unusedPlanningFrame: HelperFrame? = null
         var unusedPlanningGen = 0L
@@ -1689,10 +1628,6 @@ class LiveSessionController(
         checkExecutionCurrent(execGen)
 
         clearStandaloneReply()
-        if (!handsFree) {
-            if (research.accept(utterance)) return
-            research.leaveForDesktop()
-        }
         var taskTitle = if (precomputedDecision?.intent == ConversationIntent.SendMessage) {
             liveText("Send message", "Bericht versturen")
         } else TaskDistiller.distill(utterance)
@@ -1736,7 +1671,7 @@ class LiveSessionController(
             _state.update { it.copy(distilledTask = taskTitle, statusText = taskTitle) }
         }
 
-        // ==================== TIER 1: ~1 ms Local Actions, Back-Navigation, URL/App Launch & Tiling ====================
+        // ==================== TIER 1: Local commands ====================
         val riskIsSafe = (precomputedDecision?.risk ?: ActionRisk.Safe) != ActionRisk.Irreversible &&
             !isConsequentialUtterance(effectiveGoal)
         // A slow launch can leave the old window in front. Inspect a fresh view before
@@ -1744,12 +1679,9 @@ class LiveSessionController(
         val inventory = TurnWindows(helper)
         val waitingForWindow = precomputedDecision?.pendingLaunch != null
         if (!needsPlanner && !waitingForWindow && !step.bypassLocalAndDecision && riskIsSafe) {
-            if ((conversation.active || memory.visitedLocations().isNotEmpty()) &&
-                tryMemoryBackNavigation(effectiveGoal, utterance, sttMs, turnStarted, execGen, inventory)
-            ) {
-                return
+            val matchedAction = grammar.matchAction(effectiveGoal)?.takeUnless { action ->
+                action.commands.any { it.requiresLiveApproval(false) }
             }
-            val matchedAction = resolveSafeTier1Action(effectiveGoal, handsFree, inventory)
             if (matchedAction != null) {
                 executeLocalActionTurn(matchedAction, utterance, sttMs, turnStarted, prefs, execGen)
                 return
@@ -1861,7 +1793,13 @@ class LiveSessionController(
         lastActiveGoal = effectiveGoal
 
         // ==================== TIER 2.5: Fast UIA + Luna Target Selector (~180-250 ms) ====================
-        val targetName = if (needsPlanner || waitingForWindow) null else directControlName(effectiveGoal)
+        // An open request goes through the decision gate first. Only try an exact foreground
+        // control, never a fuzzy match for a possible app or destination.
+        val explicitClick = directControlName(effectiveGoal)
+        val targetName = if (needsPlanner || waitingForWindow) null else explicitClick
+            ?: effectiveGoal.takeIf {
+                "uia" in helper.capabilities && it.startsWith("open ", true) && !LocalCommandGrammar.compound(it)
+            }?.drop(5)?.trim()?.trimEnd('.', '!')?.takeIf { it.length in 2..120 }
         val prefetchedUia = if (targetName != null && decision.risk != ActionRisk.Irreversible &&
             !isConsequentialUtterance(effectiveGoal) &&
             (targetMonitor == null || targetMonitor == cursor.activeWindowMonitor)
@@ -1877,6 +1815,7 @@ class LiveSessionController(
             if (tryFastUiaTargetClick(
                     uiList = prefetchedUia,
                     targetPhrase = targetName,
+                    exactOnly = explicitClick == null,
                     effectiveGoal = effectiveGoal,
                     taskTitle = taskTitle,
                     prefs = prefs,
@@ -1913,148 +1852,10 @@ class LiveSessionController(
         )
     }
 
-    private suspend fun resolveSafeTier1Action(goal: String, handsFree: Boolean, inventory: TurnWindows): LocalActionResult? {
-        val action = grammar.matchAction(goal) ?: return null
-        if (action is LocalActionResult.Commands) {
-            // Avoid hijacking "Type <text> into the draft" / "Typ <text> in het zoekveld" as literal typing.
-            if (action.commands.size == 1 && action.commands.first() is LiveCommand.TypeText &&
-                !isDirectDictation(goal)
-            ) {
-                return null
-            }
-            // In hands-free mode, only focus a window locally when it actually exists; otherwise let planner handle.
-            if (handsFree && action.commands.size == 1 && action.commands.first() is LiveCommand.FocusWindow) {
-                val query = (action.commands.first() as LiveCommand.FocusWindow).query
-                if (inventory.read().windowTargets(query).size != 1) return null
-            }
-            // Only accept targeted window tiling at Tier 1 when the target is a known app or open window,
-            // so canvas/in-app targets like "Move that box left" fall through to the visual planner.
-            if (action.commands.size == 1 && action.commands.first() is LiveCommand.ArrangeWindow) {
-                val target = (action.commands.first() as LiveCommand.ArrangeWindow).target.trim()
-                if (target.isNotEmpty() && LocalCommandGrammar.lookupKnownApp(target) == null) {
-                    val windows = inventory.read()
-                    if (windows.windowTargets(target).size > 1) return null
-                    val hints = listOf(target)
-                    if (findBestMatchingWindow(windows, hints) == null) return null
-                }
-            }
-            // Guard destructive chords out of Tier 1.
-            if (action.commands.any { it.requiresLiveApproval(false) }) return null
-        }
-        return action
-    }
-
-    private suspend fun tryMemoryBackNavigation(
-        goal: String,
-        utterance: String,
-        sttMs: Long,
-        turnStarted: Long,
-        execGen: Long,
-        inventory: TurnWindows = TurnWindows(helper),
-    ): Boolean {
-        val hint = extractBackToLocationHint(goal)
-            ?: goal.takeIf { it.contains("\nCorrection:") }
-                ?.lineSequence()
-                ?.filter { it.startsWith("Correction:") }
-                ?.lastOrNull()
-                ?.removePrefix("Correction:")
-                ?.trim()
-                ?.let(::extractBackToLocationHint)
-            ?: return false
-        val hintNorm = LocalCommandGrammar.normalize(hint)
-
-        val windows = inventory.read()
-        if (windows.isEmpty()) return false
-        val windowsByHwnd = windows.filter { it.hwnd != 0L }.associateBy { it.hwnd }
-        val currentFocused = windows.firstOrNull { it.focused }
-        val currentFocusedHwnd = currentFocused?.hwnd ?: 0L
-        val currentWinTitle = currentFocused?.title
-            ?: conversation.visuals.latestObservation()?.activeWindow
-            ?: runCatching { helper.cursorInfo().activeWindow }.getOrDefault("")
-
-        fun isCurrentWindow(w: HelperWindow): Boolean = when {
-            currentFocusedHwnd != 0L && w.hwnd != 0L -> w.hwnd == currentFocusedHwnd
-            currentWinTitle.isNotBlank() -> w.title.equals(currentWinTitle, ignoreCase = true)
-            else -> false
-        }
-
-        fun resolveStillOpenOther(loc: VisitedLocation): HelperWindow? {
-            val open = when {
-                loc.hwnd != 0L -> windowsByHwnd[loc.hwnd]
-                loc.windowTitle.isNotBlank() -> windows.firstOrNull { it.title.equals(loc.windowTitle, ignoreCase = true) }
-                else -> null
-            } ?: return null
-            return open.takeUnless(::isCurrentWindow)
-        }
-
-        val visited = memory.visitedLocations()
-        val openTarget: HelperWindow = if (hintNorm.isEmpty() || hintNorm in PREVIOUS_WINDOW_HINTS) {
-            visited.asReversed().firstNotNullOfOrNull(::resolveStillOpenOther) ?: return false
-        } else {
-            val knownApp = LocalCommandGrammar.lookupKnownApp(hint)
-            val targetHints = buildList {
-                if (knownApp != null) addAll(knownApp.windowHints)
-                if (hint.isNotBlank()) add(hint)
-            }.distinct()
-
-            // 1. Prefer the most recently visited STILL-OPEN window matching any expanded alias (skipping stale/closed HWNDs).
-            val fromMemory = visited.asReversed().firstNotNullOfOrNull { loc ->
-                val openWin = resolveStillOpenOther(loc) ?: return@firstNotNullOfOrNull null
-                if (targetHints.any { locationMatchesHint(loc, openWin, it) }) openWin else null
-            } ?: targetHints.firstNotNullOfOrNull { alias ->
-                memory.findLocation(alias, excludingTitle = currentWinTitle)?.let(::resolveStillOpenOther)
-            }
-
-            // 2. Fallback to any currently open non-focused window matching the expanded aliases.
-            fromMemory ?: findBestMatchingWindow(windows.filterNot(::isCurrentWindow), targetHints)
-                ?: return false
-        }
-
-        val taskTitle = liveText("Back to ${openTarget.title.take(24)}", "Terug naar ${openTarget.title.take(24)}")
-        var firstActionAt = 0L
-        val myActionGen = actionGeneration.incrementAndGet()
-        try {
-            checkExecutionCurrent(execGen)
-            helper.setActing(true, gen = myActionGen)
-            safeOverlayIfCurrent(execGen, "acting", taskTitle)
-            val focused = runWithTurnLease(myActionGen, maxSteps = 2, allowHwndChange = true) {
-                checkExecutionCurrent(execGen)
-                firstActionAt = elapsedMs(turnStarted)
-                if (openTarget.hwnd != 0L) helper.focusWindowByHwnd(openTarget.hwnd, gen = myActionGen)
-                else helper.focusWindow(openTarget.title, gen = myActionGen)
-            }
-            lastCapturedMonitor = focused.monitorIndex
-            memory.recordLocation(focused.title, focused.process, focused.hwnd)
-            val replyText = liveText("Back to ${focused.title.take(48)}", "Terug naar ${focused.title.take(48)}")
-            memory.operator(replyText)
-            if (conversation.active) {
-                conversation.reply(replyText, ConversationState.ReplyKind.Completed)
-            }
-            _state.update { it.copy(phase = LivePhase.Idle, statusText = replyText) }
-        } finally {
-            if (execGen == executionGeneration.get()) {
-                runCatching { helper.setActing(false, gen = myActionGen) }
-            }
-        }
-        if (execGen == executionGeneration.get()) {
-            recordTelemetry(
-                SixClockSample(
-                    utterance = utterance,
-                    route = "local_1ms",
-                    sttMs = sttMs,
-                    firstActionMs = firstActionAt,
-                    totalMs = elapsedMs(turnStarted),
-                    commandsRun = 1,
-                    cancelledReason = cancelledReason,
-                ),
-            )
-        }
-        return true
-    }
-
     private suspend fun tryFastUiaTargetClick(
         uiList: UiElementListResult,
         targetPhrase: String,
+        exactOnly: Boolean,
         effectiveGoal: String,
         taskTitle: String,
         prefs: LivePrefs,
@@ -2104,6 +1905,7 @@ class LiveSessionController(
             }
         }
 
+        if (exactOnly) return false
         // Give Luna the most relevant controls if there was no exact match.
         if (prefs.openAiApiKey.isBlank()) return false
         if (exactMatches.isNotEmpty()) return false
@@ -2381,27 +2183,6 @@ class LiveSessionController(
         }
     }
 
-    private fun resolveLaunchTarget(action: LocalActionResult.LaunchApp): String {
-        val raw = action.executableOrUri.trim()
-        val lower = raw.lowercase()
-        return when {
-            (lower.startsWith("https://") && raw.length > 8) ||
-                (lower.startsWith("http://") && raw.length > 7) ||
-                lower.startsWith("ms-settings:") -> raw
-            else -> action.appId
-        }
-    }
-
-    private fun normalizeLaunchTarget(raw: String): String {
-        val trimmed = raw.trim()
-        val lower = trimmed.lowercase()
-        return when {
-            lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("ms-settings:") -> trimmed
-            lower.endsWith(".exe") -> lower.removeSuffix(".exe")
-            else -> trimmed
-        }
-    }
-
     private fun mapArrangeLayout(layout: String): String = when (layout.trim().lowercase()) {
         "max", "maximize", "maximized" -> "maximize"
         "min", "minimize", "minimized" -> "minimize"
@@ -2409,30 +2190,6 @@ class LiveSessionController(
         "bottom", "bottom_half" -> "bottom_half"
         else -> layout.trim().lowercase()
     }
-
-    private fun resolveTargetWindowHints(rawTarget: String): Pair<LocalActionResult.LaunchApp?, List<String>> {
-        val known = LocalCommandGrammar.lookupKnownApp(rawTarget)
-        if (known != null) return known to known.windowHints
-        val cleaned = rawTarget.trim()
-            .replace(Regex("""(?i)^(?:de|het|the|my|mijn|een|a|an)\s+"""), "")
-            .trim()
-        return null to listOfNotNull(cleaned.takeIf { it.isNotEmpty() })
-    }
-
-    private fun textMatchesHint(text: String, hint: String): Boolean {
-        val trimmedHint = hint.trim()
-        if (trimmedHint.isEmpty() || text.isBlank()) return false
-        if (trimmedHint.length <= 4) {
-            return Regex("""(?i)(?:^|[^a-z0-9])${Regex.escape(trimmedHint)}(?:$|[^a-z0-9])""").containsMatchIn(text)
-        }
-        return text.contains(trimmedHint, ignoreCase = true)
-    }
-
-    private fun locationMatchesHint(loc: VisitedLocation, openWin: HelperWindow, hint: String): Boolean =
-        windowMatchesHint(openWin, hint) ||
-            textMatchesHint(loc.windowTitle, hint) ||
-            textMatchesHint(loc.processName.substringBeforeLast('.'), hint) ||
-            textMatchesHint(loc.urlHint, hint)
 
     private fun primaryOrLandscapeMonitorIndex(): Int =
         knownMonitors.firstOrNull { it.primary }?.index
@@ -2470,27 +2227,6 @@ class LiveSessionController(
         }
     }
 
-    private suspend fun launchWindows() = runCatching { helper.listWindows() }
-        .onFailure { if (it is CancellationException) throw it }
-        .getOrDefault(emptyList())
-
-    private suspend fun awaitFocusedLaunch(hints: List<String>, execGen: Long): HelperWindow? {
-        val start = System.nanoTime()
-        while (helper.isRunning && isExecutionCurrent(execGen) && elapsedMs(start) < 1_500L) {
-            delay(50)
-            checkExecutionCurrent(execGen)
-            val matches = launchWindows().filter { it.focused }
-            checkExecutionCurrent(execGen)
-            findBestMatchingWindow(matches, hints)?.let { return it }
-        }
-        return null
-    }
-
-    private fun recordLaunch(window: HelperWindow, url: String) {
-        lastCapturedMonitor = window.monitorIndex
-        memory.recordLocation(window.title, window.process, window.hwnd, urlHint = url)
-    }
-
     private fun windowMatchesHint(w: HelperWindow, hint: String): Boolean {
         val trimmedHint = hint.trim()
         if (trimmedHint.isEmpty()) return false
@@ -2502,75 +2238,9 @@ class LiveSessionController(
         return w.process.contains(trimmedHint, ignoreCase = true) || w.title.contains(trimmedHint, ignoreCase = true)
     }
 
-    private fun bestHintIndex(w: HelperWindow, hints: List<String>): Int {
-        val idx = hints.indexOfFirst { windowMatchesHint(w, it) }
-        return if (idx >= 0) idx else Int.MAX_VALUE
-    }
+    private fun matchingWindow(windows: List<HelperWindow>, target: String): HelperWindow? =
+        windows.singleOrNull { it.hwnd != 0L && windowMatchesHint(it, target) }
 
-    private fun findBestMatchingWindow(windows: List<HelperWindow>, hints: List<String>): HelperWindow? {
-        if (hints.isEmpty() || windows.isEmpty()) return null
-        return windows.withIndex()
-            .filter { (_, w) -> w.hwnd != 0L && hints.any { windowMatchesHint(w, it) } }
-            .minWithOrNull(
-                compareBy<IndexedValue<HelperWindow>>(
-                    { it.value.minimized },
-                    { !it.value.focused },
-                    { bestHintIndex(it.value, hints) },
-                    { it.index },
-                ),
-            )?.value
-    }
-
-    private suspend fun resolveOrLaunchWindowForArrange(
-        rawTarget: String,
-        execGen: Long,
-        actionGen: Long,
-    ): HelperWindow? {
-        val (knownApp, hints) = resolveTargetWindowHints(rawTarget)
-        if (hints.isEmpty()) return null
-
-        val openWindows = runCatching { helper.listWindows() }
-            .onFailure { if (it is CancellationException) throw it }
-            .getOrDefault(emptyList())
-        val existing = findBestMatchingWindow(openWindows, hints)
-        if (existing != null) {
-            checkExecutionCurrent(execGen)
-            val focused = helper.focusWindowByHwnd(existing.hwnd, gen = actionGen)
-            lastCapturedMonitor = focused.monitorIndex
-            memory.recordLocation(focused.title, focused.process, focused.hwnd)
-            return focused
-        }
-
-        // No matching window is open yet: launch it and poll listWindows() up to 1200ms until it appears.
-        val launchTarget = knownApp?.let(::resolveLaunchTarget)
-            ?: normalizeLaunchTarget(hints.first())
-        checkExecutionCurrent(execGen)
-        val launched = runCatching { helper.launchApp(launchTarget, gen = actionGen) }
-            .onFailure { if (it is CancellationException) throw it }
-            .getOrNull()
-        if (launched == null || !launched.launched) return null
-
-        val deadlineMs = System.nanoTime() / 1_000_000L + ARRANGE_LAUNCH_POLL_TIMEOUT_MS
-        while (true) {
-            checkExecutionCurrent(execGen)
-            val currentWindows = runCatching { helper.listWindows() }
-                .onFailure { if (it is CancellationException) throw it }
-                .getOrDefault(emptyList())
-            val appeared = findBestMatchingWindow(currentWindows, hints)
-            if (appeared != null) {
-                checkExecutionCurrent(execGen)
-                val focused = helper.focusWindowByHwnd(appeared.hwnd, gen = actionGen)
-                lastCapturedMonitor = focused.monitorIndex
-                memory.recordLocation(focused.title, focused.process, focused.hwnd)
-                return focused
-            }
-            val nowMs = System.nanoTime() / 1_000_000L
-            if (nowMs >= deadlineMs) return null
-            delay(minOf(ARRANGE_LAUNCH_POLL_INTERVAL_MS, deadlineMs - nowMs))
-        }
-    }
-
-    /** Return true when the intended window is ready for the rest of a spoken command. */
     private suspend fun executeLocalActionTurn(
         action: LocalActionResult,
         utterance: String,
@@ -2579,96 +2249,14 @@ class LiveSessionController(
         prefs: LivePrefs,
         execGen: Long,
     ): LocalActionOutcome {
-        if (action is LocalActionResult.Commands) {
-            return try {
-                runLocalGrammarTurn(action.commands, utterance, sttMs, turnStarted, prefs, execGen)
-                LocalActionOutcome.Ready
-            } catch (e: ExcelActionFailed) {
-                reportInputFailure(execGen, e.feedback)
-                LocalActionOutcome.Failed
-            } catch (_: TypingInterrupted) {
-                reportTypingInterrupted(execGen)
-                LocalActionOutcome.Failed
-            }
-        }
-
-        val url = action as? LocalActionResult.OpenUrl
-        val app = action as? LocalActionResult.LaunchApp
-        val label = url?.displayLabel ?: requireNotNull(app).displayLabel
-        val hints = app?.windowHints ?: LocalCommandGrammar.lookupKnownApp("browser")?.windowHints.orEmpty()
-        val taskTitle = liveText("Open $label", "$label openen")
-        activeTaskTitle = taskTitle
-        _state.update { it.copy(distilledTask = taskTitle, phase = LivePhase.Acting, statusText = taskTitle) }
-        val gen = actionGeneration.incrementAndGet()
-        var firstActionAt = 0L
-        var accepted = false
-        var window: HelperWindow? = null
-        try {
-            checkExecutionCurrent(execGen)
-            helper.setActing(true, gen = gen)
-            safeOverlayIfCurrent(execGen, "acting", taskTitle)
-            val existing = app?.let { findBestMatchingWindow(launchWindows(), hints) }
-            runWithTurnLease(gen, maxSteps = 2, allowHwndChange = true) {
-                checkExecutionCurrent(execGen)
-                firstActionAt = elapsedMs(turnStarted)
-                if (existing != null) {
-                    window = helper.focusWindowByHwnd(existing.hwnd, gen = gen)
-                    accepted = window?.hwnd == existing.hwnd
-                } else {
-                    val target = url?.url ?: resolveLaunchTarget(requireNotNull(app))
-                    accepted = helper.launchApp(target, gen = gen).launched
-                }
-            }
-        } finally {
-            if (isExecutionCurrent(execGen)) runCatching { helper.setActing(false, gen = gen) }
-        }
-        checkExecutionCurrent(execGen)
-        if (accepted && window == null) {
-            // ShellExecute can return while the old app still owns keyboard focus.
-            // Overlap this wait with speech and never type a continuation into that old app.
-            window = findBestMatchingWindow(launchWindows().filter { it.focused }, hints)
-            if (window == null && app != null && conversation.active) {
-                window = awaitFocusedLaunch(hints, execGen)
-            } else if (window == null && url != null) {
-                scope.launch { awaitFocusedLaunch(hints, execGen)?.let { recordLaunch(it, url.url) } }
-            }
-        }
-        checkExecutionCurrent(execGen)
-        val ready = accepted && window != null
-        LiveTrace.current()?.event("launch.result", "target" to label, "accepted" to accepted, "focused" to ready)
-        if (ready) recordLaunch(requireNotNull(window), url?.url.orEmpty())
-        val caption = when {
-            !accepted -> liveText("Couldn't open $label.", "Kon $label niet openen.")
-            url != null -> liveText("Opening $label", "$label wordt geopend")
-            ready -> liveText("Opened $label", "$label geopend")
-            else -> liveText("I couldn't find the $label window.", "Ik zie het venster van $label nog niet.")
-        }
-        if (conversation.active) {
-            memory.operator(caption)
-            conversation.reply(caption, if (ready && url == null) ConversationState.ReplyKind.Completed else ConversationState.ReplyKind.Message)
-        }
-        _state.update { it.copy(phase = LivePhase.Idle, statusText = caption) }
-        recordTelemetry(
-            SixClockSample(
-                utterance = utterance,
-                route = "local_1ms",
-                sttMs = sttMs,
-                firstActionMs = firstActionAt,
-                totalMs = elapsedMs(turnStarted),
-                commandsRun = if (accepted) 1 else 0,
-                cancelledReason = cancelledReason,
-            ),
-        )
-        return when {
-            !accepted -> LocalActionOutcome.Failed
-            ready -> LocalActionOutcome.Ready
-            else -> LocalActionOutcome.WaitingForWindow
+        return try {
+            runLocalGrammarTurn(action.commands, utterance, sttMs, turnStarted, prefs, execGen)
+            LocalActionOutcome.Ready
+        } catch (_: TypingInterrupted) {
+            reportTypingInterrupted(execGen)
+            LocalActionOutcome.Failed
         }
     }
-
-    private fun HelperFrame.isExcelWindow() = activeProcess.substringBeforeLast('.').equals("excel", true)
-
-    private class ExcelActionFailed(val feedback: String, cause: Exception) : Exception(feedback, cause)
 
     private suspend fun reportTypingInterrupted(execGen: Long) = reportInputFailure(
         execGen,
@@ -2723,14 +2311,6 @@ class LiveSessionController(
                     safeOverlayIfCurrent(execGen, "done", caption)
                     count++
                 }
-                is LiveCommand.LearnMacro -> {
-                    grammar.learnMacro(cmd.trigger, cmd.commandLine)
-                    val caption = liveText("Saved shortcut", "Snelkoppeling opgeslagen") + " · " + cmd.trigger
-                    _state.update { it.copy(phase = LivePhase.Idle, statusText = caption) }
-                    safeOverlayIfCurrent(execGen, "done", caption)
-                    appendLog(caption)
-                    count++
-                }
                 is LiveCommand.FocusWindow -> {
                     safeOverlayIfCurrent(execGen, "acting", taskTitle)
                     val focused = helper.focusWindow(cmd.query, gen = myActionGen)
@@ -2768,7 +2348,7 @@ class LiveSessionController(
                     val mappedLayout = mapArrangeLayout(cmd.layout)
                     val prevCapturedMonitor = lastCapturedMonitor
                     val targetWindow = if (cmd.target.isNotBlank()) {
-                        resolveOrLaunchWindowForArrange(cmd.target, execGen, myActionGen)
+                        matchingWindow(helper.listWindows(), cmd.target)
                     } else {
                         null
                     }
@@ -2796,11 +2376,6 @@ class LiveSessionController(
                         count++
                     }
                 }
-                is LiveCommand.LaunchApp -> {
-                    safeOverlayIfCurrent(execGen, "acting", taskTitle)
-                    helper.launchApp(normalizeLaunchTarget(cmd.target), gen = myActionGen)
-                    count++
-                }
                 else -> {
                     dispatchCommand(cmd, frame = null, speed = prefs.cursorSpeed, taskTitle = taskTitle, effectiveGen = myActionGen, run = null)
                     count++
@@ -2815,7 +2390,7 @@ class LiveSessionController(
                 runWithTurnLease(
                     myActionGen,
                     maxSteps = (localCmds.size * 3 + 4).coerceAtMost(32),
-                    allowHwndChange = localCmds.none { it is LiveCommand.ExcelEdit },
+                    allowHwndChange = true,
                 ) {
                     for (cmd in localCmds) runOne(cmd)
                 }
@@ -2830,7 +2405,7 @@ class LiveSessionController(
             }
             if (conversation.active && count > 0) {
                 memory.operator(taskTitle)
-                if (localCmds.any { it is LiveCommand.SetSpeed || it is LiveCommand.LearnMacro }) {
+                if (localCmds.any { it is LiveCommand.SetSpeed }) {
                     conversation.reply(_state.value.statusText)
                 } else conversation.reply(taskTitle, ConversationState.ReplyKind.Completed)
             }
@@ -3032,10 +2607,6 @@ class LiveSessionController(
         } catch (e: Exception) {
             LiveTrace.current()?.event("planner.error", "cause" to e.javaClass.simpleName)
             if (execGen == executionGeneration.get()) {
-                if (e is ExcelActionFailed) {
-                    reportInputFailure(execGen, e.feedback)
-                    return
-                }
                 if (e is TypingInterrupted) {
                     reportTypingInterrupted(execGen)
                     return
@@ -3061,7 +2632,7 @@ class LiveSessionController(
         }
     }
 
-    /** Waits briefly for a launched app (e.g. Excel, Notepad, browser) to create and focus its window. */
+    /** Waits briefly for a launched app to create and focus its window. */
     private suspend fun awaitLaunchedWindow(run: PlannerRunState, previousHwnd: Long) {
         val deadlineMs = System.nanoTime() / 1_000_000L + 2_500L
         while (scope.isActive && isExecutionCurrent(run.execGen)) {
@@ -3191,8 +2762,6 @@ class LiveSessionController(
             retryEmpty = run.retryEmpty,
             sendingMessage = run.sendingMessage,
             supportsStroke = "stroke" in helper.capabilities,
-            supportsExcelTable = "excel_table" in helper.capabilities && frame.isExcelWindow(),
-            supportsExcelChart = "excel_bar_chart" in helper.capabilities && frame.isExcelWindow(),
             activeRules = conversation.ruleEngine.activeContextRules().map { it.action },
         )
 
@@ -3288,6 +2857,19 @@ class LiveSessionController(
     ) {
         checkExecutionCurrent(run.execGen)
         val cmd = event.command
+        val beforeStart = run.startMenuFromHwnd
+        if (beforeStart != null && (cmd is LiveCommand.TypeText || cmd is LiveCommand.Press)) {
+            if (beforeStart == 0L || frame.foregroundHwnd == 0L || frame.foregroundHwnd == beforeStart) {
+                run.discardRemainingInTurn = true
+                run.finished = true
+                run.askedQuestion = liveText(
+                    "I couldn't confirm Start has focus. Should I try again?",
+                    "Ik kon niet vaststellen of Start actief is. Zal ik het opnieuw proberen?",
+                )
+                pendingClarificationGoal = run.effectiveGoal
+                return
+            }
+        }
         if (conversation.active && isNativeInput(cmd)) {
             if (run.messageSent) {
                 LiveTrace.current()?.event("command.skipped", "reason" to "already_sent")
@@ -3300,7 +2882,7 @@ class LiveSessionController(
             val previous = run.lastInput
             // Caret movement is invisible at this tolerance. Enter and Space can submit a form.
             val repeatedInput = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement ||
-                cmd is LiveCommand.TypeText || cmd is LiveCommand.ExcelEdit || (cmd is LiveCommand.Press &&
+                cmd is LiveCommand.TypeText || (cmd is LiveCommand.Press &&
                     !NAVIGATION_CHORD.matches(cmd.chord))) &&
                 previous != null &&
                 previous.first == run.inputKey(cmd, frame) &&
@@ -3384,7 +2966,7 @@ class LiveSessionController(
                     run.discardRemainingInTurn = true
                 }
             }
-            is LiveCommand.FocusWindow -> handleFocusWindowCommand(run, cmd, event.rawLine, frame, prefs)
+            is LiveCommand.FocusWindow -> handleFocusWindowCommand(run, cmd, event.rawLine, frame)
             is LiveCommand.AskAgent -> {
                 run.escalatedToAgent = true
                 run.finished = true
@@ -3423,7 +3005,6 @@ class LiveSessionController(
         cmd: LiveCommand.FocusWindow,
         rawLine: String,
         frame: HelperFrame,
-        prefs: LivePrefs,
     ) {
         checkExecutionCurrent(run.execGen)
         val targets = frame.windows.orEmpty().windowTargets(cmd.query)
@@ -3492,15 +3073,6 @@ class LiveSessionController(
         run.consecutiveFocusErrors++
         LiveTrace.current()?.event("command.skipped", "reason" to "window_not_found", "line" to rawLine)
         run.history.add("$rawLine failed (window not found)")
-        // A named drawing or notes app can be installed but closed.
-        val app = LocalCommandGrammar.lookupKnownApp(normalizeLaunchTarget(cmd.query))?.appId
-        if (conversation.active && run.consecutiveFocusErrors == 1 &&
-            (app == "obsidian" || app == "tldraw") &&
-            run.effectiveGoal.contains(app, ignoreCase = true) && app !in run.launchedApps
-        ) {
-            handleDirectActionCommand(run, LiveCommand.LaunchApp(app), "launch \"$app\"", frame, prefs)
-            return
-        }
         run.discardRemainingInTurn = true
         if (run.consecutiveFocusErrors <= 2) {
             run.sawAnyActionInTurn = true
@@ -3623,9 +3195,10 @@ class LiveSessionController(
                 run.messageSent = true
                 if (timedSend) run.task.sendingMessage = false
             }
+            val previousFirstActionMs = run.firstActionMs
             if (isNativeInput(cmd) && run.firstActionMs == 0L) run.firstActionMs = elapsedMs(run.turnStarted)
             if (conversation.active && isNativeInput(cmd)) run.task.beginInput(rawLine)
-            executeSingleCommand(
+            val lookupMiss = executeSingleCommand(
                 cmd = cmd,
                 frame = frame,
                 prefs = prefs,
@@ -3641,6 +3214,21 @@ class LiveSessionController(
                 resolvedElementPoint = resolvedElementPoint,
             )
             checkExecutionCurrent(run.execGen)
+            if (lookupMiss != null) {
+                val miss = lookupMiss.description((cmd as LiveCommand.LaunchApp).target)
+                run.firstActionMs = previousFirstActionMs
+                run.messageSent = false
+                if (conversation.active) run.task.finishInput(miss)
+                run.discardRemainingInTurn = true
+                if (miss in run.history) {
+                    run.askedQuestion = liveText("Which app should I open?", "Welke app zal ik openen?")
+                    pendingClarificationGoal = run.effectiveGoal
+                    run.finished = true
+                }
+                run.history.add(miss)
+                run.history.add(lookupMiss.observation())
+                return
+            }
             if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight) {
                 run.missedAnnotation = false
                 run.drewAnnotation = true
@@ -3661,14 +3249,14 @@ class LiveSessionController(
             if (usedApproval && !timedSend && conversation.ruleEngine.invocation?.kind != LiveRuleKind.EventTrigger) {
                 run.afterApproval = conversation.ruleEngine.event(LiveRuleKind.EventTrigger)
             }
-            // Fluid multi-step execution: NO 1-command cap! Replan only on approval, app launch, or unexpected window shift.
-            if (usedApproval || cmd is LiveCommand.LaunchApp || cmd is LiveCommand.ExcelEdit) {
+            // End the old plan and keep the original window protected through search and Enter.
+            val opensStart = cmd is LiveCommand.Press && cmd.chord.trim('+').lowercase() in WINDOWS_KEYS
+            if (cmd is LiveCommand.Press) run.startMenuFromHwnd = if (opensStart) frame.foregroundHwnd else null
+            if (usedApproval) run.discardRemainingInTurn = true
+            if (cmd is LiveCommand.LaunchApp || opensStart) {
                 run.discardRemainingInTurn = true
-                if (cmd is LiveCommand.LaunchApp) {
-                    run.launchedApps.add(normalizeLaunchTarget(cmd.target).lowercase())
-                    run.needsNavigationSettle = true
-                    run.pendingLaunchFromHwnd = frame.foregroundHwnd
-                }
+                run.needsNavigationSettle = true
+                run.pendingLaunchFromHwnd = frame.foregroundHwnd
             }
             run.commandsRun++
             run.history.add(rawLine)
@@ -3761,7 +3349,6 @@ class LiveSessionController(
         is LiveCommand.Stroke,
         is LiveCommand.Scroll,
         is LiveCommand.TypeText,
-        is LiveCommand.ExcelEdit,
         is LiveCommand.Press,
         is LiveCommand.FocusWindow,
         is LiveCommand.ArrangeWindow,
@@ -3864,6 +3451,25 @@ class LiveSessionController(
         return current
     }
 
+    private class LaunchMiss(private val candidates: List<String> = emptyList()) {
+        private fun safeName(name: String) = name.length in 1..120 && name.first().isLetterOrDigit() &&
+            name.all { it.isLetterOrDigit() || it in " -_+" }
+
+        fun description(target: String) =
+            if (safeName(target)) "launch \"$target\" -> not found" else "launch -> not found"
+
+        fun observation(): String {
+            // Keep the JSON intact inside the planner's 500-character history entry.
+            var remaining = 470
+            val names = candidates.filter(::safeName).distinctBy { it.lowercase() }.take(15).takeWhile {
+                remaining -= it.length + 3
+                remaining >= 0
+            }
+            return Json.encodeToJsonElement(mapOf("installedAppNames" to names)).toString()
+        }
+    }
+
+    /** A lookup miss is certain to have sent no input. Other failures must still revoke the grant. */
     private suspend fun executeSingleCommand(
         cmd: LiveCommand,
         frame: HelperFrame?,
@@ -3878,7 +3484,7 @@ class LiveSessionController(
         approved: Boolean = false,
         run: PlannerRunState? = null,
         resolvedElementPoint: Pair<Int, Int>? = null,
-    ) {
+    ): LaunchMiss? {
         val effectiveGen = actionGen
         checkExecutionCurrent(execGen)
 
@@ -3926,14 +3532,23 @@ class LiveSessionController(
         _state.update { it.copy(phase = LivePhase.Acting, statusText = taskTitle) }
 
         if (isNativeInput(cmd)) {
-            executeUnderGrant(guardFrame, guardLease, effectiveGen) {
+            return executeUnderGrant(guardFrame, guardLease, effectiveGen) {
                 checkExecutionCurrent(execGen)
-                withInputTarget(target, approved || needsConfirm) {
-                    dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
+                try {
+                    withInputTarget(target, approved || needsConfirm) {
+                        dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
+                    }
+                } catch (e: IllegalStateException) {
+                    // Like a focus miss, consume the grant without cancelling the generation.
+                    if (cmd !is LiveCommand.LaunchApp) throw e
+                    when (e.message) {
+                        "app not found in Start menu", "ambiguous app name", "unsupported or unsafe launch target" -> LaunchMiss()
+                        else -> throw e
+                    }
                 }
             }
         } else {
-            dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
+            return dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
         }
     }
 
@@ -3945,7 +3560,7 @@ class LiveSessionController(
         effectiveGen: Long,
         run: PlannerRunState? = null,
         resolvedElementPoint: Pair<Int, Int>? = null,
-    ) {
+    ): LaunchMiss? {
         fun mapPoint(x: Int, y: Int): Pair<Int, Int> = frame?.toScreenPoint(x, y) ?: (x to y)
         when (cmd) {
             is LiveCommand.Click -> {
@@ -3954,7 +3569,7 @@ class LiveSessionController(
                 helper.click(sx, sy, cmd.button, cmd.count, speed, gen = effectiveGen)
             }
             is LiveCommand.ClickElement -> {
-                val (sx, sy) = resolvedElementPoint ?: return
+                val (sx, sy) = resolvedElementPoint ?: return null
                 updateOverlay("acting", taskTitle, targetX = sx, targetY = sy, monitor = frame?.monitorIndex)
                 helper.click(sx, sy, cmd.button, cmd.count, speed, gen = effectiveGen)
             }
@@ -3980,43 +3595,6 @@ class LiveSessionController(
                 updateOverlay("acting", taskTitle, targetX = pt?.first, targetY = pt?.second, monitor = frame?.monitorIndex)
                 helper.scroll(cmd.dx, cmd.dy, pt?.first, pt?.second, gen = effectiveGen)
             }
-            is LiveCommand.ExcelEdit -> {
-                updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
-                trace("excel.begin")
-                try {
-                    check(frame == null || frame.isExcelWindow()) { "excel_grid_required" }
-                    helper.editExcel(cmd, effectiveGen)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    trace("excel.failed")
-                    // Excel may already have written cells. Never replay a failed insertion.
-                    val feedback = when (e.message) {
-                        "excel_select_table" -> liveText(
-                            "Select a cell in a two-column Excel table with labels and numbers.",
-                            "Selecteer een cel in een Excel-tabel met twee kolommen voor namen en getallen.",
-                        )
-                        "excel_grid_required", "excel_editable_sheet_required" -> liveText(
-                            "Select a cell on an editable Excel sheet.",
-                            "Selecteer een cel op een bewerkbaar Excel-werkblad.",
-                        )
-                        "excel_clear_space_required", "excel_empty_range_required", "excel_visible_cells_required",
-                        "excel_chart_space_required" -> liveText(
-                            "Select a blank area in Excel with room for the table and chart.",
-                            "Kies een leeg gebied in Excel met ruimte voor de tabel en grafiek.",
-                        )
-                        else -> liveText(
-                            "I couldn’t finish the Excel edit. Check the sheet before continuing.",
-                            "Ik kon de bewerking in Excel niet afmaken. Controleer het werkblad voordat je doorgaat.",
-                        )
-                    }
-                    throw ExcelActionFailed(feedback, e)
-                }
-                trace(when (cmd) {
-                    is LiveCommand.ExcelBarChart -> "excel.chart"
-                    is LiveCommand.ExcelTable -> if (cmd.barTitle == null) "excel.table" else "excel.table-chart"
-                })
-            }
             is LiveCommand.TypeText -> {
                 updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
                 helper.typeText(cmd.text, gen = effectiveGen)
@@ -4033,9 +3611,8 @@ class LiveSessionController(
             is LiveCommand.ArrangeWindow -> {
                 val mappedLayout = mapArrangeLayout(cmd.layout)
                 val targetWindow = if (cmd.target.isNotBlank()) {
-                    val (_, hints) = resolveTargetWindowHints(cmd.target)
                     val pool = frame?.windows ?: runCatching { helper.listWindows() }.getOrDefault(emptyList())
-                    findBestMatchingWindow(pool, hints)
+                    checkNotNull(matchingWindow(pool, cmd.target)) { "Window not found or ambiguous" }
                 } else {
                     null
                 }
@@ -4063,7 +3640,9 @@ class LiveSessionController(
             }
             is LiveCommand.LaunchApp -> {
                 updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
-                helper.launchApp(normalizeLaunchTarget(cmd.target), gen = effectiveGen)
+                val result = helper.launchApp(cmd.target, gen = effectiveGen)
+                if (!result.launched && run != null && result.kind == "not_found") return LaunchMiss(result.candidates)
+                check(result.launched) { "Launch failed" }
             }
             is LiveCommand.Annotate -> helper.showAnnotation(
                 cmd, "ann_${annotationSeq.incrementAndGet()}", frame, run?.currentUiElements.orEmpty(), run?.currentWindowRect,
@@ -4081,6 +3660,7 @@ class LiveSessionController(
             )?.let { trace("annotation.visible.${it}ms") }
             else -> Unit
         }
+        return null
     }
 
     /**
@@ -4130,7 +3710,6 @@ class LiveSessionController(
         is LiveCommand.Stroke,
         is LiveCommand.Scroll,
         is LiveCommand.TypeText,
-        is LiveCommand.ExcelEdit,
         -> true
         else -> false
     }
@@ -4154,62 +3733,14 @@ class LiveSessionController(
     private fun elapsedMs(startNanos: Long): Long = (System.nanoTime() - startNanos) / 1_000_000L
 
     companion object {
+        private val WINDOWS_KEYS = setOf("win", "meta", "super", "cmd", "command", "lwin", "rwin", "rightwin")
         private val NAVIGATION_CHORD = Regex(
             """(?i)(?:shift\+)?(?:(?:arrow_?)?(?:left|right|up|down)|tab|home|end|page_?(?:up|down)|pgup|pgdn)""",
         )
         private const val DEFAULT_TURN_LEASE_STEPS = 12
-        private const val ARRANGE_LAUNCH_POLL_TIMEOUT_MS = 1_200L
-        private const val ARRANGE_LAUNCH_POLL_INTERVAL_MS = 60L
         private const val SIDE_BY_SIDE_PAIR_WINDOW_MS = 30_000L
 
         // Native tickets expire after 15 s. Refresh well before that instead of failing the input.
         private const val PLANNING_FRAME_REUSE_MS = 10_000L
-
-        internal fun isDirectDictation(text: String) = LocalCommandGrammar.isDirectDictation(text)
-        private val BACK_TO_LOCATION_REGEX = Regex(
-            """(?i)^(?:(?:hey\s+dudan|dudan)[,\s]+)?(?:(?:go\s+)?back\s+to|return\s+to|switch\s+back\s+to|(?:ga\s+)?terug\s+naar)\s+(?:the\s+|my\s+|de\s+|het\s+|mijn\s+)?(.+)$""",
-        )
-        private val NON_LOCATION_BACK_HINTS = setOf(
-            "top", "top of page", "bottom", "bottom of page",
-            "boven", "beneden", "onder", "bovenkant", "onderkant",
-        )
-        private val PREVIOUS_WINDOW_HINTS = setOf(
-            "previous window", "last window", "other window", "previous app", "last app",
-            "previous", "before", "where we were", "what i was looking at",
-            "vorige venster", "vorig venster", "laatste venster", "andere venster", "ander venster",
-            "vorige app", "vorige", "waar we waren", "waar ik naar keek",
-        )
-
-        internal fun extractBackToLocationHint(raw: String): String? {
-            val rawTrimmed = raw.trim().trimEnd('.', '?', '!')
-            if (rawTrimmed.isEmpty()) return null
-            val cleaned = LocalCommandGrammar.stripTrailingPoliteFillers(
-                LocalCommandGrammar.stripLeadingFillers(rawTrimmed),
-            ).trimEnd('.', '?', '!')
-            val match = BACK_TO_LOCATION_REGEX.matchEntire(rawTrimmed)
-                ?: BACK_TO_LOCATION_REGEX.matchEntire(cleaned)
-                ?: run {
-                    // A bilingual transcript can lose "ga" to one stray character.
-                    // Recover only a complete return command naming a known application.
-                    val first = cleaned.substringBefore(' ')
-                    if (first.length != 1 || !SpeechTranscriber.containsUnsupportedScript(first)) return null
-                    BACK_TO_LOCATION_REGEX.matchEntire(cleaned.substringAfter(' ').trimStart())
-                        ?.takeIf { LocalCommandGrammar.lookupKnownApp(it.groupValues[1]) != null }
-                        ?: return null
-                }
-            val hint = match.groupValues[1].trim().trimEnd('.', '?', '!')
-            val hintNorm = LocalCommandGrammar.normalize(hint)
-            if (hintNorm in NON_LOCATION_BACK_HINTS) return null
-            return hint
-        }
-
-        internal fun matchesBackToLocation(raw: String): Boolean =
-            extractBackToLocationHint(raw) != null
-
-        internal fun isSimpleWindowReturn(text: String): Boolean {
-            val hint = extractBackToLocationHint(text) ?: return false
-            return LocalCommandGrammar.normalize(hint) in PREVIOUS_WINDOW_HINTS ||
-                LocalCommandGrammar.lookupKnownApp(hint) != null
-        }
     }
 }

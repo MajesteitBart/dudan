@@ -19,9 +19,6 @@ class LiveContinuityTest {
     private var releases = 0
 
     private val executed = mutableListOf<String>()
-    private val focusProbes = mutableListOf<Long>()
-    private val switched = mutableListOf<Long>()
-    private var windows: List<HelperWindow>? = null
 
     private fun listener(callback: (SpeechEvent) -> Unit): RealtimeSpeech {
         callbacks.add(callback)
@@ -37,12 +34,6 @@ class LiveContinuityTest {
             scope = backgroundScope,
             helper = object : LiveHelper by native {
                 override suspend fun isDesktopUnlocked() = unlocked
-                override suspend fun listWindows() = windows ?: native.listWindows()
-                override val capabilities = native.capabilities + "uia_focus"
-                override suspend fun focusedUiElement(hwnd: Long): HelperUiElement? {
-                    focusProbes.add(hwnd)
-                    return null
-                }
             },
             memory = LiveMemory(),
             factory = { _, callback -> listener(callback) },
@@ -54,10 +45,6 @@ class LiveContinuityTest {
                 }
             },
             approvals = LiveApprovals(), acting = { acting }, release = { releases++; acting = false },
-            focus = { window, _ ->
-                switched += window.hwnd
-                windows = windows?.map { it.copy(focused = it.hwnd == window.hwnd) }
-            },
             execute = { text, _ -> executed += text },
             answer = { _, _ -> "" }, trace = { traces += it }, nowMs = { testScheduler.currentTime },
         )
@@ -101,7 +88,7 @@ class LiveContinuityTest {
         session.share()
         runCurrent()
         val local = callbacks.last()
-        val request = "Make an Excel table with 11 apples and 7 pears and a bar chart."
+        val request = "Type hello."
         cloud(SpeechEvent.Final(request, "stale", 8))
         local(SpeechEvent.Partial(
             text = request, itemId = "1", stableClause = request,
@@ -112,103 +99,11 @@ class LiveContinuityTest {
         local(SpeechEvent.Final(request, "1", 1))
         runCurrent()
         assertEquals(listOf(request), executed)
-        local(SpeechEvent.Final("Explain the selected workbook", "2", 2))
+        local(SpeechEvent.Final("Make an Excel table with 11 apples and 7 pears and a bar chart.", "2", 2))
         runCurrent()
         assertTrue(heard.isEmpty())
         assertEquals(1, executed.size)
         assertTrue(session.state.value.reply.contains("OpenAI"))
-        session.stop()
-    }
-
-    @Test fun switchWhileSpeakingThenContinueInTheSelectedApplication() = runTest {
-        val session = begin(packaged = true)
-        callbacks.single()(SpeechEvent.Error("quota", SpeechFailure.Quota))
-        advanceTimeBy(1100)
-        session.share()
-        runCurrent()
-        val local = callbacks.last()
-        val notes = HelperWindow(1, "Excel instructions", "notepad.exe", focused = true)
-        val workbook = HelperWindow(2, "Book1", "EXCEL.EXE")
-        val prefix = "Switch to Excel."
-        fun preview(n: Long) = local(SpeechEvent.Partial(prefix, "$n", stableText = prefix,
-            earlyActionableClause = prefix, turnSeq = n, revision = 1))
-        windows = listOf(notes, workbook, workbook.copy(hwnd = 3))
-        preview(1)
-        runCurrent()
-        assertTrue(switched.isEmpty())
-        local(SpeechEvent.Partial("", "1"))
-        windows = listOf(notes, workbook)
-        preview(2)
-        runCurrent()
-        assertEquals(listOf(2L), switched)
-        assertTrue(executed.isEmpty())
-        local(SpeechEvent.Final("Switch to Excel and make a table with apples 3 and pears 9.", "2", 2))
-        runCurrent()
-        assertEquals(listOf("In Excel, make a table with apples 3 and pears 9"), executed)
-        local(SpeechEvent.Final("Voeg een staafdiagram toe.", "3", 3))
-        runCurrent()
-        assertEquals("In Excel, Voeg een staafdiagram toe.", executed.last())
-        preview(4)
-        runCurrent()
-        windows = listOf(notes, workbook)
-        local(SpeechEvent.Final("$prefix Type this into my workbook.", "4", 4))
-        runCurrent()
-        local(SpeechEvent.Final("Add a bar chart.", "5", 5))
-        runCurrent()
-        assertEquals(2, executed.size)
-        assertEquals(listOf(2L), switched)
-        assertTrue(heard.isEmpty())
-        session.stop()
-    }
-
-    @Test fun aColdStartCanStillResolveACompoundSwitchWithoutReplayingAWithdrawnOne() = runTest {
-        val session = begin(packaged = true)
-        callbacks.single()(SpeechEvent.Error("quota", SpeechFailure.Quota))
-        advanceTimeBy(1100)
-        session.share()
-        runCurrent()
-        val local = callbacks.last()
-        windows = listOf(HelperWindow(2, "Book1", "EXCEL.EXE"), HelperWindow(3, "Notes", "notepad.exe", focused = true))
-        local(SpeechEvent.Final("Switch to Excel. No, cancel that.", "1", 1))
-        runCurrent()
-        assertTrue(switched.isEmpty() && executed.isEmpty())
-        local(SpeechEvent.Final("Switch to Excel. Make a table with apples 3 and pears 9.", "2", 2))
-        runCurrent()
-        assertEquals(listOf(2L), switched)
-        assertEquals(listOf("In Excel, Make a table with apples 3 and pears 9"), executed)
-        local(SpeechEvent.Final("Wissel naar Kladblok en typ deze zin.", "3", 3))
-        runCurrent()
-        assertEquals(listOf(2L, 3L), switched)
-        assertEquals("typ deze zin", executed.last())
-        session.stop()
-    }
-
-    @Test fun onlyTheCompletedReplacementRunsAndWithdrawnWorkStaysCancelled() = runTest {
-        val session = begin(packaged = true)
-        callbacks.single()(SpeechEvent.Error("quota", SpeechFailure.Quota))
-        advanceTimeBy(1100)
-        session.share()
-        runCurrent()
-        val local = callbacks.last()
-        val initial = "In Excel, create a table of sales by day with Monday 12 and Tuesday 20."
-        val tickets = "make an Excel table of tickets by team, with Orange 8 and Purple 15 and add a bar chart."
-        val orders = "maak in Excel een tabel van bestellingen per product met drie tafels en acht stoelen. Voeg een staafdiagram toe."
-        local(SpeechEvent.Partial(initial, "1", stableClause = initial, earlyActionableClause = initial))
-        runCurrent()
-        assertTrue(executed.isEmpty())
-        local(SpeechEvent.Final("$initial Actually, $tickets", "1", 1))
-        runCurrent()
-        assertEquals(listOf(tickets), executed)
-        local(SpeechEvent.Final("Maak in Excel een tabel van bezoekers per dag met maandag 36, dinsdag 18 en woensdag 42. Nee, $orders", "2", 2))
-        runCurrent()
-        assertEquals(listOf(tickets, orders), executed)
-        local(SpeechEvent.Final("$initial No, cancel that.", "3", 3))
-        runCurrent()
-        assertTrue("turn.withdrawn" in traces)
-        local(SpeechEvent.Final("Open Notepad. Actually, open Calculator.", "4", 4))
-        runCurrent()
-        assertEquals(listOf(tickets, orders, "open Calculator."), executed)
-        assertTrue(heard.isEmpty())
         session.stop()
     }
 
@@ -232,17 +127,6 @@ class LiveContinuityTest {
             assertFalse(session.active)
             assertEquals(ConversationState.Notice.Quota, session.state.value.notice)
         }
-    }
-
-    @Test fun prepareTheActiveBrowserOnceOnlyWhileSharing() = runTest {
-        val session = begin()
-        advanceTimeBy(2500)
-        assertTrue(focusProbes.isEmpty())
-        session.share()
-        advanceTimeBy(5500)
-        assertEquals(listOf(1L), focusProbes)
-        assertTrue(executed.isEmpty())
-        session.stop()
     }
 
     @Test fun explicitLockStopsImmediatelyButOneMissingReplyDoesNot() = runTest {

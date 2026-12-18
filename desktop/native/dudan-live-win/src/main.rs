@@ -1,6 +1,5 @@
 mod capture;
 mod control;
-mod excel;
 mod hooks;
 mod input;
 mod motion;
@@ -439,8 +438,6 @@ fn main() {
             "uia",
             "uia_focus",
             "reflex",
-            "excel_table",
-            "excel_bar_chart",
             "arrange_window",
             "launch_app",
             "stroke",
@@ -509,8 +506,6 @@ fn main() {
             | Command::Drag { .. }
             | Command::Stroke { .. }
             | Command::Scroll { .. }
-            | Command::ExcelTable { .. }
-            | Command::ExcelBarChart { .. }
             | Command::TypeText { .. }
             | Command::Press { .. }
             | Command::FocusWindow { .. }
@@ -880,26 +875,11 @@ fn worker_command(
             scroll(x, y, dx, dy, &action)?;
             json!({})
         }
-        Command::ExcelTable {
-            headers,
-            rows,
-            bar_title,
-        } => {
-            excel::insert_table(&action, fg_hwnd, &headers, &rows, bar_title.as_deref())?;
-            json!({})
-        }
-        Command::ExcelBarChart { title } => {
-            excel::chart_selected_table(&action, fg_hwnd, title.as_deref())?;
-            json!({})
-        }
-        Command::TypeText {
-            text,
-            browser_address,
-        } => {
+        Command::TypeText { text } => {
             // After typing starts, a failure may mean partial delivery. Never classify it as a
             // stale planning frame that the caller can retry from the beginning.
             action.verify_target(None)?;
-            type_text(&text, &action, fg_hwnd, browser_address).map_err(|err| {
+            type_text(&text, &action, fg_hwnd).map_err(|err| {
                 if err == privacy::BLOCKED {
                     err
                 } else {

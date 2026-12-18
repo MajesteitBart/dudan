@@ -1,8 +1,5 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.doubleOrNull
-
 /**
  * Parses Freefall-style plain-text one-command-per-line DSL emitted by the streaming planner.
  * Each line is parsed and executed the millisecond its newline arrives over SSE.
@@ -55,26 +52,6 @@ object CommandDslParser {
         return RISKY_KEYWORDS_REGEX.containsMatchIn(label)
     }
 
-    private fun excelTable(payload: String): LiveCommand.ExcelTable? {
-        val table = runCatching { Json.decodeFromString<LiveCommand.ExcelTable>(payload) }.getOrNull() ?: return null
-        fun valid(value: String, limit: Int) = value.isNotBlank() && value.length <= limit &&
-            value.trimStart().first() !in "=+-@" && value.none(Char::isISOControl)
-
-        val width = table.headers.size
-        if (width !in 2..12 || table.rows.size !in 1..100 || table.headers.any { !valid(it, 64) } ||
-            table.headers.map { it.trim().lowercase() }.distinct().size != width
-        ) return null
-        if (table.barTitle != null && (width != 2 || !valid(table.barTitle, 120))) return null
-        return table.takeIf {
-            it.rows.all { row ->
-                row.size == width && (table.barTitle == null || (row[0].isString && !row[1].isString)) &&
-                    row.all { cell ->
-                        if (cell.isString) valid(cell.content, 256) else cell.doubleOrNull?.isFinite() == true
-                    }
-            }
-        }
-    }
-
     fun parseLine(rawLine: String): LiveCommand? {
         var line = rawLine.trim()
         if (line.isEmpty() || line.startsWith("#") || line.startsWith("//") || line.startsWith("```")) {
@@ -118,14 +95,6 @@ object CommandDslParser {
             "drag" -> {
                 val nums = extractInts(rest, 4) ?: return null
                 LiveCommand.Drag(nums[0], nums[1], nums[2], nums[3])
-            }
-            "excel_table" -> if (forcedRisky) null else excelTable(rest)
-            "excel_bar_chart" -> when {
-                forcedRisky -> null
-                rest.isBlank() -> LiveCommand.ExcelBarChart()
-                else -> runCatching { Json.decodeFromString<String>(rest) }.getOrNull()
-                    ?.takeIf { it.isNotBlank() && it.length <= 120 && it.trimStart().first() !in "=+-@" && it.none(Char::isISOControl) }
-                    ?.let { LiveCommand.ExcelBarChart(it) }
             }
             "stroke" -> {
                 val coords = rest.split(Regex("""\s+"""), limit = 129)

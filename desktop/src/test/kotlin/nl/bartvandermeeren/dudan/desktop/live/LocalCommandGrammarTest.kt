@@ -6,6 +6,12 @@ import org.junit.Test
 class LocalCommandGrammarTest {
     private val grammar = LocalCommandGrammar()
 
+    @Test fun politePrefixesPreserveTheRequestForRiskAssessment() {
+        assertEquals("open the deploy logs?", LocalCommandGrammar.stripLeadingFillers("Could you please open the deploy logs?"))
+        assertEquals("de logs openen?", LocalCommandGrammar.stripLeadingFillers("Dudan, kun je alsjeblieft de logs openen?"))
+        assertNull(grammar.matchAction("Could you please open the deploy logs?"))
+    }
+
     @Test fun destinationsAndFollowUpActionsNeverBecomeLiteralKeystrokes() {
         for (text in listOf(
             "Type hello world in Notepad", "Typ hallo in Kladblok", "Please type this in Slack.",
@@ -16,31 +22,22 @@ class LocalCommandGrammarTest {
             assertNull(text, grammar.match(text))
             assertNull(text, grammar.matchAction(text))
         }
-        assertEquals(listOf(LiveCommand.TypeText("Hello, please!")), grammar.match("Type Hello, please!"))
+        assertEquals(listOf(LiveCommand.TypeText("Hello!")), grammar.match("Type Hello!"))
         assertEquals(listOf(LiveCommand.TypeText("Ja graag.")), grammar.match("Typ Ja graag."))
     }
 
-    @Test fun politeLaunchesResolveToNativeAliases() {
-        for ((text, expected) in mapOf(
-            "Kun je Kladblok openen?" to "notepad",
-            "Zou jij Kladblok even willen openen?" to "notepad",
-            "Zou je voor mij Kladblok kunnen openen?" to "notepad",
-            "Kunt u Outlook voor mij openen?" to "outlook",
-            "Open even Microsoft Word." to "word",
-            "Kan je Slack opstarten?" to "slack",
-            "Would you please launch Microsoft Teams?" to "teams",
-            "Will you open Excel for me?" to "excel",
-            "Open Windows Settings" to "settings",
-            "Wil je de Windows-instellingen openen?" to "settings",
+    @Test fun destinationsAndAmbiguousActionsRequirePlanning() {
+        for (text in listOf(
+            "Kun je Kladblok openen?", "Zou jij Kladblok even willen openen?", "Open even Microsoft Word.",
+            "Would you please launch Microsoft Teams?", "Will you open Excel for me?", "Open Windows Settings",
+            "Wil je GitHub even openen?", "Open https://example.org", "Kun je een nieuw tabblad openen?",
+            "No, click Delete", "Klik niet op verwijderen", "Type hello but wait", "Typ alleen maar hallo",
+            "Go back", "Scroll down and click Submit", "Press ctrl tab then enter", "Type hello and wait",
+            "Type hello. Actually, open Calculator.", "Klik op details en open het rapport",
         )) {
-            val action = grammar.matchAction(text) as? LocalActionResult.LaunchApp
-            assertEquals(text, expected, action?.appId)
+            assertNull(text, grammar.matchAction(text))
+            assertNull(text, directControlName(text))
         }
-        assertEquals(
-            LocalActionResult.OpenUrl("https://github.com", "GitHub"),
-            grammar.matchAction("Wil je GitHub even openen?"),
-        )
-        assertEquals(listOf(LiveCommand.Press("ctrl+t")), grammar.match("Kun je een nieuw tabblad openen?"))
     }
 
     @Test fun ambiguousTargetsAndCorrectionsStayOutOfLocalShortcuts() {
@@ -49,8 +46,5 @@ class LocalCommandGrammarTest {
             "smaller", "groter", "kleiner", "opnieuw", "terug", "back",
             "Kun je Kladblok en Word openen?", "Open Word and type hello", "Kun je Kladblok niet openen?",
         )) assertNull(text, grammar.matchAction(text))
-        assertEquals(listOf(LiveCommand.Press("alt+left")), grammar.match("Ga terug"))
-        assertEquals(listOf(LiveCommand.Press("ctrl+y")), grammar.match("Opnieuw uitvoeren"))
-        assertEquals(listOf(LiveCommand.Press("ctrl+plus")), grammar.match("Zoom in"))
     }
 }

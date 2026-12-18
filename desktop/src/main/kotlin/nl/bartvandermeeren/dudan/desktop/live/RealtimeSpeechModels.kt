@@ -240,20 +240,29 @@ internal object BilingualClauseAnalyzer {
         return last.length < 4 || !last.endsWith("en") || last in DUTCH_NON_VERB_ENDINGS
     }
 
-    // The existing conversation policy decides which complete control can preempt queue order.
-    private val controls = LocalCommandGrammar()
+    private val HARD_STOPS = setOf(
+        "stop", "cancel", "abort", "halt", "annuleer", "stoppen",
+        "nee stop", "no stop", "ho stop", "wacht stop", "stop maar", "stop nu", "stop daarmee",
+        "stop please", "stop now", "cancel that", "abort that", "annuleer dat", "hou op", "kappen",
+        "never mind", "nevermind", "laat maar",
+    )
+    private val HOLD_CUES = setOf(
+        "wait", "no wait", "hold on", "no hold on", "hang on",
+        "wacht", "wacht even", "nee wacht", "nee wacht even",
+    )
 
-    fun isHardStop(text: String): Boolean {
-        val phrase = text.trim().trimEnd('.', '!', ',')
-        if (phrase.length !in 1..64 || '?' in phrase) return false
-        if (isConversationHold(phrase)) {
-            return phrase.endsWith("never mind", true) || phrase.endsWith("nevermind", true) ||
-                phrase.endsWith("laat maar", true)
-        }
-        return controls.match(phrase.removeSuffix(" dat"))?.singleOrNull() == LiveCommand.Stop
+    private fun controlPhrase(text: String): String =
+        text.lowercase().trim().trimEnd('.', '!', ',').replace(spokenSeparators, " ").trim()
+            .removePrefix("hey dudan ").removePrefix("dudan ")
+
+    /** Only an entire, affirmative final can supersede an older committed turn. */
+    fun isHardStop(text: String): Boolean = controlPhrase(text) in HARD_STOPS
+
+    /** May temporarily hold work on a partial. A mention inside dictation is never a cue. */
+    fun isInterruptionCue(text: String): Boolean {
+        val phrase = controlPhrase(text)
+        return phrase in HARD_STOPS || phrase in HOLD_CUES || isConversationHold(text)
     }
-
-    fun isInterruptionCue(text: String): Boolean = isHardStop(text) || isConversationHold(text)
 
     // Abbreviations ending in '.' that do not end a sentence.
     private val NON_TERMINAL_ABBREVIATIONS = setOf(

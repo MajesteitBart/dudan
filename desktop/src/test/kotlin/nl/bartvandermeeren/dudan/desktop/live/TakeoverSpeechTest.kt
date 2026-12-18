@@ -9,7 +9,7 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TakeoverSpeechTest {
-    private class Session(scope: CoroutineScope, helper: FakeLiveHelper = FakeLiveHelper()) {
+    private class Session(scope: CoroutineScope, helper: FakeLiveHelper = FakeLiveHelper(), suspendFocus: Boolean = false) {
         val actions = mutableListOf<String>()
         var releases = 0
         lateinit var emit: (SpeechEvent) -> Unit
@@ -27,12 +27,9 @@ class TakeoverSpeechTest {
                     DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
             },
             approvals = LiveApprovals(), acting = { false }, release = { releases++ },
-            execute = { goal, _ -> actions.add(goal) }, focus = { _, query -> actions.add(query) },
+            execute = { goal, _ -> actions.add(goal) },
+            focus = { _, query -> actions.add(query); if (suspendFocus) awaitCancellation() },
             answer = { _, _ -> "" },
-            research = LiveResearch(scope, object : ResearchEngine {
-                override suspend fun collect(goal: ResearchGoal, progress: (ResearchPanel) -> Unit): ResearchPanel =
-                    error("Unexpected research")
-            }, { true }, visit = { url, _ -> actions.add(url); awaitCancellation() }),
         ).apply { start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true) }
     }
 
@@ -112,13 +109,17 @@ class TakeoverSpeechTest {
     }
 
     @Test fun finalDoesNotRepeatInterruptedNavigation() = runTest {
-        val session = Session(backgroundScope)
+        // The destination is an existing window. Suspend after sending focus, before confirmation.
+        val destination = "https://www.wikipedia.org/"
+        val helper = FakeLiveHelper(allWindows = listOf(HelperWindow(7, destination, "browser.exe")))
+        val session = Session(backgroundScope, helper, suspendFocus = true)
         runCurrent()
-        session.live.speech("Go to Wikipedia", false, "site")
+        val request = "Open $destination"
+        session.live.speech(request, false, "site", earlyActionableClause = request)
         runCurrent()
         assertEquals(listOf("https://www.wikipedia.org/"), session.actions)
         session.live.invalidatePending(keepSpeech = true)
-        session.live.speech("Go to Wikipedia, please", true, "site")
+        session.live.speech("$request, please", true, "site")
         runCurrent()
         assertEquals(listOf("https://www.wikipedia.org/"), session.actions)
         assertTrue(session.live.state.value.reply.isNotBlank())
@@ -167,7 +168,7 @@ class TakeoverSpeechTest {
         runCurrent()
         assertTrue(session.actions.isEmpty())
         session.live.invalidatePending(keepSpeech = true)
-        session.live.speech("Go to Wikipedia, please", true, "still-speaking")
+        session.live.speech("https://www.wikipedia.org/", true, "still-speaking")
         runCurrent()
         assertEquals(listOf("https://www.wikipedia.org/"), session.actions)
     }

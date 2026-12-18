@@ -171,7 +171,7 @@ internal class TraceSession(
             "speech.final" -> field("text") ?: field("error")?.let { "failed ($it)" } ?: "[redacted]"
             "route.reply" -> field("text") ?: "[redacted]"
             "route.decision" -> "${field("intent")} (${field("latencyMs")} ms)"
-            "route.local", "route.desktop", "route.research" -> field("instruction")
+            "route.local", "route.desktop" -> field("instruction")
             "command.proposed", "planner.unparsed" -> field("line")
             "command.skipped", "command.replan", "execution.cancel", "route.skipped" -> field("reason")
             "session.stop" -> "${field("reason")}, dropped=${field("dropped")}"

@@ -27,7 +27,6 @@ internal enum class EgressPurpose(val retention: String) {
     Planner("Provider policy, duration unknown"),
     Decision("Provider policy, duration unknown"),
     Transcription("Provider policy, duration unknown"),
-    Research("Source or model provider policy, duration unknown"),
     Clark("Server chat history, subject to server retention policy"),
     Connection("Service policy, duration unknown"),
 }
@@ -149,7 +148,7 @@ class EgressGate internal constructor(private val clockMs: () -> Long = System::
     internal fun modelCall(
         client: OkHttpClient, request: Request, purpose: EgressPurpose, payload: JsonObject, readOnly: Boolean = false,
     ): Call {
-        require(purpose == EgressPurpose.Planner || purpose == EgressPurpose.Decision || purpose == EgressPurpose.Research)
+        require(purpose == EgressPurpose.Planner || purpose == EgressPurpose.Decision)
         val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
         val items = modelItems(request.url.host, purpose, payload, body.contentLength(), readOnly)
         val transport = if (purpose == EgressPurpose.Planner) plannerClient(client, items) else direct(client)
@@ -159,7 +158,6 @@ class EgressGate internal constructor(private val clockMs: () -> Long = System::
     internal fun call(client: OkHttpClient, request: Request, purpose: EgressPurpose, wavBytes: Int = 0): Call {
         require(when (purpose) {
             EgressPurpose.Connection -> request.body == null || request.body is FormBody
-            EgressPurpose.Research -> request.body == null
             EgressPurpose.Transcription -> (request.body as? MultipartBody)?.parts
                 ?.filter { it.body.contentType() != null }?.singleOrNull()?.body?.let {
                     it.contentType().toString() == "audio/wav" && it.contentLength() == wavBytes.toLong()

@@ -12,14 +12,14 @@ class TaskDistillerTest {
             TaskDistiller.distill("Oké, we gaan beginnen. Ik wil dat je een tekening maakt van een boot."),
         )
         assertEquals("De browser openen", TaskDistiller.distill("Good news! Laten we even de browser openen."))
-        assertEquals("Open GitHub", TaskDistiller.distill("Here we go. Hey, Dudan, could you please open github? Thanks!"))
+        assertEquals("Open github", TaskDistiller.distill("Here we go. Hey, Dudan, could you please open github? Thanks!"))
         assertEquals("Draw a boat", TaskDistiller.distill("Nou, let’s draw a boat."))
     }
 
     @Test
     fun keepsPoliteRequestsShortAndTargetedDictationPrivate() {
         assertEquals("Kladblok openen", TaskDistiller.distill("Zou jij Kladblok even willen openen?"))
-        assertEquals("Open Outlook", TaskDistiller.distill("Will you please open outlook for me?"))
+        assertEquals("Open outlook", TaskDistiller.distill("Will you please open outlook for me?"))
         for (text in listOf(
             "Type hello world in Notepad", "Typ hallo in Kladblok", "Type Hi. Call me tomorrow.",
             "Open Word and type Hi", "Open Kladblok en typ hallo",
@@ -63,6 +63,6 @@ class TaskDistillerTest {
     @Test
     fun explicitTitlesPreserveWordsThatWouldBeFillersInSpeech() {
         assertEquals("Dudan Live openen", TaskDistiller.formatTitle("Dudan Live openen"))
-        assertEquals("Open GitHub", TaskDistiller.formatTitle("open\n github."))
+        assertEquals("Open github", TaskDistiller.formatTitle("open\n github."))
     }
 }

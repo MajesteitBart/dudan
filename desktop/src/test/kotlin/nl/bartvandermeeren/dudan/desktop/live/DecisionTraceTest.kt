@@ -27,8 +27,6 @@ class DecisionTraceTest {
             200 to """{"answers":[{"name":"target","choice":"c1"}]}""",
             429 to """{"error":{"code":"slow_down"}}""",
             200 to """{"answers":[]}""",
-            200 to """{"usage":{"input_tokens":11,"output_tokens":5},"output":[{"type":"message","content":[{"text":"{}"}]}]}""",
-            200 to "X".repeat(256 * 1024 + 1),
         )
         val http = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
@@ -49,10 +47,6 @@ class DecisionTraceTest {
                 )
                 assertEquals("uia-7", target.controlId)
                 repeat(2) { assertEquals("unavailable", gate.evaluate(input, prefs).provider) }
-                val research = ResearchTransport({ prefs }, LiveTokenBudget(), http)
-                assertTrue(research.complete("Summarize", "Golf", false).isEmpty())
-                val failure = runCatching { research.complete("Query", "Example", true) }.exceptionOrNull()
-                assertTrue(failure is IllegalStateException)
             }
         } finally {
             trace.stop("test")?.join()
@@ -60,7 +54,6 @@ class DecisionTraceTest {
         val log = folder.root.walkTopDown().single { it.name == "events.jsonl" }.readText()
         assertFalse(log.contains(prefs.openAiApiKey))
         assertFalse(log.contains("Authorization"))
-        assertFalse(log.contains("X".repeat(1024)))
         val events = log.lineSequence().filter { it.isNotBlank() }.map { Json.parseToJsonElement(it).jsonObject }.toList()
         fun named(name: String) = events.filter { it.getValue("event").jsonPrimitive.content == name }
         val requests = named("model.request")
@@ -71,11 +64,9 @@ class DecisionTraceTest {
             val linked = events.filter { it["callId"] == request["callId"] }
             assertTrue(linked.all { it.getValue("turn").jsonPrimitive.content == "14" })
             val finish = linked.single { it.getValue("event").jsonPrimitive.content == "model.finish" }
-            assertEquals(index in setOf(0, 1, 4), finish.getValue("outcome").jsonPrimitive.content == "ok")
-            if (index < replies.lastIndex) {
-                val response = linked.single { it.getValue("event").jsonPrimitive.content == "model.response" }
-                assertEquals(Json.parseToJsonElement(replies[index].second), response["body"])
-            }
+            assertEquals(index in setOf(0, 1), finish.getValue("outcome").jsonPrimitive.content == "ok")
+            val response = linked.single { it.getValue("event").jsonPrimitive.content == "model.response" }
+            assertEquals(Json.parseToJsonElement(replies[index].second), response["body"])
         }
         assertEquals("Ignore", named("decision.result").single().getValue("intent").jsonPrimitive.content)
         assertEquals("uia-7", named("target.result").single().getValue("controlId").jsonPrimitive.content)

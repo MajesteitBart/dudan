@@ -2,15 +2,10 @@ package nl.bartvandermeeren.dudan.desktop.live
 
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.serialization.json.*
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.Script
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.TranscriptReplay
 import okhttp3.OkHttpClient
-import okhttp3.Protocol
-import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
-import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -64,31 +59,12 @@ class SessionRuleJourneyTest {
     private fun journey(block: suspend Fixture.() -> Unit) = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val fixture = Fixture()
-        val http = OkHttpClient.Builder().addInterceptor { chain ->
-            val request = chain.request()
-            val body = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
-            val input = body["input"] as? JsonPrimitive ?: return@addInterceptor chain.proceed(request)
-            val result = if (request.url.encodedPath.endsWith("/decisions")) {
-                val words = input.content.substringAfterLast("Latest utterance: ")
-                if (words !in changes) return@addInterceptor chain.proceed(request)
-                val allowsRule = body["questions"]!!.jsonArray.single().jsonObject["choices"]!!.jsonArray.any {
-                    it.jsonObject.requiredText("value") == "Rule"
-                }
-                if (!allowsRule) return@addInterceptor chain.proceed(request)
-                """{"answers":[{"name":"route","type":"choice","choice":"Rule"}]}"""
-            } else {
-                val words = Json.parseToJsonElement(input.content).jsonObject.requiredText("speech")
-                fixture.ruleInputs.add(words)
-                val answer = JsonPrimitive(changes.getValue(words).toString())
-                """{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":$answer}]}]}"""
-            }
-            Response.Builder().request(request).code(200).message("OK")
-                .protocol(Protocol.HTTP_1_1).body(result.toResponseBody()).build()
-        }.addInterceptor(fixture.script).build()
+        val http = OkHttpClient.Builder().withRuleResponses(changes) { fixture.ruleInputs.add(it) }
+            .addInterceptor(fixture.script).build()
         val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
         val live = LiveSessionController(
             scope, fixture.helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
-            prefsProvider = { prefs }, handoff = fixture.handoff, researchClient = http, cueModelDir = null,
+            prefsProvider = { prefs }, handoff = fixture.handoff, ruleClient = http, cueModelDir = null,
             speechFactory = { _, emit -> TranscriptReplay(emit).also { fixture.speech = it } },
         )
         fixture.live = live

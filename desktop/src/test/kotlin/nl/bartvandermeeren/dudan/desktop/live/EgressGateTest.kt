@@ -153,7 +153,7 @@ class EgressGateTest {
         val socket = Socket()
         repeat(4099) { gate.speech(socket, "encoded", 960) }
         gate.modelCall(http, request, EgressPurpose.Decision, Json.parseToJsonElement("""{"text":"secret"}""").jsonObject)
-        gate.call(http, Request.Builder().url("https://source.example.test/query").build(), EgressPurpose.Research)
+        gate.call(http, Request.Builder().url("https://source.example.test/query").build(), EgressPurpose.Connection)
         assertEquals(4096, gate.entries().size)
         val totals = gate.summary.value
         assertEquals(3, totals.size)

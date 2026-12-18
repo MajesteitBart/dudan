@@ -116,6 +116,8 @@ data class DecisionOutput(
     val confidence: Double? = null,
     // Set by the conversation after an early launch, never inferred by the classifier.
     val pendingLaunch: String? = null,
+    // Local preemption only. This never authorizes planning or input.
+    val provisionalRedirect: Boolean = false,
 )
 
 interface DecisionBackend {

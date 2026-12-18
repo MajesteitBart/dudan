@@ -82,7 +82,7 @@ class LiveSpeechTraceTest {
                     return DecisionOutput(true, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.Ignore)
                 }
             },
-            approvals = approvals, acting = { false }, release = {}, focus = { _, _ -> },
+            approvals = approvals, acting = { false }, release = {},
             execute = { _, _ -> error("unexpected command") }, answer = { _, _ -> "" }, debugTrace = trace,
         )
         trace.start(prefs)

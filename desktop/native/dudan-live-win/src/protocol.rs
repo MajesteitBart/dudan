@@ -231,20 +231,8 @@ pub enum Command {
         #[serde(default)]
         dy: i32,
     },
-    ExcelTable {
-        headers: Vec<String>,
-        rows: Vec<Vec<serde_json::Value>>,
-        #[serde(default)]
-        bar_title: Option<String>,
-    },
-    ExcelBarChart {
-        #[serde(default)]
-        title: Option<String>,
-    },
     TypeText {
         text: String,
-        #[serde(default)]
-        browser_address: bool,
     },
     Press {
         chord: String,
