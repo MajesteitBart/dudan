@@ -38,6 +38,9 @@ use crate::capture::{
 use crate::privacy;
 use crate::protocol::{MonitorInfo, RectDto, WindowInfo};
 
+#[path = "verified_typing.rs"]
+mod verified_typing;
+
 /// `dwExtraInfo` tag stamped on every event Dudan injects so our low-level hooks
 /// ignore Dudan's own input and only trip on real physical user mouse/keyboard input.
 // Every low-level keyboard and mouse hook sees events from every running helper.
@@ -870,8 +873,7 @@ fn advance_typing(ticket: &mut Ticket, foreground: u64) -> Result<(), String> {
     Ok(())
 }
 
-// A confirmed browser address field accepts literal input in small batches. Keep the
-// slower per-character keyboard path for ordinary dictation, shortcuts and rich editors.
+// Keep the pre-existing address-only command restricted to URLs.
 fn address_inputs(address: &str) -> Result<Vec<INPUT>, String> {
     if !address.starts_with("https://")
         || address.len() > 1024
@@ -890,7 +892,8 @@ fn address_inputs(address: &str) -> Result<Vec<INPUT>, String> {
         .collect())
 }
 
-/// Lossless per-character typing with native virtual-key injection for standard layout characters
+/// Batch literal text in a verified UIA field. Otherwise use per-character typing with
+/// native virtual-key injection for standard layout characters
 /// (paced key-hold + Shift-settle with 1ms timer resolution) and paced `KEYEVENTF_UNICODE`
 /// fallback (22ms/code-unit) for dead keys, accented/non-ASCII characters, and surrogate pairs so
 /// Windows 11 WinUI 3 / RichEditD2DPT editors (such as Notepad) never drop, shift-corrupt, or
@@ -913,6 +916,9 @@ pub fn type_text(
                 deliver(batch, raw_send)
             })?;
         }
+        return Ok(());
+    }
+    if verified_typing::try_type(text, action, foreground)? {
         return Ok(());
     }
     let mut typing = Ticket::lease(
