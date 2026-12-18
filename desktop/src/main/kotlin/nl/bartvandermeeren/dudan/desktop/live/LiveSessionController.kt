@@ -1071,6 +1071,7 @@ class LiveSessionController(
         ) controls.invalidateScreen()
         when (event) {
             is HelperEvent.FrameChanged -> {
+                FramePrivacy.trace(event.frame, debugTrace?.span())
                 event.frame.monitors?.takeIf { it.isNotEmpty() }?.let { knownMonitors = it }
                 if (approvals.pending.value != null) {
                     approvals.invalidateIfTargetChanged(event.frame)

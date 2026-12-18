@@ -419,6 +419,7 @@ fn main() {
             "input_activity",
             "dxgi_multi_monitor_cache",
             "snapshot_crop",
+            "frame_privacy",
             "ring_clear",
             "authorize_turn",
             "uia",
@@ -749,6 +750,7 @@ fn worker_command(
         quality,
         include_windows,
         crop,
+        whole_screen,
         lease_steps,
         allow_hwnd_change,
     } = cmd
@@ -757,6 +759,9 @@ fn worker_command(
             guard.check_action_allowed(gen)?;
             *latest = None;
         }
+        if whole_screen && (gen.is_some() || crop.is_some() || include_windows) {
+            return Err(privacy::BLOCKED.into());
+        }
         let (frame, ticket) = capture
             .snapshot(
                 monitor,
@@ -764,6 +769,7 @@ fn worker_command(
                 quality,
                 include_windows,
                 crop.as_ref(),
+                whole_screen,
                 gen,
                 lease_steps,
                 allow_hwnd_change,

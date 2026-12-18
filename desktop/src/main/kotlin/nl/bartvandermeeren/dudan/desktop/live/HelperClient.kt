@@ -104,6 +104,8 @@ data class HelperFrame(
     val windows: List<HelperWindow>? = null,
     val monitors: List<HelperMonitor>? = null,
     @Transient val foregroundHwnd: Long = 0,
+    @SerialName("masked_regions") val maskedRegions: Int = -1,
+    @SerialName("whole_screen") val wholeScreen: Boolean = false,
 ) {
     /**
      * Translates screenshot-space (x, y) into physical virtual-desktop coordinates using
@@ -327,6 +329,8 @@ interface LiveHelper {
         includeWindows: Boolean = true,
         monitor: Int? = null,
     ): HelperFrame
+    /** One read-only image, requested only after explicit one-shot consent. */
+    suspend fun snapshotWholeScreen(): HelperFrame = throw HelperCaptureBlockedException()
     suspend fun snapshotCropped(
         crop: HelperRect,
         maxWidth: Int = 1280,
@@ -518,6 +522,7 @@ internal fun Json.decodeNativeFrame(
     data: JsonElement,
     history: Boolean = false,
     nowMs: Long = java.time.Instant.now().toEpochMilli(),
+    expectedWholeScreen: Boolean = false,
 ): HelperFrame {
     val hwnd = data.jsonObject["foreground_hwnd"]?.jsonPrimitive?.longOrNull ?: 0L
     val frame = decodeFromJsonElement<HelperFrame>(data)
@@ -525,7 +530,7 @@ internal fun Json.decodeNativeFrame(
         frame.hash.isBlank() || frame.frameId <= 0 || frame.tsMs <= 0L ||
         (!history && nowMs - frame.tsMs !in -50L..15_000L)
     ) throw HelperCaptureBlockedException()
-    return frame.copy(foregroundHwnd = hwnd)
+    return FramePrivacy.acceptNative(frame.copy(foregroundHwnd = hwnd), expectedWholeScreen)
 }
 
 /**
@@ -697,6 +702,10 @@ class NativeHelperClient(
                 val caps = obj["capabilities"]?.let {
                     runCatching { json.decodeFromJsonElement<List<String>>(it).toSet() }.getOrDefault(emptySet())
                 }.orEmpty()
+                if ("frame_privacy" !in caps) {
+                    ready.complete(false)
+                    return
+                }
                 _capabilities = caps
                 ready.complete(true)
                 _events.tryEmit(HelperEvent.Ready(monitors))
@@ -995,6 +1004,9 @@ class NativeHelperClient(
         monitor: Int?,
     ): HelperFrame = capture(null, maxWidth, quality, includeWindows, monitor, null, null, null)
 
+    override suspend fun snapshotWholeScreen(): HelperFrame =
+        capture(null, 1280, 78, false, null, null, null, null, wholeScreen = true)
+
     override suspend fun snapshotCropped(
         crop: HelperRect,
         maxWidth: Int,
@@ -1012,10 +1024,12 @@ class NativeHelperClient(
         crop: HelperRect?,
         leaseSteps: Int?,
         allowHwndChange: Boolean?,
+        wholeScreen: Boolean = false,
     ): HelperFrame {
         val owner = checkNotNull(session)
         val data = call(buildJsonObject {
             put("cmd", "snapshot")
+            if (wholeScreen) put("whole_screen", true)
             if (gen != null) put("gen", gen)
             if (monitor != null) put("monitor", monitor)
             put("max_width", maxWidth)
@@ -1036,7 +1050,8 @@ class NativeHelperClient(
                 put("allow_hwnd_change", allowHwndChange)
             }
         })
-        val frame = json.decodeNativeFrame(data)
+        val frame = json.decodeNativeFrame(data, expectedWholeScreen = wholeScreen)
+        FramePrivacy.trace(frame, LiveTrace.current())
         synchronized(writeLock) {
             check(owner === session) { "Helper session changed" }
             if (gen != null) {

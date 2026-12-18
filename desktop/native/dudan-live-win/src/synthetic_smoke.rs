@@ -24,6 +24,7 @@ pub fn run() {
     stdout.send(json!({
         "event": "ready", "version": env!("CARGO_PKG_VERSION"), "guard_version": 1,
         "fixture": "dudan-synthetic-smoke-v1",
+        "capabilities": ["frame_privacy"],
         "virtual_screen": {"x": monitor.x, "y": monitor.y, "width": monitor.width, "height": monitor.height},
         "monitors": [&monitor],
     }));
@@ -106,6 +107,8 @@ fn frame(
         hash: "ab".repeat(32),
         backend: "foreground".into(),
         jpeg_b64: STANDARD.encode(jpeg),
+        masked_regions: 0,
+        whole_screen: false,
         windows: None,
         monitors: include_windows.then(|| vec![mon.clone()]),
     })

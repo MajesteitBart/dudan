@@ -1260,6 +1260,9 @@ pub fn list_windows() -> Vec<WindowInfo> {
         if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
             return BOOL(1);
         }
+        if privacy::frame::notification(hwnd) {
+            return BOOL(1);
+        }
         let title = window_title(hwnd);
         if title.trim().is_empty() {
             return BOOL(1);

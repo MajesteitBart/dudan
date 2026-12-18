@@ -467,7 +467,8 @@ fn capture_gdi_rect(
         )
         .is_ok();
         let total = (w as usize) * (h as usize) * 4;
-        if blt_ok && !bits.is_null() {
+        let copied = blt_ok && !bits.is_null() && windows::Win32::Graphics::Gdi::GdiFlush().as_bool();
+        if copied {
             out_bgra.resize(total, 0);
             std::ptr::copy_nonoverlapping(bits as *const u8, out_bgra.as_mut_ptr(), total);
         }
@@ -475,7 +476,7 @@ fn capture_gdi_rect(
         let _ = DeleteObject(hbm.into());
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);
-        if !blt_ok {
+        if !copied {
             return Err("BitBlt failed".to_string());
         }
         Ok((w as u32, h as u32))
@@ -898,6 +899,31 @@ impl CaptureService {
         }
     }
 
+    // DXGI can return the previous desktop even after a toast has disappeared.
+    // Use it for local change detection only. Bracket a fresh, synchronous copy
+    // with two visibility checks, then mask before downsampling or compression.
+    fn private_frame(
+        &self,
+        area: RectDto,
+        hwnd: u64,
+        whole: bool,
+        max_width: u32,
+    ) -> Result<(RectDto, Vec<u8>, u32, u32, usize, u64), String> {
+        let mut pixels = self.gdi_scratch.lock().unwrap();
+        let mask = privacy::frame::Mask::observe(area, hwnd, whole)?;
+        let crop = mask.crop();
+        let (w, h) = capture_gdi_rect(
+            crop.x, crop.y, crop.width, crop.height, &mut pixels,
+            !self.demo_mode.load(Ordering::Acquire),
+        )?;
+        let frame_id = self.next_frame_id();
+        let after = privacy::frame::Mask::observe(area, hwnd, whole)?;
+        let strict = std::env::var("DUDAN_LIVE_STRICT_MASK").as_deref() == Ok("1");
+        let masked = mask.apply(&after, &mut pixels, strict)?;
+        let (rgb, ow, oh) = downscale_bgra_region_to_rgb(&pixels, w, h, 0, 0, w, h, max_width);
+        Ok((crop, rgb, ow, oh, masked, frame_id))
+    }
+
     pub fn snapshot(
         &self,
         monitor_idx: Option<usize>,
@@ -905,6 +931,7 @@ impl CaptureService {
         quality: u8,
         include_windows: bool,
         crop: Option<&RectDto>,
+        whole_screen: bool,
         gen: Option<u64>,
         lease_steps: Option<u32>,
         allow_hwnd_change: Option<bool>,
@@ -929,29 +956,13 @@ impl CaptureService {
             });
         let mon = &monitors[idx];
 
-        let (origin_x, origin_y, reg_x, reg_y, reg_w, reg_h) = match crop {
+        let (x, y, _, _, width, height) = match crop {
             Some(r) => clamp_crop_to_monitor(mon, r),
             None => (mon.x, mon.y, 0, 0, mon.width as u32, mon.height as u32),
         };
-
-        let gdi_crop = crop.map(|_| (origin_x, origin_y, reg_w, reg_h));
-        let (rgb, out_w, out_h, frame_id, backend) = self.with_monitor_bgra(
-            &monitors,
-            idx,
-            4,
-            gdi_crop,
-            |bgra, w, h, already_cropped, backend| {
-                let (rx, ry, rw, rh) = if already_cropped {
-                    (0, 0, w, h)
-                } else {
-                    (reg_x, reg_y, reg_w, reg_h)
-                };
-                let (rgb, ow, oh) =
-                    downscale_bgra_region_to_rgb(bgra, w, h, rx, ry, rw, rh, max_width);
-                Ok((rgb, ow, oh, self.next_frame_id(), backend))
-            },
-        )?;
-
+        let area = RectDto { x, y, width: width as i32, height: height as i32 };
+        let (region, rgb, out_w, out_h, masked_regions, frame_id) =
+            self.private_frame(area, active_hwnd, whole_screen, max_width)?;
         let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
         let windows = if include_windows {
             Some(list_windows())
@@ -963,10 +974,12 @@ impl CaptureService {
             frame_id,
             ts_ms: now_ms(),
             monitor_index: idx,
-            origin_x,
-            origin_y,
-            screen_width: reg_w as i32,
-            screen_height: reg_h as i32,
+            origin_x: region.x,
+            origin_y: region.y,
+            screen_width: region.width,
+            screen_height: region.height,
+            masked_regions,
+            whole_screen,
             image_width: out_w,
             image_height: out_h,
             active_window,
@@ -975,7 +988,7 @@ impl CaptureService {
             cursor_y: cy,
             hash: jpeg_fingerprint(&jpeg),
             capture_ms: started.elapsed().as_millis() as u64,
-            backend: backend.to_string(),
+            backend: "gdi".to_string(),
             jpeg_b64: BASE64.encode(&jpeg),
             windows,
             monitors: if include_windows {
@@ -1021,32 +1034,28 @@ impl CaptureService {
             .unwrap_or_else(|| monitor_for_point(&monitors, cx, cy));
         let mon = &monitors[idx];
 
-        let changed =
-            self.with_monitor_bgra(&monitors, idx, 0, None, |bgra, w, h, _, backend| {
-                changes.sample(bgra, w, h);
-                if !changes.should_emit(mon, active_hwnd, &active_window) {
-                    return Ok(None);
-                }
-                let (rgb, out_w, out_h) =
-                    downscale_bgra_region_to_rgb(bgra, w, h, 0, 0, w, h, max_width);
-                Ok(Some((rgb, out_w, out_h, self.next_frame_id(), backend)))
-            })?;
-
-        let Some((rgb, out_w, out_h, frame_id, backend)) = changed else {
+        let changed = self.with_monitor_bgra(&monitors, idx, 0, None, |bgra, w, h, _, _| {
+            changes.sample(bgra, w, h);
+            Ok(changes.should_emit(mon, active_hwnd, &active_window))
+        })?;
+        if !changed {
             return Ok(None);
-        };
-
-        // Release the duplication surface before compressing so the next action can capture.
+        }
+        let area = RectDto { x: mon.x, y: mon.y, width: mon.width, height: mon.height };
+        let (region, rgb, out_w, out_h, masked_regions, frame_id) =
+            self.private_frame(area, active_hwnd, false, max_width)?;
         let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
         let payload = FramePayload {
             foreground_hwnd: active_hwnd,
             frame_id,
             ts_ms: now_ms(),
             monitor_index: idx,
-            origin_x: mon.x,
-            origin_y: mon.y,
-            screen_width: mon.width,
-            screen_height: mon.height,
+            origin_x: region.x,
+            origin_y: region.y,
+            screen_width: region.width,
+            screen_height: region.height,
+            masked_regions,
+            whole_screen: false,
             image_width: out_w,
             image_height: out_h,
             active_window,
@@ -1055,7 +1064,7 @@ impl CaptureService {
             cursor_y: cy,
             hash: jpeg_fingerprint(&jpeg),
             capture_ms: started.elapsed().as_millis() as u64,
-            backend: backend.to_string(),
+            backend: "gdi".to_string(),
             jpeg_b64: BASE64.encode(&jpeg),
             windows: None,
             monitors: Some(monitors.clone()),

@@ -1,0 +1,331 @@
+//! Build a positive list of visible task pixels in physical virtual-desktop space.
+//! Window discovery for focus deliberately omits small, untitled and tool windows.
+//! The privacy pass must see them, including ones from the same process.
+use super::{is_protected_process, shareable};
+#[cfg(test)]
+mod tests;
+use crate::protocol::RectDto;
+use std::mem::size_of;
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GA_ROOTOWNER, GWL_EXSTYLE, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+};
+
+const UNAVAILABLE: &str = "frame_mask_unavailable";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Bounds(i32, i32, i32, i32);
+
+impl Bounds {
+    fn intersect(self, other: Self) -> Option<Self> {
+        let r = Self(
+            self.0.max(other.0),
+            self.1.max(other.1),
+            self.2.min(other.2),
+            self.3.min(other.3),
+        );
+        (r.0 < r.2 && r.1 < r.3).then_some(r)
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self(
+            self.0.min(other.0),
+            self.1.min(other.1),
+            self.2.max(other.2),
+            self.3.max(other.3),
+        )
+    }
+
+    fn inset(self, n: i32) -> Self {
+        Self(
+            self.0.saturating_add(n),
+            self.1.saturating_add(n),
+            self.2.saturating_sub(n),
+            self.3.saturating_sub(n),
+        )
+    }
+
+    // Subtract a foreground object without exposing the gaps between two task windows.
+    fn subtract(self, other: Self, remaining: &mut Vec<Self>) {
+        let Some(Self(l, t, r, b)) = self.intersect(other) else {
+            remaining.push(self);
+            return;
+        };
+        remaining.extend(
+            [
+                Self(self.0, self.1, self.2, t),
+                Self(self.0, b, self.2, self.3),
+                Self(self.0, t, l, b),
+                Self(r, t, self.2, b),
+            ]
+            .into_iter()
+            .filter(|a| a.0 < a.2 && a.1 < a.3),
+        );
+    }
+
+    fn rect(self) -> RectDto {
+        RectDto {
+            x: self.0,
+            y: self.1,
+            width: self.2 - self.0,
+            height: self.3 - self.1,
+        }
+    }
+}
+
+impl From<RECT> for Bounds {
+    fn from(r: RECT) -> Self {
+        Self(r.left, r.top, r.right, r.bottom)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Window {
+    id: u64,
+    root: u64,
+    pid: u32,
+    bounds: Bounds,
+    visible_frame: Bounds,
+    private: bool,
+    floating: bool,
+    cloaked: bool,
+}
+
+// Windows shell surfaces can take focus (Win+N) and do not consistently have
+// text, owners or the tool-window style. Never consult localized titles.
+fn notification_surface(class: &str) -> bool {
+    matches!(
+        class,
+        "Windows.UI.Core.CoreWindow"
+            | "Windows.UI.Composition.DesktopWindowContentBridge"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TrayNotifyWnd"
+            | "ControlCenterWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "NativeHWNDHost"
+            | "ActionCenterWindow"
+            | "ToastWnd"
+            | "ToastWindow"
+            | "NotificationCenterWindow"
+            | "tooltips_class32"
+    )
+}
+
+fn class_name(hwnd: HWND) -> Option<String> {
+    let mut name = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut name) };
+    (len > 0).then(|| String::from_utf16_lossy(&name[..len as usize]))
+}
+
+pub fn notification(hwnd: HWND) -> bool {
+    class_name(hwnd).is_none_or(|name| notification_surface(&name))
+}
+
+fn floating(style: u32) -> bool {
+    style & (WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) != 0
+}
+
+fn windows(whole: bool) -> Result<Vec<Window>, String> {
+    struct State {
+        whole: bool,
+        rows: Vec<Window>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
+        let state = &mut *(param.0 as *mut State);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0;
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+            return BOOL(0);
+        }
+        // Our click-through annotation surface spans a monitor. Windows excludes
+        // it from capture, or in demo mode BitBlt omits layered surfaces.
+        if pid == std::process::id() {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return BOOL(0);
+        }
+        if rect.left >= rect.right || rect.top >= rect.bottom {
+            return BOOL(1);
+        }
+        let mut cloaked = 0u32;
+        let known = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            std::ptr::addr_of_mut!(cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok();
+        let mut frame = RECT::default();
+        let framed = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            std::ptr::addr_of_mut!(frame).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let root = GetAncestor(hwnd, GA_ROOTOWNER).0 as usize as u64;
+        let bounds = Bounds::from(rect);
+        let visible_frame = if framed {
+            Bounds::from(frame)
+        } else {
+            bounds.inset(12)
+        };
+        let private = !known
+            || notification(hwnd)
+            || !shareable(hwnd)
+            || style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0
+            || (state.whole && {
+                let process = crate::input::process_name_for_hwnd(hwnd);
+                process.is_empty() || is_protected_process(&process)
+            });
+        state.rows.push(Window {
+            id: hwnd.0 as usize as u64,
+            root,
+            pid,
+            bounds: bounds.union(visible_frame),
+            visible_frame,
+            private,
+            cloaked: cloaked != 0,
+            floating: floating(style),
+        });
+        BOOL(1)
+    }
+    let mut state = State {
+        whole,
+        rows: Vec::new(),
+    };
+    unsafe { EnumWindows(Some(visit), LPARAM(&mut state as *mut State as isize)) }
+        .map_err(|_| UNAVAILABLE.to_string())?;
+    Ok(state.rows)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Mask {
+    crop: Bounds,
+    hidden: Vec<Bounds>,
+}
+
+impl Mask {
+    pub fn observe(area: RectDto, foreground: u64, whole: bool) -> Result<Self, String> {
+        let rows = windows(whole)?;
+        if foreground == 0 || unsafe { GetForegroundWindow() }.0 as usize as u64 != foreground {
+            return Err(UNAVAILABLE.into());
+        }
+        let bounds = Bounds(
+            area.x,
+            area.y,
+            area.x.saturating_add(area.width),
+            area.y.saturating_add(area.height),
+        );
+        Self::plan(bounds, foreground, &rows, whole).ok_or_else(|| UNAVAILABLE.to_string())
+    }
+
+    // EnumWindows returns topmost first. Only the focused ownership group can
+    // expand the crop. A second unowned document in the same process cannot.
+    fn plan(area: Bounds, foreground: u64, rows: &[Window], whole: bool) -> Option<Self> {
+        let target = rows
+            .iter()
+            .find(|w| w.id == foreground && !w.private && !w.cloaked)?;
+        let task = |w: &Window| {
+            w.pid == target.pid
+                && (w.id == foreground || (target.root != 0 && w.root == target.root))
+        };
+        let mut crop = None;
+        let mut visible = Vec::new();
+        let mut covers = Vec::new();
+        for w in rows.iter().filter(|w| !w.cloaked) {
+            let Some(rect) = w.bounds.intersect(area) else {
+                continue;
+            };
+            if !w.private && task(w) && !whole {
+                if let Some(inner) = w.visible_frame.intersect(area) {
+                    crop = Some(crop.map_or(inner, |b: Bounds| b.union(inner)));
+                    let mut parts = vec![inner];
+                    // Rounded DWM corners can show the desktop behind a window.
+                    let Bounds(l, t, r, b) = w.visible_frame;
+                    let edge = 16.min(((r - l) / 4).min((b - t) / 4));
+                    let corners = [
+                        Bounds(l, t, l + edge, t + edge),
+                        Bounds(r - edge, t, r, t + edge),
+                        Bounds(l, b - edge, l + edge, b),
+                        Bounds(r - edge, b - edge, r, b),
+                    ];
+                    for cover in covers.iter().chain(&corners) {
+                        parts = subtract(parts, *cover);
+                    }
+                    visible.extend(parts);
+                }
+            } else if w.private || !whole || (w.floating && !task(w)) {
+                // Expand before clipping so shadows and antialiasing cannot
+                // bleed into the task during downsampling or JPEG compression.
+                covers.push(rect.inset(-8));
+            }
+        }
+        if whole {
+            return Some(Self {
+                crop: area,
+                hidden: covers,
+            });
+        }
+        // An explicitly selected second monitor may have no task window yet.
+        // Leave the planner its coordinate system and local focus options only.
+        let crop = crop.unwrap_or(area);
+        let mut hidden = vec![crop];
+        for rect in visible {
+            hidden = subtract(hidden, rect);
+        }
+        Some(Self { crop, hidden })
+    }
+
+    pub fn crop(&self) -> RectDto {
+        self.crop.rect()
+    }
+
+    pub fn apply(&self, after: &Self, bgra: &mut [u8], strict: bool) -> Result<usize, String> {
+        if self.crop != after.crop || (strict && self != after) {
+            return Err(UNAVAILABLE.into());
+        }
+        let area = self.crop();
+        if bgra.len() != area.width as usize * area.height as usize * 4 {
+            return Err(UNAVAILABLE.into());
+        }
+        let mut count = 0;
+        for mask in self
+            .hidden
+            .iter()
+            .chain(after.hidden.iter().filter(|r| !self.hidden.contains(r)))
+        {
+            let Some(Bounds(l, t, r, b)) = mask.intersect(self.crop) else {
+                continue;
+            };
+            for y in t..b {
+                let offset = (y - area.y) as usize * area.width as usize;
+                bgra[(offset + (l - area.x) as usize) * 4..(offset + (r - area.x) as usize) * 4]
+                    .fill(0);
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+fn subtract(parts: Vec<Bounds>, cover: Bounds) -> Vec<Bounds> {
+    let mut out = Vec::new();
+    for rect in parts {
+        rect.subtract(cover, &mut out);
+    }
+    out
+}
