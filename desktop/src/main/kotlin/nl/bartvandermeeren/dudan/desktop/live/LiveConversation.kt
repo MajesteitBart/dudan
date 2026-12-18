@@ -210,12 +210,17 @@ internal class LiveConversation(
         var takenOver = false
     }
 
+    // Choosing local decisions does not change the transcription service. The separate
+    // state flag also covers a session that switched to the on-device recognizer.
+    internal val localCommandsOnly: Boolean
+        get() = state.value.localOnly || prefs?.decisionProvider == DecisionProvider.LocalOnly
+
     fun matches(value: LivePrefs) = prefs?.let {
         it.enabled == value.enabled && it.activationMode == value.activationMode &&
             it.chatGpt.subject == value.chatGpt.subject && it.chatGpt.hasDirectTokenSharing == value.chatGpt.hasDirectTokenSharing &&
             it.openAiApiKey == value.openAiApiKey &&
             it.typeSafeApiKey == value.typeSafeApiKey && it.openRouterApiKey == value.openRouterApiKey &&
-            it.conversationProvider == value.conversationProvider &&
+            it.conversationProvider == value.conversationProvider && it.decisionProvider == value.decisionProvider &&
             it.microphoneDevice == value.microphoneDevice
     } == true
 
@@ -357,7 +362,7 @@ internal class LiveConversation(
                 // The first UI Automation request can start the browser's accessibility
                 // provider. Pay that cost while listening. Never reuse the observed field.
                 if (focused.hwnd > 0 && focused.hwnd != preparedBrowser && focused.isResearchBrowser() &&
-                    !state.value.paused && !state.value.localOnly && !acting() && "uia_focus" in helper.capabilities
+                    !state.value.paused && !localCommandsOnly && !acting() && "uia_focus" in helper.capabilities
                 ) {
                     preparedBrowser = focused.hwnd
                     runCatching { helper.focusedUiElement(focused.hwnd) }
@@ -431,7 +436,7 @@ internal class LiveConversation(
             SpeechEvent.Ready -> {
                 trace("speech.ready")
                 mutable.update { it.copy(connected = true, shareCode = codes.nextInt(9000) + 1000) }
-                if (!state.value.localOnly) onPrewarm()
+                if (!localCommandsOnly) onPrewarm()
                 if (autoShareOnReady && !state.value.sharing) {
                     share()
                 } else {
@@ -612,7 +617,7 @@ internal class LiveConversation(
             span.event(
                 if (final) "speech.final" else "speech.partial",
                 "itemId" to id, "revision" to if (final) turn.revision else revision,
-                "local" to state.value.localOnly, "settling" to settling,
+                "local" to localCommandsOnly, "settling" to settling,
                 "redacted" to turn.omitSpeech, "text" to raw.takeUnless { turn.omitSpeech },
                 "stable" to stable.takeUnless { final || turn.omitSpeech },
                 "clause" to clause.takeUnless { final || turn.omitSpeech },
@@ -670,7 +675,7 @@ internal class LiveConversation(
             if ((earlyActionableClause != null || text.endsWith('.')) &&
                 BilingualClauseAnalyzer.isInterruptionCue(text) && interrupt(text, turn.number)
             ) return
-            if (state.value.localOnly) {
+            if (localCommandsOnly) {
                 if (earlyActionableClause != null && text.startsWith(earlyActionableClause, true)) {
                     val tail = afterPrefix(text.drop(earlyActionableClause.length))
                     if (!redirectPrefix.containsMatchIn(tail) && !BilingualClauseAnalyzer.isInterruptionCue(tail)) {
@@ -758,7 +763,7 @@ internal class LiveConversation(
             }
         } ?: text
 
-        if (!state.value.localOnly && turn.approval == null && !addressed.containsMatchIn(effectiveFinalText) &&
+        if (!localCommandsOnly && turn.approval == null && !addressed.containsMatchIn(effectiveFinalText) &&
             pendingRuleLead == null && ruleEngine.allRules().isEmpty() && state.value.pendingQuestion.isBlank() &&
             research?.accept(effectiveFinalText, turn.number, allowNavigation = state.value.sharing) == true
         ) {
@@ -771,7 +776,7 @@ internal class LiveConversation(
         }
 
         // The first pause may have passed while the local recognizer was loading.
-        if (state.value.localOnly && effectiveFinalText == text) localSwitch(turn, text, partial = false)
+        if (localCommandsOnly && effectiveFinalText == text) localSwitch(turn, text, partial = false)
         // Count other work before launchRoute adds this classification to the thinking count.
         val protectWork = workInProgress(turn)
         launchRoute(thinking = true) {
@@ -836,7 +841,7 @@ internal class LiveConversation(
 
             // Resolve an explicit self-repair only after the whole turn has arrived.
             // Neither quoted dictation nor a mention of another app is a first command.
-            val semantic = if (state.value.localOnly) null else {
+            val semantic = if (localCommandsOnly) null else {
                 if (state.value.sharing && !addressed.containsMatchIn(remaining) && !turn.omitSpeech) {
                     controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), remaining)
                 }
@@ -884,12 +889,17 @@ internal class LiveConversation(
                 desktop(turn, direct, semantic ?: localDecision(if (acting()) ConversationIntent.Replace else ConversationIntent.Start))
                 return@launchRoute
             }
-            if (state.value.localOnly) {
+            if (localCommandsOnly) {
                 skipped(if (state.value.sharing) "local_unavailable" else "not_sharing")
+                if (acting() || approvals.pending.value != null) return@launchRoute
                 if (!state.value.sharing) notice(ConversationState.Notice.ShareFirst)
-                else reply(liveText(
+                else if (state.value.localOnly) reply(liveText(
                     "That needs OpenAI. Only local commands are available.",
                     "Hiervoor heb ik OpenAI nodig. Alleen lokale opdrachten zijn beschikbaar.",
+                ))
+                else reply(liveText(
+                    "Only local commands are available.",
+                    "Alleen lokale opdrachten zijn beschikbaar.",
                 ))
                 return@launchRoute
             }
@@ -971,13 +981,13 @@ internal class LiveConversation(
         val redirect = command != text
         if (!redirect && (acting() || approvals.pending.value != null)) return null
         if (LiveSessionController.isSimpleWindowReturn(command)) return command
-        if (!state.value.localOnly && isDirectClick(command) && directControlName(command) != null) return command
+        if (!localCommandsOnly && isDirectClick(command) && directControlName(command) != null) return command
         val action = grammar.matchAction(command) ?: return null
         // Workbook changes require a complete utterance and stay out of the partial path.
         if (action is LocalActionResult.Commands && action.commands.singleOrNull() is LiveCommand.ExcelEdit) {
             return command
         }
-        if ((afterEarlyStep || state.value.localOnly) && action is LocalActionResult.Commands &&
+        if ((afterEarlyStep || localCommandsOnly) && action is LocalActionResult.Commands &&
             action.commands.singleOrNull() is LiveCommand.TypeText && LiveSessionController.isDirectDictation(command)
         ) return command
         if (!isSafeEarlyLocalAction(action)) return null
@@ -1116,6 +1126,7 @@ internal class LiveConversation(
             extendedIntents = true,
             pendingQuestion = state.value.pendingQuestion,
             pendingSendQuestion = memory.task.sendingMessage && state.value.pendingQuestion.isNotBlank(),
+            pendingAuthority = working && (memory.task.sendingMessage || currentRisk == ActionRisk.Irreversible),
         )
         val input = DecisionInput(
             utterance = text,
@@ -1464,6 +1475,13 @@ internal class LiveConversation(
         when (val intent = decision.intent) {
             null -> notice(ConversationState.Notice.Routing)
             ConversationIntent.Clarify -> {
+                if (decision.clarifyClark) {
+                    // This is a question, never a handoff or a change to the desktop goal.
+                    reply(liveText("Should I give that to Clark?", "Zal ik dat aan Clark geven?"),
+                        if (state.value.pendingQuestion.isBlank()) ConversationState.ReplyKind.Question
+                        else ConversationState.ReplyKind.Message)
+                    return
+                }
                 // A vague aside must never cancel or redirect an action in progress.
                 if (acting() || state.value.pendingQuestion.isNotEmpty()) return
                 accepted = turn.number

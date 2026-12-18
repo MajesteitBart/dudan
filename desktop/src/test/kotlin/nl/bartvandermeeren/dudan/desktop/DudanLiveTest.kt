@@ -1053,11 +1053,17 @@ class DudanLiveTest {
                 waitForText("Reset context")
                 onNodeWithText("Reset context").performScrollTo()
                 shot("dudan-live-settings-en-advanced")
+                onNodeWithText("Local only").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.decisionProvider == DecisionProvider.LocalOnly }
+                onNodeWithText("OpenAI can still transcribe your speech.", substring = true).performScrollTo()
+                onNodeWithText("Jev via OpenRouter").assertDoesNotExist()
+                shot("dudan-live-local-routing-en")
             }
 
             runBlocking {
                 store.setLivePrefs {
                     it.copy(
+                        decisionProvider = DecisionProvider.OpenAiDecisions,
                         chatGpt = ChatGptAuth(
                             clientId = "app_demo",
                             subject = "sub-1",
@@ -1087,6 +1093,12 @@ class DudanLiveTest {
                 onNodeWithText("OpenAI-verbinding").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-nl")
+                onNodeWithText("Geavanceerd").performScrollTo().performClick()
+                onNodeWithText("Alleen lokaal").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.decisionProvider == DecisionProvider.LocalOnly }
+                onNodeWithText("OpenAI kan je spraak nog steeds omzetten in tekst.", substring = true).performScrollTo()
+                onNodeWithText("Jev via OpenRouter").assertDoesNotExist()
+                shot("dudan-live-local-routing-nl")
             }
         } finally {
             scope.cancel()

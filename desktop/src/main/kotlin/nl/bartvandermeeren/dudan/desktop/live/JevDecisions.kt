@@ -27,7 +27,15 @@ internal class JevDecisions(http: OkHttpClient) {
         choices: Set<String>,
         read: (JsonObject, String) -> DecisionOutput,
     ): DecisionOutput {
-        check(prefs.decisionProvider != DecisionProvider.LocalOnly)
+        if (prefs.decisionProvider == DecisionProvider.LocalOnly) {
+            // LiveConversation handles the local grammar. A standalone gate check may
+            // withdraw work but must neither call a provider nor start a command.
+            val stop = BilingualClauseAnalyzer.isInterruptionCue(input.utterance)
+            return DecisionOutput(
+                stop, if (stop) LiveRoute.ScreenAction else LiveRoute.Ignore, ActionRisk.Safe,
+                intent = if (stop) ConversationIntent.Cancel else ConversationIntent.Ignore,
+            )
+        }
         val direct = prefs.typeSafeApiKey.trim().takeIf { prefs.conversationProvider == ConversationProvider.Automatic }.orEmpty()
         val router = prefs.openRouterApiKey.trim().takeUnless { prefs.conversationProvider == ConversationProvider.OpenAi }.orEmpty()
         val openAi = prefs.openAiApiKey.trim()
@@ -56,7 +64,7 @@ internal class JevDecisions(http: OkHttpClient) {
             }
         }
 
-        jev("https://api.typesafe.ai/v1/systemone", direct, "jev-latest", "typesafe",
+        jev("https://api.typesafe.ai/v1/systemone", direct, "jev-1.16.0", "typesafe",
             router.isNotEmpty() || openAi.isNotEmpty())?.let { return it }
         jev("https://openrouter.ai/api/v1/decisions", router, "typesafe/jev-1.16", "openrouter",
             openAi.isNotEmpty())?.let { return it }

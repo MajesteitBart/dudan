@@ -92,10 +92,11 @@ class SteeringTest {
         val early = mutableListOf<String>()
         val inputs = mutableListOf<DecisionInput>()
         var decide: suspend (DecisionInput) -> ConversationIntent = { ConversationIntent.Ignore }
+        var clarifyClark = false
         var active: Job? = null
         var releases = 0
 
-        suspend fun start(scope: TestScope): LiveConversation {
+        suspend fun start(scope: TestScope, provider: DecisionProvider = DecisionProvider.OpenAiDecisions): LiveConversation {
             val helper = FakeLiveHelper().apply { start() }
             val conversation = LiveConversation(
                 scope.backgroundScope, helper, memory,
@@ -106,7 +107,8 @@ class SteeringTest {
                 gate = object : DecisionBackend {
                     override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
                         inputs += input
-                        return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = decide(input))
+                        return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = decide(input),
+                            clarifyClark = clarifyClark)
                     }
                 },
                 approvals = approvals,
@@ -118,11 +120,53 @@ class SteeringTest {
                 matchesStableTrigger = { it.equals("next", ignoreCase = true) },
                 answer = { _, _ -> "" }, nowMs = { scope.testScheduler.currentTime },
             )
-            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fixture"), shareImmediately = true)
+            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fixture", decisionProvider = provider),
+                shareImmediately = true)
             scope.runCurrent()
             assertTrue(conversation.state.value.sharing)
             return conversation
         }
+    }
+
+    @Test fun localOnlyUsesTheLocalGrammarAndNeverTreatsAnAsideAsAnOutage() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this, DecisionProvider.LocalOnly)
+        assertTrue(live.localCommandsOnly)
+        assertFalse(live.state.value.localOnly)
+        live.speech("Scroll down", true, "scroll")
+        runCurrent()
+        assertEquals(listOf("Scroll down"), fixture.dispatched)
+        fixture.active = backgroundScope.launch { awaitCancellation() }
+        live.stableClauses.offer("aside", 2, 1, "Dat klinkt goed", "Dat klinkt goed", false)
+        live.speech("Dat klinkt goed", true, "aside")
+        runCurrent()
+        assertTrue(fixture.active!!.isActive)
+        assertEquals(0, fixture.releases)
+        assertFalse(live.state.value.reply.contains("correcti", true))
+        live.speech("Wacht", true, "stop")
+        runCurrent()
+        assertFalse(fixture.active!!.isActive)
+        assertEquals(1, fixture.releases)
+        assertTrue(fixture.inputs.isEmpty())
+        live.stop()
+    }
+
+    @Test fun aClarkClarificationIsVisibleDuringWorkWithoutReplacingTheDesktopGoal() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.active = backgroundScope.launch { awaitCancellation() }
+        val previous = fixture.memory.recent()
+        fixture.decide = { ConversationIntent.Clarify }
+        fixture.clarifyClark = true
+        val before = live.state.value.replyId
+        live.speech("Clark, check the levels.", true, "clarify")
+        runCurrent()
+        assertEquals(before + 1, live.state.value.replyId)
+        assertTrue(live.state.value.reply in listOf("Should I give that to Clark?", "Zal ik dat aan Clark geven?"))
+        assertTrue(fixture.active!!.isActive)
+        assertTrue(fixture.dispatched.isEmpty())
+        assertEquals(previous, fixture.memory.recent())
+        live.stop()
     }
 
     @Test fun unavailableCorrectionsCannotLeaveWorkRunningBeyondOneSecond() = runTest {

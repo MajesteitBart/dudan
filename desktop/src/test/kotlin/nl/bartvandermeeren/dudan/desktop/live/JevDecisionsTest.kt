@@ -79,7 +79,7 @@ class JevDecisionsTest {
         if (url == openAi) {
             assertTrue(body["questions"] is JsonArray)
         } else {
-            assertEquals(if (url == direct) "jev-latest" else "typesafe/jev-1.16", body.requiredText("model"))
+            assertEquals(if (url == direct) "jev-1.16.0" else "typesafe/jev-1.16", body.requiredText("model"))
             assertEquals(setOf("model", "state", "questions"), body.keys)
             val state = body.getValue("state").jsonObject
             assertEquals("Archive", state.requiredText("window"))
@@ -128,7 +128,9 @@ class JevDecisionsTest {
         val backend = gate { if (it == openAi) 200 to luna else 200 to jev() }
         backend.evaluate(input, prefs.copy(conversationProvider = ConversationProvider.OpenRouter))
         backend.evaluate(input, prefs.copy(conversationProvider = ConversationProvider.OpenAi))
-        backend.evaluate(input, prefs.copy(decisionProvider = DecisionProvider.LocalOnly))
+        val local = prefs.copy(decisionProvider = DecisionProvider.LocalOnly)
+        assertEquals(ConversationIntent.Ignore, backend.evaluate(input, local).intent)
+        assertEquals(ConversationIntent.Cancel, backend.evaluate(input.copy(utterance = "Wacht"), local).intent)
         assertEquals(listOf(router, openAi), sent)
     }
 
@@ -197,15 +199,67 @@ class JevDecisionsTest {
         val complete = input.copy(utterance = "Bezorg mijn bericht nu bij Mira.", conversation = ctx)
         val partial = complete.copy(conversation = ctx.copy(partial = true, stableClause = "Bezorg mijn bericht"))
         val approve = gate { 200 to jev("send", authorized = 0.99) }
-        assertEquals(ConversationIntent.Cancel, approve.evaluate(partial, prefs).intent)
+        assertEquals(ConversationIntent.Ignore, approve.evaluate(partial, prefs).intent)
         assertEquals("Bezorg mijn bericht", payloads.single().getValue("state").jsonObject.requiredText("stableClause"))
         assertEquals(ConversationIntent.Cancel, approve.evaluate(complete.copy(conversation = ctx.copy(pending = true)), prefs).intent)
         assertEquals(ConversationIntent.SendMessage, approve.evaluate(complete, prefs).intent)
-        assertEquals(ConversationIntent.Cancel, gate { 200 to jev("send", authorized = 0.94) }.evaluate(complete, prefs).intent)
+        assertEquals(ConversationIntent.Ignore, gate { 200 to jev("send", authorized = 0.94) }.evaluate(complete, prefs).intent)
         assertFalse(gate { 200 to jev("send", addressed = 0.4, authorized = 1.0) }.evaluate(complete, prefs).forMe)
-        assertEquals(ConversationIntent.Cancel, gate { 200 to jev("instruction", probability = 0.55) }.evaluate(complete, prefs).intent)
-        assertEquals(ConversationIntent.Cancel, gate { 200 to jev("instruction", authorized = 0.9) }.evaluate(complete, prefs).intent)
+        assertEquals(ConversationIntent.Ignore, gate { 200 to jev("instruction", probability = 0.55) }.evaluate(complete, prefs).intent)
+        assertEquals(ConversationIntent.Replace, gate { 200 to jev("instruction", authorized = 0.9) }.evaluate(complete, prefs).intent)
         assertEquals(List(7) { direct }, sent)
+    }
+
+    @Test fun weakRefinementsLeaveWorkAndPendingQuestionsAloneAndOnlyClarifyWhenIdle() = runBlocking {
+        val weak = gate { 200 to jev("refinement", probability = 0.6) }
+        val ctx = input.conversation!!
+        val clause = input.copy(conversation = ctx.copy(partial = true, stableClause = input.utterance))
+        for (turn in listOf(input, clause, clause.copy(acting = false),
+            input.copy(acting = false, conversation = ctx.copy(pendingQuestion = "Which row?")))) {
+            val decision = weak.evaluate(turn, prefs)
+            assertEquals(ConversationIntent.Ignore, decision.intent)
+            assertEquals(StableClausePolicy.Effect.Wait, StableClausePolicy.effect(decision, turn.acting))
+        }
+        assertEquals(ConversationIntent.Clarify, weak.evaluate(input.copy(acting = false), prefs).intent)
+        for (pending in listOf(ctx.copy(pending = true), ctx.copy(pendingSendQuestion = true), ctx.copy(pendingAuthority = true))) {
+            assertEquals(ConversationIntent.Cancel, weak.evaluate(input.copy(conversation = pending), prefs).intent)
+        }
+        for (p in listOf(0.31, 0.6, 0.94)) {
+            val routine = gate { 200 to jev("refinement", authorized = p) }.evaluate(input, prefs)
+            assertEquals(ConversationIntent.Correct, routine.intent)
+            assertEquals(ActionRisk.Safe, routine.risk)
+        }
+    }
+
+    @Test fun aWithdrawalCanRemoveAuthorityEvenWithAnUncertainIntentAndNegativeAddressee() = runBlocking {
+        for (partial in listOf(false, true)) {
+            val turn = input.copy(utterance = "Leave it there.", conversation = input.conversation!!.copy(partial = partial))
+            for (p in listOf(0.6, 0.97)) {
+                val result = gate { 200 to jev("withdraw", addressed = 0.05, probability = p) }.evaluate(turn, prefs)
+                assertEquals(ConversationIntent.Cancel, result.intent)
+                assertEquals(StableClausePolicy.Effect.Withdraw, StableClausePolicy.effect(result, true))
+            }
+        }
+    }
+
+    @Test fun anUncertainClarkAddressAsksOnceOnFinalAndCannotDelegateDictation() = runBlocking {
+        val ctx = input.conversation!!.copy(assignments = listOf("private-one" to "Reservoir"), extendedIntents = true)
+        for (choice in listOf("clark", "pause_assignment", "both")) {
+            val words = "Clark, check the levels." + if (choice == "both") " Meanwhile, zoom in." else ""
+            val named = input.copy(utterance = words, conversation = ctx)
+            val weak = gate { 200 to jev(choice, addressed = 0.36, probability = 0.62, assignment = "a0") }
+            val result = weak.evaluate(named, prefs)
+            assertEquals(ConversationIntent.Clarify, result.intent)
+            assertTrue(result.clarifyClark)
+            assertNull(result.assignmentId)
+            assertNull(result.clarkPart)
+            assertNull(result.desktopPart)
+            assertEquals(ConversationIntent.Ignore, weak.evaluate(named.copy(conversation = ctx.copy(partial = true)), prefs).intent)
+        }
+        val words = input.copy(utterance = "Write the words Clark came early.")
+        assertEquals(ConversationIntent.Dictate, gate { 200 to jev("dictation") }.evaluate(words, prefs).intent)
+        val indirect = input.copy(utterance = "Could he also check the levels?")
+        assertTrue(gate { 200 to jev("clark", probability = 0.62) }.evaluate(indirect, prefs).clarifyClark)
     }
 
     @Test fun anUnclearRecipientCorrectionWithdrawsAuthorityEvenDuringPartialSpeech() = runBlocking {

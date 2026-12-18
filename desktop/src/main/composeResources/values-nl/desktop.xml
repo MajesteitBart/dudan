@@ -170,6 +170,7 @@
     <string name="desktop_live_conversation_provider">Wie interpreteert je gesproken opdrachten?</string>
     <string name="desktop_live_conversation_auto">Automatisch</string>
     <string name="desktop_live_conversation_router">Jev via OpenRouter</string>
+    <string name="desktop_live_routing_local_detail">Onder Geavanceerd staat Alleen lokaal aan. Dudan herkent ingebouwde opdrachten en kan stoppen als je dat vraagt. OpenAI kan je spraak nog steeds omzetten in tekst.</string>
     <string name="desktop_live_routing_keys_detail">Dudan stuurt je woorden en context zoals venstertitels eerst naar Jev bij TypeSafe, dan naar Jev via OpenRouter en daarna naar OpenAI. Dudan slaat diensten zonder sleutel over en stopt bij het eerste geldige antwoord.</string>
     <string name="desktop_live_routing_router_detail">Dudan stuurt je woorden en context zoals venstertitels naar Jev via OpenRouter. Als de sleutel ontbreekt of de dienst uitvalt, probeert Dudan OpenAI.</string>
     <string name="desktop_live_routing_openai_detail">Alleen OpenAI ontvangt je woorden en context zoals venstertitels om je opdrachten te begrijpen.</string>

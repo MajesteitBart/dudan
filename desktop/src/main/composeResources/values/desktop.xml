@@ -171,6 +171,7 @@
     <string name="desktop_live_conversation_provider">Who interprets your spoken instructions?</string>
     <string name="desktop_live_conversation_auto">Automatic</string>
     <string name="desktop_live_conversation_router">Jev via OpenRouter</string>
+    <string name="desktop_live_routing_local_detail">Local only is selected under Advanced. Dudan uses built-in commands and stop controls. OpenAI can still transcribe your speech.</string>
     <string name="desktop_live_routing_keys_detail">Dudan sends your words and context such as window titles to Jev at TypeSafe first, then Jev via OpenRouter, then OpenAI. It skips services without a key and stops at the first valid answer.</string>
     <string name="desktop_live_routing_router_detail">Dudan sends your words and context such as window titles to Jev via OpenRouter. If the key is missing or the service fails, Dudan tries OpenAI.</string>
     <string name="desktop_live_routing_openai_detail">Only OpenAI receives your words and context such as window titles to interpret instructions.</string>

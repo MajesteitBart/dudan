@@ -1778,10 +1778,10 @@ class LiveSessionController(
             }
         }
 
-        if (handsFree && conversation.state.value.localOnly) {
+        if (handsFree && conversation.localCommandsOnly) {
             conversation.reply(liveText(
-                "That needs OpenAI. Try a local command.",
-                "Hiervoor heb ik OpenAI nodig. Probeer een lokale opdracht.",
+                "Try a local command.",
+                "Probeer een lokale opdracht.",
             ))
             return
         }

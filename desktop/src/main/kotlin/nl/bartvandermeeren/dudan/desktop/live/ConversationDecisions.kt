@@ -48,6 +48,7 @@ data class ConversationContext(
     val pendingSendQuestion: Boolean = false,
     val previousGoals: List<Pair<Long, String>> = emptyList(),
     val stableClause: String? = null,
+    val pendingAuthority: Boolean = false,
 )
 
 /** Conservative label check for the local fallback and command safety. A hit grants nothing. */
@@ -184,9 +185,11 @@ internal class ConversationDecisions(http: OkHttpClient) {
         }
         try {
             ensureActive()
-            decisions.route(prefs, input, split, ::openAiPayload, choices.keys) { answer, provider ->
+            // Jev may ask for clarification without gaining a desktop or handoff capability.
+            val jevChoices = if (ctx.partial) choices.keys else choices.keys + "Clarify"
+            decisions.route(prefs, input, split, ::openAiPayload, jevChoices) { answer, provider ->
                 val value = answer.requiredText("choice")
-                require(value in choices)
+                require(value in if (provider == "openai-decisions") choices.keys else jevChoices)
                 val confidence = answer["probability"]?.jsonPrimitive?.doubleOrNull
                     ?: answer["confidence"]?.jsonPrimitive?.doubleOrNull
                 require(confidence == null || confidence in 0.0..1.0)
@@ -224,6 +227,8 @@ internal class ConversationDecisions(http: OkHttpClient) {
                     isAside = ignore,
                     confidence = confidence,
                     returnGoalId = returning,
+                    clarifyClark = provider != "openai-decisions" && intent == ConversationIntent.Clarify &&
+                        answer["clarifyClark"] == JsonPrimitive(true),
                 )
             }
         } catch (cancel: CancellationException) {

@@ -84,18 +84,27 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         val assignment = if (assignments.isEmpty()) null else selection(answers, "assignment")
         val place = if (places.isEmpty()) null else selection(answers, "place")
         val active = "Replace" in allowed || ctx.pending
+        val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
+        val pendingAuthority = ctx.pending || ctx.pendingSendQuestion || ctx.pendingAuthority
         val uncertain = when {
-            active && "Cancel" in allowed -> "Cancel"
-            "Clarify" in allowed -> "Clarify"
-            else -> "Ignore"
+            pendingAuthority -> "Cancel"
+            ctx.partial || active -> "Ignore"
+            else -> "Clarify"
         }
         val route = when {
+            // A withdrawal can only remove authority. It does not need a confident addressee.
+            intent.name == "withdraw" -> "Cancel"
+            intent.name == "retarget" -> if (addressed >= MIN_ADDRESSED && intent.probability >= MIN_INTENT &&
+                "Retarget" in allowed) "Retarget" else "Cancel"
             intent.name == "aside" || intent.name == "no_match" -> "Ignore"
             intent.name == "other_person" -> "SideTalk"
-            intent.name in setOf("clark", "pause_assignment", "both") -> {
+            clarkIntent -> {
                 val combined = intent.name == "both"
                 when {
-                    ctx.partial || intent.probability < MIN_TARGET || combined && addressed < MIN_ADDRESSED -> "Ignore"
+                    ctx.partial -> "Ignore"
+                    intent.probability < MIN_TARGET -> "Clarify"
+                    "Assign" !in allowed && "Both" !in allowed -> "Ignore"
+                    combined && addressed < MIN_ADDRESSED -> "Ignore"
                     combined && authorization > MAX_ROUTINE -> "Ignore"
                     assignment != null && (assignment.probability < MIN_TARGET || assignment.name == "none") -> "Ignore"
                     intent.name == "pause_assignment" -> assignment?.index?.let { "PauseAssignment$it" } ?: "Ignore"
@@ -104,12 +113,9 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
                 }
             }
             // Ambiguity about a pending target can remove authority but cannot grant it.
-            addressed > MAX_ROUTINE && addressed < MIN_ADDRESSED &&
-                (ctx.pending || ctx.pendingSendQuestion || intent.name == "retarget") -> uncertain
+            addressed > MAX_ROUTINE && addressed < MIN_ADDRESSED && pendingAuthority -> "Cancel"
             addressed < MIN_ADDRESSED -> "Ignore"
             intent.probability < MIN_INTENT -> uncertain
-            intent.name == "withdraw" -> "Cancel"
-            intent.name == "retarget" -> "Retarget"
             intent.name == "hide" -> "Hide"
             intent.name == "end" -> "End"
             intent.name == "send" || intent.name == "consequential" -> when {
@@ -117,9 +123,9 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
                 intent.name == "send" -> "SendMessage"
                 else -> "Consequential"
             }
-            // A mismatch between an apparently routine task and a consequential request
-            // must never turn into a shortcut or an early step.
-            authorization > MAX_ROUTINE -> uncertain
+            // An uncertain authorization score confers no permission and cannot turn a
+            // routine refinement into a cancellation. A clear contradiction needs review.
+            authorization >= MIN_AUTHORIZATION -> uncertain
             else -> when (intent.name) {
                 "return" -> if (place != null && place.probability >= MIN_TARGET && place.index != null)
                     "Return${place.index}" else "Ignore"
@@ -138,6 +144,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         }
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
+            if (clarkIntent && route == "Clarify") put("clarifyClark", true)
             put("probability", intent.probability)
         }
     }

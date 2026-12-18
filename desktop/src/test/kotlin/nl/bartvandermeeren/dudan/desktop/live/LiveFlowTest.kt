@@ -308,7 +308,8 @@ class LiveFlowTest {
         val started = CompletableDeferred<Unit>()
         base.onClickStarted = { started.complete(Unit) }
         val turns = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
-        val answers = listOf("instruction", "other_person", "redirection", "instruction")
+        val answers = listOf("instruction", "other_person", "refinement", "refinement", "redirection", "instruction")
+        val decisions = java.util.concurrent.CopyOnWriteArrayList<ConversationIntent?>()
         val backend = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             assertEquals("api.typesafe.ai", request.url.host)
@@ -316,11 +317,12 @@ class LiveFlowTest {
             val choice = answers[turns.size]
             turns += body.getValue("state").jsonObject.getValue("partial").jsonPrimitive.boolean
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
-                .body(body.jevReply(choice, addressed = if (choice == "other_person") 0.02 else 0.98).toResponseBody()).build()
+                .body(body.jevReply(choice, addressed = if (choice == "other_person") 0.02 else 0.98,
+                    probability = if (choice == "refinement") 0.6 else 0.97).toResponseBody()).build()
         }.build())
         val gate = object : DecisionBackend {
             override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) =
-                backend.evaluate(input, prefs.copy(typeSafeApiKey = "fixture-direct"))
+                backend.evaluate(input, prefs.copy(typeSafeApiKey = "fixture-direct")).also { decisions += it.intent }
         }
         journey(base, gate) { live, script, speech ->
             script.responses.add("click 200 200 \"Periods\"\npress enter")
@@ -330,18 +332,27 @@ class LiveFlowTest {
             session.speech("Kim, haal je de sleutel op?", true, "aside")
             until { turns.size == 2 && session.state.value.thinking == 0 }
             assertTrue(base.isHelperActing)
+            val refinement = "Make the names a little wider."
+            session.speech(refinement, false, "refine", earlyActionableClause = refinement)
+            until { decisions.size == 3 }
+            assertEquals(ConversationIntent.Ignore, decisions.last())
+            assertTrue(base.isHelperActing)
+            session.speech(refinement, true, "refine")
+            until { decisions.size == 4 && session.state.value.thinking == 0 }
+            assertEquals(ConversationIntent.Ignore, decisions.last())
+            assertTrue(base.isHelperActing)
             val change = "Set that aside and compare the two curves."
             val start = System.nanoTime()
             session.speech(change, false, "change", earlyActionableClause = change)
             until { !base.isHelperActing }
             println("Offline component fake Jev redirect to fake helper release, ms = ${(System.nanoTime() - start) / 1_000_000.0}")
-            assertEquals(listOf(false, false, true), turns)
+            assertEquals(listOf(false, false, true, false, true), turns)
             assertEquals(1, script.plans.size)
             script.responses.add("ask \"Which curves?\"")
             session.speech(change, true, "change")
             until { session.state.value.pendingQuestion == "Which curves?" }
             assertEquals(2, script.plans.size)
-            assertEquals(listOf(false, false, true, false), turns)
+            assertEquals(listOf(false, false, true, false, true, false), turns)
             assertTrue(change in script.plans.last())
             assertFalse(base.actions.any { it.startsWith("click:") || it == "press:enter" })
         }

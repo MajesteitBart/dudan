@@ -320,7 +320,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
         )
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(stringResource(Res.string.desktop_live_conversation_provider), style = MaterialTheme.typography.labelMedium, color = Palette.TextSecondary)
-            Segmented(
+            if (live.decisionProvider != DecisionProvider.LocalOnly) Segmented(
                 options = listOf(
                     ConversationProvider.Automatic to stringResource(Res.string.desktop_live_conversation_auto),
                     ConversationProvider.OpenRouter to stringResource(Res.string.desktop_live_conversation_router),
@@ -331,10 +331,11 @@ fun LiveSettingsSection(vm: MainViewModel) {
             )
         }
         Text(
-            stringResource(when (live.conversationProvider) {
-                ConversationProvider.Automatic -> Res.string.desktop_live_routing_keys_detail
-                ConversationProvider.OpenRouter -> Res.string.desktop_live_routing_router_detail
-                ConversationProvider.OpenAi -> Res.string.desktop_live_routing_openai_detail
+            stringResource(when {
+                live.decisionProvider == DecisionProvider.LocalOnly -> Res.string.desktop_live_routing_local_detail
+                live.conversationProvider == ConversationProvider.OpenRouter -> Res.string.desktop_live_routing_router_detail
+                live.conversationProvider == ConversationProvider.OpenAi -> Res.string.desktop_live_routing_openai_detail
+                else -> Res.string.desktop_live_routing_keys_detail
             }),
             style = MaterialTheme.typography.bodySmall,
             color = Palette.TextSecondary,
