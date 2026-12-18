@@ -165,6 +165,7 @@ internal class LiveConversation(
     private var pendingClarkLead: Pair<String, Long>? = null
     // Monotonic time of the last physical takeover, on the clock speech timing uses.
     private var takeoverAtMonoMs = 0L
+    private var discardedThrough = -1L
 
     init {
         memory.bindScreenRecall(recall)
@@ -188,6 +189,15 @@ internal class LiveConversation(
         var focusing: Job? = null
         // Spoken across a physical takeover. Only its complete final may act.
         var takenOver = false
+        var committedEndMs = 0L
+        // The item id owns this record. A probe that only looked up a window has
+        // not sent input and should not suppress a sentence spoken across takeover.
+        var earlyGeneration: Long? = null
+
+        fun beginStep(generation: Long) {
+            earlyGeneration = generation
+            focusUncertain = true
+        }
     }
 
     fun matches(value: LivePrefs) = prefs?.let {
@@ -205,6 +215,7 @@ internal class LiveConversation(
         accepted = 0L
         sequence = 0L
         orderOffset = 0L
+        takeoverAtMonoMs = 0L
         retriedAt = null
         trace("session.start")
         currentRisk = ActionRisk.Safe
@@ -261,6 +272,13 @@ internal class LiveConversation(
                                         "speech.dispatch", "waitMs" to waitMs, "stale" to stale,
                                     )
                                     if (!stale) receive(event)
+                                    else if (event is SpeechEvent.Final && current > discardedThrough && !state.value.paused) {
+                                        // Already queued on the controller when control changed.
+                                        // Reconcile it like any other late final, including the notice.
+                                        receive(event.copy(timing = event.timing.copy(
+                                            emittedMs = event.timing.emittedMs.takeIf { it > 0 } ?: queued / 1_000_000,
+                                        )))
+                                    }
                                 }
                             }
                         }
@@ -356,7 +374,7 @@ internal class LiveConversation(
         debugTrace?.span()?.event("speech.pause", "paused" to paused)
         if (!paused && state.value.localOnly) {
             // Drop both queued decoder work and any audio captured during the pause.
-            generation++
+            discardedThrough = generation++
             client?.discardPending()
         }
         if (paused) {
@@ -432,6 +450,8 @@ internal class LiveConversation(
             is SpeechEvent.Partial -> {
                 if (state.value.paused) return
                 reconcileClause(event.clauseUpdate)
+                val provisional = event.clauseUpdate?.takeIf { it.state == SpeechClause.State.Provisional }?.text
+                    ?: event.earlyActionableClause.takeIf { event.clauseUpdate == null }
                 if (event.revision == 1 && event.timing.speechStartMs > 0) {
                     trace("speech.partial.${speechOrder(event.turnSeq)}.${event.timing.fromSpeechStartMs}")
                 }
@@ -443,8 +463,8 @@ internal class LiveConversation(
                     order = speechOrder(event.turnSeq),
                     revision = event.revision,
                     stable = event.stableText,
-                    earlyActionableClause = event.clauseUpdate?.takeIf { it.state == SpeechClause.State.Provisional }?.text
-                        ?: event.earlyActionableClause,
+                    earlyActionableClause = provisional,
+                    previewReady = provisional != null,
                     isLikelySensitive = event.isLikelySensitive,
                     timing = event.timing,
                     settling = event.isSettling,
@@ -504,12 +524,15 @@ internal class LiveConversation(
      * Drops Dudan's pending work. A physical takeover keeps the sentence the user is still
      * saying: it is new input, and clearing the audio would turn its tail into a cut-off request.
      */
-    fun invalidatePending(keepSpeech: Boolean = false) {
+    fun invalidatePending(keepSpeech: Boolean = false, physicalEventMs: Long = 0L) {
         research?.dismiss()
         ruleEngine.invoked(null)
         // Mark kept speech before cancelling, so an early step cut off mid-dispatch stays uncertain.
         if (keepSpeech) {
-            takeoverAtMonoMs = System.nanoTime() / 1_000_000
+            // Native timestamps use UTC. Compare audio on its monotonic clock,
+            // excluding the delay in delivering the hook notification.
+            val lag = if (physicalEventMs > 0) (System.currentTimeMillis() - physicalEventMs).coerceIn(0L, 5_000L) else 0L
+            takeoverAtMonoMs = maxOf(takeoverAtMonoMs, System.nanoTime() / 1_000_000 - lag)
             unfinished.values.forEach { it.takenOver = true }
         }
         if (!keepSpeech) resetCues()
@@ -521,10 +544,11 @@ internal class LiveConversation(
         parsingRule = null
         unfinished.values.forEach { it.focusing?.cancel() }
         if (!keepSpeech) {
+            discardedThrough = generation - 1
             unfinished.clear()
-            pendingRuleLead = null
-            pendingClarkLead = null
         }
+        pendingRuleLead = null
+        pendingClarkLead = null
         approvals.invalidate()
         memory.pause()
         mutable.update {
@@ -567,6 +591,9 @@ internal class LiveConversation(
         order: Long = 0L, revision: Int = 0, stable: String = raw,
         earlyActionableClause: String? = null, isLikelySensitive: Boolean = false,
         timing: SpeechTiming = SpeechTiming.EMPTY, settling: Boolean = false,
+        // A non-streaming source can supply a complete stable phrase. Realtime
+        // revisions above must wait for the clause tracker's proposal.
+        previewReady: Boolean = earlyActionableClause != null || stable.trim() == raw.trim(),
     ) {
         if (!state.value.connected) return
         if (id in completed) {
@@ -593,10 +620,7 @@ internal class LiveConversation(
             val number = if (order > 0) order else sequence + 1
             sequence = maxOf(sequence, number)
             trace("turn.$number.begin")
-            Utterance(number, approvals.pending.value, nowMs(), debugTrace?.span(number)).apply {
-                // Speech that began before a takeover can surface its first words after it.
-                takenOver = timing.speechStartMs in 1..takeoverAtMonoMs
-            }
+            Utterance(number, approvals.pending.value, nowMs(), debugTrace?.span(number))
         }
         turn.span?.let { span ->
             // A code can arrive in fragments. Keep the whole reply private even if
@@ -624,10 +648,16 @@ internal class LiveConversation(
         }
         turn.revision = revision
         turn.latest = text
+        // A commit can reach us on a partial before the final, and timing can
+        // be absent on a later revision. An uncommitted pause is not the end.
+        if (timing.speechStartMs in 1..takeoverAtMonoMs) turn.takenOver = true
+        if (timing.committedMs > 0 && turn.committedEndMs == 0L) {
+            turn.committedEndMs = timing.speechEndMs.takeIf { it > 0 } ?: timing.committedMs
+        }
         // Probes and browser previews can start synchronously. Capture the same
         // immutable turn context when their jobs outlive this callback.
         LiveTrace.withSpan(turn.span.takeUnless { turn.omitSpeech }) {
-            routeSpeech(turn, id, text, final, stable, clause, earlyActionableClause, isLikelySensitive)
+            routeSpeech(turn, id, text, final, stable, clause, earlyActionableClause, isLikelySensitive, timing, previewReady)
         }
     }
 
@@ -637,7 +667,7 @@ internal class LiveConversation(
 
     private fun routeSpeech(
         turn: Utterance, id: String, text: String, final: Boolean, stable: String, clause: String,
-        earlyActionableClause: String?, isLikelySensitive: Boolean,
+        earlyActionableClause: String?, isLikelySensitive: Boolean, timing: SpeechTiming, previewReady: Boolean,
     ) {
         if (turn.number >= sequence) {
             val current = state.value
@@ -657,7 +687,8 @@ internal class LiveConversation(
         }
         if (!final) {
             if (turn.number < accepted) return skipped("superseded")
-            if (turn.takenOver) return
+            if (turn.takenOver || timing.speechEndMs in 1..takeoverAtMonoMs ||
+                turn.committedEndMs in 1..takeoverAtMonoMs) return
             if (!state.value.localOnly && (earlyActionableClause != null || text.endsWith('.')) &&
                 BilingualClauseAnalyzer.isInterruptionCue(text) && interrupt(text, turn.number)
             ) return
@@ -675,25 +706,49 @@ internal class LiveConversation(
             }
             if (earlyActionableClause != null && turn.approval == null && text.endsWith('.') && liveCountChange(text) != null &&
                 research?.cue(text) == true
-            ) return
-            if (earlyActionableClause != null && !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) &&
+            ) {
+                turn.earlyGeneration = generation
+                return
+            }
+            val beforePreview = research?.previewRevision
+            if (previewReady && !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) &&
                 turn.approval == null && !acting() && state.value.pendingQuestion.isBlank() &&
                 parsingRule == null && ruleEngine.allRules().isEmpty() &&
                 research?.preview(turn.number, text, stable, allowNavigation = state.value.sharing) == true
-            ) return
+            ) {
+                if (beforePreview != research.previewRevision) turn.earlyGeneration = generation
+                return
+            }
             probe(turn, stable.trim(), clause, earlyActionableClause)
             return
         }
         trace("turn.${turn.number}.final")
         unfinished.remove(id)
         if (id.isNotBlank()) completed.add(id)
+        // Taking over must never suppress a request to withdraw screen access.
+        // Consent, approvals and any new work still require a current utterance.
+        if (stopSharingPhrase.matches(text)) return stopSharing()
+        // Reconcile before any branch can consume the final, including navigation,
+        // approvals and rules. A late commit cannot move the last voiced frame.
+        val ended = timing.speechEndMs.takeIf { it > 0 } ?: turn.committedEndMs.takeIf { it > 0 } ?: timing.emittedMs
+        val interrupted = turn.earlyGeneration?.let { it != generation } == true
+        if (interrupted || ended in 1..takeoverAtMonoMs) {
+            if (text.length <= 2000 && stopOrHold(turn, text)) return
+            skipped(if (interrupted) "step_interrupted" else "speech_before_takeover")
+            if (turn.number >= accepted) reply(
+                if (interrupted) liveText("You took over during that step. Say it again to continue.",
+                    "Je nam het over tijdens die stap. Zeg het nog eens om verder te gaan.")
+                else liveText("You took over. I skipped that request.", "Je nam het over. Ik heb die opdracht overgeslagen."),
+            )
+            return
+        }
         if (text.length > 2000) {
             skipped("too_long")
             return notice(ConversationState.Notice.Routing)
         }
         if (turn.number < accepted) return skipped("superseded")
 
-        // Voice screen-sharing consent (with OR without 4-digit code) and stop-sharing.
+        // Voice screen-sharing consent (with OR without 4-digit code).
         shareResponseWithCode.matchEntire(text)?.let {
             val matched = state.value.shareCode == it.groupValues[1].filter(Char::isDigit).toInt()
             turn.span?.event("route.share_code", "matched" to matched)
@@ -702,10 +757,6 @@ internal class LiveConversation(
         }
         if (!state.value.sharing && shareResponseBare.matches(text)) {
             share()
-            return
-        }
-        if (state.value.sharing && stopSharingPhrase.matches(text)) {
-            stopSharing()
             return
         }
 
@@ -752,26 +803,15 @@ internal class LiveConversation(
         if ((acting() || state.value.thinking > 0 || state.value.pendingQuestion.isNotBlank() ||
                 approvals.pending.value != null || unfinished.values.any { it.focusing?.isActive == true } ||
                 turn.focusing?.isActive == true) &&
-            (grammar.match(effectiveFinalText) == listOf(LiveCommand.Stop) || holdTask.matches(effectiveFinalText))
-        ) {
-            turn.focusing?.cancel()
-            unfinished.values.forEach { it.focusing?.cancel() }
-            apply(turn, effectiveFinalText, localDecision(ConversationIntent.Cancel))
-            return
-        }
+            stopOrHold(turn, effectiveFinalText)
+        ) return
 
         // The first pause may have passed while the local recognizer was loading.
         if (state.value.localOnly && effectiveFinalText == text) localSwitch(turn, text, partial = false)
         launchRoute(thinking = true) {
             turn.focusing?.join()
             if (turn.number < accepted) return@launchRoute skipped("superseded")
-            if (turn.focusUncertain) {
-                if (turn.takenOver) {
-                    reply(liveText("You took over during that step. Say it again to continue.",
-                        "Je nam het over tijdens die stap. Zeg het nog eens om verder te gaan."))
-                }
-                return@launchRoute skipped("focus_uncertain")
-            }
+            if (turn.focusUncertain) return@launchRoute skipped("focus_uncertain")
             val remaining = stripExecutedPrefix(effectiveFinalText, turn)
             if (remaining.isBlank()) return@launchRoute skipped("already_executed")
             if (remaining == effectiveFinalText) turn.waitingForWindow = false
@@ -854,6 +894,14 @@ internal class LiveConversation(
             if (decision.intent == ConversationIntent.Rule) editRules(turn, remaining)
             else apply(turn, remaining, decision)
         }
+    }
+
+    private fun stopOrHold(turn: Utterance, text: String): Boolean {
+        if (grammar.match(text) != listOf(LiveCommand.Stop) && !holdTask.matches(text)) return false
+        turn.focusing?.cancel()
+        unfinished.values.forEach { it.focusing?.cancel() }
+        apply(turn, text, localDecision(ConversationIntent.Cancel))
+        return true
     }
 
     /** Local PCM cues may withdraw work. Only a final instruction can start a replacement. */
@@ -1137,6 +1185,7 @@ internal class LiveConversation(
             if (action !is LocalActionResult.LaunchApp && !(action is LocalActionResult.Commands &&
                     action.commands.singleOrNull() is LiveCommand.FocusWindow)
             ) return
+            turn.earlyGeneration = generation
             turn.executedPrefix = turn.latest
             turn.executedAction = action
             desktop(turn, command, localDecision(ConversationIntent.Replace))
@@ -1165,7 +1214,7 @@ internal class LiveConversation(
                     window.hwnd == 0L || !focusPrefix.find(turn.latest)?.groupValues?.get(1).equals(app, true)
                 ) return@launchRoute
                 accepted = turn.number
-                turn.focusUncertain = true
+                turn.beginStep(generation)
                 LiveTrace.current()?.event("route.early", "kind" to "focus", "query" to query)
                 focus(window, query)
                 ensureActive()
@@ -1193,7 +1242,7 @@ internal class LiveConversation(
                     !turn.latest.startsWith(earlyClause, ignoreCase = true)
                 ) return@launchRoute
                 // A takeover can cancel this after Windows switched windows. Never repeat it.
-                turn.focusUncertain = true
+                turn.beginStep(generation)
                 val returned = try {
                     returnToWindow(earlyClause)
                 } catch (err: Throwable) {
@@ -1204,6 +1253,8 @@ internal class LiveConversation(
                 if (returned) {
                     accepted = maxOf(accepted, turn.number)
                     turn.executedPrefix = earlyClause
+                } else if (!turn.takenOver) {
+                    turn.earlyGeneration = null
                 }
                 turn.focusUncertain = false
                 ensureActive()
@@ -1243,7 +1294,7 @@ internal class LiveConversation(
                     !turn.latest.startsWith(earlyClause, ignoreCase = true)
                 ) return@launchRoute
                 accepted = turn.number
-                turn.focusUncertain = true
+                turn.beginStep(generation)
                 // A timeout may happen after the helper acted. A later partial must not retry it.
                 turn.executedAction = safeEarlyAction
                 try {
@@ -1289,9 +1340,11 @@ internal class LiveConversation(
                 window.hwnd == 0L || !turn.latest.startsWith(earlyClause, ignoreCase = true)
             ) return@launchRoute
             accepted = turn.number
-            turn.focusUncertain = true
             LiveTrace.current()?.event("route.early", "kind" to "focus", "query" to query, "alreadyFocused" to window.focused)
-            if (!window.focused) focus(window, query)
+            if (!window.focused) {
+                turn.beginStep(generation)
+                focus(window, query)
+            }
             ensureActive()
             turn.focusUncertain = false
             turn.executedPrefix = earlyClause
@@ -1349,7 +1402,7 @@ internal class LiveConversation(
             ConversationIntent.Rule -> return // Handled during final routing, before apply.
             ConversationIntent.Cancel -> {
                 research?.dismiss()
-                accepted = turn.number
+                accepted = maxOf(accepted, turn.number)
                 currentRisk = ActionRisk.Safe
                 approvals.invalidate()
                 replies?.cancel()

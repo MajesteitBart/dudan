@@ -113,7 +113,8 @@ pub struct InputGuard {
     pub acting: AtomicBool,
     pub min_gen: AtomicU64,
     pub hooks_ready: AtomicBool,
-    dispatch: Mutex<()>,
+    // Serializes generation transitions only. Never held across OS calls.
+    control: Mutex<()>,
     injecting: AtomicU64,
     revoked: AtomicU64,
     pub last_click: Mutex<Option<Instant>>,
@@ -126,7 +127,7 @@ impl InputGuard {
             acting: AtomicBool::new(false),
             min_gen: AtomicU64::new(0),
             hooks_ready: AtomicBool::new(false),
-            dispatch: Mutex::new(()),
+            control: Mutex::new(()),
             injecting: AtomicU64::new(0),
             revoked: AtomicU64::new(0),
             last_click: Mutex::new(None),
@@ -138,7 +139,7 @@ impl InputGuard {
     }
 
     pub fn cancel_for_generation(&self, gen: Option<u64>) -> u64 {
-        let _lock = self.dispatch.lock().unwrap();
+        let _lock = self.control.lock().unwrap();
         if let Some(g) = gen {
             if g < self.min_gen.fetch_max(g, Ordering::AcqRel) {
                 return self.current_gen();
@@ -153,7 +154,7 @@ impl InputGuard {
         acting: bool,
         gen: Option<u64>,
     ) -> Result<bool, String> {
-        let _lock = self.dispatch.lock().unwrap();
+        let _lock = self.control.lock().unwrap();
         if !acting {
             if gen.is_some_and(|g| g < self.current_gen()) {
                 return Ok(false);
@@ -195,7 +196,8 @@ impl InputGuard {
         gen: u64,
         dispatch: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let _lock = self.dispatch.lock().unwrap();
+        // The input worker already serializes commands. Cancellation must
+        // revoke the hook's permission even if dispatch never returns.
         self.check_action_allowed(Some(gen))?;
         dispatch()
     }
@@ -259,6 +261,7 @@ fn to_abs_virtual(x: i32, y: i32) -> (i32, i32) {
 pub struct Action<'a> {
     pub guard: &'a InputGuard,
     pub ticket: &'a Ticket,
+    pub target_token: Option<u64>,
 }
 impl std::ops::Deref for Action<'_> {
     type Target = InputGuard;
@@ -311,16 +314,27 @@ impl Action<'_> {
         })
     }
 
+    pub fn verify_target(&self, point: Option<(i32, i32)>) -> Result<(), String> {
+        self.check_step()?;
+        // Never hold dispatch across provider calls. commit re-checks ownership
+        // and ticket freshness after UIA returns, immediately before SendInput.
+        crate::target::verify(self.ticket.gen, point, self.target_token)
+    }
+
     fn send(
         &self,
         inputs: &[INPUT],
-        _point: Option<(i32, i32)>,
-        _at_cursor: bool,
+        point: Option<(i32, i32)>,
+        button_down: bool,
     ) -> Result<(), String> {
         if inputs.is_empty() {
             return Ok(());
         }
-        self.check_step()?;
+        if button_down || point.is_none() {
+            self.verify_target(point)?;
+        } else {
+            self.check_step()?;
+        }
         self.commit(|| deliver(inputs, raw_send))
     }
 }
@@ -687,7 +701,7 @@ pub fn scroll(
         let delta = dx.checked_mul(120).ok_or("invalid scroll")? as u32;
         events.push(mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL));
     }
-    guard.send(&events, Some(point), true)
+    guard.send(&events, Some(point), false)
 }
 
 const VK_HOLD_MS: u64 = 6;
@@ -843,6 +857,9 @@ fn deliver_paced_vk_sequence(
 }
 
 fn send_paced_vk_sequence(inputs: &[INPUT], guard: &Action<'_>) -> Result<(), String> {
+    // The full target was verified before this string started. Typing can
+    // resize a field, dirty a title or move focus to the next cell. Keep
+    // checking the lease and foreground for every event, including key-up.
     deliver_paced_vk_sequence(
         inputs,
         || guard.is_aborted(),
@@ -904,6 +921,7 @@ pub fn type_text(
     action.check_start()?;
     if browser_address {
         for batch in address_inputs(text)?.chunks(32) {
+            action.verify_target(None)?;
             action.commit(|| {
                 if foreground == 0
                     || unsafe { GetForegroundWindow() }.0 as usize as u64 != foreground
@@ -940,6 +958,7 @@ pub fn type_text(
         let guard = &Action {
             guard: action.guard,
             ticket: &typing,
+            target_token: None,
         };
         if guard.is_aborted() {
             return Err("aborted".to_string());
@@ -2091,6 +2110,11 @@ mod tests {
     // The probe hooks swallow the events, so the cursor and focused app never see them.
     #[test]
     fn real_hooks_recognise_own_mouse_and_key_input() {
+        if std::env::var("DUDAN_REAL_DESKTOP_TEST").as_deref() != Ok("1") {
+            eprintln!("SKIPPED real hook check: requires DUDAN_REAL_DESKTOP_TEST=1 on a disposable desktop");
+            return;
+        }
+
         use std::sync::atomic::AtomicUsize;
         use std::sync::mpsc;
         use windows::Win32::Foundation::{LRESULT, WPARAM};
@@ -2335,6 +2359,35 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_and_rearm_do_not_wait_for_a_stalled_dispatch() {
+        let guard = InputGuard::new();
+        guard.hooks_ready.store(true, Ordering::Release);
+        guard.begin_acting_for_generation(true, Some(11)).unwrap();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let current = &guard;
+            let stalled = scope.spawn(move || {
+                current.with_ownership(11, || {
+                    current.injecting.store(11, Ordering::Release);
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(2)).map_err(|_| "cancel blocked")?;
+                    assert!(!current.injection_live());
+                    Ok(())
+                })
+            });
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(guard.injection_live());
+            assert_eq!(guard.cancel_for_generation(Some(12)), 12);
+            assert!(!guard.injection_live());
+            assert!(guard.begin_acting_for_generation(true, Some(13)).unwrap());
+            resume.send(()).expect("cancel waited for the input worker");
+            stalled.join().unwrap().unwrap();
+            assert!(guard.check_action_allowed(Some(13)).is_ok());
+        });
+    }
+
+    #[test]
     fn cancellation_between_preflight_and_dispatch_never_delivers() {
         use std::sync::{Arc, Barrier};
         for iteration in 0..100 {
@@ -2414,6 +2467,48 @@ mod tests {
         assert!(stroke_moves(&[(0, 0); 65], bounds).is_err());
         assert!(stroke_moves(&[(0, 0), (100, 0), (0, 0)], bounds).is_err());
         assert!(stroke_moves(&[(i32::MAX, 0), (0, 0)], bounds).is_err());
+    }
+
+    #[test]
+    fn takeover_during_drag_releases_once_and_fences_the_pending_queue() {
+        let guard = InputGuard::new();
+        guard.hooks_ready.store(true, Ordering::Release);
+        guard.begin_acting_for_generation(true, Some(41)).unwrap();
+        let delivered = Mutex::new(vec![]);
+        let dispatch = |name| guard.with_ownership(41, || {
+            delivered.lock().unwrap().push(name);
+            Ok(())
+        });
+        let (queue, worker) = std::sync::mpsc::channel();
+        for event in ["drag", "click", "key"] {
+            queue.send(event).unwrap();
+        }
+        drop(queue);
+        dispatch("down").unwrap();
+        let (released, wait) = std::sync::mpsc::channel();
+        let current = &guard;
+        let result = with_release(
+            move || {
+                dispatch("move")?;
+                current.abort();
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                // New ownership cannot revive the old worker's queued steps.
+                current.begin_acting_for_generation(true, Some(42)).unwrap();
+                for event in worker {
+                    assert!(dispatch(event).is_err());
+                }
+                Err("cancelled".into())
+            },
+            || guard.check_action_allowed(Some(41)).is_err(),
+            || {
+                delivered.lock().unwrap().push("up");
+                released.send(()).unwrap();
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(*delivered.lock().unwrap(), ["down", "move", "up"]);
+        assert!(guard.check_action_allowed(Some(42)).is_ok());
     }
 
     #[test]

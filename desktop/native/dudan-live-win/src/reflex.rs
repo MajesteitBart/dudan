@@ -459,12 +459,25 @@ fn run_rule(
                 &Action {
                     guard,
                     ticket: &movement,
+                    target_token: None,
                 },
             )?;
             // Hover can open a menu or replace the control. Require a second
             // complete observation and a point hit before the one left click.
             check()?;
-            let hit = hit_test(&uia, &rule, point)?;
+            // Bind the live hit to the same point and window the input worker
+            // will revalidate immediately before button-down.
+            let inspect = |point| -> Result<_, String> {
+                let target = crate::target::inspect(gen, Some(point), None)?;
+                if target["foreground"].as_u64() != Some(rule.hwnd)
+                    || target["hwnd"].as_u64() != Some(rule.hwnd)
+                {
+                    return Err("target covered".into());
+                }
+                let token = target["token"].as_u64().ok_or("missing target token")?;
+                Ok((hit_test(&uia, &rule, point)?, token))
+            };
+            let hit = inspect(point)?;
             let control = rule.element.as_ref().map(controls).transpose()?;
             check()?;
             let verified = Instant::now();
@@ -479,10 +492,10 @@ fn run_rule(
                 true,
             )?;
             return watch.issue(proposed, fresh, |current| {
-                let hit = if point == current {
+                let (hit, token) = if point == current {
                     hit
                 } else {
-                    hit_test(&uia, &rule, current)?
+                    inspect(current)?
                 };
                 if let Some(identity) = &rule.element {
                     if !identity.matches(&hit) || Some(hit.rect) != fresh {
@@ -503,6 +516,7 @@ fn run_rule(
                     &Action {
                         guard,
                         ticket: &proof,
+                        target_token: Some(token),
                     },
                 )
             });

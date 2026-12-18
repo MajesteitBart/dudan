@@ -10,6 +10,8 @@ pub struct Envelope {
     pub source_frame: Option<u64>,
     #[serde(default)]
     pub lease_id: Option<u64>,
+    #[serde(default)]
+    pub target_token: Option<u64>,
     #[serde(flatten)]
     pub cmd: Command,
 }
@@ -81,6 +83,10 @@ pub struct UiElementDto {
 pub enum Command {
     Ping,
     DesktopUnlocked,
+    InspectTarget {
+        point: Option<(i32, i32)>,
+        prior: Option<u64>,
+    },
     InputActivity { session: u64 },
     Configure {
         #[serde(default)]

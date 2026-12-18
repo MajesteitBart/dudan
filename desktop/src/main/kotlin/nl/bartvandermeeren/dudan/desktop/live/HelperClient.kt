@@ -396,6 +396,8 @@ interface LiveHelper {
     suspend fun cursorInfo(): HelperCursorInfo
     suspend fun listWindows(): List<HelperWindow>
     suspend fun focusedUiElement(hwnd: Long): HelperUiElement? = null
+    suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long? = null): LiveInputTarget =
+        error("Input target inspection unavailable")
     suspend fun listUiElements(
         hwnd: Long? = null,
         maxElements: Int = 200,
@@ -502,7 +504,7 @@ interface LiveHelper {
 /** Coroutine-local capability token supporting single-use planning frames and bounded multi-step turn leases. */
 internal class InputPermit(
     private val session: Any,
-    private val generation: Long,
+    val generation: Long,
     private val tokenId: Long,
     maxSteps: Int = 1,
     val isLease: Boolean = false,
@@ -525,6 +527,7 @@ internal class InputPermit(
 
     companion object Key : CoroutineContext.Key<InputPermit>
     private val remaining = AtomicInteger(maxSteps.coerceAtLeast(1))
+    @Volatile var observedFocus: LiveInputTarget? = null
 
     fun claim(owner: Any?, gen: Long?): Long {
         check(session === owner && generation == gen && tokenId > 0) {
@@ -723,7 +726,7 @@ class NativeHelperClient(
                 val caps = obj["capabilities"]?.let {
                     runCatching { json.decodeFromJsonElement<List<String>>(it).toSet() }.getOrDefault(emptySet())
                 }.orEmpty()
-                if ("frame_privacy" !in caps) {
+                if ("frame_privacy" !in caps || "target_guard" !in caps) {
                     ready.complete(false)
                     return
                 }
@@ -774,6 +777,7 @@ class NativeHelperClient(
         } else {
             null
         }
+        val targetToken = if (isGuardedInput) inputTargetToken(payload) else null
         val id = seq.getAndIncrement()
         val deferred = CompletableDeferred<JsonObject>()
         pending[id] = deferred
@@ -782,6 +786,7 @@ class NativeHelperClient(
             put("id", id)
             if (source != null) {
                 put("source_frame", source)
+                if (targetToken != null) put("target_token", targetToken)
                 if (useLeaseField) put("lease_id", source)
             }
             payload.forEach { (k, v) -> put(k, v) }
@@ -1161,7 +1166,7 @@ class NativeHelperClient(
             },
             timeoutMs = (timeoutMs + 500L).coerceAtLeast(1_000L),
         )
-        return json.decodeFromJsonElement(data)
+        return json.decodeFromJsonElement<UiElementListResult>(data).also { bindObservedFocus(it) }
     }
 
     override suspend fun findUiElement(
@@ -1185,6 +1190,14 @@ class NativeHelperClient(
         )
         return json.decodeFromJsonElement(data)
     }
+
+    override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?): LiveInputTarget =
+        json.decodeFromJsonElement(call(buildJsonObject {
+            put("cmd", "inspect_target")
+            put("gen", gen)
+            if (point != null) put("point", JsonArray(listOf(JsonPrimitive(point.first), JsonPrimitive(point.second))))
+            if (prior != null) put("prior", prior)
+        }))
 
     override suspend fun validateUiElement(
         hwnd: Long?,

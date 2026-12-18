@@ -8,6 +8,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -832,14 +835,14 @@ class LiveSessionController(
     }
 
     /** Stops any running command sequence immediately and yields control back to the user. */
-    fun cancelActive(reason: String = "manual") {
+    fun cancelActive(reason: String = "manual", physicalEventMs: Long = 0L) {
         debugTrace?.span()?.event("execution.cancel", "reason" to reason, "execution" to executionGeneration.get(),
             "active" to (activeJob?.isActive == true))
         clearStandaloneReply()
         if (reason != "changed_plan") {
             // Physical input stops Dudan's work. What the user is still saying is new input.
             val physical = reason == "mouse" || reason == "keyboard"
-            if (conversation.active) conversation.invalidatePending(keepSpeech = physical) else research.dismiss()
+            if (conversation.active) conversation.invalidatePending(physical, physicalEventMs) else research.dismiss()
         }
         approvals.invalidate()
         val cancelExecGen = executionGeneration.incrementAndGet()
@@ -1077,7 +1080,9 @@ class LiveSessionController(
                 FramePrivacy.trace(event.frame, debugTrace?.span())
                 event.frame.monitors?.takeIf { it.isNotEmpty() }?.let { knownMonitors = it }
                 if (approvals.pending.value != null) {
-                    approvals.invalidateIfTargetChanged(event.frame)
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        approvals.invalidateIfTargetChanged(event.frame)
+                    }
                 }
                 if (conversation.active && conversation.state.value.sharing && event.frame.activeWindow.isNotBlank()) {
                     memory.recordLocation(event.frame.activeWindow, event.frame.activeProcess, event.frame.foregroundHwnd)
@@ -1133,7 +1138,7 @@ class LiveSessionController(
             }
             is HelperEvent.UserTakeover -> if (conversation.active && event.reason == "capture_blocked") {
                 conversation.stop(ConversationState.Notice.Protected)
-            } else cancelActive(event.reason)
+            } else cancelActive(event.reason, event.tsMs)
             is HelperEvent.Disconnected -> {
                 conversation.stop(ConversationState.Notice.Protected)
                 alwaysOn.stop()
@@ -1554,6 +1559,7 @@ class LiveSessionController(
         var lastPlanningFrameId = 0L
         var lastInputCompletedMs: Long? = null
         var currentUiElements: List<HelperUiElement> = emptyList()
+        var inputObservation: InputObservation? = null
         var currentWindowRect: HelperRect? = null
         var totalCaptureMs = 0L
         var firstTokenMs = 0L
@@ -2177,6 +2183,11 @@ class LiveSessionController(
             checkExecutionCurrent(execGen)
             helper.setActing(true, gen = myActionGen)
             safeOverlayIfCurrent(execGen, "acting", taskTitle, monitor = lastCapturedMonitor)
+            val target = helper.validatedClickTarget(myActionGen, x, y, label, before)
+            suspend fun clickIfCurrent() {
+                if (target != null && !controls.isCurrent(before)) error("stale frame: controls changed")
+                withInputTarget(target) { helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen) }
+            }
             if (helper.supportsLease) {
                 val lease = helper.authorizeTurn(myActionGen, maxSteps = 2, ttlMs = 8_000L, allowHwndChange = false)
                 if (expectedHwnd != 0L && lease.foregroundHwnd != 0L && lease.foregroundHwnd != expectedHwnd) {
@@ -2186,14 +2197,14 @@ class LiveSessionController(
                     checkExecutionCurrent(execGen)
                     updateOverlay("acting", taskTitle, targetX = x, targetY = y, monitor = lastCapturedMonitor)
                     firstActionAt = elapsedMs(turnStarted)
-                    helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen)
+                    clickIfCurrent()
                 }
             } else {
                 runWithTurnLease(myActionGen, maxSteps = 2, allowHwndChange = false) {
                     checkExecutionCurrent(execGen)
                     updateOverlay("acting", taskTitle, targetX = x, targetY = y, monitor = lastCapturedMonitor)
                     firstActionAt = elapsedMs(turnStarted)
-                    helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen)
+                    clickIfCurrent()
                 }
             }
         } catch (t: Throwable) {
@@ -3080,39 +3091,44 @@ class LiveSessionController(
         run.activeTurnLease = null
         run.planningLeaseStepsLeft = 0
 
-        val (frame, uiaResult) = run.controlReads.observe(controls) {
-            val visuals = conversation.visuals
-            val candidate = if (conversation.active && helper.supportsLease) {
-                visuals.planningFrame(run.targetMonitor, afterFrameId = run.lastPlanningFrameId, afterInputMs = run.lastInputCompletedMs)
-            } else null
-            val reused = candidate?.takeIf { frame ->
-                val lease = helper.authorizeTurn(
-                    gen = frameGen,
-                    maxSteps = DEFAULT_TURN_LEASE_STEPS,
-                    ttlMs = 12_000L,
-                    allowHwndChange = false,
-                )
-                val matches = lease.foregroundHwnd != 0L && lease.foregroundHwnd == frame.foregroundHwnd &&
-                    lease.activeWindow == frame.activeWindow && lease.activeProcess.equals(frame.activeProcess, true) &&
-                    visuals.freshFrameIfRecent(targetMonitor = run.targetMonitor)?.frameId == frame.frameId
-                if (matches) {
-                    run.activeTurnLease = lease
-                    run.planningLeaseStepsLeft = lease.maxSteps
+        val (frame, uiaResult) = coroutineScope {
+            val focus = async { helper.planningFocus(frameGen) }
+            run.controlReads.observe(controls) {
+                val visuals = conversation.visuals
+                val candidate = if (conversation.active && helper.supportsLease) {
+                    visuals.planningFrame(run.targetMonitor, afterFrameId = run.lastPlanningFrameId, afterInputMs = run.lastInputCompletedMs)
+                } else null
+                val reused = candidate?.takeIf { frame ->
+                    val lease = helper.authorizeTurn(
+                        gen = frameGen,
+                        maxSteps = DEFAULT_TURN_LEASE_STEPS,
+                        ttlMs = 12_000L,
+                        allowHwndChange = false,
+                    )
+                    val matches = lease.foregroundHwnd != 0L && lease.foregroundHwnd == frame.foregroundHwnd &&
+                        lease.activeWindow == frame.activeWindow && lease.activeProcess.equals(frame.activeProcess, true) &&
+                        visuals.freshFrameIfRecent(targetMonitor = run.targetMonitor)?.frameId == frame.frameId
+                    if (matches) {
+                        run.activeTurnLease = lease
+                        run.planningLeaseStepsLeft = lease.maxSteps
+                    }
+                    matches
                 }
-                matches
-            }
-            reused ?: run {
-                val snap = helper.guardedSnapshot(
-                    gen = frameGen,
-                    maxWidth = LIVE_FRAME_WIDTH,
-                    quality = LIVE_FRAME_QUALITY,
-                    includeWindows = true,
-                    monitor = run.targetMonitor,
-                    leaseSteps = DEFAULT_TURN_LEASE_STEPS,
-                    allowHwndChange = false,
-                )
-                run.planningLeaseStepsLeft = if (helper.supportsLease) DEFAULT_TURN_LEASE_STEPS else 1
-                snap
+                reused ?: run {
+                    val snap = helper.guardedSnapshot(
+                        gen = frameGen,
+                        maxWidth = LIVE_FRAME_WIDTH,
+                        quality = LIVE_FRAME_QUALITY,
+                        includeWindows = true,
+                        monitor = run.targetMonitor,
+                        leaseSteps = DEFAULT_TURN_LEASE_STEPS,
+                        allowHwndChange = false,
+                    )
+                    run.planningLeaseStepsLeft = if (helper.supportsLease) DEFAULT_TURN_LEASE_STEPS else 1
+                    snap
+                }
+            }.also { (captured, _) ->
+                run.inputObservation = InputObservation(captured.frameId, frameGen, focus.await())
             }
         }
 
@@ -3238,7 +3254,7 @@ class LiveSessionController(
             run.finalCaption = liveText("I can’t safely repeat that click.", "Ik kan die klik niet veilig herhalen.")
             return
         }
-        val reviewed = approvedFrame(run, frame, command, null, false, target)
+        val reviewed = approvedFrame(run, frame, command, null, false, reflex = target)
         checkExecutionCurrent(run.execGen)
         check(conversation.active && conversation.state.value.sharing && !conversation.state.value.paused)
         activeTaskTitle = target.caption
@@ -3289,7 +3305,7 @@ class LiveSessionController(
                 previous != null &&
                 previous.first == run.inputKey(cmd, frame) &&
                 previous.second !== frame &&
-                previous.second.sameApprovalTarget(frame)
+                previous.second.sameTargetOffMain(frame)
             if (repeatedInput) {
                 LiveTrace.current()?.event("command.skipped", "reason" to "repeated_input")
                 run.finished = true
@@ -3569,7 +3585,11 @@ class LiveSessionController(
         run.sawAnyActionInTurn = true
         if (cmd is LiveCommand.Say) run.lastMessageText = cmd.text
         try {
-            val timedSend = run.sendingMessage && cmd.isMessageSend(resolvedElementLabel)
+            val target = helper.plannedInputTarget(
+                cmd, frame, run.currentUiElements, resolvedElementPoint, run.actionGen, run.inputObservation,
+            )
+            val timedSend = run.sendingMessage && cmd.isMessageSend(resolvedElementLabel) &&
+                (target == null || cmd !is LiveCommand.Press || target.role in setOf("edit", "document") && !target.riskyFor(cmd))
             if (timedSend && run.actedOnFrame) {
                 run.discardRemainingInTurn = true
                 run.needsNavigationSettle = true
@@ -3583,14 +3603,15 @@ class LiveSessionController(
                 is LiveCommand.TypeText -> cmd.text.none { it == '\n' || it == '\r' }
                 else -> false
             }
-            val risky = timedSend || (!preparing && (run.sendingMessage || run.decisionRisk == ActionRisk.Irreversible)) ||
+            val risky = timedSend || target?.riskyFor(cmd) == true ||
+                (!preparing && (run.sendingMessage || run.decisionRisk == ActionRisk.Irreversible)) ||
                 (resolvedElementLabel != null && CommandDslParser.isRiskyLabel(resolvedElementLabel))
             var usedApproval = false
             val (inputFrame, lease) = when {
                 !isNativeInput(cmd) -> null to null
                 conversation.active && cmd.requiresLiveApproval(risky, frame.activeWindow) -> {
                     usedApproval = true
-                    approvedFrame(run, frame, cmd, resolvedElementPoint, timedSend) to null
+                    approvedFrame(run, frame, cmd, resolvedElementPoint, timedSend, target) to null
                 }
                 else -> {
                     val grant = inputGrantFor(run, frame)
@@ -3614,6 +3635,8 @@ class LiveSessionController(
                 actionGen = run.actionGen,
                 inputFrame = inputFrame,
                 turnLease = lease,
+                target = target,
+                approved = usedApproval,
                 run = run,
                 resolvedElementPoint = resolvedElementPoint,
             )
@@ -3797,6 +3820,7 @@ class LiveSessionController(
         cmd: LiveCommand,
         resolvedElementPoint: Pair<Int, Int>?,
         sendMessage: Boolean,
+        observed: LiveInputTarget? = null,
         reflex: ReflexTarget? = null,
     ): HelperFrame {
         val target = reflex?.point ?: when (cmd) {
@@ -3806,7 +3830,7 @@ class LiveSessionController(
         }
         val fingerprint = buildApprovalFingerprint(frame, run.currentUiElements)
         val detail = listOf(
-            reflex?.review ?: if (sendMessage) run.taskTitle else cmd.approvalLabel(),
+            reflex?.review ?: if (sendMessage) run.taskTitle else observed?.approvalLabel(cmd) ?: cmd.approvalLabel(),
             fingerprint.take(110),
         ).filter { it.isNotBlank() }.distinct().joinToString("\n")
         helper.setActing(false, gen = run.actionGen)
@@ -3834,7 +3858,7 @@ class LiveSessionController(
         val sendButtonChanged = sendMessage && cmd is LiveCommand.ClickElement && currentUi.none {
             (it.centerX to it.centerY) == resolvedElementPoint && cmd.isMessageSend(it.name)
         }
-        if (!frame.sameApprovalTarget(current) || fingerprintChanged || missingRecipientCheck || sendButtonChanged) {
+        if (!frame.sameTargetOffMain(current) || fingerprintChanged || missingRecipientCheck || sendButtonChanged) {
             throw ApprovalStopped(ApprovalResult.TargetChanged)
         }
         return current
@@ -3850,6 +3874,8 @@ class LiveSessionController(
         actionGen: Long,
         inputFrame: HelperFrame? = frame,
         turnLease: TurnLease? = null,
+        target: LiveInputTarget? = null,
+        approved: Boolean = false,
         run: PlannerRunState? = null,
         resolvedElementPoint: Pair<Int, Int>? = null,
     ) {
@@ -3868,7 +3894,7 @@ class LiveSessionController(
         }
 
         if (needsConfirm) {
-            val label = when (cmd) {
+            val observedLabel = target?.approvalLabel(cmd) ?: when (cmd) {
                 is LiveCommand.Click -> cmd.label.ifBlank { cmd.approvalLabel() }
                 is LiveCommand.ClickElement -> cmd.label.ifBlank { cmd.approvalLabel() }
                 is LiveCommand.Press -> cmd.label.ifBlank { cmd.approvalLabel() }
@@ -3879,17 +3905,19 @@ class LiveSessionController(
                 is LiveCommand.ClickElement -> resolvedElementPoint
                 else -> null
             }
-            runConfirmationCountdown(label, target, frame?.monitorIndex, execGen)
+            runConfirmationCountdown(observedLabel, target, frame?.monitorIndex, execGen)
         }
 
         // After a countdown, take a fresh frame and act only while the planned window is still there.
         var guardFrame = inputFrame
         var guardLease = turnLease
-        val planned = inputFrame
+        val planned = if (target != null) frame else inputFrame
         if (isNativeInput(cmd) && planned != null && needsConfirm) {
             val fresh = helper.guardedSnapshot(effectiveGen, LIVE_FRAME_WIDTH, LIVE_FRAME_QUALITY, monitor = planned.monitorIndex)
             checkExecutionCurrent(execGen)
-            check(fresh.sameTargetAs(planned)) { "The window changed. Action skipped." }
+            check(fresh.sameTargetAs(planned) && (target == null || fresh.sameTargetOffMain(planned))) {
+                "The window or page changed. Action skipped."
+            }
             guardFrame = fresh
             guardLease = null
         }
@@ -3900,7 +3928,9 @@ class LiveSessionController(
         if (isNativeInput(cmd)) {
             executeUnderGrant(guardFrame, guardLease, effectiveGen) {
                 checkExecutionCurrent(execGen)
-                dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
+                withInputTarget(target, approved || needsConfirm) {
+                    dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
+                }
             }
         } else {
             dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)

@@ -1,4 +1,5 @@
 mod capture;
+mod control;
 mod excel;
 mod hooks;
 mod input;
@@ -8,11 +9,12 @@ mod privacy;
 mod protocol;
 mod reflex;
 mod synthetic_smoke;
+mod target;
 mod uia;
 mod window_catalog;
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -312,14 +314,15 @@ fn main() {
     // on stdin. The worker exclusively owns the active planning ticket / turn lease.
     let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (input_tx, input_rx) = mpsc::sync_channel::<Envelope>(16);
-    let input_worker = {
+    let (snapshot_tx, snapshot_rx) = mpsc::sync_channel::<Envelope>(4);
+    let spawn_worker = |name: &str, input_rx: mpsc::Receiver<Envelope>| {
         let guard = Arc::clone(&guard);
         let capture = Arc::clone(&capture);
         let stopping = Arc::clone(&stopping);
         let out_queue = stdout.rpc_queue();
         let nudger = overlay.nudger();
         thread::Builder::new()
-            .name("dudan-live-input".into())
+            .name(name.into())
             .spawn(move || {
                 let mut ticket: Option<Ticket> = None;
                 while let Ok(env) = input_rx.recv() {
@@ -329,7 +332,7 @@ fn main() {
                     let id = env.id;
                     let generation = env.gen.unwrap_or_else(|| guard.current_gen());
                     nudger.glance_for(&env.cmd);
-                    let changes_ui = !matches!(env.cmd, Command::AuthorizeTurn { .. } | Command::Snapshot { .. });
+                    let changes_ui = !matches!(env.cmd, Command::AuthorizeTurn { .. } | Command::Snapshot { .. } | Command::InspectTarget { .. });
                     let result = worker_command(env, &guard, &capture, &mut ticket);
                     if changes_ui { uia::invalidate(); }
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
@@ -352,6 +355,9 @@ fn main() {
             })
             .expect("spawn input worker")
     };
+    let input_worker = spawn_worker("dudan-live-input", input_rx);
+    // Read-only snapshots and focus probes never acquire or replace the input worker's ticket.
+    let snapshot_worker = spawn_worker("dudan-live-snapshot", snapshot_rx);
 
     // Dedicated UIA RPC worker so UIA queries never block stdin `Cancel` or in-flight input.
     let (uia_tx, uia_rx) = mpsc::sync_channel::<Envelope>(8);
@@ -424,6 +430,7 @@ fn main() {
         "capabilities": [
             "high_res_timer",
             "input_activity",
+            "target_guard",
             "dxgi_multi_monitor_cache",
             "snapshot_crop",
             "frame_privacy",
@@ -446,22 +453,7 @@ fn main() {
         "monitors": enumerate_monitors(),
     }));
 
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(raw) = line else {
-            break; // Parent closed stdin -> exit cleanly with zero orphans.
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let env: Envelope = match serde_json::from_str(trimmed) {
-            Ok(e) => e,
-            Err(_) => {
-                stdout.send(json!(Response::err(None, "invalid helper command")));
-                continue;
-            }
-        };
+    for env in control::commands(Arc::clone(&guard), stdout.rpc_queue(), overlay.nudger()) {
         let id = env.id;
         let gen = env.gen;
         let response = match env.cmd {
@@ -470,6 +462,7 @@ fn main() {
                 let unlocked = privacy::unlocked();
                 if !unlocked {
                     guard.abort();
+                    overlay.nudge();
                     stdout.queue.block_stream(&capture);
                 }
                 Response::ok(id, json!({"unlocked": unlocked}))
@@ -506,25 +499,9 @@ fn main() {
                     Err(e) => Response::err(id, e),
                 }
             }
-            Command::SetActing { acting } => match guard.begin_acting_for_generation(acting, gen) {
-                Ok(applied) => {
-                    uia::invalidate();
-                    overlay.nudge();
-                    Response::ok(
-                        id,
-                        json!({"acting": acting, "applied": applied, "gen": guard.current_gen()}),
-                    )
-                }
-                Err(e) => Response::err(id, e),
-            },
-            Command::Cancel => {
-                // Preempt any in-flight click/move/drag/type immediately without waiting on input_worker!
-                let active_gen = guard.cancel_for_generation(gen);
-                uia::invalidate();
-                overlay.nudge();
-                Response::ok(id, json!({ "aborted": true, "gen": active_gen }))
-            }
+            Command::SetActing { .. } | Command::Cancel => unreachable!("handled on the control reader"),
             cmd @ (Command::AuthorizeTurn { .. }
+            | Command::InspectTarget { .. }
             | Command::Snapshot { .. }
             | Command::Reflex { .. }
             | Command::Move { .. }
@@ -539,11 +516,13 @@ fn main() {
             | Command::FocusWindow { .. }
             | Command::ArrangeWindow { .. }
             | Command::LaunchApp { .. }) => {
-                if input_tx
+                let queue = if independent_observation(&cmd, gen) { &snapshot_tx } else { &input_tx };
+                if queue
                     .try_send(Envelope {
                         id,
                         gen,
                         cmd,
+                        target_token: env.target_token,
                         source_frame: env.source_frame,
                         lease_id: env.lease_id,
                     })
@@ -562,6 +541,7 @@ fn main() {
                         id,
                         gen,
                         cmd,
+                        target_token: None,
                         source_frame: env.source_frame,
                         lease_id: env.lease_id,
                     })
@@ -698,13 +678,20 @@ fn main() {
     guard.abort();
     capture.stop_stream();
     drop(input_tx);
+    drop(snapshot_tx);
     drop(uia_tx);
     let _ = input_worker.join();
+    let _ = snapshot_worker.join();
     let _ = uia_worker.join();
     uia.shutdown();
     hooks.stop();
     overlay.stop();
     stdout.shutdown();
+}
+
+fn independent_observation(cmd: &Command, gen: Option<u64>) -> bool {
+    (gen.is_none() && matches!(cmd, Command::Snapshot { .. }))
+        || matches!(cmd, Command::InspectTarget { point: None, prior: None })
 }
 
 fn worker_command(
@@ -718,8 +705,16 @@ fn worker_command(
         cmd,
         source_frame,
         lease_id,
+        target_token,
         ..
     } = env;
+
+    if let Command::InspectTarget { point, prior } = cmd {
+        guard.check_action_allowed(gen)?;
+        let result = target::inspect(gen.ok_or("missing instruction")?, point, prior)?;
+        guard.check_action_allowed(gen)?;
+        return Ok(result);
+    }
 
     if let Command::AuthorizeTurn {
         max_steps,
@@ -821,10 +816,16 @@ fn worker_command(
     if checks_foreground {
         ticket.validate_foreground(fg_hwnd)?;
     }
+    if target_token.is_none() && matches!(cmd, Command::Click { .. } | Command::Drag { .. }
+        | Command::Stroke { .. } | Command::TypeText { .. } | Command::Press { .. })
+    {
+        return Err("stale frame: input target required".into());
+    }
 
     let action = Action {
         guard,
         ticket: &ticket,
+        target_token,
     };
     let mut focused_hwnd_update: Option<u64> = None;
     let mut is_launch = false;
@@ -897,6 +898,7 @@ fn worker_command(
         } => {
             // After typing starts, a failure may mean partial delivery. Never classify it as a
             // stale planning frame that the caller can retry from the beginning.
+            action.verify_target(None)?;
             type_text(&text, &action, fg_hwnd, browser_address).map_err(|err| {
                 if err == privacy::BLOCKED {
                     err
@@ -952,6 +954,24 @@ fn worker_command(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_observations_without_an_input_ticket_bypass_the_input_queue() {
+        for (request, read_only) in [
+            (json!({"cmd":"snapshot","include_windows":true}), true),
+            (json!({"cmd":"snapshot","crop":{"x":-20,"y":0,"width":20,"height":10}}), true),
+            (json!({"cmd":"snapshot","gen":1}), false),
+            (json!({"cmd":"snapshot","gen":1,"lease_steps":8}), false),
+            (json!({"cmd":"authorize_turn","gen":2}), false),
+            (json!({"cmd":"press","chord":"home"}), false),
+            (json!({"cmd":"inspect_target","gen":3}), true),
+            (json!({"cmd":"inspect_target","gen":3,"prior":7}), false),
+            (json!({"cmd":"inspect_target","gen":3,"point":[-1,12]}), false),
+        ] {
+            let env: Envelope = serde_json::from_value(request).unwrap();
+            assert_eq!(independent_observation(&env.cmd, env.gen), read_only);
+        }
+    }
 
     #[test]
     fn legacy_and_unbound_commands_cannot_reach_the_os() {

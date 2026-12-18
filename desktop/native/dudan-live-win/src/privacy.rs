@@ -1,6 +1,7 @@
 //! Lightweight lock-screen and password-manager protection.
 pub mod frame;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -15,12 +16,14 @@ const UNLOCK_CACHE_TTL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy)]
 struct UnlockCache {
+    epoch: u64,
     checked_at: Instant,
     unlocked: bool,
     fg_hwnd: usize,
 }
 
 static UNLOCK_CACHE: OnceLock<Mutex<Option<UnlockCache>>> = OnceLock::new();
+static UNLOCK_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn unlock_cache() -> &'static Mutex<Option<UnlockCache>> {
     UNLOCK_CACHE.get_or_init(|| Mutex::new(None))
@@ -28,9 +31,8 @@ fn unlock_cache() -> &'static Mutex<Option<UnlockCache>> {
 
 /// Immediately invalidates the cached unlock result (called on abort, lock, or takeover).
 pub fn invalidate_unlock_cache() {
-    if let Ok(mut guard) = unlock_cache().lock() {
-        *guard = None;
-    }
+    // Called by low-level hooks. Do not wait on a worker checking the desktop.
+    UNLOCK_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Only block Windows lock/UAC prompts and dedicated password managers.
@@ -70,11 +72,13 @@ fn cache_entry_valid(entry: UnlockCache, now: Instant, fg_hwnd: usize, ttl: Dura
 /// Live, authoritative check that the interactive desktop is unlocked and active.
 /// Updates the short-lived unlock cache on success and clears it on failure.
 pub fn unlocked() -> bool {
+    let epoch = UNLOCK_EPOCH.load(Ordering::Acquire);
     let result = query_unlocked_live();
     let fg_hwnd = unsafe { GetForegroundWindow().0 as usize };
     if let Ok(mut guard) = unlock_cache().lock() {
         if result && fg_hwnd != 0 {
             *guard = Some(UnlockCache {
+                epoch,
                 checked_at: Instant::now(),
                 unlocked: true,
                 fg_hwnd,
@@ -95,7 +99,9 @@ pub fn unlocked_cached() -> bool {
     if fg_hwnd != 0 {
         if let Ok(guard) = unlock_cache().lock() {
             if let Some(entry) = *guard {
-                if cache_entry_valid(entry, Instant::now(), fg_hwnd, UNLOCK_CACHE_TTL) {
+                if entry.epoch == UNLOCK_EPOCH.load(Ordering::Acquire)
+                    && cache_entry_valid(entry, Instant::now(), fg_hwnd, UNLOCK_CACHE_TTL)
+                {
                     return true;
                 }
             }
@@ -177,6 +183,7 @@ mod tests {
     fn unlock_cache_invalidates_on_ttl_or_foreground_change_or_locked_state() {
         let t0 = Instant::now();
         let entry = UnlockCache {
+            epoch: 0,
             checked_at: t0,
             unlocked: true,
             fg_hwnd: 0x1234,
@@ -210,6 +217,7 @@ mod tests {
         ));
         // Locked entry never hits cache
         let locked = UnlockCache {
+            epoch: 0,
             checked_at: t0,
             unlocked: false,
             fg_hwnd: 0x1234,

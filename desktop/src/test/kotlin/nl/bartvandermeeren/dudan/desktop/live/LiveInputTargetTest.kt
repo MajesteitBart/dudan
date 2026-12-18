@@ -1,0 +1,255 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import java.util.Base64
+import javax.imageio.ImageIO
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart.UNDISPATCHED
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
+import okhttp3.OkHttpClient
+import org.junit.Assert.*
+import org.junit.Test
+
+class LiveInputTargetTest {
+    private fun page(color: Int): String {
+        val image = BufferedImage(80, 60, BufferedImage.TYPE_INT_RGB)
+        for (x in 0 until 80) for (y in 0 until 60) image.setRGB(x, y, color)
+        return ByteArrayOutputStream().use {
+            ImageIO.write(image, "jpg", it)
+            Base64.getEncoder().encodeToString(it.toByteArray())
+        }
+    }
+
+    private val frame = HelperFrame(
+        frameId = 17, foregroundHwnd = 12, activeWindow = "Pelagic Atlas", activeProcess = "pelagic.exe",
+        imageWidth = 80, imageHeight = 60, screenWidth = 80, screenHeight = 60, jpegB64 = page(0),
+    )
+    private val chart = HelperUiElement(
+        id = 4, name = "Tides", controlType = "button", hwnd = 12, rect = HelperRect(4, 2, 20, 20),
+    )
+    private val click = LiveCommand.Click(8, 8, label = "Tides")
+    private var observed = LiveInputTarget(11, 31, 12, 12, "Wave icon", "Tides", "button", "Chart settings", chart.rect)
+    private val observation = InputObservation(frame.frameId, 31, null)
+    private var screen = frame
+    private val requests = mutableListOf<Triple<Long, Pair<Int, Int>?, Long?>>()
+    private val helper = object : LiveHelper by FakeLiveHelper(capabilities = setOf("target_guard")) {
+        override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?): LiveInputTarget {
+            requests += Triple(gen, point, prior)
+            return observed
+        }
+        override suspend fun snapshot(maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?) = screen
+    }
+
+    private suspend fun stale(block: suspend () -> Unit) {
+        try {
+            block()
+            fail("Expected the old plan to be discarded")
+        } catch (e: IllegalStateException) {
+            assertTrue(e.message.orEmpty().contains("stale frame"))
+        }
+    }
+
+    @Test fun plannedClickChecksTheRealControlWindowGenerationAndPage() = runTest {
+        suspend fun inspect() = helper.plannedInputTarget(click, frame, listOf(chart), null, 31, observation)
+        assertEquals(observed, inspect())
+        assertEquals(Triple(31L, 8 to 8, null), requests.single())
+        val valid = observed
+        for (other in listOf(
+            valid.copy(name = "Currents"), valid.copy(role = "link"), valid.copy(gen = 30),
+            valid.copy(hwnd = 21), valid.copy(foreground = 21), valid.copy(rect = chart.rect.copy(x = 6)),
+        )) {
+            observed = other
+            stale { inspect() }
+        }
+        observed = valid
+        stale { helper.plannedInputTarget(click, frame, listOf(chart), null, 31, observation.copy(frameId = 16)) }
+        stale { helper.plannedInputTarget(click, frame, listOf(chart), null, 31, observation.copy(generation = 30)) }
+        screen = frame.copy(frameId = 18, jpegB64 = page(0xffffff))
+        stale { inspect() }
+    }
+
+    @Test fun allowingWaitsForEveryQueuedFrameButTakeoverNeverWaitsForDecoding() = runTest {
+        val approvals = LiveApprovals(StandardTestDispatcher(testScheduler))
+        fun ask() = async(start = UNDISPATCHED) { approvals.ask("Delete chart", frame, 60_000) }
+        fun checkFrame(other: HelperFrame) = async(start = UNDISPATCHED) {
+            approvals.invalidateIfTargetChanged(other)
+        }
+        val changed = frame.copy(frameId = 18, jpegB64 = page(0xffffff))
+        val first = ask()
+        val matching = checkFrame(frame)
+        val stale = checkFrame(changed)
+        approvals.respond(approvals.pending.value!!.id, true)
+        assertNotNull(approvals.pending.value)
+        assertFalse(matching.await())
+        assertTrue(stale.await())
+        assertEquals(ApprovalResult.TargetChanged, first.await())
+
+        val second = ask()
+        val oldCheck = checkFrame(changed)
+        approvals.invalidate()
+        assertNull(approvals.pending.value)
+        assertFalse(oldCheck.isCompleted)
+        val replacement = ask()
+        checkFrame(frame)
+        approvals.respond(approvals.pending.value!!.id, true)
+        assertEquals(ApprovalResult.Invalidated, second.await())
+        assertFalse(oldCheck.await())
+        assertEquals(ApprovalResult.Allowed, replacement.await())
+    }
+
+    @Test fun aPageChangeDiscardsTheRemainingPlanAndReobservesBeforeTheOnlyClick() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val native = FakeLiveHelper(frame, capabilities = setOf("target_guard", "authorize_turn")).apply {
+            strictGenerations = true
+            start()
+        }
+        val next = frame.copy(frameId = 18, jpegB64 = page(0xffffff))
+        val generations = mutableListOf<Long>()
+        val desktop = object : LiveHelper by native {
+            override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?): LiveInputTarget {
+                if (point != null) generations.add(gen)
+                return observed.copy(gen = gen)
+            }
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ) = (if (generations.isEmpty()) frame else next).asMaskedFixture()
+            override suspend fun snapshot(maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?) = next
+        }
+        val script = LiveMorningJourneyTest.Script()
+        script.responses.add("click 8 8 \"Tides\"\npress enter")
+        script.responses.add("click 24 12 \"Tides\"\ndone \"Opened\"")
+        val http = OkHttpClient.Builder().addInterceptor(script).build()
+        val controller = LiveSessionController(
+            scope, desktop, LocalHeuristicDecisionBackend(), StreamingPlanner(http, preferWebSocket = false),
+            SpeechTranscriber(http), prefsProvider = { LivePrefs(enabled = true, openAiApiKey = "fixture") },
+        )
+        try {
+            controller.runCommandPipeline("Bring the tide chart in Pelagic Atlas into view.", sttMs = 0L)
+            assertEquals(2, script.plans.size)
+            assertEquals(2, generations.distinct().size)
+            assertEquals(listOf("click:24,12:left:1"), native.actions.filter {
+                it.startsWith("click:") || it.startsWith("press:")
+            })
+        } finally {
+            controller.stopService()
+            scope.cancel()
+        }
+    }
+
+    @Test fun keyboardUsesFocusAndTheContainerCanChangeTheRisk() = runTest {
+        val key = LiveCommand.Press("enter", label = "Tides")
+        val focus = chart.copy(focused = true)
+        suspend fun inspect() = helper.plannedInputTarget(
+            key, frame, listOf(focus), null, 31, observation.copy(focus = helper.planningFocus(31)),
+        )
+        assertFalse(inspect()!!.riskyFor(key))
+        assertNull(requests.single().second)
+        observed = observed.copy(dialog = "Delete chart")
+        assertTrue(inspect()!!.riskyFor(key))
+        assertFalse(inspect()!!.riskyFor(LiveCommand.Press("ctrl+l")))
+        observed = observed.copy(name = "Another field")
+        stale { inspect() }
+    }
+
+    @Test fun anIdenticalScreenCannotReplaceTheKeyboardFocusSeenWhilePlanning() = runTest {
+        val key = LiveCommand.Press("enter", label = "Tides")
+        val plan = observation.copy(focus = helper.planningFocus(31))
+        observed = observed.copy(token = 22)
+        val bound = helper.plannedInputTarget(key, frame, emptyList(), null, 31, plan)
+        assertEquals(11L, bound?.token)
+        assertEquals(1, requests.size)
+        stale { helper.plannedInputTarget(key, frame, emptyList(), null, 31, observation) }
+        stale { helper.plannedInputTarget(key, frame, emptyList(), null, 32, plan) }
+    }
+
+    @Test fun oneAuthorizedStringCompletesWhenTheEditorGrowsAndMarksTheTitleDirty() = runTest {
+        val original = frame.copy(activeWindow = "Untitled")
+        val field = chart.copy(name = "Draft", controlType = "edit", focused = true)
+        screen = original
+        observed = observed.copy(name = field.name, role = field.controlType)
+        val typed = StringBuilder()
+        val editor = object : LiveHelper by helper {
+            override suspend fun typeText(text: String, gen: Long?) {
+                val payload = Json.parseToJsonElement("""{"cmd":"type_text","gen":$gen}""").jsonObject
+                assertEquals(observed.token, inputTargetToken(payload))
+                for (character in text) {
+                    if (character == '\n') observed = observed.copy(rect = observed.rect.copy(height = 40))
+                    screen = screen.copy(activeWindow = "*Untitled")
+                    assertEquals(original.foregroundHwnd, screen.foregroundHwnd)
+                    typed.append(character)
+                }
+            }
+        }
+        val command = LiveCommand.TypeText("Harbor East\nHigh water at noon")
+        val plan = observation.copy(focus = editor.planningFocus(31))
+        val target = editor.plannedInputTarget(command, original, listOf(field), null, 31, plan)
+        withInputTarget(target) { editor.typeText(command.text, 31) }
+        assertEquals(command.text, typed.toString())
+        assertEquals(1, requests.size)
+        assertNotEquals(field.rect, observed.rect)
+        assertNotEquals(original.activeWindow, screen.activeWindow)
+        // A separate command still needs a fresh plan.
+        stale { editor.plannedInputTarget(command, original, listOf(field), null, 31, plan) }
+    }
+
+    @Test fun directClickMustStillMatchTheOriginallySelectedControl() = runTest {
+        val controls = UiElementListResult(hwnd = 12, elements = listOf(chart))
+        suspend fun inspect() = helper.validatedClickTarget(31, 8, 8, chart.name, controls)
+        assertEquals(observed, inspect())
+        observed = observed.copy(role = "link")
+        stale { inspect() }
+        observed = observed.copy(role = "button", rect = chart.rect.copy(x = 5))
+        stale { inspect() }
+    }
+
+    @Test fun keysFollowingAFieldLookupStayBoundToThatFieldForThePermit() = runTest {
+        val controls = UiElementListResult(hwnd = 12, elements = listOf(chart.copy(focused = true)))
+        val key = Json.parseToJsonElement("""{"cmd":"press","gen":31,"chord":"enter"}""").jsonObject
+        val typing = Json.parseToJsonElement("""{"cmd":"type_text","gen":31,"text":"harbor"}""").jsonObject
+        withContext(InputPermit(Any(), 31, 123, maxSteps = 3)) {
+            helper.bindObservedFocus(controls)
+            assertEquals(11L, helper.inputTargetToken(typing))
+            observed = observed.copy(token = 22, name = "Another field")
+            assertEquals(11L, helper.inputTargetToken(key))
+            assertEquals(1, requests.size)
+        }
+        withContext(InputPermit(Any(), 31, 124)) {
+            stale { helper.bindObservedFocus(controls) }
+        }
+    }
+
+    @Test fun plannerLabelCannotHideAPaymentButtonOrAuthorizeAnUnboundClick() = runTest {
+        observed = observed.copy(name = "Pay", leaf = "Card icon")
+        val target = helper.plannedInputTarget(click, frame, emptyList(), null, 31, observation)!!
+        assertTrue(target.riskyFor(click))
+        assertTrue("Pay" in target.approvalLabel(click))
+        assertFalse("Tides" in target.approvalLabel(click))
+        val before = UiElementListResult(hwnd = 12, elements = listOf(chart.copy(name = "Pay")))
+        stale { helper.validatedClickTarget(31, 8, 8, "Pay", before) }
+        val clickPayload = Json.parseToJsonElement("""{"cmd":"click","gen":31,"x":8,"y":8}""").jsonObject
+        stale { helper.inputTargetToken(clickPayload) }
+        stale { withInputTarget(target) { helper.inputTargetToken(clickPayload) } }
+        assertEquals(11L, withInputTarget(target, approved = true) { helper.inputTargetToken(clickPayload) })
+    }
+
+    @Test fun onlyAnApprovalMayRebindTheOriginalNativeTokenAfterRearming() = runTest {
+        val original = observed
+        observed = original.copy(token = 22, gen = 32)
+        val press = Json.parseToJsonElement("""{"cmd":"press","gen":32,"chord":"enter"}""").jsonObject
+        stale { withInputTarget(original) { helper.inputTargetToken(press) } }
+        assertTrue(requests.isEmpty())
+        assertEquals(22L, withInputTarget(original, approved = true) { helper.inputTargetToken(press) })
+        assertEquals(Triple(32L, null, 11L), requests.single())
+    }
+}
