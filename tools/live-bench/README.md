@@ -41,7 +41,18 @@ node tools/live-bench/bench.mjs run --service hcompany --model holo4-35b-a3b --m
 node tools/live-bench/bench.mjs run --service local --model planner --selector pointer --case reorder-replan --case reorder-reuse --seed 17 --runs 3
 ```
 
-Create the output directory first. Use a fresh path for each report. Credentials come from the named environment variables. The runner sends one streamed chat completion per call, disables OpenRouter fallback and never retries a dropped stream. The token cap applies to each answer. Longer conversations resend their history. Check supported reasoning levels per model before choosing `--effort`. Router preference cannot guarantee a particular provider or speed.
+Create the output directory first. Use a fresh path for each report. Credentials come from the named environment variables. Chat calls stream one response, disable OpenRouter fallback and never retry a dropped stream. The token cap applies to each chat answer. Longer conversations resend their history. Check supported reasoning levels per model before choosing `--effort`. Router preference cannot guarantee a particular provider or speed.
+
+### Compare TypeSafe Jev with chat models
+
+```powershell
+node tools/live-bench/bench.mjs run --service openrouter --model typesafe/jev-1.16 --model openai/gpt-6-luna --effort none --case routing --case vision --case reorder-replan
+node tools/live-bench/bench.mjs run --service openrouter --model openai/gpt-6-luna --effort none --selector typesafe/jev-1.16 --case reorder-reuse
+```
+
+Jev uses [OpenRouter Decisions](https://openrouter.ai/docs/guides/features/decisions). Compare `totalMs` through the full response. Jev has no token stream. Chat settings for sorting, effort and token limits apply only to the chat calls in a mixed run.
+
+Each decision sees the same case evidence using typed questions. Routing asks for a route, an assignment and two independent probabilities. A probability of at least 0.5 means yes for this benchmark. The scorer sees contradictory and premature approvals without correction. Vision scores the centers of predicted boxes against the original hitboxes, including both ends of a drag. Refusals need the right reason. The list exercise offers only current controls and the allowed actions. Jev can also verify selections in `check-serial` and `check-parallel`. Use a chat planner to write a reusable plan or drive the free-form morning conversation.
 
 | Group | What earns credit |
 |---|---|

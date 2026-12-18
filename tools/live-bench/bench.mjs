@@ -2,6 +2,7 @@ import {parseArgs} from 'node:util'
 import {readFileSync, writeFileSync, existsSync, accessSync, constants} from 'node:fs'
 import {dirname} from 'node:path'
 import {cases, compare, endpoint} from './compare.mjs'
+import {isJev} from './decisions.mjs'
 import {report, formatReport} from './report.mjs'
 import {desktopResults, examples, scoreRecords} from './observations.mjs'
 
@@ -74,7 +75,11 @@ async function main() {
     Object.assign(settings,{seed,models,runs,service:v.service,sort:connection?.provider?.sort,
       effort:v.effort,selector:v.selector,maxTokens,timeoutMs})
     if (!replay) {
-      console.error(`${suite.length} tasks × ${runs} runs × ${models.length} models, at most ${maxCalls} requests (${maxTokens} output tokens each)`)
+      if ((models.some(isJev) || isJev(v.selector)) && v.service !== 'openrouter') throw Error('Jev requires OpenRouter')
+      if (models.some(isJev) && suite.some(t => ['morning','reorder-reuse'].includes(t.group))) {
+        throw Error('Jev cannot write plans or run the morning. Use --case routing --case vision --case reorder-replan, or use Jev as --selector with a chat planner.')
+      }
+      console.error(`${suite.length} tasks × ${runs} runs × ${models.length} models, at most ${maxCalls} requests (${maxTokens} output tokens per chat call)`)
       if (!v.execute) return console.error('Dry run. Add --execute to send synthetic requests.')
       if (v.service !== 'local' && !connection.apiKey) throw Error('Missing API key for ' + v.service)
     }

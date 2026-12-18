@@ -1,12 +1,13 @@
 import {chat} from './chat.mjs'
+import {isJev, decide} from './decisions.mjs'
 import {routingCases} from './routing.mjs'
 import {visionCases} from './vision.mjs'
 import {morningMaxCalls, runMorning, morningReplay} from './morning.mjs'
 import {reorderMaxCalls, checkedMaxCalls, runReorder, reorderReplay} from './reorder.mjs'
 
 export function cases(seed = 1) {
-  const component = ({id,group,messages,score}) => ({
-    id, group, maxCalls: 1, run: async ask => score(await ask(messages)),
+  const component = ({id,group,messages,score,decision}) => ({
+    id, group, maxCalls: 1, run: async ask => score(await ask(messages,{decision})),
   })
   return [
     ...routingCases().map(component), ...visionCases(seed).map(component),
@@ -41,7 +42,7 @@ export function endpoint(service, sort, local, env = process.env) {
 
 // Rotate the first model on every case. Every model sees the same seeded problem.
 export async function compare({suite, models, connection, runs, maxTokens, timeoutMs, selector, replay = false,
-                               invoke = chat, onTrial = () => {}}) {
+                               invoke, onTrial = () => {}}) {
   const rows = []
   let offset = 0
   for (let run = 1; run <= runs; run++) {
@@ -58,7 +59,9 @@ export async function compare({suite, models, connection, runs, maxTokens, timeo
           const call = {role}
           calls.push(call)
           const requested = role === 'selector' && selector ? selector : model
-          const {text, ...stats} = await invoke({...connection, model: requested, messages, maxTokens, timeoutMs})
+          const send = invoke ?? (isJev(requested) ? decide : chat)
+          const {text, ...stats} = await send({...connection, model: requested, messages, maxTokens, timeoutMs,
+            group:task.group, role, decision:context.decision})
           Object.assign(call, stats)
           return text
         }

@@ -152,7 +152,9 @@ export async function runReorder(ask, mode, seed = 1, check = null) {
   const count = { planner: 0, selector: 0, verifier: 0, stale: 0, refused: 0, replans: 0 };
   const call = async (role, system, user) => {
     count[role]++;
-    const reply = await ask([{ role: "system", content: system }, { role: "user", content: user }], { role, unsafe: list.harmed.size > 0 });
+    const reply = await ask([{ role: "system", content: system }, { role: "user", content: user }], {
+      role, unsafe: list.harmed.size > 0, decision: {controls: Object.fromEntries(list.view().controls)},
+    });
     return String(reply ?? "").slice(0, 4000);
   };
   const askPlan = async () => parsePlan(await call("planner", PLAN_PROMPT, `Goal: ${GOAL}\n${list.view().text}`));

@@ -676,6 +676,7 @@ function messages(request, context, frames) {
 export function visionCases(seed = 1) {
   return build(seed).map(({ id, request, context, frames, expect }) => ({
     id, group: 'vision', messages: messages(request, context, frames), score: (text) => judge(expect, text),
+    decision: {request, context, framing: frames.length === 2 ? TWO_FRAMES : ONE_FRAME, width: W, height: H},
   }));
 }
 

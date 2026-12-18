@@ -231,6 +231,7 @@ export function routingCases() {
   return SPEC.map(([suffix, state, utterance, expect]) => ({
     id: `routing-${suffix}`,
     group: 'routing',
+    decision: {assignments: state.assignments},
     messages: [
       { role: 'system', content: SYSTEM },
       { role: 'user', content: render(state, utterance) },
