@@ -28,7 +28,7 @@ data class ConversationState(
     val activeRules: List<LiveRule> = emptyList(),
 ) {
     enum class ReplyKind { Message, Question, Completed }
-    enum class Notice { Funding, Quota, Connection, Protected, ShareFirst, Routing, Handoff, Helper }
+    enum class Notice { Funding, Quota, Connection, Protected, SystemPanel, ShareFirst, Routing, Handoff, Helper }
 }
 
 private val focusPrefix = Regex(
@@ -317,7 +317,7 @@ internal class LiveConversation(
         val windows = if (!state.value.sharing) emptyList() else runCatching { helper.listWindows() }
             .onFailure { if (it is CancellationException) throw it }
             .getOrDefault(emptyList())
-        val titles = windows.map { it.title }.filter { it.isNotBlank() }.take(16)
+        val titles = windows.filter { it.focused && state.value.sharing }.map { it.process.removeSuffix(".exe") }.filter { it.isNotBlank() }
         cachedOpenWindows = titles
         val ruleTriggers = ruleEngine.voiceTriggerRules().map { it.trigger }
         client?.updateSessionKeywords(titles, ruleTriggers)
@@ -556,7 +556,7 @@ internal class LiveConversation(
             LiveTrace.current()?.event("route.failed", "kind" to err.javaClass.simpleName)
             System.err.println("[LiveConversation.launchRoute] ${err::class.simpleName}: ${err.message}")
             ensureActive()
-            notice(ConversationState.Notice.Routing)
+            notice(if (err is SystemPanelHidden) ConversationState.Notice.SystemPanel else ConversationState.Notice.Routing)
         } finally {
             if (thinking && generation == started) mutable.update { it.copy(thinking = it.thinking - 1) }
         }
@@ -1054,10 +1054,10 @@ internal class LiveConversation(
 
     private suspend fun decide(text: String, allowRule: Boolean = true): DecisionOutput {
         val obs = visuals.latestObservation()
-        val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
+        val recentVisuals = visuals.taskChanges(obs, 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.allRules().map { it.summary() }
         val ctx = ConversationContext(
-            memory = memory.context(),
+            memory = memory.context(includeLocations = false),
             partial = false,
             pending = approvals.pending.value != null,
             assignments = if (!addressed.containsMatchIn(text)) emptyList()
@@ -1067,6 +1067,7 @@ internal class LiveConversation(
             activeRules = activeRules,
             extendedIntents = true,
             allowRule = allowRule,
+            sharingScreen = state.value.sharing,
             pendingQuestion = state.value.pendingQuestion,
             pendingSendQuestion = memory.task.sendingMessage && state.value.pendingQuestion.isNotBlank(),
         )
@@ -1357,6 +1358,18 @@ internal class LiveConversation(
                 release()
                 reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
             }
+            ConversationIntent.WholeScreenQuestion -> {
+                if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
+                val consent = visuals.consentEpoch
+                replies?.cancel()
+                replies = launchRoute(thinking = true) {
+                    val image = helper.approvedMonitorImage(approvals) {
+                        state.value.sharing && !acting() && visuals.consentEpoch == consent
+                    } ?: return@launchRoute
+                    ensureActive()
+                    reply(answer(text, image))
+                }
+            }
             ConversationIntent.Question -> {
                 val timed = text.split(' ').joinToString(" ") { countWords[it.lowercase()]?.toString() ?: it }
                 if (whatChangedPhrase.containsMatchIn(text)) {
@@ -1410,7 +1423,7 @@ internal class LiveConversation(
         val win = obs.activeWindow.trim().take(120)
         val proc = obs.activeProcess.trim().take(48)
         if (win.isEmpty() && proc.isEmpty()) return null
-        val recent = visuals.recentChanges(limit = 2)
+        val recent = visuals.taskChanges(obs, 2)
             .filter { it.kind != VisualChangeKind.Initial }
             .joinToString("; ") { it.detail.take(90) }
         return buildString {
@@ -1585,6 +1598,9 @@ internal class LiveConversation(
     fun stopSharing() {
         if (!state.value.sharing) return
         debugTrace?.span()?.event("screen.sharing", "enabled" to false)
+        cachedOpenWindows = emptyList()
+        client?.updateSessionKeywords(emptyList())
+        FramePrivacy.clear()
         visuals.stopNow()
         recall.clear()
         scope.launch {
@@ -1678,6 +1694,7 @@ internal class LiveConversation(
         runCatching { client?.close() }
         client = null
         prefs = null
+        FramePrivacy.clear()
         recall.clear()
         memory.clear()
         cachedOpenWindows = emptyList()

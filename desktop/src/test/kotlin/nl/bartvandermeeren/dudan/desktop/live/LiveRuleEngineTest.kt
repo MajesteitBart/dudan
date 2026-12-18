@@ -128,6 +128,7 @@ class LiveRuleEngineTest {
             assertEquals("false", payload.getValue("store").jsonPrimitive.content)
             assertEquals(setOf("rules", "speech"), Json.parseToJsonElement(payload.requiredText("input")).jsonObject.keys)
             assertEquals(1, budget.snapshot().decisionCalls)
+            assertEquals(EgressPurpose.Decision, budget.egress.entries().single().purpose)
             assertEquals("zoom in", engine.event(LiveRuleKind.Snap)!!.action)
         }
     }

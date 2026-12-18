@@ -3,7 +3,7 @@
 pub(crate) mod damage;
 mod vision;
 
-use crate::capture::{capture_gdi_rect, enumerate_monitors, CaptureService, Ticket};
+use crate::capture::{enumerate_monitors, CaptureService, Ticket};
 use crate::input::{active_window_info, click, move_cursor, Action, CursorSpeed, InputGuard};
 use crate::privacy;
 use crate::protocol::{MonitorInfo, RectDto as Rect, UiElementDto};
@@ -162,11 +162,16 @@ fn poll<'a>(
     capture: &CaptureService,
     monitors: &[MonitorInfo],
     idx: usize,
+    hwnd: u64,
     area: Rect,
     pixels: &'a mut Vec<u8>,
 ) -> Result<Frame<'a>, String> {
     // Copy only our crop while holding the duplication lock. The stream may
     // consume frames between polls, so compare against the rule's own last crop.
+    let mask = privacy::frame::Mask::observe(area, hwnd, false)?;
+    if mask.crop() != area {
+        return Err("window moved".into());
+    }
     let crop = (area.x, area.y, area.width as u32, area.height as u32);
     capture.with_monitor_bgra(
         monitors,
@@ -195,21 +200,22 @@ fn poll<'a>(
             Ok(())
         },
     )?;
+    let after = privacy::frame::Mask::observe(area, hwnd, false)?;
+    let strict = std::env::var("DUDAN_LIVE_STRICT_MASK").as_deref() == Ok("1");
+    mask.apply(&after, pixels, strict)?;
     Ok(Frame {
         bounds: area,
         bgra: pixels,
     })
 }
 
-fn read(bounds: Rect, pixels: &mut Vec<u8>) -> Result<Frame<'_>, String> {
-    capture_gdi_rect(
-        bounds.x,
-        bounds.y,
-        bounds.width,
-        bounds.height,
-        pixels,
-        true,
-    )?;
+fn read<'a>(
+    capture: &CaptureService,
+    hwnd: u64,
+    area: Rect,
+    pixels: &'a mut Vec<u8>,
+) -> Result<Frame<'a>, String> {
+    let (bounds, ..) = capture.masked_bgra(area, hwnd, false, pixels)?;
     Ok(Frame {
         bounds,
         bgra: pixels,
@@ -397,8 +403,9 @@ fn run_rule(
     };
     check()?;
     let mut pixels = Vec::new();
-    let seed = read(area, &mut pixels)?;
-    if !seed.agrees(rule.crop, &rule.proof) {
+    let seed = read(capture, rule.hwnd, area, &mut pixels)?;
+    area = seed.bounds;
+    if !contains(area, rule.crop) || !seed.agrees(rule.crop, &rule.proof) {
         return Err("approved crop changed".into());
     }
     let matcher = if rule.element.is_some() {
@@ -436,7 +443,7 @@ fn run_rule(
     let mut candidate = || {
         check()?;
         let started = Instant::now();
-        let frame = poll(capture, &monitors, rule.monitor, area, &mut pixels)?;
+        let frame = poll(capture, &monitors, rule.monitor, rule.hwnd, area, &mut pixels)?;
         if let Some(proposed) = watch.observe(&frame, &rule, controls, false)? {
             check()?;
             let point = center(proposed);
@@ -461,7 +468,10 @@ fn run_rule(
             let control = rule.element.as_ref().map(controls).transpose()?;
             check()?;
             let verified = Instant::now();
-            let frame = read(area, &mut pixels)?;
+            let frame = read(capture, rule.hwnd, area, &mut pixels)?;
+            if frame.bounds != area {
+                return Err("window moved".into());
+            }
             let fresh = watch.observe(
                 &frame,
                 &rule,

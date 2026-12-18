@@ -4,10 +4,8 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 
 /** Called only after the conversation router chooses Rule, or for the second half of a rule. */
 internal fun interface SessionRuleModel {
@@ -70,9 +68,9 @@ internal class OpenAiSessionRuleModel(http: OkHttpClient, private val budget: Li
             val base = prefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }.trimEnd('/')
             val request = Request.Builder().url("$base/responses")
                 .header("Authorization", "Bearer ${prefs.openAiApiKey.trim()}")
-                .post(payload.toString().toRequestBody("application/json".toMediaType())).build()
+                .build()
             val started = System.nanoTime()
-            client.decisionResponse("decision.rule", request, payload) { raw ->
+            client.decisionResponse(budget.egress, "decision.rule", request, payload) { raw ->
                 val response = Json.parseToJsonElement(raw).jsonObject
                 val usage = response["usage"]?.jsonObject
                 budget.recordDecisionCall(

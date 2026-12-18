@@ -690,6 +690,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         color = if (liveState.sessionUsage.alertLevel != BudgetAlertLevel.Normal) Palette.SparkAmber else Palette.TextSecondary,
                     )
+                    LiveEgressSummary(vm.live.budget.egress)
                 }
 
                 if (liveState.recentLogs.isNotEmpty()) {

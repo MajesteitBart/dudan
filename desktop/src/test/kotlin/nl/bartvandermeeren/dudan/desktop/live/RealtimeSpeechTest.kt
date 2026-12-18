@@ -69,7 +69,8 @@ class RealtimeSpeechTest {
         var onReceive: (SpeechEvent) -> Unit = {}
         lateinit var req: Request
         lateinit var listener: WebSocketListener
-        val client = OpenAiRealtimeSpeech("fixture", { events.add(it); onReceive(it) }, this, { sound }, { time }, config)
+        val gate = EgressGate()
+        val client = OpenAiRealtimeSpeech("fixture", { events.add(it); onReceive(it) }, this, { sound }, { time }, config, egress = gate)
         init {
             client.start()
             listener.onOpen(this, Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
@@ -134,6 +135,11 @@ class RealtimeSpeechTest {
         s.feed(silence, 30)
         val frames = s.sent.drop(1).dropLast(1)
         assertEquals(29, frames.size)
+        val ledger = s.gate.entries()
+        assertEquals(s.sent.size, ledger.size)
+        assertTrue(ledger.all { it.host == s.req.url.host && it.purpose == EgressPurpose.Transcription })
+        assertEquals(frames.size, ledger.count { it.kind == EgressKind.Audio })
+        assertEquals(s.sent.sumOf { it.toString().toByteArray().size.toLong() }, ledger.sumOf { it.bytes })
         assertTrue(frames.all { it.requiredText("type") == "input_audio_buffer.append" })
         // First append coalesces 15 pre-roll quiet frames + 2 voiced onset frames = 17 * 960 bytes.
         val firstPcm = Base64.getDecoder().decode(frames[0].requiredText("audio"))

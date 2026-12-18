@@ -42,6 +42,23 @@ class LiveFlowTest {
             }
         }
 
+    @Test fun systemPanelHasItsOwnNoticeAndKeepsListeningWithoutSendingAnImage() {
+        val base = FakeLiveHelper()
+        val helper = object : LiveHelper by base {
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ): HelperFrame = throw SystemPanelHidden()
+        }
+        journey(helper) { live, script, speech ->
+            speech.finish("Find the invoices that arrived this morning")
+            until { live.conversation.state.value.notice == ConversationState.Notice.SystemPanel }
+            assertTrue(live.conversation.active)
+            assertTrue(live.conversation.state.value.sharing)
+            assertTrue(script.plans.isEmpty())
+        }
+    }
+
     @Test fun directControlsAreSingleExplicitTargetsOnly() {
         assertEquals("Downloads", directControlName("Dudan, klik op de Downloads."))
         assertEquals("Downloads", directControlName("Can you open Downloads please?"))
@@ -368,7 +385,7 @@ class LiveFlowTest {
             server.start(java.net.InetAddress.getLoopbackAddress(), 0)
             val prefs = LivePrefs(openAiApiKey = "fixture", plannerBaseUrl = server.url("/v1").toString())
             val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false)
-            val request = PlannerRequest("Look here", HelperFrame(jpegB64 = "AA=="), emptyList(), emptyList(), 1)
+            val request = PlannerRequest("Look here", HelperFrame(jpegB64 = "AA==").asMaskedFixture(), emptyList(), emptyList(), 1)
             val running = launch { planner.streamPlan(request, prefs).collect {} }
             assertNotNull(withContext(Dispatchers.IO) { server.takeRequest(3, TimeUnit.SECONDS) })
             withTimeout(1_500L) { running.cancelAndJoin() }

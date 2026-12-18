@@ -19,10 +19,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
 // Trace only the JSON exchanged with a model. Never serialize a Request, URL or headers.
@@ -51,12 +49,13 @@ internal fun Response.checkModelStatus(trace: TraceCall?) {
 }
 
 internal inline fun <T> OkHttpClient.decisionResponse(
+    egress: EgressGate,
     kind: String,
     request: Request,
     payload: JsonObject,
     parse: (String) -> T,
 ): T = tracedModelRequest(kind, payload) { trace ->
-    newCall(request).execute().use { response ->
+    egress.modelCall(this, request, EgressPurpose.Decision, payload).execute().use { response ->
         response.checkModelStatus(trace)
         val raw = response.body?.string().orEmpty()
         trace?.response(raw)
@@ -132,10 +131,11 @@ interface DecisionBackend {
 class DecisionGate(
     private val http: OkHttpClient,
     private val local: LocalHeuristicDecisionBackend = LocalHeuristicDecisionBackend(),
+    egress: EgressGate = EgressGate(),
 ) : DecisionBackend {
-    private val session = ConversationDecisions(http)
-    private val openAi = OpenAiDecisionsBackend(http, local)
-    private val jevClef = JevClefDecisionBackend(http, local)
+    private val session = ConversationDecisions(http, egress)
+    private val openAi = OpenAiDecisionsBackend(http, local, egress)
+    private val jevClef = JevClefDecisionBackend(http, local, egress)
 
     override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
         if (input.conversation != null) return session.evaluate(input, prefs)
@@ -288,6 +288,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
 class OpenAiDecisionsBackend(
     private val http: OkHttpClient,
     private val fallback: LocalHeuristicDecisionBackend,
+    private val egress: EgressGate = EgressGate(),
 ) : DecisionBackend {
     private val json = Json { ignoreUnknownKeys = true }
     private val shortClient = http.newBuilder()
@@ -371,12 +372,11 @@ class OpenAiDecisionsBackend(
             .url("$base/decisions")
             .header("Authorization", "Bearer ${prefs.openAiApiKey.trim()}")
             .header("Content-Type", "application/json")
-            .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
         try {
             ensureActive()
-            shortClient.decisionResponse("decision.hotkey", req, bodyJson) { raw ->
+            shortClient.decisionResponse(egress, "decision.hotkey", req, bodyJson) { raw ->
                 parseDecisionResponse(json.parseToJsonElement(raw), elapsedMs(started), "openai-decisions")
             }
         } catch (cancel: CancellationException) {
@@ -395,6 +395,7 @@ class OpenAiDecisionsBackend(
 class JevClefDecisionBackend(
     private val http: OkHttpClient,
     private val fallback: LocalHeuristicDecisionBackend,
+    private val egress: EgressGate = EgressGate(),
 ) : DecisionBackend {
     private val json = Json { ignoreUnknownKeys = true }
     private val shortClient = http.newBuilder()
@@ -414,13 +415,12 @@ class JevClefDecisionBackend(
         val builder = Request.Builder()
             .url(prefs.decisionEndpoint.trim())
             .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
         if (prefs.decisionApiKey.isNotBlank()) {
             builder.header("Authorization", "Bearer ${prefs.decisionApiKey.trim()}")
         }
         try {
             ensureActive()
-            shortClient.decisionResponse("decision.jev", builder.build(), payload) { raw ->
+            shortClient.decisionResponse(egress, "decision.jev", builder.build(), payload) { raw ->
                 parseDecisionResponse(json.parseToJsonElement(raw), elapsedMs(started), "jev-clef")
             }
         } catch (cancel: CancellationException) {
@@ -467,7 +467,7 @@ data class TargetSelectionResult(
  * Target selection for the planning experiment in `GOAL.md`. Luna can choose a control,
  * wait, finish or request a new plan. The caller must validate the target in Windows.
  */
-class LunaTargetSelector(http: OkHttpClient) {
+class LunaTargetSelector(http: OkHttpClient, private val egress: EgressGate = EgressGate()) {
     private val json = Json { ignoreUnknownKeys = true }
     private val client = http.newBuilder()
         .retryOnConnectionFailure(false)
@@ -547,12 +547,11 @@ class LunaTargetSelector(http: OkHttpClient) {
             .url("$base/decisions")
             .header("Authorization", "Bearer ${prefs.openAiApiKey.trim()}")
             .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
         try {
             ensureActive()
-            client.decisionResponse("decision.target", req, payload) { raw ->
+            client.decisionResponse(egress, "decision.target", req, payload) { raw ->
                 val root = json.parseToJsonElement(raw).jsonObject
                 val answers = root["answers"]?.jsonArray ?: error("Missing answers")
                 val answer = answers.firstOrNull {

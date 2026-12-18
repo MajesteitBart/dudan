@@ -309,6 +309,20 @@ class LiveMemoryTest {
         assertEquals("", memory.workingSummary())
     }
 
+    @Test fun outboundAnchorsAreScopedToTheCurrentWindowAndDocument() {
+        val memory = LiveMemory()
+        val frame = HelperFrame(activeWindow = "Earlier draft", foregroundHwnd = 27, imageWidth = 80, imageHeight = 80)
+        memory.recordAnchor(memory.task, frame, HelperRect(1, 2, 3, 4), "Review text")
+        memory.recordLocation("Background draft", hwnd = 28)
+        memory.recordLocation(frame.activeWindow, hwnd = frame.foregroundHwnd)
+        assertFalse("Background draft" in memory.plannerContext("", frame))
+        assertFalse("Earlier draft" in memory.plannerContext("", frame.copy(activeWindow = "Another draft")))
+        assertTrue("Review text" in memory.plannerContext("", frame))
+        assertFalse("Review text" in memory.plannerContext("", frame.copy(foregroundHwnd = 28)))
+        assertFalse("Review text" in memory.plannerContext("", frame.copy(activeWindow = "Another draft")))
+        assertFalse("Review text" in memory.context(includeLocations = false))
+    }
+
     @Test fun steeringAndConfirmedControlsSurviveRollOffWithoutCarryingScreenAnchorsAcrossConsent() {
         val memory = LiveMemory()
         val view = HelperFrame(activeWindow = "Orchard", monitorIndex = 2, jpegB64 = "private-pixels")
@@ -442,7 +456,7 @@ class LiveMemoryTest {
         val handshake = async { planner.prewarm(prefs) }
         try {
             withTimeout(3_000) { warming.await() }
-            val request = PlannerRequest("look", HelperFrame(jpegB64 = "AA=="), emptyList(), emptyList(), 1)
+            val request = PlannerRequest("look", HelperFrame(jpegB64 = "AA==").asMaskedFixture(), emptyList(), emptyList(), 1)
             val events = withTimeout(1_500) { planner.streamPlan(request, prefs).toList() }
             assertFalse(handshake.isCompleted)
             assertEquals("sse", events.filterIsInstance<PlannerEvent.Complete>().single().transport)
@@ -518,7 +532,7 @@ class LiveMemoryTest {
             assertTrue(planner.isWebSocketWarm)
             assertEquals(1, upgrades.get())
 
-            val frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 1920, screenHeight = 1080, jpegB64 = "AA==")
+            val frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 1920, screenHeight = 1080, jpegB64 = "AA==").asMaskedFixture()
             val req1 = PlannerRequest(
                 goal = "open marktplaats",
                 frame = frame,

@@ -70,7 +70,8 @@ internal class LiveMemory {
     private val decisions = ArrayDeque<String>()
     private val openTasks = ArrayDeque<String>()
     private val references = ArrayDeque<String>()
-    private val screenAnchors = ArrayDeque<String>()
+    private data class ScreenAnchor(val hwnd: Long, val title: String, val detail: String)
+    private val screenAnchors = ArrayDeque<ScreenAnchor>()
     private val activeThreads = LinkedHashMap<String, String>()
     private var boundRecall: ScreenRecall? = null
 
@@ -194,7 +195,11 @@ internal class LiveMemory {
         val window = frame.activeWindow.ifBlank { frame.activeProcess }.take(40)
         val name = element.trim().take(44)
         val region = "M${frame.monitorIndex} ${box.x},${box.y} ${box.width}x${box.height} of ${frame.imageWidth}x${frame.imageHeight}"
-        addBoundedUnique(screenAnchors, listOf(window, name, region).filter { it.isNotBlank() }.joinToString(" / "))
+        val detail = listOf(window, name, region).filter { it.isNotBlank() }.joinToString(" / ").take(160)
+        val anchor = ScreenAnchor(frame.foregroundHwnd, frame.activeWindow, detail)
+        screenAnchors.remove(anchor)
+        screenAnchors.addLast(anchor)
+        while (screenAnchors.size > MAX_SUMMARY_ITEMS) screenAnchors.removeFirst()
     }
 
     @Synchronized fun rememberQuestion(question: String) {
@@ -218,7 +223,7 @@ internal class LiveMemory {
     }
 
     /** Keep room for each kind of reference even after a long run of corrections. */
-    @Synchronized fun workingSummary(): String = buildList {
+    @Synchronized fun workingSummary(includeLocations: Boolean = true, frame: HelperFrame? = null): String = buildList {
         fun section(name: String, items: List<String>, budget: Int) {
             if (items.isEmpty()) return
             val newest = buildString {
@@ -234,9 +239,19 @@ internal class LiveMemory {
         section("Open tasks", openTasks, 160)
         if (task.openQuestion.isNotEmpty()) section("Awaiting answer", listOf(task.openQuestion), 160)
         section("Refs", references, 120)
-        section("Earlier views", screenAnchors, 200)
+        val relevant = screenAnchors.filter {
+            frame == null || (it.hwnd != 0L && it.hwnd == frame.foregroundHwnd && it.title == frame.activeWindow)
+        }
+        section("Earlier views", relevant.map { it.detail }, 200)
         section("Clark threads", activeThreads.entries.map { "${it.key}:${it.value}" }, 220)
-        section("Places", locations.takeLast(4).map { it.windowTitle.take(40) }, 120)
+        if (includeLocations) {
+            section("Places", locations.takeLast(4).map { it.windowTitle.take(40) }, 120)
+        } else {
+            // Only the top of the navigation stack can describe the current view.
+            locations.lastOrNull()?.takeIf {
+                frame == null || (it.hwnd != 0L && it.hwnd == frame.foregroundHwnd && it.windowTitle == frame.activeWindow)
+            }?.let { section("Current window", listOf(it.windowTitle.take(40)), 40) }
+        }
     }.joinToString(" | ")
 
     /**
@@ -290,7 +305,7 @@ internal class LiveMemory {
         revision++
     }
 
-    @Synchronized fun context() = buildJsonObject {
+    @Synchronized fun context(includeLocations: Boolean = true) = buildJsonObject {
         put("revision", revision)
         put("goal", goal)
         put("correction", corrections.joinToString("\n"))
@@ -303,8 +318,8 @@ internal class LiveMemory {
             put("open_tasks", buildJsonArray { openTasks.forEach { add(JsonPrimitive(it)) } })
         }
         if (task.openQuestion.isNotEmpty()) put("awaiting_answer", task.openQuestion)
-        if (screenAnchors.isNotEmpty()) put("earlier_views", buildJsonArray {
-            screenAnchors.takeLast(2).forEach { add(JsonPrimitive(it)) }
+        if (includeLocations && screenAnchors.isNotEmpty()) put("earlier_views", buildJsonArray {
+            screenAnchors.takeLast(2).forEach { add(JsonPrimitive(it.detail)) }
         })
         if (references.isNotEmpty()) {
             put("references", buildJsonArray { references.forEach { add(JsonPrimitive(it)) } })
@@ -315,7 +330,7 @@ internal class LiveMemory {
                 buildJsonObject { activeThreads.forEach { (id, title) -> put(id, title) } },
             )
         }
-        if (locations.isNotEmpty()) {
+        if (includeLocations && locations.isNotEmpty()) {
             put(
                 "recent_locations",
                 buildJsonArray { locations.takeLast(5).forEach { add(JsonPrimitive(it.windowTitle)) } },
@@ -323,9 +338,9 @@ internal class LiveMemory {
         }
     }.toString()
 
-    @Synchronized fun plannerContext(summary: String): String {
+    @Synchronized fun plannerContext(summary: String, frame: HelperFrame? = null): String {
         val base = "Prior steps (context only): ${operator.take(140)} | ${summary.takeLast(120)}"
-        val working = workingSummary()
+        val working = workingSummary(includeLocations = false, frame = frame)
         val stopped = if (paused.isEmpty()) "" else
             " | Stopped by the user before finishing (not the current goal, resume only if asked): ${paused.take(300)}"
         return (if (working.isBlank()) base else "$base | $working") + stopped

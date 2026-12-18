@@ -33,10 +33,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -102,6 +100,7 @@ class StreamingPlanner(
     http: OkHttpClient,
     private val tokenResolver: suspend (LivePrefs) -> String = ::resolveDefaultBearerToken,
     private val preferWebSocket: Boolean = true,
+    private val egress: EgressGate = EgressGate(),
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val streamClient = http.newBuilder()
@@ -118,7 +117,7 @@ class StreamingPlanner(
 
     val isWebSocketWarm: Boolean get() = activeSocket?.isOpen == true
 
-    internal fun readOnlyPlanner() = StreamingPlanner(streamClient, tokenResolver, preferWebSocket = false)
+    internal fun readOnlyPlanner() = StreamingPlanner(streamClient, tokenResolver, preferWebSocket = false, egress = egress)
 
     /**
      * Pre-warms the persistent Responses WebSocket (`wss://api.openai.com/v1/responses`) with
@@ -251,15 +250,16 @@ class StreamingPlanner(
         val turnChannel = sock.beginTurn()
         var currentResponseId: String? = null
         var turnCompleted = false
-        val trace = LiveTrace.current()?.request("planner.ws", payload)
+        var trace: TraceCall? = null
         var outcome = "cancelled"
         try {
-            if (!sock.send(payload.toString())) {
+            if (!sock.plan(payload, request.readOnly)) {
                 sock.close()
                 activeSocket = null
                 activeWsKey = null
                 throw WebSocketFallbackException("send", "WebSocket send failed")
             }
+            trace = LiveTrace.current()?.request("planner.ws", payload)
 
             var sawFirstToken = false
             var commandCount = 0
@@ -392,8 +392,8 @@ class StreamingPlanner(
             .url(wsUrl)
             .header("Authorization", "Bearer $bearer")
             .build()
-        val holder = PersistentResponsesSocket(json)
-        val ws = streamClient.newWebSocket(req, object : WebSocketListener() {
+        val holder = PersistentResponsesSocket(json, egress)
+        val ws = egress.socket(streamClient, req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 holder.attach(webSocket)
                 opened.complete(holder)
@@ -420,7 +420,7 @@ class StreamingPlanner(
                     )
                 }
             }
-        })
+        }, planner = true)
         holder.setPendingSocket(ws)
         try {
             return withTimeoutOrNull(2_000L) { opened.await() }
@@ -457,7 +457,6 @@ class StreamingPlanner(
             .header("Authorization", "Bearer $bearer")
             .header("Accept", "text/event-stream")
             .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
         var sawFirstToken = false
@@ -468,7 +467,7 @@ class StreamingPlanner(
         var cachedTok: Long? = null
         val lineBuf = StringBuilder()
 
-        val call = streamClient.newCall(httpReq)
+        val call = egress.modelCall(streamClient, httpReq, EgressPurpose.Planner, payload, request.readOnly)
         // A blocked SSE read won't reach finally until data arrives. A child job is
         // cancelled immediately on a redirect and closes the socket from the caller.
         val readerJob = Job(currentCoroutineContext()[Job])
@@ -770,6 +769,10 @@ class StreamingPlanner(
         val currentMonDesc = currentMon?.let { MonitorNavigator.describeForPlanner(it, allMonitors) }
             ?: "Monitor ${req.frame.monitorIndex} (${req.frame.screenWidth}x${req.frame.screenHeight} at (${req.frame.originX},${req.frame.originY}))"
         appendLine("Current screenshot monitor: $currentMonDesc")
+        if (req.frame.maskedRegions >= 0) {
+            appendLine("Task crop at (${req.frame.originX},${req.frame.originY}) in desktop pixels, ${req.frame.screenWidth}x${req.frame.screenHeight}. " +
+                "Black masks hide other windows. Never act inside a mask. Use focus with the requested window name to find it locally.")
+        }
         appendLine(
             "Screenshot size: ${req.frame.imageWidth}x${req.frame.imageHeight} " +
                 "(emit x in 0..${req.frame.imageWidth - 1}, y in 0..${req.frame.imageHeight - 1}; " +
@@ -821,7 +824,7 @@ class StreamingPlanner(
                     w.monitorIndex == req.frame.monitorIndex -> "Monitor ${w.monitorIndex}, ON THIS SCREEN"
                     else -> "Monitor ${w.monitorIndex}, OTHER MONITOR"
                 }
-                appendLine("$tag ${w.title.take(70)} [${w.process}] ($loc, rect ${w.x},${w.y} ${w.width}x${w.height})")
+                appendLine("$tag ${w.plannerLabel(req.frame)} ($loc, rect ${w.x},${w.y} ${w.width}x${w.height})")
             }
         }
         if (req.uiElements.isNotEmpty()) {
@@ -904,7 +907,7 @@ class StreamingPlanner(
             configure(delegate.createSocket(address, port, localAddress, localPort))
     }
 
-    private class PersistentResponsesSocket(private val json: Json) {
+    private class PersistentResponsesSocket(private val json: Json, private val egress: EgressGate) {
         private val stateLock = Any()
         @Volatile private var ws: WebSocket? = null
         @Volatile var isOpen: Boolean = false
@@ -963,8 +966,7 @@ class StreamingPlanner(
                 cancelDrained = CompletableDeferred()
                 ws
             }
-            val cancelMsg = """{"type":"response.cancel"}"""
-            runCatching { socket?.send(cancelMsg) }
+            runCatching { socket?.let(egress::cancelPlan) }
         }
 
         suspend fun awaitCancelDrain(maxDrainMs: Long = 250L): Boolean {
@@ -1012,7 +1014,7 @@ class StreamingPlanner(
             ch?.trySend(text)
         }
 
-        fun send(text: String): Boolean = ws?.send(text) == true
+        fun plan(payload: JsonObject, readOnly: Boolean): Boolean = ws?.let { egress.plan(it, payload, readOnly) } == true
 
         fun markClosed() {
             synchronized(stateLock) {

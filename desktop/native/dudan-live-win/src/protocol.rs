@@ -122,6 +122,8 @@ pub enum Command {
         #[serde(default)]
         crop: Option<RectDto>,
         #[serde(default)]
+        whole_screen: bool,
+        #[serde(default)]
         lease_steps: Option<u32>,
         #[serde(default)]
         allow_hwnd_change: Option<bool>,
@@ -340,6 +342,8 @@ pub struct FramePayload {
     pub capture_ms: u64,
     pub backend: String,
     pub jpeg_b64: String,
+    pub masked_regions: usize,
+    pub whole_screen: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<WindowInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]

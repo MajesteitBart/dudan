@@ -49,7 +49,7 @@ class RegionInspectionTest {
                 return overview.copy(
                     frameId = 10L + crops, jpegB64 = "Ag==", originX = crop.x, originY = crop.y,
                     screenWidth = crop.width, screenHeight = crop.height, imageWidth = crop.width, imageHeight = crop.height,
-                )
+                ).asMaskedFixture()
             }
         }
         val script = Script()
@@ -99,7 +99,7 @@ class RegionInspectionTest {
                 return overview.copy(
                     frameId = 11, jpegB64 = "Ag==", originX = crop.x, originY = crop.y,
                     screenWidth = crop.width, screenHeight = crop.height, imageWidth = crop.width, imageHeight = crop.height,
-                )
+                ).asMaskedFixture()
             }
         }
         val script = Script()

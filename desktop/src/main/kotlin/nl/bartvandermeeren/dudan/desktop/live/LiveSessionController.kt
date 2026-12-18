@@ -66,6 +66,10 @@ class LiveSessionController(
     internal val debugTrace = diagnosticsDir?.let { LiveTrace(scope, it) }
     internal val debugEnabled = MutableStateFlow(false)
 
+    init {
+        (helper as? NativeHelperClient)?.frameTrace = debugTrace
+    }
+
     internal fun setDebugEnabled(enabled: Boolean) {
         if (debugEnabled.value == enabled) return
         debugEnabled.value = enabled
@@ -196,7 +200,7 @@ class LiveSessionController(
     private val controls = LiveControlsLookup(helper)
 
     private val lunaTargetSelector: LunaTargetSelector by lazy {
-        targetSelector ?: LunaTargetSelector(OkHttpClient())
+        targetSelector ?: LunaTargetSelector(OkHttpClient(), budget.egress)
     }
 
     internal data class Overlay(
@@ -277,7 +281,7 @@ class LiveSessionController(
         helper = helper,
         memory = memory,
         factory = speechFactory ?: { apiKey, event ->
-            OpenAiRealtimeSpeech(apiKey = apiKey, onEvent = event, config = speechConfig())
+            OpenAiRealtimeSpeech(apiKey = apiKey, onEvent = event, config = speechConfig(), egress = budget.egress)
         },
         trace = ::trace,
         debugTrace = debugTrace,
@@ -593,9 +597,9 @@ class LiveSessionController(
             windows = emptyList(),
             history = if (currentViewOnly) emptyList() else memory.recent(),
             iteration = 0,
-            sessionSummary = if (currentViewOnly) "" else memory.context(),
+            sessionSummary = if (currentViewOnly) "" else memory.context(includeLocations = false),
             readOnly = true,
-            visualSummary = if (!currentViewOnly && conversation.state.value.sharing) conversation.visuals.describeWhatChanged(15) else "",
+            visualSummary = if (!currentViewOnly && conversation.state.value.sharing) conversation.visuals.taskSummary() else "",
             activeRules = conversation.ruleEngine.activeContextRules().map { it.action },
         )
         var answer = ""
@@ -1072,6 +1076,7 @@ class LiveSessionController(
         ) controls.invalidateScreen()
         when (event) {
             is HelperEvent.FrameChanged -> {
+                FramePrivacy.trace(event.frame, debugTrace?.span())
                 event.frame.monitors?.takeIf { it.isNotEmpty() }?.let { knownMonitors = it }
                 if (approvals.pending.value != null) {
                     approvals.invalidateIfTargetChanged(event.frame)
@@ -2864,7 +2869,7 @@ class LiveSessionController(
             null
         }
         safeOverlay("done", handoffCaption())
-        onAskAgent(effectiveGoal, screen)
+        budget.egress.handoff(null, effectiveGoal, screen) { onAskAgent(effectiveGoal, screen) }
         recordTelemetry(
             SixClockSample(
                 utterance = utterance,
@@ -3029,8 +3034,9 @@ class LiveSessionController(
                     finishTier3Overlay(run)
                     return
                 }
-                if (conversation.active) conversation.notice(ConversationState.Notice.Routing)
-                val msg = if (conversation.active) liveText("Action interrupted.", "Actie onderbroken.") else e.message?.take(100) ?: "Couldn't complete that action. Try again."
+                val panel = e is SystemPanelHidden
+                if (conversation.active) conversation.notice(if (panel) ConversationState.Notice.SystemPanel else ConversationState.Notice.Routing)
+                val msg = if (conversation.active && !panel) liveText("Action interrupted.", "Actie onderbroken.") else e.message?.take(100) ?: "Couldn't complete that action. Try again."
                 val detail = e.message?.take(120)?.let { " (${e.javaClass.simpleName}: $it)" }.orEmpty()
                 _state.update { it.copy(phase = LivePhase.Error, statusText = msg) }
                 appendLog("Error: $msg$detail")
@@ -3160,7 +3166,7 @@ class LiveSessionController(
             history = run.history.takeLast(8),
             iteration = iteration,
             sessionSummary = if (conversation.active) {
-                "Hands-free conversation. " + memory.plannerContext(budget.boundedContextSummary()) +
+                "Hands-free conversation. " + memory.plannerContext(budget.boundedContextSummary(), frame) +
                     "\nRecent conversation for reference only: " + memory.recentForGoal().takeLast(5).joinToString("\n") +
                     if (allowReflex) REFLEX_GUIDANCE else ""
             } else budget.boundedContextSummary(),
@@ -3169,7 +3175,7 @@ class LiveSessionController(
             checkedMonitors = run.checkedMonitors.toSet(),
             correctionNote = run.correctionNote,
             uiElements = run.currentUiElements.map { it.toSummary() },
-            visualSummary = if (conversation.active) conversation.visuals.describeWhatChanged(15) else "",
+            visualSummary = if (conversation.active) conversation.visuals.taskSummary(frame) else "",
             sourceJpeg = detail?.frame?.jpegB64 ?: run.task.sourceFor(frame),
             inspectedRegion = detail?.box,
             taskNotes = run.task.notes,
@@ -3387,7 +3393,7 @@ class LiveSessionController(
                 } else {
                     null
                 }
-                onAskAgent(cmd.prompt, screen)
+                budget.egress.handoff(null, cmd.prompt, screen) { onAskAgent(cmd.prompt, screen) }
                 run.finalCaption = handoffCaption()
             }
             LiveCommand.Stop -> {

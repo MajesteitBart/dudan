@@ -1,4 +1,5 @@
 //! Lightweight lock-screen and password-manager protection.
+pub mod frame;
 use std::mem::size_of;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};

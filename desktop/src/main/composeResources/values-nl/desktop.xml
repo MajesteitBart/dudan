@@ -141,7 +141,14 @@
     <string name="desktop_live_tray_always_on">Altijd luisteren</string>
     <string name="desktop_live_tray_paused">Gepauzeerd</string>
     <string name="desktop_live_budget_title">Sessieverbruik en geschatte kosten</string>
-    <string name="desktop_live_budget_detail">Planneraanvragen (%1$d) · Verstuurde schermafbeeldingen (%2$d)\nLive heeft geen uitgavenlimiet. Stop Live om de sessie te beëindigen.</string>
+    <string name="desktop_live_egress">Uitgaande gegevens in deze sessie</string>
+    <string name="desktop_live_egress_empty">Geen uitgaande gegevens geregistreerd.</string>
+    <string name="desktop_live_egress_note">Ook herhaalde en mogelijk mislukte verzoeken tellen mee.</string>
+    <string name="desktop_live_egress_text">Tekst</string>
+    <string name="desktop_live_egress_image">Afbeeldingen</string>
+    <string name="desktop_live_egress_audio">Audio</string>
+    <string name="desktop_live_egress_totals">%1$s (%2$s) · %3$s bytes</string>
+    <string name="desktop_live_budget_detail">Afgeronde planneraanvragen (%1$d) · Schermafbeeldingen voor de planner (%2$d)\nLive heeft geen uitgavenlimiet. Stop Live om de sessie te beëindigen.</string>
     <string name="desktop_live_reset_context">Reset context</string>
     <string name="desktop_live_state_waiting">Luistert</string>
     <string name="desktop_live_state_paused">Microfoon gepauzeerd</string>
