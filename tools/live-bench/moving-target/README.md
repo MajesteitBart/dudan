@@ -23,5 +23,5 @@ For **offline** checks without a desktop, run the following commands. The native
 
 ```powershell
 node --test tools/live-bench/moving-target/score.test.mjs
-cargo test --release --locked --manifest-path desktop/native/dudan-live-win/Cargo.toml -j 3 reflex:: -- --nocapture
+cargo test --release --locked --manifest-path desktop/native/dudan-live-win/Cargo.toml -j 3 reflex:: -- --skip real_hooks_recognise_own_mouse_and_key_input --nocapture
 ```

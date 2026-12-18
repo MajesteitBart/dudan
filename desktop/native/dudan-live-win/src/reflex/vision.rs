@@ -52,12 +52,21 @@ impl Frame<'_> {
         if !contains(self.bounds, rect) || proof.len() != 100 {
             return false;
         }
-        let errors = self
-            .sample(rect, 10)
-            .zip(proof)
-            .map(|(a, b)| distance(a, *b) as usize);
-        let (large, total) = errors.fold((0, 0), |(n, sum), v| (n + usize::from(v > 85), sum + v));
-        large <= 12 && total <= 3200
+        // JPEG chroma bleed around edges can change one channel substantially.
+        // Measure the average per pixel but reject a systematic shift in ANY channel.
+        let mut drift = [0i32; 3];
+        let (mut large, mut total) = (0, 0);
+        for (now, approved) in self.sample(rect, 10).zip(proof) {
+            let mut error = 0;
+            for i in 0..3 {
+                let delta = now[i] as i32 - approved[i] as i32;
+                drift[i] += delta;
+                error += delta.abs();
+            }
+            total += error / 3;
+            large += i32::from(error / 3 > 85);
+        }
+        large <= 12 && total <= 3200 && drift.iter().all(|d| d.abs() <= 2200)
     }
 
     // Pick an interior color with support across the crop. A full-size background

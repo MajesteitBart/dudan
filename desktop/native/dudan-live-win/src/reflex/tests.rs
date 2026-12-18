@@ -129,6 +129,26 @@ fn tracking_never_repeats_a_held_target_or_chases_a_jump_during_validation() {
 }
 
 #[test]
+fn jpeg_edge_noise_is_distinct_from_a_new_color_or_marker() {
+    let (rule, _) = fixture();
+    let mut scene = Scene::new();
+    scene.target(rule.crop);
+    let frame = scene.frame();
+    let mut proof: Vec<_> = frame.sample(rule.crop, 10).collect();
+    for (i, p) in proof.iter_mut().enumerate() {
+        if *p == INK {
+            p[1] = if i % 2 == 0 { INK[1] + 88 } else { INK[1] - 88 };
+        }
+    }
+    assert!(frame.agrees(rule.crop, &proof));
+    let mut changed = Scene::new();
+    changed.paint(rule.crop, [INK[0] + 60, INK[1], INK[2]], true, true);
+    assert!(!changed.frame().agrees(rule.crop, &proof));
+    changed.paint(rule.crop, INK, true, false);
+    assert!(!changed.frame().agrees(rule.crop, &proof));
+}
+
+#[test]
 fn approval_proof_and_limits_fail_closed() {
     let (mut rule, _) = fixture();
     let mut scene = Scene::new();
