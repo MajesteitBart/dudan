@@ -201,6 +201,8 @@ pub enum Command {
     },
     TypeText {
         text: String,
+        #[serde(default)]
+        browser_address: bool,
     },
     Press {
         chord: String,

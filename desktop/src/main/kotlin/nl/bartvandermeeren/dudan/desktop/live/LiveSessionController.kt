@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import java.io.File
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -50,15 +51,62 @@ class LiveSessionController(
     private val onAskAgent: (prompt: String, screen: PreparedImage?) -> Unit = { _, _ -> },
     private val confirmCountdownMs: Long = 3_000L,
     private val handoff: LiveHandoff? = null,
-    speechFactory: (String, (SpeechEvent) -> Unit) -> RealtimeSpeech = { apiKey, onEvent ->
-        OpenAiRealtimeSpeech(
-            apiKey = apiKey,
-            onEvent = onEvent,
-            config = RealtimeSpeechConfig(microphoneDevice = prefsProvider().microphoneDevice),
-        )
-    },
+    speechFactory: ((String, (SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
     targetSelector: LunaTargetSelector? = null,
+    diagnosticsDir: File? = null,
+    researchClient: OkHttpClient? = null,
+    private val cueModelDir: File? = System.getProperty("jpackage.app-path")?.let { File(File(it).parentFile, "app/live-asr") },
 ) {
+    private val diagnostics = diagnosticsDir?.let { LiveDiagnostics(scope, it) }
+    private fun trace(stage: String) { diagnostics?.event(stage) }
+
+    private val transport = ResearchTransport(prefsProvider, budget, researchClient ?: OkHttpClient(), ::trace)
+    private val research = LiveResearch(
+        scope, SourceResearch(transport, transport::complete),
+        enabled = {
+            val prefs = prefsProvider()
+            prefs.enabled && prefs.openAiApiKey.isNotBlank() && prefs.decisionProvider == DecisionProvider.OpenAiDecisions &&
+                StreamingPlanner.isOfficialOpenAiOrigin(prefs.plannerBaseUrl)
+        },
+        trace = ::trace,
+        visit = ::visitResearchSource,
+    )
+    internal val researchPanel: StateFlow<ResearchPanel?> = research.panel
+    fun dismissResearch() = research.dismiss()
+    internal suspend fun researchImage(url: String): ByteArray? = transport.image(url)
+
+    private var cues: LocalSpeechCues? = null
+    val hasLocalSpeechModel get() = cueModelDir?.resolve("tokens.txt")?.isFile == true
+
+    private fun openCues() {
+        if (!prefsProvider().localSpeechCues) return
+        val dir = cueModelDir?.takeIf { it.isDirectory } ?: return
+        if (cues != null) return
+        lateinit var listener: LocalSpeechCues
+        listener = LocalSpeechCues(
+            dir,
+            onCue = { cue ->
+                scope.launch {
+                    if (listener === cues && conversation.interrupt(cue)) trace("cues.accepted")
+                }
+            },
+            onStatus = { trace("cues.$it") },
+        )
+        cues = listener
+        listener.start()
+    }
+
+    internal fun speechConfig(): RealtimeSpeechConfig {
+        openCues()
+        val local = cues
+        return RealtimeSpeechConfig(
+            microphoneDevice = prefsProvider().microphoneDevice,
+            onStage = { trace("speech." + it.name) },
+            onPcmFrame = local?.let { it::feed },
+        )
+    }
+
+
     private val mic: MicRecorder = mic ?: MicRecorder { openAlwaysOnPcmSource(prefsProvider().microphoneDevice) }
     private val alwaysOn: AlwaysOnListener = alwaysOn ?: AlwaysOnListener(
         pcmSourceFactory = { openAlwaysOnPcmSource(prefsProvider().microphoneDevice) },
@@ -112,6 +160,7 @@ class LiveSessionController(
     private var hotkeyOverlayJob: Job? = null
     private var eventCollectorJob: Job? = null
     private var idleWatchdogJob: Job? = null
+    private var plannerWarmup: Job? = null
 
     private val memory = LiveMemory()
     private val approvals = LiveApprovals()
@@ -146,7 +195,13 @@ class LiveSessionController(
         scope = scope,
         helper = helper,
         memory = memory,
-        factory = speechFactory,
+        factory = speechFactory ?: { apiKey, event ->
+            OpenAiRealtimeSpeech(apiKey = apiKey, onEvent = event, config = speechConfig())
+        },
+        trace = ::trace,
+        research = research,
+        resetCues = { cues?.reset() },
+        stopCues = { cues?.close(); cues = null },
         gate = decisionGate,
         approvals = approvals,
         acting = { activeJob?.isActive == true },
@@ -164,7 +219,6 @@ class LiveSessionController(
         },
         controls = controls,
         onOverlaySync = ::syncUnifiedOverlayFromConversation,
-        onPrewarm = { scope.launch { planner.prewarm(sessionPrefs()) } },
         onRuleEvent = ::onApprovalRuleEvent,
     )
 
@@ -173,6 +227,8 @@ class LiveSessionController(
         // Never close StreamingPlanner's persistent warm WebSocket during mid-stream redirects!
         if (!conversation.active) {
             overlay.value = null
+            plannerWarmup?.cancel()
+            plannerWarmup = null
             planner.close()
         }
         if (!conversation.state.value.sharing) {
@@ -201,7 +257,8 @@ class LiveSessionController(
 
     fun startConversation(allowApiPlanning: Boolean = false, shareImmediately: Boolean = true) {
         val prefs = prefsProvider()
-        if (!prefs.enabled || conversation.active || !helper.isRunning) return
+        if (!prefs.enabled || conversation.active) return
+        if (!helper.isRunning) return helperUnavailable()
         if (!prefs.chatGpt.hasDirectTokenSharing && !allowApiPlanning) {
             conversation.notice(ConversationState.Notice.Funding)
             return
@@ -228,7 +285,8 @@ class LiveSessionController(
             )
         }
         // Pre-warm Terra/Astra persistent WebSocket in parallel with realtime STT connection.
-        scope.launch { planner.prewarm(effectivePrefs) }
+        plannerWarmup?.cancel()
+        plannerWarmup = scope.launch { planner.prewarm(effectivePrefs.forLiveStep(stalled = false)) }
         lastConversationPrefs = effectivePrefs
         lastConversationAllowApi = allowApiPlanning
         conversation.start(effectivePrefs, shareImmediately = shareImmediately)
@@ -272,7 +330,8 @@ class LiveSessionController(
             startConversation(allowApiPlanning = allowApiPlanning, shareImmediately = shareImmediately)
         } else {
             scope.launch {
-                val started = helper.start()
+                val started = runCatching { helper.start() }.getOrDefault(false)
+                if (!started && isActive && !conversation.active) return@launch helperUnavailable()
                 if (started && !conversation.active && prefsProvider().enabled) {
                     if (demoMode.value) runCatching { helper.overlayCapture(true) }
                     if (eventCollectorJob?.isActive != true) {
@@ -284,6 +343,13 @@ class LiveSessionController(
                 }
             }
         }
+    }
+
+    private fun helperUnavailable() {
+        trace("helper.start-failed")
+        _state.update { it.copy(phase = LivePhase.Error, helperRunning = false, statusText =
+            liveText("Live couldn’t start. Try again.", "Live kon niet starten. Probeer het opnieuw.")) }
+        conversation.notice(ConversationState.Notice.Helper)
     }
 
     fun removeRule(id: String) = conversation.removeRule(id)
@@ -356,6 +422,49 @@ class LiveSessionController(
         }
     }
 
+    /** The source page and the result cards load concurrently. A visit never retries input. */
+    private suspend fun visitResearchSource(url: String, reuse: HelperCursorInfo?): HelperCursorInfo? {
+        if (!helper.isRunning || activeJob?.isActive == true ||
+            (conversation.active && (!conversation.state.value.sharing || conversation.state.value.paused))
+        ) return null
+        val exec = nextExecutionGen()
+        val gen = actionGeneration.incrementAndGet()
+        try {
+            val window = helper.cursorInfo()
+            checkExecutionCurrent(exec)
+            currentCoroutineContext().ensureActive()
+            if (window.foregroundHwnd == 0L) return null
+            if (reuse != null && (window.foregroundHwnd != reuse.foregroundHwnd ||
+                    window.activeWindow != reuse.activeWindow || window.activeProcess != reuse.activeProcess)
+            ) {
+                trace("research.browser-changed")
+                return null
+            }
+            val open = try {
+                helper.setActing(true, gen)
+                runWithTurnLease(gen, maxSteps = 4) {
+                    checkExecutionCurrent(exec)
+                    currentCoroutineContext().ensureActive()
+                    helper.visitPublicSource(url, window, gen, reuseTab = reuse != null)
+                }
+            } finally {
+                if (isExecutionCurrent(exec)) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching { helper.setActing(false, gen) }
+                }
+            }
+            trace(if (open) "research.browser-input" else "research.browser-unavailable")
+            if (!open) return null
+            val loaded = helper.awaitSourceWindow(url, window)
+            trace(if (loaded == null) "research.browser-unconfirmed" else "research.browser-visible")
+            return loaded
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            trace("research.browser-failed")
+            return null
+        }
+    }
+
     private suspend fun focusEarly(target: HelperWindow, query: String) = earlyAction {
         val exec = nextExecutionGen()
         val gen = actionGeneration.incrementAndGet()
@@ -392,6 +501,7 @@ class LiveSessionController(
             if (exec == executionGeneration.get()) {
                 activeTaskTitle = ""
                 overlay.value = null
+                if (_state.value.phase == LivePhase.Acting) returnToRestingOverlay(exec)
             }
         }
     }
@@ -410,7 +520,7 @@ class LiveSessionController(
             activeRules = conversation.ruleEngine.activeContextRules().map { it.action },
         )
         var answer = ""
-        planner.readOnlyPlanner().streamPlan(request, effectivePrefs).collect { event ->
+        planner.readOnlyPlanner().streamPlan(request, effectivePrefs.forLiveStep(stalled = false)).collect { event ->
             when (event) {
                 is PlannerEvent.Command -> when (val cmd = event.command) {
                     is LiveCommand.Done -> answer = cmd.summary
@@ -577,6 +687,7 @@ class LiveSessionController(
     }
 
     fun stopService() {
+        research.dismiss()
         stopConversation()
         clearStandaloneReply()
         serviceGeneration.incrementAndGet()
@@ -634,7 +745,9 @@ class LiveSessionController(
     /** Stops any running command sequence immediately and yields control back to the user. */
     fun cancelActive(reason: String = "manual") {
         clearStandaloneReply()
-        if (reason != "changed_plan" && conversation.active) conversation.invalidatePending()
+        if (reason != "changed_plan") {
+            if (conversation.active) conversation.invalidatePending() else research.dismiss()
+        }
         approvals.invalidate()
         val cancelExecGen = executionGeneration.incrementAndGet()
         sttGeneration.incrementAndGet()
@@ -845,6 +958,9 @@ class LiveSessionController(
     }
 
     private fun onHelperEvent(event: HelperEvent) {
+        if (event is HelperEvent.FrameChanged || event is HelperEvent.UserTakeover ||
+            event is HelperEvent.Disconnected
+        ) controls.invalidateScreen()
         when (event) {
             is HelperEvent.FrameChanged -> {
                 event.frame.monitors?.takeIf { it.isNotEmpty() }?.let { knownMonitors = it }
@@ -861,7 +977,7 @@ class LiveSessionController(
             is HelperEvent.SendNow -> sendNow(event.request)
             is HelperEvent.KillEscTwice -> {
                 if (conversation.active) {
-                    if (activeJob?.isActive == true) {
+                    if (activeJob?.isActive == true || research.working) {
                         cancelActive("esc_twice")
                     } else {
                         stopConversation()
@@ -882,7 +998,7 @@ class LiveSessionController(
             }
             is HelperEvent.OverlayStopClick -> {
                 if (conversation.active) {
-                    if (activeJob?.isActive == true) {
+                    if (activeJob?.isActive == true || research.working) {
                         cancelActive("stop_button")
                     } else {
                         stopConversation()
@@ -1445,6 +1561,10 @@ class LiveSessionController(
         checkExecutionCurrent(execGen)
 
         clearStandaloneReply()
+        if (!handsFree) {
+            if (research.accept(utterance)) return
+            research.leaveForDesktop()
+        }
         var taskTitle = if (precomputedDecision?.intent == ConversationIntent.SendMessage) {
             liveText("Send message", "Bericht versturen")
         } else TaskDistiller.distill(utterance)
@@ -1487,7 +1607,7 @@ class LiveSessionController(
 
         // ==================== TIER 1: ~1 ms Local Actions, Back-Navigation, URL/App Launch & Tiling ====================
         val riskIsSafe = (precomputedDecision?.risk ?: ActionRisk.Safe) != ActionRisk.Irreversible &&
-            !CommandDslParser.isRiskyLabel(effectiveGoal)
+            !isConsequentialUtterance(effectiveGoal)
         // A slow launch can leave the old window in front. Inspect a fresh view before
         // interpreting a continuation like "type hello" or "click Downloads".
         val waitingForWindow = precomputedDecision?.pendingLaunch != null
@@ -1602,7 +1722,7 @@ class LiveSessionController(
         // ==================== TIER 2.5: Fast UIA + Luna Target Selector (~180-250 ms) ====================
         val targetName = if (waitingForWindow) null else directControlName(effectiveGoal)
         val prefetchedUia = if (targetName != null && decision.risk != ActionRisk.Irreversible &&
-            !CommandDslParser.isRiskyLabel(effectiveGoal) &&
+            !isConsequentialUtterance(effectiveGoal) &&
             (targetMonitor == null || targetMonitor == cursor.activeWindowMonitor)
         ) {
             controls.take(cursor.foregroundHwnd)
@@ -2670,7 +2790,13 @@ class LiveSessionController(
             while (scope.isActive && isExecutionCurrent(execGen)) {
                 iteration++
                 val previousNotes = run.task.notes
-                runSinglePlannerIteration(run, iteration, prefs)
+                val plannerPrefs = prefs.forLiveStep(run.retryEmpty || run.consecutiveNoteUpdates > 1)
+                trace("planner.step.$iteration." + when (plannerPrefs.plannerModel) {
+                    LivePrefs.DEFAULT_PLANNER_MODEL -> "terra"
+                    "gpt-6.3-astra" -> "astra"
+                    else -> "custom"
+                })
+                runSinglePlannerIteration(run, iteration, plannerPrefs)
                 if (run.finished || run.escalatedToAgent) break
                 // Reading can make progress without sending input. Don't let a model rewrite
                 // notes indefinitely while looking at the same screen.
@@ -2792,30 +2918,30 @@ class LiveSessionController(
         // The helper has independent capture and accessibility workers. Read both now,
         // then discard controls if the foreground changed while either was in flight.
         val (frame, uiaResult) = coroutineScope {
-            val prefetched = run.prefetchedUia.takeIf { iteration == 1 }
+            val prefetched = run.prefetchedUia.takeIf { iteration == 1 && controls.isCurrent(it) }
             run.prefetchedUia = null
             val lookup = if (prefetched == null) async { controls.query(0L) } else null
-            val freshStreamFrame = if (conversation.active && iteration == 1 && helper.supportsLease) {
-                conversation.visuals.freshFrameIfRecent(
-                    maxAgeMs = 120L,
-                    targetMonitor = run.targetMonitor,
-                    requireWindows = true,
-                )
-            } else {
-                null
-            }
-
-            val frame = if (freshStreamFrame != null) {
+            val visuals = conversation.visuals
+            val candidate = if (conversation.active && iteration == 1 && helper.supportsLease) {
+                visuals.planningFrame(run.targetMonitor)
+            } else null
+            val reused = candidate?.takeIf { frame ->
                 val lease = helper.authorizeTurn(
                     gen = frameGen,
                     maxSteps = DEFAULT_TURN_LEASE_STEPS,
                     ttlMs = 12_000L,
                     allowHwndChange = false,
                 )
-                run.activeTurnLease = lease
-                run.planningLeaseStepsLeft = lease.maxSteps
-                freshStreamFrame.copy(foregroundHwnd = lease.foregroundHwnd.takeIf { it != 0L } ?: freshStreamFrame.foregroundHwnd)
-            } else {
+                val matches = lease.foregroundHwnd != 0L && lease.foregroundHwnd == frame.foregroundHwnd &&
+                    lease.activeWindow == frame.activeWindow && lease.activeProcess.equals(frame.activeProcess, true) &&
+                    visuals.freshFrameIfRecent(targetMonitor = run.targetMonitor)?.frameId == frame.frameId
+                if (matches) {
+                    run.activeTurnLease = lease
+                    run.planningLeaseStepsLeft = lease.maxSteps
+                }
+                matches
+            }
+            val frame = reused ?: run {
                 val snap = helper.guardedSnapshot(
                     gen = frameGen,
                     maxWidth = LIVE_FRAME_WIDTH,
@@ -2889,10 +3015,12 @@ class LiveSessionController(
         run.actedOnFrame = false
         run.discardRemainingInTurn = false
 
+        trace("planner.request")
         planner.streamPlan(req, prefs).collect { event ->
             checkExecutionCurrent(run.execGen)
             when (event) {
                 is PlannerEvent.FirstToken -> {
+                    trace("planner.first-token." + event.elapsedMs)
                     if (run.firstTokenMs == 0L) run.firstTokenMs = event.elapsedMs
                 }
                 is PlannerEvent.Complete -> {
@@ -3719,6 +3847,7 @@ class LiveSessionController(
     }
 
     private fun recordTelemetry(sample: SixClockSample) {
+        diagnostics?.timing(sample)
         appendLog("[${TaskDistiller.distill(sample.utterance)}] ${sample.summaryLine()}")
         _state.update { it.copy(lastTelemetry = sample, sessionUsage = budget.snapshot()) }
     }
@@ -3743,12 +3872,7 @@ class LiveSessionController(
         // Native tickets expire after 15 s. Refresh well before that instead of failing the input.
         private const val PLANNING_FRAME_REUSE_MS = 10_000L
 
-        private val TYPE_DESTINATION_HINT = Regex("""(?i)\b(?:into|in the|in de|in het|on the|op de|op het)\s+\S""")
-        private val TYPE_CONTINUATION = Regex(
-            """(?i)\b(?:and|en|then|dan|daarna|vervolgens)\s+(?:(?:then|dan)\s+)?(?:press|hit|click|open|go to|switch|send|save|druk|klik|ga naar|verstuur|stuur|sla)\b""",
-        )
-        internal fun isDirectDictation(text: String): Boolean =
-            !TYPE_DESTINATION_HINT.containsMatchIn(text) && !TYPE_CONTINUATION.containsMatchIn(text)
+        internal fun isDirectDictation(text: String) = LocalCommandGrammar.isDirectDictation(text)
         private val BACK_TO_LOCATION_REGEX = Regex(
             """(?i)^(?:(?:hey\s+dudan|dudan)[,\s]+)?(?:(?:go\s+)?back\s+to|return\s+to|switch\s+back\s+to|(?:ga\s+)?terug\s+naar)\s+(?:the\s+|my\s+|de\s+|het\s+|mijn\s+)?(.+)$""",
         )

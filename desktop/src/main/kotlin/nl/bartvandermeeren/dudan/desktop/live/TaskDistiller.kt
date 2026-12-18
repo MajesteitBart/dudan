@@ -8,15 +8,17 @@ object TaskDistiller {
     private val SENTENCE_END = Regex("""[.!?;]+\s+""")
     private val LEADING_FILLER = Regex(
         """(?i)^(?:uh+|um+|ehm?|nou|dus|ok[ée]?|okay|well|so|hey|hi|hoi|hallo|dudan|actually|eigenlijk|""" +
-            """(?:can|could|would) you|please|just|i (?:want|need) you to|help me|go ahead and|let['’]s|""" +
-            """(?:kun|kan|zou|wil|mag) je|ik wil (?:graag )?dat je|laten we|ga even|doe even|(?:heel )?even|""" +
-            """alsjeblieft|alstublieft|effe|graag)(?:[,: ]+|$)""",
+            """(?:can|could|would|will) you|please|just|i (?:want|need) you to|i['’]d like you to|help me|go ahead and|let['’]s|""" +
+            """(?:kun|kan|zou|wil|mag|kunt|wilt) (?:je|jij|u)|ik wil (?:graag )?dat je|laten we|ga even|doe even|(?:heel )?even|""" +
+            """alsjeblieft|alstublieft|effe|graag|voor mij|voor me)(?:[,: ]+|$)""",
     )
     private val TRAILING_FILLER = Regex(
-        """(?i)(?:^|[, ]+)(?:for me|please|thanks|thank you|voor mij|alsjeblieft|dank je|bedankt|graag|nu)$""",
+        """(?i)(?:^|[, ]+)(?:for me|please|thanks|thank you|voor mij|alsjeblieft|alstublieft|dank je|bedankt|graag|nu)$""",
     )
     private val CONVERSATIONAL_START = Regex("""(?i)^(?:i|we|you|ik|wij|jij|je|man|nee|no|ja|yes|hmm+)\b""")
     private val DUTCH_CREATION = Regex("""(?i)^een (.+?) maakt (van .+)$""")
+    private val DUTCH_MODAL_ENDING = Regex("""(?i) (?:(?:even|voor mij|alsjeblieft|alstublieft) )?(?:(?:willen|kunnen) )?(openen|starten|sluiten)$""")
+    private val DICTATION = Regex("""(?i)(?:^|[.?!;,] |\b(?:and|en|then|dan|daarna) )(?:type|typ)\s+""")
 
     private val PRESERVE_ACRONYMS = mapOf(
         "captcha" to "CAPTCHA",
@@ -39,6 +41,13 @@ object TaskDistiller {
         "openai" to "OpenAI",
         "minecraft" to "Minecraft",
         "dudan" to "Dudan",
+        "notepad" to "Notepad",
+        "kladblok" to "Kladblok",
+        "outlook" to "Outlook",
+        "slack" to "Slack",
+        "chrome" to "Chrome",
+        "obsidian" to "Obsidian",
+        "powerpoint" to "PowerPoint",
     )
 
     fun distill(rawUtterance: String, maxWords: Int = 6, maxChars: Int = 38): String {
@@ -47,11 +56,17 @@ object TaskDistiller {
             .substringAfterLast("\nCorrection: ")
             .removePrefix("Keep unfinished parts of: ")
             .trim().replace(SPACE, " ")
+        // A target or second sentence in dictation may require planning. Keep its contents off the bar.
+        if (DICTATION.containsMatchIn(LocalCommandGrammar.stripLeadingFillers(request))) {
+            return liveText("Type text", "Tekst typen")
+        }
         val sentence = SENTENCE_END.split(request).lastOrNull { !TRAILING_FILLER.matches(it.trimEnd('.', '!', '?')) }
             .orEmpty()
         var text = sentence.trimEnd('.', '!', '?', ',', ';')
         while (LEADING_FILLER.containsMatchIn(text)) text = LEADING_FILLER.replaceFirst(text, "")
         while (TRAILING_FILLER.containsMatchIn(text)) text = TRAILING_FILLER.replaceFirst(text, "")
+        if (DICTATION.containsMatchIn(text)) return liveText("Type text", "Tekst typen")
+        text = DUTCH_MODAL_ENDING.replace(text, " $1")
         DUTCH_CREATION.matchEntire(text)?.let { text = it.groupValues[1] + " " + it.groupValues[2] }
 
         // A clipped conversational lead-in is worse than a neutral label. Wait for the planner
@@ -110,12 +125,22 @@ object TaskDistiller {
                 "ctrl+r" -> liveText("Refresh page", "Pagina vernieuwen")
                 "ctrl+c" -> liveText("Copy", "Kopiëren")
                 "ctrl+v" -> liveText("Paste", "Plakken")
+                "ctrl+x" -> liveText("Cut", "Knippen")
+                "ctrl+a" -> liveText("Select all", "Alles selecteren")
+                "ctrl+s" -> liveText("Save", "Opslaan")
+                "ctrl+f" -> liveText("Find", "Zoeken")
+                "ctrl+l" -> liveText("Address bar", "Adresbalk")
                 "ctrl+z" -> liveText("Undo", "Ongedaan maken")
+                "ctrl+y" -> liveText("Redo", "Opnieuw uitvoeren")
                 "ctrl+plus" -> liveText("Zoom in", "Inzoomen")
                 "ctrl+minus" -> liveText("Zoom out", "Uitzoomen")
                 "ctrl+0" -> liveText("Reset zoom", "Zoom herstellen")
                 "win+left" -> liveText("Move window left", "Venster links zetten")
                 "win+right" -> liveText("Move window right", "Venster rechts zetten")
+                "win+up" -> liveText("Maximize window", "Venster maximaliseren")
+                "win+down" -> liveText("Minimize window", "Venster minimaliseren")
+                "alt+tab" -> liveText("Switch window", "Venster wisselen")
+                "f11" -> liveText("Toggle fullscreen", "Volledig scherm wisselen")
                 "pgdn" -> liveText("Page down", "Pagina omlaag")
                 "pgup" -> liveText("Page up", "Pagina omhoog")
                 "ctrl+home" -> liveText("Go to top", "Naar boven")

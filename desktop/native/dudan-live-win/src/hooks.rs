@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONUP,
 };
 
-use crate::input::{parse_vk, InputGuard, DUDAN_EXTRA_INFO};
+use crate::input::{injection_tag, parse_vk, InputGuard};
 
 pub type EventEmitter = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
@@ -413,7 +413,7 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     if code >= 0 {
         if let Some(ctx) = CTX.get() {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let injected = kb.dwExtraInfo == DUDAN_EXTRA_INFO && (kb.flags & LLKHF_INJECTED).0 != 0;
+            let injected = kb.dwExtraInfo == injection_tag() && (kb.flags & LLKHF_INJECTED).0 != 0;
             if injected
                 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
                 && !ctx.guard.injection_live()
@@ -495,7 +495,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code >= 0 {
         if let Some(ctx) = CTX.get() {
             let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            let injected = ms.dwExtraInfo == DUDAN_EXTRA_INFO && (ms.flags & LLMHF_INJECTED) != 0;
+            let injected = ms.dwExtraInfo == injection_tag() && (ms.flags & LLMHF_INJECTED) != 0;
             if injected
                 && !matches!(
                     wparam.0 as u32,

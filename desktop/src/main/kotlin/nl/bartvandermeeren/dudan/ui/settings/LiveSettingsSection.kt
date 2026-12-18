@@ -479,6 +479,27 @@ fun LiveSettingsSection(vm: MainViewModel) {
                     }
                 }
 
+                if (plannerModel.trim().equals("gpt-6.3-astra", true)) {
+                    Toggle(
+                        liveText("Start with Terra", "Begin met Terra"),
+                        liveText(
+                            "Use Astra when Terra can’t find the next step.",
+                            "Gebruik Astra als Terra geen volgende stap vindt.",
+                        ),
+                        live.fastFirst,
+                    ) { on -> vm.update { setLivePrefs { it.copy(fastFirst = on) } } }
+                }
+                if (vm.live.hasLocalSpeechModel) {
+                    Toggle(
+                        liveText("Listen for corrections on this PC", "Correcties op deze pc herkennen"),
+                        liveText(
+                            "Catch short interruptions while transcription continues. Applies from the next session.",
+                            "Herken korte onderbrekingen terwijl de transcriptie doorgaat. Geldt vanaf de volgende sessie.",
+                        ),
+                        live.localSpeechCues,
+                    ) { on -> vm.update { setLivePrefs { it.copy(localSpeechCues = on) } } }
+                }
+
                 // Reasoning effort
                 val normalizedEffort = live.plannerReasoningEffort.trim().lowercase()
                     .takeIf { it in setOf("auto", "none", "low", "medium") }

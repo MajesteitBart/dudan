@@ -96,7 +96,15 @@ data class LivePrefs(
     val plannerReasoningEffort: String = DEFAULT_PLANNER_REASONING_EFFORT,
     val microphoneDevice: String = "",
     val shareScreenOnStart: Boolean = true,
+    val fastFirst: Boolean = true,
+    val localSpeechCues: Boolean = true,
 ) {
+    /** Preserve the chosen exception model. Never opt a Terra user into Astra charges. */
+    internal fun forLiveStep(stalled: Boolean): LivePrefs =
+        if (fastFirst && !stalled && plannerModel.trim().equals("gpt-6.3-astra", true) &&
+            StreamingPlanner.isOfficialOpenAiOrigin(plannerBaseUrl)
+        ) copy(plannerModel = DEFAULT_PLANNER_MODEL, plannerReasoningEffort = "none") else this
+
     val hasPlannerCredentials: Boolean
         get() = (chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(plannerBaseUrl)) ||
             openAiApiKey.isNotBlank()

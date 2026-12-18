@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -39,7 +40,15 @@ use crate::protocol::{MonitorInfo, RectDto, WindowInfo};
 
 /// Magic `dwExtraInfo` tag stamped on every event Dudan injects so our low-level hooks
 /// ignore Dudan's own input and only trip on real physical user mouse/keyboard input.
-pub const DUDAN_EXTRA_INFO: usize = 0x4455_4441; // "DUDA"
+// Every low-level keyboard and mouse hook sees events from every running helper.
+// An idle instance must never discard another instance's input as its own stale work.
+fn input_tag(pid: u32) -> usize {
+    ((0x4455_4441_u64 << 32) | u64::from(pid)) as usize
+}
+
+pub fn injection_tag() -> usize {
+    input_tag(std::process::id())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorSpeed {
@@ -366,7 +375,7 @@ fn mouse_input(
                 mouseData: mouse_data,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: DUDAN_EXTRA_INFO,
+                dwExtraInfo: injection_tag(),
             },
         },
     }
@@ -385,7 +394,7 @@ fn key_input(
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: DUDAN_EXTRA_INFO,
+                dwExtraInfo: injection_tag(),
             },
         },
     }
@@ -845,13 +854,51 @@ fn advance_typing(ticket: &mut Ticket, foreground: u64) -> Result<(), String> {
     Ok(())
 }
 
+// A confirmed browser address field accepts literal input in small batches. Keep the
+// slower per-character keyboard path for ordinary dictation, shortcuts and rich editors.
+fn address_inputs(address: &str) -> Result<Vec<INPUT>, String> {
+    if !address.starts_with("https://")
+        || address.len() > 1024
+        || !address.bytes().all(|c| c.is_ascii_graphic())
+    {
+        return Err("invalid browser address".into());
+    }
+    Ok(address
+        .encode_utf16()
+        .flat_map(|unit| {
+            [
+                key_input(0, unit, KEYEVENTF_UNICODE),
+                key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+            ]
+        })
+        .collect())
+}
+
 /// Lossless per-character typing with native virtual-key injection for standard layout characters
 /// (paced key-hold + Shift-settle with 1ms timer resolution) and paced `KEYEVENTF_UNICODE`
 /// fallback (22ms/code-unit) for dead keys, accented/non-ASCII characters, and surrogate pairs so
 /// Windows 11 WinUI 3 / RichEditD2DPT editors (such as Notepad) never drop, shift-corrupt, or
 /// coalesce `VK_PACKET` bursts.
-pub fn type_text(text: &str, action: &Action<'_>, foreground: u64) -> Result<(), String> {
+pub fn type_text(
+    text: &str,
+    action: &Action<'_>,
+    foreground: u64,
+    browser_address: bool,
+) -> Result<(), String> {
     action.check_start()?;
+    if browser_address {
+        for batch in address_inputs(text)?.chunks(32) {
+            action.commit(|| {
+                if foreground == 0
+                    || unsafe { GetForegroundWindow() }.0 as usize as u64 != foreground
+                {
+                    return Err("typing_interrupted".into());
+                }
+                deliver(batch, raw_send)
+            })?;
+        }
+        return Ok(());
+    }
     let mut typing = Ticket::lease(
         action.ticket.id,
         action.ticket.gen,
@@ -1166,6 +1213,20 @@ pub fn list_windows() -> Vec<WindowInfo> {
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let state = &mut *(lparam.0 as *mut State);
         if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        // Task View leaves windows from other virtual desktops marked visible.
+        // They are not candidates for voice focus, transcription hints or planner context.
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            std::ptr::addr_of_mut!(cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
             return BOOL(1);
         }
         let mut pid = 0;
@@ -1956,6 +2017,29 @@ mod tests {
     }
 
     #[test]
+    fn desktop_helpers_can_identify_their_own_input() {
+        assert_ne!(input_tag(44), input_tag(45));
+        assert_ne!(injection_tag(), 0x4455_4441);
+        let url = "https://example.com/results?query=A%20B&hl=nl";
+        let inputs = address_inputs(url).unwrap();
+        assert_eq!(inputs.len(), url.len() * 2);
+        for (pair, code) in inputs.chunks(2).zip(url.encode_utf16()) {
+            unsafe {
+                let key = pair[0].Anonymous.ki;
+                let release = pair[1].Anonymous.ki;
+                assert_eq!(key.dwExtraInfo, injection_tag());
+                assert_eq!(key.dwExtraInfo, release.dwExtraInfo);
+                assert_eq!(key.wScan, code);
+                assert!(key.dwFlags.contains(KEYEVENTF_UNICODE));
+                assert!(release.dwFlags.contains(KEYEVENTF_KEYUP));
+            }
+        }
+        let mouse = mouse_input(0, 0, 0, MOUSEEVENTF_MOVE);
+        assert_eq!(unsafe { mouse.Anonymous.mi.dwExtraInfo }, injection_tag());
+        assert!(address_inputs("https://example.com/\n").is_err());
+    }
+
+    #[test]
     fn tldraw_only_resolves_known_start_menu_shortcuts() {
         assert!(resolve_tldraw(|_| false).is_err());
         for name in ["tldraw office.lnk", "tldraw offline.lnk"] {
@@ -2274,8 +2358,8 @@ mod tests {
                 assert!(!down.dwFlags.contains(KEYEVENTF_KEYUP));
                 assert!(up.dwFlags.contains(KEYEVENTF_KEYUP));
                 assert!(!up.dwFlags.contains(KEYEVENTF_UNICODE));
-                assert_eq!(down.dwExtraInfo, DUDAN_EXTRA_INFO);
-                assert_eq!(up.dwExtraInfo, DUDAN_EXTRA_INFO);
+                assert_eq!(down.dwExtraInfo, injection_tag());
+                assert_eq!(up.dwExtraInfo, injection_tag());
             }
         }
 

@@ -17,6 +17,18 @@ class TaskDistillerTest {
     }
 
     @Test
+    fun keepsPoliteRequestsShortAndTargetedDictationPrivate() {
+        assertEquals("Kladblok openen", TaskDistiller.distill("Zou jij Kladblok even willen openen?"))
+        assertEquals("Open Outlook", TaskDistiller.distill("Will you please open outlook for me?"))
+        for (text in listOf(
+            "Type hello world in Notepad", "Typ hallo in Kladblok", "Type Hi. Call me tomorrow.",
+            "Open Word and type Hi", "Open Kladblok en typ hallo",
+        )) {
+            assertEquals(text, liveText("Type text", "Tekst typen"), TaskDistiller.distill(text))
+        }
+    }
+
+    @Test
     fun showsOnlyTheLatestCorrectionEvenWhenEarlierStepsAreComplete() {
         val memory = LiveMemory()
         memory.steer("start", "Draw a boat")

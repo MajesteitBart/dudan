@@ -21,7 +21,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -187,13 +186,19 @@ class StreamingPlanner(
         val useChatCompletions = base.contains("openrouter.ai", ignoreCase = true) ||
             base.endsWith("/chat/completions", ignoreCase = true)
 
-        if (preferWebSocket && !useChatCompletions) {
+        // The first task can arrive while the socket is still warming. Start SSE immediately
+        // in that case, keeping the socket for a later step. Never race two copies of a plan.
+        if (preferWebSocket && !useChatCompletions && wsLock.tryLock()) {
             var emittedCommand = false
-            val wsResult = runCatching {
-                streamViaWebSocket(base, bearer, request, prefs, started) { ev ->
-                    if (ev is PlannerEvent.Command) emittedCommand = true
-                    emit(ev)
+            val wsResult = try {
+                runCatching {
+                    streamViaWebSocket(base, bearer, request, prefs, started) { ev ->
+                        if (ev is PlannerEvent.Command) emittedCommand = true
+                        emit(ev)
+                    }
                 }
+            } finally {
+                wsLock.unlock()
             }
             if (wsResult.isSuccess) return@flow
             // Only fall back to SSE when the WebSocket failed before emitting any command.
@@ -213,7 +218,7 @@ class StreamingPlanner(
         prefs: LivePrefs,
         started: Long,
         emitEvent: suspend (PlannerEvent) -> Unit,
-    ) = wsLock.withLock {
+    ) {
         val wsUrl = toResponsesWebSocketUrl(base)
         val key = wsUrl to bearer
         var sock = activeSocket
@@ -322,7 +327,7 @@ class StreamingPlanner(
                                 cachedInputTokens = cachedTok,
                             ),
                         )
-                        return@withLock
+                        return
                     }
                     "response.cancelled" -> {
                         turnCompleted = true
@@ -399,7 +404,13 @@ class StreamingPlanner(
             }
         })
         holder.setPendingSocket(ws)
-        return withTimeout(8_000L) { opened.await() }
+        try {
+            return withTimeoutOrNull(2_000L) { opened.await() }
+                ?: throw WebSocketFallbackException("WebSocket connection timed out")
+        } catch (failure: Throwable) {
+            ws.cancel()
+            throw failure
+        }
     }
 
     private suspend fun streamViaSse(
@@ -1096,6 +1107,8 @@ class StreamingPlanner(
             done "<brief confirmation>"                  (emit once the user's goal is visibly complete)
 
             Rules:
+            - The user speaks English and Dutch, sometimes mixed. A new fragment may supply the object or verb. Apply self-corrections in order, keep unfinished steps, and let the latest alternative win. Distinguish the requested action from a mention or quoted dictation.
+            - Valid launch aliases: ${LocalCommandGrammar.launchAliases}. Use exactly one alias or an https URL.
             - Work through the entire goal. Before scrolling or leaving the source, use remember to add new facts, decisions and progress. Later corrections supersede earlier notes. Follow it with the next command.
             - To draw on a canvas, use the app's pen or shapes and real gestures. Draw a recognizable outline and details at a useful size. Select the right tool before drawing. Never substitute typed SVG, code, emoji or an overlay for artwork. For the installed tldraw app use launch "tldraw" if closed.
             - For an Obsidian note, focus the Obsidian app if open or use launch "obsidian" if closed. Inspect the vault before opening or creating a note in the app. A missing window is not a missing app. Never use an obsidian:// URI or assume the note title is a window.

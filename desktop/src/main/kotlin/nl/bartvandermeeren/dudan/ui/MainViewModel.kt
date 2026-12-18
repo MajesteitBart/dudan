@@ -338,6 +338,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     val live: LiveSessionController = LiveSessionController(
         scope = scope,
         helper = NativeHelperClient(),
+        diagnosticsDir = store.dir,
         decisionGate = DecisionGate(http),
         targetSelector = LunaTargetSelector(http),
         planner = StreamingPlanner(

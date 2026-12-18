@@ -131,6 +131,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.swing)
     implementation(libs.haze)
     implementation(libs.jna.platform)
+    implementation("org.jsoup:jsoup:1.24.1")
     implementation(libs.commonmark)
     implementation(libs.commonmark.ext.gfm.tables)
     implementation(libs.commonmark.ext.gfm.strikethrough)

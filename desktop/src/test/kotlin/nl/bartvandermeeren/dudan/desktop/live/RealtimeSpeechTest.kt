@@ -5,6 +5,7 @@ import java.net.InetAddress
 import java.net.Proxy as NetworkProxy
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import javax.sound.sampled.AudioFormat
@@ -34,6 +35,7 @@ class RealtimeSpeechTest {
     }
 
     private class Sound : RealtimeMicrophone {
+        var opening: () -> Unit = {}
         lateinit var capture: (ByteArray) -> Unit
         lateinit var failure: () -> Unit
         var opened = false
@@ -41,6 +43,7 @@ class RealtimeSpeechTest {
         var unavailable = false
         override fun start(capture: (ByteArray) -> Unit, failed: () -> Unit) {
             check(!unavailable)
+            opening()
             opened = true
             this.capture = capture
             failure = failed
@@ -503,6 +506,24 @@ class RealtimeSpeechTest {
         }
     }
 
+    @Test fun dutchModalRequestWaitsForItsInfinitiveAcrossAPause() = Session().use { s ->
+        for (lead in listOf("Kun je even", "Zou je de instellingen.", "Wil je de tweede pull request")) {
+            val analysis = BilingualClauseAnalyzer.analyze(lead, isSettling = true)
+            assertEquals(lead, EndpointHint.Hesitation, analysis.endpointHint)
+            assertNull(lead, analysis.earlyActionableClause)
+        }
+        s.ready()
+        s.feed(speech, 8)
+        s.receive(delta("nl", "Kun je de tweede pull request"))
+        s.feed(silence, 30)
+        assertEquals(0, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
+        s.feed(speech, 6)
+        s.receive(delta("nl", " openen?"))
+        s.feed(silence, 11)
+        assertEquals(1, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
+        assertTrue(s.events.filterIsInstance<SpeechEvent.Partial>().all { it.turnSeq == 1L })
+    }
+
     @Test fun multiClauseEnglishAndDutchEmitEarlyStableClausesWithStableItemIds() = Session().use { s ->
         s.ready()
         // English multi-clause mid-speech
@@ -713,6 +734,172 @@ class RealtimeSpeechTest {
         assertEquals(2, s.events.filterIsInstance<SpeechEvent.Final>().count { it.text == "Next" })
     }
 
+    @Test fun lateDeltasDuringNewSpeechWaitForAckAndKeepEachUtteranceIdentity() = Session().use { s ->
+        s.ready()
+        s.sound.phrase()
+        s.feed(speech, 8)
+        s.receive(delta("a", "Open mail"))
+        s.receive(delta("b", "Open Chrome"))
+        assertTrue(s.events.filterIsInstance<SpeechEvent.Partial>().isEmpty())
+        s.receive(ack("a"))
+        s.feed(silence, 14)
+        s.receive(ack("b", "\"a\""))
+        s.receive(final("b", "Open Chrome"))
+        assertTrue(s.events.filterIsInstance<SpeechEvent.Final>().isEmpty())
+        s.receive(final("a", "Open mail"))
+        val partials = s.events.filterIsInstance<SpeechEvent.Partial>()
+        val finals = s.events.filterIsInstance<SpeechEvent.Final>()
+        assertEquals(listOf(1L, 2L), finals.map { it.turnSeq })
+        assertEquals(listOf("a", "b"), partials.map { it.itemId }.distinct())
+        for (partial in partials) {
+            assertEquals(finals.single { it.itemId == partial.itemId }.turnSeq, partial.turnSeq)
+        }
+    }
+
+    @Test fun emptyFinalRevokesOnlyItsOwnPartialEvenWhenEarlierSpeechIsUnfinished() = Session().use { s ->
+        s.ready()
+        s.sound.phrase()
+        s.receive(ack("first"))
+        s.feed(speech, 8)
+        s.receive(delta("next", "Open mail"))
+        s.feed(silence, 14)
+        s.receive(ack("next", "\"first\""))
+        s.receive(final("next", ""))
+        val reset = s.events.last() as SpeechEvent.Partial
+        assertEquals("", reset.text)
+        assertEquals("next", reset.itemId)
+        assertEquals(2L, reset.turnSeq)
+        s.receive(final("next", "stale"))
+        s.receive(final("first", "Open Excel"))
+        assertEquals("Open Excel", s.events.filterIsInstance<SpeechEvent.Final>().single().text)
+    }
+
+    @Test fun staleFinalCannotWinARaceWithTheWatchdog() {
+        val transcripts = RealtimeTranscripts()
+        transcripts.committedLocally(200L)
+        transcripts.receive(Json.parseToJsonElement(ack("old")).jsonObject, speaking = false, now = 220L)
+        val late = Json.parseToJsonElement(final("old", "Open mail")).jsonObject
+        val reset = transcripts.receive(late, speaking = false, now = 3_200L).single() as SpeechEvent.Partial
+        assertEquals("old", reset.itemId)
+        assertEquals("", reset.text)
+        assertTrue(transcripts.expire(3_210L).isEmpty())
+        assertTrue(transcripts.receive(late, speaking = false, now = 3_220L).isEmpty())
+    }
+
+    @Test fun missingFinalExpiresOnceAndReleasesCompletedSpeechWithoutClosingSocket() {
+        val stages = mutableListOf<SpeechStage>()
+        Session(RealtimeSpeechConfig(onStage = { stages.add(it) })).use { s ->
+            s.ready()
+            s.sound.phrase()
+            s.receive(ack("a"))
+            s.receive(delta("a", "Open mail"))
+            s.time += 500L
+            s.sound.phrase()
+            s.receive(ack("b", "\"a\""))
+            s.receive(final("b", "Type Stop."))
+            s.time += 2_499L
+            s.sound.capture(silence)
+            s.client.checkTimeout()
+            assertTrue(s.events.filterIsInstance<SpeechEvent.Final>().isEmpty())
+            s.time++
+            s.client.checkTimeout()
+            val reset = s.events.filterIsInstance<SpeechEvent.Partial>().single { it.text.isEmpty() }
+            assertEquals("a", reset.itemId)
+            assertEquals(1L, reset.turnSeq)
+            assertEquals("Type Stop.", (s.events.last() as SpeechEvent.Final).text)
+            s.receive(final("a", "Stop."))
+            s.receive(final("b", "duplicate"))
+            s.receive(delta("a", "stale"))
+            s.receive("""{"type":"conversation.item.input_audio_transcription.failed","item_id":"a","error":{"code":"late"}}""")
+            repeat(32) {
+                s.time += 1_000L
+                s.sound.capture(silence)
+                s.client.checkTimeout()
+            }
+            s.sound.phrase()
+            s.receive(ack("c", "\"b\""))
+            s.receive(final("c", "Open Chrome"))
+            assertEquals(listOf("Type Stop.", "Open Chrome"), s.events.filterIsInstance<SpeechEvent.Final>().map { it.text })
+            assertEquals(1, stages.count { it == SpeechStage.TranscriptExpired })
+            assertFalse(s.cancelled)
+        }
+    }
+
+    @Test fun backpressureDuringTakeoverNeverCombinesAbandonedAudioWithFreshInput() = Session().use { s ->
+        s.ready()
+        s.feed(speech, 8)
+        s.queued = 65_536
+        s.client.discardPending()
+        assertTrue(s.cancelled)
+        assertEquals(SpeechFailure.Backpressure, (s.events.last() as SpeechEvent.Error).failure)
+        s.queued = 0
+        s.sound.phrase()
+        assertTrue(s.sent.none { it.requiredText("type") == "input_audio_buffer.commit" })
+    }
+
+    @Test fun missingAckIsRetryableAndDoesNotGuessWhichTurnCompleted() = Session().use { s ->
+        s.ready()
+        s.sound.phrase()
+        s.receive(final("pending", "Open mail"))
+        s.time += 3_000
+        s.sound.capture(silence)
+        s.client.checkTimeout()
+        assertEquals(SpeechFailure.TranscriptTimeout, (s.events.last() as SpeechEvent.Error).failure)
+        assertTrue(s.cancelled)
+        s.receive(ack("pending"))
+        assertTrue(s.events.filterIsInstance<SpeechEvent.Final>().isEmpty())
+    }
+
+    @Test fun onlyStandaloneStopsRevokeEarlierWorkAndOnlyAfterAck() {
+        for (phrase in listOf("Stop.", "Annuleer dat!", "STOP NU!", "Cancel that.")) Session().use { s ->
+            s.ready()
+            s.sound.phrase()
+            s.receive(ack("a"))
+            s.sound.phrase()
+            s.receive(final("b", phrase))
+            assertTrue(s.events.filterIsInstance<SpeechEvent.Final>().isEmpty())
+            s.receive(ack("b", "\"a\""))
+            assertEquals(phrase, (s.events.last() as SpeechEvent.Final).text)
+            s.receive(final("a", "Open mail"))
+            s.receive(final("b", phrase))
+            assertEquals(listOf(2L), s.events.filterIsInstance<SpeechEvent.Final>().map { it.turnSeq })
+        }
+        for (phrase in listOf("Type Stop.", "Do not stop.", "No, that's fine.", "Typ: nee, wacht.", "Actually", "Stop sharing.")) {
+            assertFalse(phrase, BilingualClauseAnalyzer.isInterruptionCue(phrase))
+        }
+        for (phrase in listOf("Nee, wacht even!", "Hold on!", "No, wait.", "Wacht", "Hey Dudan, wacht even.")) {
+            assertFalse(phrase, BilingualClauseAnalyzer.isHardStop(phrase))
+            assertTrue(phrase, BilingualClauseAnalyzer.isInterruptionCue(phrase))
+        }
+    }
+
+    @Test fun shuffledDuplicateFinalsKeepOrderAndNeverResurrectWorkBeforeStop() {
+        val random = kotlin.random.Random(2892)
+        repeat(300) { trial ->
+            val transcripts = RealtimeTranscripts()
+            val turns = 1..random.nextInt(2, 8)
+            val stop = if (trial % 3 == 0) turns.random(random) else null
+            val delivered = mutableListOf<Long>()
+            fun receive(payload: String) {
+                val events = transcripts.receive(Json.parseToJsonElement(payload).jsonObject, speaking = false)
+                delivered.addAll(events.filterIsInstance<SpeechEvent.Final>().map { it.turnSeq })
+            }
+            for (id in turns) {
+                transcripts.committedLocally(0)
+                receive(ack("id$id", if (id == 1) "null" else "\"id" + (id - 1) + "\""))
+            }
+            for (id in turns.shuffled(random)) {
+                val line = final("id$id", if (id == stop) "Stop." else "Sentence $id")
+                receive(line)
+                if (id == stop) assertTrue(id.toLong() in delivered)
+                receive(line)
+            }
+            assertEquals(delivered.distinct().sorted(), delivered)
+            assertTrue(((stop ?: 1)..turns.last).all { it.toLong() in delivered })
+            assertFalse(transcripts.hasPendingCommits())
+        }
+    }
+
     @Test fun optionalDeltaFieldsAndRepeatTokensDoNotDuplicateEvents() = Session().use { s ->
         s.ready()
         s.feed(speech, 8)
@@ -729,7 +916,9 @@ class RealtimeSpeechTest {
         s.feed(silence, 24)
         s.receive(ack("b", "\"a\""))
         s.receive(final("b", "Hello"))
-        assertEquals(listOf("ha", "haha"), s.events.filterIsInstance<SpeechEvent.Partial>().map { it.text })
+        val partials = s.events.filterIsInstance<SpeechEvent.Partial>()
+        assertEquals(listOf("ha", "haha", ""), partials.map { it.text })
+        assertTrue(partials.all { it.itemId == "a" && it.turnSeq == 1L })
         assertEquals(listOf("Hello"), s.events.filterIsInstance<SpeechEvent.Final>().map { it.text })
     }
 
@@ -783,7 +972,6 @@ class RealtimeSpeechTest {
             { queued = 65_536; sound.phrase() },
             { time += 3_001; client.checkTimeout() },
             { sound.phrase(); time += 30_001; sound.capture(silence); client.checkTimeout() },
-            { sound.phrase(); receive(ack("a")); time += 30_001; sound.capture(silence); receive(final("a", "expired")) },
             { sound.phrase(); receive(ack("a", "\"unrelated\"")) },
             { repeat(9) { sound.phrase() } },
         )
@@ -798,6 +986,66 @@ class RealtimeSpeechTest {
         }
     }
 
+    @Test fun microphoneFrameDeadlineStartsAtActualOpenAndObserversAreOptional() {
+        for (openingMs in listOf(250L, 2_999L, 3_000L, 3_100L, 8_000L)) {
+            val stages = mutableListOf<SpeechStage>()
+            var frames = 0
+            Session(RealtimeSpeechConfig(
+                onStage = { stages.add(it) },
+                onPcmFrame = { frames++; error("optional local recognizer unavailable") },
+            )).use { s ->
+                s.sound.opening = { s.time += openingMs }
+                s.ready()
+                s.client.checkTimeout()
+                assertEquals(listOf(SpeechEvent.Ready), s.events)
+                s.feed(silence, 2)
+                assertEquals(2, frames)
+                assertEquals(
+                    listOf(SpeechStage.Connecting, SpeechStage.Configuring, SpeechStage.OpeningMicrophone,
+                        SpeechStage.Listening, SpeechStage.FirstFrame),
+                    stages,
+                )
+                s.time += 2_999
+                s.client.checkTimeout()
+                assertFalse(s.cancelled)
+                s.time++
+                s.client.checkTimeout()
+                assertEquals(SpeechFailure.CaptureTimeout, (s.events.last() as SpeechEvent.Error).failure)
+                s.feed(speech)
+                assertEquals(2, frames)
+            }
+        }
+        Session().use { s ->
+            s.sound.opening = { s.time += 4_500 }
+            s.ready()
+            s.time += 3_000
+            s.client.checkTimeout()
+            assertEquals(SpeechFailure.CaptureTimeout, (s.events.last() as SpeechEvent.Error).failure)
+        }
+    }
+
+    @Test fun stoppingWhileDriverOpensNeverWaitsForDriverOrAnnouncesReady() = Session().use { s ->
+        val opening = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        s.sound.opening = {
+            opening.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+        }
+        val reader = kotlin.concurrent.thread { s.ready() }
+        try {
+            assertTrue(opening.await(2, TimeUnit.SECONDS))
+            s.close()
+            assertFalse(s.sound.opened)
+            assertTrue(s.cancelled)
+        } finally {
+            resume.countDown()
+            reader.join(2_000)
+        }
+        assertFalse(reader.isAlive)
+        assertTrue(s.sound.closed)
+        assertTrue(s.events.isEmpty())
+    }
+
     @Test fun startupCannotReviveAStoppedSessionOrAnnounceAMissingMicrophone() {
         Session().use { s ->
             s.close()
@@ -810,7 +1058,7 @@ class RealtimeSpeechTest {
         Session().use { s ->
             s.sound.unavailable = true
             s.ready()
-            assertTrue(s.events.single() is SpeechEvent.Error)
+            assertEquals(SpeechFailure.Microphone, (s.events.single() as SpeechEvent.Error).failure)
             assertTrue(s.cancelled && s.sound.closed)
         }
     }

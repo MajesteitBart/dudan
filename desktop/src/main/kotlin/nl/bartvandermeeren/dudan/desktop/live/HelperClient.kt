@@ -333,7 +333,7 @@ interface LiveHelper {
         includeWindows: Boolean = false,
         monitor: Int? = null,
     ): HelperFrame = snapshot(maxWidth, quality, includeWindows, monitor)
-    suspend fun isDesktopUnlocked(): Boolean = true
+    suspend fun isDesktopUnlocked(): Boolean? = true
 
     /** Fast lightweight turn lease (~1 ms) authorizing a bounded multi-step batch on `(gen, foreground_hwnd)`. */
     suspend fun authorizeTurn(
@@ -404,6 +404,7 @@ interface LiveHelper {
     }
     suspend fun scroll(dx: Int, dy: Int, x: Int? = null, y: Int? = null, gen: Long? = null)
     suspend fun typeText(text: String, gen: Long? = null)
+    suspend fun typeBrowserAddress(url: String, gen: Long) = typeText(url, gen)
     suspend fun press(chord: String, gen: Long? = null)
     suspend fun focusWindow(query: String, gen: Long? = null): HelperWindow
     suspend fun focusWindowByHwnd(hwnd: Long, gen: Long? = null): HelperWindow = focusWindow(hwnd.toString(), gen)
@@ -830,10 +831,10 @@ class NativeHelperClient(
         runCatching { call(buildJsonObject { put("cmd", "stop_stream") }, timeoutMs = 2_000L) }
     }
 
-    override suspend fun isDesktopUnlocked(): Boolean = runCatching {
+    override suspend fun isDesktopUnlocked(): Boolean? = runCatching {
         call(buildJsonObject { put("cmd", "desktop_unlocked") }, timeoutMs = 1_000L)
-            .jsonObject["unlocked"]?.jsonPrimitive?.contentOrNull == "true"
-    }.getOrDefault(false)
+            .jsonObject["unlocked"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+    }.getOrNull()
 
     override suspend fun authorizeTurn(
         gen: Long,
@@ -1196,10 +1197,14 @@ class NativeHelperClient(
         })
     }
 
-    override suspend fun typeText(text: String, gen: Long?) {
+    override suspend fun typeText(text: String, gen: Long?) = sendText(text, gen, false)
+    override suspend fun typeBrowserAddress(url: String, gen: Long) = sendText(url, gen, true)
+
+    private suspend fun sendText(text: String, gen: Long?, browserAddress: Boolean) {
         try {
             call(buildJsonObject {
                 put("cmd", "type_text")
+                if (browserAddress) put("browser_address", true)
                 if (gen != null) put("gen", gen)
                 put("text", text)
             }, timeoutMs = typingTimeoutMs(text))

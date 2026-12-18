@@ -14,30 +14,82 @@ internal class LiveControlsLookup(
     private val helper: LiveHelper,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    private var prepared: Deferred<UiElementListResult?>? = null
-    private var started = 0L
+    private class Probe(
+        val result: Deferred<UiElementListResult?>,
+        val started: Long,
+        val screen: Long,
+    )
 
+    private var prepared: Probe? = null
+    private var screen = 0L
+    private var taken: UiElementListResult? = null
+    private var takenAt = 0L
+
+    @Synchronized
     fun prepare(scope: CoroutineScope, text: String) {
         if ("uia" !in helper.capabilities || directControlName(text) == null) return
-        if (prepared != null && clock() - started <= MAX_AGE_MS) return
-        clear()
-        started = clock()
-        prepared = scope.async { query(0L) }
+        val now = clock()
+        val previous = prepared
+        // Coalesce partial transcripts. A new frame invalidates reuse, but never starts
+        // another accessibility scan until the next request.
+        if (previous != null && !previous.result.isCancelled && now - previous.started <= MAX_AGE_MS &&
+            (previous.screen == screen || previous.result.isActive)
+        ) return
+        previous?.result?.cancel()
+        prepared = Probe(scope.async { query(0L) }, now, screen)
     }
 
+    @Synchronized
+    fun invalidateScreen() {
+        screen++
+        taken = null
+    }
+
+    @Synchronized
     fun clear() {
-        prepared?.cancel()
+        invalidateScreen()
+        prepared?.result?.cancel()
         prepared = null
+    }
+
+    /** A direct lookup handed to the planner may have expired while selecting a target. */
+    @Synchronized
+    fun isCurrent(result: UiElementListResult?): Boolean =
+        result != null && taken === result && clock() - takenAt in 0L..MAX_AGE_MS
+
+    @Synchronized
+    private fun accept(
+        result: UiElementListResult?,
+        hwnd: Long,
+        started: Long,
+        version: Long,
+    ): UiElementListResult? {
+        if (result == null || version != screen || clock() - started !in 0L..MAX_AGE_MS ||
+            (hwnd != 0L && result.hwnd != hwnd)
+        ) return null
+        taken = result
+        takenAt = started
+        return result
     }
 
     suspend fun take(hwnd: Long): UiElementListResult? {
-        val probe = prepared ?: return query(hwnd)
-        prepared = null
-        if (!probe.isCancelled && clock() - started <= MAX_AGE_MS) {
-            val result = probe.await()
-            if (hwnd != 0L && result?.hwnd == hwnd) return result
+        val probe = synchronized(this) {
+            prepared.also { prepared = null }?.takeIf {
+                it.screen == screen && !it.result.isCancelled && clock() - it.started in 0L..MAX_AGE_MS
+            }
         }
-        return query(hwnd)
+        if (probe != null && hwnd != 0L) {
+            val result = try {
+                probe.result.await()
+            } catch (_: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                null
+            }
+            accept(result, hwnd, probe.started, probe.screen)?.let { return it }
+        }
+        val version = synchronized(this) { screen }
+        val started = clock()
+        return accept(query(hwnd), hwnd, started, version)
     }
 
     /** A slow app must not hold screenshot planning behind the helper's transport timeout. */

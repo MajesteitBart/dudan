@@ -4,6 +4,8 @@ Say “Hey Clark, investigate that deployment failure. Meanwhile, open the secon
 
 After switching apps, ask “Clark, hoe staat het met de deployment?” A follow-up goes to the assignment's chat, even if another chat is open. If two jobs could fit, name the job in your question. Say “Typ Clark in de titel” to dictate the name. You can open the chats from the normal chat list.
 
+“Laat Clark uitzoeken waarom de build faalt” addresses Clark. “Clark heeft een pull request gemaakt, open die” asks Dudan to open it. Live also recognizes the spoken spelling “Klark.” An instruction to type that name stays on the desktop.
+
 Live can route a clear first request or a recognizable follow-up directly after transcription. It uses the decision model for less clear requests, including whether a second assignment belongs in a new chat.
 
 Windows Live sends Clark the assignment text. While you share your screen it can include the active window title, application and a short description of recent changes, captured before Dudan switches windows. Live leaves out screenshots, other Live turns and the local desktop task. Clark gets no control over your PC.

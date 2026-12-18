@@ -21,12 +21,42 @@ class LiveClarkRoutingTest {
             "Kan je aan Clark vragen of de build klaar is?",
             "Dudan, vraag Clark om het verslag samen te vatten.",
             "Hey Dudan, ask Clark to investigate Dudan crashes.",
+            "Laat Clark uitzoeken waarom de build faalt",
+            "Klark, investigate",
         )) {
             val result = gate.evaluate(DecisionInput(text, conversation = context), prefs)
             assertEquals(text, ConversationIntent.Assign, result.intent)
             assertEquals(text, result.clarkPart)
             assertNull(result.desktopPart)
         }
+    }
+
+    @Test fun thirdPersonReportsNeverOfferAnAssignment() {
+        for (text in listOf(
+            "Clark heeft een PR gemaakt, open die", "Klark said the build is green, open the logs",
+            "Clark's PR is ready, open it", "Clark created a PR and open the diff",
+        )) {
+            assertFalse(text, addressed.containsMatchIn(text))
+            val choices = conversationChoices(text, context)
+            assertTrue(text, "Start" in choices)
+            assertFalse(text, choices.keys.any { it.startsWith("Both") || it == "Assign" || it.startsWith("FollowUp") })
+        }
+    }
+
+    @Test fun readOnlyTopicsDoNotForceApprovalForTheWholeTask() {
+        for (text in listOf(
+            "Open deploy logs", "Show me merge conflicts", "Zoek huizen te koop in Breda",
+            "Could you please open the deploy logs?", "Toon de merge conflicten",
+        )) {
+            assertTrue(text, CommandDslParser.isRiskyLabel(text))
+            assertFalse(text, isConsequentialUtterance(text))
+            assertFalse(text, "Consequential" in conversationChoices(text, context))
+        }
+        for (text in listOf(
+            "Deploy logs", "Merge conflicts", "Koop een huis in Breda", "Open deploy logs and deploy the fix",
+            "Show me merge conflicts, then push", "Zoek huizen te koop in Breda en stuur een bericht",
+            "Open the delete dialog", "Click Send", "Klik op betalen", "Please approve the transfer",
+        )) assertTrue(text, isConsequentialUtterance(text))
     }
 
     @Test fun followUpChoosesTheNamedThreadBeforeChangingWindows() = runBlocking {
@@ -50,6 +80,7 @@ class LiveClarkRoutingTest {
         for (text in listOf(
             "Type Clark reviewed the proposal", "Typ Clark in de titel", "Clark said the job finished",
             "Clark heeft het verslag al gemaakt", "Clark, check the build, actually never mind",
+            "Laat Clark met rust", "Laat Clark niet verder zoeken",
             "Clark, onderzoek de", "Hey Clark", "Ask Clark to", "When Clark replies, show me",
         )) assertNull(text, directClarkDecision(text, context))
     }

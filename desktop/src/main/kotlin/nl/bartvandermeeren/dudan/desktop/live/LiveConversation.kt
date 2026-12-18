@@ -27,7 +27,7 @@ data class ConversationState(
     val activeRules: List<LiveRule> = emptyList(),
 ) {
     enum class ReplyKind { Message, Question, Completed }
-    enum class Notice { Funding, Connection, Protected, ShareFirst, Routing, Handoff }
+    enum class Notice { Funding, Connection, Protected, ShareFirst, Routing, Handoff, Helper }
 }
 
 private val focusPrefix = Regex(
@@ -39,7 +39,24 @@ private val bareFocusClause = Regex(
 private val continuation = Regex("""(?i)^[,.;:\s]*(?:(?:and|en)\s+(?:then|dan|also|ook)\s+|(?:and|en|daarna|then)\s+)""")
 private val redirectPrefix = Regex("""(?i)^(?:actually|instead|no(?:[,.:!\s]+wait)?|nee(?:[,.:!\s]+(?:toch|wacht(?: even)?))?|toch|laat maar)[,.:!\s]+""")
 private val holdTask = Regex("""(?i)^(?:(?:hey )?dudan[,.:!\s]+)?(?:(?:no[,.:!\s]+)?(?:hold on|wait)|never mind|nevermind|(?:nee[,.:!\s]+)?wacht(?: even)?|laat maar)[.!]?$""")
-private val approvalResponse = Regex("""(?i)(?:approve|bevestig)[,\s]+(\d(?:\s*\d){3})[.!]?""")
+private val approvalResponse = Regex("""(?i)(?:(?:yes|ja)[,\s]+)?(?:approve|bevestig)[,\s]+(.+?)[.!]?""")
+private val spokenSeparators = Regex("""[,\s]+""")
+
+/** Speech can render the same four digits as "4821", "4, 8, 2, 1" or "vier acht twee één". */
+internal fun spokenApprovalCode(text: String): Int? {
+    val spoken = approvalResponse.matchEntire(text)?.groupValues?.get(1) ?: return null
+    val digits = buildString {
+        for (part in spoken.lowercase().split(spokenSeparators)) {
+            when {
+                part == "zero" || part == "nul" -> append('0')
+                part.isNotEmpty() && part.all { it in '0'..'9' } -> append(part)
+                else -> append(countWords[part]?.takeIf { it <= 9 } ?: return null)
+            }
+        }
+    }
+    return digits.takeIf { it.length == 4 }?.toInt()
+}
+
 private val shareResponseWithCode = Regex("""(?i)(?:share screen|deel scherm|scherm delen)[,\s]+(\d(?:\s*\d){3})[.!]?""")
 private val shareResponseBare = Regex("""(?i)^(?:(?:dudan|hey\s+dudan)[,\s]+)?(?:share screen|start sharing|share my screen|deel scherm|deel mijn scherm|scherm delen)[.!]?$""")
 private val stopSharingPhrase = Regex("""(?i)^(?:(?:dudan|hey\s+dudan)[,\s]+)?(?:stop sharing|stop screen sharing|hide screen|delen stoppen|stop scherm delen|stop met delen)[.!]?$""")
@@ -55,7 +72,7 @@ private val leadingBareTldAfterDot = Regex(
     """(?i)^(?:nl|com|org|net|io|dev|ai|eu|co|app|gg|tv|be|de|uk|gov|edu)(?=$|[\s.,!?;:])""",
 )
 private val incompleteRuleOpenerPattern = Regex(
-    """(?i)^(?:(?:hey|hi|ok|okay|oké|ja|nou|dudan|please|alsjeblieft)[,:\s]+)*(?:whenever|when\s+(?:i|clark)\b|every time|while we(?:'re| are)|wanneer|elke keer|als clark|tijdens (?:dit|deze))[^?!]{1,50}[,.:;]?$""",
+    """(?i)^(?:(?:hey|hi|ok|okay|oké|ja|nou|dudan|please|alsjeblieft)[,:\s]+)*(?:(?:whenever|when|every time)\s+(?:i (?:say|ask|tell you)|clark (?:asks|needs|finishes))\b[^?!]{1,50}|(?:wanneer|elke keer als|als)\s+(?:ik [^?!]{1,40} (?:zeg|vraag)|clark [^?!]{1,40}))[,.:;]?$""",
 )
 private val explicitDesktopAddress = Regex(
     """(?i)^(?:(?:hey|hé|hi|hoi|ok|oké|okay|actually|eigenlijk|please)[,.\s]+)*(?:dudan|type|typ|dictate|dicteer)\b""",
@@ -100,6 +117,10 @@ internal class LiveConversation(
     private val onRuleEvent: ((LiveRule) -> Unit)? = null,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val controls: LiveControlsLookup? = null,
+    private val research: LiveResearch? = null,
+    private val trace: (String) -> Unit = {},
+    private val resetCues: () -> Unit = {},
+    private val stopCues: () -> Unit = {},
 ) {
     private val codes = java.security.SecureRandom()
     private val mutable = MutableStateFlow(ConversationState())
@@ -123,6 +144,9 @@ internal class LiveConversation(
         ),
     )
     private lateinit var routing: CompletableJob
+    @Volatile private var connection = 0L
+    private var orderOffset = 0L
+    private var retriedAt: Long? = null
     private var sequence = 0L
     private var accepted = 0L
     private var currentRisk = ActionRisk.Safe
@@ -166,6 +190,9 @@ internal class LiveConversation(
         ruleEngine.clear()
         accepted = 0L
         sequence = 0L
+        orderOffset = 0L
+        retriedAt = null
+        trace("session.start")
         currentRisk = ActionRisk.Safe
         autoShareOnReady = shareImmediately
         lastObservedWindowKey = ""
@@ -184,22 +211,36 @@ internal class LiveConversation(
         watchdog = scope.launch {
             if (value.openAiApiKey.isBlank()) return@launch stop(ConversationState.Notice.Funding)
             var tick = 0
+            var missedChecks = 0
             try {
                 while (isActive && epoch == id) {
-                    val unlocked = helper.isRunning && helper.isDesktopUnlocked()
+                    if (!helper.isRunning) return@launch stop(ConversationState.Notice.Protected)
+                    val unlocked = helper.isDesktopUnlocked()
                     ensureActive()
-                    if (!unlocked) return@launch stop(ConversationState.Notice.Protected)
+                    when (unlocked) {
+                        true -> missedChecks = 0
+                        false -> return@launch stop(ConversationState.Notice.Protected)
+                        null -> {
+                            trace("helper.check-timeout")
+                            if (++missedChecks >= 3) return@launch stop(ConversationState.Notice.Protected)
+                            delay(300)
+                            continue
+                        }
+                    }
                     state.value.preview?.let { if (!recall.contains(it)) dismissPreview() }
                     if (client == null) {
+                        val socket = ++connection
+                        trace("speech.connect")
                         val speech = factory(value.openAiApiKey.trim()) { event ->
                             val current = generation
                             scope.launch {
-                                if (id == epoch && (current == generation || event is SpeechEvent.Error || event == SpeechEvent.Ready)) {
+                                if (id == epoch && socket == connection && (current == generation || event is SpeechEvent.Error || event == SpeechEvent.Ready)) {
                                     receive(event)
                                 }
                             }
                         }
                         speech.setAudioLevelListener { level ->
+                            if (socket != connection) return@setAudioLevelListener
                             if (epoch == id && active && !state.value.paused) {
                                 onAudioLevel(level)
                             } else {
@@ -244,7 +285,7 @@ internal class LiveConversation(
 
     private suspend fun refreshContextAndKeywords() {
         if (!helper.isRunning || !state.value.connected) return
-        val windows = runCatching { helper.listWindows() }
+        val windows = if (!state.value.sharing) emptyList() else runCatching { helper.listWindows() }
             .onFailure { if (it is CancellationException) throw it }
             .getOrDefault(emptyList())
         val titles = windows.map { it.title }.filter { it.isNotBlank() }.take(16)
@@ -275,6 +316,8 @@ internal class LiveConversation(
     fun setPaused(paused: Boolean) {
         if (!active || state.value.paused == paused) return
         if (paused) {
+            resetCues()
+            research?.discardPreview(null)
             client?.discardPending()
             onAudioLevel(0f)
             unfinished.values.forEach { it.focusing?.cancel() }
@@ -315,6 +358,7 @@ internal class LiveConversation(
     private fun receive(event: SpeechEvent) {
         when (event) {
             SpeechEvent.Ready -> {
+                trace("speech.ready")
                 mutable.update { it.copy(connected = true, shareCode = codes.nextInt(9000) + 1000) }
                 onPrewarm()
                 if (autoShareOnReady && !state.value.sharing) {
@@ -326,12 +370,15 @@ internal class LiveConversation(
             }
             is SpeechEvent.Partial -> {
                 if (state.value.paused) return
+                if (event.revision == 1 && event.timing.speechStartMs > 0) {
+                    trace("speech.partial.${speechOrder(event.turnSeq)}.${event.timing.fromSpeechStartMs}")
+                }
                 speech(
                     raw = event.text,
                     final = false,
                     id = event.itemId,
                     clause = event.stableClause,
-                    order = event.turnSeq,
+                    order = speechOrder(event.turnSeq),
                     revision = event.revision,
                     stable = event.stableText,
                     earlyActionableClause = event.earlyActionableClause,
@@ -340,13 +387,47 @@ internal class LiveConversation(
             }
             is SpeechEvent.Final -> {
                 if (state.value.paused) return
-                speech(event.text, true, event.itemId, order = event.turnSeq)
+                with(event.timing) {
+                    if (committedMs > 0) {
+                        trace("speech.final.${speechOrder(event.turnSeq)}.${endpointWaitMs ?: 0}.${commitToEmitMs ?: 0}")
+                    }
+                }
+                speech(event.text, true, event.itemId, order = speechOrder(event.turnSeq))
             }
-            is SpeechEvent.Error -> stop(ConversationState.Notice.Connection)
+            is SpeechEvent.Error -> {
+                trace("speech.error." + event.failure.name)
+                val now = nowMs()
+                if (!event.failure.retryable || retriedAt?.let { now - it < 30_000 } == true) {
+                    return stop(ConversationState.Notice.Connection)
+                }
+                // Connection IDs and sequence numbers restart. Never replay pending audio
+                // or cancel an accepted task when only the recognizer went away.
+                retriedAt = now
+                connection++
+                orderOffset = sequence
+                resetCues()
+                research?.discardPreview(null)
+                unfinished.values.forEach { it.focusing?.cancel() }
+                unfinished.clear()
+                completed.clear()
+                pendingRuleLead = null
+                pendingClarkLead = null
+                mutable.update { it.copy(connected = false, transcript = "") }
+                onAudioLevel(0f)
+                val old = client
+                client = null
+                runCatching { old?.close() }
+                trace("speech.reconnect")
+                onOverlaySync(state.value)
+            }
         }
     }
 
+    private fun speechOrder(order: Long) = if (order > 0) order + orderOffset else 0L
+
     fun invalidatePending() {
+        research?.dismiss()
+        resetCues()
         controls?.clear()
         client?.discardPending()
         visuals.invalidateActions()
@@ -390,7 +471,9 @@ internal class LiveConversation(
         if (!state.value.connected || id in completed) return
         val text = raw.trim()
         if (text.isEmpty()) {
-            mutable.update { it.copy(transcript = "") }
+            if (order == 0L || order >= sequence) mutable.update { it.copy(transcript = "") }
+            if (id.isEmpty()) research?.discardPreview(null)
+            else unfinished[id]?.let { research?.discardPreview(it.number) }
             // A capture reset has no item id. Its probes must never affect later work.
             if (id.isEmpty()) {
                 unfinished.values.forEach { it.focusing?.cancel() }
@@ -402,6 +485,7 @@ internal class LiveConversation(
         val turn = unfinished.getOrPut(id) {
             val number = if (order > 0) order else sequence + 1
             sequence = maxOf(sequence, number)
+            trace("turn.$number.begin")
             Utterance(number, approvals.pending.value, nowMs())
         }
         if (revision > 0 && revision <= turn.revision) return
@@ -424,9 +508,21 @@ internal class LiveConversation(
             if (final) onOverlaySync(state.value)
         }
         if (!final) {
+            if (turn.number < accepted) return
+            if (BilingualClauseAnalyzer.isInterruptionCue(text) && (earlyActionableClause != null || text.endsWith('.')) &&
+                interrupt(text, turn.number)
+            ) return
+            if (turn.approval == null && text.endsWith('.') && liveCountChange(text) != null &&
+                research?.cue(text) == true
+            ) return
+            if (!isLikelySensitive && !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) &&
+                turn.approval == null && !acting() && ruleEngine.allRules().isEmpty() &&
+                research?.preview(turn.number, text, stable, allowNavigation = state.value.sharing) == true
+            ) return
             probe(turn, stable.trim(), clause, earlyActionableClause, isLikelySensitive)
             return
         }
+        trace("turn.${turn.number}.final")
         unfinished.remove(id)
         if (id.isNotBlank()) completed.add(id)
         if (text.length > 2000) return notice(ConversationState.Notice.Routing)
@@ -446,11 +542,11 @@ internal class LiveConversation(
             return
         }
 
-        approvalResponse.matchEntire(text)?.let {
+        spokenApprovalCode(text)?.let { code ->
             pendingClarkLead = null
             val approval = turn.approval
             if (approval != null && !approval.sendMessage && approvals.pending.value === approval &&
-                approval.code == it.groupValues[1].filter(Char::isDigit).toInt()) {
+                approval.code == code) {
                 approvals.respond(approval.id, true)
             }
             return
@@ -473,6 +569,17 @@ internal class LiveConversation(
                 text
             }
         } ?: text
+
+        if (turn.approval == null && !addressed.containsMatchIn(effectiveFinalText) &&
+            pendingRuleLead == null && ruleEngine.allRules().isEmpty() && state.value.pendingQuestion.isBlank() &&
+            research?.accept(effectiveFinalText, turn.number, allowNavigation = state.value.sharing) == true
+        ) {
+            accepted = turn.number
+            turn.focusing?.cancel()
+            if (acting()) release()
+            clearSettledTranscript()
+            return
+        }
 
         // A final stop must preempt even a pending decision or a slow early gesture.
         if ((acting() || state.value.thinking > 0 || state.value.pendingQuestion.isNotBlank() ||
@@ -543,6 +650,28 @@ internal class LiveConversation(
         }
     }
 
+    /** Local PCM cues may withdraw work. Only a final instruction can start a replacement. */
+    fun interrupt(text: String, order: Long = sequence): Boolean {
+        if (!active || state.value.paused || !state.value.connected || order < accepted) return false
+        if (research?.cue(text) == true) return true
+        if (!BilingualClauseAnalyzer.isInterruptionCue(text) ||
+            (!acting() && state.value.thinking == 0 && approvals.pending.value == null &&
+                unfinished.values.none { it.focusing?.isActive == true })
+        ) return false
+        accepted = order
+        routing.cancelChildren()
+        unfinished.values.forEach { it.focusing?.cancel() }
+        approvals.invalidate()
+        release()
+        trace("turn.interrupt")
+        if (BilingualClauseAnalyzer.isHardStop(text)) {
+            memory.steer("cancel", "")
+            currentRisk = ActionRisk.Safe
+        }
+        reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
+        return true
+    }
+
     private fun localDecision(intent: ConversationIntent) =
         DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = intent)
 
@@ -561,8 +690,6 @@ internal class LiveConversation(
             action.commands.singleOrNull() is LiveCommand.TypeText && LiveSessionController.isDirectDictation(command)
         ) return command
         if (!isSafeEarlyLocalAction(action)) return null
-        // "Make it smaller" can refer to an object in a drawing, not screen zoom.
-        if (LocalCommandGrammar.normalize(command) in setOf("groter", "kleiner")) return null
         if (action is LocalActionResult.Commands) {
             val target = when (val cmd = action.commands.singleOrNull()) {
                 is LiveCommand.FocusWindow -> cmd.query
@@ -697,7 +824,9 @@ internal class LiveConversation(
             openWindows = cachedOpenWindows.take(10),
             activeRules = activeRules,
         )
+        trace("decision.begin")
         val output = gate.evaluate(input, checkNotNull(prefs))
+        trace("decision." + (output.intent?.name ?: "unknown") + "." + output.latencyMs)
         if (output.provider == "openai-decisions") {
             val estTokens = ((text.length + ctx.memory.length + 220) / 4L).coerceAtLeast(64L)
             budget?.recordDecisionCall(inputTokens = estTokens, latencyMs = output.latencyMs)
@@ -787,7 +916,7 @@ internal class LiveConversation(
 
         // 2b. General safe reversible early clause execution (OpenUrl, LaunchApp, FocusWindow, ArrangeWindow, Scroll, safe Press).
         val earlyClause = earlyActionableClause?.trim()?.takeIf { it.isNotEmpty() } ?: return
-        if (CommandDslParser.isRiskyLabel(earlyClause) ||
+        if (isConsequentialUtterance(earlyClause) ||
             addressed.containsMatchIn(earlyClause) ||
             LiveRuleEngine.looksLikeRuleStatement(earlyClause) ||
             incompleteRuleOpenerPattern.matches(earlyClause) ||
@@ -945,6 +1074,7 @@ internal class LiveConversation(
                 }
             }
             ConversationIntent.Cancel -> {
+                research?.dismiss()
                 accepted = turn.number
                 currentRisk = ActionRisk.Safe
                 approvals.invalidate()
@@ -1074,6 +1204,7 @@ internal class LiveConversation(
 
     private fun desktop(turn: Utterance, text: String, decision: DecisionOutput) {
         if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
+        research?.leaveForDesktop()
         val currentlyActing = acting()
         val standaloneLocal = LiveSessionController.matchesBackToLocation(text) ||
             grammar.matchAction(text) != null
@@ -1097,7 +1228,7 @@ internal class LiveConversation(
         approvals.invalidate()
         currentRisk = when {
             correction && currentRisk == ActionRisk.Irreversible -> currentRisk
-            CommandDslParser.isRiskyLabel(text) -> ActionRisk.Irreversible
+            isConsequentialUtterance(text) -> ActionRisk.Irreversible
             else -> decision.risk
         }
         val pendingLaunch = turn.executedPrefix.takeIf { turn.waitingForWindow }
@@ -1214,7 +1345,10 @@ internal class LiveConversation(
 
     fun stop(notice: ConversationState.Notice? = null) {
         if (!active) return
+        trace("session.stop." + (notice?.name ?: "user"))
         epoch++
+        connection++
+        stopCues()
         autoShareOnReady = false
         watchdog?.cancel()
         watchdog = null

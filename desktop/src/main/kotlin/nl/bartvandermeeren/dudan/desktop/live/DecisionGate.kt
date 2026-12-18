@@ -118,7 +118,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             )
         }
 
-        val risky = CommandDslParser.isRiskyLabel(lower)
+        val risky = isConsequentialUtterance(lower)
         val mentionsScreen = SCREEN_REF_HINTS.any { lower.contains(it) }
 
         // Explicit assistant handoff triggers ("ask <assistant> ...", "vraag assistent ...", "not for me").

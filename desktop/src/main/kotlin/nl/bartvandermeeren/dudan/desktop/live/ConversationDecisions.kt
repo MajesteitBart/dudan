@@ -54,19 +54,22 @@ data class ConversationContext(
  * Never matches dictation ("Type Clark...", "Typ Clark...", "Write Clark...") or mid-sentence mentions.
  */
 private const val GREETING = """(?:(?:hey|hi|hello|hé|he|hoi|hallo|yo|actually|eigenlijk|oh|o|ok|okay|oké|wait|wacht|and|en|ja|yes|so|dus|nou|please|alsjeblieft)[,.:!?\s]+)*"""
-private const val ASK_PREFIX = """(?:(?:dudan|can you|could you|would you|kun je|kan je|wil je|zou je|even|ook|please)[,:\s]+)*"""
+private const val ASK_PREFIX = """(?:(?:dudan|can you|could you|would you|kun je|kan je|wil je|zou je|even|ook|please|alsjeblieft)[,:\s]+)*"""
+private const val CLARK = """[ck]lark\b"""
+// A subject with a third-person verb is context for Dudan, even if a desktop command follows.
+private const val THIRD_PERSON = """(?:['’]s\b|\s+(?:said|says|has|had|is|was|did|made|created|wrote|sent|found|heeft|zei|zegt|maakte|schreef|vond|stuurde)\b)"""
 internal val addressed = Regex(
-    """(?i)^\s*$GREETING(?:(clark)\b|$ASK_PREFIX(?:(?:ask|vraag(?:\s+aan)?)\s+clark\b|(?:aan\s+)?clark\s+(?:kunnen\s+)?vragen\b))""",
+    """(?i)^\s*$GREETING(?:($CLARK)(?!$THIRD_PERSON)|$ASK_PREFIX(?:(?:ask|vraag(?:\s+aan)?|laat)\s+$CLARK|(?:aan\s+)?$CLARK\s+(?:kunnen\s+)?vragen\b))""",
 )
 
 internal fun isClarkLead(text: String): Boolean =
     addressed.matchEntire(text.trimEnd(' ', ',', '.', ':', ';', '!', '?')) != null
 
 private val directRequest = Regex(
-    """(?i)^(?:please\s+)?(?:can you|could you|would you|will you|kun je|kan je|kun jij|kan jij|wil je|zou je|""" +
+    """(?i)^(?:please\s+)?(?:(?:investigate|onderzoek)[.!?]*$|(?:can you|could you|would you|will you|kun je|kan je|kun jij|kan jij|wil je|zou je|""" +
         """what(?:['’]s)?|when|where|why|how|who|wat|wanneer|waar|waarom|hoe|wie|ben je|hoor je|are you|""" +
         """check|investigate|review|summarize|explain|reply|confirm|find|look into|take a look|write|tell me|""" +
-        """onderzoek|controleer|bekijk|zoek|kijk|schrijf|vertel|leg|bevestig|antwoord)\s+[\p{L}\d]""",
+        """onderzoek|controleer|bekijk|zoek|kijk|schrijf|vertel|leg|bevestig|antwoord)\s+[\p{L}\d])""",
 )
 private val followUpRequest = Regex(
     """(?i)^(?:what did you find|any updates?|how is it going|what(?:['’]s| is) the status|wat heb je gevonden|hoe staat het|wat is de status)\b""",
@@ -75,7 +78,8 @@ private val possibleFollowUp = Regex(
     """(?i)^(?:also|check (?:whether|if|ook|of)|kijk (?:ook|of)|controleer (?:ook|of))\b""",
 )
 private val incompleteOrRevised = Regex(
-    """(?i)\b(?:never mind|forget it|laat maar|actually|eigenlijk|instead|toch niet)\b|\b(?:to|om|and|en|of|the|de|het|een|also|ook|whether|if)[.,!?]*$""",
+    """(?i)^(?:met rust|maar|niet|geen)\b|\b(?:never mind|forget it|laat maar|actually|eigenlijk|instead|toch niet)\b|""" +
+        """\b(?:to|om|and|en|of|the|de|het|een|also|ook|whether|if)[.,!?]*$""",
 )
 
 /** Skip the routing round trip only when both the recipient and the thread are clear. */
@@ -179,8 +183,23 @@ private val EXTRA_CONSEQUENTIAL_UTTERANCE_REGEX = Regex(
     """(?i)(?<![\p{L}\d])(?:stuur|afrekenen|uninstall|restart|reboot|herstarten|afsluiten|machtig|machtigen|intrekken|submit|indienen|push|force[\s-]?push)(?![\p{L}\d])""",
 )
 
-internal fun isConsequentialUtterance(text: String): Boolean =
-    CommandDslParser.isRiskyLabel(text) || EXTRA_CONSEQUENTIAL_UTTERANCE_REGEX.containsMatchIn(text)
+private val READ_ONLY_REQUEST = Regex(
+    """(?i)^(?:open|show|view|look up|search|find|read|check|explain|toon|laat zien|bekijk|zoek|vind|lees|controleer|leg uit)\b""",
+)
+private val TOPIC_MENTION = Regex(
+    """(?i)\b(?:(?:deploy|merge|push|payment)[ -](?:logs?|history|status|reports?|conflicts?|conflicten)|te koop)\b""",
+)
+private val ANOTHER_STEP = Regex("""(?i)[;,\n]|[.!?]\s|\b(?:and|then|also|en|dan|daarna|vervolgens)\b""")
+
+/** Only narrow topic mentions in a single read-only request. Control labels always use the full risk list. */
+internal fun isConsequentialUtterance(text: String): Boolean {
+    fun sensitive(value: String) =
+        CommandDslParser.isRiskyLabel(value) || EXTRA_CONSEQUENTIAL_UTTERANCE_REGEX.containsMatchIn(value)
+    if (!sensitive(text)) return false
+    val request = LocalCommandGrammar.stripLeadingFillers(text)
+    if (!READ_ONLY_REQUEST.containsMatchIn(request) || ANOTHER_STEP.containsMatchIn(request)) return true
+    return sensitive(TOPIC_MENTION.replace(request, " "))
+}
 
 // A Clark request must never become a local instruction in its entirety, even when
 // transcription drops the comma after the name. Keep an explicit opt-out for asides.

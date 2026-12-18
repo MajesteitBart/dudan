@@ -301,6 +301,42 @@ class LiveMemoryTest {
         assertEquals("sk-priority-key", StreamingPlanner.resolveDefaultBearerToken(customOrigin))
     }
 
+    @Test fun firstPlanDoesNotQueueBehindTheWebSocketHandshake() = runBlocking {
+        val server = MockWebServer()
+        val warming = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.getHeader("Upgrade") != null) {
+                    warming.complete(Unit)
+                    release.await(5, TimeUnit.SECONDS)
+                    return MockResponse().setResponseCode(503)
+                }
+                return MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done \\\"Ready\\\"\\n\"}\n\n" +
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                )
+            }
+        }
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val planner = StreamingPlanner(http = OkHttpClient(), preferWebSocket = true)
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "test", plannerBaseUrl = server.url("/v1").toString())
+        val handshake = async { planner.prewarm(prefs) }
+        try {
+            withTimeout(3_000) { warming.await() }
+            val request = PlannerRequest("look", HelperFrame(jpegB64 = "AA=="), emptyList(), emptyList(), 1)
+            val events = withTimeout(1_500) { planner.streamPlan(request, prefs).toList() }
+            assertFalse(handshake.isCompleted)
+            assertEquals("sse", events.filterIsInstance<PlannerEvent.Complete>().single().transport)
+            assertEquals(2, server.requestCount)
+        } finally {
+            release.countDown()
+            handshake.join()
+            planner.close()
+            server.shutdown()
+        }
+    }
+
     @Test fun prewarmedWebSocketSurvivesCancellationWithResponseCancelAndSendsUiaAndVisualContext() = runBlocking {
         val server = MockWebServer()
         val upgrades = AtomicInteger(0)

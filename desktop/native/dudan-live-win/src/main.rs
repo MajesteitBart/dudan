@@ -747,7 +747,7 @@ fn worker_command(
             guard.check_action_allowed(gen)?;
             *latest = None;
         }
-        let (frame, _, ticket) = capture
+        let (frame, ticket) = capture
             .snapshot(
                 monitor,
                 max_width,
@@ -846,10 +846,13 @@ fn worker_command(
             scroll(x, y, dx, dy, &action)?;
             json!({})
         }
-        Command::TypeText { text } => {
+        Command::TypeText {
+            text,
+            browser_address,
+        } => {
             // After typing starts, a failure may mean partial delivery. Never classify it as a
             // stale planning frame that the caller can retry from the beginning.
-            type_text(&text, &action, fg_hwnd).map_err(|err| {
+            type_text(&text, &action, fg_hwnd, browser_address).map_err(|err| {
                 if err == privacy::BLOCKED {
                     err
                 } else {
