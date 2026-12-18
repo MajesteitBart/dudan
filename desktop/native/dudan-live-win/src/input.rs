@@ -2103,6 +2103,11 @@ mod tests {
     // The probe hooks swallow the events, so the cursor and focused app never see them.
     #[test]
     fn real_hooks_recognise_own_mouse_and_key_input() {
+        if std::env::var("DUDAN_REAL_DESKTOP_TEST").as_deref() != Ok("1") {
+            eprintln!("SKIPPED real hook check: requires DUDAN_REAL_DESKTOP_TEST=1 on a disposable desktop");
+            return;
+        }
+
         use std::sync::atomic::AtomicUsize;
         use std::sync::mpsc;
         use windows::Win32::Foundation::{LRESULT, WPARAM};
