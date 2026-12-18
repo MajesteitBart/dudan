@@ -655,6 +655,12 @@ internal class LiveConversation(
             if (turn.number < accepted) return skipped("superseded")
             if (turn.takenOver) return
             provisional.reconcile(turn.number, text)
+            // Only complete withdrawal phrases may bypass the model. Reuse the speech
+            // controls for stop/wait/hold on/never mind and their Dutch equivalents.
+            // They can remove authority or stop sharing, never start an action.
+            if ((earlyActionableClause != null || text.endsWith('.')) &&
+                BilingualClauseAnalyzer.isInterruptionCue(text) && interrupt(text, turn.number)
+            ) return
             if (state.value.localOnly) {
                 if (earlyActionableClause != null && text.startsWith(earlyActionableClause, true)) {
                     val tail = afterPrefix(text.drop(earlyActionableClause.length))
@@ -707,6 +713,14 @@ internal class LiveConversation(
             stopSharing()
             return
         }
+        // A complete local stop must preempt even a pending decision or a slow early gesture.
+        // Check the original words before joining an earlier lead or expanding a voice rule.
+        if (BilingualClauseAnalyzer.isInterruptionCue(text) || holdTask.matches(text)) {
+            turn.focusing?.cancel()
+            unfinished.values.forEach { it.focusing?.cancel() }
+            apply(turn, text, localDecision(ConversationIntent.Cancel))
+            return
+        }
 
         spokenApprovalCode(text)?.let { code ->
             pendingClarkLead = null
@@ -747,20 +761,10 @@ internal class LiveConversation(
             return
         }
 
-        // A final stop must preempt even a pending decision or a slow early gesture.
-        if (state.value.localOnly && (acting() || state.value.thinking > 0 || state.value.pendingQuestion.isNotBlank() ||
-                approvals.pending.value != null || unfinished.values.any { it.focusing?.isActive == true } ||
-                turn.focusing?.isActive == true) &&
-            (grammar.match(effectiveFinalText) == listOf(LiveCommand.Stop) || holdTask.matches(effectiveFinalText))
-        ) {
-            turn.focusing?.cancel()
-            unfinished.values.forEach { it.focusing?.cancel() }
-            apply(turn, effectiveFinalText, localDecision(ConversationIntent.Cancel))
-            return
-        }
-
         // The first pause may have passed while the local recognizer was loading.
         if (state.value.localOnly && effectiveFinalText == text) localSwitch(turn, text, partial = false)
+        // Count other work before launchRoute adds this classification to the thinking count.
+        val protectWork = workInProgress(turn)
         launchRoute(thinking = true) {
             turn.focusing?.join()
             if (turn.number < accepted) return@launchRoute skipped("superseded")
@@ -829,13 +833,15 @@ internal class LiveConversation(
                 }
                 val job = coroutineContext.job
                 deciding[turn.number] = job
+                val protected = protectWork || acting() || approvals.pending.value != null
                 val decision = try {
-                    decide(remaining, hadApproval = turn.approval != null)
+                    decide(remaining, hadApproval = turn.approval != null, protectWork = protected)
                 } finally {
                     deciding.remove(turn.number, job)
                 }
                 ensureActive()
                 if (turn.number < accepted) return@launchRoute skipped("superseded")
+                if (protected && decision.intent == null) return@launchRoute withdraw(turn, unavailable = true)
                 if (decision.intent !in listOf(ConversationIntent.Start, ConversationIntent.Replace) ||
                     decision.returnGoalId != null || decision.risk != ActionRisk.Safe
                 ) return@launchRoute apply(turn, remaining, decision)
@@ -1074,8 +1080,13 @@ internal class LiveConversation(
         }
     }
 
+    private fun workInProgress(turn: Utterance) =
+        acting() || state.value.thinking > 0 || approvals.pending.value != null ||
+            turn.focusing?.isActive == true || unfinished.values.any { it.focusing?.isActive == true }
+
     private suspend fun decide(
         text: String, stableClause: String? = null, hadApproval: Boolean = false, working: Boolean = acting(),
+        protectWork: Boolean = working,
     ): DecisionOutput {
         val obs = visuals.latestObservation()
         val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
@@ -1108,7 +1119,14 @@ internal class LiveConversation(
             activeRules = activeRules,
         )
         trace("decision.begin")
-        val output = gate.evaluate(input, checkNotNull(prefs))
+        val output = try {
+            if (protectWork) withTimeoutOrNull(1_000L) { gate.evaluate(input, checkNotNull(prefs)) }
+            else gate.evaluate(input, checkNotNull(prefs))
+        } catch (_: Exception) {
+            // A cancellation from takeover or a newer turn belongs to that turn.
+            currentCoroutineContext().ensureActive()
+            null
+        } ?: DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, provider = "unavailable")
         LiveTrace.current()?.event(
             "route.decision", "intent" to output.intent?.name, "route" to output.route.name,
             "risk" to output.risk.name, "provider" to output.provider, "latencyMs" to output.latencyMs,
@@ -1149,12 +1167,13 @@ internal class LiveConversation(
         }
         provisional.offer(turn.number, prefix) {
             scope.launch(routing + LiveTrace.context(), start = CoroutineStart.UNDISPATCHED) {
-                val working = acting() || approvals.pending.value != null || deciding.keys.any { it < turn.number }
+                val working = workInProgress(turn)
                 val result = decide(text, prefix, hadApproval = turn.approval != null, working = working)
                 ensureActive()
                 if (!StableClausePolicy.stillPresent(turn.latest, prefix) || turn.number < accepted || turn.takenOver ||
                     !state.value.sharing || state.value.paused || turn.number < sequence
                 ) return@launch
+                if (working && result.intent == null) return@launch withdraw(turn, unavailable = true)
                 when (StableClausePolicy.effect(result, working)) {
                     StableClausePolicy.Effect.Wait -> return@launch
                     StableClausePolicy.Effect.Withdraw -> {
@@ -1402,6 +1421,23 @@ internal class LiveConversation(
         }
     }
 
+    private fun withdraw(turn: Utterance, unavailable: Boolean = false) {
+        accepted = turn.number
+        approvals.invalidate()
+        release()
+        replies?.cancel()
+        unfinished.values.filter { it.number <= turn.number }.forEach { it.focusing?.cancel() }
+        research?.dismiss()
+        goals.suspendCurrent()
+        currentRisk = ActionRisk.Safe
+        mutable.update { it.copy(pendingQuestion = "") }
+        memory.steer("cancel", "")
+        reply(if (unavailable) liveText(
+            "Task stopped. I can’t understand corrections right now.",
+            "Taak gestopt. Ik kan correcties nu niet begrijpen.",
+        ) else liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
+    }
+
     private fun apply(turn: Utterance, text: String, decision: DecisionOutput) {
         LiveTrace.current()?.event("route.apply", "intent" to decision.intent?.name, "provider" to decision.provider)
         when (val intent = decision.intent) {
@@ -1437,18 +1473,7 @@ internal class LiveConversation(
                     notice(ConversationState.Notice.Routing)
                 }
             }
-            ConversationIntent.Cancel -> {
-                research?.dismiss()
-                goals.suspendCurrent()
-                accepted = turn.number
-                currentRisk = ActionRisk.Safe
-                approvals.invalidate()
-                replies?.cancel()
-                mutable.update { it.copy(pendingQuestion = "") }
-                memory.steer("cancel", "")
-                release()
-                reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
-            }
+            ConversationIntent.Cancel -> withdraw(turn)
             ConversationIntent.Question -> {
                 if (whatChangedPhrase.containsMatchIn(text)) {
                     val secs = windowSecondsPhrase.find(text)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 300) ?: 15

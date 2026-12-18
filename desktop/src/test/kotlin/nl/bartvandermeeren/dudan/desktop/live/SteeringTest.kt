@@ -125,6 +125,40 @@ class SteeringTest {
         }
     }
 
+    @Test fun unavailableCorrectionsCannotLeaveWorkRunningBeyondOneSecond() = runTest {
+        for (partial in listOf(false, true)) {
+            val fixture = Fixture()
+            val live = fixture.start(this)
+            fixture.active = backgroundScope.launch { awaitCancellation() }
+            fixture.decide = { delay(5_000); ConversationIntent.Ignore }
+            if (partial) live.stableClauses.offer("aside", 1, 1, "Dat is prima", "Dat is prima", false)
+            else live.speech("Dat is prima", true, "aside")
+            advanceTimeBy(999)
+            assertTrue(fixture.active!!.isActive)
+            advanceTimeBy(1)
+            runCurrent()
+            assertFalse(fixture.active!!.isActive)
+            assertEquals(1, fixture.releases)
+            assertTrue(live.state.value.reply.contains("correction", true))
+            assertTrue(fixture.dispatched.isEmpty())
+            live.stop()
+        }
+    }
+
+    @Test fun localWithdrawalWorksWithoutCallingTheModel() = runTest {
+        for (words in listOf("Stop.", "Wait.", "Hold on", "Never mind", "Wacht", "Laat maar", "Stop sharing", "Stop met delen")) {
+            val fixture = Fixture()
+            val live = fixture.start(this)
+            fixture.active = backgroundScope.launch { awaitCancellation() }
+            live.speech(words, final = !words.endsWith('.'), id = "stop")
+            runCurrent()
+            assertFalse(words, fixture.active!!.isActive)
+            assertTrue(words, fixture.inputs.isEmpty() && fixture.dispatched.isEmpty() && fixture.early.isEmpty())
+            if (words == "Stop sharing" || words == "Stop met delen") assertFalse(live.state.value.sharing)
+            live.stop()
+        }
+    }
+
     @Test fun stableRedirectCancelsQueuedWorkWhileAsidesAndVoiceActivityLeaveItRunning() = runTest {
         val fixture = Fixture()
         val live = fixture.start(this)

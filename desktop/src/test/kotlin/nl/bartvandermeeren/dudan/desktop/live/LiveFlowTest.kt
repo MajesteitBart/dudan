@@ -5,6 +5,9 @@ import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.Script
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.TranscriptReplay
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -221,7 +224,7 @@ class LiveFlowTest {
             speech.finish("Nee. Wacht.")
             until { !base.isHelperActing }
             assertTrue(live.conversation.active)
-            assertEquals(5, script.prompts.size)
+            assertEquals(4, script.prompts.size)
             assertFalse(base.actions.any { it.startsWith("click:") })
         }
     }
@@ -247,6 +250,39 @@ class LiveFlowTest {
             assertTrue(script.prompts.first().contains("partial=true"))
             assertTrue(script.prompts.last().endsWith("type hello"))
             assertTrue(script.plans.isEmpty())
+        }
+    }
+
+    @Test fun localStopsAndAnUnavailableDecisionBothWithdrawActiveInput() {
+        for (words in listOf("Stop", "Wacht", "No, that's fine")) {
+            val base = FakeLiveHelper().apply { clickDelayMs = 10_000 }
+            val started = CompletableDeferred<Unit>()
+            base.onClickStarted = { started.complete(Unit) }
+            var requests = 0
+            val unavailable = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
+                requests++
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(503).message("Unavailable").body("{}".toResponseBody()).build()
+            }.build())
+            val gate = object : DecisionBackend {
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput =
+                    if (!started.isCompleted) DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe,
+                        intent = ConversationIntent.Start) else unavailable.evaluate(input, prefs)
+            }
+            journey(base, gate) { live, script, speech ->
+                script.responses.add("click 200 200 \"Invoices\"\npress enter")
+                speech.finish("Find this month's invoices")
+                withTimeout(4_000) { started.await() }
+                val start = System.nanoTime()
+                live.conversation.speech(words, true, "withdraw")
+                withTimeout(1_100) { until { !base.isHelperActing } }
+                val elapsed = (System.nanoTime() - start) / 1_000_000.0
+                println("Offline component $words to fake helper release, ms = $elapsed")
+                val aside = words == "No, that's fine"
+                assertEquals(if (aside) 1 else 0, requests)
+                if (aside) assertTrue(live.conversation.state.value.reply.contains("correction", true))
+                assertFalse(base.actions.any { it.startsWith("click:") || it == "press:enter" })
+            }
         }
     }
 
