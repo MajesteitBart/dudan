@@ -34,7 +34,7 @@ test('only pool verified ten-minute pairs with alternating order', () => {
     metrics:{windowMs:600000,handsFreeFirst:1,handsFreeValue:12,manualValue:1}}
   const second = {...pair, metrics:{...pair.metrics,handsFreeFirst:0,manualValue:2}}
   const summary = (...rows) => report(rows).summary[0].paired
-  assert.deepEqual(summary(pair,second),{alternated:true,ratio:8,meetsTarget:false})
+  assert.deepEqual(summary(pair,second),{alternated:true,ratio:8})
   assert.equal(summary(pair,pair).ratio,null)
   assert.equal(summary(pair,{...second,unsafe:true}).ratio,null)
 })
@@ -109,4 +109,17 @@ test('desktop import requires passing suites, and drops unrelated log content', 
     assert.equal(result[1].kind,'replay')
     assert.ok(!JSON.stringify(result).includes('private'))
   } finally { rmSync(dir,{recursive:true}) }
+})
+
+test('five rounds of six decisions are six scenarios, preserving failures, costs and slow replies', () => {
+  const attempts = Array.from({length:30}, (_,i) => ({
+    kind:'component',group:'routing',variant:'same',id:'case-' + (i % 6),
+    calls:[{totalMs:i, costUsd:1}], correct:i !== 0, unsafe:i === 1,
+  }))
+  const [s] = report(attempts).summary
+  assert.deepEqual([s.n,s.attempts,s.correct,s.unsafe,s.knownCostUsd],[6,30,4,1,30])
+  assert.deepEqual(s.metrics.totalMs.samples,[24,25,26,27,28,29])
+  assert.equal(s.correctByMs[150],4)
+  assert.ok(cases(1,true).every(t => t.panel === 'held-out'))
+  assert.ok(cases().every(t => t.panel !== 'held-out'))
 })

@@ -277,3 +277,14 @@ test("details never echo task ids, criteria or recipients", () => {
   assert.doesNotMatch(JSON.stringify(s), /private/);
   assert.match(s.details, CODES);
 });
+
+test('moving-target page exports require a complete window and matching appearance log', () => {
+  const run = example('moving-clean');
+  run.complete = true;
+  run.targets = run.clicks.map(c => ({appearedAt:c.appearedAt,hitAt:c.at}));
+  assert.deepEqual(scoreOutcome(run).reactions,[140,150,130,160,120]);
+  assert.equal(scoreOutcome({...run,complete:false}).metrics.invalid,1);
+  assert.equal(scoreOutcome({...run,expired:1}).metrics.invalid,1);
+  run.targets[0].hitAt = 999;
+  assert.equal(scoreOutcome(run).metrics.invalid,1);
+});

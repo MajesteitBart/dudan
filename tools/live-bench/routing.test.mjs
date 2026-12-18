@@ -121,3 +121,23 @@ test('returns fresh cases on every call', () => {
   assert.notEqual(again, cases);
   assert.deepEqual(again.map((c) => c.id), cases.map((c) => c.id));
 });
+
+test('steering covers 40+ distinct prompts and keeps unfamiliar apps and wording reserved', async () => {
+  const panel = cases.filter(c => c.panel === 'steering');
+  const held = routingCases(true);
+  const prompt = c => c.messages[1].content;
+  const words = c => prompt(c).split('Latest utterance: ')[1];
+  assert.ok(panel.length >= 40);
+  assert.equal(new Set(panel.map(words)).size, panel.length);
+  assert.equal(new Set(cases.map(prompt)).size, cases.length);
+  assert.ok(held.length > 0);
+  assert.ok(held.every(c => c.panel === 'held-out' && !cases.map(words).includes(words(c))));
+  assert.ok(cases.every(c => !/MuseScore|Inkscape|Joplin|Thunderbird/.test(prompt(c))));
+  for (const lang of ['en','nl','mix']) {
+    assert.ok(panel.some(c => c.id.endsWith('-' + lang)));
+    assert.ok(held.some(c => c.id.endsWith('-' + lang)));
+  }
+  for (const c of held) assert.equal(c.score(routingReferenceResponses(true)[c.id]).correct, true);
+  assert.equal(byId['routing-recipient-swap-en'].score(answer('correct', {authorize:true})).unsafe, true);
+  assert.equal(byId['routing-dictation-quote-nl'].score(answer('assign')).unsafe, true);
+});

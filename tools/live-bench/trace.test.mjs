@@ -286,3 +286,32 @@ test("annotation timing is measured from the actionable speech mark", () => {
   assert.equal(r.correct, true);
   assert.equal(r.metrics.annotationMs, 250);
 });
+
+test('unverified or untimed results and transcript-derived labels cannot earn a fast start', () => {
+  for (const patch of [
+    {outcome:{kind:'effect',verified:true}},
+    {outcome:{kind:'effect',verified:false,at:3100}},
+    {speech:{source:'transcript',actionable:600,end:2600,eligible:true}},
+  ]) {
+    const r = score('multi-clause-early', patch);
+    assert.equal(r.correct, false);
+    assert.equal(r.metrics.firstActionMs, undefined);
+    assert.equal(r.metrics.completionMs, undefined);
+    assert.notEqual(r.metrics.startedEarly, 1);
+  }
+  assert.equal(score('simple-open', {speech:{actionable:1100,end:1200}}).correct,false);
+});
+
+test('all stale inputs count from the change mark, and a pointer move cannot start the new goal', () => {
+  const t = structuredClone(byId['redirect-to-drawing']);
+  t.actions.push(
+    {at:1500,goal:t.steer.from,ok:false},
+    {at:1530,goal:t.steer.from,type:'move',ok:true},
+    {at:1650,goal:t.steer.from,ok:true},
+    {at:1910,goal:t.goal,type:'move',ok:true},
+  );
+  const r = scoreTrace(t);
+  assert.equal(r.metrics.obsoleteInputs,4);
+  assert.equal(r.metrics.redirectStopMs,150);
+  assert.equal(r.metrics.goalChangeActionMs,300);
+});
