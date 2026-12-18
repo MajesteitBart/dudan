@@ -20,11 +20,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
-    IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, UpdateLayeredWindowIndirect,
-    MSG, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetTimer, SetWindowDisplayAffinity, ShowWindow,
+    TranslateMessage, UpdateLayeredWindowIndirect, MSG, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 #[path = "annotation_anchor.rs"]
@@ -65,6 +66,7 @@ pub fn parse_color_hex(raw: Option<&str>, fallback: u32) -> u32 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowAnchorState {
+    owner: u32,
     pub exists: bool,
     pub visible: bool,
     pub minimized: bool,
@@ -99,20 +101,14 @@ fn resolve_annotation_bounds(
 }
 
 unsafe fn query_window_anchor_state(hwnd_raw: i64) -> WindowAnchorState {
-    if hwnd_raw <= 0 {
+    let hwnd = HWND(hwnd_raw as _);
+    let mut owner = 0;
+    if hwnd_raw == 0
+        || !IsWindow(Some(hwnd)).as_bool()
+        || GetWindowThreadProcessId(hwnd, Some(&mut owner)) == 0
+    {
         return WindowAnchorState {
-            exists: false,
-            visible: false,
-            minimized: false,
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-    }
-    let hwnd = HWND(hwnd_raw as usize as *mut std::ffi::c_void);
-    if !IsWindow(Some(hwnd)).as_bool() {
-        return WindowAnchorState {
+            owner: 0,
             exists: false,
             visible: false,
             minimized: false,
@@ -127,8 +123,12 @@ unsafe fn query_window_anchor_state(hwnd_raw: i64) -> WindowAnchorState {
     let mut rect = RECT::default();
     let got_rect = GetWindowRect(hwnd, &mut rect).is_ok();
     WindowAnchorState {
+        owner,
         exists: true,
-        visible: visible && got_rect,
+        visible: visible
+            && got_rect
+            && crate::privacy::shareable(hwnd)
+            && crate::privacy::unlocked_cached(),
         minimized,
         left: rect.left,
         top: rect.top,
@@ -139,6 +139,7 @@ unsafe fn query_window_anchor_state(hwnd_raw: i64) -> WindowAnchorState {
 
 #[derive(Clone, Debug)]
 struct LiveAnnotation {
+    owner: u32,
     dto: AnnotationDto,
     created_at: Instant,
     element: Option<Observation>,
@@ -146,6 +147,10 @@ struct LiveAnnotation {
 }
 
 impl LiveAnnotation {
+    fn belongs_to(&self, state: WindowAnchorState) -> bool {
+        state.exists && self.owner != 0 && state.owner == self.owner
+    }
+
     fn expired(&self, now: Instant) -> bool {
         self.dto.ttl_ms.is_some_and(|ttl| {
             ttl != 0
@@ -1643,10 +1648,16 @@ impl OverlayRunner {
         mut dto: AnnotationDto,
         requested: Instant,
     ) -> LiveAnnotation {
+        let mut owner = 0;
         if let Some(h) = dto.anchor_hwnd.filter(|&h| h != 0) {
-            if dto.rel_x.is_none() && dto.rel_y.is_none() {
-                let st = query_window_anchor_state(h);
-                if st.exists && st.visible && !st.minimized {
+            let st = query_window_anchor_state(h);
+            if st.exists
+                && !crate::privacy::is_protected_process(&crate::input::process_name_for_hwnd(
+                    HWND(h as _),
+                ))
+            {
+                owner = st.owner;
+                if dto.rel_x.is_none() && dto.rel_y.is_none() && st.visible && !st.minimized {
                     dto.rel_x = dto.x.checked_sub(st.left);
                     dto.rel_y = dto.y.checked_sub(st.top);
                     dto.anchor_width = st.right.checked_sub(st.left);
@@ -1654,12 +1665,13 @@ impl OverlayRunner {
                 }
             }
         }
-        let element = dto.element.as_ref().map(|expected| {
+        let element = dto.element.as_ref().filter(|_| owner != 0).map(|expected| {
             self.tracker
                 .get_or_insert_with(Tracker::start)
-                .bind(&dto, expected)
+                .bind(&dto, owner, expected)
         });
         LiveAnnotation {
+            owner,
             dto,
             created_at: requested,
             element,
@@ -1798,24 +1810,23 @@ impl OverlayRunner {
         let mut resolved_annotations: Vec<ResolvedAnnotation> =
             Vec::with_capacity(self.annotations.len());
         self.annotations.retain(|ann| {
-            if ann.expired(now) || ann.element.as_ref().is_some_and(|e| e.read(now) == Position::Gone) {
-                if !ann.presented {
-                    (self.emit)(serde_json::json!({"event": "annotation_dropped", "annotation_id": ann.dto.id}));
-                }
-                return false;
+            let keep = !ann.expired(now)
+                && !ann
+                    .element
+                    .as_ref()
+                    .is_some_and(|e| e.read(now) == Position::Gone)
+                && ann.dto.anchor_hwnd.filter(|&h| h != 0).is_none_or(|h| {
+                    let st = *anchor_cache
+                        .entry(h)
+                        .or_insert_with(|| query_window_anchor_state(h));
+                    ann.belongs_to(st)
+                });
+            if !keep && !ann.presented {
+                (self.emit)(
+                    serde_json::json!({"event": "annotation_dropped", "annotation_id": ann.dto.id}),
+                );
             }
-            if let Some(h) = ann.dto.anchor_hwnd.filter(|&h| h != 0) {
-                let st = *anchor_cache
-                    .entry(h)
-                    .or_insert_with(|| query_window_anchor_state(h));
-                if !st.exists {
-                    if !ann.presented {
-                        (self.emit)(serde_json::json!({"event": "annotation_dropped", "annotation_id": ann.dto.id}));
-                    }
-                    return false;
-                }
-            }
-            true
+            keep
         });
 
         for (index, ann) in self.annotations.iter().enumerate() {
@@ -2062,6 +2073,7 @@ mod tests {
             resolve_annotation_bounds(a, window, None).map(|r| (r.x, r.y))
         };
         let win_initial = WindowAnchorState {
+            owner: 7,
             exists: true,
             visible: true,
             minimized: false,
@@ -2116,6 +2128,7 @@ mod tests {
 
     fn synthetic_mark() -> LiveAnnotation {
         LiveAnnotation {
+            owner: 7,
             dto: serde_json::from_str(
                 r#"{"id":"a","kind":"circle","group":"left","x":200,"y":300,
                 "w":200,"h":60,"anchor_hwnd":33,"rel_x":100,"rel_y":200,
@@ -2132,6 +2145,7 @@ mod tests {
     fn resized_window_scales_the_original_offsets_and_extent_without_drift() {
         let mark = synthetic_mark();
         let mut window = WindowAnchorState {
+            owner: 7,
             exists: true,
             visible: true,
             minimized: false,
@@ -2148,6 +2162,11 @@ mod tests {
                 width: 300,
                 height: 30
             })
+        );
+        assert!(mark.belongs_to(window));
+        assert!(
+            !mark.belongs_to(WindowAnchorState { owner: 8, ..window }),
+            "reused HWND"
         );
         window.right = -920;
         window.bottom = -300;
@@ -2170,6 +2189,7 @@ mod tests {
             control_type: "listitem".into(),
         });
         let mut window = WindowAnchorState {
+            owner: 7,
             exists: true,
             visible: true,
             minimized: false,

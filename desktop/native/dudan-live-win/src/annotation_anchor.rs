@@ -4,7 +4,7 @@ use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, UIA_E_ELEMENTNOTAVAILABLE,
@@ -12,9 +12,8 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
 
 use super::{query_window_anchor_state, WindowAnchorState};
-use crate::input::process_name_for_hwnd;
 use crate::protocol::{AnnotationDto, AnnotationElement, RectDto};
-use crate::{privacy, uia};
+use crate::uia;
 
 const POLL: Duration = Duration::from_millis(25);
 const STALE: Duration = Duration::from_millis(100);
@@ -44,6 +43,7 @@ impl Observation {
 }
 
 struct Target {
+    owner: u32,
     hwnd: i64,
     expected: AnnotationElement,
     initial: RectDto,
@@ -66,9 +66,15 @@ impl Tracker {
         Self(tx)
     }
 
-    pub(super) fn bind(&self, dto: &AnnotationDto, expected: &AnnotationElement) -> Observation {
+    pub(super) fn bind(
+        &self,
+        dto: &AnnotationDto,
+        owner: u32,
+        expected: &AnnotationElement,
+    ) -> Observation {
         let result = Observation(Arc::new(Mutex::new((Instant::now(), Position::Hidden))));
         let target = Target {
+            owner,
             hwnd: dto.anchor_hwnd.unwrap_or_default(),
             expected: expected.clone(),
             initial: RectDto {
@@ -221,15 +227,10 @@ unsafe fn observe(
     bound: &mut Option<IUIAutomationElement>,
 ) -> Position {
     let window = query_window_anchor_state(target.hwnd);
-    if !window.exists {
+    if !window.exists || window.owner != target.owner {
         return Position::Gone;
     }
-    let hwnd = HWND(target.hwnd as _);
-    if !window.visible
-        || window.minimized
-        || !privacy::unlocked_cached()
-        || !privacy::shareable(hwnd)
-    {
+    if !window.visible || window.minimized {
         return Position::Hidden;
     }
     let current = if let Some(old) = bound.as_ref() {
@@ -255,9 +256,6 @@ unsafe fn observe(
         }
         rect
     } else {
-        if privacy::is_protected_process(&process_name_for_hwnd(hwnd)) {
-            return Position::Gone;
-        }
         if !uncovered(target.hwnd, target.initial) {
             return Position::Hidden;
         }

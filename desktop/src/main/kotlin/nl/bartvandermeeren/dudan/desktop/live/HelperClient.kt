@@ -1331,6 +1331,8 @@ class NativeHelperClient(
 
     override suspend fun overlayAnnotations(annotations: List<LiveOverlayAnnotation>, mode: String) {
         if (!isRunning) return
+        // Older helpers interpret unknown selectors as a replacement, clearing other marks.
+        if (mode == "remove" || mode == "remove_last") check("annotation_frames" in capabilities)
         call(buildJsonObject {
             put("cmd", "overlay_annotations")
             put("mode", mode)

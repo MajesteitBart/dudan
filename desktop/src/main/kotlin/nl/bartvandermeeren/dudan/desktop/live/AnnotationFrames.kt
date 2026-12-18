@@ -26,8 +26,10 @@ internal class AnnotationFrames {
         check(pending.putIfAbsent(mark.id, frame) == null)
         var visible = false
         try {
-            helper.overlayAnnotations(listOf(mark), "upsert")
-            val elapsed = withTimeoutOrNull(500L) { frame.await() } ?: throw MissingAnnotationTarget()
+            val elapsed = withTimeoutOrNull(500L) {
+                helper.overlayAnnotations(listOf(mark), "upsert")
+                frame.await()
+            } ?: throw MissingAnnotationTarget()
             visible = true
             LiveTrace.current()?.event("annotation.visible", "renderMs" to elapsed, "id" to mark.id)
             return elapsed

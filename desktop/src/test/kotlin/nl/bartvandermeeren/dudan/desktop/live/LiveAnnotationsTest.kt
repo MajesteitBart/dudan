@@ -4,16 +4,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import org.junit.Assert.*
 import org.junit.Test
@@ -111,6 +111,21 @@ class LiveAnnotationsTest {
         val pending = async(start = CoroutineStart.UNDISPATCHED) { frames.present(helper, mark.copy(id = "later")) }
         pending.cancelAndJoin()
         assertEquals(listOf(mark), fake.annotations.toList())
+    }
+
+    @Test fun aStalledQueueCannotHoldThePlannerOrLeaveALateMark() = runBlocking {
+        val fake = FakeLiveHelper().apply { start() }
+        val helper = object : LiveHelper by fake {
+            override suspend fun overlayAnnotations(annotations: List<LiveOverlayAnnotation>, mode: String) {
+                fake.overlayAnnotations(annotations, mode)
+                if (mode == "upsert") delay(10_000)
+            }
+        }
+        val error = withTimeout(3_000) {
+            runCatching { AnnotationFrames().present(helper, LiveOverlayAnnotation("slow", "pin", 1, 2)) }.exceptionOrNull()
+        }
+        assertTrue(error is MissingAnnotationTarget)
+        assertTrue(fake.annotations.isEmpty())
     }
 
     @Test fun screenQuestionSharesOnlyCurrentPositionsAndCanOnlyLeaveATemporaryNote() = runBlocking {
