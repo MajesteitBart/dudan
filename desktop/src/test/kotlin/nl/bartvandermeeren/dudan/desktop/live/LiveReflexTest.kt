@@ -71,11 +71,11 @@ class LiveReflexTest {
         val started = CompletableDeferred<Unit>()
         val finished = CompletableDeferred<Unit>()
         val helper = object : LiveHelper by base {
-            override suspend fun reflex(rule: JsonObject, gen: Long): Int {
+            override suspend fun reflex(rule: JsonObject, gen: Long): ReflexResult {
                 assertTrue(started.complete(Unit))
                 try {
                     if (exit != Exit.Complete) awaitCancellation()
-                    return 17
+                    return ReflexResult(17, "foreground_changed")
                 } finally {
                     finished.complete(Unit)
                 }

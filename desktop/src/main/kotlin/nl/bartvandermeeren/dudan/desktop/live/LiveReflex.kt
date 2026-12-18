@@ -18,6 +18,8 @@ reflex <centerX> <centerY> <width> <height> <seconds> <maxClicks> "<label>" for 
 Use 1-65 seconds and 1-1200 clicks. Respect shorter requested limits, default 60 seconds and 1200 clicks. The first example must be visible and unique. Ask if it is missing, ambiguous or unsafe.
 """
 
+data class ReflexResult(val clicks: Int, val reason: String)
+
 internal data class ReflexCommand(
     val elementId: Int?,
     val crop: HelperRect?,

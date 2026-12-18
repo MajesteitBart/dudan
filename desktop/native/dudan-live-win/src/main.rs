@@ -331,7 +331,9 @@ fn main() {
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
-                    if matches!(&result, Err(error) if error == privacy::BLOCKED) {
+                    if matches!(&result, Err(error) if error == privacy::BLOCKED)
+                        || matches!(&result, Ok(data) if data["reason"] == privacy::BLOCKED)
+                    {
                         guard.cancel_for_generation(Some(generation));
                         ticket = None;
                         out_queue.block_stream(&capture);
@@ -811,7 +813,7 @@ fn worker_command(
     let mut is_launch = false;
 
     let response_data = match cmd {
-        Command::Reflex { rule } => return reflex::run(rule, &action, capture),
+        Command::Reflex { rule } => return Ok(reflex::run(rule, &action, capture)),
         Command::Move { x, y, speed } => {
             move_cursor(x, y, CursorSpeed::parse(speed.as_deref()), &action)?;
             json!({})

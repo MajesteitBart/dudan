@@ -73,6 +73,22 @@ test('seeded run includes motion, lookalikes and short appearances, with one hit
   assert.ok(page.run.clicks.some((c, i) => c.center.x !== page.run.targets[i].x));
 });
 
+test('seeded layouts stay identical across different reaction times', () => {
+  function layouts(delay) {
+    const page = exercise();
+    page.click(0);
+    for (let i = 0; i < 400; i++) {
+      page.tick(16);
+      page.tick(delay);
+      page.click(1);
+    }
+    return Array.from(page.run.targets, ({x, y, motion, lifetime, decoy}) =>
+      [x, y, motion, lifetime, decoy?.x, decoy?.y, decoy?.style]);
+  }
+  const fast = layouts(1), slow = layouts(96);
+  for (let i = 0; i < fast.length; i++) assert.deepEqual(fast[i], slow[i], 'target ' + i);
+});
+
 test('incomplete and inconsistent records cannot claim a 60-second result', () => {
   const page = exercise();
   page.click(0);

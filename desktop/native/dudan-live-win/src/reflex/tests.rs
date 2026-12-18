@@ -1,6 +1,59 @@
 use super::*;
 use crate::protocol::Envelope;
 
+#[test]
+fn transient_observations_skip_only_the_candidate() {
+    let mut clicks = 0;
+    record_candidate(&mut clicks, Ok(true)).unwrap();
+    let timeout = ValidateUiElementResult {
+        hwnd: 42,
+        valid: false,
+        element: None,
+        reason: Some("timed_out".into()),
+        uia_ms: 80,
+        capture_ms: 80,
+    };
+    assert_eq!(
+        verified_hit(43, timeout.clone()).unwrap_err(),
+        "target covered"
+    );
+    let candidate = verified_hit(42, timeout).map(|_| panic!("unverified click"));
+    record_candidate(&mut clicks, candidate).unwrap();
+    for reason in [
+        "uia worker unavailable",
+        "ui automation unavailable",
+        "BitBlt failed",
+    ] {
+        record_candidate(&mut clicks, Err(reason.into())).unwrap();
+    }
+    record_candidate(&mut clicks, Ok(false)).unwrap();
+    record_candidate(&mut clicks, Ok(true)).unwrap();
+    assert_eq!(
+        report(clicks, Ok("limit")),
+        serde_json::json!({"clicks":2, "reason":"limit"})
+    );
+}
+
+#[test]
+fn safety_stops_and_uncertain_input_keep_the_count_and_reason() {
+    for reason in [
+        "foreground_changed",
+        "target covered",
+        "surface changed",
+        "takeover",
+        "instruction no longer owns input",
+        privacy::BLOCKED,
+        "partial input delivery",
+    ] {
+        let mut clicks = 17;
+        let outcome = record_candidate(&mut clicks, Err(reason.into())).map(|_| "timeout");
+        assert_eq!(
+            report(clicks, outcome),
+            serde_json::json!({"clicks":17, "reason":reason})
+        );
+    }
+}
+
 const AREA: Rect = Rect {
     x: -1280,
     y: -80,

@@ -7,7 +7,7 @@ use crate::capture::{capture_gdi_rect, enumerate_monitors, CaptureService, Ticke
 use crate::input::{active_window_info, click, move_cursor, Action, CursorSpeed, InputGuard};
 use crate::privacy;
 use crate::protocol::{MonitorInfo, RectDto as Rect, UiElementDto};
-use crate::uia::UiaService;
+use crate::uia::{UiaService, ValidateUiElementResult};
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 use vision::{center, contains, Changes, Detector, Frame, Signature};
@@ -136,9 +136,21 @@ fn hit_test(uia: &UiaService, rule: &Rule, point: (i32, i32)) -> Result<UiElemen
         rule.element.as_ref().map(|e| e.role.clone()),
         Some(50),
     )?;
+    verified_hit(rule.hwnd, result)
+}
+
+fn verified_hit(hwnd: u64, result: ValidateUiElementResult) -> Result<UiElementDto, String> {
+    if result.hwnd as u64 != hwnd
+        || result
+            .element
+            .as_ref()
+            .is_some_and(|el| el.hwnd as u64 != hwnd)
+    {
+        return Err("target covered".into());
+    }
     result
         .element
-        .filter(|el| result.valid && el.hwnd as u64 == rule.hwnd)
+        .filter(|_| result.valid)
         .ok_or_else(|| "unverified pointer target".into())
 }
 
@@ -301,11 +313,40 @@ fn nearby(a: Rect, b: Rect) -> bool {
     (x - u).abs() <= a.width / 3 && (y - v).abs() <= a.height / 3
 }
 
-pub fn run(
+// Only a failed observation can be skipped. Never retry an input error or a
+// failed ownership, foreground, privacy or window-coverage check.
+fn record_candidate(clicks: &mut u32, result: Result<bool, String>) -> Result<(), String> {
+    match result {
+        Ok(true) => *clicks += 1,
+        Ok(false) => (),
+        Err(e) => match e.as_str() {
+            "unverified pointer target"
+            | "uia worker unavailable"
+            | "ui automation unavailable"
+            | "BitBlt failed" => (),
+            _ => return Err(e),
+        },
+    }
+    Ok(())
+}
+
+fn report(clicks: u32, outcome: Result<&str, String>) -> serde_json::Value {
+    let reason = outcome.as_deref().unwrap_or_else(String::as_str);
+    serde_json::json!({"clicks": clicks, "reason": reason})
+}
+
+pub fn run(rule: Rule, action: &Action, capture: &CaptureService) -> serde_json::Value {
+    let mut clicks = 0;
+    let outcome = run_rule(rule, action, capture, &mut clicks);
+    report(clicks, outcome)
+}
+
+fn run_rule(
     rule: Rule,
     action: &Action,
     capture: &CaptureService,
-) -> Result<serde_json::Value, String> {
+    clicks: &mut u32,
+) -> Result<&'static str, String> {
     rule.validate()?;
     action.check_start()?;
     let gen = action.ticket.gen;
@@ -392,8 +433,7 @@ pub fn run(
         t.allow_hwnd_change = false;
         t
     };
-    let mut clicks = 0;
-    while clicks < rule.limit && Instant::now() < deadline {
+    let mut candidate = || {
         check()?;
         let started = Instant::now();
         let frame = poll(capture, &monitors, rule.monitor, area, &mut pixels)?;
@@ -403,7 +443,7 @@ pub fn run(
             hit_window(rule.hwnd, point)?;
             let movement = ticket(started);
             if !movement.fresh() {
-                continue;
+                return Ok(false);
             }
             move_cursor(
                 point.0,
@@ -428,7 +468,7 @@ pub fn run(
                 |_| control.ok_or_else(|| "missing control".into()),
                 true,
             )?;
-            if watch.issue(proposed, fresh, |current| {
+            return watch.issue(proposed, fresh, |current| {
                 let hit = if point == current {
                     hit
                 } else {
@@ -455,14 +495,20 @@ pub fn run(
                         ticket: &proof,
                     },
                 )
-            })? {
-                clicks += 1;
-            }
+            });
         }
+        Ok(false)
+    };
+    while *clicks < rule.limit && Instant::now() < deadline {
+        record_candidate(clicks, candidate())?;
         std::thread::sleep(Duration::from_millis(8));
     }
     uia.shutdown();
-    Ok(serde_json::json!({"clicks":clicks}))
+    Ok(if *clicks == rule.limit {
+        "limit"
+    } else {
+        "timeout"
+    })
 }
 
 #[cfg(test)]

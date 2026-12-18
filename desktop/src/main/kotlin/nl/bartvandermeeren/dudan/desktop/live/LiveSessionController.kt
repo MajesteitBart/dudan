@@ -3224,8 +3224,9 @@ class LiveSessionController(
         _state.update { it.copy(phase = LivePhase.Acting, statusText = target.caption, distilledTask = target.caption) }
         updateOverlay("acting", target.caption, subPill = target.caption, monitor = frame.monitorIndex)
         checkExecutionCurrent(run.execGen)
-        val count = helper.guardedInput(reviewed, run.actionGen) { helper.reflex(target.rule, run.actionGen) }
+        val (count, reason) = helper.guardedInput(reviewed, run.actionGen) { helper.reflex(target.rule, run.actionGen) }
         checkExecutionCurrent(run.execGen)
+        LiveTrace.current()?.event("reflex.stopped", "clicks" to count, "reason" to reason)
         run.commandsRun += count
         run.finalCaption = liveText("Rule stopped after $count clicks.", "Regel gestopt na $count klikken.")
     }

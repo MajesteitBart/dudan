@@ -401,7 +401,7 @@ interface LiveHelper {
     ): ValidateUiElementResult = ValidateUiElementResult(valid = false)
     suspend fun move(x: Int, y: Int, speed: CursorSpeed, gen: Long? = null)
     suspend fun click(x: Int, y: Int, button: String = "left", count: Int = 1, speed: CursorSpeed, gen: Long? = null)
-    suspend fun reflex(rule: JsonObject, gen: Long): Int = error("Visual rules unavailable")
+    suspend fun reflex(rule: JsonObject, gen: Long): ReflexResult = error("Visual rules unavailable")
     suspend fun drag(x1: Int, y1: Int, x2: Int, y2: Int, button: String = "left", speed: CursorSpeed, gen: Long? = null)
     suspend fun stroke(points: List<Pair<Int, Int>>, speed: CursorSpeed, gen: Long? = null) {
         throw UnsupportedOperationException("Helper does not support strokes")
@@ -1181,13 +1181,16 @@ class NativeHelperClient(
         })
     }
 
-    override suspend fun reflex(rule: JsonObject, gen: Long): Int {
+    override suspend fun reflex(rule: JsonObject, gen: Long): ReflexResult {
         val result = call(buildJsonObject {
             put("cmd", "reflex")
             put("gen", gen)
             put("rule", rule)
         }, timeoutMs = 70_000L)
-        return result.jsonObject.getValue("clicks").jsonPrimitive.content.toInt()
+        return ReflexResult(
+            result.jsonObject.getValue("clicks").jsonPrimitive.content.toInt(),
+            result.jsonObject.getValue("reason").jsonPrimitive.content,
+        )
     }
 
     override suspend fun click(x: Int, y: Int, button: String, count: Int, speed: CursorSpeed, gen: Long?) {

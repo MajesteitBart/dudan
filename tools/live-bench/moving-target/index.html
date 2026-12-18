@@ -78,8 +78,10 @@ function position() {
   return {x:Math.round(72 + random() * (width - 144)), y:Math.round(40 + random() * (height - 80))};
 }
 function next(now) {
+  // The practice disc is stationary. After that use the previous spawn point.
+  const previous = run.targets.at(-1) ?? center;
   let pos;
-  do { pos = position(); } while (Math.hypot(pos.x - center.x, pos.y - center.y) < 110);
+  do { pos = position(); } while (Math.hypot(pos.x - previous.x, pos.y - previous.y) < 110);
   target = {...pos, appearedAt:now, motion:random() < .4 ? 32 : 0, lifetime:random() < .12 ? 120 : 850};
   if (random() < .55) {
     let other;
