@@ -14,7 +14,10 @@ import org.junit.Test
 
 /** Full controller and Responses streaming parser, with in-process models and a synthetic helper. */
 class LiveExecutorTest {
-    private class Models(private val answer: (PlannerStage, String) -> String) : Interceptor {
+    private class Models(
+        private val inspectFrame: (String?) -> Unit,
+        private val answer: (PlannerStage, String) -> String,
+    ) : Interceptor {
         val calls = CopyOnWriteArrayList<PlannerStage>()
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
@@ -29,6 +32,8 @@ class LiveExecutorTest {
             val fast = stage == PlannerStage.Select || stage == PlannerStage.Verify
             assertEquals(if (fast) "gpt-6-luna" else "gpt-6.1-terra", body.getValue("model").jsonPrimitive.content)
             val content = body.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray
+            inspectFrame(content.lastOrNull { "image_url" in it.jsonObject }
+                ?.jsonObject?.getValue("image_url")?.jsonPrimitive?.content?.substringAfter(','))
             val text = content.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
             calls += stage
             val commands = answer(stage, text)
@@ -43,9 +48,10 @@ class LiveExecutorTest {
         helper: LiveHelper,
         reuse: Boolean,
         expected: List<Int>,
+        inspectFrame: (String?) -> Unit = {},
         answer: (PlannerStage, String) -> String,
     ): LiveUiState = runBlocking {
-        val models = Models(answer)
+        val models = Models(inspectFrame, answer)
         val http = OkHttpClient.Builder().addInterceptor(models).build()
         val planner = StreamingPlanner(http, preferWebSocket = false, reusePlan = reuse)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -136,6 +142,126 @@ class LiveExecutorTest {
         assertEquals(listOf("click:-1800,220:left:1", "press:r", "click:-1700,280:left:1", "click:-1600,350:left:1",
             "press:multiply", "press:3", "press:enter"), base.actions.filter { it.startsWith("press:") || it.startsWith("click:") })
         assertEquals(10, base.snapshotMonitors.size)
+    }
+
+    @Test fun scientificCalculatorRecoversFromLegacyMultiplyRejectionEvenWhenUiaTimesOut() {
+        val displays = listOf("Standard 144", "Scientific 144", "12", "12 x", "12 x 3", "36")
+        val images = displays.associateWith { display ->
+            val image = java.awt.image.BufferedImage(320, 160, java.awt.image.BufferedImage.TYPE_INT_RGB)
+            val g = image.createGraphics()
+            try {
+                g.drawString(display, 30, 30)
+                g.drawString("Scientific       Square root       Multiply", 10, 100)
+            } finally {
+                g.dispose()
+            }
+            val bytes = java.io.ByteArrayOutputStream()
+            javax.imageio.ImageIO.write(image, "jpg", bytes)
+            java.util.Base64.getEncoder().encodeToString(bytes.toByteArray())
+        }
+        val template = HelperFrame(activeWindow = "Calculator", activeProcess = "fixture",
+            screenWidth = 320, screenHeight = 160, imageWidth = 320, imageHeight = 160)
+        val base = FakeLiveHelper(template).apply { strictGenerations = true }
+        var display = displays.first()
+        var observed: String? = null
+        var rejected = 0
+        val helper = object : LiveHelper by base {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long) =
+                UiElementListResult(timedOut = true)
+
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ) = base.snapshot(maxWidth, quality, includeWindows, monitor).copy(jpegB64 = images.getValue(display))
+
+            override suspend fun click(x: Int, y: Int, button: String, count: Int, speed: CursorSpeed, gen: Long?) {
+                base.click(x, y, button, count, speed, gen)
+                display = when (x) {
+                    30 -> display.replace("Standard", "Scientific")
+                    120 -> kotlin.math.sqrt(display.substringAfter("Scientific ").toDouble()).toInt().toString()
+                    200 -> "$display x"
+                    else -> error("Unexpected target")
+                }
+            }
+
+            override suspend fun press(chord: String, gen: Long?) {
+                if (chord == "multiply") {
+                    rejected++
+                    error("unknown key")
+                }
+                base.press(chord, gen)
+                display = when (chord) {
+                    "3" -> "$display 3"
+                    "enter" -> display.split(" x ").map(String::toInt).reduce(Int::times).toString()
+                    else -> error("Unexpected input")
+                }
+            }
+        }
+        val result = exercise("In Calculator, switch to scientific mode, square root of 144 times 3",
+            helper, false, listOf(7, 0, 0, 0), inspectFrame = { frame ->
+                observed = images.entries.single { it.value == frame }.key
+            }) { _, text ->
+            assertTrue("\"action\":\"list_controls\"" in text)
+            when (observed) {
+                "Standard 144" -> "click 30 100"
+                "Scientific 144" -> "click 120 100"
+                "12" -> if (rejected == 0) "press multiply\npress 3\npress enter" else {
+                    assertTrue("\"reason\":\"unknown_key\"" in text && "validKeys" in text)
+                    "click 200 100"
+                }
+                "12 x" -> "press 3"
+                "12 x 3" -> "press enter"
+                "36" -> "done \"36\""
+                else -> error("Missing screenshot")
+            }
+        }
+        assertEquals(1, rejected)
+        assertEquals("36", result.statusText)
+        assertEquals(listOf("press:3", "press:enter"), base.actions.filter { it.startsWith("press:") })
+    }
+
+    @Test fun countedZoomRejectsBlindSuffixAndSpeculativeThirdPress() {
+        for (reuse in listOf(false, true)) {
+            val base = FakeLiveHelper().apply { strictGenerations = true }
+            val levels = listOf(100, 110, 125, 150)
+            var opened = false
+            var presses = 0
+            base.uiElements.add(HelperUiElement(7, "Dictionaries", "button", centerX = -1200, centerY = 250))
+            base.onClickStarted = { opened = true }
+            val helper = object : LiveHelper by base {
+                override suspend fun guardedSnapshot(
+                    gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                    crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+                ): HelperFrame {
+                    val section = if (opened) "Dictionaries" else "Library"
+                    return base.snapshot(maxWidth, quality, includeWindows, monitor)
+                        .copy(activeWindow = "$section at " + levels[presses] + "%")
+                }
+
+                override suspend fun press(chord: String, gen: Long?) {
+                    assertTrue(opened)
+                    assertEquals("ctrl+plus", chord)
+                    base.press(chord, gen)
+                    presses++
+                }
+            }
+            val calls = if (reuse) listOf(0, 1, 4, 3) else listOf(4, 0, 0, 0)
+            exercise("Open the Dictionaries section and zoom in twice", helper, reuse, calls) { role, prompt ->
+                if (opened) assertTrue(prompt, "Dictionaries at " + levels[presses] + "%" in prompt)
+                if (presses > 0) assertTrue(prompt, "Consecutive inputs delivered: ctrl+plus x$presses" in prompt)
+                when {
+                    role == PlannerStage.Plan -> "remember \"Open Dictionaries. Increase zoom exactly twice.\""
+                    role == PlannerStage.Verify -> if (presses == 2) "done \"complete\"" else "done \"verified\""
+                    !opened -> "click_el 7"
+                    presses == 0 -> "press Ctrl+plus\npress Ctrl+plus\npress Ctrl+plus\ndone \"Zoomed twice\""
+                    presses == 1 -> "press ctrl++"
+                    reuse -> "press ctrl+plus"
+                    else -> "done \"Dictionaries at 125%\""
+                }
+            }
+            assertEquals(2, presses)
+            assertEquals(125, levels[presses])
+        }
     }
 
     @Test fun reorderReacquiresIdsAfterRefusalLateResortAndDisappearance() = reorder(true)
@@ -260,6 +386,31 @@ class LiveExecutorTest {
         }
         assertEquals(1, base.actions.count { it == "press:pagedown" })
         assertEquals(ExecutionIssue.from(java.net.SocketTimeoutException(), "").message, state.statusText)
+    }
+
+    @Test fun partialAddressNeverTriggersEnterOrAnAutomaticRetry() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val url = "https://example.invalid/" + "x".repeat(42)
+        val field = HelperUiElement(7, "Destination", "edit", focused = true)
+        base.uiElements.add(field)
+        val interrupted = TypingInterrupted(IllegalStateException("typing_interrupted"))
+        val helper = object : LiveHelper by base {
+            override suspend fun typeText(text: String, gen: Long?) {
+                assertEquals(url, text)
+                base.typeText(text.take(32), gen)
+                base.uiElements[0] = field.copy(name = text.take(32))
+                throw interrupted
+            }
+        }
+        val state = exercise("Find me a cycling route on this map", helper, false, listOf(2, 0, 0, 0)) { _, text ->
+            if (base.actions.any { it.startsWith("type:") }) {
+                assertTrue("\"reason\":\"typing_interrupted\"" in text && "\"outcome\":\"unknown\"" in text)
+            }
+            "type \"$url\"\npress enter\ndone \"Route found\""
+        }
+        assertEquals(66, url.length)
+        assertEquals(ExecutionIssue.from(interrupted, "").message, state.statusText)
+        assertEquals(listOf("type:" + url.take(32)), base.actions.filter { it.startsWith("type:") || it.startsWith("press:") })
     }
 
     @Test fun missedSnapshotPreservesVerificationAndNeverReplaysTheInput() {

@@ -15,6 +15,8 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
     private var evidence: LiveActionEvidence? = null
     private var finalFocus = false
     private var skippedLines = 0
+    private var lastKey: Pair<Long, String>? = null
+    private var keyCount = 0
     private var failures = 0
     private var replans = 0
     private var screenProblem: ExecutionIssue? = null
@@ -48,6 +50,9 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         focused: HelperWindow?,
     ) {
         pending = event.rawLine.take(240) + (target?.let { " (observed control: " + it.name.take(100) + ")" } ?: "")
+        val key = (event.command as? LiveCommand.Press)?.let { frame.foregroundHwnd to it.chord }
+        keyCount = if (key != null && key == lastKey) keyCount + 1 else 1
+        lastKey = key
         evidence = LiveActionEvidence(frame, event.command, target, focused)
         skippedLines = 0
         finalFocus = false
@@ -87,7 +92,11 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
             previousInput = pending,
             actionError = issue?.observation(),
             detailJpeg = crop,
-            history = if (missed == null) screen.history else screen.history + ("Observation: " + missed.observation()),
+            history = buildList {
+                addAll(screen.history)
+                if (missed != null) add("Observation: " + missed.observation())
+                lastKey?.let { (_, chord) -> add("Consecutive inputs delivered: $chord x$keyCount. Verify the effect on screen.") }
+            },
         )
         screenProblem = null
         evidence = null

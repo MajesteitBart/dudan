@@ -71,6 +71,12 @@ If speech stalls, Live drops a missing transcript after three seconds and can re
 
 **Live has no automatic spending limit.** One request can take several planner calls, including a final check of the result. Live settings show the session's planner calls, screenshots sent and estimated cost. The estimate uses local rates and can differ from your provider's bill. Live keeps the planner connection open across long tasks. The usage meter never interrupts work. Stop Live when you're finished.
 
+When the planner controls the screen, Live looks again after each click, shortcut or block of text. If a button moves or a key is unavailable, Live can try another way or ask for help. If Windows may already have received the input, Live asks you to check before continuing.
+
+In a focused text field that Windows can read, Live can type plain text in small batches and check the result locally. It leaves the clipboard alone. If the check fails, look at the last line before asking Live to continue. Some editors still need slower typing.
+
+By default, Terra or Astra chooses each step. To try using one plan for a whole task, set `DUDAN_LIVE_EXECUTOR=reuse` before starting Dudan. Luna chooses the next target while checking the previous result. This can take more model calls. Remove the setting and restart Dudan to switch back.
+
 Start a [Clark assignment](dudan-live-handoff.md) with “Hey Clark, investigate failed build 42. Meanwhile open the second pull request.” You can pause after “Hey Clark.” Dudan gives Clark the investigation and opens the pull request while Clark works. If screen sharing is on, the handoff can include a short description of the current window and recent changes.
 
 When you explicitly ask Live to send one message or email now, the green **Send** button fills over five seconds for a recognized Send control or a send action using Enter or Ctrl+Enter. Unverified clicks and other shortcuts still require explicit approval. Press **Enter** or click it to send immediately. If you wait, Live sends automatically. Press **Esc twice** to stop. Live checks the target again before sending.
