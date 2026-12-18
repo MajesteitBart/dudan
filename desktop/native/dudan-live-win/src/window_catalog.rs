@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::UI::Accessibility::{UIA_ToolTipControlTypeId, UIA_CONTROLTYPE_ID};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -97,9 +98,22 @@ pub unsafe fn layer(hwnd: HWND) -> &'static str {
     }
 }
 
+fn interactive_surface(
+    kind: &str,
+    owned: bool,
+    root_type: impl FnOnce() -> Option<UIA_CONTROLTYPE_ID>,
+) -> bool {
+    // A tooltip can be an enabled owned popup. It should never replace the
+    // controls beneath it. Only inspect candidates that could take priority.
+    kind == "menu" || (kind != "window" && owned && root_type() != Some(UIA_ToolTipControlTypeId))
+}
+
 // A native drop-down can be a separate top-level window without taking focus.
 // Only consider the foreground thread's own interactive surfaces above it.
-pub unsafe fn front_surface(hwnd: HWND) -> HWND {
+pub unsafe fn front_surface(
+    hwnd: HWND,
+    mut root_type: impl FnMut(HWND) -> Option<UIA_CONTROLTYPE_ID>,
+) -> HWND {
     if hwnd != GetForegroundWindow() {
         return hwnd;
     }
@@ -120,8 +134,11 @@ pub unsafe fn front_surface(hwnd: HWND) -> HWND {
             continue;
         }
         let kind = layer(candidate);
-        if kind == "menu" || (kind != "window" && GetWindow(candidate, GW_OWNER).ok() == Some(hwnd))
-        {
+        if interactive_surface(
+            kind,
+            GetWindow(candidate, GW_OWNER).ok() == Some(hwnd),
+            || root_type(candidate),
+        ) {
             return candidate;
         }
     }
@@ -198,6 +215,19 @@ pub fn list(monitors: &[MonitorInfo]) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tooltip_above_an_owned_list_does_not_take_over_the_scan_or_hit_test() {
+        use windows::Win32::UI::Accessibility::UIA_ListControlTypeId;
+        let surfaces = [UIA_ToolTipControlTypeId, UIA_ListControlTypeId];
+        let front = surfaces
+            .into_iter()
+            .find(|ty| interactive_surface("popup", true, || Some(*ty)));
+        assert_eq!(front, Some(UIA_ListControlTypeId));
+        assert!(!interactive_surface("window", true, || panic!()));
+        assert!(!interactive_surface("popup", false, || panic!()));
+        assert!(interactive_surface("menu", false, || panic!()));
+    }
 
     #[test]
     fn restored_window_keeps_negative_pixels_and_accounts_for_left_taskbar() {

@@ -482,13 +482,32 @@ unsafe fn create_automation() -> Option<IUIAutomation> {
 // All COM objects here are created, used and released on the same MTA worker.
 struct Automation {
     client: IUIAutomation,
+    surface_type: IUIAutomationCacheRequest,
     single: IUIAutomationCacheRequest,
     subtree: IUIAutomationCacheRequest,
 }
 
 impl Automation {
+    unsafe fn front_surface(&self, hwnd: HWND) -> HWND {
+        crate::window_catalog::front_surface(hwnd, |candidate| {
+            if !privacy::shareable(candidate) {
+                return None;
+            }
+            self.client
+                .ElementFromHandleBuildCache(candidate, &self.surface_type)
+                .ok()?
+                .CachedControlType()
+                .ok()
+        })
+    }
+
     unsafe fn new() -> Option<Self> {
         let client = create_automation()?;
+        let surface_type = client.CreateCacheRequest().ok()?;
+        surface_type.AddProperty(UIA_ControlTypePropertyId).ok()?;
+        surface_type
+            .SetAutomationElementMode(AutomationElementMode_None)
+            .ok()?;
         let single = build_cache_request(&client).ok()?;
         let subtree = build_cache_request(&client).ok()?;
         subtree.SetTreeScope(TreeScope_Subtree).ok()?;
@@ -505,6 +524,7 @@ impl Automation {
             .ok()?;
         Some(Self {
             client,
+            surface_type,
             single,
             subtree,
         })
@@ -662,7 +682,7 @@ unsafe fn collect_window_elements(
             capture_ms: ms,
         });
     }
-    let surface = crate::window_catalog::front_surface(hwnd);
+    let surface = auto.front_surface(hwnd);
     let (surface_title, rect) = if surface == hwnd {
         (title.clone(), win_rect)
     } else {
@@ -895,7 +915,7 @@ unsafe fn point_target(
         x: point.0,
         y: point.1,
     };
-    let surface = crate::window_catalog::front_surface(hwnd);
+    let surface = auto.front_surface(hwnd);
     let owns_pixel = || GetAncestor(WindowFromPoint(pos), GA_ROOT) == surface;
     if !owns_pixel() {
         return Err("window_changed");
@@ -1031,18 +1051,28 @@ mod tests {
 
     fn measure(hwnd: Option<i64>) {
         let service = UiaService::new();
+        use std::sync::atomic::Ordering;
         let mut times = Vec::new();
+        let mut misses = Vec::new();
         let mut counts = Vec::new();
         let mut timeouts = 0;
         let mut identified = 0;
         let mut truncated = 0;
         let mut links = 0;
-        for _ in 0..30 {
+        for i in 0..30 {
+            if i > 0 {
+                thread::sleep(Duration::from_secs(1));
+            }
+            let hits = cache::HITS.load(Ordering::Relaxed);
             let start = Instant::now();
             let result = service
                 .list_elements(hwnd, Some(512), Some(DEFAULT_BUDGET_MS), false)
                 .unwrap();
-            times.push(start.elapsed().as_micros());
+            let elapsed = start.elapsed().as_micros();
+            times.push(elapsed);
+            if cache::HITS.load(Ordering::Relaxed) == hits {
+                misses.push(elapsed);
+            }
             counts.push(result.elements.len());
             truncated += usize::from(result.truncated);
             links += result
@@ -1056,11 +1086,20 @@ mod tests {
                 .filter(|e| e.runtime_id.is_some())
                 .count();
             timeouts += usize::from(result.timed_out);
-            thread::sleep(Duration::from_millis(40));
         }
         service.shutdown();
         let cold = times[0];
         times.sort();
+        misses.sort();
+        if !misses.is_empty() {
+            let n = misses.len();
+            println!(
+                "hits={} misses={n} miss_p50_us={} miss_p95_us={}",
+                times.len() - n,
+                misses[(n - 1) / 2],
+                misses[(95 * n - 1) / 100]
+            );
+        }
         println!("links={links} truncated={truncated} identified={identified} n={} cold_us={} mean_us={} p50_us={} p95_us={} timeouts={} controls={}..{}",
             times.len(), cold, times.iter().sum::<u128>() / times.len() as u128,
             times[14], times[28], timeouts, counts.iter().min().unwrap(), counts.iter().max().unwrap());
