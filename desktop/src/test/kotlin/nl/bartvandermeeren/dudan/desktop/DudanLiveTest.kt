@@ -1889,7 +1889,7 @@ class DudanLiveTest {
             controller.applyPrefs(prefs)
             waitUntil { alwaysOn.isRunning() && helper.isRunning }
 
-            // 1. Short noise spike must NOT freeze or cancel an active click (plan.md: voice activity alone never pauses work!).
+            // 1. A short noise spike must leave the click in progress. See `GOAL.md`.
             val job1 = controller.submitTextCommand("click the search box")
             job1.join()
             assertFalse("Short noise must NOT trigger cancel", helper.actions.contains("cancel"))

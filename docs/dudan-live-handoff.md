@@ -1,4 +1,4 @@
-# Clark assignments in Windows Live
+# Clark assignments in Dudan Live
 
 Say “Hey Clark, investigate that deployment failure. Meanwhile, open the second pull request.” Clark gets the investigation in a new Booper chat. Dudan opens the pull request while Clark works. You can pause briefly after “Hey Clark” or switch languages mid-request.
 
@@ -8,7 +8,7 @@ After switching apps, ask “Clark, hoe staat het met de deployment?” A follow
 
 Live can route a clear first request or a recognizable follow-up directly after transcription. It uses the decision model for less clear requests, including whether a second assignment belongs in a new chat.
 
-Windows Live sends Clark the assignment text. While you share your screen it can include the active window title, application and a short description of recent changes, captured before Dudan switches windows. Live leaves out screenshots, other Live turns and the local desktop task. Clark gets no control over your PC.
+Dudan Live sends Clark the assignment text. While you share your screen it can include the active window title, application and a short description of recent changes, captured before Dudan switches windows. Live leaves out screenshots, other Live turns and the local desktop task. Clark gets no control over your PC.
 
 ## Delivery
 

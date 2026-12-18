@@ -25,7 +25,7 @@ data class LiveRule(
     val rawUtterance: String,
     val createdAtMs: Long = System.currentTimeMillis(),
     /**
-     * Enforced invariant (plan.md): temporary rules NEVER grant new permissions or bypass
+     * Temporary rules (see `GOAL.md`) never grant new permissions or bypass
      * confirmation for irreversible/sensitive actions (send, delete, purchase, publish, merge,
      * permissions). Always `true` whenever [action] touches a sensitive boundary.
      */
@@ -45,7 +45,7 @@ data class RuleMatch(
 
 /**
  * Session-scoped, inspectable, reversible temporary rule engine for English and Dutch voice
- * interaction (`plan.md`: "Let me invent a temporary interface").
+ * interaction (see "Let me invent a temporary interface" in `GOAL.md`).
  *
  * Supports:
  * - Voice triggers: "Whenever I say <trigger>, <action>" / "Wanneer ik <trigger> zeg, <action>" /

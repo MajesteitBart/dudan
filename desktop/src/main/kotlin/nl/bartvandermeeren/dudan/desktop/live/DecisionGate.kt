@@ -464,10 +464,8 @@ data class TargetSelectionResult(
 )
 
 /**
- * Fast target selector backed by OpenAI Decisions API (`gpt-6-luna`, ~135 ms) implementing
- * `plan.md`: "plan once with Astra, give Luna a compact numbered list of current Windows UIA
- * controls plus explicit wait/done/replan choices, then validate the selected control in Windows
- * before acting."
+ * Target selection for the planning experiment in `GOAL.md`. Luna can choose a control,
+ * wait, finish or request a new plan. The caller must validate the target in Windows.
  */
 class LunaTargetSelector(http: OkHttpClient) {
     private val json = Json { ignoreUnknownKeys = true }

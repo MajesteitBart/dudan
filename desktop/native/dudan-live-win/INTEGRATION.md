@@ -1,4 +1,4 @@
-# Windows Live helper protocol 1
+# Dudan Live helper protocol 1
 
 Ship the Windows client and helper together. The client rejects older helpers.
 
