@@ -6,6 +6,7 @@ import {isJev} from './decisions.mjs'
 import {report, formatReport} from './report.mjs'
 import {desktopResults, examples, scoreRecords} from './observations.mjs'
 import {readFile, scorecard} from './scorecard.mjs'
+import {pairEvents} from './stages.mjs'
 
 const usage = `node tools/live-bench/bench.mjs <command>
   list                       list synthetic tasks and maximum calls
@@ -15,6 +16,7 @@ const usage = `node tools/live-bench/bench.mjs <command>
   examples                   print synthetic observation records as JSON
   score <file.json>          score a local array of observations
   scorecard [files...]       GOAL table from JSON or JSONL results (offline)
+  scorecard marks.json --events events.jsonl   match local stage timings by turn
   desktop                    import the three Gradle test suites
   run --service NAME --model ID [--model ID ...] [--case ID_OR_GROUP ...]
       [--seed 1] [--runs 1] [--sort latency|throughput|price] [--effort none|low|medium|high]
@@ -36,12 +38,14 @@ async function main() {
   const {values:v, positionals:[command, file, ...extra]} = parseArgs({
     options: {service:string, model:many, case:many, 'local-url':string, runs:string,
       seed:string, tokens:string, timeout:string, sort:string, effort:string, selector:string,
-      out:string, execute:{type:'boolean'}, 'held-out':{type:'boolean'}},
+      out:string, events:string, execute:{type:'boolean'}, 'held-out':{type:'boolean'}},
     allowPositionals:true,
   })
   if (!command || command === 'help') return console.log(usage)
+  if (v.events && (command !== 'scorecard' || !file || extra.length)) throw Error('Use --events with one scorecard marks file')
   if (command === 'scorecard' && !v.execute) {
-    const trials = (file ? [file,...extra] : []).flatMap(readFile)
+    const rows = (file ? [file,...extra] : []).flatMap(readFile)
+    const trials = v.events ? pairEvents(rows,v.events) : rows
     const table = scorecard(trials)
     if (v.out) writeFileSync(v.out,table+'\n',{flag:'wx'})
     console.log(table)

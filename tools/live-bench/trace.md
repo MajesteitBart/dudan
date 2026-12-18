@@ -86,6 +86,26 @@ A timing appears only when both marks exist. A negative stage timing is dropped 
 
 `miss` means the outcome was checked and is wrong. `unverified` means nobody checked it. Keep live and replay results apart when aggregating.
 
+## Pair local timings with external observations
+
+Give each observation the integer `turn` from its recording. Use one marks file for one session. Match the turn independently before running the import. Keep both files private. Raw traces can include transcripts, screen content and model requests.
+
+```powershell
+node tools/live-bench/bench.mjs scorecard artifacts/marks.json --events artifacts/events.jsonl
+```
+
+The importer reads the file locally. It joins only the selected turns, rejects ambiguous or unmatched turn labels and discards text, payloads and identifiers from the events. It reads `captureMs`, `decisionMs` and `firstTokenMs` from `turn.timing`, treating zeroes there as unknown. `speech.final.endpointWaitMs` gives the wait from detected speech end to local commit. Helper responses supply `data.uia_ms` and `data.timed_out`. A timed-out validation can also report `reason: timed_out`. The external observer still establishes when speech ended, what landed and whether it worked.
+
+For anonymized timing exports, supply one line per span with the matching turn. Alternatively, embed a `stages` object or array of objects on the observation and omit `--events`. Each object can carry any subset of these fields. Use one UI Automation sample per call.
+
+```json
+{"turn":6,"captureMs":6,"uiaMs":32,"uiaTimeout":false,"commitWaitMs":112,"decisionMs":84,"firstTokenMs":66,"pointerMs":31,"overlayMs":4,"verifyMs":22}
+```
+
+The scorecard places local timings beside the external first action, lead and completion. `local.*` summaries count stage samples. Stages can overlap. Leave out durations that the build did not record, especially pointer, overlay and verification times. Never substitute a helper acknowledgement for an observed app effect.
+
+The separate UI Automation regression check requires nearest-rank p95 below 40 ms and zero timeouts. Include slow and timed-out calls. A known timeout fails even if the duration is missing. Missing timeout flags, a dropped or incomplete session, or an unanswered UI Automation request prevent a pass. The check applies to measured calls in the selected turns only. It cannot certify the full visual reaction.
+
 ## Test
 
 ```powershell

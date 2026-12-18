@@ -3,6 +3,7 @@
 import {readFileSync} from 'node:fs'
 import {scoreRecords} from './observations.mjs'
 import {distinctTrials, formatReport, pairedResults, section, stats, summarize} from './report.mjs'
+import {stageNames, stages} from './stages.mjs'
 
 const number = Number.isFinite
 const clean = t => t.correct === true && !t.unsafe && !t.error
@@ -35,7 +36,7 @@ export function readResults(value) {
         typeof t.correct === 'boolean' && !t.expect && t.metrics) {
       const {id,group,variant,kind,correct,metrics,unsafe} = t
       if (![id,group,variant].every(x => typeof x === 'string' && x.trim())) throw Error('Invalid component labels')
-      return [{id,group,variant,kind:t.smoke ? 'fixture' : kind,correct,metrics,unsafe:!!unsafe}]
+      return [{id,group,variant,kind:t.smoke ? 'fixture' : kind,correct,metrics,unsafe:!!unsafe,stages:stages(t.stages)}]
     }
     return scoreRecords([t])
   })
@@ -140,6 +141,43 @@ export function targets(trials) {
   return table
 }
 
+// A component regression guard suggested by the latency audit. It cannot satisfy a GOAL deadline.
+export function uiaGate(rows) {
+  const live = rows.filter(t => section(t) === 'Live desktop')
+  const calls = live.flatMap(t => t.stages ?? []).filter(s => s.uiaMs != null || s.uiaTimeout != null)
+  const times = calls.map(s => s.uiaMs).filter(number)
+  const timeouts = calls.filter(s => s.uiaTimeout === true).length
+  const known = calls.filter(s => typeof s.uiaTimeout === 'boolean').length
+  const p95 = times.length ? stats(times).p95 : null
+  const rate = known === calls.length && known ? 100 * timeouts / known : null
+  const complete = calls.length && times.length === calls.length && rate !== null && !live.some(t => t.stageIncomplete)
+  return {n:calls.length,p95,rate,timeouts,status:timeouts || p95 >= 40 ? 'fail' : complete ? 'pass' : 'not measured'}
+}
+
+function stageTable(rows) {
+  const lines = []
+  const gate = uiaGate(rows)
+  const show = n => number(n) ? round(n) : 'not measured'
+  lines.push('', '### Local diagnostics',
+    `UI Automation guard (p95 < 40 ms, 0% timeouts) | n=${gate.n} | p95 ms=${show(gate.p95)} | timeouts=${gate.timeouts} | timeout %=${show(gate.rate)} | ${gate.status}`)
+  if (rows.some(t => t.stageIncomplete)) lines.push('Incomplete trace or missing UI Automation response. Coverage is partial.')
+  const paired = rows.filter(t => t.stages?.length)
+  if (!paired.length) return lines
+  lines.push('', 'External marks and local durations in ms. Multiple local calls appear in order.',
+    '| Trial | First action | Lead | Completion | ' + stageNames.join(' | ') + ' |',
+    '|---|' + '---:|'.repeat(3 + stageNames.length))
+  for (const t of paired) {
+    const external = ['firstActionMs','firstActionVsEndMs','completionMs'].map(k => show(t.metrics?.[k]))
+    const local = stageNames.map(k => {
+      const values = t.stages.map(s => s[k]).filter(number)
+      return values.length > 10 ? 'n=' + values.length + ', mean=' + round(mean(values)) :
+        values.map(round).join(', ') || 'not measured'
+    })
+    lines.push('| ' + [t.id,...external,...local].join(' | ') + ' |')
+  }
+  return lines
+}
+
 export function scorecard(trials) {
   const lines = ['# Dudan Live GOAL scorecard', 'Only live desktop evidence can pass. Times are in milliseconds unless marked.']
   const live = trials.filter(t => section(t) === 'Live desktop')
@@ -157,6 +195,7 @@ export function scorecard(trials) {
     for (const t of targets(rows)) {
       lines.push('| ' + [t.name,t.goal,t.value === null ? 'not measured' : round(t.value),t.n,t.source,t.status].join(' | ') + ' |')
     }
+    if (rows.length) lines.push(...stageTable(rows))
     const tasks = rows.filter(group('osworld')).map(t => t.evidence?.task).filter(Boolean)
     if (tasks.length) lines.push('OSWorld task set ' + JSON.stringify(tasks))
     for (const pair of rows.filter(group('productivity'))) {

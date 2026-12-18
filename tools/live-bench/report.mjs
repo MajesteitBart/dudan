@@ -1,3 +1,5 @@
+import {stageNames} from './stages.mjs'
+
 // Group observations by evidence source before calculating any statistic.
 export function stats(values) {
   if (!values.length || values.some(x => !Number.isFinite(x))) throw Error('Expected finite samples')
@@ -61,6 +63,9 @@ export function summarize(rows) {
     for (const trial of trials) {
       for (const [k,v] of Object.entries(trial.metrics ?? {})) observe(k,v)
       for (const ms of trial.reactions ?? []) observe('reactionMs',ms)
+    }
+    for (const sample of attempts.flatMap(t => t.stages ?? [])) {
+      for (const key of stageNames) observe('local.' + key,sample[key])
     }
     for (const call of trials.flatMap(t => t.calls ?? [])) {
       for (const key of ['firstTokenMs','totalMs','tokensPerSecond','inputTokens','outputTokens']) {

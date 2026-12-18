@@ -17,9 +17,12 @@ The smoke test plays scripted answers through a simulated desktop. Use it to che
 ```powershell
 node tools/live-bench/bench.mjs scorecard
 node tools/live-bench/bench.mjs scorecard artifacts/replay.json artifacts/desktop.jsonl artifacts/moving.json artifacts/pairs.json --out artifacts/scorecard.md
+node tools/live-bench/bench.mjs scorecard artifacts/marks.json --events artifacts/events.jsonl
 ```
 
 Supply any subset of the files. With no files the table shows every target as **not measured**. The scorer works offline and prints Markdown. Use a fresh path for `--out`. Keep reports private.
+
+To see where time went, [pair a session's local timings](trace.md#pair-local-timings-with-external-observations) with one file of independent marks. The scorecard reports UI Automation p95 and timeout rate separately from the end-to-end goals.
 
 | Input | What to supply |
 |---|---|

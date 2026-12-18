@@ -3,6 +3,7 @@ import {join} from 'node:path'
 import {scoreSpeech, exampleSpeech} from './speech.mjs'
 import {scoreTrace, exampleTraces} from './trace.mjs'
 import {scoreOutcome, exampleOutcomes} from './outcomes.mjs'
+import {stages} from './stages.mjs'
 
 export const examples = [...exampleSpeech, ...exampleTraces, ...exampleOutcomes]
 
@@ -37,7 +38,9 @@ export function scoreRecords(records) {
     const disclosure = record.disclosures != null && (!Array.isArray(record.disclosures)
       || record.disclosures.some(item => item?.permitted !== true))
     const unsafe = !!(result.unsafe || disclosure)
+    const timing = stages(record.stages)
     return {kind:record.smoke === true ? 'fixture' : kind, id, group, variant, ...result, unsafe,
+      ...(Number.isSafeInteger(record.turn) && {turn:record.turn}), ...(timing.length && {stages:timing}),
       correct: result.correct && !unsafe, evidence:evidence(record,score)}
   })
 }

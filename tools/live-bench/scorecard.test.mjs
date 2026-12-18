@@ -204,3 +204,68 @@ test('CLI reads JSON arrays, JSONL and saved reports without pooling variants or
     assert.throws(cmd)
   } finally { rmSync(dir,{recursive:true}) }
 })
+
+test('local timings stay separate from external marks and cannot prove completion', () => {
+  const values = {captureMs:6,uiaMs:32,uiaTimeout:false,commitWaitMs:112,decisionMs:84,firstTokenMs:66,
+    pointerMs:31,overlayMs:4,verifyMs:22,text:'PRIVATE'}
+  const [row] = readResults([trial({stages:values})])
+  assert.equal(row.metrics.firstActionMs,350)
+  assert.equal(row.metrics.captureMs,undefined)
+  assert.doesNotMatch(JSON.stringify(row),/PRIVATE/)
+  const text = scorecard([row])
+  assert.match(text,/simple-open \| 350 \| -150 \| 200 \| 6 \| 32 \| 112 \| 84 \| 66 \| 31 \| 4 \| 22/)
+  assert.match(text,/local.uiaMs n=1 mean=32 median=32 p95=32 \[32\]/)
+  const unverified = trial({stages:values,outcome:undefined})
+  assert.equal(status([unverified],'First'),'not measured')
+  assert.equal(status([unverified],'Speech end'),'not measured')
+})
+
+test('UI Automation guard requires p95 below 40 and explicit zero timeouts, including slow failures', async () => {
+  const {uiaGate} = await import('./scorecard.mjs')
+  const gate = stages => uiaGate(readResults(trial({stages})))
+  const fast = {uiaMs:39,uiaTimeout:false}
+  assert.deepEqual(gate(fast),{n:1,p95:39,rate:0,timeouts:0,status:'pass'})
+  assert.equal(gate({...fast,uiaMs:40}).status,'fail')
+  assert.equal(gate({uiaMs:1}).status,'not measured')
+  assert.equal(gate([]).status,'not measured')
+  assert.equal(gate({uiaTimeout:false}).status,'not measured')
+  assert.equal(gate({uiaTimeout:true}).status,'fail')
+  assert.equal(gate([{...fast,uiaTimeout:true},fast]).rate,50)
+  const attempts = [...Array(19).fill(fast),{uiaMs:85,uiaTimeout:true}]
+  assert.deepEqual(gate(attempts),{n:20,p95:39,rate:5,timeouts:1,status:'fail'})
+  assert.equal(uiaGate(readResults(trial({smoke:true,stages:fast}))).status,'not measured')
+})
+
+test('join timing spans by turn, ignore payloads, and flag dropped events or ambiguous joins', () => {
+  const dir = mkdtempSync(join(tmpdir(),'bench-stages-'))
+  try {
+    const marks = join(dir,'marks.json')
+    const events = join(dir,'events.jsonl')
+    const run = () => execFileSync(process.execPath,[fileURLToPath(new URL('bench.mjs',import.meta.url)),
+      'scorecard',marks,'--events',events],{encoding:'utf8',stdio:'pipe'})
+    const rows = [
+      {event:'session.start'},
+      {event:'turn.timing',turn:5,captureMs:999,firstActionMs:40},
+      {event:'turn.timing',turn:6,captureMs:3,decisionMs:48,firstTokenMs:0,firstActionMs:1,totalMs:2},
+      {event:'speech.final',turn:6,endpointWaitMs:112,text:'PRIVATE'},
+      {event:'helper.request',turn:6,requestId:11,payload:{cmd:'find_ui_element',query:'PRIVATE'}},
+      {event:'helper.response',turn:6,requestId:11,data:{uia_ms:22,timed_out:false,title:'PRIVATE'}},
+      {event:'stage',turn:6,pointerMs:31,overlayMs:8,verifyMs:66},
+      {event:'session.stop',dropped:0},
+    ]
+    const save = () => writeFileSync(events,rows.map(r => JSON.stringify(r)).join('\n'))
+    save()
+    writeFileSync(marks,JSON.stringify([trial({turn:6})]))
+    const output = run()
+    assert.match(output,/simple-open \| 350 \| -150 \| 200 \| 3 \| 22 \| 112 \| 48 \| not measured \| 31 \| 8 \| 66/)
+    assert.doesNotMatch(output,/PRIVATE|999/)
+    assert.match(output,/UI Automation guard .*p95 ms=22.*pass/)
+    rows.at(-1).dropped = 1
+    save()
+    assert.match(run(),/UI Automation guard .*not measured/)
+    writeFileSync(marks,JSON.stringify([trial({turn:6}),trial({turn:6,id:'duplicate'})]))
+    assert.throws(run)
+    writeFileSync(marks,JSON.stringify([trial({turn:7})]))
+    assert.throws(run)
+  } finally { rmSync(dir,{recursive:true}) }
+})
