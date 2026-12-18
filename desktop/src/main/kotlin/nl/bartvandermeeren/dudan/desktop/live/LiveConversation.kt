@@ -128,6 +128,7 @@ internal class LiveConversation(
     private val stopCues: () -> Unit = {},
     private val localSpeech: (((SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
     private val debugTrace: LiveTrace? = null,
+    private val answerCurrent: (suspend (String, HelperFrame) -> String)? = null,
 ) {
     private val codes = java.security.SecureRandom()
     private val mutable = MutableStateFlow(ConversationState())
@@ -1611,7 +1612,10 @@ internal class LiveConversation(
                 return@launchRoute
             }
             val image = frame?.jpeg ?: context?.imageJpeg
-            val response = answer(question, image?.let { Base64.getEncoder().encodeToString(it) })
+            val current = context?.helperFrame
+            val response = if (answerCurrent != null && current != null && image != null && current.jpegB64.isNotBlank()) {
+                answerCurrent.invoke(question, current)
+            } else answer(question, image?.let { Base64.getEncoder().encodeToString(it) })
             ensureActive()
             memory.add("question", question)
             memory.add("answer", response)

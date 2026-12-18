@@ -1,6 +1,11 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
@@ -26,6 +31,55 @@ class LiveAnnotationsTest {
         val top = 40 + 60 * index
         HelperUiElement(id, "Awaiting inspection", "listitem", HelperRect(-1510, top, 300, 40),
             -1360, top + 20, hwnd = 92)
+    }
+
+    @Test fun spokenRequestsReachThePlannerWithoutMovingOrTypingInTheKilnQueue() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val helper = FakeLiveHelper(
+            frame = frame.copy(jpegB64 = FakeLiveHelper().snapshot().jpegB64, activeWindow = "Kiln queue"),
+            capabilities = setOf("uia", "overlay_annotations"),
+            uiWindowRect = HelperRect(-1560, -100, 1100, 800),
+        )
+        helper.uiElements.addAll(rows)
+        val script = LiveMorningJourneyTest.Script()
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor(script).build()
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+        lateinit var speech: LiveMorningJourneyTest.TranscriptReplay
+        val live = LiveSessionController(
+            scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+            prefsProvider = { prefs },
+            speechFactory = { _, emit -> LiveMorningJourneyTest.TranscriptReplay(emit).also { speech = it } },
+        )
+        suspend fun until(condition: () -> Boolean) {
+            withTimeout(5000) { while (!condition()) delay(5) }
+        }
+        try {
+            live.applyPrefs(prefs)
+            until { live.state.value.helperRunning }
+            live.startConversation(allowApiPlanning = true)
+            until { live.conversation.state.value.connected && live.conversation.visuals.state.value.framesObserved > 0 }
+            script.responses.add("annotate circle el 14 group=kilns\nannotate circle el 33 group=kilns\n" +
+                "annotate circle el 99 group=kilns\ndone \"Marked\"")
+            speech.finish("Circle the items that need attention")
+            until { live.conversation.state.value.reply == "Marked" }
+            assertEquals(listOf(40, 100, 160), helper.annotations.map { it.y })
+            assertTrue(helper.annotations.all { it.group == "kilns" && it.element != null })
+            script.responses.add("clear_annotations circle\ndone \"Cleared\"")
+            speech.finish("Remove the circles")
+            until { live.conversation.state.value.reply == "Cleared" }
+            assertTrue("annotate:remove:1" in helper.actions)
+            script.responses.add("annotate note el 33 \"Waiting for inspection\"\nclick 10 20")
+            speech.finish("What is holding up the second firing?")
+            until { live.conversation.state.value.reply == "Waiting for inspection" }
+            assertTrue(script.plans.last().contains("[33] (280,110)"))
+            assertEquals("Waiting for inspection", helper.annotations.last().label)
+            assertFalse(helper.actions.any { it.startsWith("click:") || it.startsWith("move:") || it.startsWith("type:") })
+            live.conversation.stopSharing()
+            until { helper.annotations.isEmpty() }
+        } finally {
+            live.stopService()
+            scope.cancel()
+        }
     }
 
     @Test fun aQueueReceiptAndAnUnrelatedFrameCannotConfirmVisibility() = runBlocking {
@@ -59,6 +113,27 @@ class LiveAnnotationsTest {
         assertEquals(listOf(mark), fake.annotations.toList())
     }
 
+    @Test fun screenQuestionSharesOnlyCurrentPositionsAndCanOnlyLeaveATemporaryNote() = runBlocking {
+        val helper = FakeLiveHelper().apply { start() }
+        val request = PlannerRequest("What is holding this up?", frame.copy(jpegB64 = "synthetic"), emptyList(),
+            emptyList(), 0, readOnly = true, uiElements = rows.map { it.toSummary() })
+        val planner = StreamingPlanner(okhttp3.OkHttpClient())
+        val prompt = planner.buildUserContext(request)
+        assertTrue(prompt.contains("[33] (280,110)"))
+        assertFalse(prompt.contains("Awaiting inspection"))
+        assertFalse(planner.buildUserContext(request.copy(frame = frame)).contains("[33]"))
+        val note = CommandDslParser.parseLine("""annotate note el 33 "Waiting on quality check" group=late ttl=0""") as LiveCommand.Annotate
+        helper.showAnswerNote(note, "reply", frame, rows)
+        helper.showAnswerNote(note.copy(kind = "circle"), "bad", frame, rows)
+        helper.showAnswerNote(note.copy(elementId = null), "unbound", frame, rows)
+        helper.showAnswerNote(note.copy(elementId = 58), "gone", frame, rows)
+        val shown = helper.annotations.single()
+        assertEquals(15_000L, shown.ttlMs)
+        assertNull(shown.group)
+        assertEquals("Waiting on quality check", shown.label)
+        assertEquals(listOf("annotate:upsert:1"), helper.actions.toList())
+    }
+
     @Test fun sixShapesAndSelectiveClears() {
         for ((token, kind) in listOf("ellipse" to "circle", "highlight" to "box", "underline" to "underline",
             "point" to "pin", "arrow" to "arrow", "note" to "callout")) {
@@ -69,6 +144,7 @@ class LiveAnnotationsTest {
             assertEquals(LiveCommand.ClearMarks(kind), CommandDslParser.parseLine("clear_annotations $token"))
         }
         assertEquals(LiveCommand.ClearAnnotations, CommandDslParser.parseLine("clear_annotations"))
+        assertEquals(LiveCommand.ClearMarks(last = true), CommandDslParser.parseLine("clear_annotations last"))
         assertEquals(LiveCommand.ClearMarks(group = "left-2"), CommandDslParser.parseLine("clear_annotations group=left-2"))
     }
 
@@ -106,6 +182,18 @@ class LiveAnnotationsTest {
             assertTrue(result.exceptionOrNull() is MissingAnnotationTarget)
         }
         assertTrue(helper.actions.isEmpty())
+    }
+
+    @Test fun incompleteWindowListBindsToTheVerifiedForegroundAndKeepsTheHighlightExpiry() = runBlocking {
+        val helper = FakeLiveHelper().apply { start() }
+        val command = CommandDslParser.parseLine("highlight 20 30 40 50") as LiveCommand.Highlight
+        helper.showAnnotation(command.asTemporaryMark(), "temp", frame.copy(windows = null), emptyList(), null)
+        val mark = helper.annotations.single()
+        assertEquals(92L, mark.anchorHwnd)
+        assertNull(mark.relX)
+        assertNull(mark.anchorWidth)
+        assertEquals(400L, mark.ttlMs)
+        assertEquals("box", mark.kind)
     }
 
     @Test fun screenshotRegionUsesWindowUnderTargetEvenOutsideForeground() = runBlocking {

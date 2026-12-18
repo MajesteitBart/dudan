@@ -294,6 +294,7 @@ class LiveSessionController(
         execute = { goal, decision -> startExecution(goal, 0, false, decision) },
         focus = ::focusEarly,
         answer = { text, image -> answerQuestion(text, image) },
+        answerCurrent = { text, frame -> answerQuestion(text, frame.jpegB64, annotationFrame = frame) },
         handoff = handoff,
         grammar = grammar,
         budget = budget,
@@ -591,11 +592,19 @@ class LiveSessionController(
         }
     }
 
-    private suspend fun answerQuestion(text: String, image: String?, currentViewOnly: Boolean = false): String {
+    private suspend fun answerQuestion(
+        text: String, image: String?, currentViewOnly: Boolean = false, annotationFrame: HelperFrame? = null,
+    ): String {
         val effectivePrefs = sessionPrefs()
+        val targets = if (annotationFrame != null && conversation.state.value.sharing &&
+            "uia" in helper.capabilities && annotationFrame.foregroundHwnd != 0L
+        ) controls.query(annotationFrame.foregroundHwnd)?.elements.orEmpty().filter {
+            it.hwnd == annotationFrame.foregroundHwnd
+        } else emptyList()
         val request = PlannerRequest(
             goal = text,
-            frame = HelperFrame(jpegB64 = image.orEmpty()),
+            frame = annotationFrame ?: HelperFrame(jpegB64 = image.orEmpty()),
+            uiElements = targets.map { it.toSummary() },
             windows = emptyList(),
             history = if (currentViewOnly) emptyList() else memory.recent(),
             iteration = 0,
@@ -611,6 +620,13 @@ class LiveSessionController(
                     is LiveCommand.Done -> answer = cmd.summary
                     is LiveCommand.Say -> answer = cmd.text
                     is LiveCommand.AskUser -> answer = cmd.question
+                    is LiveCommand.Annotate -> if (answer.isBlank() && annotationFrame != null &&
+                        conversation.state.value.sharing && cmd.isAnswerNote()
+                    ) {
+                        answer = cmd.label
+                        helper.showAnswerNote(cmd, "ann_${annotationSeq.incrementAndGet()}", annotationFrame, targets)
+                            ?.let { trace("annotation.visible.${it}ms") }
+                    }
                     else -> Unit
                 }
                 is PlannerEvent.Complete -> {
@@ -3969,17 +3985,9 @@ class LiveSessionController(
                 val remaining = conversation.visuals.remainingDelayMs(cmd.ms, frame?.tsMs ?: 0L)
                 if (remaining > 0L) delay(remaining)
             }
-            is LiveCommand.Highlight -> {
-                val (sx, sy) = mapPoint(cmd.x, cmd.y)
-                val (ex, ey) = mapPoint(cmd.x + cmd.width, cmd.y + cmd.height)
-                updateOverlay(
-                    "acting",
-                    taskTitle,
-                    highlight = intArrayOf(sx, sy, (ex - sx).coerceAtLeast(12), (ey - sy).coerceAtLeast(12)),
-                    monitor = frame?.monitorIndex,
-                )
-                delay(400)
-            }
+            is LiveCommand.Highlight -> helper.showAnnotation(
+                cmd.asTemporaryMark(), "ann_${annotationSeq.incrementAndGet()}", frame, emptyList(), run?.currentWindowRect,
+            )?.let { trace("annotation.visible.${it}ms") }
             else -> Unit
         }
     }

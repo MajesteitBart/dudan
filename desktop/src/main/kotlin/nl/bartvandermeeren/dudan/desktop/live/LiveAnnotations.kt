@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -26,6 +27,7 @@ internal object AnnotationDsl {
 
     fun clear(rest: String): LiveCommand? {
         if (rest.isEmpty() || rest == "all") return LiveCommand.ClearAnnotations
+        if (rest == "last") return LiveCommand.ClearMarks(last = true)
         if (rest.startsWith("group=")) {
             val group = rest.substringAfter('=').takeIf(groupName::matches) ?: return null
             return LiveCommand.ClearMarks(group = group)
@@ -37,7 +39,8 @@ internal object AnnotationDsl {
         val labelToken = quoted.find(rest)?.value
         val label = labelToken?.let(CommandDslParser::unquote)?.trim().orEmpty()
         if (label.length > 96 || label.any(Char::isISOControl)) return null
-        val tokens = rest.replaceFirst(labelToken ?: "", " ").trim().split(spaces)
+        val body = if (labelToken == null) rest else rest.replaceFirst(labelToken, " ")
+        val tokens = body.trim().split(spaces)
         val shape = kind(tokens.first()) ?: return null
         if (shape == "callout" && label.isEmpty()) return null
         val args = mutableListOf<String>()
@@ -72,9 +75,13 @@ internal object AnnotationDsl {
     }
 }
 
+internal fun LiveCommand.Highlight.asTemporaryMark() =
+    LiveCommand.Annotate("box", x, y, width, height, label, ttlMs = 400L)
+
 internal class MissingAnnotationTarget : IllegalStateException("annotation_target_changed")
 
 internal suspend fun LiveHelper.clearMarks(command: LiveCommand.ClearMarks) {
+    if (command.last) return overlayAnnotations(emptyList(), mode = "remove_last")
     val selector = LiveOverlayAnnotation("", command.kind.orEmpty(), 0, 0, group = command.group)
     overlayAnnotations(listOf(selector), mode = "remove")
 }
@@ -114,7 +121,10 @@ internal suspend fun LiveHelper.showAnnotation(
     }.let { windows ->
         windows.firstOrNull { it.hwnd == frame.foregroundHwnd || it.focused } ?: windows.singleOrNull()
     }
-    val hwnd = element?.hwnd ?: if (current != null) frame.foregroundHwnd else candidate?.hwnd
+    // A snapshot can identify the foreground without listing its rectangle. Let the
+    // helper measure it on arrival and verify the window under the mark before painting.
+    val hwnd = element?.hwnd ?: if (current != null) frame.foregroundHwnd
+        else candidate?.hwnd ?: frame.foregroundHwnd.takeIf { it != 0L }
     val anchor = current ?: candidate?.takeIf { it.hwnd == hwnd }?.let { HelperRect(it.x, it.y, it.width, it.height) }
     if (hwnd == null) throw MissingAnnotationTarget()
     val mark = LiveOverlayAnnotation(
@@ -126,4 +136,34 @@ internal suspend fun LiveHelper.showAnnotation(
         element = element?.let { AnnotationElement(it.name, it.controlType) },
     )
     return presentAnnotation(mark)
+}
+
+/** Screen questions already have the image. Only add IDs and image-relative positions,
+ * so the read-only request exposes no additional accessibility text. */
+internal fun StringBuilder.appendAnswerTargets(request: PlannerRequest) {
+    val frame = request.frame
+    val positions = request.uiElements.take(60).mapNotNull { element ->
+        val (x, y) = frame.toImagePoint(element.centerX, element.centerY) ?: return@mapNotNull null
+        "[${element.id}] ($x,$y)"
+    }
+    if (positions.isNotEmpty()) appendLine("Current control IDs and screenshot centers: ${positions.joinToString()}")
+}
+
+internal fun LiveCommand.Annotate.isAnswerNote() =
+    kind == "callout" && elementId != null && label.isNotBlank() && label.length <= 96
+
+/** No input dispatch, persistent marks, group changes or user-selected styling on
+ * the read-only path. The ordinary written answer remains available if the target moved. */
+internal suspend fun LiveHelper.showAnswerNote(
+    command: LiveCommand.Annotate, id: String, frame: HelperFrame, controls: List<HelperUiElement>,
+): Long? {
+    if (!command.isAnswerNote()) return null
+    val note = LiveCommand.Annotate("callout", 0, 0, label = command.label, elementId = command.elementId)
+    return try {
+        showAnnotation(note, id, frame, controls, null)
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        null
+    }
 }

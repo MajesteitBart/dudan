@@ -219,7 +219,7 @@ sealed interface LiveCommand {
         val ttlMs: Long? = 15_000L,
     ) : LiveCommand
 
-    data class ClearMarks(val kind: String? = null, val group: String? = null) : LiveCommand
+    data class ClearMarks(val kind: String? = null, val group: String? = null, val last: Boolean = false) : LiveCommand
     data object ClearAnnotations : LiveCommand
 
     data class ArrangeWindow(
