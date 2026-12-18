@@ -37,16 +37,13 @@ import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.placementAccount
-import nl.bartvandermeeren.dudan.desktop.live.AssignmentMatch
 import nl.bartvandermeeren.dudan.desktop.live.LIVE_CONTEXT_HEADER
-import nl.bartvandermeeren.dudan.desktop.live.LiveAssignment
 import nl.bartvandermeeren.dudan.desktop.live.LiveAssignmentRequest
 import nl.bartvandermeeren.dudan.desktop.live.LiveAssignmentState
 import nl.bartvandermeeren.dudan.desktop.live.LiveClarkNotificationKind
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LiveReceipt
 import nl.bartvandermeeren.dudan.desktop.live.LiveStatus
-import nl.bartvandermeeren.dudan.desktop.live.matchAssignment
 import nl.bartvandermeeren.dudan.ui.DudanRoot
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
@@ -498,7 +495,7 @@ class LiveHandoffTest {
         }
     }
 
-    @Test fun pauseStopsOnlyTheTargetAssignmentWhileConcurrentAssignmentContinuesAndCompletes() {
+    @Test fun pauseSteersOnlyTheSelectedAssignmentAndItsReviewWhileTheOtherRunContinues() {
         val deployLatch = CountDownLatch(1)
         val fixLatch = CountDownLatch(1)
         val mock = Booper().apply {
@@ -507,10 +504,17 @@ class LiveHandoffTest {
                 MockResponse().setHeader("Content-Type", "text/event-stream")
                     .setBody("event: run.completed\ndata: {\"output\":\"Deployment failed on missing env var\"}\n\n")
             }
+            supportsSteer = true
+            runStatusOverrides["job2"] = {
+                val id = created[1]
+                MockResponse().setBody(
+                    """{"session_id":"$id","status":"completed","output":"Fix and review paused","steers":[{"input_id":"steer-1","taken":true}]}""",
+                )
+            }
             runEventOverrides["job2"] = {
                 fixLatch.await(10, TimeUnit.SECONDS)
                 MockResponse().setHeader("Content-Type", "text/event-stream")
-                    .setBody("event: run.completed\ndata: {\"output\":\"Should not finish\"}\n\n")
+                    .setBody("event: run.completed\ndata: {\"output\":\"Fix and review paused\"}\n\n")
             }
         }
         exercise(mock) {
@@ -525,17 +529,17 @@ class LiveHandoffTest {
                 assertEquals(LiveAssignmentState.Active, binding.assignments().first { it.id == fixId }.status)
                 assertTrue(deployId in engine.activity.value && fixId in engine.activity.value)
 
-                val matched = binding.resolveAssignment("Clark, leave the fix for now, but keep looking into the deployment")
-                assertTrue(matched is AssignmentMatch.Single)
-                assertEquals(fixId, (matched as AssignmentMatch.Single).assignment.id)
-
-                val paused = binding.pause(fixId)
-                assertEquals(LiveReceipt(LiveStatus.Accepted, fixId), paused)
-                assertEquals(LiveAssignmentState.Paused, binding.assignments().first { it.id == fixId }.status)
-                assertEquals(LiveAssignmentState.Active, binding.assignments().first { it.id == deployId }.status)
-
-                while ("job2" !in mock.stoppedRuns || fixId in engine.activity.value) delay(5)
-                assertEquals(listOf("job2"), mock.stoppedRuns.toList())
+                assertEquals(LiveReceipt(LiveStatus.Queued, fixId), binding.pause(fixId))
+                while (binding.assignments().first { it.id == fixId }.status != LiveAssignmentState.Paused) delay(5)
+                val steer = mock.steers.single()
+                assertEquals("job2", steer.first)
+                assertTrue("review" in steer.second || "controle" in steer.second)
+                assertFalse("deployment" in steer.second)
+                assertTrue(steer.third.startsWith("live-"))
+                assertTrue(mock.stoppedRuns.isEmpty())
+                assertEquals(2, mock.runs.size)
+                fixLatch.countDown()
+                while (fixId in engine.activity.value) delay(5)
                 assertTrue(deployId in engine.activity.value)
                 assertTrue(
                     binding.notifications.value.any {
@@ -557,6 +561,11 @@ class LiveHandoffTest {
                             it.previewText.contains("missing env var")
                     },
                 )
+
+                assertTrue(binding.showLatest(deployId))
+                assertEquals(deployId, binding.notifications.value.first().sessionId)
+                assertEquals(completedDeploy.latestReply, binding.notifications.value.first().previewText)
+                assertEquals(2, mock.runs.size)
 
                 // User can resume the paused fix later with a new follow-up.
                 val resumed = deliver(LiveAssignmentRequest("req-resume-fix", "Continue fixing the editor bug", followUp = true, assignmentId = fixId))
@@ -597,12 +606,13 @@ class LiveHandoffTest {
                 while (binding.assignments().first { it.id == bugId }.status != LiveAssignmentState.Completed) delay(5)
                 assertTrue(deployId in engine.activity.value)
 
-                // Follow-up without assignmentId resolves unambiguously to deployment and steers while job1 is STILL active!
+                // Only the explicit decision target can disambiguate concurrent threads.
                 val fu1 = LiveAssignmentRequest(
                     "s-fu-1",
                     "Check whether yesterday's migration affected the deployment",
-                    followUp = true,
+                    followUp = true, assignmentId = deployId,
                 )
+                assertEquals(LiveStatus.Ambiguous, binding.submit(fu1.copy(assignmentId = null)).status)
                 val r1 = deliver(fu1)
                 assertEquals(LiveReceipt(LiveStatus.Accepted, deployId), r1)
                 // Re-submitting the exact same requestId returns cached receipt without duplicating the steer.
@@ -686,11 +696,6 @@ class LiveHandoffTest {
                 assertEquals(LiveAssignmentState.NeedsApproval, binding.assignments().first { it.id == deployId }.status)
                 assertEquals(LiveAssignmentState.Completed, binding.assignments().first { it.id == bugId }.status)
 
-                // Approval query routes directly to the approval-waiting task.
-                val approvalMatch = binding.resolveAssignment("Clark, what needs my approval?")
-                assertTrue(approvalMatch is AssignmentMatch.Single)
-                assertEquals(deployId, (approvalMatch as AssignmentMatch.Single).assignment.id)
-
                 // Exactly one ApprovalNeeded notification for apr-42 (deduped across recovery polls).
                 val approvals = binding.notifications.value.filter { it.kind == LiveClarkNotificationKind.ApprovalNeeded }
                 assertEquals(1, approvals.size)
@@ -759,62 +764,5 @@ class LiveHandoffTest {
             assertTrue("TurnOrigin Live must be sent", instructions.contains("Live mode"))
             assertEquals(id, run["session_id"]!!.jsonPrimitive.content)
         }
-    }
-
-    @Test fun resolveAssignmentMatchesKeywordsSynonymsOrdinalsContextAndDetectsAmbiguity() {
-        val deploy = LiveAssignment(
-            id = "dudan_assist_deploy01",
-            title = "Investigate the deployment failure",
-            status = LiveAssignmentState.Active,
-            summary = "Checking staging OAuth token",
-            latestReply = "Found an expired OAuth token in staging",
-        )
-        val bug = LiveAssignment(
-            id = "dudan_assist_editor02",
-            title = "Check the editor bug",
-            status = LiveAssignmentState.Active,
-        )
-        val list = listOf(deploy, bug)
-
-        assertEquals(AssignmentMatch.None, matchAssignment("", list))
-        assertEquals(AssignmentMatch.None, matchAssignment("deployment", emptyList()))
-        assertEquals(AssignmentMatch.Single(deploy), matchAssignment(deploy.id, list))
-        assertEquals(AssignmentMatch.None, matchAssignment("dudan_assist_unknown99", list))
-
-        // Unambiguous keyword, synonym, contrast pause, and Dutch routing.
-        assertEquals(AssignmentMatch.Single(deploy), matchAssignment("Clark, what did you find out about the deployment?", list))
-        assertEquals(AssignmentMatch.Single(bug), matchAssignment("Clark, leave the fix for now, but keep looking into the deployment", list))
-        assertEquals(AssignmentMatch.Single(bug), matchAssignment("Clark, keep looking into the deployment, but leave the fix for now", list))
-        assertEquals(AssignmentMatch.Single(deploy), matchAssignment("Clark, stop de deployment taak", list))
-        assertEquals(AssignmentMatch.Single(bug), matchAssignment("Clark, laat de fout maar even zitten", list))
-
-        // Reply/summary context matching.
-        assertEquals(AssignmentMatch.Single(deploy), matchAssignment("Tell me more about the OAuth token", list))
-
-        // Ordinals & recency.
-        assertEquals(AssignmentMatch.Single(deploy), matchAssignment("Pause the first task", list))
-        assertEquals(AssignmentMatch.Single(bug), matchAssignment("Check the second one", list))
-        assertEquals(AssignmentMatch.Single(bug), matchAssignment("Stop de laatste taak", list))
-        assertEquals(AssignmentMatch.None, matchAssignment("Pause the third one", list))
-
-        // Ambiguous queries ask which task.
-        assertEquals(AssignmentMatch.Ambiguous(list), matchAssignment("Was it the migration?", list))
-        val twoDeploys = listOf(
-            LiveAssignment("dudan_assist_s1", "Investigate staging deployment"),
-            LiveAssignment("dudan_assist_p2", "Investigate production deployment"),
-        )
-        assertEquals(AssignmentMatch.Ambiguous(twoDeploys), matchAssignment("Check the deployment", twoDeploys))
-        assertEquals(AssignmentMatch.Single(twoDeploys[1]), matchAssignment("Check the production deployment", twoDeploys))
-
-        // Status cues.
-        val withStatus = listOf(
-            deploy.copy(status = LiveAssignmentState.NeedsApproval),
-            bug.copy(status = LiveAssignmentState.Paused),
-        )
-        assertEquals(AssignmentMatch.Single(withStatus[0]), matchAssignment("What needs my approval?", withStatus))
-        assertEquals(AssignmentMatch.Single(withStatus[1]), matchAssignment("Resume the paused one", withStatus))
-
-        // Single assignment fallback for generic follow-up.
-        assertEquals(AssignmentMatch.Single(deploy), matchAssignment("Was it the migration?", listOf(deploy)))
     }
 }

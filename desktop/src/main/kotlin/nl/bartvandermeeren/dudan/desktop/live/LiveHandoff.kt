@@ -1,6 +1,6 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
-import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -41,6 +41,7 @@ data class LiveAssignmentRequest(
     val followUp: Boolean = false,
     val assignmentId: String? = null,
     val context: String? = null,
+    val pause: Boolean = false,
 )
 
 enum class LiveStatus { Queued, Accepted, Uncertain, Ambiguous, Unavailable }
@@ -64,12 +65,6 @@ data class LiveClarkNotification(
     val timestampMs: Long,
 )
 
-sealed interface AssignmentMatch {
-    data class Single(val assignment: LiveAssignment) : AssignmentMatch
-    data class Ambiguous(val candidates: List<LiveAssignment>) : AssignmentMatch
-    data object None : AssignmentMatch
-}
-
 private val EmptyClarkNotifications: StateFlow<List<LiveClarkNotification>> =
     MutableStateFlow<List<LiveClarkNotification>>(emptyList()).asStateFlow()
 
@@ -82,19 +77,25 @@ interface LiveHandoff {
      */
     fun submit(request: LiveAssignmentRequest, onReceipt: (LiveReceipt) -> Unit = {}): LiveReceipt
 
-    /**
-     * Pauses/stops ONLY [assignmentId]'s active Booper run and cancels pending follow-ups for that
-     * assignment without affecting other concurrent assignments or local desktop work.
-     */
-    fun pause(assignmentId: String): LiveReceipt = LiveReceipt(LiveStatus.Unavailable)
+    /** Ask Clark to suspend this assignment. A receipt acknowledges delivery, not completion. */
+    fun pause(assignmentId: String): LiveReceipt = submit(
+        LiveAssignmentRequest(
+            requestId = UUID.randomUUID().toString(),
+            brief = liveText(
+                "Pause this assignment, including its delegated work and independent review. Leave other assignments running. Confirm what you paused.",
+                "Pauzeer deze opdracht, ook het uitbestede werk en de onafhankelijke controle. Laat andere opdrachten doorgaan. Bevestig wat je hebt gepauzeerd.",
+            ),
+            followUp = true, assignmentId = assignmentId, pause = true,
+        ),
+    )
 
     /** Discreet stream of distinct Clark notifications; finishing jobs never overwrite each other. */
     val notifications: StateFlow<List<LiveClarkNotification>> get() = EmptyClarkNotifications
 
     fun dismissNotification(id: String) {}
 
-    /** Resolves a natural-language query or explicit id against current assignments. */
-    fun resolveAssignment(query: String): AssignmentMatch = matchAssignment(query, assignments())
+    /** Bring an existing answer to the bar without starting a turn or changing the focused app. */
+    fun showLatest(assignmentId: String): Boolean = false
 }
 
 internal const val LIVE_CONTEXT_HEADER = "[Context from user's screen at handoff]"
@@ -129,203 +130,6 @@ private fun concisePreview(text: String, maxChars: Int = MAX_PREVIEW_CHARS): Str
     if (singleLine.length <= maxChars) return singleLine
     return singleLine.take(maxChars - 1).trimEnd() + "…"
 }
-
-/**
- * Deterministic + semantic matcher for follow-up and pause queries.
- * Supports explicit assignment IDs, pause/keep contrast clauses, ordinals/recency,
- * bilingual English/Dutch keyword/stem/synonym scoring, reply context, and status cues.
- */
-fun matchAssignment(
-    query: String,
-    assignments: List<LiveAssignment>,
-    allowSingleFallback: Boolean = true,
-): AssignmentMatch {
-    val raw = query.trim()
-    if (raw.isEmpty() || assignments.isEmpty()) return AssignmentMatch.None
-
-    // 1. Explicit assignment ID match (exact or embedded token).
-    assignments.firstOrNull { it.id == raw }?.let { return AssignmentMatch.Single(it) }
-    val idMatches = assignments.filter { raw.contains(it.id) }
-    if (idMatches.size == 1) return AssignmentMatch.Single(idMatches.single())
-    if (idMatches.size > 1) return AssignmentMatch.Ambiguous(idMatches)
-    if (EXPLICIT_SESSION_ID.matches(raw)) return AssignmentMatch.None
-
-    // 2. Isolate the target clause when user contrasts pausing one task while keeping another running.
-    val effectiveQuery = isolatePauseContrastClause(raw) ?: raw
-
-    // 3. Extract optional ordinal / recency target (e.g. "the first task", "the second one", "de laatste").
-    val ordinalIndex = parseOrdinalIndex(effectiveQuery, assignments.size)
-
-    // 4. Score candidates across title tokens, stems, prefixes, bilingual synonyms, reply/summary, and status cues.
-    val queryTokens = tokenizeMeaningful(effectiveQuery)
-    val queryStems = queryTokens.map(::lightStem)
-    val queryClusters = queryStems.mapNotNullTo(mutableSetOf()) { SYNONYM_TO_CLUSTER[it] }
-    val mentionsApproval = APPROVAL_CUES.containsMatchIn(effectiveQuery)
-    val mentionsPaused = PAUSED_CUES.containsMatchIn(effectiveQuery)
-
-    val scored = assignments.map { assignment ->
-        val titleTokens = tokenizeMeaningful(assignment.title)
-        val titleTokenSet = titleTokens.toSet()
-        val titleStems = titleTokens.mapTo(mutableSetOf(), ::lightStem)
-        val titleClusters = titleStems.mapNotNullTo(mutableSetOf()) { SYNONYM_TO_CLUSTER[it] }
-
-        val contextTokens = tokenizeMeaningful("${assignment.summary} ${assignment.latestReply}")
-        val contextTokenSet = contextTokens.toSet()
-        val contextStems = contextTokens.mapTo(mutableSetOf(), ::lightStem)
-
-        var score = 0.0
-        for (i in queryTokens.indices) {
-            val token = queryTokens[i]
-            val stem = queryStems[i]
-            val cluster = SYNONYM_TO_CLUSTER[stem]
-            score += when {
-                token in titleTokenSet -> 4.0
-                stem.length >= 3 && stem in titleStems -> 3.0
-                token.length >= 4 && titleTokens.any { it.startsWith(token) || (it.length >= 4 && token.startsWith(it)) } -> 2.5
-                cluster != null && cluster in titleClusters -> 2.0
-                token in contextTokenSet || (stem.length >= 3 && stem in contextStems) -> 1.5
-                else -> 0.0
-            }
-        }
-        if (score == 0.0 && queryClusters.isNotEmpty()) {
-            val overlap = queryClusters.count { it in titleClusters }
-            if (overlap > 0) score += overlap * 2.0
-        }
-        if (mentionsApproval && assignment.status == LiveAssignmentState.NeedsApproval) score += 3.0
-        if (mentionsPaused && assignment.status == LiveAssignmentState.Paused) score += 3.0
-        assignment to score
-    }
-
-    val maxScore = scored.maxOf { it.second }
-    if (maxScore > 0.0) {
-        val top = scored
-            .filter { it.second >= maxScore * 0.85 && (maxScore - it.second) < 1.5 }
-            .map { it.first }
-        return if (top.size == 1) AssignmentMatch.Single(top.single()) else AssignmentMatch.Ambiguous(top)
-    }
-
-    if (ordinalIndex != null) {
-        return assignments.getOrNull(ordinalIndex)?.let { AssignmentMatch.Single(it) } ?: AssignmentMatch.None
-    }
-
-    if (assignments.size > 1) return AssignmentMatch.Ambiguous(assignments)
-    return if (allowSingleFallback) AssignmentMatch.Single(assignments.single()) else AssignmentMatch.None
-}
-
-private val EXPLICIT_SESSION_ID = Regex("""^dudan_[A-Za-z0-9_]+$""")
-private val CONTRAST_SPLIT = Regex("""(?i)\s*(?:,\s*)?\b(?:but|maar|while|terwijl|however)\b\s+""")
-private val PAUSE_VERB = Regex("""(?i)\b(?:pause|stop|cancel|abort|drop|hold\s+off|pauzeer|stoppen)\b|\bleave\b.*\b(?:for\s+now|alone|be|aside)\b|\blaat\b.*\bzitten\b""")
-private val KEEP_VERB = Regex("""(?i)\b(?:keep|continue|don'?t\s+stop|blijf|ga\s+door|doorgaan)\b""")
-private val APPROVAL_CUES = Regex("""(?i)\b(?:approval|approve|permission|confirm|goedkeuring|toestemming|bevestig)\b""")
-private val PAUSED_CUES = Regex("""(?i)\b(?:paused|stopped|resume|unpause|gepauzeerd|gestopt|hervat)\b""")
-private val ORDINAL_PATTERN = Regex(
-    """(?i)\b(first|1st|eerste|oldest|oudste|second|2nd|tweede|third|3rd|derde|last|latest|newest|recent|laatste|nieuwste)\b(?:\s+(one|task|job|assignment|thread|investigation|item|taak|opdracht|klus))?""",
-)
-private val TOKEN_PATTERN = Regex("""[\p{L}\p{N}]+""")
-
-private fun isolatePauseContrastClause(text: String): String? {
-    val parts = CONTRAST_SPLIT.split(text)
-    if (parts.size != 2) return null
-    val left = parts[0].trim()
-    val right = parts[1].trim()
-    if (left.isEmpty() || right.isEmpty()) return null
-    val leftPause = PAUSE_VERB.containsMatchIn(left)
-    val rightPause = PAUSE_VERB.containsMatchIn(right)
-    val leftKeep = KEEP_VERB.containsMatchIn(left)
-    val rightKeep = KEEP_VERB.containsMatchIn(right)
-    return when {
-        leftPause && rightKeep && !rightPause -> left
-        rightPause && leftKeep && !leftPause -> right
-        else -> null
-    }
-}
-
-private fun parseOrdinalIndex(text: String, size: Int): Int? {
-    val matches = ORDINAL_PATTERN.findAll(text).toList()
-    if (matches.isEmpty()) return null
-    val match = matches.firstOrNull { m ->
-        val hasNoun = m.groupValues[2].isNotEmpty()
-        val endTrimmed = text.substring(m.range.last + 1).trim().trimEnd('?', '.', '!')
-        hasNoun || endTrimmed.isEmpty()
-    } ?: return null
-    return when (match.groupValues[1].lowercase(Locale.ROOT)) {
-        "first", "1st", "eerste", "oldest", "oudste" -> 0
-        "second", "2nd", "tweede" -> 1
-        "third", "3rd", "derde" -> 2
-        "last", "latest", "newest", "recent", "laatste", "nieuwste" -> (size - 1).coerceAtLeast(0)
-        else -> null
-    }
-}
-
-private fun tokenizeMeaningful(text: String): List<String> =
-    TOKEN_PATTERN.findAll(text.lowercase(Locale.ROOT))
-        .map { it.value }
-        .filter { it.length >= 2 && it !in STOPWORDS }
-        .distinct()
-        .toList()
-
-private fun lightStem(token: String): String {
-    if (token.length <= 3) return token
-    for (suffix in STEM_SUFFIXES) {
-        if (token.endsWith(suffix) && token.length - suffix.length >= 3) {
-            return token.removeSuffix(suffix)
-        }
-    }
-    if (token.endsWith("ies") && token.length > 4) return token.dropLast(3) + "y"
-    if (token.endsWith("ied") && token.length > 4) return token.dropLast(3) + "y"
-    if (token.endsWith("en") && token.length >= 6) return token.dropLast(2)
-    if (token.endsWith("s") && !token.endsWith("ss") && token.length > 3) return token.dropLast(1)
-    return token
-}
-
-private val STEM_SUFFIXES = listOf(
-    "ations", "ation", "ating", "ments", "ment", "ingen", "ings", "ing", "ures", "ure", "ate", "ers", "er", "ed", "es",
-)
-
-private val SYNONYM_CLUSTERS: List<Set<String>> = listOf(
-    setOf("deploy", "releas", "rollout", "pipelin", "build", "uitrol"),
-    setOf("fix", "patch", "repair", "bug", "bugfix", "issu", "defect", "fout", "reparat", "oploss"),
-    setOf("review", "pr", "pull", "diff", "audit"),
-    setOf("test", "spec", "ci"),
-    setOf("email", "mail", "inbox", "draft", "messag", "bericht"),
-    setOf("doc", "document", "propos", "offert", "voorstel"),
-    setOf("db", "databas", "migr", "schema", "sql"),
-    setOf("investig", "onderzoek", "debug", "diagnos", "analyz", "analys"),
-)
-
-private val SYNONYM_TO_CLUSTER: Map<String, Int> = buildMap {
-    SYNONYM_CLUSTERS.forEachIndexed { index, words ->
-        words.forEach { put(it, index) }
-    }
-}
-
-private val STOPWORDS: Set<String> = setOf(
-    // English function words, addressing, and generic control verbs
-    "an", "the", "is", "are", "was", "were", "be", "been", "being", "to", "of", "in", "on",
-    "for", "with", "about", "into", "at", "by", "from", "as", "it", "its", "that", "this",
-    "these", "those", "my", "your", "our", "his", "her", "their", "them", "they", "we", "us",
-    "you", "me", "hey", "hi", "hello", "clark", "dudan", "please", "can", "could", "would",
-    "will", "should", "do", "did", "does", "done", "have", "has", "had", "what", "which",
-    "who", "where", "when", "why", "how", "whether", "if", "any", "anything", "something",
-    "still", "just", "now", "pause", "stop", "leave", "hold", "cancel", "abort", "drop",
-    "resume", "continue", "keep", "check", "checking", "checked", "look", "looking", "looked",
-    "tell", "find", "found", "out", "update", "status", "task", "job", "assignment", "thread",
-    "work", "working", "worked", "one", "meanwhile", "but", "and", "or", "not", "no", "yes",
-    "ok", "okay", "fine", "all", "some", "more", "less", "up", "down", "off", "get", "got",
-    "make", "take", "give", "go", "going", "went", "come", "see", "saw", "know", "knew",
-    "already", "yet", "here", "there", "then", "than", "so", "very", "really", "actually",
-    "wait", "pick", "back", "answer", "result", "reply", "question", "help", "yesterday",
-    "today", "earlier", "also", "too", "again", "show", "ask", "send", "anything",
-    // Dutch function words, addressing, and generic control verbs
-    "de", "het", "een", "en", "van", "op", "voor", "met", "over", "naar", "bij", "uit",
-    "aan", "dat", "dit", "die", "deze", "zijn", "waren", "kan", "kun", "kunt", "wil", "wilt",
-    "zou", "heb", "hebt", "heeft", "welke", "nog", "maar", "even", "nu", "pauzeer", "stoppen",
-    "laat", "zitten", "doorgaan", "door", "blijf", "kijk", "kijken", "vertel", "mij", "taak",
-    "opdracht", "klus", "werk", "ondertussen", "intussen", "hallo", "hoi", "he", "hé",
-    "alsjeblieft", "graag", "misschien", "al", "weer", "terug", "verder", "wel", "niet",
-    "geen", "iets", "niets", "waar", "wanneer", "waarom", "hoe", "wie", "of", "om", "te",
-    "terwijl", "gisteren", "vandaag",
-)
 
 /** Owns routing independently of the visible app, chat, draft and currently running desktop command. */
 internal class LiveHandoffBinding(
@@ -389,6 +193,29 @@ internal class LiveHandoffBinding(
     }
 
     @Synchronized
+    override fun showLatest(assignmentId: String): Boolean {
+        val target = targets[assignmentId]?.takeIf { it.account == currentAccount() } ?: return false
+        val id = target.thread.id
+        val approval = target.status == LiveAssignmentState.NeedsApproval
+        val text = when {
+            target.uncertain -> LiveReceipt(LiveStatus.Uncertain).caption()
+            approval -> target.summary
+            target.latestReply.isNotBlank() -> concisePreview(target.latestReply)
+            else -> liveText("No reply yet.", "Nog geen antwoord.")
+        }
+        val note = LiveClarkNotification(
+            "latest:$id:" + UUID.randomUUID(), id, id, target.title,
+            if (approval) LiveClarkNotificationKind.ApprovalNeeded else LiveClarkNotificationKind.Reply,
+            text, System.currentTimeMillis(),
+        )
+        val remaining = _notifications.value.filterNot {
+            it.sessionId == id && (it.id.startsWith("latest:") || it.previewText == text)
+        }
+        _notifications.value = listOf(note) + remaining.takeLast(MAX_NOTIFICATIONS - 1)
+        return true
+    }
+
+    @Synchronized
     fun reset() {
         targets.values.forEach { it.generation++ }
         targets.clear()
@@ -418,37 +245,10 @@ internal class LiveHandoffBinding(
     }
 
     @Synchronized
-    override fun pause(assignmentId: String): LiveReceipt {
-        val refused = LiveReceipt(LiveStatus.Unavailable)
-        val account = currentAccount() ?: return refused
-        if (!scope.isActive || assignmentId.isBlank()) return refused
-        val target = targets[assignmentId] ?: return refused
-        if (target.account != account || target.uncertain) return refused
-        target.generation++
-        target.pauseGeneration++
-        target.paused = true
-        target.status = LiveAssignmentState.Paused
-        target.summary = "Paused"
-        val id = target.thread.id
-        emitNotificationLocked(
-            LiveClarkNotification(
-                id = "paused:$id:${target.pauseGeneration}",
-                assignmentId = id,
-                sessionId = id,
-                title = target.title,
-                kind = LiveClarkNotificationKind.Paused,
-                previewText = liveText("Paused", "Gepauzeerd") + " · " + target.title,
-                timestampMs = System.currentTimeMillis(),
-            ),
-        )
-        scope.launch { engine.stopLive(id) }
-        return LiveReceipt(LiveStatus.Accepted, id)
-    }
-
-    @Synchronized
     override fun submit(request: LiveAssignmentRequest, onReceipt: (LiveReceipt) -> Unit): LiveReceipt {
         val refused = LiveReceipt(LiveStatus.Unavailable)
         val account = currentAccount() ?: return refused
+        if (request.pause && (!request.followUp || request.assignmentId == null)) return refused
         if (!scope.isActive || request.requestId.isBlank() || request.brief.isBlank() ||
             request.brief.length > MAX_BRIEF_CHARS || request.context.orEmpty().length > MAX_CONTEXT_CHARS) return refused
         receipts[request.requestId]?.let { receipt ->
@@ -463,17 +263,14 @@ internal class LiveHandoffBinding(
             request.assignmentId != null -> targets[request.assignmentId]?.takeIf { it.account == account } ?: return refused
             accountTargets.isEmpty() -> return refused
             accountTargets.size == 1 -> accountTargets.single()
-            else -> when (val matched = matchAssignment(request.brief, accountTargets.map { it.snapshot() })) {
-                is AssignmentMatch.Single -> targets[matched.assignment.id] ?: return refused
-                is AssignmentMatch.Ambiguous -> return LiveReceipt(LiveStatus.Ambiguous)
-                AssignmentMatch.None -> return refused
-            }
+            else -> return LiveReceipt(LiveStatus.Ambiguous)
         }
         if (!current(target)) return refused
         val id = target.thread.id
-        val resuming = request.followUp && target.paused
-        target.paused = false
-        target.status = LiveAssignmentState.Active
+        // Fence queued refinements, but let the initial admission settle. A pause is a
+        // keyed instruction in the original thread, never a local stop or a new chat.
+        if (request.pause) target.pauseGeneration++
+        val pauseGeneration = target.pauseGeneration
         val myGeneration = target.generation
         val mySeq = ++target.submissionSeq
         val queued = LiveReceipt(LiveStatus.Queued, id)
@@ -484,17 +281,19 @@ internal class LiveHandoffBinding(
             previous?.join()
             // A second utterance can be queued before Booper admits the first. Only the
             // preceding receipt tells us whether this thread already exists.
+            fun valid() = synchronized(this@LiveHandoffBinding) {
+                current(target, myGeneration) && (!request.followUp || target.pauseGeneration == pauseGeneration)
+            }
             val createSession = synchronized(this@LiveHandoffBinding) { !target.sessionCreated }
             val text = formatLiveAssignmentInput(request.brief, request.context)
-            val delivery = if (!current(target, myGeneration)) ChatEngine.LiveDelivery.Unavailable else {
+            val delivery = if (!valid()) ChatEngine.LiveDelivery.Unavailable else {
                 engine.handoffLive(
                     thread = target.thread,
                     create = createSession,
                     account = account,
                     requestId = request.requestId,
                     text = text,
-                    allowResume = resuming,
-                ) { current(target, myGeneration) }
+                ) { valid() }
             }
             val status = when (delivery) {
                 ChatEngine.LiveDelivery.Accepted -> LiveStatus.Accepted
@@ -508,7 +307,10 @@ internal class LiveHandoffBinding(
                     LiveStatus.Accepted -> {
                         target.sessionCreated = true
                         if (target.account == currentAccount() && targets[id] === target) {
-                            if (target.completedSeq < mySeq && !target.paused && !target.uncertain &&
+                            target.paused = request.pause
+                            if (request.pause) {
+                                target.status = LiveAssignmentState.Paused
+                            } else if (target.completedSeq < mySeq && !target.uncertain &&
                                 target.status != LiveAssignmentState.NeedsApproval) {
                                 target.status = LiveAssignmentState.Active
                             }
@@ -518,9 +320,11 @@ internal class LiveHandoffBinding(
                                     assignmentId = id,
                                     sessionId = id,
                                     title = target.title,
-                                    kind = LiveClarkNotificationKind.Accepted,
-                                    previewText = if (request.followUp) {
-                                        liveText("Follow-up sent", "Vervolgvraag verstuurd") + " · " + request.brief
+                                    kind = if (request.pause) LiveClarkNotificationKind.Paused else LiveClarkNotificationKind.Accepted,
+                                    previewText = if (request.pause) {
+                                        liveText("Pause requested", "Pauze aangevraagd") + " · " + target.title
+                                    } else if (request.followUp) {
+                                        liveText("Follow-up sent", "Vervolgvraag verstuurd") + " · " + target.title
                                     } else {
                                         liveText("Accepted", "Geaccepteerd") + " · " + target.title
                                     },
@@ -548,7 +352,14 @@ internal class LiveHandoffBinding(
                         }
                     }
                     LiveStatus.Unavailable -> {
-                        if (!request.followUp && !target.paused && !target.sessionCreated) {
+                        if (request.pause && valid()) {
+                            emitNotificationLocked(LiveClarkNotification(
+                                "pause-failed:$id:${request.requestId}", id, id, target.title,
+                                LiveClarkNotificationKind.Error,
+                                liveText("Couldn’t ask Clark to pause.", "Kon Clark niet vragen om te pauzeren."),
+                                System.currentTimeMillis(),
+                            ))
+                        } else if (!request.followUp && !target.paused && !target.sessionCreated) {
                             targets.remove(id)
                         } else if (request.followUp && !target.paused && !target.uncertain && target.latestReply.isNotBlank()) {
                             target.status = LiveAssignmentState.Completed
@@ -585,7 +396,7 @@ internal class LiveHandoffBinding(
                 sessionId = completed.sessionId,
                 title = target.title,
                 kind = LiveClarkNotificationKind.Reply,
-                previewText = replyText,
+                previewText = concisePreview(replyText),
                 timestampMs = System.currentTimeMillis(),
             ),
         )
@@ -609,7 +420,7 @@ internal class LiveHandoffBinding(
                 sessionId = failed.sessionId,
                 title = target.title,
                 kind = LiveClarkNotificationKind.Error,
-                previewText = failed.error,
+                previewText = concisePreview(failed.error),
                 timestampMs = System.currentTimeMillis(),
             ),
         )
@@ -635,7 +446,7 @@ internal class LiveHandoffBinding(
                 sessionId = arrival.sessionId,
                 title = target.title,
                 kind = if (isFailure) LiveClarkNotificationKind.Error else LiveClarkNotificationKind.Reply,
-                previewText = text,
+                previewText = concisePreview(text),
                 timestampMs = System.currentTimeMillis(),
             ),
         )
@@ -681,7 +492,7 @@ internal class LiveHandoffBinding(
                                 sessionId = sessionId,
                                 title = target.title,
                                 kind = LiveClarkNotificationKind.ApprovalNeeded,
-                                previewText = preview,
+                                previewText = concisePreview(preview),
                                 timestampMs = System.currentTimeMillis(),
                             ),
                         )

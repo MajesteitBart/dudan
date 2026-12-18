@@ -25,7 +25,9 @@ enum class ConversationIntent(val description: String) {
     Hide("Revoke screen access, keep listening."),
     Question("Answer a question for Dudan without changing the current work."),
     Assign("Explicitly addressing Clark with a separate assignment, no local work."),
-    FollowUp("Addressing Clark about one existing assignment (including follow-up questions or pausing one assignment), no local work."),
+    FollowUp("Refine an existing Clark assignment."),
+    Result("Show an existing Clark reply."),
+    MissingScreen("Ask for missing evidence."),
     Both("Explicit Clark assignment or follow-up combined with a separate local desktop instruction at the marked boundary."),
     Decline("The user refuses the pending action."),
     PauseAssignment("Addressing Clark to pause, hold, or stop one specific assignment while keeping other assignments running."),
@@ -47,83 +49,6 @@ data class ConversationContext(
     val pendingQuestion: String = "",
     val pendingSendQuestion: Boolean = false,
 )
-
-/**
- * Matches direct English & Dutch ways to address Clark at the start of an utterance:
- * "Clark, ...", "Hey Clark, ...", "Actually Clark, ...", "Vraag Clark om...", "Ask Clark to...".
- * Never matches dictation ("Type Clark...", "Typ Clark...", "Write Clark...") or mid-sentence mentions.
- */
-private const val GREETING = """(?:(?:hey|hi|hello|hé|he|hoi|hallo|yo|actually|eigenlijk|oh|o|ok|okay|oké|wait|wacht|and|en|ja|yes|so|dus|nou|please|alsjeblieft)[,.:!?\s]+)*"""
-private const val ASK_PREFIX = """(?:(?:dudan|can you|could you|would you|kun je|kan je|wil je|zou je|even|ook|please|alsjeblieft)[,:\s]+)*"""
-private const val CLARK = """[ck]lark\b"""
-// A subject with a third-person verb is context for Dudan, even if a desktop command follows.
-private const val THIRD_PERSON = """(?:['’]s\b|\s+(?:said|says|has|had|is|was|did|made|created|wrote|sent|found|heeft|zei|zegt|maakte|schreef|vond|stuurde)\b)"""
-internal val addressed = Regex(
-    """(?i)^\s*$GREETING(?:($CLARK)(?!$THIRD_PERSON)|$ASK_PREFIX(?:(?:ask|vraag(?:\s+aan)?|laat)\s+$CLARK|(?:aan\s+)?$CLARK\s+(?:kunnen\s+)?vragen\b))""",
-)
-
-internal fun isClarkLead(text: String): Boolean =
-    addressed.matchEntire(text.trimEnd(' ', ',', '.', ':', ';', '!', '?')) != null
-
-private val directRequest = Regex(
-    """(?i)^(?:please\s+)?(?:(?:investigate|onderzoek)[.!?]*$|(?:can you|could you|would you|will you|kun je|kan je|kun jij|kan jij|wil je|zou je|""" +
-        """what(?:['’]s)?|when|where|why|how|who|wat|wanneer|waar|waarom|hoe|wie|ben je|hoor je|are you|""" +
-        """check|investigate|review|summarize|explain|reply|confirm|find|look into|take a look|write|tell me|""" +
-        """onderzoek|controleer|bekijk|zoek|kijk|schrijf|vertel|leg|bevestig|antwoord)\s+[\p{L}\d])""",
-)
-private val followUpRequest = Regex(
-    """(?i)^(?:what did you find|any updates?|how is it going|what(?:['’]s| is) the status|wat heb je gevonden|hoe staat het|wat is de status)\b""",
-)
-private val possibleFollowUp = Regex(
-    """(?i)^(?:also|check (?:whether|if|ook|of)|kijk (?:ook|of)|controleer (?:ook|of))\b""",
-)
-private val incompleteOrRevised = Regex(
-    """(?i)^(?:met rust|maar|niet|geen)\b|\b(?:never mind|forget it|laat maar|actually|eigenlijk|instead|toch niet)\b|""" +
-        """\b(?:to|om|and|en|of|the|de|het|een|also|ook|whether|if)[.,!?]*$""",
-)
-
-/** Skip the routing round trip only when both the recipient and the thread are clear. */
-internal fun directClarkDecision(text: String, ctx: ConversationContext): DecisionOutput? {
-    if (ctx.partial) return null
-    val lead = addressed.find(text) ?: return null
-    val split = splitAssignment(text)
-    val brief = split?.first ?: text
-    val body = brief.drop(lead.value.length).trimStart(' ', ',', '.', ':', ';', '!', '?')
-    if (body.isBlank() || isPauseAssignmentCue(body) || isLikelyAside(body) || incompleteOrRevised.containsMatchIn(body)) return null
-    val target = when {
-        ctx.assignments.isEmpty() -> {
-            if (lead.groups[1] != null && !directRequest.containsMatchIn(body)) return null
-            null
-        }
-        followUpRequest.containsMatchIn(body) || possibleFollowUp.containsMatchIn(body) -> {
-            val jobs = ctx.assignments.map { (id, title) -> LiveAssignment(id, title) }
-            // “Check whether…” can start an unrelated job. “Any updates?” refers to existing work.
-            val statusOnly = followUpRequest.matchEntire(body.trimEnd('.', '!', '?')) != null
-            val match = matchAssignment(body, jobs, allowSingleFallback = statusOnly) as? AssignmentMatch.Single ?: return null
-            match.assignment.id
-        }
-        else -> return null
-    }
-    return DecisionOutput(
-        forMe = true,
-        route = LiveRoute.ScreenAction,
-        risk = if (split != null && isConsequentialUtterance(split.second)) ActionRisk.Irreversible else ActionRisk.Safe,
-        intent = when {
-            split != null -> ConversationIntent.Both
-            target != null -> ConversationIntent.FollowUp
-            else -> ConversationIntent.Assign
-        },
-        assignmentId = target,
-        clarkPart = brief,
-        desktopPart = split?.second,
-    )
-}
-
-private val PAUSE_ASSIGNMENT_CUE = Regex(
-    """(?i)\b(?:leave\b.*for now|pause|hold off|stop working|drop|cancel|laat\b.*(?:even|maar)|pauzeer|stop met|annuleer|wacht even met)\b""",
-)
-
-internal fun isPauseAssignmentCue(text: String): Boolean = PAUSE_ASSIGNMENT_CUE.containsMatchIn(text)
 
 private val ASIDE_EXACT_OR_PREFIX = listOf(
     "no that's fine", "no thats fine", "no that is fine",
@@ -206,7 +131,6 @@ internal fun isConsequentialUtterance(text: String): Boolean {
 internal fun conversationChoices(text: String, ctx: ConversationContext, acting: Boolean = false): Map<String, String> = buildMap {
     val toClark = addressed.containsMatchIn(text)
     val split = toClark && splitAssignment(text) != null
-    val pauseCue = toClark && !split && !ctx.partial && ctx.assignments.isNotEmpty() && isPauseAssignmentCue(text)
     val ruleCue = !toClark && !ctx.partial && LiveRuleEngine.looksLikeRuleStatement(text)
     val continuing = acting || ctx.pendingQuestion.isNotBlank()
     val consequentialCue = !toClark && !ctx.partial && isConsequentialUtterance(text)
@@ -218,7 +142,7 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
             ConversationIntent.SendMessage -> ctx.extendedIntents && !ctx.partial && !toClark && !ctx.pending
             ConversationIntent.Replace -> continuing && !ctx.partial && !toClark
             ConversationIntent.Start -> !continuing && !ctx.partial && !toClark
-            ConversationIntent.PauseAssignment -> ctx.extendedIntents && pauseCue
+            ConversationIntent.PauseAssignment, ConversationIntent.Result, ConversationIntent.MissingScreen -> false
             ConversationIntent.Rule -> ctx.extendedIntents && ruleCue
             // While acting, decide whether to correct or replace the goal independently of risk.
             ConversationIntent.Consequential -> consequentialCue && !continuing
@@ -227,7 +151,7 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
             else -> when {
                 ctx.partial -> !toClark && intent in listOf(ConversationIntent.Cancel, ConversationIntent.Correct)
                 split -> intent == ConversationIntent.Both
-                toClark -> intent == ConversationIntent.Assign || intent == ConversationIntent.FollowUp
+                toClark -> intent == ConversationIntent.Assign || (!ctx.extendedIntents && intent == ConversationIntent.FollowUp)
                 intent == ConversationIntent.Decline -> ctx.pending
                 else -> intent !in listOf(ConversationIntent.Assign, ConversationIntent.FollowUp, ConversationIntent.Both)
             }
@@ -236,17 +160,9 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
     }
 
     if (toClark && !ctx.partial) {
-        if (!split) {
-            ctx.assignments.forEachIndexed { index, (_, title) ->
-                put("FollowUp$index", "Clark question or refinement about this assignment only: " + title.take(110))
-                if (ctx.extendedIntents && pauseCue) {
-                    put("PauseAssignment$index", "Pause or stop only this Clark assignment while keeping others active: " + title.take(110))
-                }
-            }
-        } else if (ctx.extendedIntents && ctx.assignments.isNotEmpty()) {
-            ctx.assignments.forEachIndexed { index, (_, title) ->
-                put("BothFollowUp$index", "Follow-up on this Clark assignment plus the local desktop instruction: " + title.take(100))
-            }
+        if (ctx.extendedIntents) clarkChoices(ctx, split)
+        else if (!split) ctx.assignments.forEachIndexed { index, (_, title) ->
+            put("FollowUp$index", "Refine this assignment: " + title.take(110))
         }
     }
 }
@@ -257,7 +173,6 @@ internal class ConversationDecisions(http: OkHttpClient) {
         .callTimeout(5, TimeUnit.SECONDS).build()
 
     suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
-        directClarkDecision(input.utterance, requireNotNull(input.conversation))?.let { return it }
         return evaluateRemote(input, prefs)
     }
 
@@ -304,7 +219,7 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 }
                 if (input.acting && !toClark && !ctx.partial) appendLine("Work is underway. Only change it for a clear command directed to the operator. Background voices, remarks to other people, quoted commands, noise, isolated fillers and ambiguous speech must be Ignore. Choose Cancel to stop, Correct to amend or extend this goal, Replace to switch tasks. No wake word or special wording is required. If unsure, choose Ignore.")
                 if (toClark) {
-                    appendLine("The speaker addresses Clark. A direct question in either language is a request even without punctuation. Ignore third-person remarks.")
+                    appendLine(CLARK_ROUTING)
                     if (split != null) {
                         appendLine("Choose Both for two independent instructions (new Clark assignment or follow-up plus local desktop action). Clark part: " + split.first)
                         appendLine("Candidate local clause: " + split.second)
@@ -344,25 +259,8 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 val confidence = answer["probability"]?.jsonPrimitive?.doubleOrNull
                     ?: answer["confidence"]?.jsonPrimitive?.doubleOrNull
 
-                val followUpIdx = value.removePrefix("FollowUp").takeIf { value.startsWith("FollowUp") && it.isNotEmpty() }?.toIntOrNull()
-                val pauseIdx = value.removePrefix("PauseAssignment").takeIf { value.startsWith("PauseAssignment") && it.isNotEmpty() }?.toIntOrNull()
-                val bothFollowUpIdx = value.removePrefix("BothFollowUp").takeIf { value.startsWith("BothFollowUp") && it.isNotEmpty() }?.toIntOrNull()
-
-                val assignment = when {
-                    followUpIdx != null -> ctx.assignments[followUpIdx].first
-                    pauseIdx != null -> ctx.assignments[pauseIdx].first
-                    bothFollowUpIdx != null -> ctx.assignments[bothFollowUpIdx].first
-                    else -> null
-                }
-                val intent = when {
-                    followUpIdx != null -> ConversationIntent.FollowUp
-                    pauseIdx != null -> ConversationIntent.PauseAssignment
-                    bothFollowUpIdx != null -> ConversationIntent.Both
-                    else -> ConversationIntent.valueOf(value)
-                }
-
-                val isPause = intent == ConversationIntent.PauseAssignment ||
-                    (intent == ConversationIntent.FollowUp && isPauseAssignmentCue(input.utterance))
+                val choice = clarkChoice(value, ctx)
+                val intent = choice.intent
                 val clarkPart = when (intent) {
                     ConversationIntent.Both -> split?.first
                     ConversationIntent.Assign, ConversationIntent.FollowUp, ConversationIntent.PauseAssignment -> input.utterance.trim()
@@ -381,17 +279,19 @@ internal class ConversationDecisions(http: OkHttpClient) {
                 DecisionOutput(
                     forMe = intent != ConversationIntent.Ignore,
                     route = if (intent == ConversationIntent.Ignore) LiveRoute.Ignore else LiveRoute.ScreenAction,
-                    risk = if (intent == ConversationIntent.Consequential || intent == ConversationIntent.SendMessage ||
+                    risk = if ((desktopPart != null && isConsequentialUtterance(desktopPart)) ||
+                        intent == ConversationIntent.Consequential || intent == ConversationIntent.SendMessage ||
                         (intent in listOf(ConversationIntent.Correct, ConversationIntent.Replace, ConversationIntent.Start) &&
                             isConsequentialUtterance(input.utterance))
                     ) ActionRisk.Irreversible else ActionRisk.Safe,
                     latencyMs = latency,
                     provider = "openai-decisions",
                     intent = intent,
-                    assignmentId = assignment,
+                    assignmentId = choice.id,
+                    attachScreenForAgent = choice.screen,
                     clarkPart = clarkPart,
                     desktopPart = desktopPart,
-                    pauseAssignment = isPause,
+                    pauseAssignment = intent == ConversationIntent.PauseAssignment,
                     ruleUtterance = ruleUtterance,
                     isAside = intent == ConversationIntent.Ignore && isLikelyAside(input.utterance),
                     confidence = confidence,
@@ -409,50 +309,4 @@ internal class ConversationDecisions(http: OkHttpClient) {
             )
         }
     }
-}
-
-// 1. Dutch V2 sentence/clause where the desktop verb precedes "ondertussen"/"intussen":
-//    e.g. "Hey Clark, onderzoek die deployment failure. Open ondertussen de tweede pull request."
-private val dutchV2Meanwhile = Regex(
-    """(?i)[,.?!;]?(?:\s+(?:en|and))?\s+((?:open|sluit|zet|ga|wissel|scroll|zoom|klik|typ|zoek|bekijk|kijk|toon|vind|markeer|cirkel|minimaliseer|maximaliseer|focus|verplaats)\s+(?:ondertussen|intussen)\b.*)$""",
-)
-
-// 2. Explicit temporal / addressee boundary between Clark and local desktop clauses:
-//    e.g. "Hey Clark, investigate that deployment failure. Meanwhile open the second pull request."
-private val explicitBoundary = Regex(
-    """(?i)[,.?!;]?\s+(?:(?:and\s+)?meanwhile|(?:and\s+)?in the meantime|while you(?:'re| are) (?:at it|doing that)|(?:en\s+)?ondertussen|(?:en\s+)?intussen|(?:and\s+|en\s+)?dudan(?=[,:]|\s+(?:open|switch|focus|ga|zoom|scroll|klik|click|typ|type)\b))\b[,:]?\s+""",
-)
-
-// 3. Coordinating conjunction ("and"/"en") followed directly by an unambiguous local desktop action verb:
-//    e.g. "Clark, check the migration and open Notepad" / "Clark, onderzoek de migratie en open Kladblok".
-private val conjunctionDesktopBoundary = Regex(
-    """(?i)[,;]?\s+(?:and|en)\s+(?:(?:also|then|ook|dan)\s+)?(?=(?:open|switch to|focus|go to|go back|ga naar|ga terug|wissel naar|scroll|zoom|tile|minimize|maximize|minimaliseer|maximaliseer|close|sluit|click|klik|type|typ|highlight|circle|cirkel|markeer)\b)""",
-)
-
-internal fun splitAssignment(text: String): Pair<String, String>? {
-    // Check Dutch V2 "Open ondertussen ..." first so "Open" stays in the desktop clause.
-    dutchV2Meanwhile.find(text)?.let { match ->
-        val before = text.take(match.range.first).trim()
-        val after = match.groupValues[1].trim()
-        if (before.isNotEmpty() && after.isNotEmpty()) return before to after
-    }
-
-    val bodyStart = addressed.find(text)?.value?.length ?: 0
-    val explicitMatches = explicitBoundary.findAll(text, bodyStart).toList()
-    if (explicitMatches.size == 1) {
-        val split = explicitMatches.single()
-        val before = text.take(split.range.first).trim()
-        val after = text.drop(split.range.last + 1).trim()
-        if (before.isNotEmpty() && after.isNotEmpty()) return before to after
-    } else if (explicitMatches.size > 1) {
-        return null
-    }
-
-    conjunctionDesktopBoundary.find(text)?.let { match ->
-        val before = text.take(match.range.first).trim()
-        val after = text.drop(match.range.last + 1).trim()
-        if (before.isNotEmpty() && after.isNotEmpty()) return before to after
-    }
-
-    return null
 }

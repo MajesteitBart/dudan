@@ -52,7 +52,12 @@ class LiveMorningJourneyTest {
                     prompts += context
                     val text = context.substringAfterLast("Latest utterance: ")
                     val choice = when {
+                        text.startsWith("Hey Clark, investigate") -> "Both"
                         text.startsWith("Clark, investigate") -> "Assign"
+                        text.startsWith("Clark, check") -> "FollowUp0"
+                        text.startsWith("Clark, what did") -> "Result0"
+                        text.startsWith("Clark, leave") -> "PauseAssignment1"
+                        text == "Clark, which one failed?" -> "WhichAssignment"
                         text.startsWith("No, that's") -> "Ignore"
                         text.startsWith("Nee, zoom") || text == "Nee, het andere scherm" -> "Correct"
                         text.startsWith("En stuur") -> "Correct"

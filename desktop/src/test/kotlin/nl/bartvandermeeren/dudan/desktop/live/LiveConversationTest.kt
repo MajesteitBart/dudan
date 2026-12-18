@@ -293,7 +293,7 @@ class LiveConversationTest {
                     return when {
                         text.startsWith("Clark, leave the fix") -> DecisionOutput(
                             true, LiveRoute.ScreenAction, ActionRisk.Safe,
-                            intent = ConversationIntent.PauseAssignment, pauseAssignment = true,
+                            intent = ConversationIntent.PauseAssignment, pauseAssignment = true, assignmentId = "fix_1",
                         )
                         text.startsWith("Clark, check") -> DecisionOutput(
                             true, LiveRoute.ScreenAction, ActionRisk.Safe,

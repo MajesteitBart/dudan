@@ -1040,7 +1040,7 @@ internal class LiveConversation(
             partial = false,
             pending = approvals.pending.value != null,
             assignments = if (!addressed.containsMatchIn(text)) emptyList()
-            else handoff?.assignments().orEmpty().takeLast(8).map { it.id to it.title },
+            else handoff?.assignments().orEmpty().takeLast(8).map { it.id to it.routingSummary() },
             recentVisualChanges = recentVisuals,
             openWindows = cachedOpenWindows.take(10),
             activeRules = activeRules,
@@ -1360,15 +1360,18 @@ internal class LiveConversation(
                 if (seconds != null && earlier == null) mutable.update { it.copy(missed = true) }
                 else explain(text, earlier)
             }
-            ConversationIntent.PauseAssignment -> {
+            ConversationIntent.MissingScreen -> reply(missingClarkScreen())
+            ConversationIntent.Result, ConversationIntent.PauseAssignment -> {
                 if (!addressed.containsMatchIn(text)) return notice(ConversationState.Notice.Handoff)
-                pauseAssignment(text, decision.assignmentId)
+                val id = decision.assignmentId ?: return showClarkReceipt(LiveReceipt(LiveStatus.Ambiguous))
+                if (intent == ConversationIntent.PauseAssignment) {
+                    showClarkReceipt(handoff?.pause(id) ?: LiveReceipt(LiveStatus.Unavailable))
+                } else if (handoff?.showLatest(id) != true) notice(ConversationState.Notice.Handoff)
             }
             ConversationIntent.Assign, ConversationIntent.FollowUp, ConversationIntent.Both -> {
                 if (!addressed.containsMatchIn(text)) return notice(ConversationState.Notice.Handoff)
-                if (intent == ConversationIntent.FollowUp && decision.pauseAssignment) {
-                    pauseAssignment(text, decision.assignmentId)
-                    return
+                if (intent == ConversationIntent.FollowUp && decision.assignmentId == null) {
+                    return showClarkReceipt(LiveReceipt(LiveStatus.Ambiguous))
                 }
                 val split = splitAssignment(text)
                 if (intent == ConversationIntent.Both) {
@@ -1410,26 +1413,6 @@ internal class LiveConversation(
                 append(". Recent: ").append(recent)
             }
         }.take(400).trim().takeIf { it.isNotEmpty() }
-    }
-
-    private fun pauseAssignment(text: String, assignmentId: String?) {
-        val delivery = handoff ?: return notice(ConversationState.Notice.Handoff)
-        val resolvedId = assignmentId ?: when (val match = delivery.resolveAssignment(text)) {
-            is AssignmentMatch.Single -> match.assignment.id
-            is AssignmentMatch.Ambiguous -> {
-                showClarkReceipt(LiveReceipt(LiveStatus.Ambiguous))
-                return
-            }
-            AssignmentMatch.None -> return notice(ConversationState.Notice.Handoff)
-        }
-        val receipt = delivery.pause(resolvedId)
-        val caption = if (receipt.status == LiveStatus.Accepted) {
-            liveText("Paused Clark task.", "Taak van Clark gepauzeerd.")
-        } else {
-            receipt.caption()
-        }
-        mutable.update { it.copy(receipt = caption) }
-        reply(caption)
     }
 
     private fun assign(brief: String, assignmentId: String?, followUp: Boolean): LiveReceipt {
