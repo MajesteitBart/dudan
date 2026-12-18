@@ -3,6 +3,8 @@ package nl.bartvandermeeren.dudan.desktop.live
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -50,13 +52,17 @@ internal fun Response.checkModelStatus(trace: TraceCall?) {
     check(isSuccessful) { "HTTP $code" }
 }
 
-internal inline fun <T> OkHttpClient.decisionResponse(
+internal suspend inline fun <T> OkHttpClient.decisionResponse(
     kind: String,
     request: Request,
     payload: JsonObject,
     parse: (String) -> T,
 ): T = tracedModelRequest(kind, payload) { trace ->
-    newCall(request).execute().use { response ->
+    val call = newCall(request)
+    val reader = Job(currentCoroutineContext()[Job])
+    reader.invokeOnCompletion { if (it != null) call.cancel() }
+    try {
+        call.execute().use { response ->
         response.checkModelStatus(trace)
         val raw = response.body?.string().orEmpty()
         trace?.response(raw)
@@ -72,6 +78,9 @@ internal inline fun <T> OkHttpClient.decisionResponse(
                 )
             }
         }
+        }
+    } finally {
+        reader.complete()
     }
 }
 
@@ -160,7 +169,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
         val started = System.nanoTime()
         val text = input.utterance.trim()
         val lower = text.lowercase()
-        if (text.isEmpty() || (input.alwaysOn && (lower in ALWAYS_ON_NOISE_WORDS || isLikelyAside(text)))) {
+        if (text.isEmpty() || (input.alwaysOn && isLikelyAside(text))) {
             return DecisionOutput(
                 forMe = false,
                 route = LiveRoute.Ignore,
@@ -206,6 +215,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
                 risk = ActionRisk.Safe,
                 latencyMs = elapsedMs(started),
                 provider = "local",
+                isAside = true,
             )
         }
 
@@ -215,6 +225,8 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             route = route,
             risk = if (risky) ActionRisk.Irreversible else ActionRisk.Safe,
             attachScreenForAgent = route == LiveRoute.ChatAgent && mentionsScreen,
+            intent = if (input.conversation != null && route == LiveRoute.ScreenAction && !input.acting)
+                ConversationIntent.Start else null,
             latencyMs = elapsedMs(started),
             provider = "local",
         )
@@ -278,8 +290,13 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             "yeah", "yep", "nope", "okay", "ok", "oké", "nou", "dus", "thanks", "bedankt",
             "thank you", "you", "bye",
         )
+
+        internal fun noise(text: String) = text.trim().trimEnd('.', ',', '!', '?').lowercase() in ALWAYS_ON_NOISE_WORDS
     }
 }
+
+/** Unaddressed noise in the offline shortcut path. Conversation steering always uses the decision. */
+internal fun isLikelyAside(text: String) = LocalHeuristicDecisionBackend.noise(text)
 
 /**
  * Calls OpenAI's Decisions API (`POST /v1/decisions` with `gpt-6-luna`) using the official

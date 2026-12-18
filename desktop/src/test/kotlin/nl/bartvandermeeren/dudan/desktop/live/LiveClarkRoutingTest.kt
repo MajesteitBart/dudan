@@ -61,9 +61,9 @@ class LiveClarkRoutingTest {
             "Could you please open the deploy logs?", "Toon de merge conflicten",
         )) {
             assertTrue(text, CommandDslParser.isRiskyLabel(text))
-            decisions += "Start"
+            decisions += "ReadOnly"
             val decision = gate.evaluate(DecisionInput(text, conversation = context), prefs)
-            assertEquals(text, ConversationIntent.Start, decision.intent)
+            assertEquals(text, ConversationIntent.ReadOnly, decision.intent)
             assertEquals(text, ActionRisk.Safe, decision.risk)
         }
         for (text in listOf(

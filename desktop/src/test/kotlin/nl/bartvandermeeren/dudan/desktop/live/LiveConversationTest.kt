@@ -627,7 +627,7 @@ class LiveConversationTest {
             yield()
             assertEquals("Must not duplicate URL launch on spoken TLD tail", 1, localExecuted.size)
             assertTrue("Spoken TLD tail 'punt nl' must NEVER trigger a second turn", desktopGoals.isEmpty())
-            assertTrue("Spoken TLD tail 'punt nl' must NEVER call decide()", decisionCalls.isEmpty())
+            assertEquals("Only the provisional clause needs a decision", listOf("Ga naar Marktplaats"), decisionCalls)
 
             // Same for "Open GitHub" + "Open GitHub dot com." and multi-clause "Ga naar Marktplaats punt nl en kijk in mijn favorieten"!
             conversation.speech(
@@ -882,7 +882,7 @@ class LiveConversationTest {
             conversation.speech("Open Kladblok", final = true, id = "vc4")
             yield()
             assertEquals("Open Kladblok", desktopGoals.last())
-            assertEquals(1, decisionCalls.size)
+            assertEquals(2, decisionCalls.size)
             assertEquals(1, submittedRequests.size)
         } finally {
             conversation.stop()
@@ -1230,7 +1230,7 @@ class LiveConversationTest {
             conversation.speech("Open Kladblok", final = true, id = "idle2")
             yield()
             assertEquals("Open Kladblok", desktopGoals.last())
-            assertEquals(2, decisionCalls.size)
+            assertEquals(3, decisionCalls.size)
             assertEquals(2, submittedRequests.size)
 
             // 4. Long rule body started 1s after rule lead and finishing 6s later (7s total <= 15s) stitches cleanly!

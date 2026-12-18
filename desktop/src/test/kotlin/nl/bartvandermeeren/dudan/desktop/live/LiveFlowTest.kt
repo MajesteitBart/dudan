@@ -79,7 +79,8 @@ class LiveFlowTest {
             until { live.state.value.lastTelemetry?.route == "uia_exact" }
             assertEquals(2, reads) // Read while speaking, then verify the effect.
             assertEquals(1, base.actions.count { it.startsWith("click:") })
-            assertTrue(script.prompts.isEmpty() && script.plans.isEmpty())
+            assertTrue(script.prompts.single().endsWith("Click Downloads."))
+            assertTrue(script.plans.isEmpty())
             assertEquals(ConversationState.ReplyKind.Completed, session.state.value.replyKind)
         }
     }
@@ -111,7 +112,7 @@ class LiveFlowTest {
             script.responses.add("ask \"Which report?\"")
             speech.finish("Click Reports")
             until { live.conversation.state.value.pendingQuestion == "Which report?" }
-            assertTrue(script.prompts.isEmpty())
+            assertTrue(script.prompts.single().endsWith("Click Reports"))
             assertFalse(base.actions.any { it.startsWith("click:") })
         }
     }
@@ -129,7 +130,7 @@ class LiveFlowTest {
         }
     }
 
-    @Test fun correctionsAndStopPreemptASlowClickLocallyWhileAsidesDoNot() {
+    @Test fun correctionsAndStopPreemptASlowClickWhileAsidesDoNot() {
         val base = FakeLiveHelper(allWindows = listOf(HelperWindow(7, "Notepad", "notepad.exe")))
         var starts = 0
         base.clickDelayMs = 10_000
@@ -144,14 +145,14 @@ class LiveFlowTest {
             assertTrue(base.isHelperActing)
             speech.finish("Actually, switch to Notepad.")
             until { base.actions.any { it.startsWith("focus:") } }
-            assertEquals(2, script.prompts.size)
+            assertEquals(3, script.prompts.size)
             script.responses.add("click 200 200 \"Invoices\"")
             speech.finish("Find yesterday's invoices")
             until { starts == 2 }
             speech.finish("Nee. Wacht.")
             until { !base.isHelperActing }
             assertTrue(live.conversation.active)
-            assertEquals(3, script.prompts.size)
+            assertEquals(5, script.prompts.size)
             assertFalse(base.actions.any { it.startsWith("click:") })
         }
     }
@@ -174,7 +175,8 @@ class LiveFlowTest {
             ready.complete(Unit)
             until { base.actions.contains("type:hello") }
             assertEquals(1, base.actions.count { it == "launch:notepad" })
-            assertTrue(script.prompts.isEmpty())
+            assertTrue(script.prompts.first().contains("partial=true"))
+            assertTrue(script.prompts.last().endsWith("type hello"))
             assertTrue(script.plans.isEmpty())
         }
     }
@@ -202,7 +204,7 @@ class LiveFlowTest {
             until { session.state.value.thinking == 0 }
             assertEquals(1, base.actions.count { it.startsWith("focus") })
             assertFalse(base.actions.any { it.startsWith("click:") })
-            assertEquals(1, script.prompts.size)
+            assertEquals(1, script.prompts.count { it.endsWith(switch) && it.contains("partial=true") })
         }
     }
 
@@ -242,7 +244,8 @@ class LiveFlowTest {
             assertEquals(0, live.state.value.lastTelemetry?.commandsRun)
             assertEquals(1, base.actions.count { it.startsWith("launch:") })
             assertFalse(base.actions.any { it.startsWith("type:") })
-            assertTrue(script.plans.isEmpty() && script.prompts.isEmpty())
+            assertTrue(script.plans.isEmpty())
+            assertTrue(script.prompts.single().contains("partial=true"))
         }
     }
 
@@ -334,7 +337,8 @@ class LiveFlowTest {
             yield()
             until { session.state.value.thinking == 0 }
             assertEquals(1, base.actions.count { it.startsWith("focus") })
-            assertTrue(script.prompts.isEmpty() && script.plans.isEmpty())
+            assertTrue(script.prompts.single().contains("partial=true"))
+            assertTrue(script.plans.isEmpty())
         }
     }
 

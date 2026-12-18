@@ -1,0 +1,200 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import kotlinx.coroutines.*
+import kotlinx.coroutines.test.*
+import kotlinx.serialization.json.*
+import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.Assert.*
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SteeringTest {
+    @Test fun modelSelectsFromContextInEnglishDutchAndMixedSpeech() = runBlocking {
+        val prompts = mutableListOf<String>()
+        var answer = ""
+        val model = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val body = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
+            prompts += body.getValue("input").jsonPrimitive.content
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                .body("""{"answers":[{"name":"route","type":"choice","choice":"$answer"}]}""".toResponseBody()).build()
+        }.build())
+        val context = ConversationContext("Review the draft", false, false, extendedIntents = true,
+            recentVisualChanges = listOf("Selected row 19"), openWindows = listOf("Map", "Draft"),
+            previousGoals = listOf(72L to "Discuss issue 72"))
+        suspend fun route(text: String, choice: String, ctx: ConversationContext = context): DecisionOutput {
+            answer = choice
+            val output = model.evaluate(DecisionInput(text, activeWindow = "Draft", acting = true, conversation = ctx),
+                LivePrefs(openAiApiKey = "fixture"))
+            val prompt = prompts.last()
+            assertTrue(prompt.endsWith(text))
+            assertTrue("Review the draft" in prompt && "Selected row 19" in prompt && "Map" in prompt)
+            return output
+        }
+        val cases = listOf(
+            "No, that's fine." to ConversationIntent.Ignore,
+            "No, the other window." to ConversationIntent.Correct,
+            "Nee, dat is prima." to ConversationIntent.Ignore,
+            "Nee, het andere venster." to ConversationIntent.Correct,
+            "Jezus Christus, dit werkt echt niet" to ConversationIntent.Ignore,
+            "I was talking to my colleague" to ConversationIntent.SideTalk,
+            "Mila, could you open the door voor me?" to ConversationIntent.SideTalk,
+            "Dat mag wel wat korter" to ConversationIntent.Correct,
+            "That is enough for today" to ConversationIntent.Cancel,
+            "Actually, open Excalidraw and draw the architecture." to ConversationIntent.Replace,
+            "Ik wil liever die kaart uit het archief, pull it up." to ConversationIntent.Replace,
+            "Typ: Clark stuurt morgen de offerte." to ConversationIntent.Dictate,
+            "Type: Clark will review the budget on Friday." to ConversationIntent.Dictate,
+            "Put ‘Clark, investigate the budget’ in the caption." to ConversationIntent.Dictate,
+            "Hé Clark, zoek uit waarom de build faalt." to ConversationIntent.Assign,
+            "The recipient should be Noor, niet Sam." to ConversationIntent.Retarget,
+        )
+        for ((words, intent) in cases) {
+            val decision = route(words, intent.name)
+            assertEquals(words, intent, decision.intent)
+            assertEquals(words, intent == ConversationIntent.Assign, decision.clarkPart != null)
+            assertEquals(words, intent !in listOf(ConversationIntent.Ignore, ConversationIntent.SideTalk), decision.forMe)
+        }
+        assertEquals(cases.size, prompts.size)
+        assertEquals(72L, route("Go back to the issue we were looking at.", "Return0").returnGoalId)
+        assertNull(route("Take me back", "Return1").intent)
+        assertNull(route("Send this to Alex", "SendMessage", context.copy(partial = true)).intent)
+        assertNull(route("Type Clark", "Assign").intent)
+        assertNull(route("Yes", "ApprovalAllow", context.copy(pending = true)).intent)
+    }
+
+    private class Fixture {
+        val approvals = LiveApprovals()
+        val memory = LiveMemory()
+        val dispatched = mutableListOf<String>()
+        val early = mutableListOf<String>()
+        val inputs = mutableListOf<DecisionInput>()
+        var decide: suspend (DecisionInput) -> ConversationIntent = { ConversationIntent.Ignore }
+        var active: Job? = null
+        var releases = 0
+
+        suspend fun start(scope: TestScope): LiveConversation {
+            val helper = FakeLiveHelper().apply { start() }
+            val conversation = LiveConversation(
+                scope.backgroundScope, helper, memory,
+                factory = { _, callback -> object : RealtimeSpeech {
+                    override fun start() = callback(SpeechEvent.Ready)
+                    override fun close() = Unit
+                } },
+                gate = object : DecisionBackend {
+                    override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                        inputs += input
+                        return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = decide(input))
+                    }
+                },
+                approvals = approvals,
+                acting = { active?.isActive == true },
+                release = { releases++; active?.cancel() },
+                execute = { goal, _ -> dispatched += goal },
+                executeLocal = { _, text -> early += text; LocalActionOutcome.Ready },
+                focus = { _, query -> early += query },
+                answer = { _, _ -> "" }, nowMs = { scope.testScheduler.currentTime },
+            )
+            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fixture"), shareImmediately = true)
+            scope.runCurrent()
+            assertTrue(conversation.state.value.sharing)
+            return conversation
+        }
+    }
+
+    @Test fun stableRedirectCancelsQueuedWorkWhileAsidesAndVoiceActivityLeaveItRunning() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        var cancelledAt = -1L
+        val commands = mutableListOf<String>()
+        fixture.active = backgroundScope.launch {
+            try {
+                delay(1_000)
+                commands += "obsolete"
+            } finally { cancelledAt = currentTime }
+        }
+        runCurrent()
+        live.speech("Hmm", false, "noise")
+        assertTrue(fixture.inputs.isEmpty())
+        fixture.decide = { ConversationIntent.SideTalk }
+        live.stableClauses.offer("aside", 2, 1, "Nora, open the door.", "Nora, open the door.", false)
+        runCurrent()
+        assertTrue(fixture.active!!.isActive)
+        assertEquals(0, fixture.releases)
+        fixture.decide = { delay(37); ConversationIntent.Replace }
+        val start = currentTime
+        val words = "De atlas liever, the map by the coast."
+        live.stableClauses.offer("redirect", 3, 1, words, words, false)
+        assertEquals(words, fixture.inputs.last().conversation?.stableClause)
+        advanceTimeBy(38)
+        assertEquals(37L, cancelledAt - start)
+        advanceTimeBy(1_001)
+        assertTrue(commands.isEmpty())
+        assertTrue(fixture.early.isEmpty())
+        live.stop()
+    }
+
+    @Test fun amendedRecipientInvalidatesCountdownBeforeTheFinalAndNeverTransfersApproval() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.memory.steer("start", "Send the draft to Alex")
+        fixture.memory.task.sendingMessage = true
+        fixture.active = backgroundScope.launch { awaitCancellation() }
+        val pending = async {
+            fixture.approvals.ask("Send", HelperFrame(), 5_000, recipientOrContent = "Alex", sendMessage = true)
+        }
+        runCurrent()
+        val old = fixture.approvals.pending.value!!
+        fixture.decide = { ConversationIntent.Retarget }
+        live.stableClauses.offer("new", 1, 1, "Actually for Noor", "Actually for Noor", true)
+        runCurrent()
+        assertEquals(ApprovalResult.Invalidated, pending.await())
+        assertNull(fixture.approvals.pending.value)
+        assertFalse(fixture.memory.task.sendingMessage)
+        assertFalse(fixture.active!!.isActive)
+        assertTrue(fixture.dispatched.isEmpty() && fixture.early.isEmpty())
+        fixture.approvals.respond(old.id, true)
+        live.speech("Actually for Noor. Just show the draft.", true, "new")
+        runCurrent()
+        assertFalse(fixture.memory.task.sendingMessage)
+        assertFalse(fixture.dispatched.single().contains("Alex"))
+        live.stop()
+    }
+
+    @Test fun lateProvisionalAndOlderFinalCannotSupersedeTheNewGoal() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.decide = { input ->
+            if (input.conversation!!.partial || input.utterance == "First") withContext(NonCancellable) { delay(800) }
+            ConversationIntent.Start
+        }
+        live.speech("First", true, "old")
+        runCurrent()
+        live.stableClauses.offer("new", 2, 1, "Open Notepad", "Open Notepad", false)
+        live.speech("A new map please", true, "new")
+        runCurrent()
+        assertEquals(listOf("A new map please"), fixture.dispatched)
+        advanceTimeBy(900)
+        assertTrue(fixture.early.isEmpty())
+        assertEquals(listOf("A new map please"), fixture.dispatched)
+        live.stop()
+    }
+
+    @Test fun aStableClauseNeverAuthorizesTypingClicksKeysOrAnActionUrl() {
+        for (command in listOf(LiveCommand.Click(2, 3), LiveCommand.TypeText("Clark"), LiveCommand.Press("enter"))) {
+            assertFalse(StableClausePolicy.allows(LocalActionResult.Commands(listOf(command))))
+        }
+        assertFalse(StableClausePolicy.allowsOrigin("https://example.org/confirm?id=5"))
+        assertTrue(StableClausePolicy.allows(LocalActionResult.Commands(listOf(LiveCommand.FocusWindow("Map")))))
+        for (intent in listOf(ConversationIntent.SendMessage, ConversationIntent.Dictate, ConversationIntent.Assign,
+            ConversationIntent.ApprovalAllow, ConversationIntent.SideTalk, ConversationIntent.Ignore)) {
+            val decision = DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = intent)
+            assertEquals(StableClausePolicy.Effect.Wait, StableClausePolicy.effect(decision, acting = true))
+        }
+    }
+}

@@ -158,6 +158,11 @@ internal class LiveConversation(
     private var accepted = 0L
     private var currentRisk = ActionRisk.Safe
     internal val goals = GoalStack()
+    private val provisional = ProvisionalRoute()
+    internal val stableClauses = StableClauseSink { id, order, revision, transcript, clause, sensitive ->
+        speech(transcript, false, id, clause, order, revision, stable = transcript,
+            earlyActionableClause = clause, isLikelySensitive = sensitive)
+    }
     private val unfinished = mutableMapOf<String, Utterance>()
     private val completed = mutableSetOf<String>()
     @Volatile private var cachedOpenWindows: List<String> = emptyList()
@@ -360,6 +365,7 @@ internal class LiveConversation(
             client?.discardPending()
         }
         if (paused) {
+            provisional.discard()
             resetCues()
             research?.discardPreview(null)
             client?.discardPending()
@@ -499,6 +505,7 @@ internal class LiveConversation(
         controls?.clear()
         if (!keepSpeech) client?.discardPending()
         visuals.invalidateActions()
+        provisional.discard()
         generation++
         if (::routing.isInitialized) routing.cancelChildren()
         unfinished.values.forEach { it.focusing?.cancel() }
@@ -549,6 +556,7 @@ internal class LiveConversation(
         }
         val text = raw.trim()
         if (text.isEmpty()) {
+            if (id.isEmpty()) provisional.discard() else unfinished[id]?.let { provisional.discard(it.number) }
             debugTrace?.span(unfinished[id]?.number ?: order.takeIf { it > 0 })?.event(
                 "speech.cleared", "itemId" to id, "final" to final,
             )
@@ -641,9 +649,10 @@ internal class LiveConversation(
                 }
                 return
             }
-            if (BilingualClauseAnalyzer.isInterruptionCue(text) && (earlyActionableClause != null || text.endsWith('.')) &&
-                interrupt(text, turn.number)
-            ) return
+            if (!earlyActionableClause.isNullOrBlank()) {
+                routeStable(turn, text, stable, clause, earlyActionableClause, isLikelySensitive)
+                return
+            }
             if (turn.approval == null && text.endsWith('.') && liveCountChange(text) != null &&
                 research?.cue(text) == true
             ) return
@@ -656,6 +665,7 @@ internal class LiveConversation(
             return
         }
         trace("turn.${turn.number}.final")
+        provisional.discard(turn.number)
         unfinished.remove(id)
         if (id.isNotBlank()) completed.add(id)
         if (text.length > 2000) {
@@ -720,7 +730,7 @@ internal class LiveConversation(
         }
 
         // A final stop must preempt even a pending decision or a slow early gesture.
-        if ((acting() || state.value.thinking > 0 || state.value.pendingQuestion.isNotBlank() ||
+        if (state.value.localOnly && (acting() || state.value.thinking > 0 || state.value.pendingQuestion.isNotBlank() ||
                 approvals.pending.value != null || unfinished.values.any { it.focusing?.isActive == true } ||
                 turn.focusing?.isActive == true) &&
             (grammar.match(effectiveFinalText) == listOf(LiveCommand.Stop) || holdTask.matches(effectiveFinalText))
@@ -795,6 +805,18 @@ internal class LiveConversation(
 
             // Resolve an explicit self-repair only after the whole turn has arrived.
             // Neither quoted dictation nor a mention of another app is a first command.
+            val semantic = if (state.value.localOnly) null else {
+                if (state.value.sharing && !acting() && !addressed.containsMatchIn(remaining)) {
+                    controls?.prepare(this, remaining)
+                }
+                val decision = decide(remaining)
+                ensureActive()
+                if (turn.number < accepted) return@launchRoute skipped("superseded")
+                if (decision.intent !in listOf(ConversationIntent.Start, ConversationIntent.Replace) ||
+                    decision.returnGoalId != null || decision.risk != ActionRisk.Safe
+                ) return@launchRoute apply(turn, remaining, decision)
+                decision
+            }
             val revision = localRevision(remaining)
             if (revision != null) LiveTrace.current()?.event("route.revision", "replacement" to revision)
             if ((revision != null || focused != null) &&
@@ -820,7 +842,7 @@ internal class LiveConversation(
             )
             if (direct != null) {
                 LiveTrace.current()?.event("route.local", "instruction" to direct)
-                desktop(turn, direct, localDecision(if (acting()) ConversationIntent.Replace else ConversationIntent.Start))
+                desktop(turn, direct, semantic ?: localDecision(if (acting()) ConversationIntent.Replace else ConversationIntent.Start))
                 return@launchRoute
             }
             if (state.value.localOnly) {
@@ -832,13 +854,7 @@ internal class LiveConversation(
                 ))
                 return@launchRoute
             }
-            if (state.value.sharing && !acting() && !addressed.containsMatchIn(remaining)) {
-                controls?.prepare(this, remaining)
-            }
-            val decision = decide(remaining)
-            ensureActive()
-            if (turn.number < accepted) return@launchRoute skipped("superseded")
-            apply(turn, remaining, decision)
+            apply(turn, remaining, checkNotNull(semantic))
         }
     }
 
@@ -1034,13 +1050,15 @@ internal class LiveConversation(
         }
     }
 
-    private suspend fun decide(text: String): DecisionOutput {
+    private suspend fun decide(text: String, stableClause: String? = null): DecisionOutput {
         val obs = visuals.latestObservation()
         val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.activeContextRules().map { it.action }
         val ctx = ConversationContext(
             memory = memory.context(),
-            partial = false,
+            partial = stableClause != null,
+            stableClause = stableClause,
+            previousGoals = if (state.value.sharing) goals.choices() else emptyList(),
             pending = approvals.pending.value != null,
             assignments = if (!addressed.containsMatchIn(text)) emptyList()
             else handoff?.assignments().orEmpty().takeLast(8).map { it.id to it.title },
@@ -1091,6 +1109,45 @@ internal class LiveConversation(
             (nowMs() - leadAtMs) <= PENDING_RULE_LEAD_MAX_MS
     }
 
+    private fun routeStable(
+        turn: Utterance, text: String, stable: String, clause: String, prefix: String, sensitive: Boolean,
+    ) {
+        if (!state.value.sharing || !text.startsWith(prefix, true) || text.length > 2000 ||
+            hasActiveClarkLead(turn) || hasActiveRuleLead(turn) || turn.omitSpeech ||
+            turn.focusUncertain || turn.executedPrefix != null || turn.focused != null
+        ) return
+        provisional.offer(turn.number, text) {
+            scope.launch(routing + LiveTrace.context(), start = CoroutineStart.UNDISPATCHED) {
+                val working = acting() || approvals.pending.value != null
+                val result = decide(text, prefix)
+                ensureActive()
+                if (turn.latest != text || turn.number < accepted || turn.takenOver ||
+                    !state.value.sharing || state.value.paused || turn.number < sequence
+                ) return@launch
+                when (StableClausePolicy.effect(result, working)) {
+                    StableClausePolicy.Effect.Wait -> return@launch
+                    StableClausePolicy.Effect.Withdraw -> {
+                        apply(turn, text, result.copy(intent = ConversationIntent.Cancel))
+                        return@launch
+                    }
+                    StableClausePolicy.Effect.Redirect -> {
+                        accepted = turn.number
+                        approvals.invalidate()
+                        memory.task.sendingMessage = false
+                        controls?.clear()
+                        visuals.invalidateActions("steering")
+                        release()
+                    }
+                    StableClausePolicy.Effect.Start -> Unit
+                }
+                if (sensitive || turn.approval != null || result.risk != ActionRisk.Safe ||
+                    isConsequentialUtterance(text) || ruleEngine.matchTrigger(prefix) != null
+                ) return@launch
+                probe(turn, stable.trim(), clause, prefix, false)
+            }
+        }
+    }
+
     private fun probe(
         turn: Utterance,
         text: String,
@@ -1108,22 +1165,7 @@ internal class LiveConversation(
         ) return
         if (hasActiveRuleLead(turn)) return
 
-        if (acting()) {
-            // An explicit redirect to a known app can be complete before the provider's final
-            // event. Bare prefixes ("No", "Actually", "Switch to") and asides leave work alone.
-            if (earlyActionableClause != turn.latest || turn.latest.lastOrNull() !in listOf('.', '!') ||
-                !redirectPrefix.containsMatchIn(turn.latest) || ruleEngine.voiceTriggerRules().isNotEmpty()
-            ) return
-            val command = directLocalCommand(turn.latest, afterEarlyStep = false) ?: return
-            val action = grammar.matchAction(command)
-            if (action !is LocalActionResult.LaunchApp && !(action is LocalActionResult.Commands &&
-                    action.commands.singleOrNull() is LiveCommand.FocusWindow)
-            ) return
-            turn.executedPrefix = turn.latest
-            turn.executedAction = action
-            desktop(turn, command, localDecision(ConversationIntent.Replace))
-            return
-        }
+        if (acting()) return
 
         controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), text)
 
@@ -1159,7 +1201,7 @@ internal class LiveConversation(
             return
         }
 
-        // 2b. General safe reversible early clause execution (OpenUrl, LaunchApp, FocusWindow, ArrangeWindow, Scroll, safe Press).
+        // 2b. A provisional decision may only start one reversible action.
         val earlyClause = earlyActionableClause?.trim()?.takeIf { it.isNotEmpty() } ?: return
         if (isConsequentialUtterance(earlyClause) ||
             addressed.containsMatchIn(earlyClause) ||
@@ -1168,8 +1210,20 @@ internal class LiveConversation(
             isLikelyAside(earlyClause)
         ) return
 
-        val matchedAction = grammar.matchAction(earlyClause)
-        val safeEarlyAction = matchedAction?.takeIf(::isSafeEarlyLocalAction)
+        val matchedAction = grammar.matchAction(earlyClause.replaceFirst(redirectPrefix, ""))
+        val safeEarlyAction = matchedAction?.takeIf { action ->
+            when (action) {
+                is LocalActionResult.Commands -> StableClausePolicy.allows(action)
+                is LocalActionResult.OpenUrl -> StableClausePolicy.allowsOrigin(action.url)
+                is LocalActionResult.LaunchApp -> action.executableOrUri.endsWith(".exe", true) &&
+                    action.executableOrUri.none { it in ":/\\\"" }
+            }
+        }
+        if (safeEarlyAction == null && matchedAction is LocalActionResult.LaunchApp) {
+            // A custom protocol can carry an action. Only focus a unique existing window.
+            focusExisting(turn, earlyClause, matchedAction.displayLabel, exactWindow = true)
+            return
+        }
         if (returnToWindow != null && LiveSessionController.isSimpleWindowReturn(earlyClause)) {
             turn.focusing = launchRoute {
                 if (acting() || turn.number < accepted || !state.value.sharing ||
@@ -1258,7 +1312,9 @@ internal class LiveConversation(
         if (!bareFocus.isNullOrBlank()) focusExisting(turn, earlyClause, bareFocus)
     }
 
-    private fun focusExisting(turn: Utterance, earlyClause: String, bareFocus: String, process: String? = null) {
+    private fun focusExisting(
+        turn: Utterance, earlyClause: String, bareFocus: String, process: String? = null, exactWindow: Boolean = false,
+    ) {
         turn.focusing = launchRoute {
             val windows = helper.listWindows()
             val window = windows.singleOrNull {
@@ -1266,7 +1322,7 @@ internal class LiveConversation(
                 else it.process.substringBeforeLast('.').equals(bareFocus, true) || it.title.contains(bareFocus, true)
             } ?: return@launchRoute
             ensureActive()
-            val query = process ?: if (window.title.equals(bareFocus, true)) window.title else window.process
+            val query = process ?: if (exactWindow || window.title.equals(bareFocus, true)) window.title else window.process
             if (windows.count { it.title.contains(query, true) || it.process.contains(query, true) } != 1) return@launchRoute
             if (acting() || turn.number < accepted || !state.value.sharing || (window.focused && process == null) ||
                 window.hwnd == 0L || !turn.latest.startsWith(earlyClause, ignoreCase = true)
@@ -1316,7 +1372,7 @@ internal class LiveConversation(
                 memory.add("user", text)
                 reply(liveText("What should I do with that?", "Wat wil je dat ik daarmee doe?"), ConversationState.ReplyKind.Question)
             }
-            ConversationIntent.Ignore -> {
+            ConversationIntent.Ignore, ConversationIntent.SideTalk -> {
                 clearSettledTranscript()
                 onOverlaySync(state.value)
             }
@@ -1480,7 +1536,7 @@ internal class LiveConversation(
             grammar.matchAction(text) != null
         val correction = when {
             returning != null -> false
-            decision.intent == ConversationIntent.Replace -> false
+            decision.intent == ConversationIntent.Replace || decision.intent == ConversationIntent.Retarget -> false
             decision.intent == ConversationIntent.SendMessage -> currentlyActing || state.value.pendingQuestion.isNotBlank()
             // After a stop there is nothing left to correct. Start fresh so the stopped work stays context only.
             decision.intent == ConversationIntent.Correct ->
@@ -1503,7 +1559,7 @@ internal class LiveConversation(
         approvals.invalidate()
         currentRisk = when {
             correction && currentRisk == ActionRisk.Irreversible -> currentRisk
-            isConsequentialUtterance(text) -> ActionRisk.Irreversible
+            decision.intent != ConversationIntent.ReadOnly && isConsequentialUtterance(text) -> ActionRisk.Irreversible
             else -> decision.risk
         }
         val pendingLaunch = turn.executedPrefix.takeIf { turn.waitingForWindow }
