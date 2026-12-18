@@ -420,7 +420,7 @@ class LiveMorningJourneyTest {
             budget.recordPlannerTurn("prior work", 310_000, 100, model = "gpt-6.3-astra")
             script.responses.addAll(listOf(
                 "remember \"Opened in April\"", "remember \"Grant of 12000\"",
-                "focus \"Obsidian\"", "press right", "press right", "type 's middags", "done \"Note complete\"",
+                "focus \"Obsidian\"", "launch \"obsidian\"", "press right", "press right", "type 's middags", "done \"Note complete\"",
             ))
             speech.finish("Summarize this in a new Obsidian note")
             until { live.conversation.state.value.reply == "Note complete" }

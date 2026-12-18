@@ -1532,6 +1532,7 @@ class LiveSessionController(
     )
 
     private class PlannerRunState(
+        val executor: LiveExecutor,
         val execGen: Long,
         var actionGen: Long,
         var taskTitle: String,
@@ -1569,7 +1570,6 @@ class LiveSessionController(
         var discardRemainingInTurn = false
         var needsNavigationSettle = false
         var pendingLaunchFromHwnd: Long? = null
-        val launchedApps = mutableSetOf<String>()
         var completedApprovedAction = false
         var lastInput: Pair<LiveCommand, HelperFrame>? = null
         var unusedPlanningFrame: HelperFrame? = null
@@ -2886,6 +2886,7 @@ class LiveSessionController(
     ) {
         lastActiveGoal = effectiveGoal
         val run = PlannerRunState(
+            executor = LiveExecutor(planner),
             execGen = execGen,
             actionGen = actionGeneration.incrementAndGet(),
             taskTitle = initialTaskTitle,
@@ -2940,6 +2941,7 @@ class LiveSessionController(
                 })
                 runSinglePlannerIteration(run, iteration, plannerPrefs)
                 if (run.finished || run.escalatedToAgent) break
+                if (run.executor.exhausted(iteration)) break
                 // Reading can make progress without sending input. Don't let a model rewrite
                 // notes indefinitely while looking at the same screen.
                 if (run.sawAnyActionInTurn) run.consecutiveNoteUpdates = 0
@@ -2947,7 +2949,7 @@ class LiveSessionController(
                     run.sawAnyActionInTurn = true
                 }
                 if (!run.sawAnyActionInTurn && (!conversation.active || run.retryEmpty)) {
-                    if (conversation.active) {
+                    if (conversation.active && run.executor.issue == null) {
                         run.askedQuestion = liveText(
                             "I couldn't find the next step. What should I do next?",
                             "Ik kon de volgende stap niet bepalen. Wat moet ik nu doen?",
@@ -2972,8 +2974,10 @@ class LiveSessionController(
                 // Record true execution totalMs BEFORE any overlay display/fade work!
                 emitTelemetryOnce()
                 if (cancelledReason == null) {
-                    if (conversation.active && !run.finished) {
-                        run.finalCaption = liveText("I couldn't verify completion.", "Ik kon de uitkomst niet controleren.")
+                    if (!run.finished) {
+                        run.lastMessageText = null
+                        run.finalCaption = run.executor.issue?.message ?:
+                            liveText("I couldn't verify completion.", "Ik kon de uitkomst niet controleren.")
                     }
                     finishTier3Overlay(run)
                     if (conversation.active && run.completedApprovedAction) {
@@ -3019,14 +3023,18 @@ class LiveSessionController(
                     finishTier3Overlay(run)
                     return
                 }
-                if (conversation.active) conversation.notice(ConversationState.Notice.Routing)
-                val msg = if (conversation.active) liveText("Action interrupted.", "Actie onderbroken.") else e.message?.take(100) ?: "Couldn't complete that action. Try again."
+                val msg = run.executor.issue?.message ?: liveText(
+                    "I couldn't finish the task. Check the screen before continuing.",
+                    "Ik kon de taak niet afmaken. Controleer het scherm voordat je doorgaat.",
+                )
+                conversation.reply(msg)
                 val detail = e.message?.take(120)?.let { " (${e.javaClass.simpleName}: $it)" }.orEmpty()
                 _state.update { it.copy(phase = LivePhase.Error, statusText = msg) }
                 appendLog("Error: $msg$detail")
                 safeOverlayIfCurrent(execGen, "error", msg, monitor = lastCapturedMonitor)
             }
         } finally {
+            run.executor.traceCalls()
             if (execGen == executionGeneration.get()) {
                 runCatching { helper.setActing(false, gen = run.actionGen) }
                 emitTelemetryOnce()
@@ -3171,7 +3179,7 @@ class LiveSessionController(
         run.discardRemainingInTurn = false
 
         trace("planner.request")
-        planner.streamPlan(req, prefs).collect { event ->
+        val retry = run.executor.step(req, prefs, observe = { call, modelPrefs, event ->
             checkExecutionCurrent(run.execGen)
             when (event) {
                 is PlannerEvent.FirstToken -> {
@@ -3185,22 +3193,61 @@ class LiveSessionController(
                         distilledTask = if (iteration == 1) run.taskTitle else "",
                         actualInputTokens = event.inputTokens,
                         actualOutputTokens = event.outputTokens,
-                        framesSent = if (req.sourceJpeg == null) 1 else 2,
+                        framesSent = if (call.sourceJpeg == null) 1 else 2,
                         cachedInputTokens = event.cachedInputTokens ?: 0L,
-                        model = prefs.plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
+                        model = modelPrefs.plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
                     )
                     _state.update { it.copy(sessionUsage = budget.snapshot()) }
                 }
-                is PlannerEvent.Command -> {
-                    LiveTrace.current()?.event("command.proposed", "line" to event.rawLine,
-                        "iteration" to iteration, "elapsedMs" to event.elapsedMs)
-                    if (run.discardRemainingInTurn) {
-                        LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
-                    } else {
-                        handleStreamedCommand(run, event, frame, prefs)
-                    }
-                }
+                is PlannerEvent.Command -> Unit
             }
+        }) { event ->
+            checkExecutionCurrent(run.execGen)
+            LiveTrace.current()?.event("command.proposed", "line" to event.rawLine,
+                "iteration" to iteration, "elapsedMs" to event.elapsedMs)
+            if (run.discardRemainingInTurn) {
+                LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
+            } else {
+                executeProposal(run, event, frame, prefs)
+            }
+        }
+        if (retry) run.sawAnyActionInTurn = true
+    }
+
+    private suspend fun executeProposal(
+        run: PlannerRunState,
+        event: PlannerEvent.Command,
+        frame: HelperFrame,
+        prefs: LivePrefs,
+    ) {
+        val cmd = event.command
+        val issue = run.executor.issue
+        if (issue != null && cmd !is LiveCommand.AskUser &&
+            (issue.uncertain || cmd is LiveCommand.Done || cmd == LiveCommand.Stop)) {
+            run.discardRemainingInTurn = true
+            run.sawAnyActionInTurn = false
+            run.retryEmpty = true
+            return
+        }
+        try {
+            if (cmd is LiveCommand.Press && LiveKeys.normalize(cmd.chord) == null) throw UnknownLiveKey()
+            handleStreamedCommand(run, event, frame, prefs)
+            if (run.actedOnFrame) {
+                val target = (cmd as? LiveCommand.ClickElement)?.let { click ->
+                    run.currentUiElements.firstOrNull { it.id == click.elementId }?.name
+                }
+                run.executor.recordInput(event.rawLine, target)
+                run.discardRemainingInTurn = true
+            }
+            if (cmd is LiveCommand.Wait) run.discardRemainingInTurn = true
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            checkExecutionCurrent(run.execGen)
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            if (e is HelperCaptureBlockedException || e is ExcelActionFailed) throw e
+            val problem = ExecutionIssue.from(e, event.rawLine)
+            if (isHelperAbortError(e) && problem.reason != "stale_target") throw e
+            reobserve(run, problem)
         }
     }
 
@@ -3224,7 +3271,7 @@ class LiveSessionController(
     ) {
         checkExecutionCurrent(run.execGen)
         val cmd = event.command
-        if (conversation.active && isNativeInput(cmd)) {
+        if (isNativeInput(cmd)) {
             if (run.messageSent) {
                 LiveTrace.current()?.event("command.skipped", "reason" to "already_sent")
                 // A send is a single operation. Only observation is allowed afterwards.
@@ -3266,6 +3313,11 @@ class LiveSessionController(
         }
 
         when (cmd) {
+            RequestReplan -> {
+                run.discardRemainingInTurn = true
+                run.sawAnyActionInTurn = true
+                run.executor.recordFailure(ExecutionIssue.rejected("invalid_plan", event.rawLine))
+            }
             is LiveCommand.Remember -> {
                 if (run.task.notes.isEmpty() && frame.jpegB64.isNotBlank()) run.task.source = frame
                 run.task.remember(cmd.notes)
@@ -3314,7 +3366,7 @@ class LiveSessionController(
                     run.discardRemainingInTurn = true
                 }
             }
-            is LiveCommand.FocusWindow -> handleFocusWindowCommand(run, cmd, event.rawLine, frame, prefs)
+            is LiveCommand.FocusWindow -> handleFocusWindowCommand(run, cmd, event.rawLine, frame)
             is LiveCommand.AskAgent -> {
                 run.escalatedToAgent = true
                 run.finished = true
@@ -3353,7 +3405,6 @@ class LiveSessionController(
         cmd: LiveCommand.FocusWindow,
         rawLine: String,
         frame: HelperFrame,
-        prefs: LivePrefs,
     ) {
         checkExecutionCurrent(run.execGen)
         safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = frame.monitorIndex)
@@ -3381,6 +3432,7 @@ class LiveSessionController(
         if (focused != null) {
             run.consecutiveFocusErrors = 0
             run.actedOnFrame = true
+            run.lastInput = cmd to frame
             val movedMonitor = focused.monitorIndex != frame.monitorIndex
             val changedActive = !focused.title.equals(frame.activeWindow, ignoreCase = true)
             run.targetMonitor = focused.monitorIndex
@@ -3390,7 +3442,6 @@ class LiveSessionController(
             memory.recordLocation(focused.title, focused.process, focused.hwnd)
             safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = focused.monitorIndex)
             if (conversation.active) {
-                run.lastInput = cmd to frame
                 run.task.recordInput(rawLine)
                 memory.operator("Focused " + focused.title.take(120))
             }
@@ -3410,15 +3461,7 @@ class LiveSessionController(
         run.consecutiveFocusErrors++
         LiveTrace.current()?.event("command.skipped", "reason" to "window_not_found", "line" to rawLine)
         run.history.add("$rawLine failed (window not found)")
-        // A named drawing or notes app can be installed but closed.
-        val app = LocalCommandGrammar.lookupKnownApp(normalizeLaunchTarget(cmd.query))?.appId
-        if (conversation.active && run.consecutiveFocusErrors == 1 &&
-            (app == "obsidian" || app == "tldraw") &&
-            run.effectiveGoal.contains(app, ignoreCase = true) && app !in run.launchedApps
-        ) {
-            handleDirectActionCommand(run, LiveCommand.LaunchApp(app), "launch \"$app\"", frame, prefs)
-            return
-        }
+        run.executor.recordFailure(ExecutionIssue.rejected("missing_target", rawLine))
         run.discardRemainingInTurn = true
         if (run.consecutiveFocusErrors <= 2) {
             run.sawAnyActionInTurn = true
@@ -3479,10 +3522,10 @@ class LiveSessionController(
         if (cmd is LiveCommand.ClickElement) {
             val el = run.currentUiElements.firstOrNull { it.id == cmd.elementId }
             if (el == null) {
-                replanAfterTargetChange(run, rawLine)
+                reobserve(run, ExecutionIssue.rejected("missing_target", rawLine))
                 return
             }
-            val check = runCatching {
+            val check = try {
                 helper.validateUiElement(
                     hwnd = el.hwnd.takeIf { it != 0L } ?: frame.foregroundHwnd.takeIf { it != 0L },
                     x = el.centerX,
@@ -3491,13 +3534,17 @@ class LiveSessionController(
                     controlType = el.controlType,
                     timeoutMs = 50L,
                 )
-            }.onFailure { if (it is CancellationException) throw it }.getOrNull()
-            val uiaSupported = "uia" in helper.capabilities
-            if ((check == null && uiaSupported) || (check != null && !check.valid && (check.reason != null || uiaSupported))) {
-                replanAfterTargetChange(run, rawLine)
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                reobserve(run, ExecutionIssue.rejected("timeout", rawLine))
                 return
             }
-            resolvedElementPoint = check?.element?.let { it.centerX to it.centerY } ?: (el.centerX to el.centerY)
+            if (!check.valid) {
+                val reason = if (check.reason?.contains("timeout", true) == true) "timeout" else "stale_target"
+                reobserve(run, ExecutionIssue.rejected(reason, rawLine))
+                return
+            }
+            resolvedElementPoint = check.element?.let { it.centerX to it.centerY } ?: (el.centerX to el.centerY)
             resolvedElementLabel = el.name
         }
 
@@ -3556,25 +3603,18 @@ class LiveSessionController(
             if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight || cmd == LiveCommand.ClearAnnotations) {
                 run.drewAnnotation = true
             }
-            if (conversation.active) {
-                memory.operator(rawLine.take(220))
-                if (isNativeInput(cmd)) {
-                    run.task.finishInput(rawLine)
-                    run.actedOnFrame = true
-                    run.lastInput = run.inputKey(cmd, frame) to frame
-                }
+            if (conversation.active) memory.operator(rawLine.take(220))
+            if (isNativeInput(cmd)) {
+                if (conversation.active) run.task.finishInput(rawLine)
+                run.actedOnFrame = true
+                run.lastInput = run.inputKey(cmd, frame) to frame
             }
             if (usedApproval) {
                 run.completedApprovedAction = true
             }
-            // Fluid multi-step execution: NO 1-command cap! Replan only on approval, app launch, or unexpected window shift.
-            if (usedApproval || cmd is LiveCommand.LaunchApp || cmd is LiveCommand.ExcelEdit) {
-                run.discardRemainingInTurn = true
-                if (cmd is LiveCommand.LaunchApp) {
-                    run.launchedApps.add(normalizeLaunchTarget(cmd.target).lowercase())
-                    run.needsNavigationSettle = true
-                    run.pendingLaunchFromHwnd = frame.foregroundHwnd
-                }
+            if (cmd is LiveCommand.LaunchApp) {
+                run.needsNavigationSettle = true
+                run.pendingLaunchFromHwnd = frame.foregroundHwnd
             }
             run.commandsRun++
             run.history.add(rawLine)
@@ -3588,12 +3628,7 @@ class LiveSessionController(
         }
     }
 
-    /**
-     * Grants input for a streamed command. Under a multi-step lease (`leaseSteps = 12` or `TurnLease`),
-     * consecutive safe deterministic commands (`click_el` -> `type` -> `press enter`) reuse the active
-     * lease without re-capturing 1280px JPEGs between every step, while Rust enforces `foreground_hwnd`
-     * and `gen` on every command. Falls back to a fresh guarded snapshot only when the lease is exhausted.
-     */
+    /** One input per observation. Never renew a grant for a different foreground window. */
     private suspend fun inputGrantFor(run: PlannerRunState, planned: HelperFrame): Pair<HelperFrame?, TurnLease?> {
         val freshAgeOk = System.currentTimeMillis() - run.unusedPlanningAtMs < PLANNING_FRAME_REUSE_MS
         if (run.unusedPlanningGen == run.actionGen && freshAgeOk && run.planningLeaseStepsLeft > 0) {
@@ -3635,15 +3670,19 @@ class LiveSessionController(
         else -> helper.guardedInput(frame, gen, block)
     }
 
-    private suspend fun replanAfterTargetChange(run: PlannerRunState, rawLine: String) {
-        LiveTrace.current()?.event("command.replan", "reason" to "target_changed", "line" to rawLine)
+    private suspend fun replanAfterTargetChange(run: PlannerRunState, rawLine: String) =
+        reobserve(run, ExecutionIssue.rejected("stale_target", rawLine))
+
+    private suspend fun reobserve(run: PlannerRunState, problem: ExecutionIssue) {
         checkExecutionCurrent(run.execGen)
+        run.executor.recordFailure(problem)
+        run.lastMessageText = null
         run.sawAnyActionInTurn = true
         run.discardRemainingInTurn = true
         run.activeTurnLease = null
         run.unusedPlanningFrame = null
         run.planningLeaseStepsLeft = 0
-        run.history.add("skipped '$rawLine': the window or target changed after planning; re-checking the screen")
+        run.history.add("Action observation: " + problem.reason)
         // NativeHelperClient cancels `run.actionGen` whenever a guarded step fails (e.g. foreground_changed
         // or stale lease). Allocate and re-arm a fresh native generation so the next planner iteration succeeds.
         run.actionGen = actionGeneration.incrementAndGet()
@@ -3843,7 +3882,7 @@ class LiveSessionController(
                 helper.click(sx, sy, cmd.button, cmd.count, speed, gen = effectiveGen)
             }
             is LiveCommand.ClickElement -> {
-                val (sx, sy) = resolvedElementPoint ?: return
+                val (sx, sy) = resolvedElementPoint ?: error("missing_target")
                 updateOverlay("acting", taskTitle, targetX = sx, targetY = sy, monitor = frame?.monitorIndex)
                 helper.click(sx, sy, cmd.button, cmd.count, speed, gen = effectiveGen)
             }
@@ -3924,7 +3963,7 @@ class LiveSessionController(
                 val targetWindow = if (cmd.target.isNotBlank()) {
                     val (_, hints) = resolveTargetWindowHints(cmd.target)
                     val pool = frame?.windows ?: runCatching { helper.listWindows() }.getOrDefault(emptyList())
-                    findBestMatchingWindow(pool, hints)
+                    findBestMatchingWindow(pool, hints) ?: error("missing_target")
                 } else {
                     null
                 }
@@ -3942,6 +3981,7 @@ class LiveSessionController(
                     monitorIndex = preferredMonitor,
                     gen = effectiveGen,
                 )
+                check(arranged.arranged) { "missing_target" }
                 if (arranged.arranged) {
                     lastCapturedMonitor = arranged.monitorIndex
                     recordTiledMonitorIfSideBySide(mappedLayout, arranged)
@@ -3952,7 +3992,7 @@ class LiveSessionController(
             }
             is LiveCommand.LaunchApp -> {
                 updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
-                helper.launchApp(normalizeLaunchTarget(cmd.target), gen = effectiveGen)
+                check(helper.launchApp(normalizeLaunchTarget(cmd.target), gen = effectiveGen).launched) { "launch_failed" }
             }
             is LiveCommand.Annotate -> {
                 val (sx, sy) = mapPoint(cmd.x, cmd.y)
@@ -4078,7 +4118,7 @@ class LiveSessionController(
         private val NAVIGATION_CHORD = Regex(
             """(?i)(?:shift\+)?(?:(?:arrow_?)?(?:left|right|up|down)|tab|home|end|page_?(?:up|down)|pgup|pgdn)""",
         )
-        private const val DEFAULT_TURN_LEASE_STEPS = 12
+        private const val DEFAULT_TURN_LEASE_STEPS = 1
         private const val ARRANGE_LAUNCH_POLL_TIMEOUT_MS = 1_200L
         private const val ARRANGE_LAUNCH_POLL_INTERVAL_MS = 60L
         private const val SIDE_BY_SIDE_PAIR_WINDOW_MS = 30_000L

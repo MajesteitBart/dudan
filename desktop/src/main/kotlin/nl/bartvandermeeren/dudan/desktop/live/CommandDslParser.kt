@@ -94,6 +94,7 @@ object CommandDslParser {
         val rest = line.substringAfter(' ', "").trim()
 
         return when (verb) {
+            "replan" -> RequestReplan
             "click", "left_click" -> parseClick(rest, button = "left", count = 1, forcedRisky = forcedRisky)
             "double_click", "dclick", "doubleclick" -> parseClick(rest, button = "left", count = 2, forcedRisky = forcedRisky)
             "triple_click", "tclick" -> parseClick(rest, button = "left", count = 3, forcedRisky = forcedRisky)

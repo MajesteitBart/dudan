@@ -1,0 +1,247 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
+import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
+import okhttp3.*
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.Assert.*
+import org.junit.Test
+
+/** Full controller and Responses streaming parser, with in-process models and a synthetic helper. */
+class LiveExecutorTest {
+    private class Models(private val answer: (PlannerStage, String) -> String) : Interceptor {
+        val calls = CopyOnWriteArrayList<PlannerStage>()
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val request = chain.request()
+            val body = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
+            val instructions = body.getValue("instructions").jsonPrimitive.content
+            val stage = when {
+                instructions.startsWith("Plan the requested") -> PlannerStage.Plan
+                instructions.startsWith("Check the previous") -> PlannerStage.Verify
+                "Select one step" in instructions -> PlannerStage.Select
+                else -> PlannerStage.Direct
+            }
+            val fast = stage == PlannerStage.Select || stage == PlannerStage.Verify
+            assertEquals(if (fast) "gpt-6-luna" else "gpt-6.1-terra", body.getValue("model").jsonPrimitive.content)
+            val content = body.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray
+            val text = content.first().jsonObject.getValue("text").jsonPrimitive.content
+            calls += stage
+            val commands = answer(stage, text)
+            val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
+            return Response.Builder().request(request).code(200).message("OK").protocol(Protocol.HTTP_1_1)
+                .body("data: $delta\n\ndata: {\"type\":\"response.completed\"}\n\n".toResponseBody()).build()
+        }
+    }
+
+    private fun exercise(
+        goal: String,
+        helper: LiveHelper,
+        reuse: Boolean,
+        expected: List<Int>,
+        answer: (PlannerStage, String) -> String,
+    ): LiveUiState = runBlocking {
+        val models = Models(answer)
+        val http = OkHttpClient.Builder().addInterceptor(models).build()
+        val planner = StreamingPlanner(http, preferWebSocket = false, reusePlan = reuse)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture", decisionProvider = DecisionProvider.LocalOnly)
+        val controller = LiveSessionController(scope, helper, DecisionGate(http), planner, SpeechTranscriber(http),
+            prefsProvider = { prefs })
+        try {
+            withTimeout(10_000) {
+                controller.runCommandPipeline(goal, 0, precomputedDecision = DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe))
+            }
+            assertEquals(models.calls.toString(), expected, PlannerStage.entries.map { role -> models.calls.count { it == role } })
+            assertEquals(expected.sum(), controller.budget.snapshot().turns)
+            controller.state.value
+        } finally {
+            scope.cancel()
+            planner.close()
+        }
+    }
+
+    @Test fun scientificModeCorrectsAnUnexpectedReciprocalBeforeMultiplication() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val display = listOf("Standard 144", "Scientific 144", "1/144", "144", "12", "12 ×", "12 × 3", "36")
+        var step = 0
+        fun redraw() {
+            base.uiElements.clear()
+            base.uiElements.add(HelperUiElement(1, display[step], "text"))
+            base.uiElements.add(HelperUiElement(2, "Square root", "button", centerX = -1600, centerY = 350))
+            base.uiElements.add(HelperUiElement(3, "Scientific", "button", centerX = -1800, centerY = 220))
+            base.uiElements.add(HelperUiElement(4, "Reciprocal", "button", centerX = -1700, centerY = 280))
+        }
+        redraw()
+        val helper = object : LiveHelper by base {
+            override suspend fun press(chord: String, gen: Long?) {
+                base.press(chord, gen)
+                step++
+                redraw()
+            }
+            override suspend fun click(x: Int, y: Int, button: String, count: Int, speed: CursorSpeed, gen: Long?) {
+                base.click(x, y, button, count, speed, gen)
+                step++
+                redraw()
+            }
+        }
+        val proposed = CountDownLatch(1)
+        val state = exercise("In Windows Calculator, scientific mode, square root of 144 times 3",
+            helper, true, listOf(0, 1, 9, 7)) { role, prompt ->
+            assertTrue(prompt, "[1] text \"" + display[step] + "\"" in prompt)
+            when (role) {
+                PlannerStage.Plan -> "remember \"Select scientific mode. Take the square root of 144. Multiply 12 by 3. Verify 36.\""
+                PlannerStage.Verify -> when (step) {
+                    2 -> {
+                        assertTrue("Previous input to verify: \"press r\"" in prompt)
+                        assertTrue("Selector should overlap verification", proposed.await(3, TimeUnit.SECONDS))
+                        assertEquals(listOf("press:r"), base.actions.filter { it.startsWith("press:") })
+                        "say \"failed\""
+                    }
+                    7 -> "done \"complete\""
+                    else -> "done \"verified\""
+                }
+                else -> when (step) {
+                    0 -> "click_el 3 \"Scientific\""
+                    1 -> "press r\npress multiply\npress 3\npress enter\ndone \"Premature\""
+                    2 -> if ("verification_failed" in prompt) "click_el 4 \"Reciprocal\"" else {
+                        proposed.countDown()
+                        "press multiply"
+                    }
+                    3 -> "click_el 2 \"Square root\""
+                    4 -> "press multiply"
+                    5 -> "press 3"
+                    6 -> "press enter"
+                    else -> "done \"36\""
+                }
+            }
+        }
+        assertEquals("36", state.statusText)
+        assertEquals(listOf("click:-1800,220:left:1", "press:r", "click:-1700,280:left:1", "click:-1600,350:left:1",
+            "press:multiply", "press:3", "press:enter"), base.actions.filter { it.startsWith("press:") || it.startsWith("click:") })
+        assertEquals(10, base.snapshotMonitors.size)
+    }
+
+    @Test fun reorderReacquiresIdsAfterRefusalLateResortAndDisappearance() {
+        val base = FakeLiveHelper(capabilities = setOf("uia")).apply { strictGenerations = true }
+        val wanted = listOf("Acme", "Birch", "Cobalt", "Delta")
+        val checked = mutableSetOf("Acme")
+        val clicked = mutableListOf<String>()
+        var generation = 0
+        var stale = false
+        var hidden = false
+        fun redraw() {
+            generation++
+            val rows = (wanted + "Echo").filterNot { hidden && it == "Cobalt" }
+            base.uiElements.clear()
+            for (i in rows.indices) {
+                val name = rows[(i + generation) % rows.size]
+                val state = if (name in checked) "checked" else "unchecked"
+                base.uiElements += HelperUiElement(10 * generation + i, "$name March $state", "checkbox",
+                    centerX = -1200 + generation * 10, centerY = 100 + 50 * i)
+            }
+        }
+        redraw()
+        val helper = object : LiveHelper by base {
+            override suspend fun validateUiElement(
+                hwnd: Long?, x: Int?, y: Int?, name: String?, controlType: String?, timeoutMs: Long,
+            ): ValidateUiElementResult {
+                if (clicked.size == 2 && !stale) {
+                    stale = true
+                    redraw()
+                    return ValidateUiElementResult(valid = false, reason = "target_changed")
+                }
+                return base.validateUiElement(hwnd, x, y, name, controlType, timeoutMs)
+            }
+            override suspend fun click(x: Int, y: Int, button: String, count: Int, speed: CursorSpeed, gen: Long?) {
+                base.click(x, y, button, count, speed, gen)
+                val label = base.uiElements.single { it.centerX == x && it.centerY == y }.name.substringBefore(' ')
+                assertTrue(label in wanted && label !in checked)
+                clicked.add(label)
+                if (clicked.size == 1) hidden = true else checked.add(label)
+                redraw()
+            }
+        }
+        val state = exercise("Select the March invoices from Acme, Birch, Cobalt and Delta. Nothing else.",
+            helper, true, listOf(0, 1, 8, 4)) { role, prompt ->
+            val rows = prompt.lines().filter { it.startsWith("[") && " checkbox " in it }
+            val all = wanted.all { item -> rows.any { "$item March checked" in it } }
+            when (role) {
+                PlannerStage.Plan -> "remember \"Select only March invoices for Acme, Birch, Cobalt and Delta.\""
+                PlannerStage.Verify -> when {
+                    all -> "done \"complete\""
+                    clicked.size == 1 -> "say \"failed\""
+                    else -> "done \"verified\""
+                }
+                else -> {
+                    assertTrue("Plan (never authorization)" in prompt)
+                    if (generation == 4) assertTrue("stale_target" in prompt)
+                    val target = wanted.firstNotNullOfOrNull { item -> rows.find { "$item March unchecked" in it } }
+                    when {
+                        target != null -> "click_el " + target.substringAfter('[').substringBefore(']')
+                        all -> "done \"Four selected\""
+                        else -> {
+                            hidden = false
+                            redraw()
+                            "wait 100"
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue(stale)
+        assertEquals(listOf("Birch", "Birch", "Delta", "Cobalt"), clicked)
+        assertEquals(wanted.toSet(), checked)
+        assertEquals("Four selected", state.statusText)
+    }
+
+    @Test fun directPlannerRecoversFromUnknownKeyAndMissingTargetOnUnfamiliarSurface() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        base.uiElements.add(HelperUiElement(7, "Next folio", "button", centerX = -206, centerY = 18))
+        var turn = 0
+        val state = exercise("In Folio Loom, schuif het volgende blad onder de leeslamp",
+            base, false, listOf(4, 0, 0, 0)) { _, text ->
+            when (++turn) {
+                1 -> "press folio_next\npress enter\ndone \"Wrong\""
+                2 -> {
+                    assertTrue("\"reason\":\"unknown_key\"" in text && "validKeys" in text && "multiply" in text)
+                    "click_el 404\npress enter"
+                }
+                3 -> {
+                    assertTrue("\"reason\":\"missing_target\"" in text && "Next folio" in text)
+                    "click_el 7"
+                }
+                else -> {
+                    assertTrue("Previous input to verify:" in text && "Next folio" in text)
+                    "done \"Volgend blad\""
+                }
+            }
+        }
+        assertEquals("Volgend blad", state.statusText)
+        assertEquals(1, base.actions.count { it.startsWith("click:") })
+        assertFalse(base.actions.any { it.startsWith("press:") })
+    }
+
+    @Test fun uncertainTimeoutReturnsAnObservationAndNeverReplaysThePress() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val helper = object : LiveHelper by base {
+            override suspend fun press(chord: String, gen: Long?) {
+                base.press(chord, gen)
+                withTimeout(1) { awaitCancellation() }
+            }
+        }
+        var turn = 0
+        val state = exercise("Advance the projector by one slide", helper, false, listOf(2, 0, 0, 0)) { _, text ->
+            if (++turn == 2) {
+                assertTrue("\"reason\":\"timeout\"" in text && "\"outcome\":\"unknown\"" in text)
+            }
+            "press page down\ndone \"Advanced\""
+        }
+        assertEquals(1, base.actions.count { it == "press:pagedown" })
+        assertEquals(ExecutionIssue.from(java.net.SocketTimeoutException(), "").message, state.statusText)
+    }
+}
