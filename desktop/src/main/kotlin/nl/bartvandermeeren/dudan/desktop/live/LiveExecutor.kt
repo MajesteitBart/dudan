@@ -17,9 +17,23 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
     private var skippedLines = 0
     private var failures = 0
     private var replans = 0
+    private var screenProblem: ExecutionIssue? = null
     private val calls = mutableMapOf<PlannerStage, Int>()
     var issue: ExecutionIssue? = null
         private set
+    val failureMessage get() = issue?.message ?: screenProblem?.message
+
+    fun missedScreen(error: Exception) {
+        // A failed observation is not a failed input. Keep the pending verification and never
+        // suggest replaying an action on the basis of an unreadable screen.
+        val reason = ExecutionIssue.from(error, "snapshot").reason
+        screenProblem = ExecutionIssue(reason, "snapshot", liveText(
+            "I couldn't see the latest screen. Check the result before continuing.",
+            "Ik kon het laatste scherm niet zien. Controleer het resultaat voordat je doorgaat.",
+        ))
+        failures++
+        LiveTrace.current()?.event("executor.observation_failed", "reason" to reason)
+    }
 
     fun recordFailure(problem: ExecutionIssue) {
         if (issue?.uncertain != true) issue = problem
@@ -68,7 +82,14 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
             return false
         }
         val crop = if (proof == null && screen.imageDetail == "low") evidence?.changedRegion(screen.frame) else null
-        val request = screen.copy(previousInput = pending, actionError = issue?.observation(), detailJpeg = crop)
+        val missed = screenProblem
+        val request = screen.copy(
+            previousInput = pending,
+            actionError = issue?.observation(),
+            detailJpeg = crop,
+            history = if (missed == null) screen.history else screen.history + ("Observation: " + missed.observation()),
+        )
+        screenProblem = null
         evidence = null
         fun count(stage: PlannerStage) {
             calls[stage] = calls.getOrDefault(stage, 0) + 1
@@ -90,7 +111,10 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
             events.forEach { if (it !is PlannerEvent.Command) observe(planning, prefs, it) }
             val result = events.filterIsInstance<PlannerEvent.Command>().singleOrNull()
             when (val command = result?.command) {
-                is LiveCommand.Remember -> plan = command.notes.take(1200)
+                is LiveCommand.Remember -> {
+                    plan = command.notes.take(1200)
+                    if (issue?.reason == "invalid_plan") issue = null
+                }
                 is LiveCommand.AskUser -> execute(result)
                 else -> recordFailure(ExecutionIssue.rejected("invalid_plan", "plan"))
             }
@@ -113,7 +137,9 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         choices.forEach { if (it !is PlannerEvent.Command) observe(select, fast, it) }
         val commands = choices.filterIsInstance<PlannerEvent.Command>()
         // A trailing "done" after a proposed action describes a future screen, not this one.
-        val finish = commands.firstOrNull { it.command !is LiveCommand.TaskTitle && it.command !is LiveCommand.Remember }
+        val finish = commands.firstOrNull {
+            it.command !is LiveCommand.TaskTitle && it.command !is LiveCommand.Remember && it.command !is LiveCommand.Say
+        }
             ?.takeIf { it.command is LiveCommand.Done }
         // A wait or replan can separate the final selection from the last input.
         val verification = checks ?: if (finish != null && issue == null) {
@@ -138,6 +164,7 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
                 is LiveCommand.Done -> when (verdict.summary) {
                     "complete" -> {
                         // Discard any speculative input once the verifier sees the whole goal.
+                        if (issue?.uncertain != true) issue = null
                         execute(finish ?: PlannerEvent.Command(LiveCommand.Done(
                             liveText("Task complete.", "Taak afgerond."),
                         ), "done", result.elapsedMs))

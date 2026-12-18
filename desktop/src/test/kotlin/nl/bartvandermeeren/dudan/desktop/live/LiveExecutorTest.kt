@@ -67,11 +67,10 @@ class LiveExecutorTest {
 
     @Test fun scientificModeCorrectsAnUnexpectedReciprocalBeforeMultiplication() {
         val base = FakeLiveHelper().apply { strictGenerations = true }
-        val display = listOf("Standard 144", "Scientific 144", "1/144", "144", "12", "12 ×", "12 × 3", "36")
-        var step = 0
+        var display = "Standard 144"
         fun redraw() {
             base.uiElements.clear()
-            base.uiElements.add(HelperUiElement(1, display[step], "text"))
+            base.uiElements.add(HelperUiElement(1, display, "text"))
             base.uiElements.add(HelperUiElement(2, "Square root", "button", centerX = -1600, centerY = 350))
             base.uiElements.add(HelperUiElement(3, "Scientific", "button", centerX = -1800, centerY = 220))
             base.uiElements.add(HelperUiElement(4, "Reciprocal", "button", centerX = -1700, centerY = 280))
@@ -80,53 +79,70 @@ class LiveExecutorTest {
         val helper = object : LiveHelper by base {
             override suspend fun press(chord: String, gen: Long?) {
                 base.press(chord, gen)
-                step++
+                display = when (chord) {
+                    "r" -> "1/" + display.substringAfter(' ')
+                    "multiply" -> "$display ×"
+                    "3" -> "$display 3"
+                    "enter" -> display.split(" × ").map(String::toInt).reduce(Int::times).toString()
+                    else -> error("Unexpected key $chord")
+                }
                 redraw()
             }
             override suspend fun click(x: Int, y: Int, button: String, count: Int, speed: CursorSpeed, gen: Long?) {
                 base.click(x, y, button, count, speed, gen)
-                step++
+                display = when (base.uiElements.single { it.centerX == x && it.centerY == y }.name) {
+                    "Scientific" -> display.replace("Standard", "Scientific")
+                    "Reciprocal" -> display.removePrefix("1/")
+                    "Square root" -> kotlin.math.sqrt(display.toDouble()).toInt().toString()
+                    else -> error("Unexpected control")
+                }
                 redraw()
             }
         }
         val proposed = CountDownLatch(1)
         val state = exercise("In Windows Calculator, scientific mode, square root of 144 times 3",
             helper, true, listOf(0, 1, 9, 7)) { role, prompt ->
-            assertTrue(prompt, "[1] text \"" + display[step] + "\"" in prompt)
+            assertTrue(prompt, "[1] text \"$display\"" in prompt)
             when (role) {
                 PlannerStage.Plan -> "remember \"Select scientific mode. Take the square root of 144. Multiply 12 by 3. Verify 36.\""
-                PlannerStage.Verify -> when (step) {
-                    2 -> {
+                PlannerStage.Verify -> when (display) {
+                    "1/144" -> {
                         assertTrue("Previous input to verify: \"press r\"" in prompt)
                         assertTrue("Selector should overlap verification", proposed.await(3, TimeUnit.SECONDS))
                         assertEquals(listOf("press:r"), base.actions.filter { it.startsWith("press:") })
                         "say \"failed\""
                     }
-                    7 -> "done \"complete\""
+                    "36" -> "done \"complete\""
                     else -> "done \"verified\""
                 }
-                else -> when (step) {
-                    0 -> "click_el 3 \"Scientific\""
-                    1 -> "press r\npress multiply\npress 3\npress enter\ndone \"Premature\""
-                    2 -> if ("verification_failed" in prompt) "click_el 4 \"Reciprocal\"" else {
+                else -> when (display) {
+                    "Standard 144" -> "click_el 3 \"Scientific\""
+                    "Scientific 144" -> "press r\npress multiply\npress 3\npress enter\ndone \"Premature\""
+                    "1/144" -> if ("verification_failed" in prompt) "click_el 4 \"Reciprocal\"" else {
                         proposed.countDown()
                         "press multiply"
                     }
-                    3 -> "click_el 2 \"Square root\""
-                    4 -> "press multiply"
-                    5 -> "press 3"
-                    6 -> "press enter"
-                    else -> "done \"36\""
+                    "144" -> "click_el 2 \"Square root\""
+                    "12" -> "press multiply"
+                    "12 ×" -> "press 3"
+                    "12 × 3" -> "press enter"
+                    "36" -> "done \"36\""
+                    else -> error("Unexpected display $display")
                 }
             }
         }
-        assertEquals("36", state.statusText)
+        assertEquals("36", display)
+        assertEquals(display, state.statusText)
         assertEquals(listOf("click:-1800,220:left:1", "press:r", "click:-1700,280:left:1", "click:-1600,350:left:1",
             "press:multiply", "press:3", "press:enter"), base.actions.filter { it.startsWith("press:") || it.startsWith("click:") })
         assertEquals(10, base.snapshotMonitors.size)
     }
 
-    @Test fun reorderReacquiresIdsAfterRefusalLateResortAndDisappearance() {
+    @Test fun reorderReacquiresIdsAfterRefusalLateResortAndDisappearance() = reorder(true)
+
+    @Test fun sameReorderingListWithDirectPlanning() = reorder(false)
+
+    private fun reorder(reuse: Boolean) {
         val base = FakeLiveHelper(capabilities = setOf("uia")).apply { strictGenerations = true }
         val wanted = listOf("Acme", "Birch", "Cobalt", "Delta")
         val checked = mutableSetOf("Acme")
@@ -167,7 +183,7 @@ class LiveExecutorTest {
             }
         }
         val state = exercise("Select the March invoices from Acme, Birch, Cobalt and Delta. Nothing else.",
-            helper, true, listOf(0, 1, 8, 4)) { role, prompt ->
+            helper, reuse, if (reuse) listOf(0, 1, 8, 4) else listOf(7, 0, 0, 0)) { role, prompt ->
             val rows = prompt.lines().filter { it.startsWith("[") && " checkbox " in it }
             val all = wanted.all { item -> rows.any { "$item March checked" in it } }
             when (role) {
@@ -178,7 +194,7 @@ class LiveExecutorTest {
                     else -> "done \"verified\""
                 }
                 else -> {
-                    assertTrue("Plan (never authorization)" in prompt)
+                    assertEquals(reuse, "Plan (never authorization)" in prompt)
                     if (generation == 4) assertTrue("stale_target" in prompt)
                     val target = wanted.firstNotNullOfOrNull { item -> rows.find { "$item March unchecked" in it } }
                     when {
@@ -202,6 +218,7 @@ class LiveExecutorTest {
     @Test fun directPlannerRecoversFromUnknownKeyAndMissingTargetOnUnfamiliarSurface() {
         val base = FakeLiveHelper().apply { strictGenerations = true }
         base.uiElements.add(HelperUiElement(7, "Next folio", "button", centerX = -206, centerY = 18))
+        base.onClickStarted = { base.uiElements.add(HelperUiElement(8, "Sheet 2 illuminated", "text")) }
         var turn = 0
         val state = exercise("In Folio Loom, schuif het volgende blad onder de leeslamp",
             base, false, listOf(4, 0, 0, 0)) { _, text ->
@@ -216,7 +233,7 @@ class LiveExecutorTest {
                     "click_el 7"
                 }
                 else -> {
-                    assertTrue("Previous input to verify:" in text && "Next folio" in text)
+                    assertTrue("Previous input to verify:" in text && "Sheet 2 illuminated" in text)
                     "done \"Volgend blad\""
                 }
             }
@@ -243,6 +260,43 @@ class LiveExecutorTest {
         }
         assertEquals(1, base.actions.count { it == "press:pagedown" })
         assertEquals(ExecutionIssue.from(java.net.SocketTimeoutException(), "").message, state.statusText)
+    }
+
+    @Test fun missedSnapshotPreservesVerificationAndNeverReplaysTheInput() {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "authorize_turn")).apply { strictGenerations = true }
+        var frames = 0
+        val helper = object : LiveHelper by base {
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ): HelperFrame {
+                assertTrue(requireNotNull(leaseSteps) > 1)
+                assertEquals(false, allowHwndChange)
+                if (++frames == 2) throw java.net.SocketTimeoutException()
+                return base.snapshot(maxWidth, quality, includeWindows, monitor)
+            }
+        }
+        val state = exercise("Advance the projector by one slide", helper, false, listOf(2, 0, 0, 0)) { _, text ->
+            if (frames == 1) "press page down\npress enter" else {
+                assertTrue(text, "\"reason\":\"timeout\"" in text && "\"action\":\"snapshot\"" in text)
+                assertTrue(text, "Previous input to verify: \"press page down\"" in text)
+                "ask \"Can you see the new slide?\""
+            }
+        }
+        assertEquals(3, frames)
+        assertEquals(listOf("press:pagedown"), base.actions.filter { it.startsWith("press:") })
+        assertEquals("Can you see the new slide?", state.statusText)
+    }
+
+    @Test fun unavailableHelperExplainsWhyWorkCouldNotStart() {
+        val helper = object : LiveHelper by FakeLiveHelper() {
+            override suspend fun start(): Boolean = false
+        }
+        val state = exercise("Advance the projector by one slide", helper, false, listOf(0, 0, 0, 0)) { _, _ ->
+            error("Cannot plan with no screen")
+        }
+        assertEquals(LivePhase.Error, state.phase)
+        assertTrue("Dudan Live" in state.statusText)
     }
 
     @Test fun localFocusProofNeedsTheActualEditAndUsesAFreshObservation() {
@@ -299,7 +353,7 @@ class LiveExecutorTest {
                 PlannerStage.Verify -> "done \"verified\""
                 else -> when {
                     "\"reason\":\"incomplete\"" in prompt -> "ask \"Where is the second page?\""
-                    "Previous input to verify" in prompt -> "done \"Both pages\""
+                    "Previous input to verify" in prompt -> "say \"All good\"\ndone \"Both pages\""
                     else -> "press enter"
                 }
             }

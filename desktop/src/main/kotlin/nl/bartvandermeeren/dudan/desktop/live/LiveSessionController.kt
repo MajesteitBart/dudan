@@ -1577,7 +1577,6 @@ class LiveSessionController(
         var unusedPlanningFrame: HelperFrame? = null
         var unusedPlanningGen = 0L
         var unusedPlanningAtMs = 0L
-        var planningLeaseStepsLeft = 0
         var activeTurnLease: TurnLease? = null
     }
 
@@ -1686,8 +1685,18 @@ class LiveSessionController(
         activeTaskTitle = taskTitle
         _state.update { it.copy(lastTranscript = utterance, distilledTask = taskTitle) }
 
-        if (!helper.isRunning && !helper.start()) {
-            _state.update { it.copy(phase = LivePhase.Error, statusText = "Couldn't start Dudan Live. Restart dudan and try again.") }
+        val running = try {
+            helper.isRunning || helper.start()
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            false
+        }
+        if (!running) {
+            val msg = liveText("I couldn't start Dudan Live. Restart Dudan and try again.",
+                "Ik kon Dudan Live niet starten. Start Dudan opnieuw en probeer het nog eens.")
+            conversation.reply(msg)
+            _state.update { it.copy(phase = LivePhase.Error, statusText = msg) }
             return
         }
 
@@ -2959,7 +2968,7 @@ class LiveSessionController(
                 if (cancelledReason == null) {
                     if (!run.finished) {
                         run.lastMessageText = null
-                        run.finalCaption = run.executor.issue?.message ?:
+                        run.finalCaption = run.executor.failureMessage ?:
                             liveText("I couldn't verify completion.", "Ik kon de uitkomst niet controleren.")
                     }
                     finishTier3Overlay(run)
@@ -3006,7 +3015,7 @@ class LiveSessionController(
                     finishTier3Overlay(run)
                     return
                 }
-                val msg = run.executor.issue?.message ?: liveText(
+                val msg = run.executor.failureMessage ?: liveText(
                     "I couldn't finish the task. Check the screen before continuing.",
                     "Ik kon de taak niet afmaken. Controleer het scherm voordat je doorgaat.",
                 )
@@ -3045,19 +3054,18 @@ class LiveSessionController(
         }
     }
 
-    private suspend fun runSinglePlannerIteration(
+    private suspend fun observePlannerScreen(
         run: PlannerRunState,
         iteration: Int,
-        prefs: LivePrefs,
-    ) {
+    ): Pair<HelperFrame, UiElementListResult?> {
         checkExecutionCurrent(run.execGen)
         val frameGen = run.actionGen
         run.activeTurnLease = null
-        run.planningLeaseStepsLeft = 0
+        run.unusedPlanningFrame = null
 
         // The helper has independent capture and accessibility workers. Read both now,
         // then discard controls if the foreground changed while either was in flight.
-        val (frame, uiaResult) = coroutineScope {
+        return coroutineScope {
             val prefetched = run.prefetchedUia.takeIf { iteration == 1 && controls.isCurrent(it) }
             run.prefetchedUia = null
             val lookup = if (prefetched == null) async { controls.query(0L) } else null
@@ -3068,41 +3076,52 @@ class LiveSessionController(
             val reused = candidate?.takeIf { frame ->
                 val lease = helper.authorizeTurn(
                     gen = frameGen,
-                    maxSteps = DEFAULT_TURN_LEASE_STEPS,
+                    maxSteps = 1,
                     ttlMs = 12_000L,
                     allowHwndChange = false,
                 )
                 val matches = lease.foregroundHwnd != 0L && lease.foregroundHwnd == frame.foregroundHwnd &&
                     lease.activeWindow == frame.activeWindow && lease.activeProcess.equals(frame.activeProcess, true) &&
                     visuals.freshFrameIfRecent(targetMonitor = run.targetMonitor)?.frameId == frame.frameId
-                if (matches) {
-                    run.activeTurnLease = lease
-                    run.planningLeaseStepsLeft = lease.maxSteps
-                }
+                if (matches) run.activeTurnLease = lease
                 matches
             }
-            val frame = reused ?: run {
-                val snap = helper.guardedSnapshot(
-                    gen = frameGen,
-                    maxWidth = LIVE_FRAME_WIDTH,
-                    quality = LIVE_FRAME_QUALITY,
-                    includeWindows = true,
-                    monitor = run.targetMonitor,
-                    leaseSteps = DEFAULT_TURN_LEASE_STEPS,
-                    allowHwndChange = false,
-                )
-                run.planningLeaseStepsLeft = if (helper.supportsLease) DEFAULT_TURN_LEASE_STEPS else 1
-                snap
-            }
+            val frame = reused ?: helper.guardedSnapshot(
+                gen = frameGen,
+                maxWidth = LIVE_FRAME_WIDTH,
+                quality = LIVE_FRAME_QUALITY,
+                includeWindows = true,
+                monitor = run.targetMonitor,
+                leaseSteps = BOUND_SNAPSHOT_STEPS,
+                allowHwndChange = false,
+            )
             val list = prefetched ?: lookup?.await()
             frame to list?.takeIf {
                 (it.timedOut && it.elements.isEmpty()) ||
                     frame.foregroundHwnd == 0L || it.hwnd == frame.foregroundHwnd
             }
         }
+    }
+
+    private suspend fun runSinglePlannerIteration(
+        run: PlannerRunState,
+        iteration: Int,
+        prefs: LivePrefs,
+    ) {
+        val (frame, uiaResult) = try {
+            observePlannerScreen(run, iteration)
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            checkExecutionCurrent(run.execGen)
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            if (e is HelperCaptureBlockedException || isHelperAbortError(e) && !isForegroundOrLeaseRevoked(e)) throw e
+            run.executor.missedScreen(e)
+            run.sawAnyActionInTurn = true
+            return
+        }
 
         run.unusedPlanningFrame = frame
-        run.unusedPlanningGen = frameGen
+        run.unusedPlanningGen = run.actionGen
         run.unusedPlanningAtMs = System.currentTimeMillis()
         checkExecutionCurrent(run.execGen)
         lastCapturedMonitor = frame.monitorIndex
@@ -3115,6 +3134,7 @@ class LiveSessionController(
         safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = frame.monitorIndex)
 
         if (uiaResult?.timedOut == true) {
+            run.history.add("Observation: " + ExecutionIssue.rejected("timeout", "list_controls").observation())
             appendLog(liveText("UI Automation timed out. Continuing with the screenshot.", "UI Automation reageerde te laat. Ik ga verder met de schermafbeelding."))
         }
         run.currentUiElements = uiaResult?.elements.orEmpty()
@@ -3376,6 +3396,7 @@ class LiveSessionController(
             }
             LiveCommand.Stop -> {
                 run.finished = true
+                run.finalCaption = liveText("Stopped before I could verify the result.", "Gestopt voordat ik het resultaat kon controleren.")
                 run.discardRemainingInTurn = true
             }
             LiveCommand.PauseAlwaysOn -> {
@@ -3619,32 +3640,22 @@ class LiveSessionController(
     /** One input per observation. Never renew a grant for a different foreground window. */
     private suspend fun inputGrantFor(run: PlannerRunState, planned: HelperFrame): Pair<HelperFrame?, TurnLease?> {
         val freshAgeOk = System.currentTimeMillis() - run.unusedPlanningAtMs < PLANNING_FRAME_REUSE_MS
-        if (run.unusedPlanningGen == run.actionGen && freshAgeOk && run.planningLeaseStepsLeft > 0) {
+        if (run.unusedPlanningGen == run.actionGen && freshAgeOk && run.unusedPlanningFrame === planned) {
             val activeLease = run.activeTurnLease
-            if (activeLease != null) {
-                run.planningLeaseStepsLeft -= 1
-                if (run.planningLeaseStepsLeft <= 0) run.activeTurnLease = null
-                return null to activeLease
-            }
-            val unused = run.unusedPlanningFrame
-            if (unused === planned) {
-                run.planningLeaseStepsLeft -= 1
-                if (run.planningLeaseStepsLeft <= 0) run.unusedPlanningFrame = null
-                return planned to null
-            }
+            run.activeTurnLease = null
+            run.unusedPlanningFrame = null
+            return if (activeLease != null) null to activeLease else planned to null
         }
         val fresh = helper.guardedSnapshot(
             gen = run.actionGen,
             monitor = planned.monitorIndex,
-            leaseSteps = DEFAULT_TURN_LEASE_STEPS,
+            maxWidth = LIVE_FRAME_WIDTH,
+            quality = LIVE_FRAME_QUALITY,
+            leaseSteps = BOUND_SNAPSHOT_STEPS,
             allowHwndChange = false,
         )
         checkExecutionCurrent(run.execGen)
-        if (!fresh.sameTargetAs(planned)) return null to null
-        run.unusedPlanningFrame = fresh
-        run.unusedPlanningGen = run.actionGen
-        run.unusedPlanningAtMs = System.currentTimeMillis()
-        run.planningLeaseStepsLeft = (if (helper.supportsLease) DEFAULT_TURN_LEASE_STEPS else 1) - 1
+        if (!fresh.sameTargetAs(planned) || !fresh.sameApprovalTarget(planned)) return null to null
         return fresh to null
     }
 
@@ -3669,7 +3680,6 @@ class LiveSessionController(
         run.discardRemainingInTurn = true
         run.activeTurnLease = null
         run.unusedPlanningFrame = null
-        run.planningLeaseStepsLeft = 0
         run.history.add("Action observation: " + problem.reason)
         // NativeHelperClient cancels `run.actionGen` whenever a guarded step fails (e.g. foreground_changed
         // or stale lease). Allocate and re-arm a fresh native generation so the next planner iteration succeeds.
@@ -4106,7 +4116,9 @@ class LiveSessionController(
         private val NAVIGATION_CHORD = Regex(
             """(?i)(?:shift\+)?(?:(?:arrow_?)?(?:left|right|up|down)|tab|home|end|page_?(?:up|down)|pgup|pgdn)""",
         )
-        private const val DEFAULT_TURN_LEASE_STEPS = 1
+        // The helper binds the foreground HWND only for snapshot leases with steps > 1.
+        // inputGrantFor consumes our reference on the first input, even on a failed step.
+        private const val BOUND_SNAPSHOT_STEPS = 2
         private const val ARRANGE_LAUNCH_POLL_TIMEOUT_MS = 1_200L
         private const val ARRANGE_LAUNCH_POLL_INTERVAL_MS = 60L
         private const val SIDE_BY_SIDE_PAIR_WINDOW_MS = 30_000L
