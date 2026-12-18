@@ -1156,7 +1156,7 @@ class StreamingPlanner(
             - If the target is not visible on the current screenshot and another connected monitor is marked `NOT YET INSPECTED`, emit `monitor <index>` to inspect it.
             - If multiple monitors could match, or you still do not see the target after checking connected monitors, emit `ask "<short clear question in the user's language>"` instead of clicking.
             - Prefer fast keyboard shortcuts (ctrl+l, ctrl+t, ctrl+f, enter), `tile`, and `launch` when faster and cleaner than clicking.
-            - If an app launch reports "not found", search Start by the app's display name (`press win`, `type "<app name>"`, `press enter`). Check the selected app before Enter and verify the opened window before continuing. Never type a command, path or URI into Start.
+            - If an app launch reports "not found", emit `press win` as the last command of this turn. Type only the app's display name and only after a fresh screenshot shows Start search focused. If Start is missing, wait or ask without typing. Check the selected app before Enter and verify the opened window before continuing. Never type a command, path or URI into Start.
             - Emit compact multi-step deterministic chains when safe. Stop only when a new screen, page, or menu must be observed before the next step.
             - Use `annotate` (`circle`, `box`, `arrow`, `callout`) for silent visual collaboration when pointing out blockers, differences, or brief answers without disturbing the user's cursor.
             - Judge the current result from the current image. Mention a gap in earlier observation only if it limits the answer. Never guess what happened during that gap.

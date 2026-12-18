@@ -289,7 +289,7 @@ class LiveFlowTest {
 
     @Test fun launchLookupMissReplansThroughStartAndVerifiesTheApp() {
         for (reason in listOf("app not found in Start menu", "ambiguous app name", "unsupported or unsafe launch target")) {
-            val base = FakeLiveHelper().apply { strictGenerations = true }
+            val base = FakeLiveHelper(capabilities = setOf("authorize_turn")).apply { strictGenerations = true }
             val helper = object : LiveHelper by base {
                 override suspend fun launchApp(target: String, gen: Long?): LaunchAppResult {
                     base.launchApp(target, gen)
@@ -303,7 +303,10 @@ class LiveFlowTest {
                     val frame = base.snapshot(maxWidth, quality, includeWindows, monitor)
                     return when {
                         "press:enter" in base.actions -> frame.copy(activeWindow = "Untitled - Notepad", foregroundHwnd = 43)
-                        "press:win" in base.actions -> frame.copy(activeWindow = "Start search", foregroundHwnd = 42)
+                        "press:win" in base.actions -> {
+                            if (includeWindows) base.actions.add("screen:Start search")
+                            frame.copy(activeWindow = "Start search", foregroundHwnd = 42)
+                        }
                         "launch:Notepad" in base.actions -> frame.copy(activeWindow = "Original window after lookup")
                         else -> frame
                     }
@@ -312,7 +315,7 @@ class LiveFlowTest {
             journey(helper) { live, script, speech ->
                 script.responses.addAll(listOf(
                     "launch \"Notepad\"\ntype \"stale\"",
-                    "press win",
+                    "press win\ntype \"Notepad\"\npress enter",
                     "type \"Notepad\"",
                     "press enter",
                     "done \"Opened Notepad\"",
@@ -324,9 +327,25 @@ class LiveFlowTest {
                 assertFalse(script.plans[1].contains("outcome unknown"))
                 assertTrue(script.plans[2].contains("Active window: Start search"))
                 assertTrue(script.plans.last().contains("Active window: Untitled - Notepad"))
+                assertTrue(base.actions.indexOf("screen:Start search") in 0 until base.actions.indexOf("type:Notepad"))
                 assertEquals(listOf("launch:Notepad", "press:win", "type:Notepad", "press:enter"),
                     base.actions.filter { it.startsWith("launch:") || it.startsWith("type:") || it.startsWith("press:") })
             }
+        }
+    }
+
+    @Test fun bareWindowsKeyCannotTypeOrSubmitWhenTheOriginalWindowKeepsFocus() {
+        val helper = FakeLiveHelper(capabilities = setOf("authorize_turn"))
+        journey(helper) { live, script, speech ->
+            script.responses.addAll(listOf(
+                "press win\ntype \"Notepad\"\npress enter",
+                "type \"Notepad\"\npress enter",
+            ))
+            speech.finish("Open Notepad using Start")
+            until { live.conversation.state.value.pendingQuestion.isNotBlank() }
+            assertEquals(2, script.plans.size)
+            assertTrue(script.plans[1].contains("Active window: Zen Browser"))
+            assertEquals(listOf("press:win"), helper.actions.filter { it.startsWith("press:") || it.startsWith("type:") })
         }
     }
 

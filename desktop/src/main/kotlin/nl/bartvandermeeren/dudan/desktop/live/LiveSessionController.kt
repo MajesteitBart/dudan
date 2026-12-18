@@ -1485,6 +1485,7 @@ class LiveSessionController(
         var discardRemainingInTurn = false
         var needsNavigationSettle = false
         var pendingLaunchFromHwnd: Long? = null
+        var startMenuFromHwnd: Long? = null
         var completedApprovedAction = false
         var lastInput: Pair<LiveCommand, HelperFrame>? = null
         var unusedPlanningFrame: HelperFrame? = null
@@ -2752,6 +2753,19 @@ class LiveSessionController(
     ) {
         checkExecutionCurrent(run.execGen)
         val cmd = event.command
+        val beforeStart = run.startMenuFromHwnd
+        if (beforeStart != null && (cmd is LiveCommand.TypeText || cmd is LiveCommand.Press)) {
+            if (beforeStart == 0L || frame.foregroundHwnd == 0L || frame.foregroundHwnd == beforeStart) {
+                run.discardRemainingInTurn = true
+                run.finished = true
+                run.askedQuestion = liveText(
+                    "I couldn't confirm Start has focus. Should I try again?",
+                    "Ik kon niet vaststellen of Start actief is. Zal ik het opnieuw proberen?",
+                )
+                pendingClarificationGoal = run.effectiveGoal
+                return
+            }
+        }
         if (conversation.active && isNativeInput(cmd)) {
             if (run.messageSent) {
                 LiveTrace.current()?.event("command.skipped", "reason" to "already_sent")
@@ -3100,13 +3114,14 @@ class LiveSessionController(
             if (usedApproval) {
                 run.completedApprovedAction = true
             }
-            // Fluid multi-step execution: NO 1-command cap! Replan only on approval, app launch, or unexpected window shift.
-            if (usedApproval || cmd is LiveCommand.LaunchApp) {
+            // End the old plan and keep the original window protected through search and Enter.
+            val opensStart = cmd is LiveCommand.Press && cmd.chord.trim('+').lowercase() in WINDOWS_KEYS
+            if (cmd is LiveCommand.Press) run.startMenuFromHwnd = if (opensStart) frame.foregroundHwnd else null
+            if (usedApproval) run.discardRemainingInTurn = true
+            if (cmd is LiveCommand.LaunchApp || opensStart) {
                 run.discardRemainingInTurn = true
-                if (cmd is LiveCommand.LaunchApp) {
-                    run.needsNavigationSettle = true
-                    run.pendingLaunchFromHwnd = frame.foregroundHwnd
-                }
+                run.needsNavigationSettle = true
+                run.pendingLaunchFromHwnd = frame.foregroundHwnd
             }
             run.commandsRun++
             run.history.add(rawLine)
@@ -3579,6 +3594,7 @@ class LiveSessionController(
     private fun elapsedMs(startNanos: Long): Long = (System.nanoTime() - startNanos) / 1_000_000L
 
     companion object {
+        private val WINDOWS_KEYS = setOf("win", "meta", "super", "cmd", "command", "lwin", "rwin", "rightwin")
         private val NAVIGATION_CHORD = Regex(
             """(?i)(?:shift\+)?(?:(?:arrow_?)?(?:left|right|up|down)|tab|home|end|page_?(?:up|down)|pgup|pgdn)""",
         )
