@@ -46,6 +46,7 @@ data class ConversationContext(
     val extendedIntents: Boolean = false,
     val pendingQuestion: String = "",
     val pendingSendQuestion: Boolean = false,
+    val allowRule: Boolean = true,
 )
 
 /**
@@ -218,7 +219,7 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
             ConversationIntent.Replace -> continuing && !ctx.partial && !toClark
             ConversationIntent.Start -> !continuing && !ctx.partial && !toClark
             ConversationIntent.PauseAssignment -> ctx.extendedIntents && pauseCue
-            ConversationIntent.Rule -> ctx.extendedIntents && !toClark && !ctx.partial
+            ConversationIntent.Rule -> ctx.extendedIntents && ctx.allowRule && !toClark && !ctx.partial
             // While acting, decide whether to correct or replace the goal independently of risk.
             ConversationIntent.Consequential -> consequentialCue && !continuing
             ConversationIntent.ApprovalAllow -> false

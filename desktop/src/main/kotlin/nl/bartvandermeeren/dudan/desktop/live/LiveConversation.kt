@@ -780,7 +780,7 @@ internal class LiveConversation(
             pendingRuleLead = null
             if (!addressed.containsMatchIn(remaining) && turn.approval == null) {
                 if (lead != null) {
-                    editRules(turn, "${lead.first} $remaining")
+                    editRules(turn, "${lead.first} $remaining", stitched = true)
                     return@launchRoute
                 }
                 ruleEngine.matchTrigger(remaining)?.let { rule ->
@@ -975,7 +975,7 @@ internal class LiveConversation(
         return text
     }
 
-    private suspend fun editRules(turn: Utterance, text: String) {
+    private suspend fun editRules(turn: Utterance, text: String, stitched: Boolean = false) {
         if (state.value.localOnly || state.value.paused || text.length > 2000) return
         val at = nowMs()
         val before = ruleEngine.allRules()
@@ -992,6 +992,13 @@ internal class LiveConversation(
             RuleResult.Stale -> return
             RuleResult.Lead -> pendingRuleLead = text to at
             is RuleResult.Feedback -> {
+                // Only an explicit rejection of a standalone turn can be a misrouted one-off request.
+                if (result.rejectedByModel && !stitched) {
+                    val decision = decide(text, allowRule = false)
+                    currentCoroutineContext().ensureActive()
+                    if (!active || state.value.paused || turn.number < accepted) return
+                    return apply(turn, text, decision)
+                }
                 if (before !== ruleEngine.allRules()) publishRules()
                 reply(result.text)
             }
@@ -1025,7 +1032,7 @@ internal class LiveConversation(
         execute(rule.instruction(), rule.decision())
     }
 
-    private suspend fun decide(text: String): DecisionOutput {
+    private suspend fun decide(text: String, allowRule: Boolean = true): DecisionOutput {
         val obs = visuals.latestObservation()
         val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.allRules().map { it.summary() }
@@ -1039,6 +1046,7 @@ internal class LiveConversation(
             openWindows = cachedOpenWindows.take(10),
             activeRules = activeRules,
             extendedIntents = true,
+            allowRule = allowRule,
             pendingQuestion = state.value.pendingQuestion,
             pendingSendQuestion = memory.task.sendingMessage && state.value.pendingQuestion.isNotBlank(),
         )

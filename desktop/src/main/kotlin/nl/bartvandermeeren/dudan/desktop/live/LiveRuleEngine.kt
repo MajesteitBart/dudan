@@ -58,7 +58,7 @@ data class LiveRule(
 internal sealed interface RuleResult {
     data object Lead : RuleResult
     data object Stale : RuleResult
-    data class Feedback(val text: String) : RuleResult
+    data class Feedback(val text: String, val rejectedByModel: Boolean = false) : RuleResult
 }
 
 /** Session-owned. Model output may select text and rule IDs, never executable commands. */
@@ -121,6 +121,7 @@ internal class LiveRuleEngine(private val model: SessionRuleModel? = null) {
             "Geen regels gewijzigd. Zeg welke regel je bedoelt en wat die moet doen.",
         ))
         return when (edit.requiredText("op")) {
+            "reject" -> rejected.copy(rejectedByModel = true)
             "lead" -> RuleResult.Lead
             "list" -> RuleResult.Feedback(if (rules.isEmpty()) liveText("No active rules.", "Geen actieve regels.")
                 else rules.mapIndexed { i, rule -> "${i + 1}. ${rule.summary()}" }.joinToString("\n"))

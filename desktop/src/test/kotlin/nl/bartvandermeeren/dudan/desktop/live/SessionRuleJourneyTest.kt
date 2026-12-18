@@ -25,12 +25,19 @@ class SessionRuleJourneyTest {
     private val filter = "While we work, ignore records from before April."
     private val approved = "Every time I approve something, move it to Completed."
     private val reply = "When Clark has an answer, briefly show me the result."
+    private val download = "When the download finishes, open it"
+    private val preview = "Zodra het voorbeeld klaar is, vergroot het één keer."
+    private val lead = "Whenever I say flute,"
     private val changes = mapOf(
         next to ruleJson("voice", "switch to the next tab", "blue moon"),
         snap to ruleJson("snap", "send the draft to Mira", sensitive = true),
         filter to ruleJson("filter", "ignore records from before April"),
         approved to ruleJson("approved", "move it to Completed"),
         reply to ruleJson("reply", "briefly show me the result", preview = true),
+        download to opJson("reject"),
+        preview to opJson("reject"),
+        lead to opJson("lead"),
+        "$lead Open it." to opJson("reject"),
         "What rules are active?" to opJson("list"),
         "Vergeet de eerste regel." to opJson("remove", "rule_1"),
     )
@@ -46,6 +53,7 @@ class SessionRuleJourneyTest {
         val helper = FakeLiveHelper()
         val script = Script()
         val handoff = Notifications()
+        val ruleInputs = java.util.concurrent.CopyOnWriteArrayList<String>()
         lateinit var live: LiveSessionController
         lateinit var speech: TranscriptReplay
         val session get() = live.conversation.state.value
@@ -61,12 +69,14 @@ class SessionRuleJourneyTest {
             val result = if (request.url.encodedPath.endsWith("/decisions")) {
                 val words = input.content.substringAfterLast("Latest utterance: ")
                 if (words !in changes) return@addInterceptor chain.proceed(request)
-                check(body["questions"]!!.jsonArray.single().jsonObject["choices"]!!.jsonArray.any {
+                val allowsRule = body["questions"]!!.jsonArray.single().jsonObject["choices"]!!.jsonArray.any {
                     it.jsonObject.requiredText("value") == "Rule"
-                })
+                }
+                if (!allowsRule) return@addInterceptor chain.proceed(request)
                 """{"answers":[{"name":"route","type":"choice","choice":"Rule"}]}"""
             } else {
                 val words = Json.parseToJsonElement(input.content).jsonObject.requiredText("speech")
+                fixture.ruleInputs.add(words)
                 val answer = JsonPrimitive(changes.getValue(words).toString())
                 """{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":$answer}]}]}"""
             }
@@ -90,6 +100,40 @@ class SessionRuleJourneyTest {
             live.stopService()
             scope.cancel()
         }
+    }
+
+    @Test fun rejectedDownloadConditionRunsAsOneNormalRequest() = journey {
+        script.responses.add("click 100 200 \"Downloaded item\"")
+        script.responses.add("done \"Opened\"")
+        speech.finish(download)
+        until { session.reply == "Opened" }
+        assertEquals(listOf(download), ruleInputs)
+        assertTrue(script.prompts.single().endsWith(download))
+        assertTrue(script.plans.first().startsWith("Goal: $download"))
+        assertEquals(1, helper.actions.count { it.startsWith("click:") })
+        assertTrue(session.activeRules.isEmpty())
+    }
+
+    @Test fun unseenDutchConditionRetainsItsWordingOnRetry() = journey {
+        script.responses.add("press ctrl+plus")
+        script.responses.add("done \"Vergroot\"")
+        speech.finish(preview)
+        until { session.reply == "Vergroot" }
+        assertEquals(listOf(preview), ruleInputs)
+        assertTrue(script.prompts.single().endsWith(preview))
+        assertTrue(script.plans.first().startsWith("Goal: $preview"))
+        assertEquals(1, helper.actions.count { it == "press:ctrl+plus" })
+        assertTrue(session.activeRules.isEmpty())
+    }
+
+    @Test fun rejectedStitchedDefinitionNeverBecomesAnAction() = journey {
+        speech.finish(lead)
+        until { ruleInputs.size == 1 && session.thinking == 0 }
+        speech.finish("Open it.")
+        until { ruleInputs.size == 2 && session.thinking == 0 }
+        assertEquals(listOf(lead, "$lead Open it."), ruleInputs)
+        assertTrue(session.reply.isNotBlank())
+        assertTrue(script.prompts.isEmpty() && script.plans.isEmpty() && session.activeRules.isEmpty())
     }
 
     @Test fun listRemoveAndStopAreSessionOnlyAndFiltersReachThePlanner() = journey {
