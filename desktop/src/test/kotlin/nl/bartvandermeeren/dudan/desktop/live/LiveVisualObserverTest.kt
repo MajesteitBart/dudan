@@ -1296,6 +1296,27 @@ class LiveVisualObserverTest {
     }
 
     @Test
+    fun aLookAtAQuietViewUsesTheRequestedTimeEvenWhenItsKeyframeIsOlderThanTheLimit() = runTest {
+        var time = 0L
+        val observer = LiveVisualObserver(SyntheticLiveHelper(), backgroundScope,
+            VisualObserverConfig(heartbeatIntervalMs = 0, retentionMs = 1_000)) { time }
+        assertTrue(observer.start(true))
+        val still = syntheticFrame(1)
+        observer.ingestFrame(still)
+        time = 900
+        observer.ingestFrame(still.copy(frameId = 2))
+        time = 1_200
+        observer.ingestFrame(syntheticFrame(3))
+        val look = observer.recallAt(800) as VisualRecallResult.Found
+        assertEquals(1L, look.observation?.frameId)
+        observer.markLook(look.observation, look.requestedAtMs)
+        val comparison = observer.compareSinceLastLook() as VisualComparison.Compared
+        assertTrue(comparison.pixelsChanged)
+        assertEquals(1L, comparison.before.frameId)
+        observer.close()
+    }
+
+    @Test
     fun historicalCropIsLocalAndNeverFallsBackToAFullOrNewerImage() = runTest {
         var time = 0L
         val helper = SyntheticLiveHelper()

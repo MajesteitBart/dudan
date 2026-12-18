@@ -77,6 +77,13 @@ class RegionInspectionTest {
             assertTrue(script.plans[1].contains("close-up of 30 60 120 180"))
             val (x, y) = overview.toScreenPoint(90, 120)
             assertEquals(listOf("click:$x,$y:left:1"), base.actions.filter { it.startsWith("click:") })
+            speech.finish("What was on screen ten seconds ago?")
+            withTimeout(5_000) {
+                while (!live.conversation.state.value.missed) delay(5)
+            }
+            assertTrue(live.conversation.state.value.reply.contains("earlier view") ||
+                live.conversation.state.value.reply.contains("eerdere beeld"))
+            assertEquals(3, script.plans.size)
         } finally {
             live.stopService()
             scope.cancel()

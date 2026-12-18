@@ -1359,7 +1359,7 @@ internal class LiveConversation(
                 }
                 val seconds = secondsAgoPhrase.find(timed)?.groupValues?.get(1)?.toInt()
                 val earlier = seconds?.let { recalled(it, (nowMs() - turn.startedAtMs).coerceAtLeast(0L)) }
-                if (seconds != null && earlier == null) mutable.update { it.copy(missed = true) }
+                if (seconds != null && earlier == null) missingView()
                 else explain(text, earlier)
             }
             ConversationIntent.PauseAssignment -> {
@@ -1558,9 +1558,17 @@ internal class LiveConversation(
 
     private fun recalled(seconds: Int, elapsedMs: Long = 0L) =
         (visuals.recallSecondsAgo(seconds, elapsedMs) as? VisualRecallResult.Found)?.let {
-            visuals.markLook(it.observation)
+            visuals.markLook(it.observation, it.requestedAtMs)
             it.frame
         }
+
+    private fun missingView() {
+        mutable.update { it.copy(missed = true) }
+        reply(liveText(
+            "I don’t have that earlier view. Can you show it again?",
+            "Ik heb dat eerdere beeld niet. Kun je het opnieuw laten zien?",
+        ))
+    }
 
     fun stopSharing() {
         if (!state.value.sharing) return
@@ -1613,7 +1621,7 @@ internal class LiveConversation(
             val context = if (frame == null && state.value.sharing) visuals.decisionContext(includeImage = true) else null
             ensureActive()
             if (frame != null && (!state.value.sharing || !recall.contains(frame))) {
-                mutable.update { it.copy(missed = true) }
+                missingView()
                 return@launchRoute
             }
             val image = frame?.let { Base64.getEncoder().encodeToString(it.jpeg) } ?: context?.helperFrame?.jpegB64

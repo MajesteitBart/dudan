@@ -3310,6 +3310,7 @@ class LiveSessionController(
             }
             is InspectRegion -> {
                 run.discardRemainingInTurn = true
+                if (run.actedOnFrame) return // Windows has already received input based on this image.
                 run.sawAnyActionInTurn = run.inspection.request(frame, cmd.region)
                 run.history.add(if (run.sawAnyActionInTurn) event.rawLine else "Close-up unavailable. Use a smaller box or ask for help.")
             }

@@ -504,6 +504,7 @@ class LiveVisualObserver internal constructor(
 
     /** Match a planned observationId immediately before acting. A pending frame invalidates the old one. */
     val observationGeneration: Long? get() = synchronized(lock) {
+        if (!helper.isRunning) return@synchronized null
         val latest = latestObservation ?: return@synchronized null
         if (validateForAction(latest) is ActionVisualValidation.Valid) latest.observationId else null
     }
@@ -796,14 +797,14 @@ class LiveVisualObserver internal constructor(
     }
 
     /** Mark a view the user asked about. Passive observation and planner reads never move this bookmark. */
-    fun markLook(observation: VisualObservation? = latestObservation()) = synchronized(lock) {
+    fun markLook(observation: VisualObservation? = latestObservation(), requestedAtMs: Long? = null) = synchronized(lock) {
         if (!isActivelyConsentedLocked() || observation == null || observation.sessionGen != sessionGen) return@synchronized
-        val entry = localSamples.lastOrNull { it.observation.observedAtMs <= observation.observedAtMs } ?: return@synchronized
+        // A quiet keyframe can predate the requested moment by minutes.
+        val at = requestedAtMs ?: lastConfirmedAtMs?.takeIf { latestObservation === observation } ?: observation.observedAtMs
+        val entry = localSamples.lastOrNull { it.observation.observedAtMs <= at } ?: return@synchronized
         if (entry.observation.hash == observation.hash && entry.observation.monitorIndex == observation.monitorIndex &&
-            entry.covers(observation.observedAtMs, config.gapThresholdMs)
+            entry.covers(at, config.gapThresholdMs)
         ) {
-            val at = if (observation.source == ObservationSource.Recall) observation.observedAtMs
-                else lastConfirmedAtMs?.takeIf { latestObservation === observation } ?: observation.observedAtMs
             lastLook = Look(entry.observation.observationId, at)
         }
     }

@@ -87,10 +87,20 @@ internal fun VisualRecallResult.Found.cropRegion(box: HelperRect): VisualRecallR
 }
 
 internal fun VisualComparison.describe(): String = when (this) {
-    is VisualComparison.Missing -> liveText(
-        "I don’t have both shared views to compare. Ask again after another change.",
-        "Ik heb geen twee gedeelde beelden om te vergelijken. Vraag het opnieuw na een wijziging.",
-    )
+    is VisualComparison.Missing -> when (reason) {
+        MissingRecallReason.NoConsent, MissingRecallReason.NotObserving -> liveText(
+            "I can only compare views while you’re sharing your screen.",
+            "Ik kan beelden alleen vergelijken terwijl je je scherm deelt.",
+        )
+        MissingRecallReason.CaptureGap -> liveText(
+            "I missed the latest view. Could you show it again?",
+            "Ik heb het laatste beeld gemist. Kun je het opnieuw laten zien?",
+        )
+        else -> liveText(
+            "I don’t have the earlier view. I can compare with this one next time.",
+            "Ik heb het eerdere beeld niet. Volgende keer kan ik met dit beeld vergelijken.",
+        )
+    }
     is VisualComparison.Compared -> buildString {
         val old = before.activeWindow.take(80)
         val new = after.activeWindow.take(80)
