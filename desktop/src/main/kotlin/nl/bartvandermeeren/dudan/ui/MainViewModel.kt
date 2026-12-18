@@ -81,6 +81,7 @@ import nl.bartvandermeeren.dudan.desktop.live.DecisionGate
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
+import nl.bartvandermeeren.dudan.desktop.liveText
 import nl.bartvandermeeren.dudan.desktop.live.LunaTargetSelector
 import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
 import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
@@ -260,7 +261,11 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     internal var onLiveBringToFront: (() -> Unit)? = null
 
-    internal val liveHandoff = LiveHandoffBinding(engine, scope) {
+    internal val liveHandoff = LiveHandoffBinding(engine, scope, uploaderFor = { account ->
+        settings.value.takeIf { it.server.placementAccount() == account }?.let { config ->
+            UploadClient(http.newBuilder().followRedirects(false).followSslRedirects(false).build()) { config.uploads }
+        }
+    }) {
         val config = settings.value
         if (config.isConfigured && config.harness == Harness.Booper)
             followUps.account?.takeIf { it == config.server.placementAccount() }
@@ -275,9 +280,18 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     fun openLiveClarkThread(sessionId: String) {
         if (sessionId.isBlank()) return
+        if (preparingSend || uploadJobs.isNotEmpty()) {
+            live.conversation.reply(liveText("Finish the upload first.", "Rond eerst de upload af."))
+            return
+        }
+        val previous = _currentId.value
+        if (previous != sessionId && (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous))) {
+            parked[previous] = ParkedDraft(composerText, attachments.toList())
+            attachments.clear()
+        }
         closeSearch()
         chatFilter = null
-        openSession(sessionId)
+        followThreadLink(sessionId)
         onLiveBringToFront?.invoke()
     }
 

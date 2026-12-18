@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
@@ -74,6 +75,7 @@ class LiveHandoffTest {
         val release = CountDownLatch(1)
         @Volatile var firstRunDrops = false
         @Volatile var supportsSteer = false
+        @Volatile var steerReply: MockResponse? = null
         @Volatile var activeRun: String? = null
         @Volatile var receipt: MockResponse? = null
         @Volatile var lateResult: String? = null
@@ -121,7 +123,7 @@ class LiveHandoffTest {
                         val input = body()["input"]?.jsonPrimitive?.content.orEmpty()
                         val key = request.getHeader("Idempotency-Key").orEmpty()
                         steers += Triple(runId, input, key)
-                        json("""{"run_id":"$runId","accepted":true,"input_id":"steer-${steers.size}"}""")
+                        steerReply ?: json("""{"run_id":"$runId","accepted":true,"input_id":"steer-${steers.size}"}""")
                     }
                 }
                 path.startsWith("/v1/runs/") && path.endsWith("/stop") -> {
@@ -269,6 +271,13 @@ class LiveHandoffTest {
                     assertEquals(draft, vm.composerText)
                     composer().assertIsFocused()
                     shot("live-assignment-draft")
+                    runOnIdle { vm.openLiveClarkThread(id) }
+                    waitForText("Answer 3")
+                    assertTrue(raised)
+                    assertEquals(id, vm.currentId.value)
+                    runOnIdle { vm.returnToThread() }
+                    assertEquals(original, vm.currentId.value)
+                    assertEquals(draft, vm.composerText)
                     waitForText(deployment.brief)
                     onAllNodesWithText(deployment.brief, substring = true).onFirst().performClick()
                     waitForText("Answer 3")
@@ -283,6 +292,31 @@ class LiveHandoffTest {
                 desktop.cancel()
                 profile.deleteRecursively()
             }
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun resultLinkOnlyOpensTheThreadOnClick() {
+        val original = java.util.Locale.getDefault()
+        try {
+            for (locale in listOf(java.util.Locale.US, java.util.Locale.forLanguageTag("nl-NL"))) {
+                java.util.Locale.setDefault(locale)
+                runDesktopComposeUiTest(width = 464, height = 220) {
+                    mainClock.autoAdvance = false
+                    var opened = 0
+                    val text = liveText("Deployment 42 failed. Roll back the migration?", "Uitrol 42 is mislukt. Migratie terugdraaien?")
+                    val bar = AgentBarState(BarMode.Clark, text, notification = "result")
+                    val audio = kotlinx.coroutines.flow.MutableStateFlow(0f)
+                    setContent { AgentBar(bar, audio, openThread = { opened++ }) {} }
+                    mainClock.advanceTimeBy(3000)
+                    assertEquals(0, opened)
+                    shot("live-clark-" + locale.language)
+                    onNodeWithText("Open chat").performClick()
+                    runOnIdle { assertEquals(1, opened) }
+                }
+            }
+        } finally {
+            java.util.Locale.setDefault(original)
         }
     }
 
@@ -576,6 +610,27 @@ class LiveHandoffTest {
                 deployLatch.countDown()
                 fixLatch.countDown()
             }
+        }
+    }
+
+    @Test fun uncertainPauseBlocksFurtherSteeringAndNeverStopsOrRestartsTheRun() {
+        val mock = Booper().apply {
+            supportsSteer = true
+            firstRunDrops = true
+            steerReply = MockResponse().setBody("""{"accepted":true,"run_id":"wrong"}""")
+        }
+        exercise(mock) {
+            val id = requireNotNull(deliver(bug).assignmentId)
+            assertEquals(LiveReceipt(LiveStatus.Queued, id), binding.pause(id))
+            binding.notifications.first { notes -> notes.any { it.sessionId == id && it.kind == LiveClarkNotificationKind.Error } }
+            assertEquals(LiveAssignmentState.Uncertain, binding.assignments().single().status)
+            assertEquals(LiveStatus.Unavailable, binding.pause(id).status)
+            assertEquals(LiveStatus.Unavailable, binding.submit(migration.copy(assignmentId = id)).status)
+            mock.release.countDown()
+            while (id in engine.activity.value) delay(5)
+            assertEquals(1, mock.steers.size)
+            assertTrue(mock.stoppedRuns.isEmpty())
+            assertEquals(1, mock.runs.size)
         }
     }
 

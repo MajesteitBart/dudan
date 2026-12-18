@@ -1,27 +1,37 @@
 # Clark assignments in Dudan Live
 
-Say “Hey Clark, investigate that deployment failure. Meanwhile, open the second pull request.” Clark gets the investigation in a new Booper chat. Dudan opens the pull request while Clark works. You can pause briefly after “Hey Clark” or switch languages mid-request.
+Say “Hey Clark, can you investigate that deployment failure? Meanwhile, open the second pull request.” Dudan opens the pull request while it sends the investigation to a new Booper chat. You can pause after “Hey Clark” or switch languages mid-request.
 
-After switching apps, ask “Clark, hoe staat het met de deployment?” A follow-up goes to the assignment's chat, even if another chat is open. If two jobs could fit, name the job in your question. Say “Typ Clark in de titel” to dictate the name. You can open the chats from the normal chat list.
+## Keep working in the same chat
 
-“Laat Clark uitzoeken waarom de build faalt” addresses Clark. “Clark heeft een pull request gemaakt, open die” asks Dudan to open it. Live also recognizes the spoken spelling “Klark.” An instruction to type that name stays on the desktop.
+“Clark, check whether yesterday’s migration had anything to do with it” goes to the investigation, even after you switch apps. A different job gets its own chat. The decision model uses the titles, status and short summaries of your eight most recent assignments. If two jobs fit, Dudan asks which one you mean. Repeat the request with the job’s name.
 
-Live can route a clear first request or a recognizable follow-up directly after transcription. It uses the decision model for less clear requests, including whether a second assignment belongs in a new chat.
+“Laat Clark uitzoeken waarom de build faalt” gives Clark a job. “Clark heeft een pull request gemaakt, open die” asks Dudan to open it. “Typ Clark in de titel” types the name.
 
-Dudan Live sends Clark the assignment text. While you share your screen it can include the active window title, application and a short description of recent changes, captured before Dudan switches windows. Live leaves out screenshots, other Live turns and the local desktop task. Clark gets no control over your PC.
+“Clark, leave the fix for now, but keep looking into the deployment” asks Clark to pause the fix and its review. Only the fix chat gets that instruction. **Pause requested** means Booper received it. Check Clark’s reply to see what stopped.
 
-## Delivery
+## What Clark sees
 
-- **Queued** means the request is still on this PC. If you add a detail while Dudan creates the chat, it waits for the first receipt. Dudan sends the follow-up into the running job when Booper supports it. Otherwise it waits for that reply. Other chats can keep working. Closing Windows before admission can lose queued speech.
-- **Accepted** means Booper returned a run ID. **Follow-up sent** means Booper accepted the extra instruction. The server can finish after you leave. If the reply stream breaks, Dudan checks the run by ID.
-- **Uncertain** means Dudan could not confirm whether Booper received the assignment. Check the chat before asking again. Live reads the transcript and blocks further automatic delivery to that thread. It never submits a replacement request.
+Dudan sends Clark just the assignment. If you refer to something visible while sharing your screen, Dudan can attach a screenshot of the focused window and its title and app. It uses the view from when you spoke, before switching windows. A window that fills the display can include the whole display. Check what’s visible inside the window before sharing it.
 
-The Windows process keeps the assignment IDs and short titles for routing. Changing accounts or restarting clears that list. The Booper chats remain on the server.
+Dudan sends the picture through your configured file upload service. If that moment was private, missing or couldn’t be shared, Dudan asks you to describe it. It leaves out the desktop instruction, other Live turns and drafts in other windows. Clark has no control over your PC.
 
-## Desktop-only scope
+## Receipts and results
 
-Only Windows has this desktop conversation and its assignment routing. Android already lists and opens the same Booper chats through the shared chat engine. It needs no new protocol, background sync service or Live assignment screen. Use the same Booper account on both devices.
+- **Queued** means the request is waiting on this PC. Closing Windows now can lose it. A follow-up waits for the first receipt. If Booper can take instructions during a run, Dudan sends it straight away. Otherwise it waits for the reply.
+- **Accepted** means Booper returned a run ID. **Follow-up sent** means Booper accepted the extra instruction. The work can finish after you close Windows. If the connection drops, Dudan checks the run by ID.
+- **Uncertain** means Dudan can’t tell whether Booper received the request. Check that chat before asking again. Dudan blocks further automatic delivery to the thread.
+
+The Live bar shows a short reply or question. Choose **Open chat** to read the rest. To keep your document in front, say “Clark, what did you find out about the deployment?” Dudan shows the latest answer it has for that investigation.
+
+Restarting Dudan or switching accounts clears the list used for voice routing. Open the chat on Windows or Android with the same Booper account to see later results.
 
 ## Local verification
 
-Run `./gradlew :desktop:test --tests '*LiveHandoffTest*'` on Windows. The Compose journey uses a temporary profile, a loopback mock and a separate phone-mode chat engine. It bypasses the microphone and native helper. It exercises delivery and transcript sync without contacting a real Booper server.
+Start [mock-hermes](development.md#developing-without-a-live-agent) with `MOCK_HOST=127.0.0.1`, `MOCK_CLARK_JOBS=1` and `MOCK_BACKGROUND_MS=1200`. Use two free loopback ports for chat and uploads. For example, with ports 18657 and 18658, run
+
+```powershell
+.\gradlew.bat :desktop:test --tests '*LiveHandoffTest*' --tests '*LiveClarkRoutingTest*' "-Pdudan.mock=http://127.0.0.1:18657" "-Pdudan.uploadMock=http://127.0.0.1:18658" --max-workers=3 "-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8"
+```
+
+The tests use scripted decisions, synthetic screen images and a fresh phone-mode chat engine. They exercise delivery and transcript sync without a microphone, native desktop input or a real Booper account.
