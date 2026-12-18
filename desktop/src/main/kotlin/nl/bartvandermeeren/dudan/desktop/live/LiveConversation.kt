@@ -1172,13 +1172,21 @@ internal class LiveConversation(
                 if (acting() || turn.number < accepted || !state.value.sharing ||
                     !turn.latest.startsWith(earlyClause, ignoreCase = true)
                 ) return@launchRoute
-                val returned = returnToWindow(earlyClause)
+                // A takeover can cancel this after Windows switched windows. Never repeat it.
+                turn.focusUncertain = true
+                val returned = try {
+                    returnToWindow(earlyClause)
+                } catch (err: Throwable) {
+                    if (!turn.takenOver) turn.focusUncertain = false
+                    throw err
+                }
                 LiveTrace.current()?.event("route.early", "kind" to "return", "clause" to earlyClause, "accepted" to returned)
                 if (returned) {
-                    ensureActive()
                     accepted = maxOf(accepted, turn.number)
                     turn.executedPrefix = earlyClause
                 }
+                turn.focusUncertain = false
+                ensureActive()
             }
             return
         }

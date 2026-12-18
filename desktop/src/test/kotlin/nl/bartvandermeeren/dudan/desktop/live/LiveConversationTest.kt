@@ -1746,4 +1746,57 @@ class LiveConversationTest {
             scope.cancel()
         }
     }
+
+    @Test fun takeoverNeverRepeatsAnEarlyWindowReturn() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val helper = FakeLiveHelper().apply { start() }
+        val desktopGoals = mutableListOf<String>()
+        var returns = 0
+        val conversation = LiveConversation(
+            scope = scope,
+            helper = helper,
+            memory = LiveMemory(),
+            factory = { _, cb ->
+                object : RealtimeSpeech {
+                    override fun start() = cb(SpeechEvent.Ready)
+                    override fun close() {}
+                }
+            },
+            gate = object : DecisionBackend {
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput =
+                    DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
+            },
+            approvals = LiveApprovals(),
+            acting = { false },
+            release = {},
+            execute = { goal, _ -> desktopGoals.add(goal) },
+            focus = { _, _ -> },
+            answer = { _, _ -> "" },
+            // Windows has already switched when the takeover cancels the step.
+            returnToWindow = { _ ->
+                returns++
+                awaitCancellation()
+            },
+        )
+        try {
+            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
+            withTimeout(2000) { while (!conversation.state.value.sharing) yield() }
+            conversation.speech("Go back to the previous window and zoom in", false, "back",
+                clause = "Go back to the previous window", revision = 1, stable = "Go back to the previous window and",
+                earlyActionableClause = "Go back to the previous window")
+            yield()
+            assertEquals(1, returns)
+            conversation.invalidatePending(keepSpeech = true)
+            yield()
+            conversation.speech("Go back to the previous window and zoom in.", final = true, id = "back")
+            yield()
+            yield()
+            assertEquals("A window switch cut off by takeover is never repeated", 1, returns)
+            assertTrue(desktopGoals.isEmpty())
+            assertTrue(conversation.state.value.reply.isNotBlank())
+        } finally {
+            conversation.stop()
+            scope.cancel()
+        }
+    }
 }
