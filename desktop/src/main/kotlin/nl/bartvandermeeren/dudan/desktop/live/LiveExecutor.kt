@@ -23,6 +23,8 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
     private val calls = mutableMapOf<PlannerStage, Int>()
     var issue: ExecutionIssue? = null
         private set
+    var literalAppeared = false
+        private set
     val failureMessage get() = issue?.message ?: screenProblem?.message
 
     fun missedScreen(error: Exception) {
@@ -46,14 +48,17 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
     fun recordInput(
         event: PlannerEvent.Command,
         frame: HelperFrame,
-        target: HelperUiElement?,
+        controls: List<HelperUiElement>,
         focused: HelperWindow?,
     ) {
+        val target = (event.command as? LiveCommand.ClickElement)?.let { click ->
+            controls.firstOrNull { it.id == click.elementId }
+        }
         pending = event.rawLine.take(240) + (target?.let { " (observed control: " + it.name.take(100) + ")" } ?: "")
         val key = (event.command as? LiveCommand.Press)?.let { frame.foregroundHwnd to it.chord }
         keyCount = if (key != null && key == lastKey) keyCount + 1 else 1
         lastKey = key
-        evidence = LiveActionEvidence(frame, event.command, target, focused)
+        evidence = LiveActionEvidence(frame, event.command, target, focused, controls)
         skippedLines = 0
         finalFocus = false
         issue = null
@@ -82,6 +87,7 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         execute: suspend (PlannerEvent.Command) -> Unit,
     ): Boolean {
         val proof = evidence?.confirmedFocus(screen)
+        literalAppeared = evidence?.literalAppeared(screen) == true
         if (proof != null && finalFocus && issue == null && !screen.sendingMessage) {
             execute(PlannerEvent.Command(LiveCommand.Done(proof), "done", 0))
             return false

@@ -17,7 +17,23 @@ internal class LiveActionEvidence(
     private val command: LiveCommand,
     private val control: HelperUiElement?,
     private val window: HelperWindow?,
+    private val controls: List<HelperUiElement> = emptyList(),
 ) {
+    // A one-character change may be below the threshold used for whole-screen comparison.
+    // Only the literal that was sent, appended in the same field, permits another identical key.
+    fun literalAppeared(after: PlannerRequest): Boolean {
+        val letter = (command as? LiveCommand.Press)?.chord?.singleOrNull() ?: return false
+        if (!letter.isLetterOrDigit() || !after.frame.sameTargetAs(before)) return false
+        return controls.any { old ->
+            if (old.controlType != "text" && !(old.focused && old.controlType == "edit")) return@any false
+            val current = after.uiElements.singleOrNull {
+                it.controlType == old.controlType && it.focused == old.focused &&
+                    it.centerX == old.centerX && it.centerY == old.centerY
+            }
+            current?.name == old.name + letter
+        }
+    }
+
     fun confirmedFocus(after: PlannerRequest): String? {
         val frame = after.frame
         if (window != null && window.hwnd != 0L && before.foregroundHwnd != window.hwnd &&

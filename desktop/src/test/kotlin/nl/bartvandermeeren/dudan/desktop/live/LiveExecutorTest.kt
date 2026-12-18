@@ -73,7 +73,7 @@ class LiveExecutorTest {
 
     @Test fun scientificModeCorrectsAnUnexpectedReciprocalBeforeMultiplication() {
         val base = FakeLiveHelper().apply { strictGenerations = true }
-        var display = "Standard 144"
+        var display = "Standard 0"
         fun redraw() {
             base.uiElements.clear()
             base.uiElements.add(HelperUiElement(1, display, "text"))
@@ -86,6 +86,7 @@ class LiveExecutorTest {
             override suspend fun press(chord: String, gen: Long?) {
                 base.press(chord, gen)
                 display = when (chord) {
+                    "1", "4" -> display.removeSuffix("0") + chord
                     "r" -> "1/" + display.substringAfter(' ')
                     "multiply" -> "$display ×"
                     "3" -> "$display 3"
@@ -107,7 +108,7 @@ class LiveExecutorTest {
         }
         val proposed = CountDownLatch(1)
         val state = exercise("In Windows Calculator, scientific mode, square root of 144 times 3",
-            helper, true, listOf(0, 1, 9, 7)) { role, prompt ->
+            helper, true, listOf(0, 1, 12, 10)) { role, prompt ->
             assertTrue(prompt, "[1] text \"$display\"" in prompt)
             when (role) {
                 PlannerStage.Plan -> "remember \"Select scientific mode. Take the square root of 144. Multiply 12 by 3. Verify 36.\""
@@ -115,14 +116,17 @@ class LiveExecutorTest {
                     "1/144" -> {
                         assertTrue("Previous input to verify: \"press r\"" in prompt)
                         assertTrue("Selector should overlap verification", proposed.await(3, TimeUnit.SECONDS))
-                        assertEquals(listOf("press:r"), base.actions.filter { it.startsWith("press:") })
+                        assertEquals(listOf("press:1", "press:4", "press:4", "press:r"),
+                            base.actions.filter { it.startsWith("press:") })
                         "say \"failed\""
                     }
                     "36" -> "done \"complete\""
                     else -> "done \"verified\""
                 }
                 else -> when (display) {
-                    "Standard 144" -> "click_el 3 \"Scientific\""
+                    "Standard 0" -> "click_el 3 \"Scientific\""
+                    "Scientific 0" -> "press 1"
+                    "Scientific 1", "Scientific 14" -> "press 4"
                     "Scientific 144" -> "press r\npress multiply\npress 3\npress enter\ndone \"Premature\""
                     "1/144" -> if ("verification_failed" in prompt) "click_el 4 \"Reciprocal\"" else {
                         proposed.countDown()
@@ -139,9 +143,20 @@ class LiveExecutorTest {
         }
         assertEquals("36", display)
         assertEquals(display, state.statusText)
-        assertEquals(listOf("click:-1800,220:left:1", "press:r", "click:-1700,280:left:1", "click:-1600,350:left:1",
+        assertEquals(listOf("click:-1800,220:left:1", "press:1", "press:4", "press:4",
+            "press:r", "click:-1700,280:left:1", "click:-1600,350:left:1",
             "press:multiply", "press:3", "press:enter"), base.actions.filter { it.startsWith("press:") || it.startsWith("click:") })
-        assertEquals(10, base.snapshotMonitors.size)
+        assertEquals(13, base.snapshotMonitors.size)
+    }
+
+    @Test fun noEchoDoesNotAllowAnotherIdenticalKeyOnAnUnchangedScreen() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        base.uiElements.add(HelperUiElement(1, "14", "text"))
+        val state = exercise("Set the projector to slide 144", base, false, listOf(2, 0, 0, 0)) { _, _ ->
+            "press 4\ndone \"144\""
+        }
+        assertEquals(1, base.actions.count { it == "press:4" })
+        assertTrue(state.statusText.endsWith("?"))
     }
 
     @Test fun scientificCalculatorRecoversFromLegacyMultiplyRejectionEvenWhenUiaTimesOut() {
@@ -491,6 +506,25 @@ class LiveExecutorTest {
         assertEquals(2, base.snapshotMonitors.size)
         assertTrue(state.statusText.contains("Folio"))
         assertFalse(state.statusText.contains("Untrusted"))
+    }
+
+    @Test fun singleClickShortcutAlsoObservesTheEffectInPushToTalk() {
+        val base = FakeLiveHelper(capabilities = setOf("uia"))
+        val field = HelperUiElement(7, "Folio", "edit", centerX = -206, centerY = 18)
+        base.uiElements.add(field)
+        base.onClickStarted = { base.uiElements[0] = field.copy(focused = true) }
+        var after = 0
+        val helper = object : LiveHelper by base {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                if (base.actions.any { it.startsWith("click:") }) after++
+                return base.listUiElements(hwnd, maxElements, timeoutMs)
+            }
+        }
+        val state = exercise("Click Folio", helper, false, listOf(0, 0, 0, 0)) { _, _ ->
+            error("Fresh focus is sufficient")
+        }
+        assertEquals(1, after)
+        assertTrue("Folio" in state.statusText)
     }
 
     @Test fun motionElsewhereCannotProveAClickAndAChangedCropIsEvidenceOnly() = runBlocking {

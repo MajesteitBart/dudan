@@ -1693,6 +1693,7 @@ class LiveSessionController(
             false
         }
         if (!running) {
+            checkExecutionCurrent(execGen)
             val msg = liveText("I couldn't start Dudan Live. Restart Dudan and try again.",
                 "Ik kon Dudan Live niet starten. Start Dudan opnieuw en probeer het nog eens.")
             conversation.reply(msg)
@@ -1753,7 +1754,8 @@ class LiveSessionController(
                     if (e is CancellationException && e !is TimeoutCancellationException) throw e
                     val problem = ExecutionIssue.from(e, taskTitle)
                     if (e is HelperCaptureBlockedException || isHelperAbortError(e) && !isForegroundOrLeaseRevoked(e) ||
-                        !prefs.hasPlannerCredentials || handsFree && conversation.state.value.localOnly
+                        !prefs.hasPlannerCredentials || handsFree && conversation.state.value.localOnly ||
+                        precomputedDecision?.route != LiveRoute.ScreenAction
                     ) {
                         reportInputFailure(execGen, problem.message)
                         return
@@ -1796,7 +1798,6 @@ class LiveSessionController(
 
         val decision = when {
             precomputedDecision != null -> precomputedDecision
-            initialIssue != null -> DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe)
             step.bypassLocalAndDecision ->
                 DecisionOutput(forMe = true, route = LiveRoute.ScreenAction, risk = ActionRisk.Safe, provider = "monitor_correction")
             else -> decisionGate.evaluate(
@@ -2205,19 +2206,16 @@ class LiveSessionController(
             }
         }
         val clicked = liveText("Clicked $label", "Geklikt op $label")
-        var caption = clicked
-        if (conversation.active) {
-            checkExecutionCurrent(execGen)
-            memory.operator(clicked)
-            val result = observeControlResult(before, label, effectiveGoal, execGen)
-            checkExecutionCurrent(execGen)
-            caption = result?.first ?: liveText(
-                "I clicked $label but couldn't confirm the result.",
-                "Ik klikte op $label en kon de uitkomst niet controleren.",
-            )
-            memory.add("Dudan", caption)
-            conversation.reply(caption, result?.second ?: ConversationState.ReplyKind.Message)
-        }
+        checkExecutionCurrent(execGen)
+        if (conversation.active) memory.operator(clicked)
+        val result = observeControlResult(before, label, effectiveGoal, execGen)
+        checkExecutionCurrent(execGen)
+        val caption = result?.first ?: liveText(
+            "I clicked $label but couldn't confirm the result.",
+            "Ik klikte op $label en kon de uitkomst niet controleren.",
+        )
+        if (conversation.active) memory.add("Dudan", caption)
+        conversation.reply(caption, result?.second ?: ConversationState.ReplyKind.Message)
         _state.update { it.copy(phase = LivePhase.Idle, statusText = caption, sessionUsage = budget.snapshot()) }
         recordTelemetry(
             SixClockSample(
@@ -3180,7 +3178,8 @@ class LiveSessionController(
             uiElements = run.currentUiElements.map { it.toSummary() },
             visualSummary = if (conversation.active) conversation.visuals.describeWhatChanged(15) else "",
             stalled = run.stalled,
-            imageDetail = if (run.stalled || run.sendingMessage || run.decisionRisk == ActionRisk.Irreversible) "high" else "low",
+            imageDetail = if (run.stalled || uiaResult?.timedOut == true || run.sendingMessage ||
+                run.decisionRisk == ActionRisk.Irreversible) "high" else "low",
             sourceJpeg = if (run.task.notes.isNotBlank()) run.task.sourceFor(frame) else null,
             taskNotes = run.task.notes,
             retryEmpty = run.retryEmpty,
@@ -3258,10 +3257,7 @@ class LiveSessionController(
             if (cmd is LiveCommand.Press && LiveKeys.normalize(cmd.chord) == null) throw UnknownLiveKey()
             handleStreamedCommand(run, event, frame, prefs)
             if (run.actedOnFrame) {
-                val target = (cmd as? LiveCommand.ClickElement)?.let { click ->
-                    run.currentUiElements.firstOrNull { it.id == click.elementId }
-                }
-                run.executor.recordInput(event, frame, target, run.focusedWindow)
+                run.executor.recordInput(event, frame, run.currentUiElements, run.focusedWindow)
                 run.focusedWindow = null
                 run.discardRemainingInTurn = true
             }
@@ -3310,7 +3306,7 @@ class LiveSessionController(
             // Caret movement is invisible at this tolerance. Enter and Space can submit a form.
             val repeatedInput = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement ||
                 cmd is LiveCommand.TypeText || cmd is LiveCommand.ExcelEdit || (cmd is LiveCommand.Press &&
-                    !NAVIGATION_CHORD.matches(cmd.chord))) &&
+                    !NAVIGATION_CHORD.matches(cmd.chord) && !run.executor.literalAppeared)) &&
                 previous != null &&
                 previous.first == run.inputKey(cmd, frame) &&
                 previous.second !== frame &&
@@ -3388,6 +3384,7 @@ class LiveSessionController(
                     safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = cmd.monitorIndex)
                 } else {
                     run.history.add("monitor ${cmd.monitorIndex} invalid (available: ${knownMonitors.map { it.index }})")
+                    run.executor.recordFailure(ExecutionIssue.rejected("missing_target", event.rawLine))
                     run.sawAnyActionInTurn = true
                     run.discardRemainingInTurn = true
                 }
