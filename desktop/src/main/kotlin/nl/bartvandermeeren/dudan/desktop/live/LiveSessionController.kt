@@ -896,7 +896,8 @@ class LiveSessionController(
         val span = LiveTrace.current() ?: if (precomputedDecision == null) standaloneTrace(sttGeneration.get()) else null
         span?.event("execution.start", "execution" to execGen, "goal" to utterance,
             "intent" to precomputedDecision?.intent?.name, "replacesActive" to hadActiveWork)
-        val job = scope.launch(span?.context() ?: kotlin.coroutines.EmptyCoroutineContext) {
+        val execution = GoalExecution(execGen, ::isExecutionCurrent)
+        val job = scope.launch(execution + (span?.context() ?: kotlin.coroutines.EmptyCoroutineContext)) {
             // Preempt any in-flight helper motion from a superseded generation before starting this turn.
             if (hadActiveWork && helper.isRunning) {
                 runCatching { helper.cancel(gen = cancelPrevGen) }
@@ -1686,6 +1687,25 @@ class LiveSessionController(
 
         if (!helper.isRunning && !helper.start()) {
             _state.update { it.copy(phase = LivePhase.Error, statusText = "Couldn't start Dudan Live. Restart dudan and try again.") }
+            return
+        }
+
+        precomputedDecision?.returnGoalId?.let { id ->
+            val anchor = conversation.goals.current?.takeIf { it.id == id }?.observed ?: return
+            val result = helper.restoreGoal(anchor) { hwnd ->
+                val gen = actionGeneration.incrementAndGet()
+                try {
+                    helper.setActing(true, gen)
+                    runWithTurnLease(gen, maxSteps = 1, allowHwndChange = true) {
+                        checkExecutionCurrent(execGen)
+                        helper.focusWindowByHwnd(hwnd, gen)
+                    }
+                } finally {
+                    if (isExecutionCurrent(execGen)) helper.setActing(false, gen)
+                }
+            }
+            checkExecutionCurrent(execGen)
+            conversation.reportReturn(anchor, result)
             return
         }
 
@@ -3126,6 +3146,7 @@ class LiveSessionController(
         run.currentWindowRect = uiaResult?.windowRect
 
         checkExecutionCurrent(run.execGen)
+        if (conversation.active) conversation.goals.observe(frame, run.currentUiElements)
         if (conversation.active && run.task.source == null && frame.jpegB64.isNotBlank()) {
             run.task.source = frame
         }
@@ -3193,7 +3214,10 @@ class LiveSessionController(
                     if (run.discardRemainingInTurn) {
                         LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
                     } else {
+                        if (isNativeInput(event.command)) conversation.goals.propose(event.rawLine)
                         handleStreamedCommand(run, event, frame, prefs)
+                        checkExecutionCurrent(run.execGen)
+                        conversation.goals.propose(null)
                     }
                 }
             }

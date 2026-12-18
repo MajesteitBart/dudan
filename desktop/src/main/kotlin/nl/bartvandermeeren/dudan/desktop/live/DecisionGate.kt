@@ -117,6 +117,8 @@ data class DecisionOutput(
     val confidence: Double? = null,
     // Set by the conversation after an early launch, never inferred by the classifier.
     val pendingLaunch: String? = null,
+    /** A local session reference selected from an offered list, never a model-supplied target. */
+    val returnGoalId: Long? = null,
 )
 
 interface DecisionBackend {

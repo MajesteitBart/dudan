@@ -157,6 +157,7 @@ internal class LiveConversation(
     private var sequence = 0L
     private var accepted = 0L
     private var currentRisk = ActionRisk.Safe
+    internal val goals = GoalStack()
     private val unfinished = mutableMapOf<String, Utterance>()
     private val completed = mutableSetOf<String>()
     @Volatile private var cachedOpenWindows: List<String> = emptyList()
@@ -507,6 +508,7 @@ internal class LiveConversation(
             pendingClarkLead = null
         }
         approvals.invalidate()
+        goals.suspendCurrent()
         memory.pause()
         mutable.update {
             it.copy(
@@ -858,6 +860,7 @@ internal class LiveConversation(
         release()
         trace("turn.interrupt")
         if (BilingualClauseAnalyzer.isHardStop(text)) {
+            goals.suspendCurrent()
             memory.steer("cancel", "")
             currentRisk = ActionRisk.Safe
         }
@@ -1337,6 +1340,7 @@ internal class LiveConversation(
             }
             ConversationIntent.Cancel -> {
                 research?.dismiss()
+                goals.suspendCurrent()
                 accepted = turn.number
                 currentRisk = ActionRisk.Safe
                 approvals.invalidate()
@@ -1469,11 +1473,13 @@ internal class LiveConversation(
 
     private fun desktop(turn: Utterance, text: String, decision: DecisionOutput) {
         if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
+        val returning = decision.returnGoalId?.let { goals.find(it) ?: return notice(ConversationState.Notice.Routing) }
         research?.leaveForDesktop()
         val currentlyActing = acting()
         val standaloneLocal = LiveSessionController.matchesBackToLocation(text) ||
             grammar.matchAction(text) != null
         val correction = when {
+            returning != null -> false
             decision.intent == ConversationIntent.Replace -> false
             decision.intent == ConversationIntent.SendMessage -> currentlyActing || state.value.pendingQuestion.isNotBlank()
             // After a stop there is nothing left to correct. Start fresh so the stopped work stays context only.
@@ -1482,8 +1488,11 @@ internal class LiveConversation(
             currentlyActing && decision.intent == ConversationIntent.Start && !standaloneLocal -> true
             else -> false
         }
+        GoalAnchor.from(visuals.latestObservation())?.let(goals::observe)
         visuals.invalidateActions("steering")
         val goal = memory.steer(if (correction) "correct" else "start", text) ?: return
+        goals.begin(text, correction, returning)
+        if (currentlyActing || turn.approval != null || returning != null) controls?.clear()
         // An ordinary correction can withdraw the request. Only the semantic send decision
         // can keep the countdown on a clarification, never the previous risk level alone.
         memory.task.sendingMessage = decision.intent == ConversationIntent.SendMessage
@@ -1581,6 +1590,7 @@ internal class LiveConversation(
         currentRisk = ActionRisk.Safe
         // Wipe screen memory and recall while keeping conversation memory (turns, decisions, Clark threads).
         memory.clearScreenMemory(recall)
+        goals.clear()
         onOverlaySync(state.value)
     }
 
@@ -1648,6 +1658,7 @@ internal class LiveConversation(
         prefs = null
         recall.clear()
         memory.clear()
+        goals.clear()
         cachedOpenWindows = emptyList()
         preparedBrowser = 0L
         lastObservedWindowKey = ""

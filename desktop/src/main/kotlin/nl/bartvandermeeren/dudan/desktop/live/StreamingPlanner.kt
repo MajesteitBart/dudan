@@ -162,9 +162,12 @@ class StreamingPlanner(
     }
 
     fun streamPlan(request: PlannerRequest, prefs: LivePrefs): Flow<PlannerEvent> = flow {
+        val execution = currentCoroutineContext()[GoalExecution]
+        execution?.checkCurrent()
         var emitted = false
         try {
             streamOnce(request, prefs).collect {
+                execution?.checkCurrent()
                 if (it is PlannerEvent.Command) emitted = true
                 emit(it)
             }
@@ -176,7 +179,8 @@ class StreamingPlanner(
                 history = request.history.takeLast(2), windows = emptyList(), sessionSummary = "",
                 visualSummary = "", uiElements = request.uiElements.take(12), sourceJpeg = null,
             )
-            streamOnce(compact, prefs).collect { emit(it) }
+            execution?.checkCurrent()
+            streamOnce(compact, prefs).collect { execution?.checkCurrent(); emit(it) }
         }
     }.flowOn(Dispatchers.IO)
 

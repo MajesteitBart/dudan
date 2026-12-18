@@ -762,6 +762,7 @@ class NativeHelperClient(
             withContext(Dispatchers.IO) {
                 synchronized(writeLock) {
                     context.ensureActive()
+                    if (isGuardedInput) context[GoalExecution]?.checkCurrent()
                     check(owner === session) { "Helper session changed" }
                     val w = writer ?: error("Helper writer closed")
                     w.write(full.toString())
