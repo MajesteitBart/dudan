@@ -7,6 +7,10 @@ import java.util.Base64
 import javax.imageio.ImageIO
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.TurnOrigin
 import nl.bartvandermeeren.dudan.data.AppSettings
@@ -235,6 +239,55 @@ class LiveClarkRoutingTest {
             answer = { _, _ -> "" }, handoff = binding,
         )
 
+    private fun screenChoices() = Json.parseToJsonElement(prompts.last()).jsonObject
+        .getValue("questions").jsonArray.single().jsonObject.getValue("choices").jsonArray
+        .map { it.jsonObject }.filter { it.getValue("value").jsonPrimitive.content.startsWith("Screen") }
+        .map { it.getValue("description").jsonPrimitive.content }
+
+    @Test fun screenChoicesNameOnlyTheFocusedWindow() = runBlocking {
+        decisions += "ScreenAssign"
+        val decision = gate.evaluate(DecisionInput(
+            "Clark, check this error", activeWindow = "Compile failure", activeProcess = "Console",
+            conversation = context.copy(assignments = listOf("job" to "Investigate build issue")),
+        ), prefs)
+        assertTrue(decision.attachScreenForAgent)
+        val choices = screenChoices()
+        assertEquals(2, choices.size)
+        assertTrue(choices.all { "focused window \"Compile failure\" (Console) only" in it })
+        assertTrue("another window or monitor" in prompts.last())
+    }
+
+    @Test fun terminalOnOtherMonitorDoesNotShareFocusedDraft() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val draft = HelperWindow(51, "Unsent draft", "Mail", -400, 0, 400, 160, focused = true)
+        val terminal = HelperWindow(52, "Terminal error", "Console", 0, 0, 400, 160, monitorIndex = 1)
+        val helper = FakeLiveHelper(
+            frame = sharedWindow().copy(activeWindow = draft.title, activeProcess = draft.process, windows = listOf(draft, terminal)),
+            monitors = listOf(HelperMonitor(0, true, -400, 0, 400, 160), HelperMonitor(1, false, 0, 0, 400, 160)),
+        ).apply { start() }
+        val requests = mutableListOf<LiveAssignmentRequest>()
+        val binding = object : LiveHandoff {
+            override fun assignments() = emptyList<LiveAssignment>()
+            override fun submit(request: LiveAssignmentRequest, onReceipt: (LiveReceipt) -> Unit): LiveReceipt {
+                requests += request
+                return LiveReceipt(LiveStatus.Queued, "unexpected")
+            }
+        }
+        val conversation = session(scope, helper, binding) { fail("Unexpected desktop instruction") }
+        try {
+            conversation.start(prefs, shareImmediately = true)
+            withTimeout(3_000) { conversation.visuals.state.first { it.framesObserved > 0 } }
+            decisions += "MissingScreen"
+            conversation.speech("Clark, look at the error in the terminal", final = true, id = "other-monitor")
+            withTimeout(3_000) { conversation.state.first { it.reply == missingClarkScreen() } }
+            assertTrue("focused window \"Unsent draft\" (Mail) only" in screenChoices().single())
+            assertTrue(requests.isEmpty())
+        } finally {
+            conversation.stop()
+            scope.cancel()
+        }
+    }
+
     @Test fun shareOnlyTheWindowAtReferenceTimeAndAskWhenMissing() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val helper = FakeLiveHelper(frame = sharedWindow()).apply { start() }
@@ -266,6 +319,8 @@ class LiveClarkRoutingTest {
             decisions += "ScreenBoth"
             conversation.speech("$brief Meanwhile, open the second pull request.", final = true, id = "mixed")
             withTimeout(3_000) { while (sent.isEmpty()) delay(5) }
+            assertTrue("Deployment 42 failed" in screenChoices().single())
+            assertFalse("Private draft" in screenChoices().single())
             val request = sent.single()
             assertEquals(brief.dropLast(1), request.brief)
             assertEquals(listOf("open the second pull request."), local)
@@ -278,7 +333,7 @@ class LiveClarkRoutingTest {
             assertTrue(Color(image.getRGB(95, 10)).blue > 200)
             conversation.stopSharing()
             assertFalse(screen.shared())
-            decisions += "ScreenAssign"
+            decisions += "MissingScreen"
             conversation.speech(brief, final = true, id = "missing")
             withTimeout(3_000) { conversation.state.first { it.reply == missingClarkScreen() } }
             assertEquals(1, sent.size)

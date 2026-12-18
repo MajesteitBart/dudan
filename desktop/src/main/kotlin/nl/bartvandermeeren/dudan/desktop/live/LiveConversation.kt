@@ -837,7 +837,7 @@ internal class LiveConversation(
             if (state.value.sharing && !acting() && !addressed.containsMatchIn(remaining)) {
                 controls?.prepare(this, remaining)
             }
-            val decision = decide(remaining)
+            val decision = decide(remaining, turn)
             ensureActive()
             if (turn.number < accepted) return@launchRoute skipped("superseded")
             apply(turn, remaining, decision)
@@ -1035,8 +1035,8 @@ internal class LiveConversation(
         }
     }
 
-    private suspend fun decide(text: String): DecisionOutput {
-        val obs = visuals.latestObservation()
+    private suspend fun decide(text: String, turn: Utterance): DecisionOutput {
+        val obs = if (addressed.containsMatchIn(text)) turn.clark.focusedWindow(visuals) else visuals.latestObservation()
         val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.activeContextRules().map { it.action }
         val ctx = ConversationContext(

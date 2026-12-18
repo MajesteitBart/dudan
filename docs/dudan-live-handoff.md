@@ -12,9 +12,9 @@ Say “Hey Clark, can you investigate that deployment failure? Meanwhile, open t
 
 ## What Clark sees
 
-Dudan sends Clark just the assignment. If you refer to something visible while sharing your screen, Dudan can attach a screenshot of the focused window and its title and app. It uses the view from when you spoke, before switching windows. A window that fills the display can include the whole display. Check what’s visible inside the window before sharing it.
+Dudan sends Clark just the assignment. If you refer to something visible while sharing your screen, Dudan can attach a screenshot of the focused window and its title and app. It uses the view from when you spoke, before switching windows. A window that fills the display can include the whole display. Anything drawn on top of that window, such as a notification, can appear in the picture too. If the item is in another window or on another monitor, bring it into focus and repeat the request.
 
-Dudan sends the picture through your configured file upload service. If that moment was private, missing or couldn’t be shared, Dudan asks you to describe it. It leaves out the desktop instruction, other Live turns and drafts in other windows. Clark has no control over your PC.
+Dudan sends the picture through your configured file upload service. If that moment was private, missing or couldn’t be shared, Dudan asks you to repeat the request and describe what you saw. It leaves out the desktop instruction, other Live turns and drafts in other windows. Clark has no control over your PC.
 
 ## Receipts and results
 

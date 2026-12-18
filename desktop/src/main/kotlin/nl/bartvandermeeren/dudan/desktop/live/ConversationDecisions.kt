@@ -128,7 +128,9 @@ internal fun isConsequentialUtterance(text: String): Boolean {
 
 // A Clark request must never become a local instruction in its entirety, even when
 // transcription drops the comma after the name. Keep an explicit opt-out for asides.
-internal fun conversationChoices(text: String, ctx: ConversationContext, acting: Boolean = false): Map<String, String> = buildMap {
+internal fun conversationChoices(
+    text: String, ctx: ConversationContext, acting: Boolean = false, focusedTitle: String = "", focusedProcess: String = "",
+): Map<String, String> = buildMap {
     val toClark = addressed.containsMatchIn(text)
     val split = toClark && splitAssignment(text) != null
     val ruleCue = !toClark && !ctx.partial && LiveRuleEngine.looksLikeRuleStatement(text)
@@ -160,7 +162,7 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
     }
 
     if (toClark && !ctx.partial) {
-        if (ctx.extendedIntents) clarkChoices(ctx, split)
+        if (ctx.extendedIntents) clarkChoices(ctx, split, focusedTitle, focusedProcess)
         else if (!split) ctx.assignments.forEachIndexed { index, (_, title) ->
             put("FollowUp$index", "Refine this assignment: " + title.take(110))
         }
@@ -179,7 +181,7 @@ internal class ConversationDecisions(http: OkHttpClient) {
     private suspend fun evaluateRemote(input: DecisionInput, prefs: LivePrefs): DecisionOutput = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
         val ctx = requireNotNull(input.conversation)
-        val choices = conversationChoices(input.utterance, ctx, input.acting)
+        val choices = conversationChoices(input.utterance, ctx, input.acting, input.activeWindow, input.activeProcess)
         val toClark = addressed.containsMatchIn(input.utterance)
         val split = if (toClark) splitAssignment(input.utterance) else null
         val visualChanges = (input.recentVisualChanges + ctx.recentVisualChanges).distinct().takeLast(5)

@@ -70,10 +70,16 @@ internal class ClarkReference {
         }
     }
 
+    /** Name only the window pinned for this clause, even if the desktop has since switched. */
+    fun focusedWindow(visuals: LiveVisualObserver) = measured?.takeIf {
+        !crossedWindow && foreground != 0L && visuals.isObserving && visuals.state.value.sessionGen == session
+    }
+
     fun evidence(visuals: LiveVisualObserver): ClarkScreen? {
-        if (crossedWindow || session < 0L) return null
+        val named = focusedWindow(visuals) ?: return null
         val moment = visuals.recallAt(at) as? VisualRecallResult.Found ?: return null
         val obs = moment.observation ?: return null
+        if (obs.activeWindow != named.activeWindow || obs.activeProcess != named.activeProcess) return null
         if (obs.sessionGen != session || obs.foregroundHwnd == 0L || obs.foregroundHwnd != foreground) return null
         val window = if (obs.windows != null) obs.windows.singleOrNull { it.focused } else {
             val geometry = measured ?: return null
