@@ -1,6 +1,10 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {runInNewContext} from 'node:vm';
 import {score} from './score.mjs';
 
@@ -80,4 +84,24 @@ test('incomplete and inconsistent records cannot claim a 60-second result', () =
   assert.equal(report.meanReactionMs, null);
   page.run.expired = 0;
   assert.throws(() => score([page.run]), /inconsistent/);
+});
+
+test('the CLI prints the result when invoked through the checkout path', () => {
+  const page = exercise();
+  page.click(0);
+  page.tick(16);
+  page.click(84);
+  page.tick(60000);
+  const dir = mkdtempSync(join(tmpdir(), 'moving-target-'));
+  try {
+    const file = join(dir, 'run.json');
+    writeFileSync(file, JSON.stringify([page.run]));
+    const checkout = 'tools/live-bench/moving-target/score.mjs';
+    const script = existsSync(checkout) ? checkout : fileURLToPath(new URL('score.mjs', import.meta.url));
+    const json = execFileSync(process.execPath, [script, file],
+      {encoding:'utf8', windowsHide:true});
+    assert.equal(JSON.parse(json).meanReactionMs, 84);
+  } finally {
+    rmSync(dir, {recursive:true, force:true});
+  }
 });

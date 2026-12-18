@@ -1,4 +1,4 @@
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync, realpathSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import {scoreOutcome} from '../outcomes.mjs';
 
@@ -29,7 +29,9 @@ export function score(rows) {
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node resolves the module through junctions, while argv can retain the original path.
+if (import.meta.main ?? (process.argv[1] && existsSync(process.argv[1]) &&
+    import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href)) {
   try {
     const report = score(JSON.parse(readFileSync(process.argv[2], 'utf8')));
     console.log(JSON.stringify(report, null, 2));
