@@ -164,6 +164,8 @@ internal class LiveConversation(
     private var preparedBrowser = 0L
     private var pendingRuleLead: Pair<String, Long>? = null
     private var pendingClarkLead: Pair<String, Long>? = null
+    // Monotonic time of the last physical takeover, on the clock speech timing uses.
+    private var takeoverAtMonoMs = 0L
 
     init {
         memory.bindScreenRecall(recall)
@@ -487,6 +489,11 @@ internal class LiveConversation(
      */
     fun invalidatePending(keepSpeech: Boolean = false) {
         research?.dismiss()
+        // Mark kept speech before cancelling, so an early step cut off mid-dispatch stays uncertain.
+        if (keepSpeech) {
+            takeoverAtMonoMs = System.nanoTime() / 1_000_000
+            unfinished.values.forEach { it.takenOver = true }
+        }
         if (!keepSpeech) resetCues()
         controls?.clear()
         if (!keepSpeech) client?.discardPending()
@@ -494,9 +501,7 @@ internal class LiveConversation(
         generation++
         if (::routing.isInitialized) routing.cancelChildren()
         unfinished.values.forEach { it.focusing?.cancel() }
-        if (keepSpeech) {
-            unfinished.values.forEach { it.takenOver = true }
-        } else {
+        if (!keepSpeech) {
             unfinished.clear()
             pendingRuleLead = null
             pendingClarkLead = null
@@ -560,7 +565,10 @@ internal class LiveConversation(
             val number = if (order > 0) order else sequence + 1
             sequence = maxOf(sequence, number)
             trace("turn.$number.begin")
-            Utterance(number, approvals.pending.value, nowMs(), debugTrace?.span(number))
+            Utterance(number, approvals.pending.value, nowMs(), debugTrace?.span(number)).apply {
+                // Speech that began before a takeover can surface its first words after it.
+                takenOver = timing.speechStartMs in 1..takeoverAtMonoMs
+            }
         }
         turn.span?.let { span ->
             // A code can arrive in fragments. Keep the whole reply private even if
@@ -726,7 +734,13 @@ internal class LiveConversation(
         launchRoute(thinking = true) {
             turn.focusing?.join()
             if (turn.number < accepted) return@launchRoute skipped("superseded")
-            if (turn.focusUncertain) return@launchRoute skipped("focus_uncertain")
+            if (turn.focusUncertain) {
+                if (turn.takenOver) {
+                    reply(liveText("You took over during that step. Say it again to continue.",
+                        "Je nam het over tijdens die stap. Zeg het nog eens om verder te gaan."))
+                }
+                return@launchRoute skipped("focus_uncertain")
+            }
             val remaining = stripExecutedPrefix(effectiveFinalText, turn)
             if (remaining.isBlank()) return@launchRoute skipped("already_executed")
             if (remaining == effectiveFinalText) turn.waitingForWindow = false
@@ -1217,7 +1231,8 @@ internal class LiveConversation(
                     turn.executedPrefix = earlyClause
                     memory.operator("Started early step: $earlyClause. Do not repeat.")
                 } catch (err: Throwable) {
-                    if (turn.executedPrefix == null) {
+                    // A takeover can cancel this after Windows received the input. Never retry it.
+                    if (turn.executedPrefix == null && !turn.takenOver) {
                         turn.focusUncertain = false
                     }
                     throw err

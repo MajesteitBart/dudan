@@ -1682,4 +1682,68 @@ class LiveConversationTest {
             scope.cancel()
         }
     }
+
+    @Test fun takeoverNeverRepeatsAnEarlyStepOrLetsEarlierSpeechActEarly() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val helper = FakeLiveHelper().apply { start() }
+        val desktopGoals = mutableListOf<String>()
+        var attempts = 0
+        val conversation = LiveConversation(
+            scope = scope,
+            helper = helper,
+            memory = LiveMemory(),
+            factory = { _, cb ->
+                object : RealtimeSpeech {
+                    override fun start() = cb(SpeechEvent.Ready)
+                    override fun close() {}
+                }
+            },
+            gate = object : DecisionBackend {
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput =
+                    DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
+            },
+            approvals = LiveApprovals(),
+            acting = { false },
+            release = {},
+            execute = { goal, _ -> desktopGoals.add(goal) },
+            focus = { _, _ -> },
+            answer = { _, _ -> "" },
+            // Windows already has the input when the takeover cancels the step.
+            executeLocal = { _, _ ->
+                attempts++
+                awaitCancellation()
+            },
+        )
+        try {
+            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
+            withTimeout(2000) { while (!conversation.state.value.sharing) yield() }
+            conversation.speech("Open GitHub and check PRs", false, "early", clause = "Open GitHub", revision = 1,
+                stable = "Open GitHub and", earlyActionableClause = "Open GitHub")
+            yield()
+            assertEquals(1, attempts)
+            conversation.invalidatePending(keepSpeech = true)
+            yield()
+            conversation.speech("Open GitHub and check PRs.", final = true, id = "early")
+            yield()
+            yield()
+            assertEquals("A step cut off by takeover is never retried", 1, attempts)
+            assertTrue(desktopGoals.isEmpty())
+            assertTrue(conversation.state.value.reply.isNotBlank())
+
+            // Speech that began before the takeover cannot act early when its first words arrive later.
+            val startedBefore = System.nanoTime() / 1_000_000 - 500
+            conversation.invalidatePending(keepSpeech = true)
+            conversation.speech("Open GitHub and check PRs", false, "late", clause = "Open GitHub", revision = 1,
+                stable = "Open GitHub and", earlyActionableClause = "Open GitHub",
+                timing = SpeechTiming(speechStartMs = startedBefore))
+            yield()
+            assertEquals(1, attempts)
+            conversation.speech("Open GitHub and check PRs.", final = true, id = "late")
+            yield()
+            assertEquals(listOf("Open GitHub and check PRs."), desktopGoals)
+        } finally {
+            conversation.stop()
+            scope.cancel()
+        }
+    }
 }
