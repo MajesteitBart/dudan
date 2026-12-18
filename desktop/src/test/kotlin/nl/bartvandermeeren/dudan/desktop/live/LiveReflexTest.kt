@@ -31,6 +31,8 @@ class LiveReflexTest {
         assertEquals(100, target.rule.getValue("proof").jsonArray.size)
         assertEquals(-184, target.rule.getValue("crop").jsonObject.getValue("x").jsonPrimitive.int)
         assertEquals(750, target.rule.getValue("limit").jsonPrimitive.int)
+        assertNull(command.ground(frame, emptyList(), threshold = 89))
+        assertEquals(98, command.ground(frame, emptyList(), threshold = 98)!!.rule.getValue("threshold").jsonPrimitive.int)
         val edge = command.copy(crop = HelperRect(0, 0, 20, 20)).ground(frame.copy(originX = 0), emptyList())!!
         assertEquals(0, edge.rule.getValue("crop").jsonObject.getValue("x").jsonPrimitive.int)
         assertNull(command.ground(frame.copy(jpegB64 = ""), emptyList()))
@@ -57,7 +59,9 @@ class LiveReflexTest {
         while (!condition()) delay(10)
     }
 
-    private fun journey(allow: Boolean, redirect: Boolean) = runBlocking {
+    private enum class Exit { Complete, Decline, Redirect, Takeover }
+
+    private fun journey(exit: Exit) = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val script = Script()
         val http = OkHttpClient.Builder().addInterceptor(script).build()
@@ -70,7 +74,7 @@ class LiveReflexTest {
             override suspend fun reflex(rule: JsonObject, gen: Long): Int {
                 assertTrue(started.complete(Unit))
                 try {
-                    if (redirect) awaitCancellation()
+                    if (exit != Exit.Complete) awaitCancellation()
                     return 17
                 } finally {
                     finished.complete(Unit)
@@ -88,18 +92,19 @@ class LiveReflexTest {
             live.startConversation(allowApiPlanning = true)
             until { live.conversation.state.value.sharing }
             script.responses.add("$line\ntype \"ignored\"\npress enter")
-            speech.finish("Keep clicking the item that lights up")
+            speech.finish(if (exit == Exit.Takeover) "Click the red target whenever it appears" else "Keep clicking the item that lights up")
             until { live.approval.value != null }
             val request = live.approval.value!!
             assertFalse(request.sendMessage)
             assertTrue(request.detail.contains("750"))
             assertFalse(started.isCompleted)
-            live.respond(request.id, allow)
-            if (allow) {
+            live.respond(request.id, exit != Exit.Decline)
+            if (exit != Exit.Decline) {
                 until { started.isCompleted }
                 assertTrue(base.overlays.any { "bright disc" in it && "60" in it })
-                if (redirect) {
-                    speech.finish("Nee. Wacht.")
+                if (exit != Exit.Complete) {
+                    if (exit == Exit.Takeover) base._events.emit(HelperEvent.UserTakeover("mouse", 123))
+                    else speech.finish("Nee. Wacht.")
                     until { finished.isCompleted && !base.isHelperActing }
                 } else {
                     until { "17" in live.conversation.state.value.reply.orEmpty() }
@@ -116,7 +121,8 @@ class LiveReflexTest {
         }
     }
 
-    @Test fun onePlanAndOneApprovalCoverTheWholeRule() = journey(allow = true, redirect = false)
-    @Test fun decliningNeverArmsInput() = journey(allow = false, redirect = false)
-    @Test fun spokenStopCancelsRunningRule() = journey(allow = true, redirect = true)
+    @Test fun onePlanAndOneApprovalCoverTheWholeRule() = journey(Exit.Complete)
+    @Test fun decliningNeverArmsInput() = journey(Exit.Decline)
+    @Test fun spokenStopCancelsRunningRule() = journey(Exit.Redirect)
+    @Test fun takeoverEventCancelsRunningRule() = journey(Exit.Takeover)
 }

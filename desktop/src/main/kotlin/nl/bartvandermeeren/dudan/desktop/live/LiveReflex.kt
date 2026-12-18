@@ -10,6 +10,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import nl.bartvandermeeren.dudan.desktop.liveText
 
+internal const val REFLEX_SELECTION = "Select only a single immediate click. Choose replan for repeated or future clicks."
 internal const val REFLEX_GUIDANCE = """
 For an explicit standing request to repeatedly click one harmless visual item whenever it appears, emit just one command. This requires review. Never use for a single click, typing, sending, links, command buttons, purchases, approvals or destructive actions.
 reflex_el <id> <seconds> <maxClicks> "<label>" for one visible named listitem, treeitem, tab, checkbox or radio control.
@@ -44,7 +45,11 @@ internal data class ReflexCommand(
     }
 
     /** Bind the exact reviewed screenshot, never just the planner's description. */
-    fun ground(frame: HelperFrame, controls: List<HelperUiElement>, threshold: Int = 95): ReflexTarget? {
+    fun ground(
+        frame: HelperFrame,
+        controls: List<HelperUiElement>,
+        threshold: Int = System.getProperty("dudan.reflex.threshold")?.toIntOrNull() ?: 95,
+    ): ReflexTarget? {
         if (frame.foregroundHwnd == 0L || frame.activeWindow.isBlank() || threshold !in 90..100 ||
             frame.imageWidth <= 0 || frame.imageHeight <= 0 || frame.screenWidth <= 0 || frame.screenHeight <= 0
         ) return null

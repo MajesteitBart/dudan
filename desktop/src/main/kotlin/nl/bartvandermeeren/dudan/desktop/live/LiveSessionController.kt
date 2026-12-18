@@ -2091,6 +2091,7 @@ class LiveSessionController(
         val candidates = uiList.elements.forSelection(targetPhrase)
         val sel = lunaTargetSelector.select(
             goal = effectiveGoal,
+            subStep = if ("reflex" in helper.capabilities) REFLEX_SELECTION else "",
             controls = candidates,
             prefs = prefs,
             activeWindow = uiList.activeWindow,
