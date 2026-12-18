@@ -389,12 +389,28 @@ class LiveClarkRoutingTest {
                     )
                     while (desktop.isEmpty()) delay(5)
                     assertEquals(listOf("open the second pull request."), desktop)
-                    val id = binding.notifications.first { it.any { n -> n.kind == LiveClarkNotificationKind.Accepted } }
-                        .first { it.kind == LiveClarkNotificationKind.Accepted }.sessionId
+                    val accepted = binding.notifications.first { it.any { n -> n.kind == LiveClarkNotificationKind.Accepted } }
+                        .first { it.kind == LiveClarkNotificationKind.Accepted }
+                    val id = accepted.sessionId
                     val other = CompletableDeferred<LiveReceipt>()
                     binding.submit(LiveAssignmentRequest("other", "Make a patch and get it reviewed")) { other.complete(it) }
                     val fix = requireNotNull(other.await().assignmentId)
                     assertNotEquals(id, fix)
+
+                    helper._events.emit(HelperEvent.FrameChanged(sharedWindow().copy(
+                        frameId = 52, activeWindow = "Private draft", foregroundHwnd = 52, hash = "draft",
+                    )))
+                    conversation.visuals.state.first { it.latestObservation?.frameId == 52L }
+                    decisions += "FollowUp0"
+                    conversation.speech("Clark, check whether yesterday's migration had anything to do with it.", true, "migration")
+                    binding.notifications.first { notes ->
+                        notes.any { it.sessionId == id && it.kind == LiveClarkNotificationKind.Accepted && it.id != accepted.id }
+                    }
+                    assertEquals(2, binding.assignments().size)
+                    decisions += "WhichAssignment"
+                    conversation.speech("Clark, how is that going?", true, "ambiguous")
+                    conversation.state.first { it.reply == LiveReceipt(LiveStatus.Ambiguous).caption() }
+                    assertEquals(2, binding.assignments().size)
                     decisions += "PauseAssignment1"
                     conversation.speech("Clark, leave the fix for now, but keep looking into the deployment.", true, "pause")
                     binding.notifications.first { it.any { n -> n.sessionId == fix && n.kind == LiveClarkNotificationKind.Paused } }
