@@ -138,6 +138,12 @@ class EgressGateTest {
         ))
         assertTrue(context.contains("Task"))
         assertFalse(context.contains("Unrelated project"))
+        val memory = LiveMemory()
+        memory.recordLocation(other.title)
+        memory.recordLocation(active.title)
+        assertEquals(other.title, memory.previousLocation()?.windowTitle)
+        assertFalse(memory.context(includeLocations = false).contains(other.title))
+        assertFalse(memory.plannerContext("inspect").contains(other.title))
     }
 
     @Test fun liveTransportsCannotDispatchAroundTheGate() {

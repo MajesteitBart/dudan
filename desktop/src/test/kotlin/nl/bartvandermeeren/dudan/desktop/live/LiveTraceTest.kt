@@ -137,6 +137,7 @@ class LiveTraceTest {
             for (event in listOf("speech.partial", "route.decision", "execution.start", "planner.screen", "command.proposed",
                 "model.response", "usage.planner", "planner.end")) assertTrue("$event missing: $sameTurn", event in sameTurn)
             assertEquals(2, sameTurn.count { it == "model.request" })
+            assertTrue(events.any { it.text("event") == "privacy.image" && it["maskedRegions"]!!.jsonPrimitive.int == 0 })
             assertTrue(events.any { it.text("event") == "input.activity" })
             val takeover = events.single { it.text("event") == "input.takeover" }
             assertEquals(38, takeover["detail"]!!.jsonObject["dx"]!!.jsonPrimitive.int)

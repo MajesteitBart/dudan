@@ -65,6 +65,20 @@ internal fun HelperWindow.plannerLabel(frame: HelperFrame): String {
     return if (active) "${title.take(70)} [$process]" else "[background window]"
 }
 
+/** Navigation history stays local even when a recent change is useful to the current task. */
+internal fun LiveVisualObserver.taskChanges(obs: VisualObservation?, limit: Int): List<VisualChangeEvent> {
+    if (obs == null || obs.activeWindow.isBlank()) return emptyList()
+    return recentChanges(sinceMs = obs.observedAtMs - 15_000, limit = limit).filter {
+        it.activeWindow == obs.activeWindow && it.activeProcess == obs.activeProcess
+    }
+}
+
+internal fun LiveVisualObserver.taskSummary(frame: HelperFrame? = null): String {
+    val obs = latestObservation() ?: return ""
+    if (frame != null && (obs.activeWindow != frame.activeWindow || obs.activeProcess != frame.activeProcess)) return ""
+    return taskChanges(obs, 5).joinToString("; ") { it.detail }
+}
+
 /** A route may ask for consent. Only the user's answer may widen the next capture. */
 internal suspend fun LiveHelper.approvedMonitorImage(
     approvals: LiveApprovals, stillSharing: () -> Boolean,

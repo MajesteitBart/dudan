@@ -566,6 +566,8 @@ internal fun typingFailure(error: Exception): Exception = when {
 class NativeHelperClient(
     private val exeResolver: () -> File? = ::resolveHelperExe,
 ) : LiveHelper {
+    internal var frameTrace: LiveTrace? = null
+
     private class ActiveInputToken(
         val owner: Any,
         val gen: Long,
@@ -1051,7 +1053,7 @@ class NativeHelperClient(
             }
         })
         val frame = json.decodeNativeFrame(data, expectedWholeScreen = wholeScreen)
-        FramePrivacy.trace(frame, LiveTrace.current())
+        FramePrivacy.trace(frame, LiveTrace.current() ?: frameTrace?.span())
         synchronized(writeLock) {
             check(owner === session) { "Helper session changed" }
             if (gen != null) {
@@ -1084,7 +1086,9 @@ class NativeHelperClient(
             put("cmd", "ring_get")
             put("frame_id", frameId)
         })
-        return json.decodeNativeFrame(data, history = true)
+        return json.decodeNativeFrame(data, history = true).also {
+            FramePrivacy.trace(it, LiveTrace.current() ?: frameTrace?.span())
+        }
     }
 
     override suspend fun ringClear(): Boolean {

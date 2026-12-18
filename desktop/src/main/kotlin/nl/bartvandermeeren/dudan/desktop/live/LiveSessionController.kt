@@ -66,6 +66,10 @@ class LiveSessionController(
     internal val debugTrace = diagnosticsDir?.let { LiveTrace(scope, it) }
     internal val debugEnabled = MutableStateFlow(false)
 
+    init {
+        (helper as? NativeHelperClient)?.frameTrace = debugTrace
+    }
+
     internal fun setDebugEnabled(enabled: Boolean) {
         if (debugEnabled.value == enabled) return
         debugEnabled.value = enabled
@@ -599,9 +603,9 @@ class LiveSessionController(
             windows = emptyList(),
             history = if (currentViewOnly) emptyList() else memory.recent(),
             iteration = 0,
-            sessionSummary = if (currentViewOnly) "" else memory.context(),
+            sessionSummary = if (currentViewOnly) "" else memory.context(includeLocations = false),
             readOnly = true,
-            visualSummary = if (!currentViewOnly && conversation.state.value.sharing) conversation.visuals.describeWhatChanged(15) else "",
+            visualSummary = if (!currentViewOnly && conversation.state.value.sharing) conversation.visuals.taskSummary() else "",
             activeRules = conversation.ruleEngine.activeContextRules().map { it.action },
         )
         var answer = ""
@@ -3145,7 +3149,7 @@ class LiveSessionController(
             checkedMonitors = run.checkedMonitors.toSet(),
             correctionNote = run.correctionNote,
             uiElements = run.currentUiElements.map { it.toSummary() },
-            visualSummary = if (conversation.active) conversation.visuals.describeWhatChanged(15) else "",
+            visualSummary = if (conversation.active) conversation.visuals.taskSummary(frame) else "",
             sourceJpeg = run.task.sourceFor(frame),
             taskNotes = run.task.notes,
             retryEmpty = run.retryEmpty,

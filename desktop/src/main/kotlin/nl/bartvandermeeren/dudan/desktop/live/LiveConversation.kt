@@ -316,7 +316,7 @@ internal class LiveConversation(
         val windows = if (!state.value.sharing) emptyList() else runCatching { helper.listWindows() }
             .onFailure { if (it is CancellationException) throw it }
             .getOrDefault(emptyList())
-        val titles = windows.filter { it.focused }.map { it.process.removeSuffix(".exe") }.filter { it.isNotBlank() }
+        val titles = windows.filter { it.focused && state.value.sharing }.map { it.process.removeSuffix(".exe") }.filter { it.isNotBlank() }
         cachedOpenWindows = titles
         val ruleTriggers = ruleEngine.voiceTriggerRules().map { it.trigger }
         client?.updateSessionKeywords(titles, ruleTriggers)
@@ -1033,10 +1033,10 @@ internal class LiveConversation(
 
     private suspend fun decide(text: String): DecisionOutput {
         val obs = visuals.latestObservation()
-        val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
+        val recentVisuals = visuals.taskChanges(obs, 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.activeContextRules().map { it.action }
         val ctx = ConversationContext(
-            memory = memory.context(),
+            memory = memory.context(includeLocations = false),
             partial = false,
             pending = approvals.pending.value != null,
             assignments = if (!addressed.containsMatchIn(text)) emptyList()
@@ -1410,7 +1410,7 @@ internal class LiveConversation(
         val win = obs.activeWindow.trim().take(120)
         val proc = obs.activeProcess.trim().take(48)
         if (win.isEmpty() && proc.isEmpty()) return null
-        val recent = visuals.recentChanges(limit = 2)
+        val recent = visuals.taskChanges(obs, 2)
             .filter { it.kind != VisualChangeKind.Initial }
             .joinToString("; ") { it.detail.take(90) }
         return buildString {

@@ -203,7 +203,7 @@ internal class LiveMemory {
     }
 
     /** Compact working summary of decisions, open tasks, references, active Clark threads, and recent places. */
-    @Synchronized fun workingSummary(): String = buildString {
+    @Synchronized fun workingSummary(includeLocations: Boolean = true): String = buildString {
         if (decisions.isNotEmpty()) {
             append("Decisions: ").append(decisions.joinToString("; "))
         }
@@ -219,7 +219,7 @@ internal class LiveMemory {
             if (isNotEmpty()) append(" | ")
             append("Clark threads: ").append(activeThreads.entries.joinToString("; ") { "${it.key}:${it.value}" })
         }
-        if (locations.isNotEmpty()) {
+        if (includeLocations && locations.isNotEmpty()) {
             if (isNotEmpty()) append(" | ")
             append("Places: ").append(locations.takeLast(4).joinToString(" -> ") { it.windowTitle.take(40) })
         }
@@ -273,7 +273,7 @@ internal class LiveMemory {
         revision++
     }
 
-    @Synchronized fun context() = buildJsonObject {
+    @Synchronized fun context(includeLocations: Boolean = true) = buildJsonObject {
         put("revision", revision)
         put("goal", goal)
         put("correction", corrections.joinToString("\n"))
@@ -294,7 +294,7 @@ internal class LiveMemory {
                 buildJsonObject { activeThreads.forEach { (id, title) -> put(id, title) } },
             )
         }
-        if (locations.isNotEmpty()) {
+        if (includeLocations && locations.isNotEmpty()) {
             put(
                 "recent_locations",
                 buildJsonArray { locations.takeLast(5).forEach { add(JsonPrimitive(it.windowTitle)) } },
@@ -304,7 +304,7 @@ internal class LiveMemory {
 
     @Synchronized fun plannerContext(summary: String): String {
         val base = "Prior steps (context only): ${operator.take(140)} | ${summary.takeLast(120)}"
-        val working = workingSummary()
+        val working = workingSummary(includeLocations = false)
         val stopped = if (paused.isEmpty()) "" else
             " | Stopped by the user before finishing (not the current goal, resume only if asked): ${paused.take(300)}"
         return (if (working.isBlank()) base else "$base | $working") + stopped
