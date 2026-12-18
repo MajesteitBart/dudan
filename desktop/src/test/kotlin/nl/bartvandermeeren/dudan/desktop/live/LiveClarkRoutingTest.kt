@@ -262,6 +262,7 @@ class LiveClarkRoutingTest {
                 frameId = 52, activeWindow = "Private draft", foregroundHwnd = 52, hash = "private",
             )))
             withTimeout(3_000) { conversation.visuals.state.first { it.latestObservation?.frameId == 52L } }
+            conversation.speech("$brief Meanwhile,", final = false, id = "mixed")
             decisions += "ScreenBoth"
             conversation.speech("$brief Meanwhile, open the second pull request.", final = true, id = "mixed")
             withTimeout(3_000) { while (sent.isEmpty()) delay(5) }
@@ -283,6 +284,49 @@ class LiveClarkRoutingTest {
             assertEquals(1, sent.size)
         } finally {
             conversation.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test fun revokedUploadsAreDiscardedButUncertainAdmissionKeepsTheOriginalFile() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val helper = FakeLiveHelper(frame = sharedWindow()).apply { start() }
+        val observer = LiveVisualObserver(helper, scope, VisualObserverConfig(captureInitialSnapshot = true))
+        try {
+            observer.start(consent = true)
+            val reference = ClarkReference()
+            reference.mark("Clark, check this warning.", SpeechTiming.EMPTY, observer, helper, scope)
+            val screen = requireNotNull(reference.evidence(observer))
+            val calls = ConcurrentLinkedQueue<String>()
+            var current = true
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                calls += request.method
+                val response = when (request.method) {
+                    "POST" -> """{"id":"mock"}"""
+                    "PUT" -> """{"complete":true,"path":"/mock/shared-window.jpg"}"""
+                    "DELETE" -> "{}"
+                    else -> error("Unexpected upload operation")
+                }
+                Response.Builder().request(request).code(200).message("OK").protocol(Protocol.HTTP_1_1)
+                    .body(response.toResponseBody()).build()
+            }.build()
+            val uploader = UploadClient(client) { UploadClient.Config("http://127.0.0.1", "fixture") }
+            val uncertain = screen.deliver(uploader, "Check this", { current }) { text ->
+                assertTrue("/mock/shared-window.jpg" in text)
+                ChatEngine.LiveDelivery.Uncertain
+            }
+            assertEquals(ChatEngine.LiveDelivery.Uncertain, uncertain)
+            assertEquals(listOf("POST", "PUT"), calls.toList())
+            calls.clear()
+            val refused = screen.deliver(uploader, "Check this", {
+                if (calls.contains("POST")) current = false
+                current
+            }) { error("Revoked evidence must not start a run") }
+            assertEquals(ChatEngine.LiveDelivery.Unavailable, refused)
+            assertEquals(listOf("POST", "DELETE"), calls.toList())
+        } finally {
+            observer.close()
             scope.cancel()
         }
     }

@@ -311,7 +311,7 @@ class LiveHandoffTest {
                     mainClock.advanceTimeBy(3000)
                     assertEquals(0, opened)
                     shot("live-clark-" + locale.language)
-                    onNodeWithText("Open chat").performClick()
+                    onNodeWithText(liveText("Open chat", "Chat openen")).performClick()
                     runOnIdle { assertEquals(1, opened) }
                 }
             }

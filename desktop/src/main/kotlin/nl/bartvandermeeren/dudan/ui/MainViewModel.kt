@@ -246,17 +246,21 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         val id = engine.startNew(ModelProfile.Assistant)
         val origin = TurnOrigin(TurnOrigin.Surface.Assistant, screenshot = true, device = TurnOrigin.Device.Desktop)
         if (!engine.send(id, prompt, listOf(image), origin = origin)) return false
-        val previous = _currentId.value
-        if (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous)) {
-            parked[previous] = ParkedDraft(composerText, attachments.toList())
-            attachments.clear() // Keep uploaded files owned by the parked draft.
-        }
+        parkDraft()
         closeSearch()
         chatFilter = null
         followThreadLink(id)
         voicePanel = false
         focusComposer = true
         return true
+    }
+
+    private fun parkDraft() {
+        val previous = _currentId.value
+        if (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous)) {
+            parked[previous] = ParkedDraft(composerText, attachments.toList())
+            attachments.clear() // Keep uploaded files owned by the parked draft.
+        }
     }
 
     internal var onLiveBringToFront: (() -> Unit)? = null
@@ -284,14 +288,12 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             live.conversation.reply(liveText("Finish the upload first.", "Rond eerst de upload af."))
             return
         }
-        val previous = _currentId.value
-        if (previous != sessionId && (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous))) {
-            parked[previous] = ParkedDraft(composerText, attachments.toList())
-            attachments.clear()
-        }
         closeSearch()
         chatFilter = null
-        followThreadLink(sessionId)
+        if (_currentId.value == sessionId) showThread(sessionId) else {
+            parkDraft()
+            followThreadLink(sessionId)
+        }
         onLiveBringToFront?.invoke()
     }
 

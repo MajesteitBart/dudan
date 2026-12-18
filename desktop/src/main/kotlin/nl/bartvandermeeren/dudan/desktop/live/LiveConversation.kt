@@ -1384,11 +1384,7 @@ internal class LiveConversation(
                     return assign(brief, decision.assignmentId, followUp, screen)
                 }
                 if (intent == ConversationIntent.Both) {
-                    val clarkClause = decision.clarkPart?.takeIf { it.isNotBlank() } ?: split?.first
-                    val desktopClause = decision.desktopPart?.takeIf { it.isNotBlank() } ?: split?.second
-                    if (clarkClause.isNullOrBlank() || desktopClause.isNullOrBlank()) {
-                        return notice(ConversationState.Notice.Handoff)
-                    }
+                    val (clarkClause, desktopClause) = split ?: return notice(ConversationState.Notice.Handoff)
                     // The view is pinned. Dispatch the local clause before any upload or chat work.
                     desktop(turn, desktopClause, decision.copy(
                         intent = ConversationIntent.Start, attachScreenForAgent = false, assignmentId = null, clarkPart = null,

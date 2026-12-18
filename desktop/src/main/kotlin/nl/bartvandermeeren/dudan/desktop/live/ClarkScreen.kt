@@ -24,6 +24,8 @@ internal class ClarkReference {
     private var clause = ""
     private var at = 0L
     private var session = -1L
+    private var foreground = 0L
+    private var crossedWindow = false
     private var bounds: HelperWindow? = null
     private var observationId = -1L
     private var lookup: Job? = null
@@ -31,12 +33,21 @@ internal class ClarkReference {
     fun mark(
         text: String, timing: SpeechTiming, visuals: LiveVisualObserver, helper: LiveHelper, scope: CoroutineScope,
     ) {
-        val spoken = (splitAssignment(text)?.first ?: text).trimEnd(' ', '.', ',', '?', '!', ':', ';')
+        if (crossedWindow || isClarkLead(text)) return
+        val spoken = (splitAssignment(text, partial = true)?.first ?: text).trimEnd(' ', '.', ',', '?', '!', ':', ';')
         if (spoken.equals(clause, ignoreCase = true)) return
+        val obs = visuals.latestObservation()
+        // The reference was still being revised across a switch or a private interval.
+        // Do not guess which side of that boundary the speaker meant.
+        if (clause.isNotEmpty() && (obs?.sessionGen != session || obs.foregroundHwnd != foreground)) {
+            crossedWindow = true
+            lookup?.cancel()
+            return
+        }
         clause = spoken
         at = timing.speechEndMs.takeIf { it > 0 } ?: timing.emittedMs.takeIf { it > 0 } ?: System.nanoTime() / 1_000_000L
-        val obs = visuals.latestObservation()
         session = obs?.sessionGen ?: -1L
+        foreground = obs?.foregroundHwnd ?: 0L
         if (obs?.observationId == observationId) return
         observationId = obs?.observationId ?: -1L
         lookup?.cancel()
@@ -60,9 +71,10 @@ internal class ClarkReference {
     }
 
     fun evidence(visuals: LiveVisualObserver): ClarkScreen? {
+        if (crossedWindow || session < 0L) return null
         val moment = visuals.recallAt(at) as? VisualRecallResult.Found ?: return null
         val obs = moment.observation ?: return null
-        if (obs.sessionGen != session || obs.foregroundHwnd == 0L) return null
+        if (obs.sessionGen != session || obs.foregroundHwnd == 0L || obs.foregroundHwnd != foreground) return null
         val window = if (obs.windows != null) obs.windows.singleOrNull { it.focused }
             else bounds?.takeIf { observationId == obs.observationId }
         if (window == null || window.minimized || window.hwnd != obs.foregroundHwnd ||
@@ -84,7 +96,7 @@ class ClarkScreen internal constructor(
 ) {
     internal val context = "Referenced window: " + window.title.take(120) + " (" + window.process.take(48) + ")"
 
-    internal suspend fun source(): UploadClient.Source = withContext(Dispatchers.Default) {
+    internal suspend fun source(current: () -> Boolean = shared): UploadClient.Source = withContext(Dispatchers.Default) {
         check(shared())
         val image = requireNotNull(ImageIO.read(MemoryCacheImageInputStream(frame.jpeg.inputStream())))
         require(image.width == obs.imageWidth && image.height == obs.imageHeight)
@@ -104,7 +116,10 @@ class ClarkScreen internal constructor(
             override val name = "shared-window.jpg"
             override val mime = "image/jpeg"
             override val size = bytes.size.toLong()
-            override fun open(offset: Long) = bytes.inputStream(offset.toInt(), bytes.size - offset.toInt())
+            override fun open(offset: Long): java.io.InputStream {
+                check(current())
+                return bytes.inputStream(offset.toInt(), bytes.size - offset.toInt())
+            }
         }
     }
 }
@@ -120,7 +135,7 @@ internal suspend fun ClarkScreen.deliver(
     var keep = false
     try {
         val file = try {
-            val source = source()
+            val source = source(current)
             check(current())
             uploader.upload(source, onCreated = {
                 handle = it

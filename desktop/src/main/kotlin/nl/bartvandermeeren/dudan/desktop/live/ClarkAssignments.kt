@@ -46,15 +46,15 @@ private val localVerbs = setOf(
 )
 
 /** Propose a boundary in the original speech. Only a Both decision can accept it. */
-internal fun splitAssignment(text: String): Pair<String, String>? {
+internal fun splitAssignment(text: String, partial: Boolean = false): Pair<String, String>? {
     val starts = text.indices.filter { !text[it].isWhitespace() && (it == 0 || text[it - 1].isWhitespace()) }
     val words = starts.mapIndexed { i, start ->
         text.substring(start, starts.getOrNull(i + 1) ?: text.length).trim().trim(',', '.', ';', ':', '!', '?').lowercase()
     }
     fun span(end: Int, start: Int): Pair<String, String>? {
         val before = text.take(starts[end]).trimEnd(' ', '\t', '\n', ',', '.', ';', ':', '!', '?')
-        val after = text.substring(starts.getOrNull(start) ?: return null).trim()
-        return if (before.isBlank() || after.isBlank()) null else before to after
+        val after = text.substring(starts.getOrNull(start) ?: text.length).trim()
+        return if (before.isBlank() || (!partial && after.isBlank())) null else before to after
     }
     val boundaries = words.indices.filter { i ->
         i > 1 && (words[i] in setOf("meanwhile", "ondertussen", "intussen", "meantime") ||
@@ -80,7 +80,8 @@ internal fun splitAssignment(text: String): Pair<String, String>? {
 }
 
 internal fun LiveAssignment.routingSummary() = buildString {
-    append(title).append(" [").append(status).append("]")
+    val state = if (status == LiveAssignmentState.Paused) "pause requested" else status.name
+    append(title).append(" [").append(state).append("]")
     if (summary.isNotBlank()) append(" · ").append(summary.take(150))
 }
 

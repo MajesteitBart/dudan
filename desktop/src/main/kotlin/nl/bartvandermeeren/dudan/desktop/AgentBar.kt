@@ -207,7 +207,7 @@ internal fun AgentBar(
                 AgentMessage(bar, layout, textHeight, maxWidth) { read() }
             }
             if (openThread != null && mode == BarMode.Clark) {
-                BasicText(liveText("Open chat", "Open chat"),
+                BasicText(liveText("Open chat", "Chat openen"),
                     Modifier.offset(55.dp, targetHeight - 40.dp).clickable(onClick = openThread)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     style = label.copy(color = Color(0xff91caff)))
