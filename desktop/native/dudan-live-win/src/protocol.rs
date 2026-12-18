@@ -307,6 +307,8 @@ pub struct WindowInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FramePayload {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tile_hashes: Vec<u32>,
     pub foreground_hwnd: u64,
     pub frame_id: u64,
     pub ts_ms: u64,

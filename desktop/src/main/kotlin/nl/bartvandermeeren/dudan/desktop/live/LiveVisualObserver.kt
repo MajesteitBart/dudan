@@ -1929,7 +1929,8 @@ class LiveVisualObserver internal constructor(
         captureMs = frame.captureMs.coerceAtLeast(0L),
         foregroundHwnd = frame.foregroundHwnd,
         deliveryMs = if (frame.tsMs >= EPOCH_MS_THRESHOLD) {
-            (System.currentTimeMillis() - frame.tsMs).coerceAtLeast(0L)
+            // The helper now stamps cursor and pixels together, before JPEG encoding.
+            (System.currentTimeMillis() - frame.tsMs - frame.captureMs).coerceAtLeast(0L)
         } else 0L,
         monitorIndex = frame.monitorIndex,
         originX = frame.originX,

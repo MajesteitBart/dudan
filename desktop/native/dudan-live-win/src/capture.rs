@@ -486,9 +486,8 @@ fn capture_gdi_monitor(mon: &MonitorInfo, out_bgra: &mut Vec<u8>) -> Result<(u32
     capture_gdi_rect(mon.x, mon.y, mon.width, mon.height, out_bgra, true)
 }
 
-/// Compare a sparse color grid against the last emitted frame. At 1080p a 92x46
-/// button covers at least 55 samples. Even on an 8K display both grids together
-/// hold at most 2 x 512 x 512 BGR triples. Ignore alpha and isolated caret flicker.
+/// Compare against the last emission, so small changes can accumulate. At 1080p
+/// even a 12x12 indicator covers nine samples. Cap the grid on large displays.
 #[derive(Default)]
 struct StreamChanges {
     previous: Vec<[u8; 3]>,
@@ -503,8 +502,8 @@ impl StreamChanges {
     fn sample(&mut self, bgra: &[u8], width: u32, height: u32) {
         let w = width as usize;
         let h = height as usize;
-        let dx = w.div_ceil(512).max(8);
-        let dy = h.div_ceil(512).max(8);
+        let dx = w.div_ceil(1024).max(4);
+        let dy = h.div_ceil(1024).max(4);
         self.current.clear();
         self.current.reserve(w.div_ceil(dx) * h.div_ceil(dy));
         for y in (0..h).step_by(dy) {
@@ -531,7 +530,7 @@ impl StreamChanges {
         for (a, b) in self.previous.iter().zip(&self.current) {
             if a[0].abs_diff(b[0]) >= 10 || a[1].abs_diff(b[1]) >= 10 || a[2].abs_diff(b[2]) >= 10 {
                 changed += 1;
-                if changed >= 8 {
+                if changed >= 9 {
                     return true;
                 }
             }
@@ -546,6 +545,25 @@ impl StreamChanges {
         title.clone_into(&mut self.last_window);
         self.last_emit = Some(Instant::now());
     }
+}
+
+/// Row-major 48px tiles of the overview, before JPEG quantization. Compare
+/// any two retained frames, even if intermediate events were coalesced.
+fn tile_hashes(rgb: &[u8], width: u32, height: u32) -> Vec<u32> {
+    const TILE: usize = 48;
+    let (w, h) = (width as usize, height as usize);
+    let mut hashes = Vec::with_capacity(w.div_ceil(TILE) * h.div_ceil(TILE));
+    for y in (0..h).step_by(TILE) {
+        for x in (0..w).step_by(TILE) {
+            let mut hash = DefaultHasher::new();
+            for row in y..(y + TILE).min(h) {
+                let start = (row * w + x) * 3;
+                hash.write(&rgb[start..start + TILE.min(w - x) * 3]);
+            }
+            hashes.push(hash.finish() as u32);
+        }
+    }
+    hashes
 }
 
 /// Clamps a virtual-desktop crop rect into a monitor's bounds, returning
@@ -747,8 +765,8 @@ impl CaptureService {
     }
 
     fn push_ring(&self, payload: FramePayload, ring_seconds: u64) {
-        let raw_bytes = payload.jpeg_b64.len();
-        let cutoff = payload.ts_ms.saturating_sub(ring_seconds.max(30) * 1000);
+        let raw_bytes = payload.jpeg_b64.len() + payload.tile_hashes.len() * 4;
+        let cutoff = payload.ts_ms.saturating_sub(ring_seconds.clamp(1, 300) * 1000);
         let mut ring = self.ring.lock().unwrap();
         let mut total = self.ring_bytes.lock().unwrap();
         ring.push_back(RingEntry { payload, raw_bytes });
@@ -935,12 +953,14 @@ impl CaptureService {
         };
 
         let gdi_crop = crop.map(|_| (origin_x, origin_y, reg_w, reg_h));
-        let (rgb, out_w, out_h, frame_id, backend) = self.with_monitor_bgra(
+        let (rgb, out_w, out_h, frame_id, backend, ts_ms, (cx, cy)) = self.with_monitor_bgra(
             &monitors,
             idx,
             4,
             gdi_crop,
             |bgra, w, h, already_cropped, backend| {
+                let stamp = now_ms();
+                let cursor = cursor_pos();
                 let (rx, ry, rw, rh) = if already_cropped {
                     (0, 0, w, h)
                 } else {
@@ -948,7 +968,7 @@ impl CaptureService {
                 };
                 let (rgb, ow, oh) =
                     downscale_bgra_region_to_rgb(bgra, w, h, rx, ry, rw, rh, max_width);
-                Ok((rgb, ow, oh, self.next_frame_id(), backend))
+                Ok((rgb, ow, oh, self.next_frame_id(), backend, stamp, cursor))
             },
         )?;
 
@@ -961,7 +981,12 @@ impl CaptureService {
         let payload = FramePayload {
             foreground_hwnd: active_hwnd,
             frame_id,
-            ts_ms: now_ms(),
+            ts_ms,
+            tile_hashes: if crop.is_none() {
+                tile_hashes(&rgb, out_w, out_h)
+            } else {
+                Vec::new()
+            },
             monitor_index: idx,
             origin_x,
             origin_y,
@@ -1023,16 +1048,20 @@ impl CaptureService {
 
         let changed =
             self.with_monitor_bgra(&monitors, idx, 0, None, |bgra, w, h, _, backend| {
+                let stamp = now_ms();
+                let cursor = cursor_pos();
                 changes.sample(bgra, w, h);
                 if !changes.should_emit(mon, active_hwnd, &active_window) {
                     return Ok(None);
                 }
                 let (rgb, out_w, out_h) =
                     downscale_bgra_region_to_rgb(bgra, w, h, 0, 0, w, h, max_width);
-                Ok(Some((rgb, out_w, out_h, self.next_frame_id(), backend)))
+                Ok(Some((
+                    rgb, out_w, out_h, self.next_frame_id(), backend, stamp, cursor,
+                )))
             })?;
 
-        let Some((rgb, out_w, out_h, frame_id, backend)) = changed else {
+        let Some((rgb, out_w, out_h, frame_id, backend, ts_ms, (cx, cy))) = changed else {
             return Ok(None);
         };
 
@@ -1041,7 +1070,8 @@ impl CaptureService {
         let payload = FramePayload {
             foreground_hwnd: active_hwnd,
             frame_id,
-            ts_ms: now_ms(),
+            ts_ms,
+            tile_hashes: tile_hashes(&rgb, out_w, out_h),
             monitor_index: idx,
             origin_x: mon.x,
             origin_y: mon.y,
@@ -1202,6 +1232,54 @@ mod tests {
             for row in y..y + 46 {
                 bgra[(row * w + x) * 4..(row * w + x + 92) * 4].fill(120);
             }
+        }
+    }
+
+    #[test]
+    fn moving_indicator_is_localized_in_landscape_and_odd_portrait_layouts() {
+        for (w, h) in [(1920usize, 1080usize), (911, 1601)] {
+            let mon = MonitorInfo {
+                width: w as i32,
+                height: h as i32,
+                ..stream_monitor()
+            };
+            let mut gate = StreamChanges::default();
+            let mut pixels = vec![40u8; w * h * 4];
+            let overview = |pixels: &[u8]| {
+                let (w, h) = (w as u32, h as u32);
+                let (rgb, ow, oh) =
+                    downscale_bgra_region_to_rgb(pixels, w, h, 0, 0, w, h, 960);
+                (tile_hashes(&rgb, ow, oh), ow as usize, oh as usize)
+            };
+            let (blank, ow, oh) = overview(&pixels);
+            gate.sample(&pixels, w as u32, h as u32);
+            gate.emitted(&mon, 7, "Canvas");
+            let mut times = Vec::new();
+            for step in 0..100 {
+                let x = if step == 99 { w - 12 } else { step * 73 % (w - 12) };
+                let y = if step == 99 { h - 12 } else { step * 151 % (h - 12) };
+                for row in y..y + 12 {
+                    let start = (row * w + x) * 4;
+                    pixels[start..start + 48].fill(200);
+                }
+                let start = Instant::now();
+                gate.sample(&pixels, w as u32, h as u32);
+                assert!(gate.should_emit(&mon, 7, "Canvas"));
+                let (tiles, _, _) = overview(&pixels);
+                let index = ((y + 6) * oh / h / 48) * ow.div_ceil(48) + (x + 6) * ow / w / 48;
+                assert_ne!(blank[index], tiles[index]);
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+                assert!(blank.iter().zip(&tiles).filter(|(a, b)| a != b).count() <= 4);
+                gate.emitted(&mon, 7, "Canvas");
+                pixels.fill(40);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{w}x{h} n=100 gate + scale + tile hashes ms mean={:.3} median={:.3} p95={:.3}",
+                times.iter().sum::<f64>() / 100.0,
+                (times[49] + times[50]) / 2.0,
+                times[94]
+            );
         }
     }
 
