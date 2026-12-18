@@ -190,6 +190,7 @@ internal class LiveConversation(
         var focusing: Job? = null
         // Spoken across a physical takeover. Only its complete final may act.
         var takenOver = false
+        var committedEndMs = 0L
         // The item id owns this record. A probe that only looked up a window has
         // not sent input and should not suppress a sentence spoken across takeover.
         var earlyGeneration: Long? = null
@@ -586,10 +587,7 @@ internal class LiveConversation(
             val number = if (order > 0) order else sequence + 1
             sequence = maxOf(sequence, number)
             trace("turn.$number.begin")
-            Utterance(number, approvals.pending.value, nowMs(), debugTrace?.span(number)).apply {
-                // Speech that began before a takeover can surface its first words after it.
-                takenOver = timing.speechStartMs in 1..takeoverAtMonoMs
-            }
+            Utterance(number, approvals.pending.value, nowMs(), debugTrace?.span(number))
         }
         turn.span?.let { span ->
             // A code can arrive in fragments. Keep the whole reply private even if
@@ -617,6 +615,12 @@ internal class LiveConversation(
         }
         turn.revision = revision
         turn.latest = text
+        // A commit can reach us on a partial before the final, and timing can
+        // be absent on a later revision. An uncommitted pause is not the end.
+        if (timing.speechStartMs in 1..takeoverAtMonoMs) turn.takenOver = true
+        if (timing.committedMs > 0 && turn.committedEndMs == 0L) {
+            turn.committedEndMs = timing.speechEndMs.takeIf { it > 0 } ?: timing.committedMs
+        }
         // Probes and browser previews can start synchronously. Capture the same
         // immutable turn context when their jobs outlive this callback.
         LiveTrace.withSpan(turn.span.takeUnless { turn.omitSpeech }) {
@@ -651,7 +655,7 @@ internal class LiveConversation(
         if (!final) {
             if (turn.number < accepted) return skipped("superseded")
             if (turn.takenOver || timing.speechEndMs in 1..takeoverAtMonoMs ||
-                timing.committedMs in 1..takeoverAtMonoMs) return
+                turn.committedEndMs in 1..takeoverAtMonoMs) return
             if (state.value.localOnly) {
                 if (earlyActionableClause != null && text.startsWith(earlyActionableClause, true)) {
                     val tail = afterPrefix(text.drop(earlyActionableClause.length))
@@ -687,7 +691,7 @@ internal class LiveConversation(
         if (id.isNotBlank()) completed.add(id)
         // Reconcile before any branch can consume the final, including navigation,
         // approvals and rules. A late commit cannot move the last voiced frame.
-        val ended = timing.speechEndMs.takeIf { it > 0 } ?: timing.committedMs.takeIf { it > 0 } ?: timing.emittedMs
+        val ended = timing.speechEndMs.takeIf { it > 0 } ?: turn.committedEndMs.takeIf { it > 0 } ?: timing.emittedMs
         val interrupted = turn.earlyGeneration?.let { it != generation } == true
         if (interrupted || ended in 1..takeoverAtMonoMs) {
             skipped(if (interrupted) "step_interrupted" else "speech_before_takeover")
@@ -1221,6 +1225,8 @@ internal class LiveConversation(
                 if (returned) {
                     accepted = maxOf(accepted, turn.number)
                     turn.executedPrefix = earlyClause
+                } else if (!turn.takenOver) {
+                    turn.earlyGeneration = null
                 }
                 turn.focusUncertain = false
                 ensureActive()
@@ -1306,9 +1312,11 @@ internal class LiveConversation(
                 window.hwnd == 0L || !turn.latest.startsWith(earlyClause, ignoreCase = true)
             ) return@launchRoute
             accepted = turn.number
-            turn.beginStep(generation)
             LiveTrace.current()?.event("route.early", "kind" to "focus", "query" to query, "alreadyFocused" to window.focused)
-            if (!window.focused) focus(window, query)
+            if (!window.focused) {
+                turn.beginStep(generation)
+                focus(window, query)
+            }
             ensureActive()
             turn.focusUncertain = false
             turn.executedPrefix = earlyClause

@@ -77,6 +77,29 @@ class TakeoverSpeechTest {
         assertTrue(session.actions.isEmpty())
     }
 
+    @Test fun committedPartialCannotBeRevivedByAnUntimedFinal() = runTest {
+        val session = Session(backgroundScope)
+        runCurrent()
+        val now = System.nanoTime() / 1_000_000
+        session.live.speech("Find", false, "item", timing = SpeechTiming(now - 800, now - 400, now - 200))
+        session.live.invalidatePending(keepSpeech = true)
+        session.live.speech("Find the chart", true, "item")
+        runCurrent()
+        assertTrue(session.actions.isEmpty())
+        assertTrue(session.live.state.value.reply.isNotBlank())
+    }
+
+    @Test fun hookDeliveryDelayDoesNotDiscardWordsSpokenAfterTakingControl() = runTest {
+        val session = Session(backgroundScope)
+        runCurrent()
+        val now = System.nanoTime() / 1_000_000
+        session.live.invalidatePending(keepSpeech = true, physicalEventMs = System.currentTimeMillis() - 1500)
+        val request = "Bring the tide chart in Pelagic Atlas into view."
+        session.emit(SpeechEvent.Final(request, "continued", 1, SpeechTiming(now - 2300, now - 800, now - 500)))
+        runCurrent()
+        assertEquals(listOf(request), session.actions)
+    }
+
     @Test fun listeningForADestinationIsNotAnInterruptedVisit() = runTest {
         val session = Session(backgroundScope)
         runCurrent()
