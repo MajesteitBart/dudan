@@ -22,8 +22,22 @@ internal class SnapListener(
 internal class SessionReplyEvents(initial: List<LiveClarkNotification>) {
     private val seen = initial.mapTo(mutableSetOf()) { it.id }
 
-    fun newReplies(list: List<LiveClarkNotification>): List<LiveClarkNotification> =
-        list.filter { it.kind == LiveClarkNotificationKind.Reply && seen.add(it.id) }
+    private val previews = mutableSetOf<String>()
+
+    fun update(
+        list: List<LiveClarkNotification>,
+        rule: LiveRule?,
+        run: (LiveRule) -> Unit,
+    ): List<LiveClarkNotification> {
+        previews.retainAll(list.map { it.id }.toSet())
+        return list.map { note ->
+            if (note.kind == LiveClarkNotificationKind.Reply && seen.add(note.id) && rule != null) {
+                if (rule.preview) previews.add(note.id) else run(rule)
+            }
+            // Keep the text local and preserve the notification ID for the bar's normal dismissal.
+            if (note.id in previews) note.copy(previewText = note.previewText.take(180)) else note
+        }
+    }
 }
 
 internal fun ConversationState.acceptsRuleEvent() =

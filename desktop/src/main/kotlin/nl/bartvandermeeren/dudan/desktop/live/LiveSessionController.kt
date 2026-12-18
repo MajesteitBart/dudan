@@ -1557,7 +1557,7 @@ class LiveSessionController(
         var needsNavigationSettle = false
         var pendingLaunchFromHwnd: Long? = null
         val launchedApps = mutableSetOf<String>()
-        var completedApprovedAction = false
+        var afterApproval: LiveRule? = null
         var lastInput: Pair<LiveCommand, HelperFrame>? = null
         var unusedPlanningFrame: HelperFrame? = null
         var unusedPlanningGen = 0L
@@ -2962,10 +2962,8 @@ class LiveSessionController(
                         run.finalCaption = liveText("I couldn't verify completion.", "Ik kon de uitkomst niet controleren.")
                     }
                     finishTier3Overlay(run)
-                    if (conversation.active && run.completedApprovedAction && decision.provider != "rule_engine" &&
-                        execGen == executionGeneration.get()
-                    ) {
-                        conversation.fireApprovalEventRules()
+                    if (conversation.active && execGen == executionGeneration.get()) {
+                        run.afterApproval?.let { conversation.fireApprovalEvent(it) }
                     }
                 }
             }
@@ -3552,8 +3550,9 @@ class LiveSessionController(
                     run.lastInput = run.inputKey(cmd, frame) to frame
                 }
             }
-            if (usedApproval) {
-                run.completedApprovedAction = true
+            // A send countdown can expire without a human response. An approval follow-up cannot trigger itself.
+            if (usedApproval && !timedSend && conversation.ruleEngine.invocation?.kind != LiveRuleKind.EventTrigger) {
+                run.afterApproval = conversation.ruleEngine.event(LiveRuleKind.EventTrigger)
             }
             // Fluid multi-step execution: NO 1-command cap! Replan only on approval, app launch, or unexpected window shift.
             if (usedApproval || cmd is LiveCommand.LaunchApp || cmd is LiveCommand.ExcelEdit) {

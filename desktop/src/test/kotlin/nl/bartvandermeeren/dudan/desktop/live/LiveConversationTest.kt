@@ -523,6 +523,7 @@ class LiveConversationTest {
     @Test fun splitUtteranceRuleStitchingAndSpokenTldTailDedup() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val helper = FakeLiveHelper().apply { start() }
+        val leadModel = CompletableDeferred<Unit>()
         var clockMs = 1_000L
         val localExecuted = mutableListOf<Pair<LocalActionResult, String>>()
         val desktopGoals = mutableListOf<String>()
@@ -537,7 +538,10 @@ class LiveConversationTest {
                     override fun close() {}
                 }
             },
-            ruleEngine = fakeRuleEngine(ruleExamples),
+            ruleEngine = LiveRuleEngine { text, _, _, _ ->
+                leadModel.await()
+                ruleExamples.getValue(text)
+            },
             gate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
                     if (input.utterance in ruleExamples) return fakeRuleDecision
@@ -584,6 +588,9 @@ class LiveConversationTest {
             clockMs += 500L
             conversation.speech("Switch to the next tab.", final = true, id = "split2")
             yield()
+            assertTrue(desktopGoals.isEmpty() && localExecuted.isEmpty())
+            leadModel.complete(Unit)
+            withTimeout(2000) { while (conversation.state.value.thinking != 0) yield() }
             assertEquals(1, conversation.state.value.activeRules.size)
             val stitched = conversation.state.value.activeRules.single()
             assertEquals("next", stitched.normalizedTrigger)
@@ -962,6 +969,18 @@ class LiveConversationTest {
             yield()
             assertTrue(localExecuted.isEmpty())
             assertEquals("switch to the next tab", desktopGoals.single())
+            desktopGoals.clear()
+
+            // Reserve only the matching clause. An unrelated redirection can still start before final.
+            val redirect = "Actually, switch to Notepad."
+            assertTrue(conversation.ruleEngine.matchesStableTrigger("Dudan, next!"))
+            assertFalse(conversation.ruleEngine.matchesStableTrigger(redirect))
+            conversation.speech(redirect, false, "early", stable = redirect, clause = redirect,
+                earlyActionableClause = redirect)
+            assertEquals("switch to Notepad.", desktopGoals.single())
+            conversation.speech(redirect, true, "early")
+            yield()
+            assertEquals(1, desktopGoals.size)
             desktopGoals.clear()
 
             working = true

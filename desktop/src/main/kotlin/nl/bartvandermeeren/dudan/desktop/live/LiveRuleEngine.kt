@@ -65,35 +65,55 @@ internal sealed interface RuleResult {
 internal class LiveRuleEngine(private val model: SessionRuleModel? = null) {
     private var nextId = 0L
     private var revision = 0L
+    private var recentId: String? = null
+    var invocation: LiveRule? = null
+        private set
     @Volatile private var rules = emptyList<LiveRule>()
+
+    fun invoked(rule: LiveRule?) {
+        invocation = rule
+        if (rule != null) recentId = rule.id
+    }
 
     fun allRules() = rules
     fun voiceTriggerRules() = rules.filter { it.kind == LiveRuleKind.VoiceTrigger }
     fun activeContextRules() = rules.filter { it.kind == LiveRuleKind.SessionContext }
     fun event(kind: LiveRuleKind) = rules.singleOrNull { it.kind == kind }
 
+    /** Steering can reserve a stable trigger for its final without delaying unrelated redirects. */
+    fun matchesStableTrigger(clause: String?): Boolean = !clause.isNullOrBlank() && matchTrigger(clause) != null
+
     fun matchTrigger(utterance: String): LiveRule? {
+        val snapshot = rules
+        if (snapshot.none { it.kind == LiveRuleKind.VoiceTrigger }) return null
         val phrase = normalized(utterance)
-        val candidates = voiceTriggerRules()
-        return candidates.singleOrNull { it.normalizedTrigger == phrase }
-            ?: candidates.singleOrNull { it.normalizedTrigger == phrase.removePrefix("dudan ") }
+        val addressed = phrase.removePrefix("dudan ")
+        var fallback: LiveRule? = null
+        for (rule in snapshot) {
+            if (rule.kind != LiveRuleKind.VoiceTrigger) continue
+            if (rule.normalizedTrigger == phrase) return rule
+            if (rule.normalizedTrigger == addressed) fallback = rule
+        }
+        return fallback
     }
 
     fun removeRule(id: String): Boolean {
         if (rules.none { it.id == id }) return false
         rules = rules.filterNot { it.id == id }
+        if (recentId == id) recentId = null
         revision++
         return true
     }
 
     fun clear() {
         rules = emptyList()
+        recentId = null
         revision++
     }
 
     suspend fun edit(text: String, prefs: LivePrefs, current: () -> Boolean = { true }): RuleResult {
         val before = revision
-        val edit = checkNotNull(model).parse(text, rules, prefs)
+        val edit = checkNotNull(model).parse(text, rules, recentId, prefs)
         currentCoroutineContext().ensureActive()
         if (!current() || before != revision) return RuleResult.Stale
         val rejected = RuleResult.Feedback(liveText(
@@ -115,7 +135,9 @@ internal class LiveRuleEngine(private val model: SessionRuleModel? = null) {
             }
             "set" -> {
                 val rule = validated(text, edit) ?: return rejected
-                rules = rules.filterNot { it.id == rule.id } + rule
+                val index = rules.indexOfFirst { it.id == rule.id }
+                rules = if (index < 0) rules + rule else rules.toMutableList().apply { set(index, rule) }
+                recentId = rule.id
                 revision++
                 RuleResult.Feedback(liveText("Rule active", "Regel actief") + " · " + rule.summary())
             }
@@ -133,6 +155,8 @@ internal class LiveRuleEngine(private val model: SessionRuleModel? = null) {
         val key = normalized(trigger)
         val condition = field("condition")
         val action = field("action")
+        // Missing or malformed scope must never turn a conditional instruction into an unconditional one.
+        if (edit["condition"]?.jsonPrimitive?.isString != true) return null
         val sensitive = edit["sensitive"]?.jsonPrimitive?.booleanOrNull ?: return null
         val preview = edit["preview"]?.jsonPrimitive?.booleanOrNull ?: false
         if (preview && (kind != LiveRuleKind.ClarkBehavior || condition.isNotEmpty() || sensitive)) return null

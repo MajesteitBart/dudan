@@ -31,7 +31,7 @@ internal fun opJson(op: String, id: String = "") = buildJsonObject {
 }
 
 internal fun fakeRuleEngine(responses: Map<String, JsonObject>) =
-    LiveRuleEngine { text, _, _ -> responses.getValue(text) }
+    LiveRuleEngine { text, _, _, _ -> responses.getValue(text) }
 
 internal val fakeRuleDecision = DecisionOutput(
     true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Rule,

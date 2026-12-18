@@ -297,10 +297,9 @@ internal object BilingualClauseAnalyzer {
         "als", "tenzij", "misschien", "niet", "nooit",
     )
 
-    // Bilingual temporary-rule lead-ins that should hold across a comma pause until the action clause arrives.
-    private val RULE_OPENER_PREFIX = Regex(
-        """(?i)^(?:(?:hey|hi|ok|okay|oké|ja|nou|dudan|please|alsjeblieft)[,:\s]+)*(?:whenever\s+i\s+say|when\s+i\s+say|every\s+time\s+i\b|whenever\s+i\b|while\s+we(?:'re| are)\b|during\s+this\s+session\b|when\s+clark\b|whenever\s+clark\b|wanneer\s+ik\b|elke\s+keer\s+als\s+ik\b|telkens\s+als\s+ik\b|tijdens\s+(?:dit|deze)\b|als\s+clark\b)""",
-    )
+    // A dependent clause can end with a transcription period before its main clause arrives.
+    // This affects endpoint timing only. Intent and rule edits require a final model decision.
+    private val DEPENDENT_OPENERS = setOf("when", "whenever", "while", "wanneer", "terwijl", "zodra", "als")
 
     // Bare vocative openers ("Hey Clark,", "Clark.", "Hey Dudan") that should wait across the vocative pause (720 ms).
     private val BARE_VOCATIVE_OPENER = Regex(
@@ -354,7 +353,7 @@ internal object BilingualClauseAnalyzer {
         val stableClause = extractStableClause(stableText, hint, isSettling)
         val sensitive = isSensitiveText(trimmed) || (stableClause.isNotEmpty() && isSensitiveText(stableClause))
         val earlyActionable = if (stableClause.isNotEmpty() && !sensitive &&
-            !isProvisionalOrNegated(stableClause) && !isIncompleteRuleOpener(stableClause)
+            !isProvisionalOrNegated(stableClause) && !isDependentClause(stableClause)
         ) {
             stableClause
         } else {
@@ -390,10 +389,8 @@ internal object BilingualClauseAnalyzer {
         return if (cut <= 0) "" else rawText.substring(0, cut).trim()
     }
 
-    internal fun isIncompleteRuleOpener(trimmed: String): Boolean {
-        if (trimmed.isEmpty() || trimmed.endsWith('?')) return false
-        if (!RULE_OPENER_PREFIX.containsMatchIn(trimmed)) return false
-        // Endpoint timing only. A second clause can finish the thought. Rule meaning is decided on finals.
+    private fun isDependentClause(trimmed: String): Boolean {
+        if (trimmed.endsWith('?') || normalizeWord(trimmed.substringBefore(' ')) !in DEPENDENT_OPENERS) return false
         return trimmed.trimEnd(',', '.', ':', ';', ' ').none { it == ',' || it == ':' || it == ';' }
     }
 
@@ -408,7 +405,7 @@ internal object BilingualClauseAnalyzer {
         ) {
             return EndpointHint.Hesitation
         }
-        if (isIncompleteRuleOpener(trimmed) || incompleteDutchRequest(trimmed)) {
+        if (isDependentClause(trimmed) || incompleteDutchRequest(trimmed)) {
             return EndpointHint.Hesitation
         }
         val lastChar = trimmed.last()

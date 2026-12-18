@@ -92,7 +92,7 @@ class SessionRuleJourneyTest {
         }
     }
 
-    @Test fun listChangeRemoveAndStopAreSessionOnlyAndFiltersReachThePlanner() = journey {
+    @Test fun listRemoveAndStopAreSessionOnlyAndFiltersReachThePlanner() = journey {
         speech.finish(next)
         until { session.activeRules.size == 1 }
         speech.finish(filter)
@@ -113,6 +113,22 @@ class SessionRuleJourneyTest {
         live.conversation.stop()
         assertTrue(session.activeRules.isEmpty())
         assertTrue(live.conversation.ruleEngine.allRules().isEmpty())
+    }
+
+    @Test fun forgettingRunningRuleRevokesPendingApproval() = journey {
+        speech.finish(snap)
+        until { session.activeRules.size == 1 && session.thinking == 0 }
+        val mic = checkNotNull(live.speechConfig().onPcmFrame)
+        script.responses.add("confirm press ctrl+enter \"Send\"")
+        val wave = snapWaveform()
+        for (i in wave.indices step FRAME_BYTES) mic(wave.copyOfRange(i, i + FRAME_BYTES))
+        until { live.approval.value != null }
+        val obsolete = live.approval.value!!
+        speech.finish("Vergeet de eerste regel.")
+        until { session.activeRules.isEmpty() && live.approval.value == null }
+        live.respond(obsolete.id, true)
+        yield()
+        assertTrue(helper.actions.none { it == "press:ctrl+enter" })
     }
 
     @Test fun snapNeverApprovesOrArmsSendCountdownAndNeedsFreshApprovalEveryTime() = journey {
@@ -168,11 +184,20 @@ class SessionRuleJourneyTest {
         assertTrue(script.plans.isEmpty())
         script.responses.add("confirm press ctrl+enter \"Send\"")
         script.responses.add("done \"Sent\"")
-        script.responses.add("say \"Moved the approved item\"\ndone \"Moved\"")
         speech.finish("Send the proposal to Mira")
         until { live.approval.value != null }
         assertEquals(1, script.plans.size)
-        live.respond(live.approval.value!!.id, true)
+        live.sendNow(live.approval.value!!.id)
+        until { session.reply == "Sent" }
+        assertEquals(2, script.plans.size)
+        script.responses.add("confirm press enter \"Publish\"")
+        script.responses.add("done \"Published\"")
+        script.responses.add("say \"Moved the approved item\"\ndone \"Moved\"")
+        speech.finish("Publish the selected sample")
+        until { live.approval.value != null }
+        val request = live.approval.value!!
+        assertFalse(request.sendMessage)
+        speech.finish("Approve ${request.code}")
         until { session.reply == "Moved the approved item" }
         assertEquals(1, script.plans.count { it.contains("move it to Completed") })
         assertTrue(script.plans.none { it.contains("Private result") || it.contains("briefly show me the result") })
