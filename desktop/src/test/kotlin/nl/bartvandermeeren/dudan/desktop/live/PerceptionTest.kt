@@ -143,12 +143,28 @@ class PerceptionTest {
         assertEquals(175L, testScheduler.currentTime)
     }
 
+    @Test fun partialTimeoutsKeepReturningFreshControlsOnLaterPlannerSteps() = runTest {
+        var reads = 0
+        val controls = LiveControlsLookup(object : LiveHelper by FakeLiveHelper() {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                val link = HelperUiElement(++reads, "Survey page $reads", "link")
+                return UiElementListResult(hwnd = 32, elements = listOf(link), truncated = true, timedOut = true)
+            }
+        }) { 0L }
+        val turn = TurnControlReads(controls.take(32))
+        repeat(3) { step ->
+            val result = turn.observe(controls) { HelperFrame(foregroundHwnd = 32) }.second
+            assertEquals(step + 1, result?.elements?.single()?.id)
+        }
+        assertEquals(3, reads)
+    }
+
     @Test fun partialRowsStayWithTheirWindowEvenIfFocusMovesDuringHandoff() = runTest {
         val link = HelperUiElement(7, "Reef charts", "link")
         val partial = UiElementListResult(hwnd = 32, elements = listOf(link), truncated = true, timedOut = true)
         val controls = LiveControlsLookup(object : LiveHelper by FakeLiveHelper() {
             override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long) =
-                if (hwnd == 32L) partial else UiElementListResult(hwnd = requireNotNull(hwnd))
+                if (hwnd == 47L) UiElementListResult(hwnd = 47) else partial
         }) { 0L }
         val first = controls.take(32)
         val original = HelperFrame(foregroundHwnd = 32)
@@ -157,7 +173,7 @@ class PerceptionTest {
         val current = changed.observe(controls) { HelperFrame(foregroundHwnd = 47) }.second
         assertEquals(47L, current!!.hwnd)
         assertTrue(current.elements.isEmpty())
-        assertNull(changed.observe(controls) { original }.second)
+        assertSame(partial, changed.observe(controls) { original }.second)
     }
 
     @Test fun routingReusesOneInventoryUntilTheWindowChangesOrTheReadExpires() = runBlocking {

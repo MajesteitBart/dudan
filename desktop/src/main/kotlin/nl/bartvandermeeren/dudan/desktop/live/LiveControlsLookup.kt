@@ -130,6 +130,7 @@ internal class LiveControlsLookup(
 /** Scope slow-window fallback to a single planner run. Never suppress pre-input validation. */
 internal class TurnControlReads(private var initial: UiElementListResult? = null) {
     private val timedOutWindows = mutableSetOf<Long>()
+    private val UiElementListResult.emptyTimeout get() = timedOut && elements.isEmpty()
 
     suspend fun observe(
         controls: LiveControlsLookup,
@@ -137,9 +138,9 @@ internal class TurnControlReads(private var initial: UiElementListResult? = null
     ): Pair<HelperFrame, UiElementListResult?> = coroutineScope {
         val first = initial
         initial = null
-        if (first?.timedOut == true && first.hwnd != 0L) timedOutWindows.add(first.hwnd)
+        if (first?.emptyTimeout == true && first.hwnd != 0L) timedOutWindows.add(first.hwnd)
         val prefetched = first?.takeIf(controls::isCurrent)
-        // Normally capture and accessibility run in parallel. After a timeout,
+        // Normally capture and accessibility run in parallel. After an empty timeout,
         // identify the foreground window before spending another lookup budget.
         val lookup = if (prefetched == null && timedOutWindows.isEmpty()) async { controls.query(0L) } else null
         val frame = capture()
@@ -150,12 +151,12 @@ internal class TurnControlReads(private var initial: UiElementListResult? = null
             hwnd in timedOutWindows -> null
             else -> controls.query(hwnd)
         }
-        if (result?.timedOut == true) {
+        if (result?.emptyTimeout == true) {
             val slow = result.hwnd.takeUnless { it == 0L } ?: hwnd
             if (slow != 0L) timedOutWindows.add(slow)
         }
         frame to result?.takeIf {
-            (it.timedOut && it.elements.isEmpty()) || hwnd == 0L || it.hwnd == hwnd
+            it.emptyTimeout || hwnd == 0L || it.hwnd == hwnd
         }
     }
 }
