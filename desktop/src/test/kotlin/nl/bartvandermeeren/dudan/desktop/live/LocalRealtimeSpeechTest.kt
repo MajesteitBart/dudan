@@ -7,6 +7,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LocalRealtimeSpeechTest {
+    @Test fun nonStreamingAudioAdaptsToEarlierPausesWithoutClippingTheNextWord() {
+        val vad = VoiceActivityDetector()
+        val voiced = ByteArray(1280) { if (it % 2 == 0) 0 else 8 }
+        val silence = ByteArray(1280)
+        repeat(10) { vad.processFrame(voiced) }
+        repeat(9) { assertEquals(VadEvent.None, vad.processFrame(silence)) }
+        assertTrue(vad.processFrame(silence) is VadEvent.SpeechEnded)
+
+        repeat(10) { vad.processFrame(voiced) }
+        repeat(9) { vad.processFrame(silence) }
+        repeat(10) { vad.processFrame(voiced) }
+        repeat(12) { assertEquals(VadEvent.None, vad.processFrame(silence)) }
+        val clip = (vad.processFrame(silence) as VadEvent.SpeechEnded).audio
+        assertEquals(42 * 40L, clip.durationMs)
+        assertEquals(20 * 640, clip.wavBytes.drop(44).count { it == 8.toByte() })
+
+        repeat(60) { vad.processFrame(voiced) }
+        repeat(17) { assertEquals(VadEvent.None, vad.processFrame(silence)) }
+        assertTrue(vad.processFrame(silence) is VadEvent.SpeechEnded)
+    }
+
     private class Input : RealtimeMicrophone {
         lateinit var feed: (ByteArray) -> Unit
         lateinit var fail: () -> Unit
@@ -54,7 +75,7 @@ class LocalRealtimeSpeechTest {
         val p = Probe()
         val texts = listOf("Fill column A with 10, 20, 30 and 40.", "Vul kolom B met 1, 2, 3 en 4.")
         p.listen().use {
-            for (text in texts) {
+            for ((index, text) in texts.withIndex()) {
                 repeat(4) {
                     p.input.frames(175)
                     p.input.frames(18, voiced = false)
@@ -62,7 +83,8 @@ class LocalRealtimeSpeechTest {
                 p.input.frames(27, voiced = false)
                 val samples = p.nextAudio()
                 assertEquals(700 * FRAME_BYTES / 2, samples.count { it == -0.0625f })
-                assertEquals(74 * FRAME_BYTES / 2, samples.count { it == 0f })
+                // The second turn also has nine pre-roll frames after the 720 ms endpoint.
+                assertEquals((74 + index * 9) * FRAME_BYTES / 2, samples.count { it == 0f })
                 p.answers.add("  $text  ")
             }
             texts.forEachIndexed { index, text ->
@@ -115,7 +137,8 @@ class LocalRealtimeSpeechTest {
             p.nextAudio()
             p.answers.add("Switch to Excel.")
             val early = p.nextEvent() as SpeechEvent.Partial
-            assertEquals("Switch to Excel.", early.earlyActionableClause)
+            assertEquals("Switch to Excel.", early.clauseUpdate?.text)
+            assertNull(early.earlyActionableClause)
             p.input.frames(60)
             it.commitNow()
             p.nextAudio()
@@ -123,6 +146,7 @@ class LocalRealtimeSpeechTest {
             val final = p.nextEvent() as SpeechEvent.Final
             assertEquals(early.itemId, final.itemId)
             assertEquals(early.turnSeq, final.turnSeq)
+            assertEquals(early.clauseUpdate?.copy(state = SpeechClause.State.Confirmed), final.clauseUpdate)
             assertTrue(final.text.endsWith("pears 9."))
         }
         assertTrue(p.events.isEmpty())
@@ -144,6 +168,24 @@ class LocalRealtimeSpeechTest {
         assertTrue(p.events.isEmpty())
     }
 
+    @Test fun localProbePreservesDictationAndRetractsWhenTheDecoderChangesItsMind() {
+        val p = Probe()
+        p.listen().use {
+            p.input.frames(30)
+            p.input.frames(10, voiced = false)
+            p.nextAudio()
+            p.answers.add("Switch to Atlas.")
+            val early = (p.nextEvent() as SpeechEvent.Partial).clauseUpdate!!
+            p.input.frames(20)
+            it.commitNow()
+            p.nextAudio()
+            p.answers.add("Type: Switch to Atlas.")
+            val final = p.nextEvent() as SpeechEvent.Final
+            assertEquals(early.copy(state = SpeechClause.State.Retracted), final.clauseUpdate)
+            assertEquals("Type: Switch to Atlas.", final.text)
+        }
+    }
+
     @Test fun standaloneStopCommitsAfterShortSilenceAndDecodesOnlyOnce() {
         val p = Probe()
         p.listen().use {
@@ -151,6 +193,8 @@ class LocalRealtimeSpeechTest {
             p.input.frames(10, voiced = false)
             p.nextAudio()
             p.answers.add("Stop nu!")
+            assertEquals("Stop nu!", (p.nextEvent() as SpeechEvent.Partial).clauseUpdate?.text)
+            p.input.frames(1, voiced = false)
             assertEquals("Stop nu!", (p.nextEvent() as SpeechEvent.Final).text)
             p.input.frames(50, voiced = false)
         }
@@ -222,7 +266,7 @@ class LocalRealtimeSpeechTest {
             assertEquals(140 * FRAME_BYTES / 2, p.nextAudio().count { sample -> sample != 0f })
             p.answers.add("Switch to Excel. Make a table of sales by day, with Monday 12 and")
             val partial = p.nextEvent() as SpeechEvent.Partial
-            assertEquals("Switch to Excel", partial.earlyActionableClause)
+            assertEquals("Switch to Excel.", partial.clauseUpdate?.text)
             p.input.frames(50)
             it.commitNow()
             p.nextAudio()

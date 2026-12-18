@@ -251,7 +251,7 @@ class RealtimeSpeechTest {
         assertTrue(secondKeywords.contains("Supabase"))
     }
 
-    @Test fun earlyActionableClauseEmitsForSafeBilingualMultiClauseAndBlocksSensitiveClauses() {
+    @Test fun structuralBoundariesDoNotDecideWhetherSpeechCanAuthorizeAnAction() {
         val safeMultiClauseCases = listOf(
             "Open GitHub and " to "Open GitHub",
             "Ga naar Marktplaats.nl en " to "Ga naar Marktplaats.nl",
@@ -264,7 +264,7 @@ class RealtimeSpeechTest {
             val analysis = BilingualClauseAnalyzer.analyze(partial, isSettling = false)
             assertEquals("Failed stableClause for '$partial'", expectedClause, analysis.stableClause)
             assertEquals("Failed earlyActionableClause for '$partial'", expectedClause, analysis.earlyActionableClause)
-            assertFalse("Unexpected sensitive flag for '$partial'", analysis.isLikelySensitive)
+            assertFalse("Unexpected sensitive flag for '$partial'", isConsequentialUtterance(partial))
         }
 
         val sensitiveCases = listOf(
@@ -275,9 +275,17 @@ class RealtimeSpeechTest {
             "Koop dit product en ",
         )
         for (partial in sensitiveCases) {
-            val analysis = BilingualClauseAnalyzer.analyze(partial, isSettling = false)
-            assertTrue("Expected sensitive flag for '$partial'", analysis.isLikelySensitive)
-            assertNull("Sensitive partial '$partial' must NEVER expose earlyActionableClause", analysis.earlyActionableClause)
+            assertTrue("Expected decision-layer veto for '$partial'", isConsequentialUtterance(partial))
+            Session().use { s ->
+                s.ready()
+                s.feed(speech, 10)
+                s.receive(delta("id", partial))
+                s.feed(silence, 6)
+                val observation = s.events.last() as SpeechEvent.Partial
+                assertEquals(partial, observation.text)
+                assertNull(observation.earlyActionableClause)
+                assertTrue(s.events.none { it is SpeechEvent.Final })
+            }
         }
     }
 

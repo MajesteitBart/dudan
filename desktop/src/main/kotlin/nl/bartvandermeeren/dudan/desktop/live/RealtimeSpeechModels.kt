@@ -209,65 +209,40 @@ internal data class PartialAnalysis(
     val stableText: String,
     val stableClause: String,
     val endpointHint: EndpointHint,
-    /** Non-null only when [stableClause] is safe and ready for provisional early execution. */
-    val earlyActionableClause: String? = null,
-    /** True when the utterance touches sensitive/irreversible boundaries (send, delete, buy, publish, merge, permissions). */
-    val isLikelySensitive: Boolean = false,
+    /** Compatibility accessor for callers that supply their own decision policy. */
+    val earlyActionableClause: String? = stableClause.ifEmpty { null },
 )
 
-/**
- * Pure structural English/Dutch partial transcript analyzer.
- *
- * Extracts:
- * - [PartialAnalysis.stableText]: word-boundary-committed prefix (never splits an in-flight word).
- * - [PartialAnalysis.stableClause]: earliest/longest completed clause prefix when a clean EN/NL
- *   clause boundary or brief settling pause is reached (always provisional; routing & safety live
- *   in the controller/decision gate, never here).
- * - [PartialAnalysis.endpointHint]: guides local adaptive commit silence duration.
- */
+/** Language structure only. Clause boundaries can include quoted, negated or sensitive speech. */
 internal object BilingualClauseAnalyzer {
     private val WHITESPACE = Regex("""\s+""")
-    private val CONTROL_SEPARATOR = Regex("""[,\s]+""")
-    private val HARD_STOPS = setOf(
-        "stop", "cancel", "abort", "halt", "annuleer", "stoppen",
-        "nee stop", "no stop", "ho stop", "wacht stop", "stop maar", "stop nu", "stop daarmee",
-        "stop please", "stop now", "cancel that", "abort that", "annuleer dat", "hou op", "kappen",
-        "never mind", "nevermind", "laat maar",
-    )
-    private val HOLD_CUES = setOf(
-        "wait", "no wait", "hold on", "no hold on", "hang on",
-        "wacht", "wacht even", "nee wacht", "nee wacht even",
-    )
-    private val DUTCH_MODAL_REQUEST = Regex(
-        """(?i)^(?:(?:hey|hé|hoi|dudan|clark|oké|nou)[,\s]+)*(?:kun|kan|wil|zou|kunt|wilt)\s+(?:je|jij|u)\b""",
-    )
+    private val DUTCH_MODALS = setOf("kun", "kan", "wil", "zou", "kunt", "wilt")
+    private val DUTCH_SUBJECTS = setOf("je", "jij", "u")
     private val DUTCH_NON_VERB_ENDINGS = setOf(
         "even", "misschien", "meteen", "alleen", "binnen", "beneden", "boven", "tussen",
         "documenten", "bestanden", "vensters", "instellingen", "berichten", "tabbladen",
     )
 
-    // In "Kun je de tweede pull request ... openen?" the infinitive often arrives after a pause.
-    // This only extends the endpoint, so an unusual ending can still complete on acoustic silence.
+    // Dutch inversion can leave the infinitive until after a pause.
     private fun incompleteDutchRequest(text: String): Boolean {
-        val lead = DUTCH_MODAL_REQUEST.find(text) ?: return false
-        val tail = text.substring(lead.range.last + 1).trim()
-        val last = normalizeWord(tail.substringAfterLast(' '))
+        val words = text.split(WHITESPACE, limit = 6).map(::normalizeWord)
+        val modal = words.indexOfFirst { it in DUTCH_MODALS }
+        if (modal < 0 || words.getOrNull(modal + 1) !in DUTCH_SUBJECTS) return false
+        val last = normalizeWord(text.substringAfterLast(' '))
         if (last == "gaan" || last == "zijn") return false
         return last.length < 4 || !last.endsWith("en") || last in DUTCH_NON_VERB_ENDINGS
     }
 
-    private fun controlPhrase(text: String): String =
-        text.lowercase().trim().trimEnd('.', '!', ',').replace(CONTROL_SEPARATOR, " ").trim()
-            .removePrefix("hey dudan ").removePrefix("dudan ")
+    // The existing conversation policy decides which complete control can preempt queue order.
+    private val controls = LocalCommandGrammar()
 
-    /** Only an entire, affirmative final can supersede an older committed turn. */
-    fun isHardStop(text: String): Boolean = controlPhrase(text) in HARD_STOPS
-
-    /** May temporarily hold work on a partial. A mention inside dictation is never a cue. */
-    fun isInterruptionCue(text: String): Boolean {
-        val phrase = controlPhrase(text)
-        return phrase in HARD_STOPS || phrase in HOLD_CUES
+    fun isHardStop(text: String): Boolean {
+        val phrase = text.trim().trimEnd('.', '!', ',')
+        if (phrase.length !in 1..64 || '?' in phrase) return false
+        return controls.match(phrase.removeSuffix(" dat"))?.singleOrNull() == LiveCommand.Stop
     }
+
+    fun isInterruptionCue(text: String): Boolean = isHardStop(text) || holdTask.matches(text.trim())
 
     // Abbreviations ending in '.' that do not end a sentence.
     private val NON_TERMINAL_ABBREVIATIONS = setOf(
@@ -295,28 +270,10 @@ internal object BilingualClauseAnalyzer {
         "en", "dan", "daarna", "terwijl", "ondertussen", "intussen",
     )
 
-    // Provisional / negated clause openers that must never early-execute before completion.
-    private val PROVISIONAL_OPENERS = setOf(
-        "if", "unless", "maybe", "perhaps", "don't", "dont", "never",
-        "als", "tenzij", "misschien", "niet", "nooit",
-    )
-
-    // Bilingual temporary-rule lead-ins that should hold across a comma pause until the action clause arrives.
-    private val RULE_OPENER_PREFIX = Regex(
-        """(?i)^(?:(?:hey|hi|ok|okay|oké|ja|nou|dudan|please|alsjeblieft)[,:\s]+)*(?:whenever\s+i\s+say|when\s+i\s+say|every\s+time\s+i\b|whenever\s+i\b|while\s+we(?:'re| are)\b|during\s+this\s+session\b|when\s+clark\b|whenever\s+clark\b|wanneer\s+ik\b|elke\s+keer\s+als\s+ik\b|telkens\s+als\s+ik\b|tijdens\s+(?:dit|deze)\b|als\s+clark\b)""",
-    )
-
-    // Bare vocative openers ("Hey Clark,", "Clark.", "Hey Dudan") that should wait across the vocative pause (720 ms).
-    private val BARE_VOCATIVE_OPENER = Regex(
-        """(?i)^(?:(?:hey|hi|hé|hoi|hallo|actually|eigenlijk)[,:\s]+)?(?:clark|dudan)[,.:;!?]*$""",
-    )
-
-    private val SENSITIVE_CLAUSE_PATTERNS = listOf(
-        Regex("""(?i)\b(?:send|verstuur|verzenden|stuur|mailen)\b"""),
-        Regex("""(?i)\b(?:delete|verwijder|verwijderen|wis|wissen|erase|remove permanently)\b"""),
-        Regex("""(?i)\b(?:pay|betaal|betalen|buy|purchase|koop|kopen|bestel|bestellen|transfer|overmaken)\b"""),
-        Regex("""(?i)\b(?:publish|publiceer|publiceren|merge|deploy|release|shutdown|wipe|format)\b"""),
-        Regex("""(?i)\b(?:permission|permissions|toestemming|rechten|grant|revoke|approve|bevestig)\b"""),
+    // A subordinate clause without its main clause often ends at a hesitation.
+    private val SUBORDINATORS = setOf(
+        "when", "whenever", "while", "if", "unless", "during", "before", "after",
+        "als", "wanneer", "terwijl", "tenzij", "tijdens", "voordat", "nadat",
     )
 
     // Discourse openers or vocatives that should not be emitted alone as a completed clause on a comma.
@@ -337,51 +294,12 @@ internal object BilingualClauseAnalyzer {
         "omlaag", "omhoog", "rechts", "links", "weer", "heen", "laag", "hoog",
     )
 
-    // Common English and Dutch phrasal/separable verbs whose trailing particle completes a command
-    // (e.g. "Zoom in", "Hold on", "Log uit", "Zet aan", "Ga door") rather than dangling for an object.
-    private val COMPLETE_PHRASAL_PAIRS = setOf(
-        "zoom in", "zoom out", "zoom uit",
-        "log in", "log out", "log uit", "sign in", "sign out",
-        "hold on", "hang on", "move on", "carry on",
-        "turn on", "turn off", "switch on", "switch off",
-        "zet aan", "zet uit", "doe aan", "doe uit",
-        "ga door", "ga uit", "sluit af", "kijk uit", "vul in",
-    )
-
     fun analyze(rawText: String, isSettling: Boolean): PartialAnalysis {
-        if (rawText.isBlank()) {
-            return PartialAnalysis("", "", EndpointHint.None, earlyActionableClause = null, isLikelySensitive = false)
-        }
-        val trimmed = rawText.trim()
-        val hint = classifyEndpointHint(trimmed)
+        if (rawText.isBlank()) return PartialAnalysis("", "", EndpointHint.None)
+        val hint = classifyEndpointHint(rawText.trim())
         val stableText = extractStableText(rawText, isSettling)
         val stableClause = extractStableClause(stableText, hint, isSettling)
-        val sensitive = isSensitiveText(trimmed) || (stableClause.isNotEmpty() && isSensitiveText(stableClause))
-        val earlyActionable = if (stableClause.isNotEmpty() && !sensitive &&
-            !isProvisionalOrNegated(stableClause) && !isIncompleteRuleOpener(stableClause)
-        ) {
-            stableClause
-        } else {
-            null
-        }
-        return PartialAnalysis(
-            stableText = stableText,
-            stableClause = stableClause,
-            endpointHint = hint,
-            earlyActionableClause = earlyActionable,
-            isLikelySensitive = sensitive,
-        )
-    }
-
-    private fun isSensitiveText(text: String): Boolean =
-        CommandDslParser.isRiskyLabel(text) || SENSITIVE_CLAUSE_PATTERNS.any { it.containsMatchIn(text) }
-
-    private fun isProvisionalOrNegated(clause: String): Boolean {
-        val words = clause.trim().split(WHITESPACE).map(::normalizeWord).filter { it.isNotEmpty() }
-        if (words.isEmpty()) return true
-        if (words[0] in PROVISIONAL_OPENERS) return true
-        if (words.size >= 2 && words[0] == "do" && words[1] == "not") return true
-        return false
+        return PartialAnalysis(stableText, stableClause, hint)
     }
 
     private fun extractStableText(rawText: String, isSettling: Boolean): String {
@@ -394,15 +312,21 @@ internal object BilingualClauseAnalyzer {
         return if (cut <= 0) "" else rawText.substring(0, cut).trim()
     }
 
-    internal fun isIncompleteRuleOpener(trimmed: String): Boolean {
-        if (trimmed.isEmpty() || trimmed.endsWith('?')) return false
-        if (!RULE_OPENER_PREFIX.containsMatchIn(trimmed)) return false
-        return !LiveRuleEngine.looksLikeRuleStatement(trimmed)
+    private fun isVocative(text: String): Boolean {
+        val words = text.split(WHITESPACE, limit = 3)
+        return words.size <= 2 && normalizeWord(words.last()) in setOf("clark", "dudan") &&
+            (words.size == 1 || normalizeWord(words.first()) in NON_ACTIONABLE_OPENERS)
+    }
+
+    private fun subordinateOnly(text: String): Boolean {
+        if (text.endsWith('?')) return false
+        val first = normalizeWord(text.substringBefore(' '))
+        return first in SUBORDINATORS && text.trimEnd('.', '!', ',', ';', ':').none { it in ",;:!?" }
     }
 
     private fun classifyEndpointHint(trimmed: String): EndpointHint {
         if (trimmed.isEmpty()) return EndpointHint.None
-        if (BARE_VOCATIVE_OPENER.matches(trimmed)) {
+        if (isVocative(trimmed)) {
             return EndpointHint.Hesitation
         }
         if (trimmed.endsWith("...") || trimmed.endsWith("…") ||
@@ -411,7 +335,7 @@ internal object BilingualClauseAnalyzer {
         ) {
             return EndpointHint.Hesitation
         }
-        if (isIncompleteRuleOpener(trimmed) || incompleteDutchRequest(trimmed)) {
+        if (subordinateOnly(trimmed) || incompleteDutchRequest(trimmed)) {
             return EndpointHint.Hesitation
         }
         val lastChar = trimmed.last()
@@ -437,7 +361,9 @@ internal object BilingualClauseAnalyzer {
 
     private fun endsWithCompletePhrasalPair(words: List<String>): Boolean {
         if (words.size < 2) return false
-        return "${words[words.size - 2]} ${words[words.size - 1]}" in COMPLETE_PHRASAL_PAIRS
+        // A final Dutch separable particle or English adverb can complete a short predicate.
+        return words.size == 2 && (words.last() in setOf("in", "uit", "aan", "door") ||
+            words.last() == "on" && holdTask.matches(words.joinToString(" ")))
     }
 
     private fun extractStableClause(
@@ -452,7 +378,7 @@ internal object BilingualClauseAnalyzer {
                 return stableText
             }
         }
-        // Scan for the longest completed clause boundary inside stableText while still speaking.
+        // Only the first independent clause can be proposed. Never fold later work into it.
         var best = ""
 
         // 1. Terminal punctuation boundaries ('.', '?', '!', ';')
@@ -464,7 +390,7 @@ internal object BilingualClauseAnalyzer {
             if ((ch == '?' || ch == '!' || ch == ';') && (atEnd || followedBySpace)) {
                 val candidate = stableText.substring(0, i + 1).trim()
                 if (isValidStandaloneClause(candidate, allowSingleWord = true)) {
-                    best = candidate
+                    if (best.isEmpty()) best = candidate
                 }
             } else if (ch == '.' && (atEnd || followedBySpace)) {
                 val isEllipsis = (i > 0 && stableText[i - 1] == '.') || (!atEnd && stableText[i + 1] == '.')
@@ -474,7 +400,7 @@ internal object BilingualClauseAnalyzer {
                     if (lastToken !in NON_TERMINAL_ABBREVIATIONS &&
                         isValidStandaloneClause(candidate, allowSingleWord = true)
                     ) {
-                        best = candidate
+                        if (best.isEmpty()) best = candidate
                     }
                 }
             }
@@ -486,7 +412,7 @@ internal object BilingualClauseAnalyzer {
         while (i < stableText.length) {
             if (stableText[i] == ',' && (i == stableText.lastIndex || stableText[i + 1].isWhitespace())) {
                 val candidate = stableText.substring(0, i).trim()
-                if (candidate.length > best.length && isValidStandaloneClause(candidate, allowSingleWord = false)) {
+                if ((best.isEmpty() || candidate.length < best.length) && isValidStandaloneClause(candidate, allowSingleWord = false)) {
                     best = candidate
                 }
             }
@@ -508,7 +434,7 @@ internal object BilingualClauseAnalyzer {
                 if (nextWord in PAIRED_RIGHT_WORDS || (idx <= 3 && nextWord == null)) continue
             }
             val candidate = stableText.substring(0, tokens[idx].start).trimEnd(' ', ',', ';', ':')
-            if (candidate.length > best.length && isValidStandaloneClause(candidate, allowSingleWord = false)) {
+            if ((best.isEmpty() || candidate.length < best.length) && isValidStandaloneClause(candidate, allowSingleWord = false)) {
                 best = candidate
             }
         }
@@ -518,7 +444,7 @@ internal object BilingualClauseAnalyzer {
 
     private fun isValidStandaloneClause(candidate: String, allowSingleWord: Boolean): Boolean {
         val trimmed = candidate.trim()
-        if (BARE_VOCATIVE_OPENER.matches(trimmed) || incompleteDutchRequest(trimmed)) return false
+        if (isVocative(trimmed) || incompleteDutchRequest(trimmed) || subordinateOnly(trimmed)) return false
         val hasTerminalPunct = trimmed.endsWith('.') && !trimmed.endsWith("...") ||
             trimmed.endsWith('?') || trimmed.endsWith('!')
         val cleaned = trimmed.trimEnd('.', '?', '!', ';', ',', ':').trim()
