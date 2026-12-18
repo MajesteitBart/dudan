@@ -16,6 +16,50 @@ import org.junit.rules.TemporaryFolder
 class LiveSpeechTraceTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun revisedWindowNameIsRoutedInFullAfterAnEarlyFocus() = runTest {
+        lateinit var emit: (SpeechEvent) -> Unit
+        val helper = FakeLiveHelper(allWindows = listOf(HelperWindow(1, "Atlas", "atlas.exe"))).apply { start() }
+        val focused = mutableListOf<String>()
+        val decisions = mutableListOf<String>()
+        val conversation = LiveConversation(
+            backgroundScope, helper, LiveMemory(),
+            factory = { _, callback ->
+                emit = callback
+                object : RealtimeSpeech {
+                    override fun start() = callback(SpeechEvent.Ready)
+                    override fun close() {}
+                }
+            },
+            gate = object : DecisionBackend {
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    decisions += input.utterance
+                    return DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.Ignore)
+                }
+            },
+            approvals = LiveApprovals(), acting = { false }, release = {},
+            focus = { window, _ -> focused += window.title },
+            execute = { _, _ -> error("unexpected command") }, answer = { _, _ -> "" },
+        )
+        try {
+            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fixture"), shareImmediately = true)
+            runCurrent()
+            val prefix = "Focus Atlas"
+            val update = SpeechClause("id", 1, 2, prefix, 0, 100, 200)
+            emit(SpeechEvent.Partial(prefix, "id", stableText = prefix, revision = 1, turnSeq = 1))
+            runCurrent()
+            assertTrue(focused.isEmpty())
+            emit(SpeechEvent.Partial(prefix, "id", prefix, prefix, 2, 1, clauseUpdate = update))
+            runCurrent()
+            assertEquals(listOf("Atlas"), focused)
+            emit(SpeechEvent.Final("Focus Atlas Pro", "id", 1, clauseUpdate = update.copy(state = SpeechClause.State.Retracted)))
+            runCurrent()
+            assertEquals(listOf("Focus Atlas Pro"), decisions)
+            assertEquals(listOf("Atlas"), focused)
+        } finally {
+            conversation.stop()
+        }
+    }
+
     @Test fun revisionsAndDelayedDecisionsKeepTheirTurnsButApprovalRepliesStayPrivate() = runTest {
         val trace = LiveTrace(backgroundScope, folder.root)
         val prefs = LivePrefs(enabled = true, openAiApiKey = "synthetic-key")

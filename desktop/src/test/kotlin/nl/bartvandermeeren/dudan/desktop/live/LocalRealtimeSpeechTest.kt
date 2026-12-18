@@ -177,12 +177,12 @@ class LocalRealtimeSpeechTest {
             p.answers.add("Switch to Atlas.")
             val early = (p.nextEvent() as SpeechEvent.Partial).clauseUpdate!!
             p.input.frames(20)
-            it.commitNow()
+            p.input.frames(15, voiced = false)
             p.nextAudio()
-            p.answers.add("Type: Switch to Atlas.")
+            p.answers.add("Type Switch to Atlas.")
             val final = p.nextEvent() as SpeechEvent.Final
             assertEquals(early.copy(state = SpeechClause.State.Retracted), final.clauseUpdate)
-            assertEquals("Type: Switch to Atlas.", final.text)
+            assertEquals("Type Switch to Atlas.", final.text)
         }
     }
 

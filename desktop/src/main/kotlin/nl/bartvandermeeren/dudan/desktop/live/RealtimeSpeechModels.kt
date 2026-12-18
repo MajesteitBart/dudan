@@ -144,7 +144,7 @@ enum class SpeechFailure(val retryable: Boolean) {
 
 /** Configuration for [OpenAiRealtimeSpeech]. All fields have fast bilingual English/Dutch defaults. */
 data class RealtimeSpeechConfig(
-    val delay: TranscriptionDelay = TranscriptionDelay.Low,
+    val delay: TranscriptionDelay = configuredDelay(),
     val languages: List<String> = defaultBilingualLanguages(),
     val prompt: String = DEFAULT_BILINGUAL_PROMPT,
     val keywords: List<String> = DEFAULT_KEYWORDS,
@@ -165,6 +165,8 @@ data class RealtimeSpeechConfig(
     /** Session configuration only. Audio buffer messages never enter this callback. */
     val onSessionUpdate: ((String) -> Unit)? = null,
     val onServerStatus: ((type: String, item: String?, code: String?) -> Unit)? = null,
+    /** Borrowed frame and its unnormalized PCM16 RMS for the optional parallel listener. */
+    val onMeasuredFrame: ((ByteArray, Double) -> Unit)? = null,
 ) {
     init {
         require(languages.isNotEmpty() && languages.all { it.isNotBlank() })
@@ -172,6 +174,9 @@ data class RealtimeSpeechConfig(
     }
 
     companion object {
+        internal fun configuredDelay(value: String? = System.getenv("DUDAN_LIVE_TRANSCRIPTION_DELAY")) =
+            if (value?.trim().equals("minimal", ignoreCase = true)) TranscriptionDelay.Minimal else TranscriptionDelay.Low
+
         const val DEFAULT_BILINGUAL_PROMPT =
             "Strictly bilingual English and Dutch (Netherlands / Nederlands) Windows desktop commands and dictation ONLY. Keep whichever of English or Dutch is spoken without translating. Never output Afrikaans, West Frisian (Frysk), German, or any other language."
         val DEFAULT_KEYWORDS = listOf(
@@ -209,9 +214,11 @@ internal data class PartialAnalysis(
     val stableText: String,
     val stableClause: String,
     val endpointHint: EndpointHint,
-    /** Compatibility accessor for callers that supply their own decision policy. */
-    val earlyActionableClause: String? = stableClause.ifEmpty { null },
-)
+) {
+    /** Legacy non-streaming callers still use the conversation's risk veto. */
+    val earlyActionableClause: String?
+        get() = stableClause.takeIf { it.isNotEmpty() && !isConsequentialUtterance(stableText) }
+}
 
 /** Language structure only. Clause boundaries can include quoted, negated or sensitive speech. */
 internal object BilingualClauseAnalyzer {
@@ -242,7 +249,7 @@ internal object BilingualClauseAnalyzer {
         return controls.match(phrase.removeSuffix(" dat"))?.singleOrNull() == LiveCommand.Stop
     }
 
-    fun isInterruptionCue(text: String): Boolean = isHardStop(text) || holdTask.matches(text.trim())
+    fun isInterruptionCue(text: String): Boolean = isHardStop(text) || isConversationHold(text)
 
     // Abbreviations ending in '.' that do not end a sentence.
     private val NON_TERMINAL_ABBREVIATIONS = setOf(
@@ -363,7 +370,7 @@ internal object BilingualClauseAnalyzer {
         if (words.size < 2) return false
         // A final Dutch separable particle or English adverb can complete a short predicate.
         return words.size == 2 && (words.last() in setOf("in", "uit", "aan", "door") ||
-            words.last() == "on" && holdTask.matches(words.joinToString(" ")))
+            words.last() == "on" && isConversationHold(words.joinToString(" ")))
     }
 
     private fun extractStableClause(
@@ -383,14 +390,14 @@ internal object BilingualClauseAnalyzer {
 
         // 1. Terminal punctuation boundaries ('.', '?', '!', ';')
         var i = 0
-        while (i < stableText.length) {
+        while (i < stableText.length && best.isEmpty()) {
             val ch = stableText[i]
             val atEnd = i == stableText.lastIndex
             val followedBySpace = !atEnd && stableText[i + 1].isWhitespace()
             if ((ch == '?' || ch == '!' || ch == ';') && (atEnd || followedBySpace)) {
                 val candidate = stableText.substring(0, i + 1).trim()
                 if (isValidStandaloneClause(candidate, allowSingleWord = true)) {
-                    if (best.isEmpty()) best = candidate
+                    best = candidate
                 }
             } else if (ch == '.' && (atEnd || followedBySpace)) {
                 val isEllipsis = (i > 0 && stableText[i - 1] == '.') || (!atEnd && stableText[i + 1] == '.')
@@ -400,7 +407,7 @@ internal object BilingualClauseAnalyzer {
                     if (lastToken !in NON_TERMINAL_ABBREVIATIONS &&
                         isValidStandaloneClause(candidate, allowSingleWord = true)
                     ) {
-                        if (best.isEmpty()) best = candidate
+                        best = candidate
                     }
                 }
             }

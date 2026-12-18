@@ -41,6 +41,7 @@ internal class RealtimeTranscripts {
         val deltaEvents: MutableSet<String> = mutableSetOf(),
         val clauses: SpeechClauseTracker = SpeechClauseTracker(),
         var analysis: PartialAnalysis? = null,
+        var pauseObserved: Boolean = false,
         var revision: Int = 0,
         var lastEmittedSettling: Boolean = false,
         var final: String? = null,
@@ -149,19 +150,30 @@ internal class RealtimeTranscripts {
     }
 
     /** The audio clock advances between provider deltas, including during uninterrupted speech. */
-    fun onAudioFrame(now: Long, timing: TurnAudioTiming, settling: Boolean = false): SpeechEvent.Partial? {
-        val id = activeUncommittedId ?: return null
+    fun onAudioFrame(
+        now: Long, timing: TurnAudioTiming, settling: Boolean = false, idle: Boolean = false,
+    ): SpeechEvent.Partial? {
+        // Some providers only stream after commit. Never speculate about the owner of buffered
+        // deltas or bring back a prior turn after a new capture has started.
+        val slot = if (idle) pending.singleOrNull()?.takeIf {
+            !it.discarded && it.turnSeq == nextTurnSeq && now - it.committedAtMs < RESULT_DEADLINE_MS
+        } else null
+        val id = activeUncommittedId ?: slot?.acknowledgedId ?: return null
         val turn = turns[id] ?: return null
         if (turn.final != null || turn.partial.isEmpty() || turn.heldPartial) return null
-        if (settling && turn.lastEmittedSettling || !settling && !turn.clauses.due(now)) return null
+        if (settling) turn.pauseObserved = true
+        if (!idle && timing.speechEndMs == 0L) turn.pauseObserved = false
+        val paused = (slot != null || turn.pauseObserved) && !turn.lastEmittedSettling &&
+            turn.clauses.tailQuiet(now)
+        if (!paused && !turn.clauses.due(now)) return null
         val raw = turn.partial.toString()
-        val analysis = if (settling) BilingualClauseAnalyzer.analyze(raw, isSettling = true)
+        val analysis = if (paused) BilingualClauseAnalyzer.analyze(raw, isSettling = true)
             else turn.analysis ?: return null
         val update = turn.clauses.propose(
-            id, turn.turnSeq, turn.revision + 1, raw, now, if (settling) analysis.stableClause else "",
+            id, turn.turnSeq, turn.revision + 1, raw, now, if (paused) analysis.stableClause else "",
         )
-        if (!settling && update == null) return null
-        if (settling) turn.lastEmittedSettling = true
+        if (!paused && update == null) return null
+        if (paused) turn.lastEmittedSettling = true
         turn.revision++
         return SpeechEvent.Partial(
             text = raw,
@@ -170,8 +182,8 @@ internal class RealtimeTranscripts {
             stableClause = update?.text.orEmpty(),
             revision = turn.revision,
             turnSeq = turn.turnSeq,
-            isSettling = settling,
-            timing = SpeechTiming(
+            isSettling = paused,
+            timing = slot?.timingAt(now) ?: SpeechTiming(
                 speechStartMs = timing.speechStartMs,
                 speechEndMs = timing.speechEndMs,
                 committedMs = 0L,
@@ -374,7 +386,12 @@ internal class RealtimeTranscripts {
             slot.acknowledgedId?.let { turns[it]?.final }?.let(BilingualClauseAnalyzer::isHardStop) == true
         }
         if (stop != null) {
-            while (pending.first() !== stop) retire(pending.removeFirst())
+            while (pending.first() !== stop) {
+                val old = pending.removeFirst()
+                val reset = reset(old, now)
+                if (reset.clauseUpdate != null) add(reset)
+                retire(old)
+            }
         }
 
         // Empty completions revoke provisional text immediately, even behind a missing final.

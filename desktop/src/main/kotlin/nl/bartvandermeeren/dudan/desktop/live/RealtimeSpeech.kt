@@ -193,7 +193,8 @@ class OpenAiRealtimeSpeech internal constructor(
     private val detector = RealtimeVoiceDetector(
         append = { pcm ->
             val audio = Base64.getEncoder().encodeToString(pcm)
-            send("""{"type":"input_audio_buffer.append","audio":"$audio"}""")
+            val payload = """{"type":"input_audio_buffer.append","audio":"$audio"}"""
+            send(payload, payload.length.toLong()) // Base64 and the envelope are ASCII.
         },
         commit = { timing ->
             transcripts.committedLocally(now(), timing)
@@ -355,10 +356,10 @@ class OpenAiRealtimeSpeech internal constructor(
         config.onSessionUpdate?.invoke(update)
     }
 
-    private fun send(payload: String) {
+    private fun send(payload: String, byteLength: Long = utf8ByteLength(payload)) {
         val ws = checkNotNull(socket)
         // Abort instead of delivering a backlog of old commands.
-        if (ws.queueSize() + utf8ByteLength(payload) > 64 * 1024) throw SpeechFault(SpeechFailure.Backpressure)
+        if (ws.queueSize() + byteLength > 64 * 1024) throw SpeechFault(SpeechFailure.Backpressure)
         if (!ws.send(payload)) throw SpeechFault(SpeechFailure.Connection)
     }
 
@@ -473,7 +474,9 @@ class OpenAiRealtimeSpeech internal constructor(
         try {
             if (synchronized(lock) { closed }) return
             device.start(
-                capture = { frame ->
+                capture = capture@{ frame ->
+                    if (frame.size != FRAME_BYTES) return@capture fail(SpeechFailure.Microphone)
+                    val rms = frameRms(frame)
                     guarded {
                         if (microphone !== device) return@guarded
                         lastActivity = now()
@@ -482,9 +485,12 @@ class OpenAiRealtimeSpeech internal constructor(
                             stage(SpeechStage.FirstFrame)
                         }
                         config.onPcmFrame?.let { runCatching { it(frame) } }
-                        detector.capture(frame)
-                        if (!closed && detector.speaking) {
-                            transcripts.onAudioFrame(lastActivity, detector.currentTiming())?.let(onEvent)
+                        config.onMeasuredFrame?.let { runCatching { it(frame, rms) } }
+                        detector.capture(frame, rms)
+                        if (!closed && (detector.speaking || transcripts.hasPendingCommits())) {
+                            transcripts.onAudioFrame(
+                                lastActivity, detector.currentTiming(), idle = !detector.speaking,
+                            )?.let(onEvent)
                         }
                     }
                 },
@@ -514,11 +520,16 @@ class OpenAiRealtimeSpeech internal constructor(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            // Parsing does not need session state. Keep it off the microphone's lock.
+            val message = try {
+                require(text.length <= 128 * 1024)
+                Json.parseToJsonElement(text).jsonObject
+            } catch (_: Exception) {
+                return fail(SpeechFailure.Protocol)
+            }
             var openDevice = false
             guarded {
                 val events: List<SpeechEvent>
-                require(text.length <= 128 * 1024)
-                val message = Json.parseToJsonElement(text).jsonObject
                 val type = message.requiredText("type")
                 if (type == "error" || type == "input_audio_buffer.committed" || type.endsWith(".completed") || type.endsWith(".failed")) {
                     config.onServerStatus?.invoke(type, (message["item_id"] as? JsonPrimitive)?.contentOrNull,

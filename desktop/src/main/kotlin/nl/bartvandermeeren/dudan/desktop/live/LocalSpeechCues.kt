@@ -25,7 +25,7 @@ internal fun liveCountChange(text: String): Int? {
     val boundary = value.indexOfLast { it == '.' || it == ',' || it == '!' }
     if (boundary >= 0) {
         val preface = value.take(boundary).trim()
-        if (preface != "actually" && !holdTask.matches(preface)) return null
+        if (preface != "actually" && !isConversationHold(preface)) return null
     }
     val words = value.substring(boundary + 1).split(' ', '\t').filter(String::isNotEmpty)
     if (words.size !in 2..4) return null
@@ -122,11 +122,11 @@ internal class LocalSpeechCues(
         System.nanoTime() - prefix.at > 1_000_000_000L
 
     @Synchronized
-    fun feed(pcm: ByteArray) {
+    fun feed(pcm: ByteArray, rms: Double? = null) {
         if (!started || closed) return
         if (pcm.size != FRAME_BYTES) return reset()
         audioMs += REALTIME_FRAME_MS
-        detector.capture(pcm)
+        detector.capture(pcm, rms ?: frameRms(pcm))
         if (detector.speaking && detector.currentTiming().speechEndMs == 0L) revision++
     }
 

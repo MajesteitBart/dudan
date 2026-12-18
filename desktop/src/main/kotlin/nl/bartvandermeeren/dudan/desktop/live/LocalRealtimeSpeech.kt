@@ -165,19 +165,21 @@ internal class LocalRealtimeSpeech(
                 if (request.timing == null) {
                     if (captureTurn != request.turn || !detector.speaking) return@synchronized
                     if (revision != request.revision) return@synchronized
+                    if (!request.prefixOnly && request.pcm.size <= REALTIME_RATE * 2 * 3 &&
+                        cachedText.none { it in ",;:" }
+                    ) {
+                        localHint = analysis.endpointHint
+                        detector.onTranscriptUpdated()
+                        // If decoding outlasted the pause, let the queued final reconcile the
+                        // previous proposal. Do not consume a retraction without delivering it.
+                        if (!detector.speaking) return@synchronized
+                    }
                     val turn = sequence + 1
                     val time = now()
                     val prefix = analysis.stableClause
                     val change = clauses.observe(cachedText, prefix, time) ?: clauses.propose(
                         "local-$turn", turn, partialRevision + 1, cachedText, time, prefix,
                     )
-                    if (!request.prefixOnly && request.pcm.size <= REALTIME_RATE * 2 * 3 &&
-                        cachedText.none { it in ",;:" }
-                    ) {
-                        localHint = analysis.endpointHint
-                        detector.onTranscriptUpdated()
-                        if (!detector.speaking) return@synchronized
-                    }
                     if (change != null) {
                         val timing = detector.currentTiming()
                         onEvent(SpeechEvent.Partial(

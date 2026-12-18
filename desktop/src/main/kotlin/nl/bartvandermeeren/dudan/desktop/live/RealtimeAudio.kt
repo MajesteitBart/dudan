@@ -14,6 +14,17 @@ internal const val REALTIME_RATE = 24_000
 internal const val REALTIME_FRAME_MS = 20
 internal const val FRAME_BYTES = REALTIME_RATE * 2 / (1_000 / REALTIME_FRAME_MS) // 20 ms of mono PCM16-LE (960 bytes)
 
+/** Unnormalized PCM16 RMS, shared by the independent cloud and local voice detectors. */
+internal fun frameRms(frame: ByteArray): Double {
+    require(frame.size == FRAME_BYTES)
+    var energy = 0L
+    for (i in frame.indices step 2) {
+        val sample = (frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 255)
+        energy += sample.toLong() * sample
+    }
+    return sqrt(energy.toDouble() / (FRAME_BYTES / 2))
+}
+
 internal data class CaptureSpec(
     val format: AudioFormat,
     val decimation: Int,
@@ -378,14 +389,8 @@ internal class RealtimeVoiceDetector(
         }
     }
 
-    fun capture(frame: ByteArray) {
+    fun capture(frame: ByteArray, rms: Double = frameRms(frame)) {
         require(frame.size == FRAME_BYTES)
-        var energy = 0L
-        for (i in frame.indices step 2) {
-            val sample = (frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 255)
-            energy += sample.toLong() * sample.toLong()
-        }
-        val rms = sqrt(energy.toDouble() / (frame.size / 2))
         recentRms += (rms - recentRms) * 0.05
         onLevel?.let { cb ->
             val normalized = sqrt(((rms / 32_768.0) * 8.5).coerceIn(0.0, 1.0)).toFloat()

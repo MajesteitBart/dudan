@@ -67,6 +67,9 @@ internal class SpeechClauseTracker {
     fun settled(now: Long): Boolean =
         deltas >= 2 && now - lastDeltaMs >= cadenceMs.coerceIn(60L, 120L)
 
+    fun tailQuiet(now: Long): Boolean =
+        previous.isNotBlank() && now - lastDeltaMs >= (cadenceMs / 2).coerceIn(40L, 80L)
+
     fun propose(
         itemId: String, turnSeq: Long, revision: Int, raw: String, now: Long,
         pausedPrefix: String = "",
@@ -83,9 +86,17 @@ internal class SpeechClauseTracker {
     fun resolve(final: String): SpeechClause? {
         val proposal = active ?: return null
         active = null
+        // A word boundary alone is insufficient. "Open Mail Pro" changes the destination of
+        // "Open Mail", whereas "Open Mail and read this" keeps the first clause intact.
+        val text = final.trim()
+        val stem = proposal.text.trimEnd('.', '!', '?', ';', ',')
+        val confirmed = retainsClause(text, proposal.text) && (
+            text.trimEnd('.', '!', '?', ';', ',').equals(stem, true) ||
+                BilingualClauseAnalyzer.analyze("$text ", isSettling = false).stableClause
+                    .trimEnd('.', '!', '?', ';', ',').equals(stem, true)
+            )
         return proposal.copy(
-            state = if (retainsClause(final.trimStart(), proposal.text)) SpeechClause.State.Confirmed
-            else SpeechClause.State.Retracted,
+            state = if (confirmed) SpeechClause.State.Confirmed else SpeechClause.State.Retracted,
         )
     }
 

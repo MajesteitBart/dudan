@@ -40,7 +40,8 @@ private val bareFocusClause = Regex(
 private val continuation = Regex("""(?i)^[,.;:\s]*(?:(?:and|en)\s+(?:then|dan|also|ook)\s+|(?:and|en|daarna|then)\s+)""")
 private val redirectPrefix = Regex("""(?i)^(?:actually|instead|no(?:[,.:!\s]+wait)?|nee(?:[,.:!\s]+(?:toch|wacht(?: even)?))?|toch|laat maar)[,.:!\s]+""")
 private val spokenBoundary = Regex("""[.,;!?]\s+""")
-internal val holdTask = Regex("""(?i)^(?:(?:hey )?dudan[,.:!\s]+)?(?:(?:no[,.:!\s]+)?(?:hold on|wait)|never mind|nevermind|(?:nee[,.:!\s]+)?wacht(?: even)?|laat maar)[.!]?$""")
+private val holdTask = Regex("""(?i)^(?:(?:hey )?dudan[,.:!\s]+)?(?:(?:no[,.:!\s]+)?(?:hold on|wait)|never mind|nevermind|(?:nee[,.:!\s]+)?wacht(?: even)?|laat maar)[.!]?$""")
+internal fun isConversationHold(text: String): Boolean = holdTask.matches(text.trim())
 private val approvalResponse = Regex("""(?i)(?:(?:yes|ja)[,\s]+)?(?:approve|bevestig)[,\s]+(.+?)[.!]?""")
 private val spokenSeparators = Regex("""[,\s]+""")
 
@@ -523,6 +524,8 @@ internal class LiveConversation(
         if (update?.state != SpeechClause.State.Retracted) return
         val turn = unfinished[update.itemId] ?: return
         turn.focusing?.cancel()
+        turn.executedPrefix = null
+        turn.focused = null
         research?.discardPreview(turn.number)
     }
 
