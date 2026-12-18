@@ -35,6 +35,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -404,6 +405,7 @@ interface LiveHelper {
         throw UnsupportedOperationException("Helper does not support strokes")
     }
     suspend fun scroll(dx: Int, dy: Int, x: Int? = null, y: Int? = null, gen: Long? = null)
+    suspend fun excelTable(table: LiveCommand.ExcelTable, gen: Long): Unit = error("Excel is unavailable")
     suspend fun typeText(text: String, gen: Long? = null)
     suspend fun typeBrowserAddress(url: String, gen: Long) = typeText(url, gen)
     suspend fun press(chord: String, gen: Long? = null)
@@ -1213,6 +1215,17 @@ class NativeHelperClient(
         })
     }
 
+    override suspend fun excelTable(table: LiveCommand.ExcelTable, gen: Long) {
+        check("excel_table" in capabilities)
+        call(buildJsonObject {
+            put("cmd", "excel_table")
+            put("gen", gen)
+            put("headers", JsonArray(table.headers.map { JsonPrimitive(it) }))
+            put("rows", JsonArray(table.rows.map { JsonArray(it) }))
+            table.barTitle?.let { put("bar_title", it) }
+        })
+    }
+
     override suspend fun typeText(text: String, gen: Long?) = sendText(text, gen, false)
     override suspend fun typeBrowserAddress(url: String, gen: Long) = sendText(url, gen, true)
 
@@ -1438,7 +1451,7 @@ class NativeHelperClient(
     companion object {
         private const val EXE_NAME = "dudan-live-helper.exe"
         private val GUARDED_INPUT_COMMANDS = setOf(
-            "click", "move", "drag", "stroke", "scroll", "type_text", "press",
+            "click", "move", "drag", "stroke", "scroll", "type_text", "excel_table", "press",
             "focus_window", "arrange_window", "launch_app",
         )
 

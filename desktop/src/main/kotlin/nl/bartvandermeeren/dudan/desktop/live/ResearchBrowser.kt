@@ -7,6 +7,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private val browsers = setOf("chrome", "msedge", "brave", "firefox", "zen")
+internal fun HelperWindow.isResearchBrowser() = process.lowercase().removeSuffix(".exe") in browsers
+
 private val address = Regex(
     """(?i)\b(?:address (?:and search )?bar|adres(?:- en zoek)?balk|search or enter|zoeken of|search with)\b""",
 )

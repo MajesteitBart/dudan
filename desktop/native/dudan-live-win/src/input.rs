@@ -284,7 +284,7 @@ impl Action<'_> {
         Ok(())
     }
 
-    fn commit<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    pub(crate) fn commit<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         self.with_ownership(self.ticket.gen, || {
             if !self.ticket.fresh() {
                 return Err("stale frame".into());
@@ -909,6 +909,11 @@ pub fn type_text(
     );
     let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
     let total_chars = chars.len();
+    // In a worksheet Tab moves right, and Return after tabbing starts the next row.
+    // The soft line break used by chat editors would move up and overwrite a cell.
+    let worksheet_rows = text.contains('\t')
+        && text.contains('\n')
+        && crate::excel::focused_grid(foreground).is_some();
     let hkl = foreground_keyboard_layout();
     let caps_lock_on = unsafe { (GetKeyState(0x14) & 1) != 0 };
 
@@ -926,10 +931,8 @@ pub fn type_text(
         let is_last = idx + 1 == total_chars;
         match ch {
             '\n' => {
-                // Insert a soft line break (Shift+Enter) rather than bare Return so typing
-                // multiline text into chat composers never submits unconfirmed messages.
                 let inputs = line_break_inputs();
-                send_paced_vk_sequence(&inputs, guard)?;
+                send_paced_vk_sequence(row_break_keys(&inputs, worksheet_rows), guard)?;
                 prev_was_vk = true;
                 if !is_last {
                     thread::sleep(Duration::from_millis(VK_GAP_MS));
@@ -988,6 +991,14 @@ pub fn type_text(
         }
     }
     Ok(())
+}
+
+fn row_break_keys(keys: &[INPUT; 4], worksheet_rows: bool) -> &[INPUT] {
+    if worksheet_rows {
+        &keys[1..3] // Return down and up, without Shift.
+    } else {
+        keys
+    }
 }
 
 fn line_break_inputs() -> [INPUT; 4] {
@@ -2324,8 +2335,16 @@ mod tests {
 
     #[test]
     fn multiline_type_newline_uses_shift_enter_not_bare_return() {
-        let seq = line_break_inputs();
+        let keys = line_break_inputs();
+        let seq = row_break_keys(&keys, false);
+        assert_eq!(seq.len(), 4);
+        let sheet = row_break_keys(&keys, true);
+        assert_eq!(sheet.len(), 2);
         unsafe {
+            assert_eq!(sheet[0].Anonymous.ki.wVk.0, 0x0D);
+            assert_eq!(sheet[0].Anonymous.ki.dwFlags.0, 0);
+            assert_eq!(sheet[1].Anonymous.ki.wVk.0, 0x0D);
+            assert_eq!(sheet[1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
             assert_eq!(seq[0].Anonymous.ki.wVk.0, 0x10); // VK_SHIFT down
             assert_eq!(seq[0].Anonymous.ki.dwFlags.0, 0);
             assert_eq!(seq[1].Anonymous.ki.wVk.0, 0x0D); // VK_RETURN down

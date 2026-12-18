@@ -113,6 +113,11 @@ object TaskDistiller {
                 else -> liveText("Scroll right", "Naar rechts scrollen")
             }
             is LiveCommand.FocusWindow -> liveText("Switch to ${target(first.query)}", "Naar ${target(first.query)}")
+            is LiveCommand.ExcelTable -> if (first.barTitle == null) {
+                liveText("Create Excel table", "Excel-tabel maken")
+            } else {
+                liveText("Create table and chart", "Tabel en grafiek maken")
+            }
             is LiveCommand.TypeText -> liveText("Type text", "Tekst typen")
             is LiveCommand.Press -> when (first.chord.lowercase()) {
                 "ctrl+t" -> liveText("New tab", "Nieuw tabblad")

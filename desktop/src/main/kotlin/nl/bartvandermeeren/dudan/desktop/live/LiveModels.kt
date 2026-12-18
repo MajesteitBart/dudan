@@ -1,6 +1,8 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonPrimitive
 
 /** How Dudan Live listens for voice commands. */
 enum class LiveActivationMode(val id: String) {
@@ -170,6 +172,13 @@ sealed interface LiveCommand {
         val dy: Int = 0,
         val x: Int? = null,
         val y: Int? = null,
+    ) : LiveCommand
+
+    @Serializable
+    data class ExcelTable(
+        val headers: List<String>,
+        val rows: List<List<JsonPrimitive>>,
+        @SerialName("bar_title") val barTitle: String? = null,
     ) : LiveCommand
 
     data class TypeText(val text: String) : LiveCommand

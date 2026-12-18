@@ -153,13 +153,13 @@ internal class LocalSpeechCues(
         pending.close()
     }
 
-    private companion object {
+    internal companion object {
         // A rapid Live restart must not load a second model while the old one is still opening.
         val worker = Dispatchers.IO.limitedParallelism(1)
     }
 }
 
-private class ParakeetDecoder(dir: File) : LocalCueDecoder {
+internal class ParakeetDecoder(dir: File) : LocalCueDecoder {
     private val recognizer: OfflineRecognizer
 
     init {

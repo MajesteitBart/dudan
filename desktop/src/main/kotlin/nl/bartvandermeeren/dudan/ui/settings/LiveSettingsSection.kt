@@ -491,10 +491,10 @@ fun LiveSettingsSection(vm: MainViewModel) {
                 }
                 if (vm.live.hasLocalSpeechModel) {
                     Toggle(
-                        liveText("Listen for corrections on this PC", "Correcties op deze pc herkennen"),
+                        liveText("Recognize speech on this PC", "Spraak herkennen op deze pc"),
                         liveText(
-                            "Catch short interruptions while transcription continues. Applies from the next session.",
-                            "Herken korte onderbrekingen terwijl de transcriptie doorgaat. Geldt vanaf de volgende sessie.",
+                            "Catch interruptions and keep local commands working if OpenAI reaches its spending limit. Applies from the next session.",
+                            "Herken onderbrekingen en blijf lokale opdrachten uitvoeren als de uitgavenlimiet bij OpenAI is bereikt. Geldt vanaf de volgende sessie.",
                         ),
                         live.localSpeechCues,
                     ) { on -> vm.update { setLivePrefs { it.copy(localSpeechCues = on) } } }

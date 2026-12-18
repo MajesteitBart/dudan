@@ -104,6 +104,10 @@ class LocalCommandGrammar {
             }
         }
 
+        if (stripped.contains("excel", ignoreCase = true)) {
+            spokenExcelTable(stripped)?.let { return listOf(it) }
+        }
+
         // Literal typing: "type hello world" / "typ hallo wereld" (preserves original casing)
         TYPE_PREFIX.matchEntire(stripped)?.let { m ->
             val text = m.groupValues[2].trim()

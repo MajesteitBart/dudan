@@ -134,6 +134,7 @@ enum class SpeechFailure(val retryable: Boolean) {
     Backpressure(true),
     TranscriptTimeout(true),
     Provider(false),
+    Quota(false),
     Protocol(false),
 }
 

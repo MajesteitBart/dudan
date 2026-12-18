@@ -18,21 +18,32 @@ class LiveContinuityTest {
     private var acting = false
     private var releases = 0
 
-    private suspend fun TestScope.begin(): LiveConversation {
+    private val executed = mutableListOf<String>()
+    private val focusProbes = mutableListOf<Long>()
+
+    private fun listener(callback: (SpeechEvent) -> Unit): RealtimeSpeech {
+        callbacks.add(callback)
+        return object : RealtimeSpeech {
+            override fun start() = callback(SpeechEvent.Ready)
+            override fun close() {}
+        }
+    }
+
+    private suspend fun TestScope.begin(packaged: Boolean = false, enabled: Boolean = true): LiveConversation {
         val native = FakeLiveHelper().apply { start() }
         val conversation = LiveConversation(
             scope = backgroundScope,
             helper = object : LiveHelper by native {
                 override suspend fun isDesktopUnlocked() = unlocked
-            },
-            memory = LiveMemory(),
-            factory = { _, callback ->
-                callbacks.add(callback)
-                object : RealtimeSpeech {
-                    override fun start() = callback(SpeechEvent.Ready)
-                    override fun close() {}
+                override val capabilities = native.capabilities + "uia_focus"
+                override suspend fun focusedUiElement(hwnd: Long): HelperUiElement? {
+                    focusProbes.add(hwnd)
+                    return null
                 }
             },
+            memory = LiveMemory(),
+            factory = { _, callback -> listener(callback) },
+            localSpeech = if (packaged) ::listener else null,
             gate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
                     heard += input.utterance
@@ -40,10 +51,10 @@ class LiveContinuityTest {
                 }
             },
             approvals = LiveApprovals(), acting = { acting }, release = { releases++; acting = false },
-            focus = { _, _ -> error("unexpected focus") }, execute = { _, _ -> error("unexpected input") },
+            focus = { _, _ -> error("unexpected focus") }, execute = { text, _ -> executed += text },
             answer = { _, _ -> "" }, trace = { traces += it }, nowMs = { testScheduler.currentTime },
         )
-        conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"))
+        conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake", localSpeechCues = enabled))
         runCurrent()
         assertTrue(conversation.state.value.connected)
         return conversation
@@ -71,6 +82,56 @@ class LiveContinuityTest {
         runCurrent()
         assertFalse(session.active)
         assertEquals(ConversationState.Notice.Connection, session.state.value.notice)
+    }
+
+    @Test fun quotaSwitchesToLocalCommandsWithoutReplayingOldSpeechOrCallingTheGate() = runTest {
+        val session = begin(packaged = true)
+        val cloud = callbacks.single()
+        cloud(SpeechEvent.Error("quota", SpeechFailure.Quota))
+        advanceTimeBy(1100)
+        assertTrue(session.state.value.localOnly && session.state.value.connected)
+        assertEquals(2, callbacks.size)
+        session.share()
+        runCurrent()
+        val local = callbacks.last()
+        val request = "Make an Excel table with 11 apples and 7 pears and a bar chart."
+        cloud(SpeechEvent.Final(request, "stale", 8))
+        local(SpeechEvent.Partial(
+            text = request, itemId = "1", stableClause = request,
+            stableText = request, earlyActionableClause = request, revision = 1,
+        ))
+        advanceTimeBy(300)
+        assertTrue(executed.isEmpty())
+        local(SpeechEvent.Final(request, "1", 1))
+        runCurrent()
+        assertEquals(listOf(request), executed)
+        local(SpeechEvent.Final("Explain the selected workbook", "2", 2))
+        runCurrent()
+        assertTrue(heard.isEmpty())
+        assertEquals(1, executed.size)
+        assertTrue(session.state.value.reply.contains("OpenAI"))
+        session.stop()
+    }
+
+    @Test fun quotaWithoutAnEnabledModelStopsAndShowsTheReason() = runTest {
+        for ((packaged, enabled) in listOf(true to false, false to true)) {
+            val session = begin(packaged, enabled)
+            callbacks.last()(SpeechEvent.Error("quota", SpeechFailure.Quota))
+            runCurrent()
+            assertFalse(session.active)
+            assertEquals(ConversationState.Notice.Quota, session.state.value.notice)
+        }
+    }
+
+    @Test fun prepareTheActiveBrowserOnceOnlyWhileSharing() = runTest {
+        val session = begin()
+        advanceTimeBy(2500)
+        assertTrue(focusProbes.isEmpty())
+        session.share()
+        advanceTimeBy(5500)
+        assertEquals(listOf(1L), focusProbes)
+        assertTrue(executed.isEmpty())
+        session.stop()
     }
 
     @Test fun explicitLockStopsImmediatelyButOneMissingReplyDoesNot() = runTest {

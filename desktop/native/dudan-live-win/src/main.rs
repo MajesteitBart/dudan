@@ -1,4 +1,5 @@
 mod capture;
+mod excel;
 mod hooks;
 mod input;
 mod overlay;
@@ -420,6 +421,7 @@ fn main() {
             "authorize_turn",
             "uia",
             "uia_focus",
+            "excel_table",
             "arrange_window",
             "launch_app",
             "stroke",
@@ -512,6 +514,7 @@ fn main() {
             | Command::Drag { .. }
             | Command::Stroke { .. }
             | Command::Scroll { .. }
+            | Command::ExcelTable { .. }
             | Command::TypeText { .. }
             | Command::Press { .. }
             | Command::FocusWindow { .. }
@@ -846,6 +849,14 @@ fn worker_command(
         }
         Command::Scroll { x, y, dx, dy } => {
             scroll(x, y, dx, dy, &action)?;
+            json!({})
+        }
+        Command::ExcelTable {
+            headers,
+            rows,
+            bar_title,
+        } => {
+            excel::insert_table(&action, fg_hwnd, &headers, &rows, bar_title.as_deref())?;
             json!({})
         }
         Command::TypeText {

@@ -986,6 +986,20 @@ class RealtimeSpeechTest {
         }
     }
 
+    @Test fun aSpentBudgetIsDifferentFromAuthenticationOrTransientErrors() {
+        for ((code, expected) in listOf(
+            "organization_spend_limit_exceeded" to SpeechFailure.Quota,
+            "insufficient_quota" to SpeechFailure.Quota,
+            "invalid_api_key" to SpeechFailure.Provider,
+        )) Session().use { s ->
+            s.receive("""{"type":"error","error":{"code":"$code","message":"fixture"}}""")
+            val error = s.events.single() as SpeechEvent.Error
+            assertEquals(expected, error.failure)
+            assertFalse(s.sound.opened)
+            assertFalse(error.message.contains("fixture"))
+        }
+    }
+
     @Test fun microphoneFrameDeadlineStartsAtActualOpenAndObserversAreOptional() {
         for (openingMs in listOf(250L, 2_999L, 3_000L, 3_100L, 8_000L)) {
             val stages = mutableListOf<SpeechStage>()

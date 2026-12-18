@@ -93,7 +93,6 @@ class LiveSessionController(
             onStatus = { trace("cues.$it") },
         )
         cues = listener
-        listener.start()
     }
 
     internal fun speechConfig(): RealtimeSpeechConfig {
@@ -101,7 +100,11 @@ class LiveSessionController(
         val local = cues
         return RealtimeSpeechConfig(
             microphoneDevice = prefsProvider().microphoneDevice,
-            onStage = { trace("speech." + it.name) },
+            onStage = {
+                // A rejected handshake must not load a second copy of the offline model.
+                if (it == SpeechStage.OpeningMicrophone) local?.start()
+                trace("speech." + it.name)
+            },
             onPcmFrame = local?.let { it::feed },
         )
     }
@@ -202,6 +205,11 @@ class LiveSessionController(
         research = research,
         resetCues = { cues?.reset() },
         stopCues = { cues?.close(); cues = null },
+        localSpeech = cueModelDir?.takeIf { hasLocalSpeechModel }?.let { dir ->
+            { event ->
+                LocalRealtimeSpeech(dir, prefsProvider().microphoneDevice, event) { trace("local.$it") }
+            }
+        },
         gate = decisionGate,
         approvals = approvals,
         acting = { activeJob?.isActive == true },
@@ -1624,6 +1632,14 @@ class LiveSessionController(
             }
         }
 
+        if (handsFree && conversation.state.value.localOnly) {
+            conversation.reply(liveText(
+                "That needs OpenAI. Try a local command.",
+                "Hiervoor heb ik OpenAI nodig. Probeer een lokale opdracht.",
+            ))
+            return
+        }
+
         // ==================== TIER 2: Fast Decision Gate ====================
         _state.update { it.copy(phase = LivePhase.Thinking, statusText = taskTitle) }
         if (conversation.active) {
@@ -2436,6 +2452,9 @@ class LiveSessionController(
             return try {
                 runLocalGrammarTurn(action.commands, utterance, sttMs, turnStarted, prefs, execGen)
                 LocalActionOutcome.Ready
+            } catch (e: ExcelActionFailed) {
+                reportInputFailure(execGen, e.feedback)
+                LocalActionOutcome.Failed
             } catch (_: TypingInterrupted) {
                 reportTypingInterrupted(execGen)
                 LocalActionOutcome.Failed
@@ -2515,12 +2534,20 @@ class LiveSessionController(
         }
     }
 
-    private suspend fun reportTypingInterrupted(execGen: Long) {
-        if (!isExecutionCurrent(execGen)) return
-        val msg = liveText(
+    private fun HelperFrame.isExcelWindow() = activeProcess.substringBeforeLast('.').equals("excel", true)
+
+    private class ExcelActionFailed(val feedback: String, cause: Exception) : Exception(feedback, cause)
+
+    private suspend fun reportTypingInterrupted(execGen: Long) = reportInputFailure(
+        execGen,
+        liveText(
             "Typing stopped. Check the last line before continuing.",
             "Typen gestopt. Controleer de laatste regel voordat je doorgaat.",
-        )
+        ),
+    )
+
+    private suspend fun reportInputFailure(execGen: Long, msg: String) {
+        if (!isExecutionCurrent(execGen)) return
         appendLog(msg)
         if (conversation.active) conversation.reply(msg)
         _state.update { it.copy(phase = LivePhase.Error, statusText = msg) }
@@ -2652,7 +2679,11 @@ class LiveSessionController(
             checkExecutionCurrent(execGen)
             helper.setActing(true, gen = myActionGen)
             if (hasNative && helper.supportsLease) {
-                runWithTurnLease(myActionGen, maxSteps = (localCmds.size * 3 + 4).coerceAtMost(32), allowHwndChange = true) {
+                runWithTurnLease(
+                    myActionGen,
+                    maxSteps = (localCmds.size * 3 + 4).coerceAtMost(32),
+                    allowHwndChange = localCmds.none { it is LiveCommand.ExcelTable },
+                ) {
                     for (cmd in localCmds) runOne(cmd)
                 }
             } else {
@@ -2861,6 +2892,10 @@ class LiveSessionController(
             }
         } catch (e: Exception) {
             if (execGen == executionGeneration.get()) {
+                if (e is ExcelActionFailed) {
+                    reportInputFailure(execGen, e.feedback)
+                    return
+                }
                 if (e is TypingInterrupted) {
                     reportTypingInterrupted(execGen)
                     return
@@ -3005,6 +3040,7 @@ class LiveSessionController(
             retryEmpty = run.retryEmpty,
             sendingMessage = run.sendingMessage,
             supportsStroke = "stroke" in helper.capabilities,
+            supportsExcelTable = "excel_table" in helper.capabilities && frame.isExcelWindow(),
             activeRules = conversation.ruleEngine.activeContextRules().map { it.action },
         )
 
@@ -3076,7 +3112,7 @@ class LiveSessionController(
             val previous = run.lastInput
             // Caret movement is invisible at this tolerance. Enter and Space can submit a form.
             val repeatedInput = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement ||
-                cmd is LiveCommand.TypeText || (cmd is LiveCommand.Press &&
+                cmd is LiveCommand.TypeText || cmd is LiveCommand.ExcelTable || (cmd is LiveCommand.Press &&
                     !NAVIGATION_CHORD.matches(cmd.chord))) &&
                 previous != null &&
                 previous.first == run.inputKey(cmd, frame) &&
@@ -3402,7 +3438,7 @@ class LiveSessionController(
                 run.completedApprovedAction = true
             }
             // Fluid multi-step execution: NO 1-command cap! Replan only on approval, app launch, or unexpected window shift.
-            if (usedApproval || cmd is LiveCommand.LaunchApp) {
+            if (usedApproval || cmd is LiveCommand.LaunchApp || cmd is LiveCommand.ExcelTable) {
                 run.discardRemainingInTurn = true
                 if (cmd is LiveCommand.LaunchApp) {
                     run.launchedApps.add(normalizeLaunchTarget(cmd.target).lowercase())
@@ -3491,6 +3527,7 @@ class LiveSessionController(
         is LiveCommand.Stroke,
         is LiveCommand.Scroll,
         is LiveCommand.TypeText,
+        is LiveCommand.ExcelTable,
         is LiveCommand.Press,
         is LiveCommand.FocusWindow,
         is LiveCommand.ArrangeWindow,
@@ -3697,8 +3734,38 @@ class LiveSessionController(
                 updateOverlay("acting", taskTitle, targetX = pt?.first, targetY = pt?.second, monitor = frame?.monitorIndex)
                 helper.scroll(cmd.dx, cmd.dy, pt?.first, pt?.second, gen = effectiveGen)
             }
+            is LiveCommand.ExcelTable -> {
+                updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
+                trace("excel.begin")
+                try {
+                    check(frame == null || frame.isExcelWindow()) { "excel_grid_required" }
+                    helper.excelTable(cmd, effectiveGen)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    trace("excel.failed")
+                    // Excel may already have written cells. Never replay a failed insertion.
+                    val feedback = when (e.message) {
+                        "excel_grid_required", "excel_editable_sheet_required" -> liveText(
+                            "Select a cell on an editable Excel sheet.",
+                            "Selecteer een cel op een bewerkbaar Excel-werkblad.",
+                        )
+                        "excel_clear_space_required", "excel_empty_range_required", "excel_visible_cells_required",
+                        "excel_chart_space_required" -> liveText(
+                            "Select a blank area in Excel with room for the table and chart.",
+                            "Kies een leeg gebied in Excel met ruimte voor de tabel en grafiek.",
+                        )
+                        else -> liveText(
+                            "I couldn’t finish the table. Check the sheet before continuing.",
+                            "Ik kon de tabel niet afmaken. Controleer het werkblad voordat je doorgaat.",
+                        )
+                    }
+                    throw ExcelActionFailed(feedback, e)
+                }
+                trace(if (cmd.barTitle == null) "excel.table" else "excel.table-chart")
+            }
             is LiveCommand.TypeText -> {
-                updateOverlay("acting", "Working", monitor = frame?.monitorIndex)
+                updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
                 helper.typeText(cmd.text, gen = effectiveGen)
             }
             is LiveCommand.Press -> {
@@ -3842,6 +3909,7 @@ class LiveSessionController(
         is LiveCommand.Stroke,
         is LiveCommand.Scroll,
         is LiveCommand.TypeText,
+        is LiveCommand.ExcelTable,
         -> true
         else -> false
     }

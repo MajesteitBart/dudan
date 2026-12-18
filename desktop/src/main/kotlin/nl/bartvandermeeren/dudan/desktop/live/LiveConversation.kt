@@ -10,6 +10,7 @@ import nl.bartvandermeeren.dudan.desktop.liveText
 data class ConversationState(
     val active: Boolean = false,
     val connected: Boolean = false,
+    val localOnly: Boolean = false,
     val sharing: Boolean = false,
     val shareCode: Int? = null,
     val preview: RecalledFrame? = null,
@@ -27,7 +28,7 @@ data class ConversationState(
     val activeRules: List<LiveRule> = emptyList(),
 ) {
     enum class ReplyKind { Message, Question, Completed }
-    enum class Notice { Funding, Connection, Protected, ShareFirst, Routing, Handoff, Helper }
+    enum class Notice { Funding, Quota, Connection, Protected, ShareFirst, Routing, Handoff, Helper }
 }
 
 private val focusPrefix = Regex(
@@ -121,6 +122,7 @@ internal class LiveConversation(
     private val trace: (String) -> Unit = {},
     private val resetCues: () -> Unit = {},
     private val stopCues: () -> Unit = {},
+    private val localSpeech: (((SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
 ) {
     private val codes = java.security.SecureRandom()
     private val mutable = MutableStateFlow(ConversationState())
@@ -154,6 +156,7 @@ internal class LiveConversation(
     private val completed = mutableSetOf<String>()
     @Volatile private var cachedOpenWindows: List<String> = emptyList()
     private var lastObservedWindowKey: String = ""
+    private var preparedBrowser = 0L
     private var pendingRuleLead: Pair<String, Long>? = null
     private var pendingClarkLead: Pair<String, Long>? = null
 
@@ -230,8 +233,9 @@ internal class LiveConversation(
                     state.value.preview?.let { if (!recall.contains(it)) dismissPreview() }
                     if (client == null) {
                         val socket = ++connection
-                        trace("speech.connect")
-                        val speech = factory(value.openAiApiKey.trim()) { event ->
+                        val local = state.value.localOnly
+                        trace(if (local) "speech.local" else "speech.connect")
+                        val forward: (SpeechEvent) -> Unit = { event ->
                             val current = generation
                             scope.launch {
                                 if (id == epoch && socket == connection && (current == generation || event is SpeechEvent.Error || event == SpeechEvent.Ready)) {
@@ -239,6 +243,8 @@ internal class LiveConversation(
                                 }
                             }
                         }
+                        val speech = if (local) requireNotNull(localSpeech)(forward)
+                            else factory(value.openAiApiKey.trim(), forward)
                         speech.setAudioLevelListener { level ->
                             if (socket != connection) return@setAudioLevelListener
                             if (epoch == id && active && !state.value.paused) {
@@ -250,7 +256,7 @@ internal class LiveConversation(
                         client = speech
                         speech.start()
                     } else if (state.value.connected) {
-                        if (!state.value.paused) {
+                        if (!state.value.paused && !state.value.localOnly) {
                             budget?.recordRealtimeAudioSeconds(1.0)
                         }
                         if (tick % 2 == 0) {
@@ -300,6 +306,15 @@ internal class LiveConversation(
                     lastObservedWindowKey = key
                     memory.recordLocation(focused.title, focused.process, focused.hwnd)
                 }
+                // The first UI Automation request can start the browser's accessibility
+                // provider. Pay that cost while listening. Never reuse the observed field.
+                if (focused.hwnd > 0 && focused.hwnd != preparedBrowser && focused.isResearchBrowser() &&
+                    !state.value.paused && !state.value.localOnly && !acting() && "uia_focus" in helper.capabilities
+                ) {
+                    preparedBrowser = focused.hwnd
+                    runCatching { helper.focusedUiElement(focused.hwnd) }
+                        .onFailure { if (it is CancellationException) throw it }
+                }
             } else {
                 val obs = visuals.latestObservation()
                 if (obs != null && obs.activeWindow.isNotBlank()) {
@@ -315,6 +330,11 @@ internal class LiveConversation(
 
     fun setPaused(paused: Boolean) {
         if (!active || state.value.paused == paused) return
+        if (!paused && state.value.localOnly) {
+            // Drop both queued decoder work and any audio captured during the pause.
+            generation++
+            client?.discardPending()
+        }
         if (paused) {
             resetCues()
             research?.discardPreview(null)
@@ -360,12 +380,16 @@ internal class LiveConversation(
             SpeechEvent.Ready -> {
                 trace("speech.ready")
                 mutable.update { it.copy(connected = true, shareCode = codes.nextInt(9000) + 1000) }
-                onPrewarm()
+                if (!state.value.localOnly) onPrewarm()
                 if (autoShareOnReady && !state.value.sharing) {
                     share()
                 } else {
                     onOverlaySync(state.value)
                 }
+                if (state.value.localOnly) reply(liveText(
+                    "OpenAI limit reached. Listening for local commands.",
+                    "OpenAI-limiet bereikt. Ik luister naar lokale opdrachten.",
+                ))
                 scope.launch { refreshContextAndKeywords() }
             }
             is SpeechEvent.Partial -> {
@@ -397,7 +421,16 @@ internal class LiveConversation(
             is SpeechEvent.Error -> {
                 trace("speech.error." + event.failure.name)
                 val now = nowMs()
-                if (!event.failure.retryable || retriedAt?.let { now - it < 30_000 } == true) {
+                val quota = event.failure == SpeechFailure.Quota
+                if (quota) {
+                    if (localSpeech == null || prefs?.localSpeechCues != true || state.value.localOnly) {
+                        return stop(ConversationState.Notice.Quota)
+                    }
+                    stopCues()
+                    mutable.update { it.copy(localOnly = true) }
+                } else if (state.value.localOnly || !event.failure.retryable ||
+                    retriedAt?.let { now - it < 30_000 } == true
+                ) {
                     return stop(ConversationState.Notice.Connection)
                 }
                 // Connection IDs and sequence numbers restart. Never replay pending audio
@@ -571,7 +604,7 @@ internal class LiveConversation(
             }
         } ?: text
 
-        if (turn.approval == null && !addressed.containsMatchIn(effectiveFinalText) &&
+        if (!state.value.localOnly && turn.approval == null && !addressed.containsMatchIn(effectiveFinalText) &&
             pendingRuleLead == null && ruleEngine.allRules().isEmpty() && state.value.pendingQuestion.isBlank() &&
             research?.accept(effectiveFinalText, turn.number, allowNavigation = state.value.sharing) == true
         ) {
@@ -641,6 +674,14 @@ internal class LiveConversation(
                 desktop(turn, direct, localDecision(if (acting()) ConversationIntent.Replace else ConversationIntent.Start))
                 return@launchRoute
             }
+            if (state.value.localOnly) {
+                if (!state.value.sharing) notice(ConversationState.Notice.ShareFirst)
+                else reply(liveText(
+                    "That needs OpenAI. Only local commands are available.",
+                    "Hiervoor heb ik OpenAI nodig. Alleen lokale opdrachten zijn beschikbaar.",
+                ))
+                return@launchRoute
+            }
             if (state.value.sharing && !acting() && !addressed.containsMatchIn(remaining)) {
                 controls?.prepare(this, remaining)
             }
@@ -685,9 +726,13 @@ internal class LiveConversation(
         val redirect = command != text
         if (!redirect && (acting() || approvals.pending.value != null)) return null
         if (LiveSessionController.isSimpleWindowReturn(command)) return command
-        if (isDirectClick(command) && directControlName(command) != null) return command
+        if (!state.value.localOnly && isDirectClick(command) && directControlName(command) != null) return command
         val action = grammar.matchAction(command) ?: return null
-        if (afterEarlyStep && action is LocalActionResult.Commands &&
+        // Workbook changes require a complete utterance and stay out of the partial path.
+        if (action is LocalActionResult.Commands && action.commands.singleOrNull() is LiveCommand.ExcelTable) {
+            return command
+        }
+        if ((afterEarlyStep || state.value.localOnly) && action is LocalActionResult.Commands &&
             action.commands.singleOrNull() is LiveCommand.TypeText && LiveSessionController.isDirectDictation(command)
         ) return command
         if (!isSafeEarlyLocalAction(action)) return null
@@ -1374,6 +1419,7 @@ internal class LiveConversation(
         recall.clear()
         memory.clear()
         cachedOpenWindows = emptyList()
+        preparedBrowser = 0L
         lastObservedWindowKey = ""
     }
 }

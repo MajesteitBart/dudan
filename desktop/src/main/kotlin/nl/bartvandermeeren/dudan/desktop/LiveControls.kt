@@ -64,6 +64,10 @@ internal fun ConversationState.Notice.message() = when (this) {
         "Check your OpenAI API key in Dudan Live settings.",
         "Controleer je OpenAI API-sleutel in de Dudan Live-instellingen.",
     )
+    ConversationState.Notice.Quota -> liveText(
+        "OpenAI usage limit reached. Check the API budget or enable local speech in Live settings.",
+        "OpenAI-limiet bereikt. Controleer het API-budget of zet lokale spraak aan in de Live-instellingen.",
+    )
     ConversationState.Notice.Connection -> liveText(
         "Check your microphone, OpenAI key, and internet connection, then try again.",
         "Controleer je microfoon, OpenAI-sleutel en internetverbinding en probeer het opnieuw.",
@@ -87,6 +91,7 @@ internal fun ConversationState.Notice.message() = when (this) {
 }
 
 internal fun ConversationState.sessionStatus(phase: LivePhase) = when {
+    !connected && localOnly -> liveText("Starting local speech…", "Lokale spraak starten…")
     !connected -> liveText("Connecting…", "Verbinden…")
     paused -> liveText("Microphone paused", "Microfoon gepauzeerd")
     else -> {
@@ -95,6 +100,7 @@ internal fun ConversationState.sessionStatus(phase: LivePhase) = when {
             phase == LivePhase.Acting -> liveText("Working", "Bezig")
             thinking > 0 || phase == LivePhase.Thinking -> liveText("Thinking", "Denkt na")
             pendingQuestion.isNotEmpty() -> liveText("Waiting for your answer", "Wacht op je antwoord")
+            localOnly -> liveText("Listening locally", "Luistert lokaal")
             else -> liveText("Listening", "Luistert")
         }
         val screen = if (sharing) liveText("screen control on", "schermbediening aan") else liveText("screen private", "scherm privé")

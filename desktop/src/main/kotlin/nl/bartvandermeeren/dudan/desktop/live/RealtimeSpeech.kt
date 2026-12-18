@@ -512,6 +512,12 @@ class OpenAiRealtimeSpeech internal constructor(
                 val message = Json.parseToJsonElement(text).jsonObject
                 val type = message.requiredText("type")
                 if (type == "error") {
+                    val error = message["error"] as? JsonObject
+                    // A spent budget is distinct from a bad key or transient connection failure.
+                    if (error?.get("code")?.jsonPrimitive?.contentOrNull in setOf(
+                            "organization_spend_limit_exceeded", "insufficient_quota", "billing_hard_limit_reached",
+                        ) || error?.get("type")?.jsonPrimitive?.contentOrNull == "insufficient_quota"
+                    ) throw SpeechFault(SpeechFailure.Quota)
                     if (microphone == null && setupRetries < MAX_SETUP_RETRIES && enabledOptionalParams.isNotEmpty()) {
                         val specific = identifyRejectedOptionalParams(message).filter { it in enabledOptionalParams }
                         if (specific.isNotEmpty()) {
