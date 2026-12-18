@@ -372,6 +372,10 @@ class RecalledFrame private constructor(val capturedMs: Long, private val image:
     private class Image(val bytes: ByteArray)
 
     constructor(capturedMs: Long, jpeg: ByteArray) : this(capturedMs, Image(jpeg.copyOf()))
+    internal companion object {
+        // Only the observer owns this decoded array. All outward reads still make a defensive copy.
+        fun owned(time: Long, jpeg: ByteArray) = RecalledFrame(time, Image(jpeg))
+    }
     val jpeg get() = image.bytes.copyOf()
 
     internal val size get() = image.bytes.size
@@ -390,11 +394,21 @@ internal class ScreenRecall(private val now: () -> Long = { System.nanoTime() / 
     private val samples = ArrayDeque<Sample>()
     private var bytes = 0
     private var images = 0
+    private var maxImages = 300
+    private var maxBytes = 24 * 1024 * 1024
+    private var retentionMs = 300_000L
+
+    @Synchronized fun limitTo(config: VisualObserverConfig) {
+        maxImages = config.maxLocalRecallImages
+        maxBytes = config.maxLocalRecallBytes
+        retentionMs = config.retentionMs
+        trim(now())
+    }
 
     private fun trim(time: Long) {
         // Consecutive repeats share an image. Allow two samples per second plus the initial one.
-        while (samples.isNotEmpty() && (samples.size > 601 || images > 300 || bytes > 24 * 1024 * 1024 ||
-                time - samples.first().frame.capturedMs > 300_000)) {
+        while (samples.isNotEmpty() && (samples.size > 601 || images > maxImages || bytes > maxBytes ||
+                time - samples.first().frame.capturedMs > retentionMs)) {
             val removed = samples.removeFirst().frame
             if (!removed.sharesImage(samples.firstOrNull()?.frame)) {
                 bytes -= removed.size
@@ -403,8 +417,9 @@ internal class ScreenRecall(private val now: () -> Long = { System.nanoTime() / 
         }
     }
 
-    @Synchronized fun changed(jpeg: ByteArray): Boolean {
-        val time = now()
+    @Synchronized fun changed(jpeg: ByteArray): Boolean = recordOwned(jpeg.copyOf(), now())
+
+    @Synchronized fun recordOwned(jpeg: ByteArray, time: Long): Boolean {
         trim(time)
         val previous = samples.lastOrNull()
         if (jpeg.isEmpty() || jpeg.size > 2_000_000) {
@@ -412,7 +427,7 @@ internal class ScreenRecall(private val now: () -> Long = { System.nanoTime() / 
             return false
         }
         val repeated = previous?.takeIf { it.covers(time) && it.frame.matches(jpeg) }
-        val frame = repeated?.frame?.repeatAt(time) ?: RecalledFrame(time, jpeg).also {
+        val frame = repeated?.frame?.repeatAt(time) ?: RecalledFrame.owned(time, jpeg).also {
             bytes += it.size
             images++
         }
@@ -422,10 +437,12 @@ internal class ScreenRecall(private val now: () -> Long = { System.nanoTime() / 
     }
 
     @Synchronized fun at(secondsAgo: Int): RecalledFrame? {
-        val current = now()
-        trim(current)
         if (secondsAgo !in 0..300) return null
-        val time = current - secondsAgo * 1000L
+        return atTime(now() - secondsAgo * 1000L)
+    }
+
+    @Synchronized fun atTime(time: Long): RecalledFrame? {
+        trim(now())
         val sample = samples.lastOrNull { it.frame.capturedMs <= time } ?: return null
         return sample.frame.takeIf { sample.covers(time) }
     }

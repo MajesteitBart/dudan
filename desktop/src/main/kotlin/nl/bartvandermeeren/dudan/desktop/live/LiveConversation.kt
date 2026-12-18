@@ -1347,16 +1347,18 @@ internal class LiveConversation(
                 reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
             }
             ConversationIntent.Question -> {
+                val timed = text.split(' ').joinToString(" ") { countWords[it.lowercase()]?.toString() ?: it }
                 if (whatChangedPhrase.containsMatchIn(text)) {
-                    val secs = windowSecondsPhrase.find(text)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 300) ?: 15
-                    val summary = visuals.describeWhatChanged(sinceSeconds = secs)
+                    val secs = windowSecondsPhrase.find(timed)?.groupValues?.get(1)?.toIntOrNull()
+                    val summary = if (secs == null) visuals.compareSinceLastLook().describe()
+                    else visuals.describeWhatChanged(secs).also { visuals.markLook() }
                     memory.add("question", text)
                     memory.add("answer", summary)
                     reply(summary)
                     return
                 }
-                val seconds = secondsAgoPhrase.find(text)?.groupValues?.get(1)?.toInt()
-                val earlier = seconds?.let { recalled(it) }
+                val seconds = secondsAgoPhrase.find(timed)?.groupValues?.get(1)?.toInt()
+                val earlier = seconds?.let { recalled(it, (nowMs() - turn.startedAtMs).coerceAtLeast(0L)) }
                 if (seconds != null && earlier == null) mutable.update { it.copy(missed = true) }
                 else explain(text, earlier)
             }
@@ -1553,8 +1555,11 @@ internal class LiveConversation(
         }
     }
 
-    private fun recalled(seconds: Int) =
-        (visuals.recallSecondsAgo(seconds) as? VisualRecallResult.Found)?.frame
+    private fun recalled(seconds: Int, elapsedMs: Long = 0L) =
+        (visuals.recallSecondsAgo(seconds, elapsedMs) as? VisualRecallResult.Found)?.let {
+            visuals.markLook(it.observation)
+            it.frame
+        }
 
     fun stopSharing() {
         if (!state.value.sharing) return
@@ -1611,6 +1616,7 @@ internal class LiveConversation(
                 return@launchRoute
             }
             val image = frame?.jpeg ?: context?.imageJpeg
+            context?.observation?.let { visuals.markLook(it) }
             val response = answer(question, image?.let { Base64.getEncoder().encodeToString(it) })
             ensureActive()
             memory.add("question", question)

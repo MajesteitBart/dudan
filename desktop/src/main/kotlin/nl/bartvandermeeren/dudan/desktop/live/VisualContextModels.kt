@@ -26,10 +26,10 @@ data class VisualObserverConfig(
     val maxChangeEvents: Int = 64,
     val maxGaps: Int = 32,
     val maxFrameBytes: Int = 2_000_000,
-    val maxLocalRecallImages: Int = 48,
-    val maxLocalRecallBytes: Int = 8 * 1024 * 1024,
+    val maxLocalRecallImages: Int = 192,
+    val maxLocalRecallBytes: Int = 24 * 1024 * 1024,
     val recallRepeatMinIntervalMs: Long = 800L,
-    val recallChangeMinIntervalMs: Long = 80L,
+    val recallChangeMinIntervalMs: Long = 0L,
     val captureInitialSnapshot: Boolean = false,
 ) {
     init {
@@ -122,6 +122,7 @@ data class VisualObservation(
     val monitors: List<HelperMonitor>? = null,
     val foregroundHwnd: Long = 0L,
     val deliveryMs: Long = 0L,
+    val tileHashes: List<Long> = emptyList(),
 ) {
     /** Elapsed monotonic milliseconds since this observation was recorded locally. */
     fun ageMs(nowMs: Long): Long = (nowMs - observedAtMs).coerceAtLeast(0L)
@@ -139,6 +140,7 @@ data class VisualChangeEvent(
     val frameId: Long? = null,
     val hash: String = "",
     val detail: String = "",
+    val regions: List<HelperRect> = emptyList(),
 )
 
 data class VisualGap(
@@ -189,6 +191,7 @@ sealed interface VisualRecallResult {
         val observation: VisualObservation?,
         val requestedAtMs: Long,
         val deltaMs: Long,
+        val region: HelperRect? = null,
     ) : VisualRecallResult
 
     data class Missing(
@@ -197,6 +200,17 @@ sealed interface VisualRecallResult {
         val gap: VisualGap? = null,
         val message: String,
     ) : VisualRecallResult
+}
+
+sealed interface VisualComparison {
+    data class Missing(val reason: MissingRecallReason) : VisualComparison
+    data class Compared(
+        val before: VisualObservation,
+        val after: VisualObservation,
+        val pixelsChanged: Boolean,
+        val regions: List<HelperRect>,
+        val hasGap: Boolean,
+    ) : VisualComparison
 }
 
 enum class StaleVisualReason {

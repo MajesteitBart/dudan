@@ -92,7 +92,9 @@ class LiveVisualObserver internal constructor(
     private var pendingFrame: PendingFrame? = null
     private val lock = Any()
     private val streamMutex = Mutex()
-    private var recall: ScreenRecall = recall
+    private var recall: ScreenRecall = recall.apply { limitTo(config) }
+    private data class Look(val id: Long, val atMs: Long)
+    private var lastLook: Look? = null
 
     private val _state = MutableStateFlow(VisualObserverState())
     val state: StateFlow<VisualObserverState> = _state.asStateFlow()
@@ -189,7 +191,7 @@ class LiveVisualObserver internal constructor(
                 actionEpoch++
                 clearLocked(clearRecall = false)
             }
-            this.recall = recall
+            this.recall = recall.apply { limitTo(config) }
             publishStateLocked()
         }
         prevCollector?.cancel()
@@ -216,7 +218,7 @@ class LiveVisualObserver internal constructor(
         isConsentStillGranted: () -> Boolean = { consent },
     ): Boolean {
         if (!consent || !isConsentStillGranted()) {
-            stop(clearHistory = true)
+            stop()
             return false
         }
         if (!helper.isRunning) {
@@ -418,14 +420,13 @@ class LiveVisualObserver internal constructor(
 
     /**
      * Stops screen observation, stops [LiveHelper] streaming, invalidates prior observations for
-     * input, bumps [consentEpoch], and clears local buffers + bound [ScreenRecall] by default.
+     * input, bumps [consentEpoch], and clears local buffers + bound [ScreenRecall].
      * Unlike [close], the instance may be started again later once consent is active.
      */
-    suspend fun stop(clearHistory: Boolean = true) {
+    suspend fun stop() {
         val teardown = beginTeardown(
             markClosed = false,
             markRevoked = false,
-            clearHistory = clearHistory,
         )
         teardown.prevCollector?.cancel()
         teardown.prevHeartbeat?.cancel()
@@ -435,11 +436,10 @@ class LiveVisualObserver internal constructor(
     }
 
     /** Non-suspending reusable stop+clear (use [close] for terminal teardown). */
-    fun stopNow(clearHistory: Boolean = true) {
+    fun stopNow() {
         val teardown = beginTeardown(
             markClosed = false,
             markRevoked = false,
-            clearHistory = clearHistory,
         )
         teardown.prevCollector?.cancel()
         teardown.prevHeartbeat?.cancel()
@@ -457,7 +457,6 @@ class LiveVisualObserver internal constructor(
         val teardown = beginTeardown(
             markClosed = false,
             markRevoked = true,
-            clearHistory = true,
         )
         teardown.prevCollector?.cancel()
         teardown.prevHeartbeat?.cancel()
@@ -488,7 +487,6 @@ class LiveVisualObserver internal constructor(
         val teardown = beginTeardown(
             markClosed = true,
             markRevoked = true,
-            clearHistory = true,
         )
         teardown.prevCollector?.cancel()
         teardown.prevHeartbeat?.cancel()
@@ -500,6 +498,12 @@ class LiveVisualObserver internal constructor(
     /** Returns the newest local observation in O(1) without calling [LiveHelper]. */
     fun latestObservation(): VisualObservation? = synchronized(lock) {
         if (!isActivelyConsentedLocked()) null else latestObservation
+    }
+
+    /** Match a planned observationId immediately before acting. A pending frame invalidates the old one. */
+    val observationGeneration: Long? get() = synchronized(lock) {
+        val latest = latestObservation ?: return@synchronized null
+        if (validateForAction(latest) is ActionVisualValidation.Valid) latest.observationId else null
     }
 
     /**
@@ -748,73 +752,63 @@ class LiveVisualObserver internal constructor(
         shouldShareImageLocked(observation)
     }
 
-    /**
-     * Recalls an earlier frame by integer [secondsAgo] using the bound [ScreenRecall].
-     * Always reports missing moments explicitly (including capture gaps) and never returns
-     * an actionable live input frame (`observation?.actionable == false`).
-     */
-    fun recallSecondsAgo(secondsAgo: Int): VisualRecallResult {
-        val now = nowMs()
-        val requestedAt = now - secondsAgo.toLong() * 1_000L
+    fun recallSecondsAgo(secondsAgo: Int, elapsedMs: Long = 0L): VisualRecallResult =
+        recallAt(nowMs() - secondsAgo.toLong() * 1_000L - elapsedMs)
+
+    /** Crop only a retained overview. Never substitute a live snapshot for a missing historical region. */
+    suspend fun recallRegionAt(timestampMs: Long, region: HelperRect): VisualRecallResult {
+        val result = recallAt(timestampMs)
+        if (result !is VisualRecallResult.Found) return result
+        val cropped = withContext(Dispatchers.Default) { result.cropRegion(region) }
         return synchronized(lock) {
-            if (!consented || revoked || closed || !consentPredicate()) {
-                return VisualRecallResult.Missing(
-                    requestedAtMs = requestedAt,
-                    reason = MissingRecallReason.NoConsent,
-                    message = "Screen recall is unavailable without active screen consent.",
-                )
-            }
-            if (!observing) {
-                return VisualRecallResult.Missing(
-                    requestedAtMs = requestedAt,
-                    reason = MissingRecallReason.NotObserving,
-                    message = "Screen observation is stopped.",
-                )
-            }
-            pruneLocked(now)
-            val maxSeconds = (config.retentionMs / 1_000L).toInt().coerceAtMost(300)
-            if (secondsAgo !in 0..maxSeconds) {
-                return VisualRecallResult.Missing(
-                    requestedAtMs = requestedAt,
-                    reason = MissingRecallReason.OutOfRange,
-                    message = "Requested moment (${secondsAgo}s ago) is outside the ${maxSeconds}s local recall window.",
-                )
-            }
-            val explicitGap = findCoveringGapLocked(requestedAt, now)
-            if (explicitGap != null) {
-                return VisualRecallResult.Missing(
-                    requestedAtMs = requestedAt,
-                    reason = MissingRecallReason.CaptureGap,
-                    gap = explicitGap,
-                    message = "That moment (${secondsAgo}s ago) fell inside a ${explicitGap.durationMs}ms observation gap (${explicitGap.reason}).",
-                )
-            }
-            val recalled = recall.at(secondsAgo)
-            if (recalled != null) {
-                val matched = findObservationForTimestampLocked(requestedAt)
-                return VisualRecallResult.Found(
-                    frame = recalled,
-                    observation = matched?.copy(actionable = false, source = ObservationSource.Recall),
-                    requestedAtMs = requestedAt,
-                    deltaMs = (requestedAt - recalled.capturedMs).coerceAtLeast(0L),
-                )
-            }
-            val inferredGap = inferMissingGapLocked(requestedAt, now, config.gapThresholdMs)
-            if (inferredGap != null) {
-                VisualRecallResult.Missing(
-                    requestedAtMs = requestedAt,
-                    reason = MissingRecallReason.CaptureGap,
-                    gap = inferredGap,
-                    message = "No screen frame covered ${secondsAgo}s ago because observation was interrupted (${inferredGap.reason}).",
-                )
+            if (!isActivelyConsentedLocked() || result.observation?.sessionGen != sessionGen) {
+                VisualRecallResult.Missing(timestampMs, MissingRecallReason.NoConsent, message = "Screen sharing ended.")
             } else {
-                VisualRecallResult.Missing(
-                    requestedAtMs = requestedAt,
-                    reason = MissingRecallReason.EvictedOrUnavailable,
-                    message = "No screen frame is stored for ${secondsAgo}s ago (not yet observed or evicted).",
-                )
+                pruneLocked(nowMs())
+                if (localSamples.none { it.observation.observationId == result.observation.observationId }) {
+                    VisualRecallResult.Missing(timestampMs, MissingRecallReason.EvictedOrUnavailable, message = "The view expired.")
+                } else cropped
             }
         }
+    }
+
+    /** Mark a view the user asked about. Passive observation and planner reads never move this bookmark. */
+    fun markLook(observation: VisualObservation? = latestObservation()) = synchronized(lock) {
+        if (!isActivelyConsentedLocked() || observation == null || observation.sessionGen != sessionGen) return@synchronized
+        val entry = localSamples.lastOrNull { it.observation.observedAtMs <= observation.observedAtMs } ?: return@synchronized
+        if (entry.observation.hash == observation.hash && entry.observation.monitorIndex == observation.monitorIndex &&
+            entry.covers(observation.observedAtMs, config.gapThresholdMs)
+        ) {
+            val at = if (observation.source == ObservationSource.Recall) observation.observedAtMs
+                else lastConfirmedAtMs?.takeIf { latestObservation === observation } ?: observation.observedAtMs
+            lastLook = Look(entry.observation.observationId, at)
+        }
+    }
+
+    /** Compare endpoints directly. A transient change that reverted is not a current difference. */
+    fun compareSinceLastLook(): VisualComparison = synchronized(lock) {
+        if (!isActivelyConsentedLocked()) return VisualComparison.Missing(MissingRecallReason.NoConsent)
+        val now = nowMs()
+        pruneLocked(now)
+        val current = latestObservation ?: return VisualComparison.Missing(MissingRecallReason.NotObserving)
+        if (openGapSinceMs != null || pendingFrame != null || cursorDrifted ||
+            now - (lastConfirmedAtMs ?: current.observedAtMs) > config.gapThresholdMs
+        ) return VisualComparison.Missing(MissingRecallReason.CaptureGap)
+        val look = lastLook
+        markLook(current)
+        if (look == null || now - look.atMs > config.retentionMs) {
+            return VisualComparison.Missing(MissingRecallReason.EvictedOrUnavailable)
+        }
+        val entry = localSamples.lastOrNull { it.observation.observationId == look.id }
+            ?: return VisualComparison.Missing(MissingRecallReason.EvictedOrUnavailable)
+        val before = entry.observation
+        val regions = current.changedRegionsFrom(before)
+        VisualComparison.Compared(
+            before, current.copy(actionable = false),
+            pixelsChanged = regions.isNotEmpty() || !entry.image.bytes.contentEquals(latestImage?.bytes),
+            regions = regions,
+            hasGap = gaps.any { it.endMs > look.atMs },
+        )
     }
 
     /**
@@ -840,7 +834,7 @@ class LiveVisualObserver internal constructor(
                 )
             }
             pruneLocked(now)
-            if (timestampMs > now || now - timestampMs > config.retentionMs) {
+            if (timestampMs > now || timestampMs < now - config.retentionMs) {
                 return VisualRecallResult.Missing(
                     requestedAtMs = timestampMs,
                     reason = MissingRecallReason.OutOfRange,
@@ -859,7 +853,8 @@ class LiveVisualObserver internal constructor(
             val entry = localSamples.lastOrNull { it.observation.observedAtMs <= timestampMs }
             if (entry != null && entry.covers(timestampMs, effectiveTolerance)) {
                 return VisualRecallResult.Found(
-                    frame = RecalledFrame(entry.observation.observedAtMs, entry.image.bytes),
+                    frame = recall.atTime(timestampMs)?.takeIf { it.matches(entry.image.bytes) }
+                        ?: RecalledFrame(entry.observation.observedAtMs, entry.image.bytes),
                     observation = entry.observation.copy(actionable = false, source = ObservationSource.Recall),
                     requestedAtMs = timestampMs,
                     deltaMs = (timestampMs - entry.observation.observedAtMs).coerceAtLeast(0L),
@@ -1303,7 +1298,6 @@ class LiveVisualObserver internal constructor(
     private fun beginTeardown(
         markClosed: Boolean,
         markRevoked: Boolean,
-        clearHistory: Boolean,
     ): TeardownRefs = synchronized(lock) {
         val prevCollector = collectorJob
         val prevHeartbeat = heartbeatJob
@@ -1320,14 +1314,7 @@ class LiveVisualObserver internal constructor(
         streamActive = false
         consentPredicate = { false }
         sessionBaselineFrameId = maxOf(sessionBaselineFrameId, highestSeenFrameId)
-        if (clearHistory) {
-            clearLocked(clearRecall = true)
-        } else {
-            latestHelperFrame = null
-            pendingFrame = null
-            openGapSinceMs = null
-            openGapReason = null
-        }
+        clearLocked(clearRecall = true)
         publishStateLocked()
         TeardownRefs(prevCollector, prevHeartbeat, shouldStopStream)
     }
@@ -1571,7 +1558,8 @@ class LiveVisualObserver internal constructor(
             val previous = latestObservation
             val previousImage = latestImage
             val samePixels = previousImage != null && previousImage.bytes.contentEquals(jpeg)
-            val sameContent = previous != null && computedHash == previous.hash && samePixels
+            val sameContent = previous != null && computedHash == previous.hash && samePixels &&
+                previous.tileHashes == frame.tileHashes
             val monitorChanged = previous != null && frame.monitorIndex != previous.monitorIndex
             val windowChanged = previous != null && (
                 frame.foregroundHwnd != previous.foregroundHwnd ||
@@ -1609,7 +1597,7 @@ class LiveVisualObserver internal constructor(
                 SharedImage(jpeg)
             }
 
-            recordLocalRecallLocked(obs, sharedImg, samePixels = samePixels && !recoveredFromGap, now = now)
+            recordLocalRecallLocked(obs, sharedImg, samePixels = sameContent && !recoveredFromGap, now = now)
             recordScreenRecallLocked(
                 jpeg = jpeg,
                 now = now,
@@ -1641,6 +1629,8 @@ class LiveVisualObserver internal constructor(
                 )
             }
             if (changeKind != null) {
+                val regions = if (previous != null && !recoveredFromGap) obs.changedRegionsFrom(previous) else emptyList()
+                val where = if (regions.isEmpty()) "" else " (${obs.regionNames(regions)})"
                 addChangeEventLocked(
                     VisualChangeEvent(
                         tsMs = now,
@@ -1650,7 +1640,8 @@ class LiveVisualObserver internal constructor(
                         activeProcess = obs.activeProcess,
                         frameId = obs.frameId,
                         hash = obs.hash,
-                        detail = formatChangeDetail(changeKind, previous, obs),
+                        detail = formatChangeDetail(changeKind, previous, obs) + where,
+                        regions = regions,
                     ),
                 )
             }
@@ -1681,7 +1672,7 @@ class LiveVisualObserver internal constructor(
         }
         lastConfirmedAtMs = now
         if (lastRecallSampleMs == Long.MIN_VALUE || now - lastRecallSampleMs >= config.recallRepeatMinIntervalMs) {
-            recall.changed(img.bytes)
+            recall.recordOwned(img.bytes, now)
             lastRecallSampleMs = now
         }
     }
@@ -1698,6 +1689,10 @@ class LiveVisualObserver internal constructor(
             last.interruptedAtMs == null &&
             last.image === sharedImg &&
             last.observation.monitorIndex == obs.monitorIndex &&
+            last.observation.foregroundHwnd == obs.foregroundHwnd &&
+            last.observation.originX == obs.originX && last.observation.originY == obs.originY &&
+            last.observation.imageWidth == obs.imageWidth && last.observation.imageHeight == obs.imageHeight &&
+            last.observation.screenWidth == obs.screenWidth && last.observation.screenHeight == obs.screenHeight &&
             last.observation.activeWindow == obs.activeWindow &&
             last.observation.activeProcess == obs.activeProcess &&
             now <= last.confirmedUntilMs + config.gapThresholdMs
@@ -1734,7 +1729,7 @@ class LiveVisualObserver internal constructor(
             else -> elapsed >= config.recallRepeatMinIntervalMs
         }
         if (shouldRecord) {
-            recall.changed(jpeg)
+            recall.recordOwned(jpeg, now)
             lastRecallSampleMs = now
         }
     }
@@ -1745,7 +1740,7 @@ class LiveVisualObserver internal constructor(
                 last.interruptedAtMs = now
             }
         }
-        recall.changed(byteArrayOf())
+        recall.recordOwned(byteArrayOf(), now)
         if (openGapSinceMs == null) {
             openGapSinceMs = now
             openGapReason = reason
@@ -1772,7 +1767,7 @@ class LiveVisualObserver internal constructor(
                 localSamples.size > config.maxTimelineEntries ||
                     localRecallImages > config.maxLocalRecallImages ||
                     localRecallBytes > config.maxLocalRecallBytes ||
-                    localSamples.first().confirmedUntilMs + config.gapThresholdMs < cutoff
+                    localSamples.first().confirmedUntilMs < cutoff
                 )
         ) {
             val removed = localSamples.removeFirst()
@@ -1793,6 +1788,7 @@ class LiveVisualObserver internal constructor(
         if (clearRecall) {
             recall.clear()
         }
+        lastLook = null
         latestObservation = null
         pendingFrame = null
         latestHelperFrame = null
@@ -1903,13 +1899,6 @@ class LiveVisualObserver internal constructor(
         return null
     }
 
-    private fun findObservationForTimestampLocked(timestampMs: Long): VisualObservation? {
-        val local = localSamples.lastOrNull { it.observation.observedAtMs <= timestampMs }
-        if (local != null && local.covers(timestampMs, config.gapThresholdMs)) {
-            return local.observation
-        }
-        return metadataTimeline.lastOrNull { it.observedAtMs <= timestampMs && timestampMs - it.observedAtMs <= config.gapThresholdMs }
-    }
 
     private fun buildObservation(
         frame: HelperFrame,
@@ -1943,6 +1932,7 @@ class LiveVisualObserver internal constructor(
         activeProcess = frame.activeProcess,
         cursorX = frame.cursorX,
         cursorY = frame.cursorY,
+        tileHashes = frame.tileHashes,
         hash = effectiveHash,
         backend = frame.backend,
         source = source,
