@@ -1,8 +1,12 @@
-use std::collections::{HashSet, VecDeque};
+mod cache;
+mod tree;
+
+pub use cache::invalidate;
+use std::collections::HashSet;
 use std::sync::mpsc;
-use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
+use tree::{Node, Scope};
 
 use serde::Serialize;
 use windows::core::Interface;
@@ -10,34 +14,22 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
-    IUIAutomationElement, TreeScope_Children, TreeScope_Element,
-    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
-    UIA_SeparatorControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_ThumbControlTypeId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
-};
+use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
-    GA_ROOT,
+    GetAncestor, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, GA_ROOT,
 };
 
 use crate::input::{process_name_for_hwnd, virtual_desktop_bounds, window_title};
 use crate::privacy;
 use crate::protocol::{RectDto, UiElementDto};
 
-const DEFAULT_MAX_ELEMENTS: usize = 60;
-const MAX_ELEMENTS_CAP: usize = 200;
-const DEFAULT_BUDGET_MS: u64 = 65;
+const DEFAULT_MAX_ELEMENTS: usize = 200;
+const MAX_ELEMENTS_CAP: usize = 512;
+const DEFAULT_BUDGET_MS: u64 = 145;
 const MIN_BUDGET_MS: u64 = 20;
 const MAX_BUDGET_MS: u64 = 250;
-const MAX_VISITED_NODES: usize = 700;
-const MAX_TREE_DEPTH: u8 = 16;
+const MAX_VISITED_NODES: usize = 16384;
+const MAX_TREE_DEPTH: u8 = 96;
 const MAX_NAME_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,6 +52,7 @@ pub struct FindUiElementResult {
     pub query: String,
     pub elements: Vec<UiElementDto>,
     pub matched: Option<UiElementDto>,
+    pub ambiguous: bool,
     pub timed_out: bool,
     pub uia_ms: u64,
     pub capture_ms: u64,
@@ -81,7 +74,7 @@ enum UiaJob {
         hwnd: usize,
         max_elements: usize,
         focused_only: bool,
-        budget: Duration,
+        deadline: Instant,
         reply: mpsc::Sender<Result<UiElementsResult, String>>,
     },
     Find {
@@ -89,7 +82,7 @@ enum UiaJob {
         query: String,
         control_type: Option<String>,
         max_elements: usize,
-        budget: Duration,
+        deadline: Instant,
         reply: mpsc::Sender<Result<FindUiElementResult, String>>,
     },
     Validate {
@@ -97,7 +90,7 @@ enum UiaJob {
         point: Option<(i32, i32)>,
         name: Option<String>,
         control_type: Option<String>,
-        budget: Duration,
+        deadline: Instant,
         reply: mpsc::Sender<Result<ValidateUiElementResult, String>>,
     },
     Shutdown,
@@ -106,46 +99,38 @@ enum UiaJob {
 /// Dedicated COM MTA UI Automation service. Isolates cross-process COM calls onto a worker
 /// thread and enforces strict wall-clock budgets so hung apps never stall stdin or input cancel.
 pub struct UiaService {
-    tx: Mutex<Option<mpsc::Sender<UiaJob>>>,
+    scans: Option<mpsc::SyncSender<UiaJob>>,
+    checks: Option<mpsc::SyncSender<UiaJob>>,
 }
 
 impl UiaService {
     pub fn new() -> Self {
-        let tx = spawn_uia_worker();
-        Self { tx: Mutex::new(tx) }
-    }
-
-    fn send_or_respawn(&self, job: UiaJob) -> Result<(), String> {
-        let mut guard = self.tx.lock().unwrap();
-        let job = if let Some(ref tx) = *guard {
-            match tx.send(job) {
-                Ok(()) => return Ok(()),
-                Err(mpsc::SendError(failed_job)) => {
-                    *guard = None;
-                    failed_job
-                }
-            }
-        } else {
-            job
-        };
-        *guard = spawn_uia_worker();
-        if let Some(ref tx) = *guard {
-            tx.send(job).map_err(|_| "uia worker unavailable".into())
-        } else {
-            Err("uia worker unavailable".into())
+        Self {
+            scans: spawn_uia_worker(),
+            checks: spawn_uia_worker(),
         }
     }
 
-    fn replace_stalled_worker(&self) {
-        let mut guard = self.tx.lock().unwrap();
-        // Detach the wedged worker so future calls get a fresh COM MTA thread.
-        *guard = spawn_uia_worker();
+    fn send(&self, job: UiaJob) -> Result<(), String> {
+        // A provider can outlive the caller's budget. Never spawn an unbounded
+        // succession of detached COM workers or queue obsolete snapshots.
+        let worker = match &job {
+            UiaJob::Validate { .. }
+            | UiaJob::List {
+                focused_only: true, ..
+            } => &self.checks,
+            _ => &self.scans,
+        };
+        worker
+            .as_ref()
+            .ok_or("uia worker unavailable")?
+            .try_send(job)
+            .map_err(|_| "uia worker busy".into())
     }
 
     pub fn shutdown(&self) {
-        let mut guard = self.tx.lock().unwrap();
-        if let Some(tx) = guard.take() {
-            let _ = tx.send(UiaJob::Shutdown);
+        for tx in [&self.scans, &self.checks].into_iter().flatten() {
+            let _ = tx.try_send(UiaJob::Shutdown);
         }
     }
 
@@ -167,17 +152,16 @@ impl UiaService {
                 .clamp(MIN_BUDGET_MS, MAX_BUDGET_MS),
         );
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.send_or_respawn(UiaJob::List {
+        self.send(UiaJob::List {
             hwnd: hwnd.0 as usize,
             max_elements: limit,
             focused_only,
-            budget,
+            deadline: started + budget,
             reply: reply_tx,
         })?;
-        match reply_rx.recv_timeout(budget + Duration::from_millis(30)) {
+        match reply_rx.recv_timeout(budget.saturating_sub(started.elapsed())) {
             Ok(res) => res,
             Err(_) => {
-                self.replace_stalled_worker();
                 let ms = started.elapsed().as_millis() as u64;
                 Ok(UiElementsResult {
                     hwnd: hwnd.0 as usize as i64,
@@ -216,24 +200,24 @@ impl UiaService {
                 .clamp(MIN_BUDGET_MS, MAX_BUDGET_MS),
         );
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.send_or_respawn(UiaJob::Find {
+        self.send(UiaJob::Find {
             hwnd: hwnd.0 as usize,
             query: trimmed.clone(),
             control_type,
             max_elements: limit,
-            budget,
+            deadline: started + budget,
             reply: reply_tx,
         })?;
-        match reply_rx.recv_timeout(budget + Duration::from_millis(30)) {
+        match reply_rx.recv_timeout(budget.saturating_sub(started.elapsed())) {
             Ok(res) => res,
             Err(_) => {
-                self.replace_stalled_worker();
                 let ms = started.elapsed().as_millis() as u64;
                 Ok(FindUiElementResult {
                     hwnd: hwnd.0 as usize as i64,
                     query: trimmed,
                     elements: Vec::new(),
                     matched: None,
+                    ambiguous: false,
                     timed_out: true,
                     uia_ms: ms,
                     capture_ms: ms,
@@ -270,18 +254,17 @@ impl UiaService {
                 .clamp(MIN_BUDGET_MS, MAX_BUDGET_MS),
         );
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.send_or_respawn(UiaJob::Validate {
+        self.send(UiaJob::Validate {
             hwnd: hwnd.0 as usize,
             point,
             name,
             control_type,
-            budget,
+            deadline: started + budget,
             reply: reply_tx,
         })?;
-        match reply_rx.recv_timeout(budget + Duration::from_millis(30)) {
+        match reply_rx.recv_timeout(budget.saturating_sub(started.elapsed())) {
             Ok(res) => res,
             Err(_) => {
-                self.replace_stalled_worker();
                 let ms = started.elapsed().as_millis() as u64;
                 Ok(ValidateUiElementResult {
                     valid: false,
@@ -311,7 +294,7 @@ fn resolve_and_guard_target_hwnd(
     }
     let process = process_name_for_hwnd(hwnd);
     let title = window_title(hwnd);
-    if !privacy::permitted(&title, &process) || !privacy::shareable(hwnd) {
+    if process.is_empty() || !privacy::permitted(&title, &process) || !privacy::shareable(hwnd) {
         return Err(privacy::BLOCKED.into());
     }
     let mut rect = RECT::default();
@@ -333,23 +316,37 @@ fn resolve_and_guard_target_hwnd(
     Ok((hwnd, title, process, win_rect))
 }
 
-fn spawn_uia_worker() -> Option<mpsc::Sender<UiaJob>> {
-    let (tx, rx) = mpsc::channel::<UiaJob>();
+fn spawn_uia_worker() -> Option<mpsc::SyncSender<UiaJob>> {
+    let (tx, rx) = mpsc::sync_channel::<UiaJob>(1);
     let spawned = thread::Builder::new()
         .name("dudan-live-uia".to_string())
         .spawn(move || unsafe {
-            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                return;
+            }
             let automation = create_automation();
-            while let Ok(job) = rx.recv() {
+            let mut snapshots = cache::Cache::default();
+            loop {
+                let received = rx.recv_timeout(cache::IDLE);
+                snapshots.expire();
+                let job = match received {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                };
                 match job {
                     UiaJob::Shutdown => break,
                     UiaJob::List {
                         hwnd,
                         max_elements,
                         focused_only,
-                        budget,
+                        deadline,
                         reply,
                     } => {
+                        if Instant::now() >= deadline {
+                            continue;
+                        }
+                        let budget = deadline.saturating_duration_since(Instant::now());
                         let res = match automation.as_ref() {
                             Some(auto) => collect_window_elements(
                                 auto,
@@ -357,6 +354,7 @@ fn spawn_uia_worker() -> Option<mpsc::Sender<UiaJob>> {
                                 max_elements,
                                 budget,
                                 focused_only,
+                                Some(&mut snapshots),
                             ),
                             None => Err("ui automation unavailable".into()),
                         };
@@ -367,9 +365,13 @@ fn spawn_uia_worker() -> Option<mpsc::Sender<UiaJob>> {
                         query,
                         control_type,
                         max_elements,
-                        budget,
+                        deadline,
                         reply,
                     } => {
+                        if Instant::now() >= deadline {
+                            continue;
+                        }
+                        let budget = deadline.saturating_duration_since(Instant::now());
                         let res = match automation.as_ref() {
                             Some(auto) => run_find_element(
                                 auto,
@@ -388,9 +390,13 @@ fn spawn_uia_worker() -> Option<mpsc::Sender<UiaJob>> {
                         point,
                         name,
                         control_type,
-                        budget,
+                        deadline,
                         reply,
                     } => {
+                        if Instant::now() >= deadline {
+                            continue;
+                        }
+                        let budget = deadline.saturating_duration_since(Instant::now());
                         let res = match automation.as_ref() {
                             Some(auto) => run_validate_element(
                                 auto,
@@ -406,10 +412,9 @@ fn spawn_uia_worker() -> Option<mpsc::Sender<UiaJob>> {
                     }
                 }
             }
+            drop(snapshots);
             drop(automation);
-            if com_ok {
-                CoUninitialize();
-            }
+            CoUninitialize();
         });
     if spawned.is_ok() {
         Some(tx)
@@ -424,7 +429,7 @@ unsafe fn create_automation() -> Option<IUIAutomation> {
     {
         // Cap individual cross-process COM provider calls so sluggish apps cannot freeze us.
         let _ = auto2.SetConnectionTimeout(50);
-        let _ = auto2.SetTransactionTimeout(60);
+        let _ = auto2.SetTransactionTimeout(220);
         if let Ok(auto) = auto2.cast::<IUIAutomation>() {
             return Some(auto);
         }
@@ -443,6 +448,11 @@ unsafe fn build_cache_request(
     req.AddProperty(UIA_IsOffscreenPropertyId)?;
     req.AddProperty(UIA_HasKeyboardFocusPropertyId)?;
     req.AddProperty(UIA_NativeWindowHandlePropertyId)?;
+    req.AddProperty(UIA_RuntimeIdPropertyId)?;
+    req.AddProperty(UIA_AriaRolePropertyId)?;
+    req.AddProperty(UIA_IsPasswordPropertyId)?;
+    req.AddProperty(UIA_IsDialogPropertyId)?;
+    req.AddProperty(UIA_HeadingLevelPropertyId)?;
     req.SetTreeScope(TreeScope_Element)?;
     Ok(req)
 }
@@ -463,21 +473,6 @@ pub fn control_type_label(id: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
         UIA_DocumentControlTypeId => Some("document"),
         _ => None,
     }
-}
-
-#[allow(non_upper_case_globals)]
-fn is_non_container_leaf(id: UIA_CONTROLTYPE_ID, resolved: bool) -> bool {
-    // A resolved push button already represents its text and icon. A COM call
-    // per button can exhaust the scan before reaching a sibling form.
-    (resolved && id == UIA_ButtonControlTypeId)
-        || matches!(
-            id,
-            UIA_TextControlTypeId
-                | UIA_ImageControlTypeId
-                | UIA_SeparatorControlTypeId
-                | UIA_ScrollBarControlTypeId
-                | UIA_ThumbControlTypeId
-        )
 }
 
 pub fn clean_element_name(raw: &str) -> String {
@@ -503,73 +498,6 @@ pub fn clean_element_name(raw: &str) -> String {
     out.trim_end().to_string()
 }
 
-pub fn rect_on_desktop(rect: &RectDto, desk: (i32, i32, i32, i32)) -> bool {
-    if rect.width < 4 || rect.height < 4 {
-        return false;
-    }
-    let (vx, vy, vw, vh) = desk;
-    let r_right = rect.x.saturating_add(rect.width);
-    let r_bottom = rect.y.saturating_add(rect.height);
-    let d_right = vx.saturating_add(vw);
-    let d_bottom = vy.saturating_add(vh);
-    r_right > vx && rect.x < d_right && r_bottom > vy && rect.y < d_bottom
-}
-
-unsafe fn extract_cached_element(
-    elem: &IUIAutomationElement,
-    hwnd_val: i64,
-    desk: (i32, i32, i32, i32),
-) -> Option<(UiElementDto, UIA_CONTROLTYPE_ID)> {
-    let ct = elem.CachedControlType().ok()?;
-    let label = control_type_label(ct)?;
-    if !elem.CachedIsEnabled().ok()?.as_bool() {
-        return None;
-    }
-    if elem.CachedIsOffscreen().ok()?.as_bool() {
-        return None;
-    }
-    let r = elem.CachedBoundingRectangle().ok()?;
-    let w = r.right.saturating_sub(r.left);
-    let h = r.bottom.saturating_sub(r.top);
-    let rect = RectDto {
-        x: r.left,
-        y: r.top,
-        width: w,
-        height: h,
-    };
-    if !rect_on_desktop(&rect, desk) {
-        return None;
-    }
-    let focused = elem
-        .CachedHasKeyboardFocus()
-        .map(|b| b.as_bool())
-        .unwrap_or(false);
-    let raw_name = elem
-        .CachedName()
-        .map(|b| b.to_string())
-        .unwrap_or_default();
-    let name = clean_element_name(&raw_name);
-    let allow_empty_name = matches!(label, "edit" | "combobox" | "document") || focused;
-    if name.is_empty() && !allow_empty_name {
-        return None;
-    }
-    let center_x = rect.x.saturating_add(rect.width / 2);
-    let center_y = rect.y.saturating_add(rect.height / 2);
-    Some((
-        UiElementDto {
-            id: 0, // assigned sequentially after dedup
-            name,
-            control_type: label.to_string(),
-            rect,
-            center_x,
-            center_y,
-            focused,
-            hwnd: hwnd_val,
-        },
-        ct,
-    ))
-}
-
 // Focus is global. Trace it to a native root before exposing even the element name.
 // A missing parent, another app taking focus or a slow provider yields no match.
 unsafe fn focused_in_window(
@@ -593,9 +521,20 @@ unsafe fn focused_in_window(
             if GetAncestor(native, GA_ROOT) != hwnd || GetForegroundWindow() != hwnd {
                 return None;
             }
-            let (mut elem, _) =
-                extract_cached_element(&focus, hwnd.0 as usize as i64, virtual_desktop_bounds())?;
-            elem.id = 1;
+            let hwnd = hwnd.0 as i64;
+            let (x, y, width, height) = virtual_desktop_bounds();
+            let elem = Node::read(&focus, hwnd).target(
+                hwnd,
+                &Scope {
+                    viewport: RectDto {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    ..Default::default()
+                },
+            )?;
             return elem.focused.then_some(elem);
         }
         node = walker.GetParentElementBuildCache(&node, request).ok()?;
@@ -609,30 +548,12 @@ unsafe fn collect_window_elements(
     max_elements: usize,
     budget: Duration,
     focused_only: bool,
+    cache: Option<&mut cache::Cache>,
 ) -> Result<UiElementsResult, String> {
     let started = Instant::now();
     let deadline = started + budget;
     let hwnd_val = hwnd.0 as usize as i64;
-    let title = window_title(hwnd);
-    let process = process_name_for_hwnd(hwnd);
-
-    let mut wr = RECT::default();
-    let win_rect = if GetWindowRect(hwnd, &mut wr).is_ok() {
-        RectDto {
-            x: wr.left,
-            y: wr.top,
-            width: (wr.right - wr.left).max(0),
-            height: (wr.bottom - wr.top).max(0),
-        }
-    } else {
-        RectDto {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        }
-    };
-
+    let (_, title, process, win_rect) = resolve_and_guard_target_hwnd(Some(hwnd_val))?;
     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         let ms = started.elapsed().as_millis() as u64;
         return Ok(UiElementsResult {
@@ -649,26 +570,8 @@ unsafe fn collect_window_elements(
         });
     }
 
-    let desk = virtual_desktop_bounds();
-    let elem_req = match build_cache_request(auto) {
-        Ok(r) => r,
-        Err(_) => {
-            let ms = started.elapsed().as_millis() as u64;
-            return Ok(UiElementsResult {
-                hwnd: hwnd_val,
-                active_window: title,
-                active_process: process,
-                window_rect: win_rect,
-                elements: Vec::new(),
-                total: 0,
-                truncated: false,
-                timed_out: false,
-                uia_ms: ms,
-                capture_ms: ms,
-            });
-        }
-    };
     if focused_only {
+        let elem_req = build_cache_request(auto).map_err(|_| "uia_unavailable")?;
         let elements: Vec<_> = focused_in_window(auto, hwnd, &elem_req, deadline)
             .into_iter()
             .collect();
@@ -686,113 +589,54 @@ unsafe fn collect_window_elements(
             capture_ms: ms,
         });
     }
-    let Ok(control_cond) = auto.ControlViewCondition() else {
-        let ms = started.elapsed().as_millis() as u64;
-        return Ok(UiElementsResult {
-            hwnd: hwnd_val,
-            active_window: title,
-            active_process: process,
-            window_rect: win_rect,
-            elements: Vec::new(),
-            total: 0,
-            truncated: false,
-            timed_out: false,
-            uia_ms: ms,
-            capture_ms: ms,
-        });
+    let surface = crate::window_catalog::front_surface(hwnd);
+    let (surface_title, rect) = if surface == hwnd {
+        (title.clone(), win_rect)
+    } else {
+        let (_, surface_title, _, rect) = resolve_and_guard_target_hwnd(Some(surface.0 as i64))?;
+        (surface_title, rect)
     };
-
-    let Ok(root) = auto.ElementFromHandleBuildCache(hwnd, &elem_req) else {
-        let ms = started.elapsed().as_millis() as u64;
-        return Ok(UiElementsResult {
-            hwnd: hwnd_val,
-            active_window: title,
-            active_process: process,
-            window_rect: win_rect,
-            elements: Vec::new(),
-            total: 0,
-            truncated: false,
-            timed_out: false,
-            uia_ms: ms,
-            capture_ms: ms,
-        });
+    let (x, y, width, height) = virtual_desktop_bounds();
+    let viewport = tree::intersect(
+        rect,
+        RectDto {
+            x,
+            y,
+            width,
+            height,
+        },
+    )
+    .unwrap_or_default();
+    let layer = match crate::window_catalog::layer(surface) {
+        "menu" => 3,
+        "popup" => 2,
+        "dialog" => 1,
+        _ => 0,
     };
-
-    let mut elements: Vec<UiElementDto> = Vec::with_capacity(max_elements.min(64));
-    let mut seen: HashSet<(String, String, i32, i32, i32, i32)> = HashSet::new();
-    let mut queue: VecDeque<(IUIAutomationElement, u8)> = VecDeque::with_capacity(128);
-    queue.push_back((root, 0));
-
-    let mut visited = 0usize;
-    let mut timed_out = false;
-    let mut truncated = false;
-
-    while let Some((node, depth)) = queue.pop_front() {
-        if Instant::now() >= deadline {
-            timed_out = true;
-            truncated = true;
-            break;
-        }
-        if elements.len() >= max_elements || visited >= MAX_VISITED_NODES {
-            truncated = true;
-            break;
-        }
-
-        // `FindAllBuildCache(TreeScope_Children, ...)` crosses child HWND boundaries
-        // (Chromium/Electron `Chrome_RenderWidgetHostHWND`, Explorer `DirectUIHWND`, WebView2)
-        // while caching all 7 properties per child in ONE COM round-trip per container.
-        let Ok(children) = node.FindAllBuildCache(TreeScope_Children, &control_cond, &elem_req)
-        else {
-            continue;
-        };
-        let count = children.Length().unwrap_or(0).max(0);
-        for i in 0..count {
-            if Instant::now() >= deadline {
-                timed_out = true;
-                truncated = true;
-                break;
-            }
-            if elements.len() >= max_elements || visited >= MAX_VISITED_NODES {
-                truncated = true;
-                break;
-            }
-            let Ok(child) = children.GetElement(i) else {
-                continue;
-            };
-            visited += 1;
-
-            let ct = child
-                .CachedControlType()
-                .unwrap_or(UIA_CONTROLTYPE_ID(0));
-
-            let element = extract_cached_element(&child, hwnd_val, desk);
-            let leaf = is_non_container_leaf(ct, element.is_some());
-            if let Some((mut dto, _)) = element {
-                let dedup_key = (
-                    dto.control_type.clone(),
-                    dto.name.clone(),
-                    dto.rect.x,
-                    dto.rect.y,
-                    dto.rect.width,
-                    dto.rect.height,
-                );
-                if seen.insert(dedup_key) {
-                    dto.id = (elements.len() + 1) as u32;
-                    elements.push(dto);
-                }
-            }
-
-            if depth + 1 < MAX_TREE_DEPTH && !leaf && queue.len() < 400 {
-                queue.push_back((child, depth + 1));
-            }
-        }
-        if timed_out || truncated {
-            break;
-        }
-    }
-
-    let ms = started.elapsed().as_millis() as u64;
+    let scope = Scope {
+        viewport,
+        layer,
+        dialog: if layer != 0 {
+            clean_element_name(&surface_title)
+        } else {
+            String::new()
+        },
+        ..Default::default()
+    };
+    let batch = if let Some(cache) = cache {
+        cache.read(auto, surface, scope, deadline)
+    } else {
+        tree::batch(auto, surface, scope, deadline).map(|t| {
+            let partial = t.truncated;
+            (t.finish(), partial)
+        })
+    };
+    let timed_out = Instant::now() >= deadline || batch.is_err();
+    let (mut elements, partial) = batch.unwrap_or_default();
     let total = elements.len();
+    let truncated = partial || total > max_elements;
+    elements.truncate(max_elements);
+    let ms = started.elapsed().as_millis() as u64;
     Ok(UiElementsResult {
         hwnd: hwnd_val,
         active_window: title,
@@ -807,45 +651,51 @@ unsafe fn collect_window_elements(
     })
 }
 
+fn match_score(el: &UiElementDto, needle: &str) -> Option<(std::cmp::Reverse<u8>, u8)> {
+    let lower = el.name.to_lowercase();
+    let quality = if needle.is_empty() || lower == needle {
+        0
+    } else if lower.starts_with(needle) {
+        1
+    } else if lower.contains(needle) {
+        2
+    } else {
+        return None;
+    };
+    Some((std::cmp::Reverse(el.layer), quality))
+}
+
 pub fn rank_ui_matches(
     elements: Vec<UiElementDto>,
     query: &str,
     control_type: Option<&str>,
     limit: usize,
 ) -> Vec<UiElementDto> {
-    let needle = query.trim().to_ascii_lowercase();
-    let ct_filter = control_type
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-
-    let mut scored: Vec<(u8, UiElementDto)> = elements
+    let needle = query.trim().to_lowercase();
+    let filter = control_type.map(str::trim).filter(|s| !s.is_empty());
+    let mut scored: Vec<_> = elements
         .into_iter()
-        .filter_map(|el| {
-            if let Some(ref ct) = ct_filter {
-                if !el.control_type.eq_ignore_ascii_case(ct) {
-                    return None;
-                }
-            }
-            let lower = el.name.to_ascii_lowercase();
-            let rank = if lower == needle {
-                0
-            } else if lower.starts_with(&needle) {
-                1
-            } else if lower.contains(&needle) {
-                2
-            } else {
-                return None;
-            };
-            Some((rank, el))
+        .filter(|el| {
+            filter.map_or(el.control_type != "heading", |role| {
+                el.control_type.eq_ignore_ascii_case(role)
+            })
         })
+        .filter_map(|el| Some((match_score(&el, &needle)?, el)))
         .collect();
+    scored.sort_by_key(|(score, _)| *score);
+    scored.into_iter().take(limit).map(|(_, el)| el).collect()
+}
 
-    scored.sort_by_key(|(rank, el)| (*rank, !el.focused, el.name.len(), el.id));
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, el)| el)
-        .collect()
+fn unique_match(matches: &[UiElementDto], query: &str) -> Option<UiElementDto> {
+    let needle = query.trim().to_lowercase();
+    let first = matches.first()?;
+    if matches
+        .get(1)
+        .is_some_and(|second| match_score(second, &needle) == match_score(first, &needle))
+    {
+        return None;
+    }
+    Some(first.clone())
 }
 
 unsafe fn run_find_element(
@@ -857,21 +707,22 @@ unsafe fn run_find_element(
     budget: Duration,
 ) -> Result<FindUiElementResult, String> {
     let started = Instant::now();
-    let scan = collect_window_elements(
-        auto,
-        hwnd,
-        max_elements.max(80).min(MAX_ELEMENTS_CAP),
-        budget,
-        false,
-    )?;
-    let matches = rank_ui_matches(scan.elements, query, control_type, max_elements);
-    let matched = matches.first().cloned();
+    let scan = collect_window_elements(auto, hwnd, MAX_VISITED_NODES, budget, false, None)?;
+    let mut matches = rank_ui_matches(scan.elements, query, control_type, max_elements.max(2));
+    let ambiguous = matches.len() > 1 && unique_match(&matches, query).is_none();
+    let matched = if scan.truncated || scan.timed_out {
+        None
+    } else {
+        unique_match(&matches, query)
+    };
+    matches.truncate(max_elements);
     let ms = started.elapsed().as_millis() as u64;
     Ok(FindUiElementResult {
         hwnd: hwnd.0 as usize as i64,
         query: query.to_string(),
         elements: matches,
         matched,
+        ambiguous,
         timed_out: scan.timed_out,
         uia_ms: ms,
         capture_ms: ms,
@@ -893,6 +744,121 @@ fn matches_enclosing_control(
         && (rect.y..rect.y.saturating_add(rect.height)).contains(&y)
 }
 
+// A text run or icon is not a target. Never walk through a different
+// actionable control, except the native editor/arrow of a composite.
+fn resolve_hit(
+    chain: impl IntoIterator<Item = Node>,
+    hwnd: i64,
+    point: (i32, i32),
+    name: Option<&str>,
+    role: Option<&str>,
+    viewport: RectDto,
+) -> Result<UiElementDto, &'static str> {
+    let expected = name.map(str::trim).filter(|s| !s.is_empty());
+    let role = role.map(str::trim).filter(|s| !s.is_empty());
+    let scope = Scope {
+        viewport,
+        ..Default::default()
+    };
+    for node in chain {
+        if node.password || node.disabled {
+            return Err("disabled");
+        }
+        if node.hidden {
+            return Err("offscreen");
+        }
+        if matches!(node.role, "" | "heading") {
+            continue;
+        }
+        if !tree::contains(node.rect, point) {
+            return Err("outside_target");
+        }
+        if node.is_composite_part(role) {
+            continue;
+        }
+        let Some(mut item) = node.target(hwnd, &scope) else {
+            return Err("not_found");
+        };
+        if !tree::contains(item.rect, point) {
+            return Err("outside_target");
+        }
+        if role.is_some_and(|r| !item.control_type.eq_ignore_ascii_case(r)) {
+            return Err("control_type_mismatch");
+        }
+        if let Some(label) = expected {
+            if !matches_enclosing_control(
+                &item,
+                label,
+                role.unwrap_or(&item.control_type),
+                point.0,
+                point.1,
+            ) {
+                return Err("name_mismatch");
+            }
+        }
+        // Keep the exact pixel that was just checked, even on a clipped link.
+        (item.center_x, item.center_y) = point;
+        return Ok(item);
+    }
+    Err("not_found")
+}
+
+unsafe fn point_target(
+    auto: &IUIAutomation,
+    hwnd: HWND,
+    point: (i32, i32),
+    name: Option<&str>,
+    role: Option<&str>,
+    deadline: Instant,
+) -> Result<UiElementDto, &'static str> {
+    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+    let pos = POINT {
+        x: point.0,
+        y: point.1,
+    };
+    let surface = crate::window_catalog::front_surface(hwnd);
+    let owns_pixel = || GetAncestor(WindowFromPoint(pos), GA_ROOT) == surface;
+    if !owns_pixel() {
+        return Err("window_changed");
+    }
+    let (_, _, _, viewport) =
+        resolve_and_guard_target_hwnd(Some(surface.0 as i64)).map_err(|_| "window_changed")?;
+    let request = build_cache_request(auto).map_err(|_| "uia_unavailable")?;
+    let hit = auto
+        .ElementFromPointBuildCache(pos, &request)
+        .map_err(|_| "not_found")?;
+    let walker = auto.RawViewWalker().map_err(|_| "uia_unavailable")?;
+    let mut current = Some(hit);
+    let mut wrong_window = false;
+    let chain = std::iter::from_fn(|| {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let element = current.take()?;
+        let native = element.CachedNativeWindowHandle().unwrap_or_default();
+        if !native.0.is_null() && GetAncestor(native, GA_ROOT) != surface {
+            wrong_window = true;
+            return None;
+        }
+        let node = Node::read(&element, surface.0 as i64);
+        if native != surface
+            && (matches!(node.role, "" | "heading") || node.is_composite_part(role))
+        {
+            current = walker.GetParentElementBuildCache(&element, &request).ok();
+        }
+        Some(node)
+    })
+    .take(24);
+    let result = resolve_hit(chain, surface.0 as i64, point, name, role, viewport);
+    if wrong_window || !owns_pixel() {
+        return Err("window_changed");
+    }
+    if Instant::now() >= deadline {
+        return Err("timed_out");
+    }
+    result
+}
+
 unsafe fn run_validate_element(
     auto: &IUIAutomation,
     hwnd: HWND,
@@ -902,183 +868,28 @@ unsafe fn run_validate_element(
     budget: Duration,
 ) -> Result<ValidateUiElementResult, String> {
     let started = Instant::now();
-    let hwnd_val = hwnd.0 as usize as i64;
-    let desk = virtual_desktop_bounds();
-
-    if let Some((x, y)) = point {
-        let req = match build_cache_request(auto) {
-            Ok(r) => r,
-            Err(_) => {
-                let ms = started.elapsed().as_millis() as u64;
-                return Ok(ValidateUiElementResult {
-                    valid: false,
-                    hwnd: hwnd_val,
-                    element: None,
-                    reason: Some("uia_unavailable".into()),
-                    uia_ms: ms,
-                    capture_ms: ms,
-                });
-            }
-        };
-        let Ok(elem) = auto.ElementFromPointBuildCache(POINT { x, y }, &req) else {
-            let ms = started.elapsed().as_millis() as u64;
-            return Ok(ValidateUiElementResult {
-                valid: false,
-                hwnd: hwnd_val,
-                element: None,
-                reason: Some("not_found".into()),
-                uia_ms: ms,
-                capture_ms: ms,
-            });
-        };
-
-        // Ensure the element under (x, y) does not belong to a protected process.
-        if let Ok(native_hwnd) = elem.CachedNativeWindowHandle() {
-            if !native_hwnd.0.is_null() {
-                let root = GetAncestor(native_hwnd, GA_ROOT);
-                let check_hwnd = if root.0.is_null() { native_hwnd } else { root };
-                let proc_name = process_name_for_hwnd(check_hwnd);
-                if privacy::is_protected_process(&proc_name) || !privacy::shareable(check_hwnd) {
-                    return Err(privacy::BLOCKED.into());
-                }
-            }
-        }
-
-        let enabled = elem.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false);
-        let offscreen = elem
-            .CachedIsOffscreen()
-            .map(|b| b.as_bool())
-            .unwrap_or(true);
-        let ct = elem
-            .CachedControlType()
-            .unwrap_or(UIA_CONTROLTYPE_ID(0));
-        // A button's center often hits its text or icon. Resolve only the first
-        // interactive ancestor, within the original time budget and hit bounds.
-        if enabled && !offscreen && (ct == UIA_TextControlTypeId || ct == UIA_ImageControlTypeId) {
-            if let (Some(expected), Some(role), Ok(walker)) = (name, control_type, auto.ControlViewWalker()) {
-                let mut child = elem.clone();
-                for _ in 0..4 {
-                    if started.elapsed() >= budget {
-                        break;
-                    }
-                    let Ok(parent) = walker.GetParentElementBuildCache(&child, &req) else {
-                        break;
-                    };
-                    if let Ok(native) = parent.CachedNativeWindowHandle() {
-                        if !native.0.is_null() && GetAncestor(native, GA_ROOT) != hwnd {
-                            break;
-                        }
-                    }
-                    if parent.CachedControlType().ok().and_then(control_type_label).is_some() {
-                        if let Some((mut control, _)) = extract_cached_element(&parent, hwnd_val, desk) {
-                            if matches_enclosing_control(&control, expected.trim(), role.trim(), x, y) {
-                                let ms = started.elapsed().as_millis() as u64;
-                                control.id = 1;
-                                return Ok(ValidateUiElementResult {
-                                    valid: true,
-                                    hwnd: hwnd_val,
-                                    element: Some(control),
-                                    reason: None,
-                                    uia_ms: ms,
-                                    capture_ms: ms,
-                                });
-                            }
-                        }
-                        break;
-                    }
-                    child = parent;
-                }
-            }
-        }
-        let ct_label = control_type_label(ct).unwrap_or("unknown").to_string();
-        let clean_name = clean_element_name(
-            &elem
-                .CachedName()
-                .map(|b| b.to_string())
-                .unwrap_or_default(),
-        );
-        let r = elem.CachedBoundingRectangle().unwrap_or_default();
-        let rect = RectDto {
-            x: r.left,
-            y: r.top,
-            width: r.right.saturating_sub(r.left).max(0),
-            height: r.bottom.saturating_sub(r.top).max(0),
-        };
-        let focused = elem
-            .CachedHasKeyboardFocus()
-            .map(|b| b.as_bool())
-            .unwrap_or(false);
-
-        let dto = UiElementDto {
-            id: 1,
-            name: clean_name.clone(),
-            control_type: ct_label.clone(),
-            rect,
-            center_x: rect.x.saturating_add(rect.width / 2),
-            center_y: rect.y.saturating_add(rect.height / 2),
-            focused,
-            hwnd: hwnd_val,
-        };
-
-        let mut reason = None;
-        if !enabled {
-            reason = Some("disabled".into());
-        } else if offscreen || !rect_on_desktop(&rect, desk) {
-            reason = Some("offscreen".into());
-        } else if let Some(expected_ct) = control_type.map(str::trim).filter(|s| !s.is_empty()) {
-            if !ct_label.eq_ignore_ascii_case(expected_ct) {
-                reason = Some("control_type_mismatch".into());
-            }
-        }
-        if reason.is_none() {
-            if let Some(expected_name) = name.map(str::trim).filter(|s| !s.is_empty()) {
-                if !clean_name
-                    .to_ascii_lowercase()
-                    .contains(&expected_name.to_ascii_lowercase())
-                {
-                    reason = Some("name_mismatch".into());
-                }
-            }
-        }
-
-        let ms = started.elapsed().as_millis() as u64;
-        return Ok(ValidateUiElementResult {
-            valid: reason.is_none(),
-            hwnd: hwnd_val,
-            element: Some(dto),
-            reason,
-            uia_ms: ms,
-            capture_ms: ms,
-        });
-    }
-
-    // Name/control_type validation via fast tree scan.
-    let q = name.unwrap_or("").trim();
-    let scan = collect_window_elements(auto, hwnd, 80, budget, false)?;
-    let found = if !q.is_empty() {
-        rank_ui_matches(scan.elements, q, control_type, 1)
-            .into_iter()
-            .next()
-    } else if let Some(ct) = control_type.map(str::trim).filter(|s| !s.is_empty()) {
-        scan.elements
-            .into_iter()
-            .find(|el| el.control_type.eq_ignore_ascii_case(ct))
+    let result = if let Some(point) = point {
+        point_target(auto, hwnd, point, name, control_type, started + budget)
     } else {
-        None
+        let q = name.unwrap_or("").trim();
+        let scan = collect_window_elements(auto, hwnd, MAX_VISITED_NODES, budget, false, None)?;
+        let matches = rank_ui_matches(scan.elements, q, control_type, 2);
+        if scan.timed_out {
+            Err("timed_out")
+        } else if scan.truncated {
+            Err("incomplete")
+        } else if matches.is_empty() {
+            Err("not_found")
+        } else {
+            unique_match(&matches, q).ok_or("ambiguous")
+        }
     };
-
     let ms = started.elapsed().as_millis() as u64;
     Ok(ValidateUiElementResult {
-        valid: found.is_some(),
-        hwnd: hwnd_val,
-        reason: if found.is_some() {
-            None
-        } else if scan.timed_out {
-            Some("timed_out".into())
-        } else {
-            Some("not_found".into())
-        },
-        element: found,
+        valid: result.is_ok(),
+        hwnd: hwnd.0 as i64,
+        reason: result.as_ref().err().map(|r| r.to_string()),
+        element: result.ok(),
         uia_ms: ms,
         capture_ms: ms,
     })
@@ -1087,6 +898,76 @@ unsafe fn run_validate_element(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "read-only measurement on an already open foreground window"]
+    fn foreground_timings() {
+        measure(None);
+    }
+
+    #[test]
+    #[ignore = "read-only measurement on an already open document, reports counts only"]
+    fn document_timings() {
+        let service = UiaService::new();
+        let mut best = None;
+        let mut count = 0;
+        let mut scanned = 0;
+        let mut timed_out = 0;
+        for w in crate::input::list_windows()
+            .into_iter()
+            .filter(|w| !w.minimized)
+        {
+            let hwnd = Some(w.hwnd as i64);
+            let Ok(result) = service.list_elements(hwnd, Some(512), Some(250), false) else {
+                continue;
+            };
+            scanned += 1;
+            timed_out += usize::from(result.timed_out);
+            let links = result
+                .elements
+                .iter()
+                .filter(|e| e.control_type == "link")
+                .count();
+            if links > count {
+                count = links;
+                best = hwnd;
+            }
+        }
+        println!("scanned={scanned} timed_out={timed_out} links={count}");
+        service.shutdown();
+        if best.is_some() {
+            measure(best);
+        }
+    }
+
+    fn measure(hwnd: Option<i64>) {
+        let service = UiaService::new();
+        let mut times = Vec::new();
+        let mut counts = Vec::new();
+        let mut timeouts = 0;
+        let mut identified = 0;
+        for _ in 0..30 {
+            let start = Instant::now();
+            let result = service
+                .list_elements(hwnd, Some(512), Some(DEFAULT_BUDGET_MS), false)
+                .unwrap();
+            times.push(start.elapsed().as_micros());
+            counts.push(result.elements.len());
+            identified += result
+                .elements
+                .iter()
+                .filter(|e| e.runtime_id.is_some())
+                .count();
+            timeouts += usize::from(result.timed_out);
+            thread::sleep(Duration::from_millis(40));
+        }
+        service.shutdown();
+        let cold = times[0];
+        times.sort();
+        println!("identified={identified} n={} cold_us={} mean_us={} p50_us={} p95_us={} timeouts={} controls={}..{}",
+            times.len(), cold, times.iter().sum::<u128>() / times.len() as u128,
+            times[14], times[28], timeouts, counts.iter().min().unwrap(), counts.iter().max().unwrap());
+    }
 
     #[test]
     fn maps_all_interactive_control_types_and_ignores_static_text() {
@@ -1127,14 +1008,6 @@ mod tests {
     }
 
     #[test]
-    fn scan_skips_resolved_button_contents_but_keeps_nested_controls() {
-        assert!(is_non_container_leaf(UIA_ButtonControlTypeId, true));
-        assert!(!is_non_container_leaf(UIA_ButtonControlTypeId, false));
-        assert!(!is_non_container_leaf(UIA_SplitButtonControlTypeId, true));
-        assert!(!is_non_container_leaf(UIA_TreeItemControlTypeId, true));
-    }
-
-    #[test]
     fn cleans_and_truncates_element_names_safely_on_unicode() {
         assert_eq!(clean_element_name("  Save\n\tDraft  "), "Save Draft");
         let long = "é".repeat(150);
@@ -1145,6 +1018,10 @@ mod tests {
     #[test]
     fn ranks_exact_then_prefix_then_substring_matches_with_type_filter() {
         let make = |id: u32, name: &str, ct: &str, focused: bool| UiElementDto {
+            layer: 0,
+            dialog: String::new(),
+            ancestor: String::new(),
+            runtime_id: None,
             id,
             name: name.into(),
             control_type: ct.into(),
@@ -1179,50 +1056,74 @@ mod tests {
     #[test]
     fn nested_label_must_match_parent_role_name_and_bounds() {
         let parent = UiElementDto {
+            layer: 0,
+            dialog: String::new(),
+            ancestor: String::new(),
+            runtime_id: None,
             id: 1,
             name: "Open report".into(),
             control_type: "button".into(),
-            rect: RectDto { x: -40, y: 10, width: 80, height: 24 },
+            rect: RectDto {
+                x: -40,
+                y: 10,
+                width: 80,
+                height: 24,
+            },
             center_x: 0,
             center_y: 22,
             focused: false,
             hwnd: 4,
         };
-        assert!(matches_enclosing_control(&parent, "Open report", "button", -10, 22));
-        assert!(!matches_enclosing_control(&parent, "Open", "button", -10, 22));
-        assert!(!matches_enclosing_control(&parent, "Open report", "link", -10, 22));
-        assert!(!matches_enclosing_control(&parent, "Open report", "button", 40, 22));
+        assert!(matches_enclosing_control(
+            &parent,
+            "Open report",
+            "button",
+            -10,
+            22
+        ));
+        assert!(!matches_enclosing_control(
+            &parent, "Open", "button", -10, 22
+        ));
+        assert!(!matches_enclosing_control(
+            &parent,
+            "Open report",
+            "link",
+            -10,
+            22
+        ));
+        assert!(!matches_enclosing_control(
+            &parent,
+            "Open report",
+            "button",
+            40,
+            22
+        ));
     }
 
     #[test]
     fn rect_on_desktop_handles_negative_multimonitor_coords() {
-        let desk = (-1920, 0, 4480, 1440);
-        assert!(rect_on_desktop(
-            &RectDto {
-                x: -500,
-                y: 200,
-                width: 100,
-                height: 32
-            },
-            desk
-        ));
-        assert!(!rect_on_desktop(
-            &RectDto {
-                x: -3000,
-                y: 200,
-                width: 100,
-                height: 32
-            },
-            desk
-        ));
-        assert!(!rect_on_desktop(
-            &RectDto {
-                x: 100,
-                y: 100,
+        let desk = RectDto {
+            x: -1920,
+            y: 0,
+            width: 4480,
+            height: 1440,
+        };
+        let rect = RectDto {
+            x: -500,
+            y: 200,
+            width: 100,
+            height: 32,
+        };
+        assert_eq!(tree::intersect(desk, rect), Some(rect));
+        assert!(tree::intersect(desk, RectDto { x: -3000, ..rect }).is_none());
+        assert!(tree::intersect(
+            desk,
+            RectDto {
                 width: 2,
-                height: 2
-            },
-            desk
-        ));
+                height: 2,
+                ..rect
+            }
+        )
+        .is_none());
     }
 }

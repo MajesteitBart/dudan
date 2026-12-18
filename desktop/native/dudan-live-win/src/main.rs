@@ -327,7 +327,9 @@ fn main() {
                     }
                     let id = env.id;
                     let generation = env.gen.unwrap_or_else(|| guard.current_gen());
+                    let changes_ui = !matches!(env.cmd, Command::AuthorizeTurn { .. } | Command::Snapshot { .. });
                     let result = worker_command(env, &guard, &capture, &mut ticket);
+                    if changes_ui { uia::invalidate(); }
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
@@ -498,6 +500,7 @@ fn main() {
             }
             Command::SetActing { acting } => match guard.begin_acting_for_generation(acting, gen) {
                 Ok(applied) => {
+                    uia::invalidate();
                     overlay.nudge();
                     Response::ok(
                         id,
@@ -509,6 +512,7 @@ fn main() {
             Command::Cancel => {
                 // Preempt any in-flight click/move/drag/type immediately without waiting on input_worker!
                 let active_gen = guard.cancel_for_generation(gen);
+                uia::invalidate();
                 overlay.nudge();
                 Response::ok(id, json!({ "aborted": true, "gen": active_gen }))
             }
