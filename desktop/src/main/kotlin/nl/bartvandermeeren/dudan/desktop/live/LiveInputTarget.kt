@@ -126,6 +126,19 @@ internal suspend fun LiveHelper.validatedClickTarget(
     }
 }
 
+/** A deterministic sequence can query a field, type into it and press a key.
+ * Bind those steps to the field it actually inspected for this permit. */
+internal suspend fun LiveHelper.bindObservedFocus(controls: UiElementListResult) {
+    val permit = currentCoroutineContext()[InputPermit] ?: return
+    val focused = controls.elements.filter { it.focused }
+    if (focused.isEmpty()) return
+    val expected = checkNotNull(focused.singleOrNull()) { STALE_TARGET }
+    val target = inspectTarget(permit.generation, null)
+    check(target.gen == permit.generation && target.foreground == controls.hwnd &&
+        target.hwnd == controls.hwnd && target.matches(expected)) { STALE_TARGET }
+    permit.observedFocus = target
+}
+
 /** All input routes converge here, including commands issued without a visual
  * planner. The helper resolves the same point or focus again at dispatch. */
 internal suspend fun LiveHelper.inputTargetToken(payload: JsonObject): Long? {
@@ -141,8 +154,11 @@ internal suspend fun LiveHelper.inputTargetToken(payload: JsonObject): Long? {
         else -> return null
     }
     val generation = payload.getValue("gen").jsonPrimitive.long
-    val binding = currentCoroutineContext()[TargetBinding]
+    val context = currentCoroutineContext()
+    val binding = context[TargetBinding]
+    val observedFocus = context[InputPermit]?.observedFocus.takeIf { point == null }
     val target = when {
+        binding == null && observedFocus != null -> observedFocus
         binding == null -> inspectTarget(generation, point)
         binding.target.gen == generation -> binding.target
         // Approval disarms input. Only rebind if Windows still sees the same

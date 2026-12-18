@@ -482,7 +482,7 @@ interface LiveHelper {
 /** Coroutine-local capability token supporting single-use planning frames and bounded multi-step turn leases. */
 internal class InputPermit(
     private val session: Any,
-    private val generation: Long,
+    val generation: Long,
     private val tokenId: Long,
     maxSteps: Int = 1,
     val isLease: Boolean = false,
@@ -505,6 +505,7 @@ internal class InputPermit(
 
     companion object Key : CoroutineContext.Key<InputPermit>
     private val remaining = AtomicInteger(maxSteps.coerceAtLeast(1))
+    @Volatile var observedFocus: LiveInputTarget? = null
 
     fun claim(owner: Any?, gen: Long?): Long {
         check(session === owner && generation == gen && tokenId > 0) {
@@ -1129,7 +1130,7 @@ class NativeHelperClient(
             },
             timeoutMs = (timeoutMs + 500L).coerceAtLeast(1_000L),
         )
-        return json.decodeFromJsonElement(data)
+        return json.decodeFromJsonElement<UiElementListResult>(data).also { bindObservedFocus(it) }
     }
 
     override suspend fun findUiElement(

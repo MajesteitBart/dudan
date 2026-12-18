@@ -12,6 +12,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
@@ -180,6 +181,22 @@ class LiveInputTargetTest {
         stale { inspect() }
         observed = observed.copy(role = "button", rect = chart.rect.copy(x = 5))
         stale { inspect() }
+    }
+
+    @Test fun keysFollowingAFieldLookupStayBoundToThatFieldForThePermit() = runTest {
+        val controls = UiElementListResult(hwnd = 12, elements = listOf(chart.copy(focused = true)))
+        val key = Json.parseToJsonElement("""{"cmd":"press","gen":31,"chord":"enter"}""").jsonObject
+        val typing = Json.parseToJsonElement("""{"cmd":"type_text","gen":31,"text":"harbor"}""").jsonObject
+        withContext(InputPermit(Any(), 31, 123, maxSteps = 3)) {
+            helper.bindObservedFocus(controls)
+            assertEquals(11L, helper.inputTargetToken(typing))
+            observed = observed.copy(token = 22, name = "Another field")
+            assertEquals(11L, helper.inputTargetToken(key))
+            assertEquals(1, requests.size)
+        }
+        withContext(InputPermit(Any(), 31, 124)) {
+            stale { helper.bindObservedFocus(controls) }
+        }
     }
 
     @Test fun plannerLabelCannotHideAPaymentButtonOrAuthorizeAnUnboundClick() = runTest {
