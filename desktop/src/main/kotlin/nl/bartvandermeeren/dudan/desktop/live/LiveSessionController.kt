@@ -3072,7 +3072,7 @@ class LiveSessionController(
             val previousFirstActionMs = run.firstActionMs
             if (isNativeInput(cmd) && run.firstActionMs == 0L) run.firstActionMs = elapsedMs(run.turnStarted)
             if (conversation.active && isNativeInput(cmd)) run.task.beginInput(rawLine)
-            val executed = executeSingleCommand(
+            val lookupMiss = executeSingleCommand(
                 cmd = cmd,
                 frame = frame,
                 prefs = prefs,
@@ -3086,8 +3086,8 @@ class LiveSessionController(
                 resolvedElementPoint = resolvedElementPoint,
             )
             checkExecutionCurrent(run.execGen)
-            if (!executed) {
-                val miss = "$rawLine -> not found"
+            if (lookupMiss != null) {
+                val miss = lookupMiss.description((cmd as LiveCommand.LaunchApp).target)
                 run.firstActionMs = previousFirstActionMs
                 run.messageSent = false
                 if (conversation.active) run.task.finishInput(miss)
@@ -3098,6 +3098,7 @@ class LiveSessionController(
                     run.finished = true
                 }
                 run.history.add(miss)
+                run.history.add(lookupMiss.observation())
                 return
             }
             if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight || cmd == LiveCommand.ClearAnnotations) {
@@ -3305,7 +3306,25 @@ class LiveSessionController(
         return current
     }
 
-    /** False only for a launch lookup rejected before Windows received any input. */
+    private class LaunchMiss(private val candidates: List<String> = emptyList()) {
+        private fun safeName(name: String) = name.length in 1..120 && name.first().isLetterOrDigit() &&
+            name.all { it.isLetterOrDigit() || it in " -_+" }
+
+        fun description(target: String) =
+            if (safeName(target)) "launch \"$target\" -> not found" else "launch -> not found"
+
+        fun observation(): String {
+            // Keep the JSON intact inside the planner's 500-character history entry.
+            var remaining = 470
+            val names = candidates.filter(::safeName).distinctBy { it.lowercase() }.take(15).takeWhile {
+                remaining -= it.length + 3
+                remaining >= 0
+            }
+            return Json.encodeToJsonElement(mapOf("installedAppNames" to names)).toString()
+        }
+    }
+
+    /** A lookup miss is certain to have sent no input. Other failures must still revoke the grant. */
     private suspend fun executeSingleCommand(
         cmd: LiveCommand,
         frame: HelperFrame?,
@@ -3318,7 +3337,7 @@ class LiveSessionController(
         turnLease: TurnLease? = null,
         run: PlannerRunState? = null,
         resolvedElementPoint: Pair<Int, Int>? = null,
-    ): Boolean {
+    ): LaunchMiss? {
         val effectiveGen = actionGen
         checkExecutionCurrent(execGen)
 
@@ -3368,19 +3387,17 @@ class LiveSessionController(
                 checkExecutionCurrent(execGen)
                 try {
                     dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
-                    true
                 } catch (e: IllegalStateException) {
                     // Like a focus miss, consume the grant without cancelling the generation.
                     if (cmd !is LiveCommand.LaunchApp) throw e
                     when (e.message) {
-                        "app not found in Start menu", "ambiguous app name", "unsupported or unsafe launch target" -> false
+                        "app not found in Start menu", "ambiguous app name", "unsupported or unsafe launch target" -> LaunchMiss()
                         else -> throw e
                     }
                 }
             }
         } else {
-            dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
-            return true
+            return dispatchCommand(cmd, frame, speed, taskTitle, effectiveGen, run, resolvedElementPoint)
         }
     }
 
@@ -3392,7 +3409,7 @@ class LiveSessionController(
         effectiveGen: Long,
         run: PlannerRunState? = null,
         resolvedElementPoint: Pair<Int, Int>? = null,
-    ) {
+    ): LaunchMiss? {
         fun mapPoint(x: Int, y: Int): Pair<Int, Int> = frame?.toScreenPoint(x, y) ?: (x to y)
         when (cmd) {
             is LiveCommand.Click -> {
@@ -3401,7 +3418,7 @@ class LiveSessionController(
                 helper.click(sx, sy, cmd.button, cmd.count, speed, gen = effectiveGen)
             }
             is LiveCommand.ClickElement -> {
-                val (sx, sy) = resolvedElementPoint ?: return
+                val (sx, sy) = resolvedElementPoint ?: return null
                 updateOverlay("acting", taskTitle, targetX = sx, targetY = sy, monitor = frame?.monitorIndex)
                 helper.click(sx, sy, cmd.button, cmd.count, speed, gen = effectiveGen)
             }
@@ -3472,7 +3489,9 @@ class LiveSessionController(
             }
             is LiveCommand.LaunchApp -> {
                 updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
-                check(helper.launchApp(cmd.target, gen = effectiveGen).launched) { "Launch failed" }
+                val result = helper.launchApp(cmd.target, gen = effectiveGen)
+                if (!result.launched && run != null && result.kind == "not_found") return LaunchMiss(result.candidates)
+                check(result.launched) { "Launch failed" }
             }
             is LiveCommand.Annotate -> {
                 val (sx, sy) = mapPoint(cmd.x, cmd.y)
@@ -3522,6 +3541,7 @@ class LiveSessionController(
             }
             else -> Unit
         }
+        return null
     }
 
     /**

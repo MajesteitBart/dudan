@@ -59,7 +59,7 @@ For tasks like summarizing a page in a new note, Live can send a source screensh
 
 With screen control on, try “Go to Wikipedia and find the Dom Tower” or “Ga naar YouTube en zoek drie video’s over een glazen vloer.” Live works in your browser and reads what appears on screen. When it opens a web address, Windows uses your default browser. The browser may already be signed in to your accounts.
 
-For an installed app, use its name as it appears in Windows. Live can switch to an open window, launch a matching shortcut, or open a Microsoft Store app by name. It checks shortcuts first and then the installed apps list. If neither finds the app, Live can search the Start menu only when it can see that search has focus. It checks which window opened before continuing.
+Live can switch to an open window or open an installed app by name. It checks shortcuts first, then the Windows app list. It can recognize an app even when Windows displays its name in another language. If there's no unique match, Live can share up to 15 related app names with the planner to help choose the right one. It can search the Start menu only when it sees that search has focus. It checks which window opened before continuing.
 
 For a spreadsheet, select a blank area and describe what you want. Try “Create a table of sales by store with Berlin 25, Paris 41 and London 33. Add a bar chart.” Live uses the visible controls and keyboard in your spreadsheet app. Check the cells and chart before saving, especially if you interrupted the task.
 

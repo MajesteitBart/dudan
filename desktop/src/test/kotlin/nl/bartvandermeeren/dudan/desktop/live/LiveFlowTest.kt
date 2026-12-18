@@ -334,6 +334,38 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun lookupOffersOnlyBoundedInstalledNamesForAnExactRetry() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val helper = object : LiveHelper by base {
+            override suspend fun launchApp(target: String, gen: Long?): LaunchAppResult {
+                val result = base.launchApp(target, gen)
+                if (target == "Kladblok") return result
+                return LaunchAppResult(
+                    target = target, kind = "not_found",
+                    candidates = listOf("Kladblok", "kladblok", "C:\\Private\\Editor.exe",
+                        "Sample.Editor_abcdefghijklm!App", "Bad\nname") + (1..20).map { "Editor $it" },
+                )
+            }
+        }
+        journey(helper) { live, script, speech ->
+            script.responses.addAll(listOf(
+                "launch \"Notepad Editor\"\ntype \"stale\"",
+                "launch \"Kladblok\"",
+                "ask \"Which file?\"",
+            ))
+            speech.finish("Open Notepad Editor")
+            until { live.conversation.state.value.pendingQuestion == "Which file?" }
+            val retry = script.plans[1]
+            assertTrue(retry.contains("launch \"Notepad Editor\" -> not found"))
+            val names = retry.lineSequence().single { it.contains("installedAppNames") }.trim()
+            val expected = listOf("Kladblok") + (1..14).map { "Editor $it" }
+            assertEquals(expected.joinToString(",", "{\"installedAppNames\":[", "]}") { "\"$it\"" }, names)
+            assertFalse(retry.contains("Private") || retry.contains("abcdefghijklm"))
+            assertEquals(listOf("launch:Notepad Editor", "launch:Kladblok"),
+                base.actions.filter { it.startsWith("launch:") || it.startsWith("type:") || it.startsWith("press:") })
+        }
+    }
+
     @Test fun bareWindowsKeyCannotTypeOrSubmitWhenTheOriginalWindowKeepsFocus() {
         val helper = FakeLiveHelper(capabilities = setOf("authorize_turn"))
         journey(helper) { live, script, speech ->

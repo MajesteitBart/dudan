@@ -1,14 +1,16 @@
-//! Resolve a packaged app by its installed display name without opening Start.
-use super::{Action, APP_NOT_FOUND};
-use windows::core::PCWSTR;
+//! Resolve installed apps by display name or local identity without opening Start.
+use super::{Action, ValidatedLaunch, APP_AMBIGUOUS, APP_NOT_FOUND};
+use std::path::{Path, PathBuf};
+use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_LOCAL_SERVER,
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder,
-    IApplicationActivationManager, IEnumShellItems, IShellItem, SHGetKnownFolderItem, AO_NONE,
-    KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    IApplicationActivationManager, IEnumShellItems, IShellItem, IShellItem2, SHGetKnownFolderItem,
+    AO_NONE, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 
 struct Apartment;
@@ -26,16 +28,33 @@ impl Drop for Apartment {
     }
 }
 
-fn shell_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
+fn shell_string(value: windows::core::Result<PWSTR>) -> Option<String> {
     unsafe {
-        let value = item.GetDisplayName(kind).ok()?;
+        let value = value.ok()?;
+        if value.is_null() {
+            return None;
+        }
         let text = value.to_string().ok();
         CoTaskMemFree(Some(value.0.cast()));
         text
     }
 }
 
-fn installed_apps() -> windows::core::Result<Vec<(String, IShellItem)>> {
+struct App {
+    name: String,
+    aumid: Option<String>,
+    executable: Option<String>,
+}
+
+fn executable_stem(target: &str) -> Option<String> {
+    let path = Path::new(target);
+    if !path.is_absolute() || !path.extension()?.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    path.file_stem()?.to_str().map(String::from)
+}
+
+fn installed_apps() -> windows::core::Result<Vec<App>> {
     let folder: IShellItem =
         unsafe { SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)? };
     let items: IEnumShellItems = unsafe { folder.BindToHandler(None, &BHID_EnumItems)? };
@@ -48,9 +67,30 @@ fn installed_apps() -> windows::core::Result<Vec<(String, IShellItem)>> {
             return Ok(apps);
         }
         for item in batch.into_iter().flatten() {
-            if let Some(name) = shell_name(&item, SIGDN_NORMALDISPLAY) {
-                apps.push((name, item));
-            }
+            let Some(name) = shell_string(unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) })
+            else {
+                continue;
+            };
+            let id = shell_string(unsafe { item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) });
+            let aumid = id.as_ref().filter(|s| valid_aumid(s)).cloned();
+            // Executables are matching evidence only. Never pass the retrieved path to the shell.
+            let executable = if aumid.is_none() {
+                item.cast::<IShellItem2>()
+                    .ok()
+                    .and_then(|item| {
+                        shell_string(unsafe { item.GetString(&PKEY_Link_TargetParsingPath) })
+                    })
+                    .as_deref()
+                    .and_then(executable_stem)
+                    .or_else(|| id.as_deref().and_then(executable_stem))
+            } else {
+                None
+            };
+            apps.push(App {
+                name,
+                aumid,
+                executable,
+            });
         }
     }
 }
@@ -80,39 +120,157 @@ fn valid_aumid(id: &str) -> bool {
         && valid_part(app)
 }
 
-fn resolve<T>(
-    name: &str,
-    apps: &[(String, T)],
-    read_id: impl FnOnce(&T) -> Option<String>,
-) -> Result<String, String> {
-    let normalize = |s: &str| {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
-    let wanted = normalize(name);
-    let mut matches = apps.iter().filter(|(label, _)| normalize(label) == wanted);
-    let (_, item) = matches.next().ok_or(APP_NOT_FOUND)?;
-    if matches.next().is_some() {
-        return Err("ambiguous app name".into());
+// Keep token boundaries so a request for "Note" cannot open "Notepad".
+fn tokens(text: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    for word in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        let mut start = 0;
+        let mut chars = word.char_indices().peekable();
+        let mut previous = None::<char>;
+        while let Some((i, c)) = chars.next() {
+            if c.is_uppercase()
+                && previous.is_some_and(|p| {
+                    p.is_lowercase()
+                        || (p.is_uppercase()
+                            && chars.peek().is_some_and(|(_, next)| next.is_lowercase()))
+                })
+            {
+                result.push(word[start..i].to_lowercase());
+                start = i;
+            }
+            previous = Some(c);
+        }
+        result.push(word[start..].to_lowercase());
     }
-    // Read only the unique match's identity. A duplicate with no usable ID is still ambiguous.
-    read_id(item)
-        .filter(|id| valid_aumid(id))
-        .ok_or_else(|| "unsupported or unsafe launch target".into())
+    result
 }
 
-fn resolve_installed(name: &str) -> Result<String, String> {
-    let apps = installed_apps().map_err(|_| APP_NOT_FOUND)?;
-    resolve(name, &apps, |item| {
-        shell_name(item, SIGDN_PARENTRELATIVEPARSING)
-    })
+fn package_tokens(app: &App) -> Vec<String> {
+    let Some(id) = &app.aumid else {
+        return Vec::new();
+    };
+    let package = id.split('_').next().unwrap_or_default();
+    tokens(
+        package
+            .split_once('.')
+            .map_or(package, |(_, product)| product),
+    )
 }
 
-pub(super) fn launch(name: &str, guard: &Action<'_>) -> Result<serde_json::Value, String> {
+fn normalized(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn resolve<'a>(name: &str, apps: &'a [App]) -> Result<&'a App, &'static str> {
+    let wanted = normalized(name);
+    let mut exact = apps.iter().filter(|app| normalized(&app.name) == wanted);
+    if let Some(app) = exact.next() {
+        return if exact.next().is_none() {
+            Ok(app)
+        } else {
+            Err(APP_AMBIGUOUS)
+        };
+    }
+    let parts = tokens(name);
+    if parts.is_empty() || name.contains('+') {
+        return Err(APP_NOT_FOUND);
+    }
+    let mut matches = apps.iter().filter(|app| {
+        let package = package_tokens(app);
+        // Keep only whole product suffixes, never a publisher or a partial name.
+        package.ends_with(&parts)
+            || package.concat() == wanted
+            || app
+                .executable
+                .as_ref()
+                .is_some_and(|exe| exe.to_lowercase() == wanted || tokens(exe) == parts)
+    });
+    let app = matches.next().ok_or(APP_NOT_FOUND)?;
+    if matches.next().is_some() {
+        return Err(APP_AMBIGUOUS);
+    }
+    Ok(app)
+}
+
+fn candidates(name: &str, apps: &[App]) -> Vec<String> {
+    let mut wanted = tokens(name);
+    wanted.sort();
+    wanted.dedup();
+    let mut ranked = Vec::new();
+    for app in apps {
+        if !super::safe_app_name(&app.name) {
+            continue;
+        }
+        let mut words = tokens(&app.name);
+        let display = wanted.iter().filter(|w| words.contains(w)).count();
+        words.extend(package_tokens(app));
+        if let Some(exe) = &app.executable {
+            words.extend(tokens(exe));
+        }
+        let overlap = wanted.iter().filter(|w| words.contains(w)).count();
+        if overlap > 0 {
+            ranked.push((
+                std::cmp::Reverse((overlap, display)),
+                normalized(&app.name),
+                &app.name,
+            ));
+        }
+    }
+    ranked.sort();
+    let mut names = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (_, key, label) in ranked {
+        if seen.insert(key) {
+            names.push(label.clone());
+        }
+        if names.len() == 15 {
+            break;
+        }
+    }
+    names
+}
+
+fn not_found(name: &str, apps: &[App]) -> serde_json::Value {
+    serde_json::json!({"launched": false, "kind": "not_found", "target": name, "candidates": candidates(name, apps)})
+}
+
+// Never let an identity match override ambiguous Start menu shortcuts.
+pub(super) fn suggestions(name: &str) -> Result<serde_json::Value, String> {
+    let _apartment = Apartment::enter().map_err(|_| APP_AMBIGUOUS)?;
+    let apps = installed_apps().map_err(|_| APP_AMBIGUOUS)?;
+    Ok(not_found(name, &apps))
+}
+
+pub(super) fn launch(
+    name: &str,
+    roots: &[PathBuf],
+    guard: &Action<'_>,
+) -> Result<serde_json::Value, String> {
     let _apartment = Apartment::enter().map_err(|_| APP_NOT_FOUND)?;
-    let id = resolve_installed(name)?;
+    let apps = installed_apps().map_err(|_| APP_NOT_FOUND)?;
+    let Ok(app) = resolve(name, &apps) else {
+        return Ok(not_found(name, &apps));
+    };
+    let Some(id) = &app.aumid else {
+        // An executable-name match can select an installed shortcut, never an arbitrary path.
+        let Ok(shell_target) = super::resolve_app(&app.name.to_lowercase(), roots) else {
+            return Ok(not_found(name, &apps));
+        };
+        return super::launch_shell_target(
+            ValidatedLaunch {
+                normalized_target: name.to_lowercase(),
+                shell_target,
+                kind: "app",
+            },
+            guard,
+        );
+    };
     let wide: Vec<u16> = id.encode_utf16().chain([0]).collect();
     let manager: IApplicationActivationManager =
         unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) }
@@ -130,8 +288,13 @@ pub(super) fn launch(name: &str, guard: &Action<'_>) -> Result<serde_json::Value
 mod tests {
     use super::*;
 
-    fn resolve_fake(name: &str, apps: &[(String, String)]) -> Result<String, String> {
-        resolve(name, apps, |id| Some(id.clone()))
+    fn packaged(label: &str, id: &str) -> App {
+        assert!(valid_aumid(id));
+        App {
+            name: label.into(),
+            aumid: Some(id.into()),
+            executable: None,
+        }
     }
 
     #[test]
@@ -139,24 +302,125 @@ mod tests {
         let notes = "Example.PlainNote_abcd1234efghi!App";
         let calc = "Example.PocketCalc_123456789abcd!Calculator.Main";
         let mut apps = vec![
-            ("Plain Note".into(), notes.into()),
-            ("Pocket Calculator".into(), calc.into()),
+            packaged("Plain Note", notes),
+            packaged("Pocket Calculator", calc),
         ];
-        assert_eq!(resolve_fake("PLAIN  note", &apps).unwrap(), notes);
-        assert_eq!(resolve_fake("pocket calculator", &apps).unwrap(), calc);
         assert_eq!(
-            resolve_fake("calculator", &apps).unwrap_err(),
-            APP_NOT_FOUND
+            resolve("PLAIN  note", &apps).unwrap().aumid.as_deref(),
+            Some(notes)
         );
-        assert_eq!(resolve_fake(notes, &apps).unwrap_err(), APP_NOT_FOUND);
-        apps.push(("Plain Note".into(), "Another.Note_abcdefghijklm!App".into()));
         assert_eq!(
-            resolve("plain note", &apps, |_| panic!(
-                "ambiguous lookup read an ID"
-            ))
-            .unwrap_err(),
-            "ambiguous app name"
+            resolve("pocket calculator", &apps)
+                .unwrap()
+                .aumid
+                .as_deref(),
+            Some(calc)
         );
+        assert_eq!(resolve("calculator", &apps).err(), Some(APP_NOT_FOUND));
+        assert_eq!(resolve(notes, &apps).err(), Some(APP_NOT_FOUND));
+        apps.push(packaged("Plain Note", "Another.Note_abcdefghijklm!App"));
+        assert_eq!(
+            resolve("plain note", &apps).err(),
+            Some("ambiguous app name")
+        );
+    }
+
+    #[test]
+    fn localized_names_match_only_unique_package_tokens() {
+        let mut apps = vec![
+            packaged("Kladblok", "Example.WindowsNotepad_abcdefghijklm!App"),
+            packaged(
+                "Rekenmachine",
+                "Example.WindowsCalculator_abcdefghijklm!App",
+            ),
+        ];
+        for name in ["Notepad", "Windows Notepad", "windowsnotepad"] {
+            assert_eq!(resolve(name, &apps).unwrap().name, "Kladblok");
+        }
+        assert_eq!(resolve("Calculator", &apps).unwrap().name, "Rekenmachine");
+        for name in ["Example", "Note", "Windows", "App", "abcdefghijklm"] {
+            assert_eq!(resolve(name, &apps).err(), Some(APP_NOT_FOUND));
+        }
+        apps.push(packaged(
+            "Notities",
+            "Other.Studio.Notepad_123456789abcd!App",
+        ));
+        assert_eq!(resolve("Notepad", &apps).err(), Some("ambiguous app name"));
+        assert_eq!(resolve("Kladblok", &apps).unwrap().name, "Kladblok");
+        assert_eq!(candidates("Notepad", &apps), ["Kladblok", "Notities"]);
+    }
+
+    #[test]
+    fn desktop_identity_uses_only_the_executable_stem() {
+        let mut apps = vec![App {
+            name: "Tekenen".into(),
+            aumid: None,
+            executable: executable_stem(r"C:\PrivateFolder\SketchPad.EXE"),
+        }];
+        for name in ["SketchPad", "sketch pad"] {
+            assert_eq!(resolve(name, &apps).unwrap().name, "Tekenen");
+        }
+        assert!(resolve("PrivateFolder", &apps).is_err());
+        assert!(resolve("Sketch", &apps).is_err());
+        assert_eq!(candidates("Sketch editor", &apps), ["Tekenen"]);
+        assert!(executable_stem(r"C:\path\tool.exe --flag").is_none());
+        apps.push(App {
+            name: "Schilderen".into(),
+            aumid: None,
+            executable: Some("SketchPad".into()),
+        });
+        assert_eq!(
+            resolve("SketchPad", &apps).err(),
+            Some("ambiguous app name")
+        );
+    }
+
+    #[test]
+    fn suggestions_are_bounded_ordered_display_names_only() {
+        let mut apps: Vec<_> = (0..20)
+            .rev()
+            .map(|n| packaged(&format!("Note {n:02}"), "Example.Tool_abcdefghijklm!App"))
+            .collect();
+        apps.push(packaged("Note Editor", "Example.Editor_abcdefghijklm!App"));
+        apps.push(packaged(
+            "Schrijven",
+            "Example.NoteEditor_abcdefghijklm!App",
+        ));
+        apps.push(packaged("Note 00", "Example.Tool_abcdefghijklm!App"));
+        apps.push(packaged(
+            r"C:\Note\Editor",
+            "Example.Tool_abcdefghijklm!App",
+        ));
+        apps.push(packaged(
+            "Note.Editor_abcdefghijklm!App",
+            "Example.Tool_abcdefghijklm!App",
+        ));
+        let names = candidates("Note Editor Pro", &apps);
+        assert_eq!(names.len(), 15);
+        assert_eq!(&names[..3], ["Note Editor", "Schrijven", "Note 00"]);
+        assert_eq!(names.last().unwrap(), "Note 12");
+        apps.reverse();
+        assert_eq!(names, candidates("Note Editor Pro", &apps));
+        assert!(candidates("Unrelated", &apps).is_empty());
+        let reply = not_found("Note Editor Pro", &apps);
+        assert_eq!(reply["kind"], "not_found");
+        assert_eq!(reply["candidates"], serde_json::json!(names));
+        assert!(!reply.to_string().contains("abcdefghijklm"));
+    }
+
+    #[test]
+    fn exact_display_name_precedes_identity_and_conflicting_identities_are_ambiguous() {
+        let mut apps = vec![
+            packaged("Tekst", "Example.WindowsNotepad_abcdefghijklm!App"),
+            App {
+                name: "Writer".into(),
+                aumid: None,
+                executable: Some("Notepad".into()),
+            },
+        ];
+        assert_eq!(resolve("Notepad", &apps).err(), Some("ambiguous app name"));
+        apps.push(packaged("Notepad", "Other.Editor_abcdefghijklm!App"));
+        assert_eq!(resolve("Notepad", &apps).unwrap().name, "Notepad");
     }
 
     #[test]
@@ -176,8 +440,7 @@ mod tests {
             "Example.App_abcdefghijklm!../Main",
             "Example.App_abcdefghijklm!Main:arg",
         ] {
-            let apps = vec![("Example".into(), id.into())];
-            assert!(resolve_fake("Example", &apps).is_err(), "{id:?}");
+            assert!(!valid_aumid(id), "{id:?}");
         }
     }
 }

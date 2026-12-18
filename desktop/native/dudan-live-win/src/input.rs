@@ -1660,11 +1660,15 @@ fn find_shortcuts(dir: &Path, name: &str, depth: u8, matches: &mut Vec<PathBuf>)
 }
 
 const APP_NOT_FOUND: &str = "app not found in Start menu";
+const APP_AMBIGUOUS: &str = "ambiguous app name";
+
+fn safe_app_name(name: &str) -> bool {
+    name.len() <= 120 && name.starts_with(char::is_alphanumeric)
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '+'))
+}
 
 fn resolve_app(name: &str, roots: &[PathBuf]) -> Result<String, String> {
-    if name.len() > 120 || !name.starts_with(char::is_alphanumeric)
-        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '+'))
-    {
+    if !safe_app_name(name) {
         return Err("unsupported or unsafe launch target".into());
     }
     let mut shortcuts = std::collections::HashMap::new();
@@ -1681,7 +1685,7 @@ fn resolve_app(name: &str, roots: &[PathBuf]) -> Result<String, String> {
     let mut paths = shortcuts.into_values();
     let path = paths.next().ok_or(APP_NOT_FOUND)?;
     if paths.next().is_some() {
-        return Err("ambiguous app name".into());
+        return Err(APP_AMBIGUOUS.into());
     }
     path.into_os_string().into_string().map_err(|_| "invalid shortcut path".into())
 }
@@ -1756,11 +1760,17 @@ fn validate_launch_target(raw: &str, roots: &[PathBuf]) -> Result<ValidatedLaunc
 
 pub fn launch_app(target: &str, guard: &Action<'_>) -> Result<serde_json::Value, String> {
     guard.check_start()?;
-    let spec = match validate_launch_target(target, &start_menu_roots()) {
+    let roots = start_menu_roots();
+    let spec = match validate_launch_target(target, &roots) {
         Ok(spec) => spec,
-        Err(e) if e == APP_NOT_FOUND => return apps_folder::launch(target.trim(), guard),
+        Err(e) if e == APP_NOT_FOUND => return apps_folder::launch(target.trim(), &roots, guard),
+        Err(e) if e == APP_AMBIGUOUS => return apps_folder::suggestions(target.trim()),
         Err(e) => return Err(e),
     };
+    launch_shell_target(spec, guard)
+}
+
+fn launch_shell_target(spec: ValidatedLaunch, guard: &Action<'_>) -> Result<serde_json::Value, String> {
     let wide_target: Vec<u16> = spec
         .shell_target
         .encode_utf16()

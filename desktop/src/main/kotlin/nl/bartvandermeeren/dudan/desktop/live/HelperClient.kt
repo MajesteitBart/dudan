@@ -250,6 +250,7 @@ data class LaunchAppResult(
     val target: String = "",
     val resolved: String = "",
     val kind: String = "",
+    val candidates: List<String> = emptyList(),
 )
 
 @Serializable
