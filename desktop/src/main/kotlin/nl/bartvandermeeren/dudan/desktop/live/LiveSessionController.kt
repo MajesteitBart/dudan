@@ -170,6 +170,7 @@ class LiveSessionController(
     internal fun speechConfig(): RealtimeSpeechConfig {
         openCues()
         val local = cues
+        val snap = conversation.snapListener()
         return RealtimeSpeechConfig(
             onSessionUpdate = { payload -> debugTrace?.span()?.event("speech.config", "payload" to TraceJson(payload)) },
             onServerStatus = { type, item, code ->
@@ -181,7 +182,10 @@ class LiveSessionController(
                 if (it == SpeechStage.OpeningMicrophone) local?.start()
                 trace("speech." + it.name)
             },
-            onPcmFrame = local?.let { it::feed },
+            onPcmFrame = { frame ->
+                snap(frame)
+                local?.feed(frame)
+            },
         )
     }
 
@@ -304,7 +308,7 @@ class LiveSessionController(
         },
         controls = controls,
         onOverlaySync = ::syncUnifiedOverlayFromConversation,
-        onRuleEvent = ::onApprovalRuleEvent,
+        ruleEngine = LiveRuleEngine(OpenAiSessionRuleModel(researchClient ?: OkHttpClient(), budget)),
     )
 
     private fun releaseOperator() {
@@ -440,23 +444,6 @@ class LiveSessionController(
     fun removeRule(id: String) = conversation.removeRule(id)
 
     fun dismissClarkNotification(id: String) = conversation.dismissClarkNotification(id)
-
-    private fun onApprovalRuleEvent(rule: LiveRule) {
-        if (!conversation.active || !conversation.state.value.sharing) return
-        val risk = if (rule.requiresApproval) ActionRisk.Irreversible else ActionRisk.Safe
-        startExecution(
-            utterance = rule.action,
-            sttMs = 0L,
-            fromAlwaysOn = false,
-            precomputedDecision = DecisionOutput(
-                forMe = true,
-                route = LiveRoute.ScreenAction,
-                risk = risk,
-                provider = "rule_engine",
-                intent = if (rule.requiresApproval) ConversationIntent.Consequential else ConversationIntent.Start,
-            ),
-        )
-    }
 
     private fun syncUnifiedOverlayFromConversation(conv: ConversationState) {
         if (!conv.active || !helper.isRunning || activeJob?.isActive == true) return
@@ -1707,7 +1694,10 @@ class LiveSessionController(
             }
         }
 
-        val step = resolveCorrectionStep(utterance, taskTitle, sttMs, turnStarted)
+        val fromRule = precomputedDecision?.provider == "rule_engine"
+        val needsPlanner = fromRule || handsFree && conversation.ruleEngine.activeContextRules().isNotEmpty()
+        val step = if (fromRule) CorrectionStepResult(effectiveGoal = utterance)
+            else resolveCorrectionStep(utterance, taskTitle, sttMs, turnStarted)
         if (step.handled) return
         checkExecutionCurrent(execGen)
 
@@ -1724,7 +1714,7 @@ class LiveSessionController(
         // A slow launch can leave the old window in front. Inspect a fresh view before
         // interpreting a continuation like "type hello" or "click Downloads".
         val waitingForWindow = precomputedDecision?.pendingLaunch != null
-        if (!waitingForWindow && !step.bypassLocalAndDecision && riskIsSafe) {
+        if (!needsPlanner && !waitingForWindow && !step.bypassLocalAndDecision && riskIsSafe) {
             if ((conversation.active || memory.visitedLocations().isNotEmpty()) &&
                 tryMemoryBackNavigation(effectiveGoal, utterance, sttMs, turnStarted, execGen)
             ) {
@@ -1841,7 +1831,7 @@ class LiveSessionController(
         lastActiveGoal = effectiveGoal
 
         // ==================== TIER 2.5: Fast UIA + Luna Target Selector (~180-250 ms) ====================
-        val targetName = if (waitingForWindow) null else directControlName(effectiveGoal)
+        val targetName = if (needsPlanner || waitingForWindow) null else directControlName(effectiveGoal)
         val prefetchedUia = if (targetName != null && decision.risk != ActionRisk.Irreversible &&
             !isConsequentialUtterance(effectiveGoal) &&
             (targetMonitor == null || targetMonitor == cursor.activeWindowMonitor)
@@ -2972,7 +2962,9 @@ class LiveSessionController(
                         run.finalCaption = liveText("I couldn't verify completion.", "Ik kon de uitkomst niet controleren.")
                     }
                     finishTier3Overlay(run)
-                    if (conversation.active && run.completedApprovedAction) {
+                    if (conversation.active && run.completedApprovedAction && decision.provider != "rule_engine" &&
+                        execGen == executionGeneration.get()
+                    ) {
                         conversation.fireApprovalEventRules()
                     }
                 }

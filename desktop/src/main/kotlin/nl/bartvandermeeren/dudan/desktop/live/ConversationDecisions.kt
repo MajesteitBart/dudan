@@ -29,7 +29,7 @@ enum class ConversationIntent(val description: String) {
     Both("Explicit Clark assignment or follow-up combined with a separate local desktop instruction at the marked boundary."),
     Decline("The user refuses the pending action."),
     PauseAssignment("Addressing Clark to pause, hold, or stop one specific assignment while keeping other assignments running."),
-    Rule("User defines or updates a session-scoped temporary rule or shortcut ('Whenever I say...', 'While we're doing this...', 'When Clark has an answer...')."),
+    Rule("Define, finish, list, change or remove temporary rules, filters or shortcuts, including incomplete rule introductions, approval events, Clark replies and finger snaps. Never execute the action being defined. Exclude dictation, asides and examples."),
     ApprovalAllow("User explicitly confirms or approves the pending consequential action."),
     ApprovalDeny("User explicitly refuses or denies the pending consequential action."),
 }
@@ -207,7 +207,6 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
     val toClark = addressed.containsMatchIn(text)
     val split = toClark && splitAssignment(text) != null
     val pauseCue = toClark && !split && !ctx.partial && ctx.assignments.isNotEmpty() && isPauseAssignmentCue(text)
-    val ruleCue = !toClark && !ctx.partial && LiveRuleEngine.looksLikeRuleStatement(text)
     val continuing = acting || ctx.pendingQuestion.isNotBlank()
     val consequentialCue = !toClark && !ctx.partial && isConsequentialUtterance(text)
 
@@ -219,7 +218,7 @@ internal fun conversationChoices(text: String, ctx: ConversationContext, acting:
             ConversationIntent.Replace -> continuing && !ctx.partial && !toClark
             ConversationIntent.Start -> !continuing && !ctx.partial && !toClark
             ConversationIntent.PauseAssignment -> ctx.extendedIntents && pauseCue
-            ConversationIntent.Rule -> ctx.extendedIntents && ruleCue
+            ConversationIntent.Rule -> ctx.extendedIntents && !toClark && !ctx.partial
             // While acting, decide whether to correct or replace the goal independently of risk.
             ConversationIntent.Consequential -> consequentialCue && !continuing
             ConversationIntent.ApprovalAllow -> false
@@ -369,13 +368,7 @@ internal class ConversationDecisions(http: OkHttpClient) {
                     else -> null
                 }
                 val desktopPart = if (intent == ConversationIntent.Both) split?.second else null
-                val ruleUtterance = if (intent == ConversationIntent.Rule ||
-                    (!toClark && LiveRuleEngine.looksLikeRuleStatement(input.utterance))
-                ) {
-                    input.utterance.trim()
-                } else {
-                    null
-                }
+                val ruleUtterance = input.utterance.trim().takeIf { intent == ConversationIntent.Rule }
                 val latency = (System.nanoTime() - started) / 1_000_000L
 
                 DecisionOutput(

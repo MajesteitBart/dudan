@@ -393,7 +393,8 @@ internal object BilingualClauseAnalyzer {
     internal fun isIncompleteRuleOpener(trimmed: String): Boolean {
         if (trimmed.isEmpty() || trimmed.endsWith('?')) return false
         if (!RULE_OPENER_PREFIX.containsMatchIn(trimmed)) return false
-        return !LiveRuleEngine.looksLikeRuleStatement(trimmed)
+        // Endpoint timing only. A second clause can finish the thought. Rule meaning is decided on finals.
+        return trimmed.trimEnd(',', '.', ':', ';', ' ').none { it == ',' || it == ':' || it == ';' }
     }
 
     private fun classifyEndpointHint(trimmed: String): EndpointHint {
