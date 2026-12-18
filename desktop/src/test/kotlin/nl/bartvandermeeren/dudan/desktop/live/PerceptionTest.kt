@@ -1,6 +1,8 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import kotlinx.serialization.json.Json
+import kotlinx.coroutines.runBlocking
+import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -29,5 +31,52 @@ class PerceptionTest {
         assertEquals(32L, dialog.owner)
         assertEquals(0, (resolve(studio, dialog) as MonitorNavigator.InitialMonitorResolution.Selected).monitorIndex)
         assertEquals("window", Json.decodeFromString<HelperWindow>("{}").layer)
+    }
+
+    @Test fun matchingLinkSurvivesLargeToolbarAndHeadingsProvideContextOnly() {
+        val link = Json.decodeFromString<HelperUiElement>(
+            """{"id":2123456789,"runtime_id":2123456789,"control_type":"link","name":"Bathymetry","ancestor":"Reef charts"}""",
+        )
+        val controls = List(270) { HelperUiElement(it, "Tool $it", "button") } +
+            link.copy(id = 44, controlType = "heading") + link
+        assertEquals(link.id.toString(), controls.forSelection("Bathymetry").first().id)
+        assertTrue(controls.forPlanner("Bathymetry").any { it.id == link.id && "Reef charts" in it.name })
+        assertEquals(link.id, (CommandDslParser.parseLine("click_el ${link.id}") as LiveCommand.ClickElement).elementId)
+        assertFalse(ValidateUiElementResult(valid = true, element = link.copy(runtimeId = 82)).matchesTarget(link))
+        assertTrue(ValidateUiElementResult(valid = true, element = link).matchesTarget(link))
+    }
+
+    @Test fun frontmostMenuWinsAndDuplicateNamesPromptForClarification() {
+        val behind = HelperUiElement(1, "Report", "button", focused = true)
+        val menuItem = behind.copy(id = 2, controlType = "menuitem", focused = false, layer = 3, dialog = "Transect")
+        val list = listOf(behind, menuItem)
+        assertEquals("2", list.forSelection("Report").single().id)
+        assertTrue(UiElementListResult(elements = list).plannerHint("Click Report").isBlank())
+        val duplicate = UiElementListResult(elements = list + menuItem.copy(id = 3))
+        assertTrue(duplicate.plannerHint("Click Report").contains("Ask"))
+        assertTrue(Json.decodeFromString<FindUiElementResult>("""{"ambiguous":true}""").ambiguous)
+    }
+
+    @Test fun zOrderBreaksPopupTiesButNeverChoosesBetweenDocuments() {
+        val focused = studio.copy(focused = true, minimized = false)
+        val other = focused.copy(hwnd = 35, focused = false, zOrder = 8)
+        assertEquals(2, listOf(focused, other).windowTargets("ReefAtlas").size)
+        val popup = other.copy(hwnd = 39, layer = "popup", owner = 32, title = "")
+        val menu = popup.copy(hwnd = 73, layer = "menu", zOrder = 1)
+        assertEquals(menu, listOf(focused, popup, menu).windowTargets("ReefAtlas").single())
+    }
+
+    @Test fun routingReusesOneInventoryUntilTheWindowChangesOrTheReadExpires() = runBlocking {
+        var count = 0
+        var now = 0L
+        val inventory = TurnWindows(object : LiveHelper by FakeLiveHelper() {
+            override suspend fun listWindows(): List<HelperWindow> =
+                listOf(studio.copy(hwnd = (++count).toLong(), focused = true))
+        }) { now }
+        assertEquals(1L, inventory.read().single().hwnd)
+        assertEquals(1L, inventory.read(1L).single().hwnd)
+        assertEquals(2L, inventory.read(2L).single().hwnd)
+        now += 121
+        assertEquals(3L, inventory.read().single().hwnd)
     }
 }

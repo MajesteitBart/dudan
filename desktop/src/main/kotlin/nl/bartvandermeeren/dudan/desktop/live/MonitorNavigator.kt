@@ -327,7 +327,8 @@ object MonitorNavigator {
     /** Keep requested windows in the planner's bounded lists even on a crowded desktop. */
     internal fun forPlanner(goal: String, windows: List<HelperWindow>): List<HelperWindow> {
         val norm = normalize(goal)
-        return windows.sortedWith(compareByDescending<HelperWindow> { scoreWindowMatch(norm, it) }
+        val scores = windows.associateWith { scoreWindowMatch(norm, it) }
+        return windows.sortedWith(compareByDescending<HelperWindow> { scores[it] }
             .thenByDescending { it.focused }.thenByDescending { it.layer != "window" }
             .thenBy { it.title.isBlank() }.thenBy { it.zOrder })
     }

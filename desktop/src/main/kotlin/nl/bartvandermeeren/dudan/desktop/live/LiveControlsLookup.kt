@@ -103,8 +103,9 @@ internal class LiveControlsLookup(
     }
 
     private suspend fun readControls(hwnd: Long): UiElementListResult? = try {
-        withTimeoutOrNull(95L) {
-            helper.listUiElements(hwnd.takeIf { it != 0L }, maxElements = 60, timeoutMs = 65L)
+        // Preserve the helper's partial rows while the pipe drains a dense result.
+        withTimeoutOrNull(225L) {
+            helper.listUiElements(hwnd.takeIf { it != 0L }, maxElements = 512, timeoutMs = 145L)
         } ?: UiElementListResult(hwnd = hwnd, timedOut = true)
     } catch (timeout: TimeoutCancellationException) {
         currentCoroutineContext().ensureActive()
@@ -139,10 +140,46 @@ internal fun directControlName(goal: String): String? {
     return controlRequest.matchEntire(command)?.groupValues?.get(1)?.trim()?.takeIf { it.length >= 2 }
 }
 
-internal fun List<HelperUiElement>.forSelection(target: String): List<UiControlCandidate> {
-    val limit = LunaTargetSelector.MAX_CONTROLS
-    if (size <= limit) return map { it.toControlCandidate() }
-    val words = LocalCommandGrammar.normalize(target).split(' ').filter { it.length >= 3 }.distinct()
-    return sortedByDescending { element -> words.count { element.name.contains(it, ignoreCase = true) } }
-        .take(limit).map { it.toControlCandidate() }
+internal fun HelperUiElement.contextLabel(): String? =
+    listOf(dialog, ancestor).filter { it.isNotBlank() && it != name }.distinct().joinToString(" / ").ifEmpty { null }
+
+internal fun List<HelperUiElement>.frontControls(): List<HelperUiElement> {
+    val front = maxOfOrNull { it.layer } ?: return emptyList()
+    return filter { it.layer == front && it.controlType != "heading" }
 }
+
+internal fun List<HelperUiElement>.forSelection(target: String): List<UiControlCandidate> =
+    frontControls().byRelevance(target).take(LunaTargetSelector.MAX_CONTROLS).map { it.toControlCandidate() }
+
+private fun List<HelperUiElement>.byRelevance(target: String): List<HelperUiElement> {
+    val words = LocalCommandGrammar.normalize(target).split(' ').filter { it.length >= 3 }.distinct()
+    data class Score(val item: HelperUiElement, val label: Int, val context: Int)
+    return map { element ->
+        val context = element.contextLabel()
+        Score(element, words.count { element.name.contains(it, ignoreCase = true) },
+            words.count { context?.contains(it, ignoreCase = true) == true })
+    }.sortedWith(compareByDescending<Score> { it.item.layer }
+        .thenByDescending { it.label }.thenByDescending { it.context })
+        .map { it.item }
+}
+
+internal fun List<HelperUiElement>.forPlanner(goal: String): List<UiElementSummary> =
+    byRelevance(goal).take(60).map { element ->
+        val summary = element.toSummary()
+        val context = element.contextLabel()
+        if (context == null) summary else summary.copy(name = "${element.name} [${context.take(48)}]")
+    }
+
+internal fun UiElementListResult?.plannerHint(goal: String): String {
+    val controls = this?.elements?.frontControls().orEmpty()
+    val name = directControlName(goal)
+    return when {
+        name != null && controls.count { it.name.equals(name, ignoreCase = true) } > 1 ->
+            "Multiple controls match equally. Ask which one before clicking."
+        this?.truncated == true -> "Control list incomplete. Check the screenshot and ask if the target is ambiguous."
+        else -> ""
+    }
+}
+
+internal fun ValidateUiElementResult.matchesTarget(target: HelperUiElement): Boolean =
+    valid && (target.runtimeId == null || target.runtimeId == element?.runtimeId)
