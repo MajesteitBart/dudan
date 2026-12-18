@@ -45,7 +45,7 @@ class LocalCommandGrammar {
             val command = stripLeadingFillers(text)
             if (!command.startsWith("type ", true) && !command.startsWith("typ ", true)) return false
             val literal = command.substringAfter(' ').trim()
-            return literal.isNotBlank() && !compound(literal) &&
+            return literal.isNotBlank() && !literal.endsWith(':') && ": " !in literal && !compound(literal) &&
                 normalize(literal).split(' ').none { it in setOf("in", "into", "on", "op", "to", "naar") }
         }
 

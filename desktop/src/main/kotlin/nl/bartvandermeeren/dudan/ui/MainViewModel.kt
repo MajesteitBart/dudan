@@ -83,6 +83,7 @@ import nl.bartvandermeeren.dudan.desktop.live.LiveTokenBudget
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
+import nl.bartvandermeeren.dudan.desktop.liveText
 import nl.bartvandermeeren.dudan.desktop.live.LunaTargetSelector
 import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
 import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
@@ -247,11 +248,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         val id = engine.startNew(ModelProfile.Assistant)
         val origin = TurnOrigin(TurnOrigin.Surface.Assistant, screenshot = true, device = TurnOrigin.Device.Desktop)
         if (!engine.send(id, prompt, listOf(image), origin = origin)) return false
-        val previous = _currentId.value
-        if (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous)) {
-            parked[previous] = ParkedDraft(composerText, attachments.toList())
-            attachments.clear() // Keep uploaded files owned by the parked draft.
-        }
+        parkDraft()
         closeSearch()
         chatFilter = null
         followThreadLink(id)
@@ -260,10 +257,22 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         return true
     }
 
+    private fun parkDraft() {
+        val previous = _currentId.value
+        if (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous)) {
+            parked[previous] = ParkedDraft(composerText, attachments.toList())
+            attachments.clear() // Keep uploaded files owned by the parked draft.
+        }
+    }
+
     internal var onLiveBringToFront: (() -> Unit)? = null
 
     private val liveBudget = LiveTokenBudget()
-    internal val liveHandoff = LiveHandoffBinding(engine, scope, liveBudget.egress, { settings.value.server.baseUrl }) {
+    internal val liveHandoff = LiveHandoffBinding(engine, scope, liveBudget.egress, { settings.value.server.baseUrl }, uploaderFor = { account ->
+        settings.value.takeIf { it.server.placementAccount() == account }?.let { config ->
+            UploadClient(http.newBuilder().followRedirects(false).followSslRedirects(false).build()) { config.uploads }
+        }
+    }) {
         val config = settings.value
         if (config.isConfigured && config.harness == Harness.Booper)
             followUps.account?.takeIf { it == config.server.placementAccount() }
@@ -278,9 +287,16 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     fun openLiveClarkThread(sessionId: String) {
         if (sessionId.isBlank()) return
+        if (preparingSend || uploadJobs.isNotEmpty()) {
+            live.conversation.reply(liveText("Finish the upload first.", "Rond eerst de upload af."))
+            return
+        }
         closeSearch()
         chatFilter = null
-        openSession(sessionId)
+        if (_currentId.value == sessionId) showThread(sessionId) else {
+            parkDraft()
+            followThreadLink(sessionId)
+        }
         onLiveBringToFront?.invoke()
     }
 

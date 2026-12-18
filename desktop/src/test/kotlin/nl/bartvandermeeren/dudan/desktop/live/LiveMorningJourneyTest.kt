@@ -53,7 +53,12 @@ class LiveMorningJourneyTest {
                     prompts += context
                     val text = context.substringAfterLast("Latest utterance: ")
                     val choice = when {
+                        text.startsWith("Hey Clark, investigate") -> "Both"
                         text.startsWith("Clark, investigate") -> "Assign"
+                        text.startsWith("Clark, check") -> "FollowUp0"
+                        text.startsWith("Clark, what did") -> "Result0"
+                        text.startsWith("Clark, leave") -> "PauseAssignment1"
+                        text == "Clark, which one failed?" -> "WhichAssignment"
                         text.startsWith("No, that's") -> "Ignore"
                         text.startsWith("Nee, zoom") || text == "Nee, het andere scherm" -> "Correct"
                         text.startsWith("En stuur") -> "Correct"
@@ -101,6 +106,43 @@ class LiveMorningJourneyTest {
         val ctx = ConversationContext("", false, false, extendedIntents = true)
         assertFalse("Clarify" in conversationChoices("The other one", ctx, acting = true))
         assertFalse("Clarify" in conversationChoices("The other one", ctx.copy(pendingQuestion = "Which?")))
+    }
+
+    @Test fun dictatingASentenceAboutClarkTypesTheWholeSentenceWithoutHandingItOff() {
+        val mock = LiveHandoffTest.Booper()
+        LiveHandoffTest().exercise(mock) {
+            val helper = FakeLiveHelper()
+            val script = Script()
+            val http = OkHttpClient.Builder().addInterceptor(script).build()
+            val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+            lateinit var speech: TranscriptReplay
+            val live = LiveSessionController(
+                scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+                prefsProvider = { prefs }, handoff = binding,
+                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+            )
+            try {
+                live.applyPrefs(prefs)
+                while (!live.state.value.helperRunning) delay(5)
+                live.startConversation(allowApiPlanning = true)
+                while (!live.conversation.state.value.sharing) delay(5)
+                val sentence = "Clark will review the draft tomorrow"
+                val instruction = "Type this sentence here: $sentence"
+                script.responses.add("type \"$sentence\"")
+                script.responses.add("done \"Draft ready\"")
+                speech.partial("Type this sentence here:")
+                speech.finish(instruction)
+                while (live.conversation.state.value.reply != "Draft ready") delay(5)
+                assertTrue(script.plans.first().startsWith("Goal: $instruction"))
+                assertEquals(listOf("type:$sentence"), helper.actions.filter { it.startsWith("type:") })
+                assertTrue(LocalCommandGrammar.isDirectDictation("Type 10:30"))
+                assertFalse(LocalCommandGrammar.isDirectDictation("Type this sentence here:"))
+                assertTrue(mock.created.isEmpty())
+                assertTrue(mock.runs.isEmpty())
+            } finally {
+                live.stopService()
+            }
+        }
     }
 
     @Test fun oneMorningAcrossDesktopAndTwoClarkThreads() {
@@ -157,7 +199,7 @@ class LiveMorningJourneyTest {
                 until { clicking.isCompleted && mock.runs.size == 1 }
                 val firstRunInput = mock.runs.single()["input"]!!.jsonPrimitive.content
                 assertTrue(firstRunInput.startsWith("Hey Clark, investigate failed deployment 42"))
-                assertTrue(firstRunInput.contains(LIVE_CONTEXT_HEADER))
+                assertFalse("A named deployment needs no screen", firstRunInput.contains(LIVE_CONTEXT_HEADER))
                 assertFalse("Must never leak raw base64 screenshots to Clark", firstRunInput.contains("data:image"))
                 val before = helper.actions.count { it == "cancel" }
                 speech.partial("No, that's fine with me")
@@ -183,13 +225,27 @@ class LiveMorningJourneyTest {
                 until { session.state.value.reply == "Draft ready" }
                 assertEquals(2, mock.runs.size)
                 assertEquals(1, helper.actions.count { it.startsWith("type:") })
-                speech.finish("Clark, check whether yesterday's migration affected deployment 42")
+                speech.finish("Clark, which one failed?")
+                until { session.state.value.reply == LiveReceipt(LiveStatus.Ambiguous).caption() }
+                assertEquals(2, mock.runs.size)
+                speech.finish("Clark, check whether yesterday's migration had anything to do with it.")
                 until { session.state.value.receipt == LiveReceipt(LiveStatus.Queued).caption() }
                 mock.release.countDown()
                 until { mock.runs.size == 3 }
                 assertEquals(2, mock.created.size)
                 assertEquals(mock.runs.first()["session_id"], mock.runs.last()["session_id"])
                 assertNotEquals(mock.runs.first()["session_id"], mock.runs[1]["session_id"])
+
+                val deployment = mock.created.first()
+                until { binding.assignments().first { it.id == deployment }.latestReply == "Answer 3" }
+                val desktopBeforeQuery = helper.actions.toList()
+                speech.finish("Clark, what did you find out about the deployment?")
+                until { session.state.value.clarkNotifications.firstOrNull()?.id?.startsWith("latest:") == true }
+                val latest = session.state.value.clarkNotifications.first()
+                assertEquals(deployment, latest.sessionId)
+                assertEquals("Answer 3", latest.previewText)
+                assertEquals(3, mock.runs.size)
+                assertEquals(desktopBeforeQuery, helper.actions.toList())
 
                 // Read-only output cannot inject an input or delegate.
                 script.responses.add("click 1 1 \"Send\"\ndone \"The proposal is a draft\"")

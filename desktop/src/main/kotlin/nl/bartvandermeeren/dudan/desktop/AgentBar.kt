@@ -43,6 +43,9 @@ internal data class AgentBarState(
     val pointing: Boolean = false,
 )
 
+internal val LiveSessionController.Overlay?.isWorking: Boolean
+    get() = this?.state == "acting" || this?.state == "working"
+
 internal fun agentBarState(
     session: ConversationState,
     approval: LiveApproval?,
@@ -50,7 +53,7 @@ internal fun agentBarState(
     pointing: Boolean = false,
 ): AgentBarState? {
     if (approval != null) return AgentBarState(BarMode.Confirm, approval.detail, approval)
-    val working = signal?.state == "acting" || signal?.state == "working"
+    val working = signal.isWorking
     if (!working && !session.paused) {
         if (session.transcript.isNotBlank()) return AgentBarState(BarMode.Hearing)
         if (session.thinking > 0) return AgentBarState(BarMode.Thinking, liveText("Thinking…", "Even denken…"))
@@ -72,7 +75,7 @@ internal fun agentBarState(
         } else note.previewText.ifBlank { note.title }
         return AgentBarState(BarMode.Clark, text, notification = note.id)
     }
-    if (working) return AgentBarState(BarMode.Working, signal.caption, pointing = pointing)
+    if (working && signal != null) return AgentBarState(BarMode.Working, signal.caption, pointing = pointing)
     if (!session.active) {
         when (signal?.state) {
             null -> return null
@@ -111,6 +114,7 @@ internal fun ApplicationScope.AgentBarWindow(
     demoMode: Boolean,
     sendNow: (Long) -> Unit,
     armSendKey: suspend (Long, Boolean) -> Unit,
+    openThread: (() -> Unit)? = null,
     onRead: () -> Unit,
 ) {
     // Animate within one transparent peer. Resizing the HWND per frame causes Windows to flicker.
@@ -129,7 +133,8 @@ internal fun ApplicationScope.AgentBarWindow(
     ) {
         val timed = bar.approval?.sendMessage == true
         val recordable = demoMode && (bar.approval == null || timed)
-        LaunchedEffect(window, timed, recordable) {
+        val interactive = timed || openThread != null
+        LaunchedEffect(window, interactive, recordable) {
             runCatching {
                 val api = Native.load("user32", CaptureAffinity::class.java)
                 val hwnd = Native.getWindowPointer(window)
@@ -137,7 +142,7 @@ internal fun ApplicationScope.AgentBarWindow(
                 val style = api.GetWindowLongW(hwnd, -20)
                 // WS_EX_LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW
                 val base = style or 0x80000 or 0x08000000 or 0x80
-                api.SetWindowLongW(hwnd, -20, if (timed) base and 0x20.inv() else base or 0x20)
+                api.SetWindowLongW(hwnd, -20, if (interactive) base and 0x20.inv() else base or 0x20)
                 api.SetWindowDisplayAffinity(hwnd, if (recordable) 0 else 0x11)
             }.onFailure {
                 // Never leave an unconfigured always-on-top peer intercepting desktop clicks.
@@ -148,7 +153,7 @@ internal fun ApplicationScope.AgentBarWindow(
         val density = LocalDensity.current
         CompositionLocalProvider(LocalDensity provides Density(density.density * scale, 1f)) {
             Box(Modifier.fillMaxSize().padding(top = 16.dp), contentAlignment = Alignment.TopCenter) {
-                AgentBar(bar, audioLevel, sendNow, armSendKey, onRead)
+                AgentBar(bar, audioLevel, sendNow, armSendKey, openThread, onRead)
             }
         }
     }
@@ -164,6 +169,7 @@ internal fun AgentBar(
     audioLevel: StateFlow<Float>,
     sendNow: (Long) -> Unit = {},
     armSendKey: suspend (Long, Boolean) -> Unit = { _, _ -> },
+    openThread: (() -> Unit)? = null,
     onRead: () -> Unit,
 ) {
     val mode = bar.mode
@@ -188,7 +194,7 @@ internal fun AgentBar(
         else -> with(density) { layout.size.width.toDp() } + 78.dp
     }
     val timed = bar.approval?.sendMessage == true
-    val codeHeight = if (timed) 52.dp else if (bar.approval != null) 26.dp else 0.dp
+    val codeHeight = if (timed) 52.dp else if (bar.approval != null || openThread != null) 26.dp else 0.dp
     val targetHeight = if (expanded) maxOf(66.dp, 38.dp + textHeight) + codeHeight else 54.dp
     val width by animateDpAsState(targetWidth, tween(400))
     val height by animateDpAsState(targetHeight, tween(400))
@@ -208,6 +214,12 @@ internal fun AgentBar(
         if (expanded) {
             key(bar.copy(progress = null)) {
                 AgentMessage(bar, layout, textHeight, maxWidth) { read() }
+            }
+            if (openThread != null && mode == BarMode.Clark) {
+                BasicText(liveText("Open chat", "Chat openen"),
+                    Modifier.offset(55.dp, targetHeight - 40.dp).clickable(onClick = openThread)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    style = label.copy(color = Color(0xff91caff)))
             }
             if (timed) {
                 SendButton(bar.approval.id, sendNow, armSendKey, Modifier.offset(16.dp, targetHeight - 60.dp))

@@ -116,11 +116,15 @@ internal fun ConversationState.sessionStatus(phase: LivePhase) = when {
 internal fun ApplicationScope.LiveControlWindows(vm: MainViewModel) {
     val settings by vm.settings.collectAsState()
     val prefs by vm.prefs.collectAsState()
-    LiveControlWindows(vm.live, settings, prefs.textScale)
+    LiveControlWindows(vm.live, settings, prefs.textScale) { id ->
+        if (vm.liveHandoff.assignments().any { it.id == id }) vm.openLiveClarkThread(id)
+    }
 }
 
 @Composable
-internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController, settings: AppSettings, textScale: Float) {
+internal fun ApplicationScope.LiveControlWindows(
+    live: LiveSessionController, settings: AppSettings, textScale: Float, openClarkThread: ((String) -> Unit)? = null,
+) {
     val scale = textScale.coerceAtLeast(1f)
     val session by live.conversation.state.collectAsState()
     val pending by live.approval.collectAsState()
@@ -129,7 +133,13 @@ internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController, se
     val demoMode by live.demoMode.collectAsState()
     val bar = agentBarState(session, pending, signal, pointing)
     if (bar != null) {
-        AgentBarWindow(bar, signal?.monitor, scale, live.audioLevel, demoMode, live::sendNow, live::armSendKey) {
+        val note = session.clarkNotifications.firstOrNull { it.id == bar.notification }
+        // Keep the bar click-through while Dudan is sending desktop input.
+        val link: (() -> Unit)? = if (note == null || openClarkThread == null || signal.isWorking) null else ({
+            openClarkThread(note.sessionId)
+            live.conversation.dismissClarkNotification(note.id)
+        })
+        AgentBarWindow(bar, signal?.monitor, scale, live.audioLevel, demoMode, live::sendNow, live::armSendKey, link) {
             when {
                 bar.notification != null -> live.conversation.dismissClarkNotification(bar.notification)
                 session.notice != null -> live.conversation.dismissNotice()
