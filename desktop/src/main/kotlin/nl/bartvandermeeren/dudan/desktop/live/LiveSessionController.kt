@@ -8,6 +8,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -1073,7 +1074,9 @@ class LiveSessionController(
             is HelperEvent.FrameChanged -> {
                 event.frame.monitors?.takeIf { it.isNotEmpty() }?.let { knownMonitors = it }
                 if (approvals.pending.value != null) {
-                    approvals.invalidateIfTargetChanged(event.frame)
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        approvals.invalidateIfTargetChanged(event.frame)
+                    }
                 }
                 if (conversation.active && conversation.state.value.sharing && event.frame.activeWindow.isNotBlank()) {
                     memory.recordLocation(event.frame.activeWindow, event.frame.activeProcess, event.frame.foregroundHwnd)
@@ -3238,7 +3241,7 @@ class LiveSessionController(
                 previous != null &&
                 previous.first == run.inputKey(cmd, frame) &&
                 previous.second !== frame &&
-                previous.second.sameApprovalTarget(frame)
+                previous.second.sameTargetOffMain(frame)
             if (repeatedInput) {
                 LiveTrace.current()?.event("command.skipped", "reason" to "repeated_input")
                 run.finished = true
@@ -3756,7 +3759,7 @@ class LiveSessionController(
         val sendButtonChanged = sendMessage && cmd is LiveCommand.ClickElement && currentUi.none {
             (it.centerX to it.centerY) == resolvedElementPoint && cmd.isMessageSend(it.name)
         }
-        if (!frame.sameApprovalTarget(current) || fingerprintChanged || missingRecipientCheck || sendButtonChanged) {
+        if (!frame.sameTargetOffMain(current) || fingerprintChanged || missingRecipientCheck || sendButtonChanged) {
             throw ApprovalStopped(ApprovalResult.TargetChanged)
         }
         return current

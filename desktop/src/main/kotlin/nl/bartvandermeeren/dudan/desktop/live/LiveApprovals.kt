@@ -7,8 +7,11 @@ import java.util.Base64
 import javax.imageio.ImageIO
 import kotlin.math.abs
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import nl.bartvandermeeren.dudan.desktop.liveText
 
@@ -48,11 +51,13 @@ typealias LiveApprovalRequest = LiveApproval
 
 internal enum class ApprovalResult { Allowed, Declined, TimedOut, TargetChanged, Invalidated }
 
-internal class LiveApprovals {
+internal class LiveApprovals(private val comparisonDispatcher: CoroutineDispatcher = Dispatchers.Default) {
     private var nextId = 0L
     private val state = MutableStateFlow<LiveApproval?>(null)
     val pending = state.asStateFlow()
     private var answer: CompletableDeferred<ApprovalResult>? = null
+    private var comparing = 0
+    private var allowWhenChecked = false
 
     suspend fun ask(
         detail: String,
@@ -66,6 +71,8 @@ internal class LiveApprovals {
         val previous = synchronized(this) {
             val old = answer
             answer = result
+            comparing = 0
+            allowWhenChecked = false
             state.value = LiveApproval(++nextId, detail, frame, target, recipientOrContent = recipientOrContent, timeoutMs = timeout, sendMessage = sendMessage)
             old
         }
@@ -88,6 +95,10 @@ internal class LiveApprovals {
     fun respond(id: Long, allow: Boolean) {
         synchronized(this) {
             if (state.value?.id != id) return
+            if (allow && comparing > 0) {
+                allowWhenChecked = true
+                return
+            }
             detach()
         }?.complete(if (allow) ApprovalResult.Allowed else ApprovalResult.Declined)
     }
@@ -96,22 +107,36 @@ internal class LiveApprovals {
         synchronized(this) { detach() }?.complete(ApprovalResult.Invalidated)
     }
 
-    /** Immediately invalidates any pending approval if the target window, scene, or recipient changed. */
-    fun invalidateIfTargetChanged(
+    /** Register before yielding the event loop. Approval waits for every observed
+     * frame, but takeover and refusal never wait for image decoding. */
+    suspend fun invalidateIfTargetChanged(
         currentFrame: HelperFrame,
         currentRecipientOrContent: String? = null,
     ): Boolean {
-        val stale = synchronized(this) {
+        val backlog: Int
+        val current = synchronized(this) {
             val current = state.value ?: return false
-            val matches = current.matchesTarget(
-                currentFrame = currentFrame,
-                currentRecipientOrContent = currentRecipientOrContent ?: current.recipientOrContent,
-            )
-            if (matches) return false
-            detach()
+            backlog = ++comparing
+            current
         }
-        stale?.complete(ApprovalResult.TargetChanged)
-        return stale != null
+        var matches = false
+        val result: CompletableDeferred<ApprovalResult>?
+        try {
+            // Bound retained full frames. Fail closed if comparison cannot keep up.
+            if (backlog <= 4) {
+                matches = withContext(comparisonDispatcher) {
+                    current.matchesTarget(currentFrame, currentRecipientOrContent ?: current.recipientOrContent)
+                }
+            }
+        } finally {
+            result = synchronized(this) {
+                if (state.value !== current) return@synchronized null
+                comparing--
+                if (!matches || (allowWhenChecked && comparing == 0)) detach() else null
+            }
+            result?.complete(if (matches) ApprovalResult.Allowed else ApprovalResult.TargetChanged)
+        }
+        return !matches && result != null
     }
 }
 

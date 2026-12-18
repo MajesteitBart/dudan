@@ -5,9 +5,12 @@ import java.io.ByteArrayOutputStream
 import java.util.Base64
 import javax.imageio.ImageIO
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart.UNDISPATCHED
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -69,6 +72,35 @@ class LiveInputTargetTest {
         observed = valid
         screen = frame.copy(frameId = 18, jpegB64 = page(0xffffff))
         stale { inspect() }
+    }
+
+    @Test fun allowingWaitsForEveryQueuedFrameButTakeoverNeverWaitsForDecoding() = runTest {
+        val approvals = LiveApprovals(StandardTestDispatcher(testScheduler))
+        fun ask() = async(start = UNDISPATCHED) { approvals.ask("Delete chart", frame, 60_000) }
+        fun checkFrame(other: HelperFrame) = async(start = UNDISPATCHED) {
+            approvals.invalidateIfTargetChanged(other)
+        }
+        val changed = frame.copy(frameId = 18, jpegB64 = page(0xffffff))
+        val first = ask()
+        val matching = checkFrame(frame)
+        val stale = checkFrame(changed)
+        approvals.respond(approvals.pending.value!!.id, true)
+        assertNotNull(approvals.pending.value)
+        assertFalse(matching.await())
+        assertTrue(stale.await())
+        assertEquals(ApprovalResult.TargetChanged, first.await())
+
+        val second = ask()
+        val oldCheck = checkFrame(changed)
+        approvals.invalidate()
+        assertNull(approvals.pending.value)
+        assertFalse(oldCheck.isCompleted)
+        val replacement = ask()
+        checkFrame(frame)
+        approvals.respond(approvals.pending.value!!.id, true)
+        assertEquals(ApprovalResult.Invalidated, second.await())
+        assertFalse(oldCheck.await())
+        assertEquals(ApprovalResult.Allowed, replacement.await())
     }
 
     @Test fun aPageChangeDiscardsTheRemainingPlanAndReobservesBeforeTheOnlyClick() = runBlocking {

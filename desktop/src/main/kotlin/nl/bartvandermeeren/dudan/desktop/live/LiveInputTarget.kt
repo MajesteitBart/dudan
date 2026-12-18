@@ -10,6 +10,9 @@ import kotlinx.serialization.json.*
 
 private const val STALE_TARGET = "stale frame: input target changed"
 
+internal suspend fun HelperFrame.sameTargetOffMain(other: HelperFrame): Boolean =
+    withContext(Dispatchers.Default) { sameApprovalTarget(other) }
+
 /** The token refers to native UIA elements. Names alone cannot redeem it. */
 @Serializable
 data class LiveInputTarget(
@@ -92,7 +95,7 @@ internal suspend fun LiveHelper.plannedInputTarget(
     }
     if (expected != null) check(target.matches(expected)) { STALE_TARGET }
     val fresh = snapshot(LIVE_FRAME_WIDTH, LIVE_FRAME_QUALITY, includeWindows = false, monitor = frame.monitorIndex)
-    check(withContext(Dispatchers.Default) { frame.sameApprovalTarget(fresh) }) { STALE_TARGET }
+    check(frame.sameTargetOffMain(fresh)) { STALE_TARGET }
     return target
 }
 
