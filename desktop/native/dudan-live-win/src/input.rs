@@ -1663,15 +1663,23 @@ fn resolve_app(name: &str, roots: &[PathBuf]) -> Result<String, String> {
     {
         return Err("unsupported or unsafe launch target".into());
     }
-    let mut matches = Vec::new();
+    let mut shortcuts = std::collections::HashMap::new();
     for root in roots {
+        let mut matches = Vec::new();
         find_shortcuts(root, name, 5, &mut matches);
+        for path in matches {
+            // Start merges matching relative paths, with the user's shortcut first.
+            let relative = path.strip_prefix(root).ok().and_then(Path::to_str)
+                .ok_or("invalid shortcut path")?;
+            shortcuts.entry(relative.to_lowercase()).or_insert(path);
+        }
     }
-    match matches.as_slice() {
-        [path] => path.to_str().map(String::from).ok_or_else(|| "invalid shortcut path".into()),
-        [] => Err("app not found in Start menu".into()),
-        _ => Err("ambiguous app name".into()),
+    let mut paths = shortcuts.into_values();
+    let path = paths.next().ok_or("app not found in Start menu")?;
+    if paths.next().is_some() {
+        return Err("ambiguous app name".into());
     }
+    path.into_os_string().into_string().map_err(|_| "invalid shortcut path".into())
 }
 
 fn start_menu_roots() -> Vec<PathBuf> {
@@ -2058,6 +2066,23 @@ mod tests {
         }
         std::fs::write(dir.join("Paper Kite.lnk"), []).unwrap();
         assert_eq!(resolve_app("paper kite", roots).unwrap_err(), "ambiguous app name");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn start_menu_merges_the_same_relative_shortcut_and_prefers_the_user_entry() {
+        let dir = std::env::temp_dir().join(format!("dudan-merged-launch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let roots = [dir.join("User"), dir.join("Common")];
+        let user = roots[0].join("Utilities").join("Paper Kite.lnk");
+        let common = roots[1].join("utilities").join("Paper Kite.LNK");
+        for path in [&user, &common] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, []).unwrap();
+        }
+        assert_eq!(resolve_app("paper kite", &roots).unwrap(), user.to_str().unwrap());
+        std::fs::write(roots[1].join("Paper Kite.lnk"), []).unwrap();
+        assert_eq!(resolve_app("paper kite", &roots).unwrap_err(), "ambiguous app name");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
