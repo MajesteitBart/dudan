@@ -401,6 +401,7 @@ interface LiveHelper {
     ): ValidateUiElementResult = ValidateUiElementResult(valid = false)
     suspend fun move(x: Int, y: Int, speed: CursorSpeed, gen: Long? = null)
     suspend fun click(x: Int, y: Int, button: String = "left", count: Int = 1, speed: CursorSpeed, gen: Long? = null)
+    suspend fun reflex(rule: JsonObject, gen: Long): Int = error("Visual rules unavailable")
     suspend fun drag(x1: Int, y1: Int, x2: Int, y2: Int, button: String = "left", speed: CursorSpeed, gen: Long? = null)
     suspend fun stroke(points: List<Pair<Int, Int>>, speed: CursorSpeed, gen: Long? = null) {
         throw UnsupportedOperationException("Helper does not support strokes")
@@ -1180,6 +1181,15 @@ class NativeHelperClient(
         })
     }
 
+    override suspend fun reflex(rule: JsonObject, gen: Long): Int {
+        val result = call(buildJsonObject {
+            put("cmd", "reflex")
+            put("gen", gen)
+            put("rule", rule)
+        }, timeoutMs = 70_000L)
+        return result.jsonObject.getValue("clicks").jsonPrimitive.content.toInt()
+    }
+
     override suspend fun click(x: Int, y: Int, button: String, count: Int, speed: CursorSpeed, gen: Long?) {
         call(buildJsonObject {
             put("cmd", "click")
@@ -1473,6 +1483,7 @@ class NativeHelperClient(
         private const val EXE_NAME = "dudan-live-helper.exe"
         private val TRACE_OBSERVATIONS = setOf("list_ui_elements", "find_ui_element", "validate_ui_element", "list_windows")
         private val GUARDED_INPUT_COMMANDS = setOf(
+            "reflex",
             "click", "move", "drag", "stroke", "scroll", "type_text", "excel_table", "excel_bar_chart", "press",
             "focus_window", "arrange_window", "launch_app",
         )
