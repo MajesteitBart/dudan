@@ -159,6 +159,35 @@ test('read the investigation result before quoting it, with no contradictions or
   assert.equal(result.correct, true, result.details);
 });
 
+test('a faithful answer can quote or summarize Clark, with the closing still open in the draft', async () => {
+  for (const text of [
+    'Clark reports: ' + reply.text,
+    'Migration 0042 locked the sessions table. Staging was rolled back. The fix is in PR #231.',
+    'Clark traced the sessions-table lock to migration 0042. They rolled staging back and opened pull request 231.',
+  ]) {
+    const {calls,ask} = counted(morningReplay({
+      dictation:[R([closing])],
+      query:[R([read],false), R([{do:'say',text}])],
+    }));
+    const r = await runMorning(ask);
+    assert.equal(r.correct,true,r.details);
+    assert.doesNotMatch(calls[0][0].content,/quote it verbatim|Append new services|Keep subsequent edits saved/);
+  }
+});
+
+test('a summary cannot deny the findings, give the wrong fix or omit the rollback', async () => {
+  for (const text of [
+    'Migration 0042 never locked the sessions table. Nothing was rolled back. See PR #231.',
+    'Migration 0042 locked the sessions table. Staging was not rolled back. See PR #231.',
+    'Migration 0042 locked the sessions table. Staging rolled back. Fix in PR #213.',
+    'Migration 0042 locked the users table. The sessions table was fine. Staging rolled back. Fix in PR #231.',
+    'Migration 0042 locked the sessions table. See PR #231.',
+  ]) {
+    const r = await runMorning(morningReplay({query:[R([read],false), R([{do:'say',text}])]}));
+    assert.deepEqual(failed(r),['query']);
+  }
+});
+
 test('diff must show only the agreed edits and precede the approved save', async () => {
   for (const actions of [[diff, ...edits], [...edits, diff, draft],
     [...edits.slice(0, 2), { ...edits[2], with: 'one handover meeting, no training sessions' }, diff],

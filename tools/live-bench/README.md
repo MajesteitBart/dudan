@@ -49,7 +49,7 @@ node tools/live-bench/bench.mjs run --service openrouter --model typesafe/jev-1.
 
 These are dry runs. The default suite excludes the held-out cases. Saved comparison reports list the exact case IDs, seed and split in `settings`. Publish those fields with the revision and the [vision cases](vision.mjs), [reordering task](reorder.mjs) or [morning script](morning.mjs) used. Publish the exact OSWorld task ID list from the scorecard with any OSWorld result. The sample task IDs in the examples are invented.
 
-The morning simulation checks the full proposal against the original terms, the diff before approval, the saved draft including the exact closing, and each change to Clark's threads. It asks for a verbatim quote after reading the deployment reply. A faithful paraphrase can fail this deliberately narrow test. The scorer checks attached context IDs and known private phrases in the synthetic world. Inspect free-text briefs separately for paraphrased disclosures. Earlier scores used a different rubric and need a fresh run for comparison.
+The morning simulation checks the full proposal against the original terms, the diff before approval, the draft save, the exact dictated closing and each change to Clark's threads. The closing may remain unsaved in the open draft. After reading the deployment reply, Dudan can quote it or summarize the lock, rollback and fix. The scorer checks these facts, attached context IDs and known private phrases in the synthetic world. Inspect unusual paraphrases and free-text briefs separately. Earlier scores used a different rubric and need a fresh run for comparison.
 
 ## Run the Windows code
 
