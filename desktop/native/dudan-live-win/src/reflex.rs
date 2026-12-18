@@ -1,11 +1,12 @@
 //! A single reviewed rule runs on the input worker. Stdin cancel, hook takeover
 //! and shutdown remain independent. Never hold a dispatch lock while observing.
+pub(crate) mod damage;
 mod vision;
 
 use crate::capture::{capture_gdi_rect, enumerate_monitors, CaptureService, Ticket};
 use crate::input::{active_window_info, click, move_cursor, Action, CursorSpeed, InputGuard};
 use crate::privacy;
-use crate::protocol::{RectDto as Rect, UiElementDto};
+use crate::protocol::{MonitorInfo, RectDto as Rect, UiElementDto};
 use crate::uia::UiaService;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
@@ -145,6 +146,49 @@ fn same_surface(a: &UiElementDto, b: &UiElementDto) -> bool {
     a.hwnd == b.hwnd && a.name == b.name && a.control_type == b.control_type && a.rect == b.rect
 }
 
+fn poll<'a>(
+    capture: &CaptureService,
+    monitors: &[MonitorInfo],
+    idx: usize,
+    area: Rect,
+    pixels: &'a mut Vec<u8>,
+) -> Result<Frame<'a>, String> {
+    // Copy only our crop while holding the duplication lock. The stream may
+    // consume frames between polls, so compare against the rule's own last crop.
+    let crop = (area.x, area.y, area.width as u32, area.height as u32);
+    capture.with_monitor_bgra(
+        monitors,
+        idx,
+        2,
+        Some(crop),
+        true,
+        |bgra, w, h, cropped, _| {
+            let mon = &monitors[idx];
+            let bounds = Rect {
+                x: if cropped { area.x } else { mon.x },
+                y: if cropped { area.y } else { mon.y },
+                width: w as i32,
+                height: h as i32,
+            };
+            if !contains(bounds, area) {
+                return Err("display changed".into());
+            }
+            pixels.clear();
+            let offset = (area.x - bounds.x) as usize * 4;
+            let top = (area.y - bounds.y) as usize;
+            for y in top..top + area.height as usize {
+                let i = y * w as usize * 4 + offset;
+                pixels.extend_from_slice(&bgra[i..i + area.width as usize * 4]);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(Frame {
+        bounds: area,
+        bgra: pixels,
+    })
+}
+
 fn read(bounds: Rect, pixels: &mut Vec<u8>) -> Result<Frame<'_>, String> {
     capture_gdi_rect(
         bounds.x,
@@ -268,7 +312,8 @@ pub fn run(
     let guard = action.guard;
     let deadline = Instant::now() + Duration::from_secs(rule.seconds);
     check_foreground(&rule, guard, gen)?;
-    let monitor = enumerate_monitors()
+    let monitors = enumerate_monitors();
+    let monitor = monitors
         .get(rule.monitor)
         .cloned()
         .ok_or("monitor unavailable")?;
@@ -326,6 +371,8 @@ pub fn run(
         latched: None,
     };
     let controls = |identity: &Identity| {
+        // The ranked find result drops the truncation flag. Require an exact
+        // match in a complete list, including during the post-hover check.
         let list = uia.list_elements(Some(rule.hwnd as i64), Some(200), Some(60), false)?;
         Ok(select_control(
             identity,
@@ -349,7 +396,7 @@ pub fn run(
     while clicks < rule.limit && Instant::now() < deadline {
         check()?;
         let started = Instant::now();
-        let frame = read(area, &mut pixels)?;
+        let frame = poll(capture, &monitors, rule.monitor, area, &mut pixels)?;
         if let Some(proposed) = watch.observe(&frame, &rule, controls, false)? {
             check()?;
             let point = center(proposed);
@@ -370,11 +417,23 @@ pub fn run(
             // Hover can open a menu or replace the control. Require a second
             // complete observation and a point hit before the one left click.
             check()?;
+            let hit = hit_test(&uia, &rule, point)?;
+            let control = rule.element.as_ref().map(controls).transpose()?;
+            check()?;
             let verified = Instant::now();
             let frame = read(area, &mut pixels)?;
-            let fresh = watch.observe(&frame, &rule, controls, true)?;
-            if watch.issue(proposed, fresh, |point| {
-                let hit = hit_test(&uia, &rule, point)?;
+            let fresh = watch.observe(
+                &frame,
+                &rule,
+                |_| control.ok_or_else(|| "missing control".into()),
+                true,
+            )?;
+            if watch.issue(proposed, fresh, |current| {
+                let hit = if point == current {
+                    hit
+                } else {
+                    hit_test(&uia, &rule, current)?
+                };
                 if let Some(identity) = &rule.element {
                     if !identity.matches(&hit) || Some(hit.rect) != fresh {
                         return Err("control changed".into());
@@ -383,11 +442,11 @@ pub fn run(
                     return Err("surface changed".into());
                 }
                 check()?;
-                hit_window(rule.hwnd, point)?;
+                hit_window(rule.hwnd, current)?;
                 let proof = ticket(verified);
                 click(
-                    point.0,
-                    point.1,
+                    current.0,
+                    current.1,
                     None,
                     1,
                     CursorSpeed::Instant,
