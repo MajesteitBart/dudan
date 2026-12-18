@@ -17,10 +17,13 @@ class LiveSpeechTraceTest {
     @get:Rule val folder = TemporaryFolder()
 
     @Test fun revisedWindowNameIsRoutedInFullAfterAnEarlyFocus() = runTest {
+        val trace = LiveTrace(backgroundScope, folder.root)
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
         lateinit var emit: (SpeechEvent) -> Unit
         val helper = FakeLiveHelper(allWindows = listOf(HelperWindow(1, "Atlas", "atlas.exe"))).apply { start() }
         val focused = mutableListOf<String>()
-        val decisions = mutableListOf<String>()
+        val decisions = mutableListOf<Pair<String, Boolean>>()
+        val goals = mutableListOf<String>()
         val conversation = LiveConversation(
             backgroundScope, helper, LiveMemory(),
             factory = { _, callback ->
@@ -32,33 +35,46 @@ class LiveSpeechTraceTest {
             },
             gate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
-                    decisions += input.utterance
-                    return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe,
-                        intent = if (input.conversation?.partial == true) ConversationIntent.Start else ConversationIntent.Replace)
+                    val partial = checkNotNull(input.conversation).partial
+                    decisions += input.utterance to partial
+                    return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, provider = "openai-decisions",
+                        intent = if (partial) ConversationIntent.Start else ConversationIntent.Replace)
                 }
             },
             approvals = LiveApprovals(), acting = { false }, release = {},
             focus = { window, _ -> focused += window.title },
-            execute = { _, _ -> error("unexpected command") }, answer = { _, _ -> "" },
+            execute = { goal, _ -> goals += goal }, answer = { _, _ -> "" }, debugTrace = trace,
         )
+        trace.start(prefs)
         try {
-            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fixture"), shareImmediately = true)
+            conversation.start(prefs, shareImmediately = true)
             runCurrent()
             val prefix = "Focus Atlas"
             val update = SpeechClause("id", 1, 2, prefix, 0, 100, 200)
             emit(SpeechEvent.Partial(prefix, "id", stableText = prefix, revision = 1, turnSeq = 1))
             runCurrent()
             assertTrue(focused.isEmpty())
+            assertTrue(decisions.isEmpty())
             emit(SpeechEvent.Partial(prefix, "id", prefix, prefix, 2, 1, clauseUpdate = update))
             runCurrent()
             assertEquals(listOf("Atlas"), focused)
+            assertEquals(listOf(prefix to true), decisions)
+            assertTrue(goals.isEmpty())
             emit(SpeechEvent.Final("Focus Atlas Pro", "id", 1, clauseUpdate = update.copy(state = SpeechClause.State.Retracted)))
             runCurrent()
-            assertEquals(listOf("Focus Atlas Pro"), decisions)
+            assertEquals(listOf(prefix to true, "Focus Atlas Pro" to false), decisions)
+            assertEquals(listOf("Focus Atlas Pro"), goals)
             assertEquals(listOf("Atlas"), focused)
         } finally {
             conversation.stop()
+            trace.stop("test")?.join()
         }
+        val routed = folder.root.walkTopDown().single { it.name == "events.jsonl" }.readLines()
+            .map { Json.parseToJsonElement(it).jsonObject }
+            .filter { it.getValue("event").jsonPrimitive.content == "route.decision" }
+        assertEquals(listOf(Triple(1, "openai-decisions", "Start"), Triple(1, "openai-decisions", "Replace")),
+            routed.map { Triple(it.getValue("turn").jsonPrimitive.int, it.getValue("provider").jsonPrimitive.content,
+                it.getValue("intent").jsonPrimitive.content) })
     }
 
     @Test fun revisionsAndDelayedDecisionsKeepTheirTurnsButApprovalRepliesStayPrivate() = runTest {

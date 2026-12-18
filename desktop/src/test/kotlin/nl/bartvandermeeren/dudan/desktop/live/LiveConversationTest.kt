@@ -693,7 +693,10 @@ class LiveConversationTest {
 
     @Test fun nextTabRuleUsesDesktopPipelineAndOnlyClearCommandsInterrupt() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
-        val helper = FakeLiveHelper().apply { start() }
+        val target = HelperWindow(7, "Notepad", "notepad.exe")
+        val helper = FakeLiveHelper(allWindows = listOf(target)).apply { start() }
+        val redirect = "switch to Notepad."
+        val focused = mutableListOf<Pair<Long, String>>()
         val localExecuted = mutableListOf<Pair<LocalActionResult, String>>()
         val desktopGoals = mutableListOf<String>()
         val releases = mutableListOf<String>()
@@ -712,7 +715,7 @@ class LiveConversationTest {
             gate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
                     if (input.utterance in ruleExamples) return fakeRuleDecision
-                    if (input.utterance == "Actually, switch to Notepad.") {
+                    if (input.utterance == redirect) {
                         return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Replace)
                     }
                     check(input.conversation?.partial == false)
@@ -727,6 +730,7 @@ class LiveConversationTest {
             approvals = LiveApprovals(),
             acting = { working },
             release = { working = false; releases.add("release") },
+            focus = { window, query -> focused += window.hwnd to query },
             execute = { goal, _ -> working = true; desktopGoals.add(goal) },
             answer = { _, _ -> "" },
             executeLocal = { action, clause ->
@@ -747,7 +751,6 @@ class LiveConversationTest {
             desktopGoals.clear()
 
             // Reserve only the matching clause. An unrelated redirection can still start before final.
-            val redirect = "Actually, switch to Notepad."
             assertTrue(conversation.ruleEngine.matchesStableTrigger("Dudan, next!"))
             assertFalse(conversation.ruleEngine.matchesStableTrigger(redirect))
             conversation.speech("next", false, "reserved", stable = "next", clause = "next",
@@ -755,14 +758,20 @@ class LiveConversationTest {
             yield()
             assertTrue(desktopGoals.isEmpty())
             assertTrue(releases.isEmpty())
+            assertTrue(focused.isEmpty())
             conversation.speech(redirect, false, "early", stable = redirect, clause = redirect,
                 earlyActionableClause = redirect)
             yield()
-            assertEquals("switch to Notepad.", desktopGoals.single())
+            assertEquals(listOf(target.hwnd to target.title), focused)
+            assertEquals(1, releases.size)
+            assertTrue(desktopGoals.isEmpty())
+            assertTrue(localExecuted.isEmpty())
             conversation.speech(redirect, true, "early")
             yield()
-            assertEquals(1, desktopGoals.size)
-            desktopGoals.clear()
+            assertEquals(listOf(target.hwnd to target.title), focused)
+            assertTrue(desktopGoals.isEmpty())
+            assertEquals(1, releases.size)
+            releases.clear()
 
             working = true
             conversation.speech("Actually", final = false, id = "aside", revision = 1, stable = "")
