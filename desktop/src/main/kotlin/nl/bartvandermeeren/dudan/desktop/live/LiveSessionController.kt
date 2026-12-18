@@ -3217,7 +3217,7 @@ class LiveSessionController(
                     if (run.discardRemainingInTurn) {
                         LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
                     } else {
-                        if (isNativeInput(event.command)) conversation.goals.propose(event.rawLine)
+                        if (conversation.active && isNativeInput(event.command)) conversation.goals.propose(event.command::class.simpleName)
                         handleStreamedCommand(run, event, frame, prefs)
                         checkExecutionCurrent(run.execGen)
                         conversation.goals.propose(null)
@@ -3311,6 +3311,7 @@ class LiveSessionController(
                 }
                 run.finished = true
                 run.finalCaption = cmd.summary
+                if (conversation.active && run.lastInput != null) conversation.goals.confirm(cmd.summary)
                 run.discardRemainingInTurn = true
             }
             is LiveCommand.AskUser -> {

@@ -594,12 +594,12 @@ internal class LiveConversation(
                 takenOver = timing.speechStartMs in 1..takeoverAtMonoMs
             }
         }
+        // A code can arrive in fragments. Keep the whole reply private even if
+        // the approval expires before its final transcript or a later revision.
+        if (approvals.pending.value?.sendMessage == false || codeResponsePrefix.containsMatchIn(text)) {
+            turn.omitSpeech = true
+        }
         turn.span?.let { span ->
-            // A code can arrive in fragments. Keep the whole reply private even if
-            // the approval expires before its final transcript or a later revision.
-            if (approvals.pending.value?.sendMessage == false || codeResponsePrefix.containsMatchIn(text)) {
-                turn.omitSpeech = true
-            }
             span.event(
                 if (final) "speech.final" else "speech.partial",
                 "itemId" to id, "revision" to if (final) turn.revision else revision,
@@ -1074,7 +1074,9 @@ internal class LiveConversation(
         }
     }
 
-    private suspend fun decide(text: String, stableClause: String? = null, hadApproval: Boolean = false): DecisionOutput {
+    private suspend fun decide(
+        text: String, stableClause: String? = null, hadApproval: Boolean = false, working: Boolean = acting(),
+    ): DecisionOutput {
         val obs = visuals.latestObservation()
         val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.activeContextRules().map { it.action }
@@ -1098,7 +1100,7 @@ internal class LiveConversation(
             activeWindow = obs?.activeWindow.orEmpty(),
             activeProcess = obs?.activeProcess.orEmpty(),
             recentActions = memory.recent(),
-            acting = acting(),
+            acting = working,
             alwaysOn = true,
             conversation = ctx,
             recentVisualChanges = recentVisuals,
@@ -1147,8 +1149,8 @@ internal class LiveConversation(
         }
         provisional.offer(turn.number, prefix) {
             scope.launch(routing + LiveTrace.context(), start = CoroutineStart.UNDISPATCHED) {
-                val working = acting() || approvals.pending.value != null
-                val result = decide(text, prefix, hadApproval = turn.approval != null)
+                val working = acting() || approvals.pending.value != null || deciding.keys.any { it < turn.number }
+                val result = decide(text, prefix, hadApproval = turn.approval != null, working = working)
                 ensureActive()
                 if (!StableClausePolicy.stillPresent(turn.latest, prefix) || turn.number < accepted || turn.takenOver ||
                     !state.value.sharing || state.value.paused || turn.number < sequence

@@ -114,7 +114,8 @@ internal class GoalStack {
 
     fun choices() = history.mapNotNull { goal ->
         val at = goal.observed ?: return@mapNotNull null
-        goal.id to listOf(goal.instruction, goal.correction, at.title.take(120), at.selection?.name.orEmpty())
+        goal.id to listOf(at.title.take(120), at.selection?.name.orEmpty().take(100),
+            goal.instruction.take(140), goal.correction.take(100))
             .filter { it.isNotBlank() }.joinToString(" | ").take(480)
     }
 }
@@ -144,6 +145,18 @@ internal fun LiveConversation.reportReturn(anchor: GoalAnchor, result: ReturnRes
 internal suspend fun LiveHelper.restoreGoal(
     anchor: GoalAnchor,
     focus: suspend (Long) -> HelperWindow,
+): ReturnResult = try {
+    restoreObservedWindow(anchor, focus)
+} catch (cancel: CancellationException) {
+    throw cancel
+} catch (_: Exception) {
+    currentCoroutineContext().ensureActive()
+    ReturnResult.Missing
+}
+
+private suspend fun LiveHelper.restoreObservedWindow(
+    anchor: GoalAnchor,
+    focus: suspend (Long) -> HelperWindow,
 ): ReturnResult {
     val context = currentCoroutineContext()
     fun checkCurrent() {
@@ -157,7 +170,7 @@ internal suspend fun LiveHelper.restoreGoal(
     val active = listWindows().singleOrNull { it.focused } ?: return ReturnResult.Missing
     if (!anchor.matches(active)) return ReturnResult.Missing
     val expected = anchor.selection ?: return ReturnResult.Restored
-    val actual = focusedUiElement(anchor.hwnd)
+    val actual = focusedUiElement(anchor.hwnd)?.takeIf { it.hwnd == 0L || it.hwnd == anchor.hwnd }
     checkCurrent()
     return if (GoalAnchor.selectionOf(actual) == expected) ReturnResult.Restored else ReturnResult.ChangedPlace
 }

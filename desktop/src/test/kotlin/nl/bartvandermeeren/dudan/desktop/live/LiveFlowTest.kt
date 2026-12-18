@@ -18,7 +18,8 @@ class LiveFlowTest {
         while (!condition()) delay(5)
     }
 
-    private fun journey(helper: LiveHelper, block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit) =
+    private fun journey(helper: LiveHelper, gate: DecisionBackend? = null,
+        block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit) =
         runBlocking {
             val scope = CoroutineScope(coroutineContext + SupervisorJob())
             val script = Script()
@@ -26,7 +27,7 @@ class LiveFlowTest {
             val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
             lateinit var speech: TranscriptReplay
             val live = LiveSessionController(
-                scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+                scope, helper, gate ?: DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
                 prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http),
                 speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
@@ -41,6 +42,74 @@ class LiveFlowTest {
                 scope.cancel()
             }
         }
+
+    @Test fun twoRefinementsThenReturnToTheObservedIssueWithoutReplayingTheTask() {
+        val issue = HelperWindow(17, "Issue 105", "reader.exe")
+        val canvas = HelperWindow(23, "Untitled drawing", "canvas.exe")
+        val row = HelperUiElement(1, "Build 21", "row", focused = true, hwnd = issue.hwnd)
+        val base = FakeLiveHelper(allWindows = listOf(issue, canvas), capabilities = setOf("uia", "uia_focus"))
+        var foreground = issue
+        var checks = 0
+        val helper = object : LiveHelper by base {
+            override suspend fun listWindows() = listOf(issue, canvas).map { it.copy(focused = it == foreground) }
+            override suspend fun focusedUiElement(hwnd: Long): HelperUiElement? {
+                if (hwnd != foreground.hwnd || foreground != issue) return null
+                checks++
+                return row
+            }
+            override suspend fun focusWindowByHwnd(hwnd: Long, gen: Long?): HelperWindow {
+                foreground = base.focusWindowByHwnd(hwnd, gen)
+                return foreground.copy(focused = true)
+            }
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ) = base.snapshot(maxWidth, quality, includeWindows, monitor).copy(
+                activeWindow = foreground.title, activeProcess = foreground.process,
+                foregroundHwnd = foreground.hwnd, windows = listWindows(),
+            )
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long) =
+                UiElementListResult(hwnd = foreground.hwnd, elements = if (foreground == issue) listOf(row) else emptyList())
+        }
+        val gate = object : DecisionBackend {
+            override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                val intent = when (input.utterance) {
+                    "Show me the outstanding issues." -> ConversationIntent.Start
+                    "Make that box smaller.", "Move it left." -> ConversationIntent.Correct
+                    else -> ConversationIntent.Replace
+                }
+                val back = if (input.utterance.startsWith("Go back")) {
+                    input.conversation!!.previousGoals.single { "Issue 105" in it.second && "Build 21" in it.second }.first
+                } else null
+                return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = intent, returnGoalId = back)
+            }
+        }
+        journey(helper, gate) { live, script, speech ->
+            val session = live.conversation
+            suspend fun step(text: String, prompt: String) {
+                script.responses.add("ask \"$prompt\"")
+                speech.finish(text)
+                until { session.state.value.pendingQuestion == prompt }
+            }
+            step("Show me the outstanding issues.", "Which owner?")
+            assertEquals("Build 21", session.goals.current!!.observed?.selection?.name)
+            foreground = canvas
+            step("Actually, draw the architecture.", "Which component?")
+            step("Make that box smaller.", "How small?")
+            step("Move it left.", "How far?")
+            assertEquals("Move it left.", session.goals.current!!.correction)
+            val before = checks
+            speech.finish("Go back to the issue we were looking at.")
+            until { session.goals.current?.confirmed?.lastOrNull() == issue.title }
+            assertEquals(issue, foreground)
+            assertTrue(checks > before)
+            assertEquals(listOf("focus_hwnd:17"), base.actions.filter { it.startsWith("focus") })
+            assertEquals(4, script.plans.size)
+            session.stopSharing()
+            assertTrue(session.goals.choices().isEmpty())
+            assertNull(session.goals.current)
+        }
+    }
 
     @Test fun directControlsAreSingleExplicitTargetsOnly() {
         assertEquals("Downloads", directControlName("Dudan, klik op de Downloads."))
