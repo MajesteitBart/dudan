@@ -288,6 +288,34 @@ class LiveClarkRoutingTest {
         }
     }
 
+    @Test fun streamingBoundsMustBelongToTheSameRecalledImage() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val frame = sharedWindow()
+        val helper = FakeLiveHelper(frame = frame).apply { start() }
+        val observer = LiveVisualObserver(helper, scope, VisualObserverConfig(captureInitialSnapshot = true))
+        try {
+            observer.start(consent = true)
+            val at = requireNotNull(observer.latestObservation()).observedAtMs
+            suspend fun referenceAfter(next: HelperFrame): ClarkScreen? {
+                delay(10)
+                helper._events.emit(HelperEvent.FrameChanged(next.copy(windows = null)))
+                withTimeout(3_000) { observer.state.first { it.latestObservation?.frameId == next.frameId } }
+                val reference = ClarkReference()
+                reference.mark("Clark, check this warning.", SpeechTiming(speechEndMs = at), observer, helper, scope)
+                return reference.evidence(observer)
+            }
+            assertNotNull(referenceAfter(frame.copy(frameId = 52)))
+            val other = BufferedImage(200, 80, BufferedImage.TYPE_INT_RGB)
+            val bytes = ByteArrayOutputStream().apply { ImageIO.write(other, "jpg", this) }.toByteArray()
+            assertNull(referenceAfter(frame.copy(
+                frameId = 53, jpegB64 = Base64.getEncoder().encodeToString(bytes), hash = "different",
+            )))
+        } finally {
+            observer.stop()
+            scope.cancel()
+        }
+    }
+
     @Test fun revokedUploadsAreDiscardedButUncertainAdmissionKeepsTheOriginalFile() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val helper = FakeLiveHelper(frame = sharedWindow()).apply { start() }

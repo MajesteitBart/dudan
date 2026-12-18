@@ -27,7 +27,7 @@ internal class ClarkReference {
     private var foreground = 0L
     private var crossedWindow = false
     private var bounds: HelperWindow? = null
-    private var observationId = -1L
+    private var measured: VisualObservation? = null
     private var lookup: Job? = null
 
     fun mark(
@@ -48,11 +48,11 @@ internal class ClarkReference {
         at = timing.speechEndMs.takeIf { it > 0 } ?: timing.emittedMs.takeIf { it > 0 } ?: System.nanoTime() / 1_000_000L
         session = obs?.sessionGen ?: -1L
         foreground = obs?.foregroundHwnd ?: 0L
-        if (obs?.observationId == observationId) return
-        observationId = obs?.observationId ?: -1L
+        if (obs?.observationId == measured?.observationId) return
+        measured = obs
         lookup?.cancel()
-        bounds = null
-        if (obs == null || obs.windows != null || obs.observedAtMs > at) return
+        bounds = obs?.windows?.singleOrNull { it.focused }
+        if (obs == null || obs.windows != null) return
 
         // Streaming frames omit window geometry. Accept an enumeration only while
         // the same foreground frame is still current, never after switching apps.
@@ -64,7 +64,7 @@ internal class ClarkReference {
             } catch (_: Exception) {
                 return@launch
             }
-            if (visuals.latestObservation()?.observationId == obs.observationId && observationId == obs.observationId) {
+            if (visuals.latestObservation()?.observationId == obs.observationId && measured?.observationId == obs.observationId) {
                 bounds = windows.singleOrNull { it.focused }
             }
         }
@@ -75,8 +75,19 @@ internal class ClarkReference {
         val moment = visuals.recallAt(at) as? VisualRecallResult.Found ?: return null
         val obs = moment.observation ?: return null
         if (obs.sessionGen != session || obs.foregroundHwnd == 0L || obs.foregroundHwnd != foreground) return null
-        val window = if (obs.windows != null) obs.windows.singleOrNull { it.focused }
-            else bounds?.takeIf { observationId == obs.observationId }
+        val window = if (obs.windows != null) obs.windows.singleOrNull { it.focused } else {
+            val geometry = measured ?: return null
+            if (geometry.observationId != obs.observationId) {
+                // Recall coalesces identical frames. Reuse bounds only if both timestamps
+                // resolve to the very same stored image and the monitor layout still fits.
+                val sample = visuals.recallAt(geometry.observedAtMs) as? VisualRecallResult.Found ?: return null
+                if (sample.observation?.observationId != obs.observationId ||
+                    geometry.originX != obs.originX || geometry.originY != obs.originY ||
+                    geometry.screenWidth != obs.screenWidth || geometry.screenHeight != obs.screenHeight
+                ) return null
+            }
+            bounds
+        }
         if (window == null || window.minimized || window.hwnd != obs.foregroundHwnd ||
             window.title != obs.activeWindow || window.process != obs.activeProcess || window.monitorIndex != obs.monitorIndex ||
             window.width <= 0 || window.height <= 0 || obs.screenWidth <= 0 || obs.screenHeight <= 0
