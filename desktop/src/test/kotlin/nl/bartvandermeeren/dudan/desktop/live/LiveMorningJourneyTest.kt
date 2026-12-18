@@ -107,6 +107,43 @@ class LiveMorningJourneyTest {
         assertFalse("Clarify" in conversationChoices("The other one", ctx.copy(pendingQuestion = "Which?")))
     }
 
+    @Test fun dictatingASentenceAboutClarkTypesTheWholeSentenceWithoutHandingItOff() {
+        val mock = LiveHandoffTest.Booper()
+        LiveHandoffTest().exercise(mock) {
+            val helper = FakeLiveHelper()
+            val script = Script()
+            val http = OkHttpClient.Builder().addInterceptor(script).build()
+            val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+            lateinit var speech: TranscriptReplay
+            val live = LiveSessionController(
+                scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+                prefsProvider = { prefs }, handoff = binding,
+                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+            )
+            try {
+                live.applyPrefs(prefs)
+                while (!live.state.value.helperRunning) delay(5)
+                live.startConversation(allowApiPlanning = true)
+                while (!live.conversation.state.value.sharing) delay(5)
+                val sentence = "Clark will review the draft tomorrow"
+                val instruction = "Type this sentence here: $sentence"
+                script.responses.add("type \"$sentence\"")
+                script.responses.add("done \"Draft ready\"")
+                speech.partial("Type this sentence here:")
+                speech.finish(instruction)
+                while (live.conversation.state.value.reply != "Draft ready") delay(5)
+                assertTrue(script.plans.first().startsWith("Goal: $instruction"))
+                assertEquals(listOf("type:$sentence"), helper.actions.filter { it.startsWith("type:") })
+                assertTrue(LocalCommandGrammar.isDirectDictation("Type 10:30"))
+                assertFalse(LocalCommandGrammar.isDirectDictation("Type this sentence here:"))
+                assertTrue(mock.created.isEmpty())
+                assertTrue(mock.runs.isEmpty())
+            } finally {
+                live.stopService()
+            }
+        }
+    }
+
     @Test fun oneMorningAcrossDesktopAndTwoClarkThreads() {
         val mock = LiveHandoffTest.Booper().apply { firstRunDrops = true }
         LiveHandoffTest().exercise(mock) {

@@ -337,8 +337,11 @@ class LocalCommandGrammar {
                 """(?:press|hit|click|open|go to|switch|send|save|druk|klik|ga naar|verstuur|stuur|sla)\b""",
         )
 
+        // A colon may separate spoken instructions from the text to enter. Let the
+        // planner see the whole request instead of typing the introduction literally.
         internal fun isDirectDictation(text: String): Boolean =
-            !TYPE_DESTINATION.containsMatchIn(text) && !TYPE_CONTINUATION.containsMatchIn(text)
+            !text.endsWith(':') && ": " !in text &&
+                !TYPE_DESTINATION.containsMatchIn(text) && !TYPE_CONTINUATION.containsMatchIn(text)
 
         private val PRESS_PREFIX = Regex("""(?i)^(press|hit|druk op)\s+([a-z0-9_+ -]{1,32})$""")
         private val KEY_NAME = Regex(
