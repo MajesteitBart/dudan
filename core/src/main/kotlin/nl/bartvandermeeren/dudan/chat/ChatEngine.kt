@@ -494,8 +494,8 @@ class ChatEngine(
         val alreadyRequested = turn.stopRequested
         turn.stopRequested = true
         conversations[sessionId]?.let { flow ->
-            // Clear pending local queue items and mark stopped so pausing never launches a follow-up turn.
-            save(flow, FollowUpQueue(stopped = true))
+            // Drop waiting items, but keep the keyed batch whose POST may already be on the server.
+            save(flow, FollowUpQueue(stopped = true, admitting = flow.value.followUps.admitting))
         }
         updateMessage(sessionId, turn.messageId) { it.copy(stopping = true) }
         val runId = turn.runId
@@ -505,8 +505,9 @@ class ChatEngine(
                 if (!alreadyRequested) sendStop(turn)
                 turn.job?.cancel()
             }
-            turn.live?.posting != true -> turn.job?.cancel()
-            // Else admitRun POST is in flight; runTurn sends stopRun and exits once runId returns.
+            // Only Live admissions track whether the POST has started. Other turns
+            // must keep waiting for the run ID so runTurn can send the stop.
+            turn.live != null && !turn.live.posting -> turn.job?.cancel()
         }
         return true
     }
