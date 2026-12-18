@@ -252,16 +252,18 @@ internal object BilingualClauseAnalyzer {
     )
 
     private fun controlPhrase(text: String): String =
-        text.lowercase().trim().trimEnd('.', '!', ',').replace(spokenSeparators, " ").trim()
+        text.lowercase().replace('.', ' ').replace('!', ' ').replace(':', ' ').replace(spokenSeparators, " ").trim()
             .removePrefix("hey dudan ").removePrefix("dudan ")
 
     /** Only an entire, affirmative final can supersede an older committed turn. */
     fun isHardStop(text: String): Boolean = controlPhrase(text) in HARD_STOPS
 
+    fun isHold(text: String): Boolean = controlPhrase(text) in HOLD_CUES
+
     /** May temporarily hold work on a partial. A mention inside dictation is never a cue. */
     fun isInterruptionCue(text: String): Boolean {
         val phrase = controlPhrase(text)
-        return phrase in HARD_STOPS || phrase in HOLD_CUES || isConversationHold(text)
+        return phrase in HARD_STOPS || phrase in HOLD_CUES
     }
 
     // Abbreviations ending in '.' that do not end a sentence.
@@ -396,7 +398,7 @@ internal object BilingualClauseAnalyzer {
         if (words.size < 2) return false
         // A final Dutch separable particle or English adverb can complete a short predicate.
         return words.size == 2 && (words.last() in setOf("in", "uit", "aan", "door") ||
-            words.last() == "on" && isConversationHold(words.joinToString(" ")))
+            words.last() == "on" && isInterruptionCue(words.joinToString(" ")))
     }
 
     private fun extractStableClause(

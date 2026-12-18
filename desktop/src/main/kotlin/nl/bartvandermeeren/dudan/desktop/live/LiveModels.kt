@@ -24,7 +24,18 @@ enum class CursorSpeed(val id: String) {
     }
 }
 
-/** Fast decision model backend used for utterance routing, risk checks, and staleness. */
+/** Provider preference for the continuous conversation, independent of push-to-talk. */
+enum class ConversationProvider(val id: String) {
+    Automatic("automatic"),
+    OpenRouter("openrouter"),
+    OpenAi("openai");
+
+    companion object {
+        fun fromId(id: String): ConversationProvider = entries.firstOrNull { it.id == id } ?: Automatic
+    }
+}
+
+/** Fast decision model backend for standalone commands. */
 enum class DecisionProvider(val id: String) {
     OpenAiDecisions("openai_decisions"),
     JevClef("jev_clef"),
@@ -68,7 +79,7 @@ data class UiElementSummary(
  * Default live screen planner: Terra (`gpt-6.1-terra`) with Fast (`service_tier: "priority"`)
  * over a persistent WebSocket (`wss://api.openai.com/v1/responses`), while Astra 6.3
  * (`gpt-6.3-astra`) remains supported when selected. Decisions API and voice transcription use
- * the OpenAI API key.
+ * the OpenAI API key unless separate keys are set for conversation decisions.
  */
 data class LivePrefs(
     val enabled: Boolean = false,
@@ -98,6 +109,9 @@ data class LivePrefs(
     val shareScreenOnStart: Boolean = true,
     val fastFirst: Boolean = true,
     val localSpeechCues: Boolean = true,
+    val typeSafeApiKey: String = "",
+    val openRouterApiKey: String = "",
+    val conversationProvider: ConversationProvider = ConversationProvider.Automatic,
 ) {
     /** Preserve the chosen exception model. Never opt a Terra user into Astra charges. */
     internal fun forLiveStep(stalled: Boolean): LivePrefs =

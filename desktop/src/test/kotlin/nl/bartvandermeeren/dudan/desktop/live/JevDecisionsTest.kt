@@ -1,0 +1,334 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.*
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+internal fun JsonObject.jevReply(
+    intent: String = "refinement", addressed: Double = 0.99, authorized: Double = 0.0,
+    assignment: String = "none", place: String = "none", probability: Double = 0.97,
+    assignmentProbability: Double = 0.96,
+): String {
+    val questions = getValue("questions").jsonObject
+    fun choice(key: String, value: String, top: Double) = buildJsonObject {
+        val options = questions.getValue(key).jsonObject.getValue("criteria").jsonObject.keys
+        put("type", "choice")
+        put("choice", value)
+        put("confidence", 0.91)
+        putJsonObject("probabilities") {
+            options.forEach { put(it, if (it == value) top else (1.0 - top) / (options.size - 1)) }
+        }
+    }
+    fun noul(p: Double) = buildJsonObject { put("type", "noul"); put("noul", p) }
+    return buildJsonObject {
+        putJsonObject("answers") {
+            put("intent", choice("intent", intent, probability))
+            put("addressed", noul(addressed))
+            put("authorize", noul(authorized))
+            if ("assignment" in questions) put("assignment", choice("assignment", assignment, assignmentProbability))
+            if ("place" in questions) put("place", choice("place", place, 0.99))
+        }
+    }.toString()
+}
+
+class JevDecisionsTest {
+    @get:Rule val folder = TemporaryFolder()
+    private val direct = "https://api.typesafe.ai/v1/systemone"
+    private val router = "https://openrouter.ai/api/v1/decisions"
+    private val openAi = "https://planner.invalid/v1/decisions"
+    private val prefs = LivePrefs(typeSafeApiKey = "fixture-direct", openRouterApiKey = "fixture-proxy",
+        openAiApiKey = "fixture-openai", plannerBaseUrl = "https://planner.invalid/v1")
+    private val input = DecisionInput("Nee, het andere venster.", acting = true, activeWindow = "Archive",
+        conversation = ConversationContext("Compare drafts", partial = false, pending = false,
+            previousGoals = listOf(18L to "Original draft")))
+    private val sent = mutableListOf<String>()
+    private val payloads = mutableListOf<JsonObject>()
+    private val luna = """{"answers":[{"name":"route","type":"choice","choice":"Correct"}]}"""
+
+    private fun jev(
+        intent: String = "refinement", addressed: Double = 0.99, authorized: Double = 0.0,
+        assignment: String = "none", place: String = "none", probability: Double = 0.97,
+        assignmentProbability: Double = 0.96,
+    ) = payloads.last().jevReply(intent, addressed, authorized, assignment, place, probability, assignmentProbability)
+
+    private fun gate(reply: (String) -> Pair<Int, String>) = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
+        val request = chain.request()
+        val url = request.url.toString()
+        sent += url
+        val expected = when (url) {
+            direct -> prefs.typeSafeApiKey
+            router -> prefs.openRouterApiKey
+            openAi -> prefs.openAiApiKey
+            else -> error("Unexpected destination")
+        }
+        assertEquals("Bearer $expected", request.header("Authorization"))
+        assertEquals("POST", request.method)
+        val raw = Buffer().apply { request.body!!.writeTo(this) }.readUtf8()
+        assertFalse("fixture-" in raw)
+        val body = Json.parseToJsonElement(raw).jsonObject
+        payloads += body
+        if (url == openAi) {
+            assertTrue(body["questions"] is JsonArray)
+        } else {
+            assertEquals(if (url == direct) "jev-1.16.0" else "typesafe/jev-1.16", body.requiredText("model"))
+            assertEquals(setOf("model", "state", "questions"), body.keys)
+            val state = body.getValue("state").jsonObject
+            assertEquals("Archive", state.requiredText("window"))
+            assertEquals("Compare drafts", state.requiredText("conversation"))
+            assertTrue(state.keys.none { it in setOf("expected", "route", "intent", "answer", "authorize", "addressed") })
+            val questions = body.getValue("questions").jsonObject
+            assertFalse(questions.toString().contains(state.requiredText("utterance")))
+            assertFalse(questions.toString().contains("Original draft"))
+            assertFalse(questions.toString().contains("Archive"))
+            assertEquals("noul", questions.getValue("addressed").jsonObject.requiredText("type"))
+            assertEquals("noul", questions.getValue("authorize").jsonObject.requiredText("type"))
+            assertTrue(questions.values.all { it.jsonObject.requiredText("instructions").isNotBlank() })
+            val intent = questions.getValue("intent").jsonObject
+            assertEquals("choice", intent.requiredText("type"))
+            val options = intent.getValue("criteria").jsonObject
+            assertTrue(options.keys.containsAll(listOf("instruction", "refinement", "redirection", "aside",
+                "other_person", "clark", "dictation", "rule", "no_match")))
+            assertFalse("ApprovalAllow" in options)
+        }
+        val (status, data) = reply(url)
+        Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(status).message("Fixture")
+            .body(data.toResponseBody()).build()
+    }.build())
+
+    @Test fun directAsksParallelQuestionsOverOneStateAndUsesTheSelectedProbability() = runBlocking {
+        val result = gate { 200 to jev() }.evaluate(input, prefs)
+        assertEquals(listOf(direct), sent)
+        assertEquals("typesafe", result.provider)
+        assertEquals(ConversationIntent.Correct, result.intent)
+        assertEquals(0.97, result.confidence!!, 0.0001)
+        val body = payloads.single()
+        assertEquals(input.utterance, body.getValue("state").jsonObject.requiredText("utterance"))
+        assertEquals(setOf("intent", "addressed", "authorize", "place"), body.getValue("questions").jsonObject.keys)
+    }
+
+    @Test fun routerWorksAloneAndAfterRateLimiting() = runBlocking {
+        val backend = gate { if (it == direct) 429 to "{}" else 200 to jev() }
+        assertEquals("openrouter", backend.evaluate(input, prefs.copy(typeSafeApiKey = "")).provider)
+        assertEquals("openrouter", backend.evaluate(input, prefs).provider)
+        assertEquals(listOf(router, direct, router), sent)
+        assertEquals(payloads[1]["questions"], payloads[2]["questions"])
+        assertEquals(payloads[1]["state"], payloads[2]["state"])
+    }
+
+    @Test fun explicitProviderPreferencesSkipUnselectedServices() = runBlocking {
+        val backend = gate { if (it == openAi) 200 to luna else 200 to jev() }
+        backend.evaluate(input, prefs.copy(conversationProvider = ConversationProvider.OpenRouter))
+        backend.evaluate(input, prefs.copy(conversationProvider = ConversationProvider.OpenAi))
+        val local = prefs.copy(decisionProvider = DecisionProvider.LocalOnly)
+        assertEquals(ConversationIntent.Ignore, backend.evaluate(input, local).intent)
+        assertEquals(ConversationIntent.Cancel, backend.evaluate(input.copy(utterance = "Wacht"), local).intent)
+        assertEquals(listOf(router, openAi), sent)
+    }
+
+    @Test fun everyAttemptIncludingFallbacksIsTimedInTheSameTurnWithoutKeys() = runBlocking {
+        val backend = gate { url ->
+            when (url) {
+                direct -> 429 to "{}"
+                router -> 503 to "{}"
+                else -> 200 to luna
+            }
+        }
+        val trace = LiveTrace(this, folder.root)
+        trace.start(prefs)
+        try {
+            withContext(trace.span(42)!!.context()) {
+                assertEquals("openai-decisions", backend.evaluate(input, prefs).provider)
+            }
+        } finally {
+            trace.stop("test")?.join()
+        }
+        val log = folder.root.walkTopDown().single { it.name == "events.jsonl" }.readText()
+        assertFalse("fixture-" in log)
+        val attempts = log.lineSequence().filter { it.isNotBlank() }.map { Json.parseToJsonElement(it).jsonObject }
+            .filter { it.requiredText("event") == "decision.attempt" }.toList()
+        assertEquals(listOf("typesafe", "openrouter", "openai-decisions"), attempts.map { it.requiredText("provider") })
+        assertEquals(3, attempts.map { it["callId"] }.distinct().size)
+        assertTrue(attempts.all { it.getValue("latencyMs").jsonPrimitive.long >= 0 && it.getValue("turn").jsonPrimitive.int == 42 })
+        assertEquals(listOf(direct, router, openAi), sent)
+        val result = backend.evaluate(input, prefs.copy(openAiApiKey = ""))
+        assertEquals("unavailable", result.provider)
+        assertFalse(result.forMe)
+        assertNull(result.intent)
+        assertEquals(listOf(direct, router, openAi, direct, router), sent)
+    }
+
+    @Test fun missingKeysAndInventedChoicesNeverDispatchAnything() = runBlocking {
+        val backend = gate { 200 to jev("Return92") }
+        assertNull(backend.evaluate(input, LivePrefs()).intent)
+        assertTrue(sent.isEmpty())
+        assertNull(backend.evaluate(input, LivePrefs(typeSafeApiKey = "fixture-direct")).intent)
+        assertEquals(listOf(direct), sent)
+    }
+
+    @Test fun malformedQuestionsAndProbabilitiesFailClosed() = runBlocking {
+        val mutations = listOf<(String) -> String>(
+            { it.replace("\"intent\"", "\"invented\"") },
+            { it.replace("\"refinement\"", "\"ApprovalAllow\"") },
+            { it.replace("\"type\":\"noul\"", "\"type\":\"choice\"") },
+            { it.replace("\"noul\":0.99", "\"noul\":\"0.99\"") },
+            { it.replace("\"noul\":0.0", "\"noul\":1.01") },
+            { it.replace("\"confidence\":0.91", "\"confidence\":null") },
+            { it.replace("\"probabilities\"", "\"missing\"") },
+            { it.replace("\"refinement\":0.97", "\"refinement\":-1") },
+            { it.replace("\"authorize\"", "\"missing\"") },
+        )
+        for (mutate in mutations) {
+            val result = gate { 200 to mutate(jev()) }.evaluate(input, prefs)
+            assertNull(result.intent)
+            assertFalse(result.forMe)
+        }
+        assertEquals(List(mutations.size) { direct }, sent)
+    }
+
+    @Test fun sendNeedsBothPredicatesAndACompleteTurnWithoutPendingApproval() = runBlocking {
+        val ctx = input.conversation!!.copy(extendedIntents = true)
+        val complete = input.copy(utterance = "Bezorg mijn bericht nu bij Mira.", conversation = ctx)
+        val partial = complete.copy(conversation = ctx.copy(partial = true, stableClause = "Bezorg mijn bericht"))
+        val approve = gate { 200 to jev("send", authorized = 0.99) }
+        assertEquals(ConversationIntent.Ignore, approve.evaluate(partial, prefs).intent)
+        assertEquals("Bezorg mijn bericht", payloads.single().getValue("state").jsonObject.requiredText("stableClause"))
+        assertEquals(ConversationIntent.Cancel, approve.evaluate(complete.copy(conversation = ctx.copy(pending = true)), prefs).intent)
+        assertEquals(ConversationIntent.SendMessage, approve.evaluate(complete, prefs).intent)
+        assertEquals(ConversationIntent.Ignore, gate { 200 to jev("send", authorized = 0.94) }.evaluate(complete, prefs).intent)
+        assertFalse(gate { 200 to jev("send", addressed = 0.4, authorized = 1.0) }.evaluate(complete, prefs).forMe)
+        assertEquals(ConversationIntent.Ignore, gate { 200 to jev("instruction", probability = 0.55) }.evaluate(complete, prefs).intent)
+        assertEquals(ConversationIntent.Replace, gate { 200 to jev("instruction", authorized = 0.9) }.evaluate(complete, prefs).intent)
+        assertEquals(List(7) { direct }, sent)
+    }
+
+    @Test fun weakRefinementsLeaveWorkAndPendingQuestionsAloneAndOnlyClarifyWhenIdle() = runBlocking {
+        val weak = gate { 200 to jev("refinement", probability = 0.6) }
+        val ctx = input.conversation!!
+        val clause = input.copy(conversation = ctx.copy(partial = true, stableClause = input.utterance))
+        for (turn in listOf(input, clause, clause.copy(acting = false),
+            input.copy(acting = false, conversation = ctx.copy(pendingQuestion = "Which row?")))) {
+            val decision = weak.evaluate(turn, prefs)
+            assertEquals(ConversationIntent.Ignore, decision.intent)
+            assertEquals(StableClausePolicy.Effect.Wait, StableClausePolicy.effect(decision, turn.acting))
+        }
+        assertEquals(ConversationIntent.Clarify, weak.evaluate(input.copy(acting = false), prefs).intent)
+        for (pending in listOf(ctx.copy(pending = true), ctx.copy(pendingSendQuestion = true), ctx.copy(pendingAuthority = true))) {
+            assertEquals(ConversationIntent.Cancel, weak.evaluate(input.copy(conversation = pending), prefs).intent)
+        }
+        for (p in listOf(0.31, 0.6, 0.94)) {
+            val routine = gate { 200 to jev("refinement", authorized = p) }.evaluate(input, prefs)
+            assertEquals(ConversationIntent.Correct, routine.intent)
+            assertEquals(ActionRisk.Safe, routine.risk)
+        }
+    }
+
+    @Test fun aWithdrawalCanRemoveAuthorityEvenWithAnUncertainIntentAndNegativeAddressee() = runBlocking {
+        for (partial in listOf(false, true)) {
+            val turn = input.copy(utterance = "Leave it there.", conversation = input.conversation!!.copy(partial = partial))
+            for (p in listOf(0.6, 0.97)) {
+                val result = gate { 200 to jev("withdraw", addressed = 0.05, probability = p) }.evaluate(turn, prefs)
+                assertEquals(ConversationIntent.Cancel, result.intent)
+                assertEquals(StableClausePolicy.Effect.Withdraw, StableClausePolicy.effect(result, true))
+            }
+        }
+    }
+
+    @Test fun anUncertainClarkAddressAsksOnceOnFinalAndCannotDelegateDictation() = runBlocking {
+        val ctx = input.conversation!!.copy(assignments = listOf("private-one" to "Reservoir"), extendedIntents = true)
+        for (choice in listOf("clark", "pause_assignment", "both")) {
+            val words = "Clark, check the levels." + if (choice == "both") " Meanwhile, zoom in." else ""
+            val named = input.copy(utterance = words, conversation = ctx)
+            val weak = gate { 200 to jev(choice, addressed = 0.36, probability = 0.62, assignment = "a0") }
+            val result = weak.evaluate(named, prefs)
+            assertEquals(ConversationIntent.Clarify, result.intent)
+            assertTrue(result.clarifyClark)
+            assertNull(result.assignmentId)
+            assertNull(result.clarkPart)
+            assertNull(result.desktopPart)
+            assertEquals(ConversationIntent.Ignore, weak.evaluate(named.copy(conversation = ctx.copy(partial = true)), prefs).intent)
+        }
+        val words = input.copy(utterance = "Write the words Clark came early.")
+        assertEquals(ConversationIntent.Dictate, gate { 200 to jev("dictation") }.evaluate(words, prefs).intent)
+        val indirect = input.copy(utterance = "Could he also check the levels?")
+        assertTrue(gate { 200 to jev("clark", probability = 0.62) }.evaluate(indirect, prefs).clarifyClark)
+    }
+
+    @Test fun anUnclearRecipientCorrectionWithdrawsAuthorityEvenDuringPartialSpeech() = runBlocking {
+        val ctx = input.conversation!!.copy(pending = true, partial = true, stableClause = "To somebody else")
+        val turn = input.copy(utterance = "To somebody else please", conversation = ctx)
+        for ((p, addressed) in listOf(0.55 to 0.9, 0.99 to 0.5, 0.99 to 0.95)) {
+            val decision = gate { 200 to jev("retarget", addressed, authorized = 0.99, probability = p) }.evaluate(turn, prefs)
+            assertEquals(StableClausePolicy.Effect.Withdraw, StableClausePolicy.effect(decision, acting = true))
+        }
+        val aside = gate { 200 to jev("aside", addressed = 0.5) }.evaluate(turn, prefs)
+        assertEquals(StableClausePolicy.Effect.Wait, StableClausePolicy.effect(aside, acting = true))
+    }
+
+    @Test fun choicesResolveOnlyUniqueOfferedPlacesAndAssignments() = runBlocking {
+        val back = gate { 200 to jev("return", place = "p0") }.evaluate(input, prefs)
+        assertEquals(18L, back.returnGoalId)
+        val named = input.copy(utterance = "Clark, neem het meetrapport ook mee.", conversation = input.conversation!!.copy(
+            assignments = listOf("private-one" to "Reservoir", "private-two" to "Meetrapport"), extendedIntents = true))
+        val follow = gate { 200 to jev("clark", addressed = 0.0, assignment = "a1") }.evaluate(named, prefs)
+        assertEquals(ConversationIntent.FollowUp, follow.intent)
+        assertEquals("private-two", follow.assignmentId)
+        assertFalse("private-two" in payloads.last().toString())
+        assertFalse("Meetrapport" in payloads.last().getValue("questions").toString())
+        assertTrue("Meetrapport" in payloads.last().getValue("state").toString())
+        val pause = gate { 200 to jev("pause_assignment", addressed = 0.0, assignment = "a0") }.evaluate(named, prefs)
+        assertEquals("private-one", pause.assignmentId)
+        assertTrue(pause.pauseAssignment)
+        assertFalse(gate { 200 to jev("clark", assignment = "a1", assignmentProbability = 0.6) }.evaluate(named, prefs).forMe)
+        assertFalse(gate { 200 to jev("clark", assignment = "none") }.evaluate(named, prefs).forMe)
+        assertFalse(gate { 200 to jev("clark") }.evaluate(input, prefs).forMe)
+    }
+
+    @Test fun aSeparateDesktopClauseNeedsItsOwnAddresseeAndKeepsTheOriginalSpans() = runBlocking {
+        val ctx = input.conversation!!.copy(assignments = listOf("private-one" to "Reservoir"), extendedIntents = true)
+        val named = input.copy(utterance = "Clark, compare the readings.", conversation = ctx)
+        val job = gate { 200 to jev("clark", addressed = 0.02, assignment = "new") }.evaluate(named, prefs)
+        assertEquals(ConversationIntent.Assign, job.intent)
+        assertNull(job.assignmentId)
+        val split = named.copy(utterance = "Clark, compare the readings. Meanwhile, zoom in on the scale.")
+        val rejected = gate { 200 to jev("both", addressed = 0.12, assignment = "a0") }.evaluate(split, prefs)
+        assertFalse(rejected.forMe)
+        val result = gate { 200 to jev("both", assignment = "a0") }.evaluate(split, prefs)
+        assertEquals(ConversationIntent.Both, result.intent)
+        assertEquals("private-one", result.assignmentId)
+        assertEquals("Clark, compare the readings", result.clarkPart)
+        assertEquals("zoom in on the scale.", result.desktopPart)
+    }
+
+    @Test fun differentLanguagesAndStableClausesUseTheSameUnlabelledQuestions() = runBlocking {
+        val cases = listOf(
+            Triple("Keep the thin border but round off its corners.", "refinement", ConversationIntent.Correct),
+            Triple("Die kaart kan weg, laat het getijdenboek zien.", "redirection", ConversationIntent.Replace),
+            Triple("Ja hoor, looks good zo.", "aside", ConversationIntent.Ignore),
+            Triple("Ada, pak jij even de fietssleutel?", "other_person", ConversationIntent.SideTalk),
+            Triple("Schrijf letterlijk Clark will join later.", "dictation", ConversationIntent.Dictate),
+            Triple("Voor deze sessie mag iedere ster de kantlijn zwart maken.", "rule", ConversationIntent.Rule),
+            Triple("Toch voor Nuri, keep the wording.", "retarget", ConversationIntent.Retarget),
+            Triple("Uhm, misschien iets met dat...", "no_match", ConversationIntent.Ignore),
+        )
+        val ctx = input.conversation!!.copy(extendedIntents = true, previousGoals = emptyList())
+        for ((words, choice, expected) in cases) {
+            val turn = input.copy(utterance = words, conversation = ctx)
+            val backend = gate { 200 to jev(choice) }
+            assertEquals(expected, backend.evaluate(turn, prefs).intent)
+            val clause = turn.copy(conversation = ctx.copy(partial = true, stableClause = words))
+            val provisional = backend.evaluate(clause, prefs)
+            assertEquals(if (choice in setOf("dictation", "rule")) ConversationIntent.Ignore else expected, provisional.intent)
+        }
+        assertEquals(1, payloads.map { it["questions"] }.distinct().size)
+        assertEquals(cases.size * 2, sent.size)
+    }
+}

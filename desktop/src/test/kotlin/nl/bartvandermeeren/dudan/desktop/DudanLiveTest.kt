@@ -1,9 +1,11 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import java.io.File
 import java.net.InetAddress
@@ -473,6 +475,9 @@ class DudanLiveTest {
                         scopes = listOf("openid", ChatGptOAuth.SHARING_SCOPE),
                     ),
                     openAiApiKey = "sk-live-secret-openai-999",
+                    typeSafeApiKey = "  fixture-typesafe-46 ",
+                    openRouterApiKey = " fixture-router-47 ",
+                    conversationProvider = ConversationProvider.OpenRouter,
                     geminiApiKey = "test-stored-key",
                     rollingContextDir = "demo-folder",
                     decisionProvider = DecisionProvider.JevClef,
@@ -488,6 +493,7 @@ class DudanLiveTest {
             assertFalse("ChatGPT access token leaked", "oauth-access-secret-111" in raw)
             assertFalse("ChatGPT refresh token leaked", "oauth-refresh-secret-222" in raw)
             assertFalse("OpenAI key leaked in plaintext", "sk-live-secret-openai-999" in raw)
+            assertFalse("fixture-typesafe-46" in raw || "fixture-router-47" in raw)
             assertFalse("test-stored-key" in raw)
             assertFalse("Decision key leaked in plaintext", "clef-secret-444" in raw)
             assertFalse("Mistral key leaked in plaintext", "mistral-secret-333" in raw)
@@ -503,6 +509,9 @@ class DudanLiveTest {
             assertEquals("oauth-access-secret-111", reloaded.chatGpt.accessToken)
             assertEquals("oauth-refresh-secret-222", reloaded.chatGpt.refreshToken)
             assertEquals("sk-live-secret-openai-999", reloaded.openAiApiKey)
+            assertEquals("fixture-typesafe-46", reloaded.typeSafeApiKey)
+            assertEquals("fixture-router-47", reloaded.openRouterApiKey)
+            assertEquals(ConversationProvider.OpenRouter, reloaded.conversationProvider)
             assertEquals("test-stored-key", reloaded.geminiApiKey)
             assertEquals("demo-folder", reloaded.rollingContextDir)
             assertEquals(DecisionProvider.JevClef, reloaded.decisionProvider)
@@ -1025,6 +1034,17 @@ class DudanLiveTest {
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
                 waitForText("Sign in with ChatGPT")
+                onNodeWithContentDescription("TypeSafe API key").performScrollTo().performTextInput("fixture-direct")
+                onNodeWithContentDescription("OpenRouter API key").performScrollTo().performTextInput("fixture-proxy")
+                onNodeWithText("Jev via OpenRouter").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.conversationProvider == ConversationProvider.OpenRouter }
+                onNodeWithText("Save").performScrollTo().performClick()
+                waitUntil(5_000) {
+                    store.prefs.value.live.typeSafeApiKey == "fixture-direct" &&
+                        store.prefs.value.live.openRouterApiKey == "fixture-proxy"
+                }
+                onNodeWithText("Save").performScrollTo()
+                shot("dudan-live-routing-en")
                 onNodeWithText("OpenAI connection").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-en")
@@ -1039,11 +1059,17 @@ class DudanLiveTest {
                 shot("dudan-live-egress-en")
                 onNodeWithText("Reset context").performScrollTo().performClick()
                 waitForText("No outgoing data recorded.")
+                onNodeWithText("Local only").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.decisionProvider == DecisionProvider.LocalOnly }
+                onNodeWithText("OpenAI can still transcribe your speech.", substring = true).performScrollTo()
+                onNodeWithText("Jev via OpenRouter").assertDoesNotExist()
+                shot("dudan-live-local-routing-en")
             }
 
             runBlocking {
                 store.setLivePrefs {
                     it.copy(
+                        decisionProvider = DecisionProvider.OpenAiDecisions,
                         chatGpt = ChatGptAuth(
                             clientId = "app_demo",
                             subject = "sub-1",
@@ -1064,6 +1090,12 @@ class DudanLiveTest {
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
                 waitForText("Ingelogd als user@example.test")
+                onNodeWithContentDescription("TypeSafe API-sleutel").performScrollTo()
+                onNodeWithContentDescription("OpenRouter API-sleutel").performScrollTo()
+                onNodeWithText("Automatisch").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.conversationProvider == ConversationProvider.Automatic }
+                onNodeWithText("Opslaan").performScrollTo()
+                shot("dudan-live-routing-nl")
                 onNodeWithText("OpenAI-verbinding").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-nl")
@@ -1073,6 +1105,11 @@ class DudanLiveTest {
                 waitForText("Afbeeldingen (2)")
                 onNodeWithText("Ook herhaalde", substring = true).performScrollTo()
                 shot("dudan-live-egress-nl")
+                onNodeWithText("Alleen lokaal").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.decisionProvider == DecisionProvider.LocalOnly }
+                onNodeWithText("OpenAI kan je spraak nog steeds omzetten in tekst.", substring = true).performScrollTo()
+                onNodeWithText("Jev via OpenRouter").assertDoesNotExist()
+                shot("dudan-live-local-routing-nl")
             }
         } finally {
             scope.cancel()

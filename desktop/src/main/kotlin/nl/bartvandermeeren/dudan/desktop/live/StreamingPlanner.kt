@@ -12,7 +12,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -166,9 +165,12 @@ class StreamingPlanner(
     }
 
     fun streamPlan(request: PlannerRequest, prefs: LivePrefs): Flow<PlannerEvent> = flow {
+        val execution = currentCoroutineContext()[GoalExecution]
+        execution?.checkCurrent()
         var emitted = false
         try {
             streamOnce(request, prefs).collect {
+                execution?.checkCurrent()
                 if (it is PlannerEvent.Command) emitted = true
                 emit(it)
             }
@@ -180,7 +182,8 @@ class StreamingPlanner(
                 history = request.history.takeLast(2), windows = emptyList(), sessionSummary = "", stalled = true,
                 visualSummary = "", uiElements = request.uiElements.take(12), sourceJpeg = null,
             )
-            streamOnce(compact, prefs).collect { emit(it) }
+            execution?.checkCurrent()
+            streamOnce(compact, prefs).collect { execution?.checkCurrent(); emit(it) }
         }
     }.flowOn(Dispatchers.IO)
 
@@ -231,13 +234,8 @@ class StreamingPlanner(
         val key = wsUrl to bearer
         var sock = activeSocket
         if (sock != null && sock.isOpen && activeWsKey == key && sock.isAwaitingCancelDrain) {
-            val drainedCleanly = sock.awaitCancelDrain()
-            if (!drainedCleanly) {
-                sock.close()
-                activeSocket = null
-                activeWsKey = null
-                sock = null
-            }
+            // No request has been sent for this goal. Use SSE while the previous socket drains.
+            throw WebSocketFallbackException("draining", "A cancelled response is still draining")
         }
         if (sock == null || !sock.isOpen || activeWsKey != key) {
             sock?.close()
@@ -932,8 +930,6 @@ class StreamingPlanner(
             private set
         private var turnChannel: Channel<String>? = null
         private var awaitingCancelDrain: Boolean = false
-        private var cancelDrained: CompletableDeferred<Unit>? = null
-        private var lastDrainedFrameNanos: Long = 0L
         private val cancelledResponseIds = ArrayDeque<String>()
 
         val isAwaitingCancelDrain: Boolean get() = synchronized(stateLock) { awaitingCancelDrain }
@@ -955,7 +951,6 @@ class StreamingPlanner(
             val ch = Channel<String>(Channel.UNLIMITED)
             turnChannel = ch
             awaitingCancelDrain = false
-            cancelDrained = null
             ch
         }
 
@@ -980,38 +975,14 @@ class StreamingPlanner(
                     while (cancelledResponseIds.size > 16) cancelledResponseIds.removeFirst()
                 }
                 awaitingCancelDrain = true
-                lastDrainedFrameNanos = System.nanoTime()
-                cancelDrained = CompletableDeferred()
                 ws
             }
             runCatching { socket?.let(egress::cancelPlan) }
         }
 
-        suspend fun awaitCancelDrain(maxDrainMs: Long = 250L): Boolean {
-            val started = System.nanoTime()
-            while (true) {
-                val (waiting, deferred) = synchronized(stateLock) {
-                    awaitingCancelDrain to cancelDrained
-                }
-                if (!waiting) return true
-                if (!isOpen) return false
-                val remainingTotal = maxDrainMs - (System.nanoTime() - started) / 1_000_000L
-                if (remainingTotal <= 0L) {
-                    // Never reuse a socket whose cancelled response has not actually terminated.
-                    return false
-                }
-                if (deferred != null) {
-                    withTimeoutOrNull(remainingTotal) { deferred.await() }
-                } else {
-                    delay(minOf(remainingTotal, 25L))
-                }
-            }
-        }
-
         fun onMessage(text: String) {
             val ch = synchronized(stateLock) {
                 if (awaitingCancelDrain) {
-                    lastDrainedFrameNanos = System.nanoTime()
                     val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
                     val type = obj?.get("type")?.jsonPrimitive?.contentOrNull.orEmpty()
                     val respId = obj?.get("response_id")?.jsonPrimitive?.contentOrNull
@@ -1022,8 +993,6 @@ class StreamingPlanner(
                     }
                     if (type in TERMINAL_WS_EVENTS) {
                         awaitingCancelDrain = false
-                        cancelDrained?.complete(Unit)
-                        cancelDrained = null
                     }
                     return
                 }
@@ -1038,8 +1007,6 @@ class StreamingPlanner(
             synchronized(stateLock) {
                 isOpen = false
                 awaitingCancelDrain = false
-                cancelDrained?.complete(Unit)
-                cancelDrained = null
                 turnChannel?.close()
                 turnChannel = null
             }
@@ -1049,8 +1016,6 @@ class StreamingPlanner(
             val socket = synchronized(stateLock) {
                 isOpen = false
                 awaitingCancelDrain = false
-                cancelDrained?.complete(Unit)
-                cancelDrained = null
                 turnChannel?.close()
                 turnChannel = null
                 val old = ws

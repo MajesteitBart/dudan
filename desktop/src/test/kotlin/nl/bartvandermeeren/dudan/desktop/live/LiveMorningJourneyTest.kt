@@ -59,6 +59,8 @@ class LiveMorningJourneyTest {
                         text.startsWith("Clark, what did") -> "Result0"
                         text.startsWith("Clark, leave") -> "PauseAssignment1"
                         text == "Clark, which one failed?" -> "WhichAssignment"
+                        text == "Nee. Wacht." -> "Cancel"
+                        text in listOf("No.", "No. That's fine.", "Actually, switch to Not") -> "Ignore"
                         text.startsWith("No, that's") -> "Ignore"
                         text.startsWith("Nee, zoom") || text == "Nee, het andere scherm" -> "Correct"
                         text.startsWith("En stuur") -> "Correct"

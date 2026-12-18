@@ -74,14 +74,16 @@ class LiveClarkRoutingTest {
         }
     }
 
-    @Test fun readOnlyTopicsDoNotForceApprovalForTheWholeTask() {
+    @Test fun readOnlyTopicsDoNotForceApprovalForTheWholeTask() = runBlocking {
         for (text in listOf(
             "Open deploy logs", "Show me merge conflicts", "Zoek huizen te koop in Breda",
             "Could you please open the deploy logs?", "Toon de merge conflicten",
         )) {
             assertTrue(text, CommandDslParser.isRiskyLabel(text))
-            assertFalse(text, isConsequentialUtterance(text))
-            assertFalse(text, "Consequential" in conversationChoices(text, context))
+            decisions += "ReadOnly"
+            val decision = gate.evaluate(DecisionInput(text, conversation = context), prefs)
+            assertEquals(text, ConversationIntent.ReadOnly, decision.intent)
+            assertEquals(text, ActionRisk.Safe, decision.risk)
         }
         for (text in listOf(
             "Deploy logs", "Merge conflicts", "Koop een huis in Breda", "Open deploy logs and deploy the fix",

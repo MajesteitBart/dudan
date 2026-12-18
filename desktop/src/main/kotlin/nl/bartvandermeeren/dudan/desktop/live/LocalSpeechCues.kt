@@ -25,7 +25,7 @@ internal fun liveCountChange(text: String): Int? {
     val boundary = value.indexOfLast { it == '.' || it == ',' || it == '!' }
     if (boundary >= 0) {
         val preface = value.take(boundary).trim()
-        if (preface != "actually" && !isConversationHold(preface)) return null
+        if (preface != "actually" && !BilingualClauseAnalyzer.isHold(preface)) return null
     }
     val words = value.substring(boundary + 1).split(' ', '\t').filter(String::isNotEmpty)
     if (words.size !in 2..4) return null

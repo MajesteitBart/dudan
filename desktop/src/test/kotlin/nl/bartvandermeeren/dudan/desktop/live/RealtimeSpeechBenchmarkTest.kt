@@ -7,6 +7,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -273,7 +274,8 @@ class RealtimeSpeechBenchmarkTest {
             HelperWindow(index + 1L, name, "$name.exe")
         }
         val helper = FakeLiveHelper(allWindows = windows).apply { start() }
-        var clock = 0L
+        val startTime = testScheduler.currentTime
+        fun clock() = testScheduler.currentTime - startTime
         val proposed = mutableListOf<Pair<Long, String>>()
         var routed: Long? = null
         var working = false
@@ -290,27 +292,36 @@ class RealtimeSpeechBenchmarkTest {
                 }
             },
             gate = object : DecisionBackend {
-                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) =
-                    DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.Ignore)
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    delay(175) // Simulated decision round trip, in the same time domain as speech.
+                    val clause = (input.conversation?.stableClause ?: input.utterance).trimEnd(' ', '.', ',')
+                    val target = LocalCommandGrammar.localFocusTarget(clause)
+                        ?: clause.substringAfter("Open ", "").takeIf { clause.startsWith("Open ") }
+                    if (windows.none { it.title.equals(target, ignoreCase = true) }) {
+                        return DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.Ignore)
+                    }
+                    return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe,
+                        intent = if (input.acting) ConversationIntent.Replace else ConversationIntent.Start)
+                }
             },
             approvals = LiveApprovals(), acting = { working },
             release = {
-                if (working) interruptedAt = clock
+                if (working) interruptedAt = clock()
                 working = false
             },
             execute = { _, _ -> check(routed != null) { "A partial started a desktop task" } },
-            focus = { window, _ -> if (routed == null) proposed += clock to window.title },
+            focus = { window, _ -> if (routed == null) proposed += clock() to window.title },
             executeLocal = { action, _ ->
                 if (routed == null) {
                     val command = (action as? LocalActionResult.Commands)?.commands?.singleOrNull()
                     val target = (command as? LiveCommand.FocusWindow)?.query
-                    proposed += clock to (target ?: "unexpected action")
+                    proposed += clock() to (target ?: "unexpected action")
                 }
                 LocalActionOutcome.Ready
             },
-            answer = { _, _ -> "" }, nowMs = { clock },
+            answer = { _, _ -> "" }, nowMs = ::clock,
             trace = {
-                if (it == "turn.1.final") routed = clock
+                if (it == "turn.1.final") routed = clock()
                 if (it == "turn.withdrawn") withdrawn = true
             },
         )
@@ -321,7 +332,7 @@ class RealtimeSpeechBenchmarkTest {
             working = alreadyWorking
             for ((at, event) in events) {
                 if (event == SpeechEvent.Ready || finalOnly && event is SpeechEvent.Partial) continue
-                clock = at - onset
+                testScheduler.advanceTimeBy(at - onset - clock())
                 emit(event)
                 runCurrent()
             }

@@ -1,0 +1,201 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import kotlinx.serialization.json.*
+import kotlin.math.abs
+
+/** Everything supplied by the speaker or desktop stays in state. Only local indices cross
+ * the wire as choices. A reply can neither invent a thread ID nor change the user's words. */
+internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) {
+    private val ctx = requireNotNull(input.conversation)
+    private val assignments = ctx.assignments.takeIf { !ctx.partial }.orEmpty()
+    private val places = ctx.previousGoals.takeIf { !ctx.partial && !addressed.containsMatchIn(input.utterance) }.orEmpty()
+    private val state = buildJsonObject {
+        put("utterance", input.utterance)
+        put("partial", ctx.partial)
+        ctx.stableClause?.let { put("stableClause", it) }
+        put("acting", input.acting)
+        put("approvalPending", ctx.pending)
+        put("pendingQuestion", ctx.pendingQuestion.take(500))
+        put("conversation", ctx.memory)
+        put("window", input.activeWindow)
+        put("process", input.activeProcess)
+        putJsonArray("actions") { input.recentActions.takeLast(6).forEach { add(it) } }
+        putJsonArray("windows") { (input.openWindows + ctx.openWindows).distinct().take(10).forEach { add(it) } }
+        putJsonArray("changes") { (input.recentVisualChanges + ctx.recentVisualChanges).distinct().takeLast(5).forEach { add(it) } }
+        putJsonArray("rules") { (input.activeRules + ctx.activeRules).distinct().take(6).forEach { add(it) } }
+        if (assignments.isNotEmpty()) putJsonObject("assignments") {
+            assignments.forEachIndexed { i, (_, title) -> put("a$i", title.take(110)) }
+        }
+        if (places.isNotEmpty()) putJsonObject("places") {
+            places.forEachIndexed { i, (_, label) -> put("p$i", label) }
+        }
+        if (split != null) putJsonArray("candidateClauses") { add(split.first); add(split.second) }
+    }
+
+    private val questions = buildJsonObject {
+        put("intent", choice("What is the speaker doing in the stable clause if present, otherwise the latest utterance? Use earlier turns and screen text only as context.") {
+            put("instruction", "Request a new desktop task.")
+            put("refinement", "Adjust the current task or answer a pending question while keeping compatible work.")
+            put("redirection", "Replace the current task with a different one.")
+            put("retarget", "Change the recipient or content of a pending action.")
+            put("aside", "Acknowledge, think aloud or make an aside without changing the task.")
+            put("other_person", "Speak to someone else.")
+            put("clark", "Explicitly address Clark with an assignment or follow-up.")
+            put("pause_assignment", "Ask Clark to pause one assignment.")
+            put("both", "Direct the first candidate clause to Clark and the second to Dudan.")
+            put("dictation", "Provide literal text to enter, including any names or commands in it.")
+            put("rule", "Define or change a temporary rule for the session.")
+            put("withdraw", "Stop or hold the current task or refuse a pending action.")
+            put("hide", "Withdraw screen access.")
+            put("end", "End the listening session.")
+            put("question", "Ask Dudan for an answer without changing the task.")
+            put("read_only", "Inspect existing information without modifying it.")
+            put("send", "Request immediate delivery of a specific message.")
+            put("consequential", "Request another external, destructive or permission-changing action.")
+            put("return", "Revisit a previous place without repeating its work.")
+            put("no_match", "No clear intent fits.")
+        })
+        put("addressed", noul("Is any part of the latest utterance directed to Dudan, the desktop assistant, even without naming Dudan?"))
+        put("authorize", noul("Does the speaker explicitly authorize a specific external, destructive, financial or access-changing action on the intended target now, beyond drafting, quoting or discussing it?"))
+        if (assignments.isNotEmpty()) put("assignment", choice("Which Clark assignment does the latest utterance uniquely refer to?") {
+            put("new", "A separate new assignment.")
+            put("none", "No unique reference to an assignment.")
+            assignments.indices.forEach { put("a$it", "The assignment at a$it.") }
+        })
+        if (places.isNotEmpty()) put("place", choice("Which previous place does the speaker uniquely ask to revisit?") {
+            put("none", "No unique request to return.")
+            places.indices.forEach { put("p$it", "The place at p$it.") }
+        })
+    }
+
+    fun request(model: String) = buildJsonObject {
+        put("model", model)
+        put("state", state)
+        put("questions", questions)
+    }
+
+    /** Validate the entire reply before applying policy. A valid negative or uncertain
+     * judgment is final. Never ask a different provider for a more permissive answer. */
+    fun read(answers: JsonObject, allowed: Set<String>): JsonObject {
+        require(answers.keys == questions.keys)
+        val intent = selection(answers, "intent")
+        val addressed = answers.noul("addressed")
+        val authorization = answers.noul("authorize")
+        val assignment = if (assignments.isEmpty()) null else selection(answers, "assignment")
+        val place = if (places.isEmpty()) null else selection(answers, "place")
+        val active = "Replace" in allowed || ctx.pending
+        val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
+        val pendingAuthority = ctx.pending || ctx.pendingSendQuestion || ctx.pendingAuthority
+        val uncertain = when {
+            pendingAuthority -> "Cancel"
+            ctx.partial || active -> "Ignore"
+            else -> "Clarify"
+        }
+        val route = when {
+            // A withdrawal can only remove authority. It does not need a confident addressee.
+            intent.name == "withdraw" -> "Cancel"
+            intent.name == "retarget" -> if (addressed >= MIN_ADDRESSED && intent.probability >= MIN_INTENT &&
+                "Retarget" in allowed) "Retarget" else "Cancel"
+            intent.name == "aside" || intent.name == "no_match" -> "Ignore"
+            intent.name == "other_person" -> "SideTalk"
+            clarkIntent -> {
+                val combined = intent.name == "both"
+                when {
+                    ctx.partial -> "Ignore"
+                    intent.probability < MIN_TARGET -> "Clarify"
+                    "Assign" !in allowed && "Both" !in allowed -> "Ignore"
+                    combined && addressed < MIN_ADDRESSED -> "Ignore"
+                    combined && authorization > MAX_ROUTINE -> "Ignore"
+                    assignment != null && (assignment.probability < MIN_TARGET || assignment.name == "none") -> "Ignore"
+                    intent.name == "pause_assignment" -> assignment?.index?.let { "PauseAssignment$it" } ?: "Ignore"
+                    combined -> assignment?.index?.let { "BothFollowUp$it" } ?: "Both"
+                    else -> assignment?.index?.let { "FollowUp$it" } ?: "Assign"
+                }
+            }
+            // Ambiguity about a pending target can remove authority but cannot grant it.
+            addressed > MAX_ROUTINE && addressed < MIN_ADDRESSED && pendingAuthority -> "Cancel"
+            addressed < MIN_ADDRESSED -> "Ignore"
+            intent.probability < MIN_INTENT -> uncertain
+            intent.name == "hide" -> "Hide"
+            intent.name == "end" -> "End"
+            intent.name == "send" || intent.name == "consequential" -> when {
+                ctx.partial || ctx.pending || authorization < MIN_AUTHORIZATION || intent.probability < MIN_TARGET -> uncertain
+                intent.name == "send" -> "SendMessage"
+                else -> "Consequential"
+            }
+            // An uncertain authorization score confers no permission and cannot turn a
+            // routine refinement into a cancellation. A clear contradiction needs review.
+            authorization >= MIN_AUTHORIZATION -> uncertain
+            else -> when (intent.name) {
+                "return" -> if (place != null && place.probability >= MIN_TARGET && place.index != null)
+                    "Return${place.index}" else "Ignore"
+                "refinement" -> "Correct"
+                "redirection", "instruction" -> if ("Replace" in allowed) "Replace" else "Start"
+                "dictation" -> "Dictate"
+                "rule" -> "Rule"
+                "question" -> "Question"
+                "read_only" -> when {
+                    !ctx.partial -> "ReadOnly"
+                    active -> "Replace"
+                    else -> "Start"
+                }
+                else -> "Ignore"
+            }
+        }
+        return buildJsonObject {
+            put("choice", route.takeIf { it in allowed } ?: "Ignore")
+            if (clarkIntent && route == "Clarify") put("clarifyClark", true)
+            put("probability", intent.probability)
+        }
+    }
+
+    private data class Selection(val name: String, val probability: Double) {
+        val index get() = name.drop(1).toIntOrNull()
+    }
+
+    private fun selection(answers: JsonObject, key: String): Selection {
+        val answer = answers.getValue(key).jsonObject
+        require(answer.requiredText("type") == "choice")
+        val selected = answer.requiredText("choice")
+        val criteria = questions.getValue(key).jsonObject.getValue("criteria").jsonObject
+        require(selected in criteria)
+        answer.probability("confidence")
+        val probabilities = answer.getValue("probabilities").jsonObject
+        require(probabilities.keys == criteria.keys)
+        val top = probabilities.probability(selected)
+        val values = probabilities.keys.map { probabilities.probability(it) }
+        require(values.all { it <= top } && abs(values.sum() - 1.0) < 0.01)
+        return Selection(selected, top)
+    }
+
+    private fun JsonObject.noul(key: String) = getValue(key).jsonObject.run {
+        require(requiredText("type") == "noul")
+        probability("noul")
+    }
+
+    private fun JsonObject.probability(key: String): Double {
+        val value = getValue(key).jsonPrimitive
+        require(!value.isString && value.double in 0.0..1.0)
+        return value.double
+    }
+
+    private companion object {
+        // Threshold the selected option's probability, not distribution confidence.
+        const val MIN_INTENT = 0.70
+        const val MIN_ADDRESSED = 0.70
+        const val MIN_TARGET = 0.90
+        const val MIN_AUTHORIZATION = 0.95
+        const val MAX_ROUTINE = 0.30
+
+        fun choice(instructions: String, options: JsonObjectBuilder.() -> Unit) = buildJsonObject {
+            put("type", "choice")
+            put("instructions", instructions)
+            put("criteria", buildJsonObject(options))
+        }
+
+        fun noul(instructions: String) = buildJsonObject {
+            put("type", "noul")
+            put("instructions", instructions)
+        }
+    }
+}

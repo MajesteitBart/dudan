@@ -33,7 +33,8 @@ class LiveSpeechTraceTest {
             gate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
                     decisions += input.utterance
-                    return DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.Ignore)
+                    return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe,
+                        intent = if (input.conversation?.partial == true) ConversationIntent.Start else ConversationIntent.Replace)
                 }
             },
             approvals = LiveApprovals(), acting = { false }, release = {},

@@ -3,6 +3,8 @@ package nl.bartvandermeeren.dudan.desktop.live
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -48,29 +50,41 @@ internal fun Response.checkModelStatus(trace: TraceCall?) {
     check(isSuccessful) { "HTTP $code" }
 }
 
-internal inline fun <T> OkHttpClient.decisionResponse(
+internal suspend inline fun <T> OkHttpClient.decisionResponse(
     egress: EgressGate,
     kind: String,
     request: Request,
     payload: JsonObject,
+    provider: String? = null,
     parse: (String) -> T,
 ): T = tracedModelRequest(kind, payload) { trace ->
-    egress.modelCall(this, request, EgressPurpose.Decision, payload).execute().use { response ->
-        response.checkModelStatus(trace)
-        val raw = response.body?.string().orEmpty()
-        trace?.response(raw)
-        parse(raw).also { result ->
-            when (result) {
-                is DecisionOutput -> trace?.event(
-                    "decision.result", "route" to result.route.name, "intent" to result.intent?.name,
-                    "confidence" to result.confidence, "risk" to result.risk.name,
-                )
-                is TargetSelectionResult -> trace?.event(
-                    "target.result", "outcome" to result.outcome.name, "controlId" to result.controlId,
-                    "confidence" to result.confidence,
-                )
+    val started = System.nanoTime()
+    val call = egress.modelCall(this, request, EgressPurpose.Decision, payload)
+    val reader = Job(currentCoroutineContext()[Job])
+    reader.invokeOnCompletion { if (it != null) call.cancel() }
+    try {
+        call.execute().use { response ->
+            response.checkModelStatus(trace)
+            val raw = response.body?.string().orEmpty()
+            trace?.response(raw)
+            parse(raw).also { result ->
+                when (result) {
+                    is DecisionOutput -> trace?.event(
+                        "decision.result", "route" to result.route.name, "intent" to result.intent?.name,
+                        "confidence" to result.confidence, "risk" to result.risk.name,
+                    )
+                    is TargetSelectionResult -> trace?.event(
+                        "target.result", "outcome" to result.outcome.name, "controlId" to result.controlId,
+                        "confidence" to result.confidence,
+                    )
+                }
             }
         }
+    } finally {
+        reader.complete()
+        if (provider != null) trace?.event(
+            "decision.attempt", "provider" to provider, "latencyMs" to (System.nanoTime() - started) / 1_000_000L,
+        )
     }
 }
 
@@ -116,8 +130,12 @@ data class DecisionOutput(
     val confidence: Double? = null,
     // Set by the conversation after an early launch, never inferred by the classifier.
     val pendingLaunch: String? = null,
-    // Local preemption only. This never authorizes planning or input.
-    val provisionalRedirect: Boolean = false,
+    /** A local session reference selected from an offered list, never a model-supplied target. */
+    val returnGoalId: Long? = null,
+    /** Re-observe after a provisional interruption. Never repeat a local command on faith. */
+    val resumeFromObservation: Boolean = false,
+    /** A clarification about the addressee carries no assignment or desktop instruction. */
+    val clarifyClark: Boolean = false,
 )
 
 interface DecisionBackend {
@@ -125,7 +143,8 @@ interface DecisionBackend {
 }
 
 /**
- * Pluggable fast decision gate supporting:
+ * Conversation turns use Jev with OpenAI fallback and never fall through to local execution.
+ * Standalone commands use:
  * 1. OpenAI Decisions API (`POST /v1/decisions` with `gpt-6-luna`)
  * 2. Custom Jev / Clef-Omni HTTP endpoint
  * 3. Instant local heuristic fallback (used offline or if remote returns an error)
@@ -160,7 +179,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
         val started = System.nanoTime()
         val text = input.utterance.trim()
         val lower = text.lowercase()
-        if (text.isEmpty() || (input.alwaysOn && (lower in ALWAYS_ON_NOISE_WORDS || isLikelyAside(text)))) {
+        if (text.isEmpty() || (input.alwaysOn && isLikelyAside(text))) {
             return DecisionOutput(
                 forMe = false,
                 route = LiveRoute.Ignore,
@@ -206,6 +225,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
                 risk = ActionRisk.Safe,
                 latencyMs = elapsedMs(started),
                 provider = "local",
+                isAside = true,
             )
         }
 
@@ -215,6 +235,8 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             route = route,
             risk = if (risky) ActionRisk.Irreversible else ActionRisk.Safe,
             attachScreenForAgent = route == LiveRoute.ChatAgent && mentionsScreen,
+            intent = if (input.conversation != null && route == LiveRoute.ScreenAction && !input.acting)
+                ConversationIntent.Start else null,
             latencyMs = elapsedMs(started),
             provider = "local",
         )
@@ -278,8 +300,13 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             "yeah", "yep", "nope", "okay", "ok", "oké", "nou", "dus", "thanks", "bedankt",
             "thank you", "you", "bye",
         )
+
+        internal fun noise(text: String) = text.trim().trimEnd('.', ',', '!', '?').lowercase() in ALWAYS_ON_NOISE_WORDS
     }
 }
+
+/** Unaddressed noise in the offline shortcut path. Conversation steering always uses the decision. */
+internal fun isLikelyAside(text: String) = LocalHeuristicDecisionBackend.noise(text)
 
 /**
  * Calls OpenAI's Decisions API (`POST /v1/decisions` with `gpt-6-luna`) using the official

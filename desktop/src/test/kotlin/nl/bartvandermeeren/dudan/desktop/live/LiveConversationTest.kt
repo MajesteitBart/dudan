@@ -223,13 +223,14 @@ class LiveConversationTest {
             assertEquals(listOf(full), desktopGoals)
             assertTrue(working)
 
-            // 2. Casual aside while acting MUST NOT pause OR hit Decisions on partial!
+            // 2. A stable aside is classified while work continues. Raw speech alone does nothing.
             decisionCalls.clear()
             conversation.speech("No, that's fine", final = false, id = "t2", clause = "No, that's fine", revision = 1)
             yield()
             assertTrue("Aside must not stop work", working)
             assertTrue("Aside partial must not trigger release", releases.isEmpty())
-            assertTrue("Aside partial must skip Decisions completely", decisionCalls.isEmpty())
+            assertEquals(listOf("P:No, that's fine"), decisionCalls)
+            decisionCalls.clear()
 
             conversation.speech("Nee, het andere venster", final = false, id = "t3", revision = 1)
             yield()
@@ -711,6 +712,9 @@ class LiveConversationTest {
             gate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
                     if (input.utterance in ruleExamples) return fakeRuleDecision
+                    if (input.utterance == "Actually, switch to Notepad.") {
+                        return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Replace)
+                    }
                     check(input.conversation?.partial == false)
                     val intent = when (input.utterance) {
                         "You can leave it there" -> ConversationIntent.Cancel
@@ -746,8 +750,14 @@ class LiveConversationTest {
             val redirect = "Actually, switch to Notepad."
             assertTrue(conversation.ruleEngine.matchesStableTrigger("Dudan, next!"))
             assertFalse(conversation.ruleEngine.matchesStableTrigger(redirect))
+            conversation.speech("next", false, "reserved", stable = "next", clause = "next",
+                earlyActionableClause = "next")
+            yield()
+            assertTrue(desktopGoals.isEmpty())
+            assertTrue(releases.isEmpty())
             conversation.speech(redirect, false, "early", stable = redirect, clause = redirect,
                 earlyActionableClause = redirect)
+            yield()
             assertEquals("switch to Notepad.", desktopGoals.single())
             conversation.speech(redirect, true, "early")
             yield()
