@@ -497,7 +497,7 @@ unsafe extern "system" fn wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DirtyRect {
     x0: i32,
     y0: i32,
@@ -686,20 +686,28 @@ impl PointerPatch {
     }
 }
 
+impl DirtyRect {
+    fn union(self, b: Self) -> Self {
+        Self {
+            x0: self.x0.min(b.x0),
+            y0: self.y0.min(b.y0),
+            x1: self.x1.max(b.x1),
+            y1: self.y1.max(b.y1),
+        }
+    }
+
+    fn overlaps(self, b: Self) -> bool {
+        self.x0 <= b.x1 && self.x1 >= b.x0 && self.y0 <= b.y1 && self.y1 >= b.y0
+    }
+}
+
 fn damage(rects: impl Iterator<Item = DirtyRect>) -> Option<RECT> {
-    rects
-        .reduce(|a, b| DirtyRect {
-            x0: a.x0.min(b.x0),
-            y0: a.y0.min(b.y0),
-            x1: a.x1.max(b.x1),
-            y1: a.y1.max(b.y1),
-        })
-        .map(|r| RECT {
-            left: r.x0,
-            top: r.y0,
-            right: r.x1 + 1,
-            bottom: r.y1 + 1,
-        })
+    rects.reduce(DirtyRect::union).map(|r| RECT {
+        left: r.x0,
+        top: r.y0,
+        right: r.x1 + 1,
+        bottom: r.y1 + 1,
+    })
 }
 
 #[derive(PartialEq)]
@@ -710,8 +718,124 @@ struct Artwork {
     accent: u32,
 }
 
+// Only clear changed footprints. Preserve layer order by repainting any overlapping
+// neighbours too, including chains where a third mark touches the second.
+fn expand_damage(dirty: &mut Vec<DirtyRect>, regions: &[Option<DirtyRect>], redraw: &mut [bool]) {
+    let mut i = 0;
+    while i < dirty.len() {
+        for (area, paint) in regions.iter().zip(redraw.iter_mut()) {
+            if !*paint {
+                if let Some(area) = area.filter(|r| r.overlaps(dirty[i])) {
+                    *paint = true;
+                    dirty.push(area);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+struct PaintedArtwork {
+    artwork: Artwork,
+    regions: Vec<Option<DirtyRect>>,
+}
+
+impl Artwork {
+    unsafe fn paint(
+        self,
+        surface: &mut LayeredSurface,
+        previous: Option<&PaintedArtwork>,
+        cache: &mut TextCache,
+        presented: impl Fn(usize) -> bool,
+        dirty: &mut Vec<DirtyRect>,
+    ) -> (PaintedArtwork, Vec<usize>) {
+        let mon = &self.monitor;
+        let mut painted = Vec::new();
+        let previous =
+            previous.filter(|old| old.artwork.highlight.is_none() && self.highlight.is_none());
+        let mut regions = Vec::with_capacity(self.marks.len());
+        let mut redraw = Vec::with_capacity(self.marks.len());
+        // Bind a footprint to each visible item. A moving, fading or newly
+        // added item must not make unrelated, stationary items redraw.
+        let mut changed = Vec::new();
+        if let Some(old) = previous {
+            for (ann, area) in old.artwork.marks.iter().zip(&old.regions) {
+                if !self.marks.contains(ann) {
+                    changed.extend(*area);
+                }
+            }
+        } else {
+            changed.extend_from_slice(&surface.dirty);
+        }
+        let mut measure = Canvas {
+            w: mon.width,
+            h: mon.height,
+            px: &mut [],
+            dirty: &mut Vec::new(),
+        };
+        for ann in &self.marks {
+            if let Some(region) = previous
+                .and_then(|old| {
+                    old.artwork
+                        .marks
+                        .iter()
+                        .position(|a| a == ann)
+                        .map(|i| old.regions[i])
+                })
+                .filter(|_| presented(ann.index))
+            {
+                regions.push(region);
+                redraw.push(false);
+            } else {
+                cache.draw_mark(&mut measure, ann, mon);
+                let area = measure.dirty.drain(..).reduce(DirtyRect::union);
+                changed.extend(area);
+                regions.push(area);
+                redraw.push(true);
+            }
+        }
+        expand_damage(&mut changed, &regions, &mut redraw);
+        dirty.extend_from_slice(&changed);
+        surface.dirty = changed;
+        surface.clear_dirty();
+        let mut canvas = surface.as_canvas();
+        if let Some(rect) = self.highlight {
+            canvas.stroke_rounded_rect(
+                rect.x - mon.x,
+                rect.y - mon.y,
+                rect.width,
+                rect.height,
+                8.0,
+                2.0,
+                self.accent,
+                0.92,
+            );
+        }
+        dirty.extend_from_slice(canvas.dirty);
+        for (ann, paint) in self.marks.iter().zip(redraw) {
+            if paint {
+                let before = canvas.dirty.len();
+                cache.draw_mark(&mut canvas, ann, mon);
+                if canvas.dirty.len() > before && !presented(ann.index) {
+                    painted.push(ann.index);
+                }
+                canvas.dirty.truncate(before);
+            }
+        }
+        canvas.dirty.extend(regions.iter().flatten().copied());
+
+        (
+            PaintedArtwork {
+                artwork: self,
+                regions,
+            },
+            painted,
+        )
+    }
+}
+
 struct MonitorSurfaceSlot {
-    artwork: Option<Artwork>,
+    artwork: Option<PaintedArtwork>,
     pointer: Option<PointerPatch>,
     hwnd: HWND,
     owned_hwnd: bool,
@@ -876,6 +1000,24 @@ impl TextCache {
         })
     }
 
+    unsafe fn draw_mark(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        ann: &ResolvedAnnotation,
+        mon: &MonitorInfo,
+    ) {
+        let label = ann
+            .label
+            .as_deref()
+            .filter(|_| ann.label_on(mon))
+            .map(|text| {
+                let scale = annotation_scale(mon);
+                let width = (mon.width - dp(36, scale)).min(dp(760, scale));
+                self.get_or_rasterize(text, scale, width, ann.kind == "callout")
+            });
+        draw_annotation(canvas, ann, mon, label);
+    }
+
     unsafe fn destroy(&mut self) {
         for (_, font) in self.fonts.drain() {
             if !font.0.is_null() {
@@ -903,7 +1045,9 @@ struct Canvas<'a> {
 
 impl<'a> Canvas<'a> {
     #[inline]
-    fn mark_dirty(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+    // A canvas without pixels measures the exact clipped extent using the same
+    // geometry as the real draw, without blending or allocating a monitor bitmap.
+    fn mark_dirty(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
         let cx0 = x0.max(0);
         let cy0 = y0.max(0);
         let cx1 = x1.min(self.w - 1);
@@ -915,7 +1059,9 @@ impl<'a> Canvas<'a> {
                 x1: cx1,
                 y1: cy1,
             });
+            return !self.px.is_empty();
         }
+        false
     }
 
     #[inline]
@@ -972,7 +1118,9 @@ impl<'a> Canvas<'a> {
         if min_x > max_x || min_y > max_y {
             return;
         }
-        self.mark_dirty(min_x, min_y, max_x, max_y);
+        if !self.mark_dirty(min_x, min_y, max_x, max_y) {
+            return;
+        }
 
         for y in min_y..=max_y {
             for x in min_x..=max_x {
@@ -1015,7 +1163,9 @@ impl<'a> Canvas<'a> {
         if min_x > max_x || min_y > max_y {
             return;
         }
-        self.mark_dirty(min_x, min_y, max_x, max_y);
+        if !self.mark_dirty(min_x, min_y, max_x, max_y) {
+            return;
+        }
 
         for y in min_y..=max_y {
             for x in min_x..=max_x {
@@ -1042,7 +1192,9 @@ impl<'a> Canvas<'a> {
         if min_x > max_x || min_y > max_y {
             return;
         }
-        self.mark_dirty(min_x, min_y, max_x, max_y);
+        if !self.mark_dirty(min_x, min_y, max_x, max_y) {
+            return;
+        }
 
         for y in min_y..=max_y {
             for x in min_x..=max_x {
@@ -1103,7 +1255,9 @@ impl<'a> Canvas<'a> {
         if min_x > max_x || min_y > max_y {
             return;
         }
-        self.mark_dirty(min_x, min_y, max_x, max_y);
+        if !self.mark_dirty(min_x, min_y, max_x, max_y) {
+            return;
+        }
 
         for y in min_y..=max_y {
             for x in min_x..=max_x {
@@ -1173,7 +1327,9 @@ impl<'a> Canvas<'a> {
         if mask.w <= 0 || mask.h <= 0 || alpha <= 0.002 {
             return;
         }
-        self.mark_dirty(x, y, x + mask.w - 1, y + mask.h - 1);
+        if !self.mark_dirty(x, y, x + mask.w - 1, y + mask.h - 1) {
+            return;
+        }
         for py in 0..mask.h {
             let row = (py as usize) * (mask.w as usize);
             for px in 0..mask.w {
@@ -1788,9 +1944,16 @@ impl OverlayRunner {
                 highlight: highlight.copied(),
                 accent: self.theme.accent_rgb,
             };
-            let full = !slot.visible || slot.artwork.as_ref().is_none_or(|old| old.monitor != *mon);
+            let full = !slot.visible
+                || slot
+                    .artwork
+                    .as_ref()
+                    .is_none_or(|old| old.artwork.monitor != *mon);
             let repaint = full
-                || slot.artwork.as_ref() != Some(&artwork)
+                || slot
+                    .artwork
+                    .as_ref()
+                    .is_none_or(|old| old.artwork != artwork)
                 || artwork
                     .marks
                     .iter()
@@ -1805,45 +1968,16 @@ impl OverlayRunner {
             let mut dirty: Vec<DirtyRect> = old_pointer.into_iter().collect();
             let mut painted = Vec::new();
             if repaint {
-                dirty.extend_from_slice(&surface.dirty);
-                surface.clear_dirty();
-                let mut canvas = surface.as_canvas();
-                if let Some(rect) = highlight {
-                    canvas.stroke_rounded_rect(
-                        rect.x - mon.x,
-                        rect.y - mon.y,
-                        rect.width,
-                        rect.height,
-                        8.0,
-                        2.0,
-                        self.theme.accent_rgb,
-                        0.92,
-                    );
-                }
-                for ann in &artwork.marks {
-                    let label = ann
-                        .label
-                        .as_deref()
-                        .filter(|_| ann.label_on(mon))
-                        .map(|text| {
-                            let scale = annotation_scale(mon);
-                            let width = (mon.width - dp(36, scale)).min(dp(760, scale));
-                            self.text_cache.get_or_rasterize(
-                                text,
-                                scale,
-                                width,
-                                ann.kind == "callout",
-                            )
-                        });
-                    let before = canvas.dirty.len();
-                    draw_annotation(&mut canvas, ann, mon, label);
-                    if canvas.dirty.len() > before && !self.annotations[ann.index].presented {
-                        painted.push(ann.index);
-                    }
-                }
-
-                dirty.extend_from_slice(canvas.dirty);
-                slot.artwork = Some(artwork);
+                let previous = slot.artwork.as_ref().filter(|_| !full);
+                let result = artwork.paint(
+                    surface,
+                    previous,
+                    &mut self.text_cache,
+                    |index| self.annotations[index].presented,
+                    &mut dirty,
+                );
+                slot.artwork = Some(result.0);
+                painted = result.1;
             }
             if let Some((x, y)) = on_monitor {
                 let scale = (mon.dpi_x as f32 / 96.0).clamp(1.0, 4.0);
@@ -2218,6 +2352,166 @@ mod tests {
         let non_zero = px.chunks_exact(4).filter(|c| c[3] > 0).count();
         assert!(non_zero > 1200);
         assert!(!dirty.is_empty());
+    }
+
+    // Two memory DIBs only. No HWND, screen capture, composition, or input.
+    #[test]
+    fn moving_one_control_matches_a_full_redraw_without_repainting_the_other_five() {
+        let mon = MonitorInfo {
+            index: 1,
+            primary: false,
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 545,
+            name: "sample".into(),
+            dpi_x: 144,
+            dpi_y: 144,
+            scale_percent: 150,
+        };
+        let scene = |dy: i32| Artwork {
+            monitor: mon.clone(),
+            accent: DUDAN_COBALT,
+            highlight: None,
+            marks: ["circle", "box", "arrow", "pin", "underline", "callout"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, kind)| ResolvedAnnotation {
+                    control: true,
+                    index: i,
+                    kind: kind.into(),
+                    x: 45 + (i as i32 % 3) * 325,
+                    y: 110 + (i as i32 / 3) * 225 + if i == 0 { dy } else { 0 },
+                    w: 260,
+                    h: 55,
+                    color: DUDAN_COBALT,
+                    alpha: 1.0,
+                    label: match i {
+                        0 => Some("Review".into()),
+                        2 => Some("Here".into()),
+                        5 => Some("Cooling until noon".into()),
+                        _ => None,
+                    },
+                })
+                .collect(),
+        };
+        unsafe {
+            let mut reference = LayeredSurface::create(mon.width, mon.height).unwrap();
+            let mut retained = LayeredSurface::create(mon.width, mon.height).unwrap();
+            let mut cache = TextCache::new();
+            let mut baseline = Vec::new();
+            let mut updates = Vec::new();
+            let mut previous = None;
+            for dy in 0..=30 {
+                let mut dirty = Vec::new();
+                let start = Instant::now();
+                let (_, painted) =
+                    scene(dy).paint(&mut reference, None, &mut cache, |_| false, &mut Vec::new());
+                baseline.push(start.elapsed().as_micros());
+                assert_eq!(painted, [0, 1, 2, 3, 4, 5]);
+                let start = Instant::now();
+                let (next, presented) = scene(dy).paint(
+                    &mut retained,
+                    previous.as_ref(),
+                    &mut cache,
+                    |_| dy > 0,
+                    &mut dirty,
+                );
+                if dy > 0 {
+                    updates.push(start.elapsed().as_micros());
+                    assert!(presented.is_empty());
+                    assert_eq!(dirty.len(), 2);
+                    assert!(dirty.iter().all(|r| r.x1 < 350 && r.y1 < 250));
+                }
+                assert!(
+                    reference.as_canvas().px == retained.as_canvas().px,
+                    "stale pixels after step {dy}"
+                );
+                previous = Some(next);
+            }
+            eprintln!("Offscreen 150% six marks (us): {baseline:?}; moving one (us): {updates:?}");
+        }
+    }
+
+    #[test]
+    fn only_overlapping_neighbours_repaint_when_a_mark_moves() {
+        let span = |x0, x1| DirtyRect {
+            x0,
+            x1,
+            y0: 0,
+            y1: 40,
+        };
+        let mut dirty = vec![span(10, 30), span(100, 120)];
+        let regions = [
+            Some(span(32, 50)),
+            Some(span(26, 35)),
+            Some(span(55, 80)),
+            None,
+            Some(span(110, 135)),
+        ];
+        let mut redraw = vec![false; regions.len()];
+        expand_damage(&mut dirty, &regions, &mut redraw);
+        assert_eq!(redraw, [true, true, false, false, true]);
+        assert_eq!(dirty.len(), 5);
+    }
+
+    #[test]
+    fn measurement_matches_drawing_and_keeps_control_text_clear_at_the_top_edge() {
+        let mon = MonitorInfo {
+            index: 1,
+            primary: false,
+            x: -640,
+            y: -100,
+            width: 640,
+            height: 360,
+            name: "sample".into(),
+            dpi_x: 144,
+            dpi_y: 144,
+            scale_percent: 150,
+        };
+        let mask = CachedGlyphMask {
+            w: 200,
+            h: 45,
+            alpha: vec![255; 200 * 45],
+        };
+        for kind in ["pin", "arrow", "callout", "underline", "circle", "box"] {
+            let ann = ResolvedAnnotation {
+                index: 0,
+                control: true,
+                kind: kind.into(),
+                x: -440,
+                y: -95,
+                w: 240,
+                h: 55,
+                label: Some("Status".into()),
+                color: DUDAN_COBALT,
+                alpha: 1.0,
+            };
+            let mut measure = Canvas {
+                w: 640,
+                h: 360,
+                px: &mut [],
+                dirty: &mut Vec::new(),
+            };
+            draw_annotation(&mut measure, &ann, &mon, Some(&mask));
+            let mut pixels = vec![0u8; 640 * 360 * 4];
+            let mut paint = Canvas {
+                w: 640,
+                h: 360,
+                px: &mut pixels,
+                dirty: &mut Vec::new(),
+            };
+            draw_annotation(&mut paint, &ann, &mon, Some(&mask));
+            assert_eq!(measure.dirty, paint.dirty);
+            assert!(!paint.dirty.is_empty());
+            if kind != "box" {
+                assert_eq!(
+                    paint.px[(32 * 640 + 320) * 4 + 3],
+                    0,
+                    "obscured text with {kind}"
+                );
+            }
+        }
     }
 
     #[test]
