@@ -16,6 +16,21 @@ class PerceptionTest {
     private fun resolve(vararg windows: HelperWindow) =
         MonitorNavigator.resolveInitialMonitor("Bring up the coral survey", monitors, windows.toList(), 0, 0)
 
+    @Test fun incidentalWordsAndRepeatedBackdropProcessesKeepTheActiveDisplay() {
+        val page = studio.copy(title = "The Verge - Google Chrome", process = "chrome.exe", minimized = true)
+        val backdrop = studio.copy(title = "The blue backdrop", process = "stagecraft.exe", minimized = false)
+        val both = listOf(backdrop, backdrop.copy(hwnd = 44, monitorIndex = 0))
+        fun resolveGoal(goal: String, windows: List<HelperWindow>) =
+            MonitorNavigator.resolveInitialMonitor(goal, monitors, windows, cursorMonitor = 1, activeWindowMonitor = 0)
+        val fallback = MonitorNavigator.InitialMonitorResolution.Selected(0, "active_or_cursor_fallback")
+        assertEquals(fallback, resolveGoal("click the blue button", listOf(page)))
+        assertEquals(fallback, resolveGoal("click the blue button", both))
+        assertEquals(fallback, resolveGoal("click the blue blue button", both))
+        assertEquals(fallback, resolveGoal("klik op het vak van het scherm", both))
+        assertTrue(resolveGoal("show stagecraft", both) is MonitorNavigator.InitialMonitorResolution.Ambiguous)
+        assertTrue(resolveGoal("show blue backdrop", both) is MonitorNavigator.InitialMonitorResolution.Ambiguous)
+    }
+
     @Test fun restoredWindowIsDiscoverableByTitleAcrossDisplays() {
         val inventory = List(25) { studio.copy(title = "Other $it", hwnd = it + 1L) } + studio
         assertEquals(1, (resolve(*inventory.toTypedArray()) as MonitorNavigator.InitialMonitorResolution.Selected).monitorIndex)

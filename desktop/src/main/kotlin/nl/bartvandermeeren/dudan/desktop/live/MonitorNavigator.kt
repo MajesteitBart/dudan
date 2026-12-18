@@ -336,12 +336,13 @@ object MonitorNavigator {
     private fun scoreWindowMatch(norm: String, win: HelperWindow): Int {
         val process = normalize(win.process.substringBeforeLast('.'))
         val title = normalize(win.title)
-        val words = norm.split(' ').filter { it.length >= 3 && it !in GENERIC_UTTERANCE_STOPWORDS }.distinct()
+        // An incidental word in a background title must not redirect a control request.
+        val words = norm.split(' ').filter { it.length >= 4 && it !in GENERIC_UTTERANCE_STOPWORDS }.distinct()
         val byProcess = process.length >= 3 && process !in GENERIC_PROCESS_WORDS && containsWholePhrase(norm, process)
         val byTitle = title.length >= 3 && containsWholePhrase(norm, title)
         val parts = title.split(' ').toSet()
         val shared = words.count { it in parts && it !in GENERIC_PROCESS_WORDS }
-        if (!byProcess && !byTitle && shared == 0) return 0
+        if (!byProcess && !byTitle && shared < 2) return 0
         val front = win.layer != "window" && !win.minimized && win.focused
         return shared * 4 + (if (byProcess) 12 else 0) + (if (byTitle) 16 else 0) + (if (front) 2 else 0)
     }
