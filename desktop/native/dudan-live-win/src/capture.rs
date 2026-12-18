@@ -414,7 +414,7 @@ impl DxgiMonitor {
 }
 
 /// Fast GDI BitBlt capture for any virtual-desktop rectangle (respects WDA_EXCLUDEFROMCAPTURE on Win10 2004+).
-fn capture_gdi_rect(
+pub(crate) fn capture_gdi_rect(
     x: i32,
     y: i32,
     width: i32,
