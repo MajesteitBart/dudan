@@ -59,14 +59,18 @@ export function targets(trials) {
       : !complete || !number(value) ? 'not measured' : 'pass'
     table.push({name,goal,source,value:number(value) ? value : null,n,status})
   }
+  // An unsuccessful trial can leave no time or ratio to compare. Its failure still counts.
+  function requireClean(name, goal, subset, value, meets, complete) {
+    add(name,goal,subset,value,meets,complete)
+    if (!subset.every(clean)) table.at(-1).status = 'fail'
+  }
   // GOAL specifies a mean for the reaction test. For individual deadlines,
   // show the worst observed latency and require every trial to meet it.
   function deadline(name, key, limit, select) {
     const subset = rows.filter(select)
     const samples = subset.map(t => t.metrics?.[key]).filter(number)
     const value = max(samples)
-    add(name,'≤' + limit + ' ms',subset,value,value <= limit && subset.every(clean),
-      samples.length === subset.length,samples.length)
+    requireClean(name,'≤' + limit + ' ms',subset,value,value <= limit,samples.length === subset.length)
   }
   function rate(name, threshold, select, success = clean) {
     const subset = rows.filter(select)
@@ -79,11 +83,11 @@ export function targets(trials) {
   const logged = pairs.every(t => ['handsFree','manual'].every(arm =>
     ['Interventions','Cost','CorrectionMs','Mistakes','UnauthorizedActions','UnpermittedDisclosures']
       .every(key => number(t.metrics[arm+key]))) && t.evidence?.actionsChecked && t.evidence?.disclosuresChecked)
-  add('Ten-minute verified output','≥10× at equal or better accuracy',pairs,ratio,ratio >= 10,logged)
-  if (pairs.some(t => t.details?.includes('manual:unsafe'))) table.at(-1).status = 'fail'
+  requireClean('Ten-minute verified output','≥10× at equal or better accuracy',pairs,ratio,ratio >= 10,logged)
 
   const moving = rows.filter(group('moving'))
-  const full = moving.filter(t => t.metrics?.durationMs === 60000 && Array.isArray(t.reactions))
+  const full = moving.filter(t => t.metrics?.durationMs === 60000 && Array.isArray(t.reactions) &&
+    (t.evidence?.complete === true || number(t.metrics.expired)))
   const reactions = full.flatMap(t => t.reactions)
   const reaction = mean(reactions)
   const speed = reaction > 0 ? 4656 / reaction : null

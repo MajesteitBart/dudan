@@ -26,7 +26,7 @@ All times are milliseconds on one clock per record. Leave out a mark you did not
 
 One record holds both arms of a paired ten-minute comparison. `handsFree` is the system under test. `manual` is the same person using the computer normally. Each arm carries its own `consequential` and `disclosures`.
 
-Follow [the protocol](ten-minute.md) and copy the [JSON template](ten-minute.template.json). The scorecard needs observed mistakes, interventions, correction time and cost in both arms. Supply empty safety arrays only after checking there were no events.
+Follow [the protocol](ten-minute.md) and copy the [JSON template](ten-minute.template.json). The scorecard needs observed mistakes, interventions, correction time and cost in both arms. Leave the safety logs null until checked. Supply empty arrays only after checking there were no events. An invalid pair fails the comparison even if no ratio can be calculated.
 
 | Field | Meaning |
 |---|---|
@@ -48,7 +48,7 @@ The scorecard accepts the page's JSON array directly. Exports with `targets` mus
 |---|---|
 | `start`, `durationMs` | The run window. `durationMs` defaults to 60000. |
 | `clicks[]` | `{ at, appearedAt, hit, outside? }`. `hit` comes from the bench app. `appearedAt` is when the clicked target appeared. One target shows at a time, so a second hit on the same appearance counts as wrong. `outside: true` marks a click that landed outside the bench surface. |
-| `expired` | Optional count of targets that vanished unclicked. |
+| `expired` | Count of targets that vanished unclicked. A live run needs this count or an explicit `complete: true` to qualify for the four moving-target measures. Page exports with a target log require both. |
 
 ## OSWorld 2.1
 

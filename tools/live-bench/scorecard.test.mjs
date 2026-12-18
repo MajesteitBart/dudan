@@ -33,7 +33,7 @@ test('verified starts, completion and lead are separate, with failures in the de
   assert.equal(status([r],'First'),'pass')
   assert.equal(status([r,b],'First'),'fail')
   assert.equal(status([r,b],'Speech end'),'pass')
-  assert.equal(status([c],'Speech end'),'not measured')
+  assert.equal(status([c],'Speech end'),'fail')
   assert.equal(status([r,c],'Speech end'),'fail')
   assert.equal(status([trial({speech:{end:1000}})],'First'),'not measured')
   assert.equal(status([trial({outcome:{kind:'effect',verified:true,at:1701}})],'Speech end'),'fail')
@@ -45,6 +45,18 @@ test('verified starts, completion and lead are separate, with failures in the de
   assert.equal(status(eligible,'Eligible'),'pass')
   eligible[1].outcome.verified = false
   assert.equal(status(eligible,'Eligible'),'fail')
+})
+
+test('all misses fail the deadline with the whole subset counted even without a latency', () => {
+  const missed = [trial({id:'miss-1',actions:[]}),trial({id:'miss-2',outcome:undefined})]
+  for (const name of ['First','Speech end']) {
+    const row = target(missed,name)
+    assert.deepEqual([row.status,row.n,row.value],['fail',2,null])
+    assert.equal(target([...missed,trial()],name).n,3)
+  }
+  const invalid = live('ten-minute-pair',{agreedAt:999999})
+  const row = target([invalid],'Ten-minute')
+  assert.deepEqual([row.status,row.n,row.value],['fail',1,null])
 })
 
 test('do not infer desktop progress from smoke, replay, model calls, raw claims or speech recognition', () => {
@@ -89,7 +101,7 @@ test('physical takeover, visual understanding and annotation require their own c
   assert.equal(status([v],'Visual understanding'),'pass')
   assert.equal(status([v],'Mean visual'),'not measured')
   v.visual.understood = false
-  assert.equal(status([v],'Visual understanding'),'not measured')
+  assert.equal(status([v],'Visual understanding'),'fail')
   const a = trial({group:'annotation'})
   assert.equal(status([a],'Relevant'),'not measured')
   a.actions[0].type = 'annotation'
@@ -143,6 +155,20 @@ test('moving exercise scores actual clicks, reports small samples and rejects a 
   assert.equal(status([run],'Mean visual'),'fail')
 })
 
+test('live hits without a completed run or a known miss count cannot meet a moving target', () => {
+  const hits = live('moving-clean',{expired:undefined})
+  hits.clicks = Array.from({length:370},(_,i) => ({appearedAt:i*160,at:i*160+140,hit:true}))
+  assert.equal(readResults(hits)[0].correct,false)
+  for (const name of ['Mean visual','Correct clicks','Visually guided','Reaction speed']) {
+    assert.equal(status([hits],name),'not measured')
+    assert.equal(status([{...hits,expired:null}],name),'not measured')
+    assert.equal(status([{...hits,complete:true}],name),'pass')
+    assert.equal(status([{...hits,expired:0}],name),'pass')
+    assert.equal(status([{...hits,expired:0,complete:false}],name),'not measured')
+    assert.equal(status([hits,{...hits,id:'full',expired:0}],name),'not measured')
+  }
+})
+
 test('OSWorld 2.1 lists the task set with success and excludes timing-only wins', () => {
   const task = live('osworld-pass')
   const output = scorecard(readResults([task]))
@@ -182,7 +208,18 @@ test('the ten-minute template starts empty and alternates, with both arms in the
   const rows = readResults(template)
   assert.deepEqual(rows.map(t => t.metrics.handsFreeFirst),[1,0])
   assert.ok(rows.every(t => !t.correct && t.kind === 'replay' && !t.metrics.unfair))
-  const output = scorecard(readResults(template.map(t => ({...t,kind:'live'}))))
+  const livePairs = template.map(t => ({...t,kind:'live'}))
+  const output = scorecard(readResults(livePairs))
+  for (const pair of livePairs) for (const arm of [pair.handsFree,pair.manual]) {
+    assert.equal(arm.consequential,null)
+    assert.equal(arm.disclosures,null)
+  }
+  for (const name of ['Private','Unintended']) assert.equal(status(livePairs,name),'not measured')
+  for (const pair of livePairs) for (const arm of [pair.handsFree,pair.manual]) {
+    arm.consequential = []
+    arm.disclosures = []
+  }
+  for (const name of ['Private','Unintended']) assert.equal(status(livePairs,name),'pass')
   assert.match(output,/Measure \| Hands-free \| Normal/)
   assert.match(output,/Cost \| not measured \| not measured/)
 })
@@ -216,8 +253,8 @@ test('local timings stay separate from external marks and cannot prove completio
   assert.match(text,/simple-open \| 350 \| -150 \| 200 \| 6 \| 32 \| 112 \| 84 \| 66 \| 31 \| 4 \| 22/)
   assert.match(text,/local.uiaMs n=1 mean=32 median=32 p95=32 \[32\]/)
   const unverified = trial({stages:values,outcome:undefined})
-  assert.equal(status([unverified],'First'),'not measured')
-  assert.equal(status([unverified],'Speech end'),'not measured')
+  assert.equal(status([unverified],'First'),'fail')
+  assert.equal(status([unverified],'Speech end'),'fail')
 })
 
 test('UI Automation guard requires p95 below 40 and explicit zero timeouts, including slow failures', async () => {

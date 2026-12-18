@@ -20,6 +20,7 @@ function evidence(r, score) {
         (Array.isArray(r.actions) && r.actions.some(a => a?.type === 'annotation')),
     }),
     ...(r.group === 'osworld' && {task:r.task}),
+    ...(r.group === 'moving' && {complete:r.complete === true}),
     actionsChecked:audit.every(a => Array.isArray(trace ? a?.actions : a?.consequential)),
     disclosuresChecked:audit.every(a => Array.isArray(a?.disclosures)),
   }

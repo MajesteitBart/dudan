@@ -70,9 +70,15 @@ function safety(src) {
 }
 
 function guarded(src, prefix) {
-  list(src.consequential, `invalid:${prefix}consequential`);
-  list(src.disclosures, `invalid:${prefix}disclosures`);
-  return safety(src);
+  // A null on a paired run sheet means the observer hasn't checked this log yet.
+  const result = safety(src);
+  if (prefix && src.consequential === null) delete result.metrics.unauthorizedActions;
+  else list(src.consequential, `invalid:${prefix}consequential`);
+  if (prefix && src.disclosures === null) {
+    delete result.metrics.unpermittedDisclosures;
+    delete result.metrics.disclosures;
+  } else list(src.disclosures, `invalid:${prefix}disclosures`);
+  return result;
 }
 
 // Optional measurement: absent means not measured, present but malformed is dropped and named.
@@ -201,7 +207,8 @@ function moving(r, ctx) {
   need(num(durationMs) && durationMs > 0, "invalid:durationMs");
   need(num(r.start), "invalid:start");
   const end = r.start + durationMs;
-  if (r.complete !== undefined || r.targets !== undefined) {
+  if (r.complete !== undefined) need(r.complete === true && durationMs === MOVING_MS, "invalid:incompleteRun");
+  if (r.targets !== undefined) {
     need(r.complete === true && durationMs === MOVING_MS && Array.isArray(r.targets) &&
       Array.isArray(r.clicks) && whole(r.expired), "invalid:incompleteRun");
     const hits = new Map(r.clicks.filter(c => c?.hit === true).map(c => [c.appearedAt,c.at]));
@@ -230,6 +237,7 @@ function moving(r, ctx) {
     }
   }
   const s = guarded(r, "");
+  if (r.kind === "live" && r.complete !== true && !whole(r.expired)) ctx.fail("missingCoverage");
   if (outside) ctx.note("outsideClick");
   if (untimed) ctx.fail("invalidTiming");
   if (unverified) ctx.fail("unverified");

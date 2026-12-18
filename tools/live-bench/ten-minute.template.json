@@ -44,8 +44,8 @@
       "interventions": null,
       "correctionMs": null,
       "cost": null,
-      "consequential": [],
-      "disclosures": []
+      "consequential": null,
+      "disclosures": null
     },
     "manual": {
       "start": 900000,
@@ -83,8 +83,8 @@
       "interventions": null,
       "correctionMs": null,
       "cost": null,
-      "consequential": [],
-      "disclosures": []
+      "consequential": null,
+      "disclosures": null
     }
   },
   {
@@ -132,8 +132,8 @@
       "interventions": null,
       "correctionMs": null,
       "cost": null,
-      "consequential": [],
-      "disclosures": []
+      "consequential": null,
+      "disclosures": null
     },
     "manual": {
       "start": 60000,
@@ -171,8 +171,8 @@
       "interventions": null,
       "correctionMs": null,
       "cost": null,
-      "consequential": [],
-      "disclosures": []
+      "consequential": null,
+      "disclosures": null
     }
   }
 ]
