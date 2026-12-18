@@ -332,7 +332,8 @@ fn main() {
                     let generation = env.gen.unwrap_or_else(|| guard.current_gen());
                     nudger.glance_for(&env.cmd);
                     let changes_ui = !matches!(env.cmd, Command::AuthorizeTurn { .. } | Command::Snapshot { .. } | Command::InspectTarget { .. });
-                    let result = worker_command(env, &guard, &capture, &mut ticket);
+                    let typing = matches!(&env.cmd, Command::TypeText { .. });
+                    let mut result = worker_command(env, &guard, &capture, &mut ticket);
                     if changes_ui { uia::invalidate(); }
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
@@ -343,6 +344,9 @@ fn main() {
                         guard.cancel_for_generation(Some(generation));
                         ticket = None;
                         out_queue.block_stream(&capture);
+                        if typing {
+                            result = Err("typing_interrupted".into());
+                        }
                     }
                     nudger.nudge();
                     let response = match result {
@@ -824,6 +828,7 @@ fn worker_command(
     };
     let mut focused_hwnd_update: Option<u64> = None;
     let mut is_launch = false;
+    let typed = matches!(&cmd, Command::TypeText { .. });
 
     let response_data = match cmd {
         Command::Reflex { rule } => return Ok(reflex::run(rule, &action, capture)),
@@ -880,7 +885,7 @@ fn worker_command(
             // stale planning frame that the caller can retry from the beginning.
             action.verify_target(None)?;
             type_text(&text, &action, fg_hwnd).map_err(|err| {
-                if err == privacy::BLOCKED {
+                if err == privacy::BLOCKED || err == input::TYPING_UNVERIFIED {
                     err
                 } else {
                     "typing_interrupted".to_string()
@@ -911,7 +916,10 @@ fn worker_command(
         _ => return Err("unsupported input".into()),
     };
 
-    guard.check_action_allowed(gen)?;
+    // Ownership can change between the last batch check and acknowledgement.
+    guard.check_action_allowed(gen).map_err(|error| {
+        if typed { "typing_interrupted".into() } else { error }
+    })?;
     if let Some(mut next_ticket) = ticket.consume_step() {
         let keep = if is_launch {
             next_ticket.allow_hwnd_change

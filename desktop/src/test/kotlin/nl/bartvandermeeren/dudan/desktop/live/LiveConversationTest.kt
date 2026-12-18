@@ -1080,7 +1080,11 @@ class LiveConversationTest {
         var plannerTurn = 0
         val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
             plannerTurn++
-            val dsl = if (plannerTurn == 1) "click 120 80 \"Chart\"\nclick 140 120 \"Bar\"\n" else "click 140 120 \"Bar\"\ndone \"Inserted chart\"\n"
+            val dsl = when (plannerTurn) {
+                1 -> "click 120 80 \"Chart\"\nclick 140 120 \"Bar\"\n"
+                2 -> "click 140 120 \"Bar\"\ndone \"Premature\"\n"
+                else -> "done \"Inserted chart\"\n"
+            }
             val sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":${kotlinx.serialization.json.JsonPrimitive(dsl)}}\n\n" +
                 "data: {\"type\":\"response.completed\",\"response\":{\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":100,\"output_tokens\":12}}}\n\n"
             okhttp3.Response.Builder()
@@ -1102,7 +1106,8 @@ class LiveConversationTest {
         )
         try {
             controller.runCommandPipeline("Add a bar chart", sttMs = 0L)
-            assertEquals("Expected 2 planner iterations (replan after foreground_changed)", 2, plannerTurn)
+            assertEquals("Rejected click, replan and fresh verification", 3, plannerTurn)
+            assertEquals("Inserted chart", controller.state.value.statusText)
             assertEquals("Expected second click to succeed under fresh generation", 2, clicksAttempted)
             assertNotEquals("Must not abort into Error phase after foreground_changed", LivePhase.Error, controller.state.value.phase)
         } finally {

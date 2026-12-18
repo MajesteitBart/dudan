@@ -590,13 +590,14 @@ class LiveFlowTest {
         val base = FakeLiveHelper(capabilities = setOf("stroke", "authorize_turn"))
         journey(base) { live, script, speech ->
             script.responses.add("stroke 100 100 110 120 90 140\nstroke 90 140 100 100\ndone \"Premature\"")
+            script.responses.add("stroke 90 140 100 100")
             script.responses.add("done \"Banaan getekend\"")
             speech.finish("Teken een banaan op het canvas")
             until { live.conversation.state.value.reply == "Banaan getekend" }
             assertEquals(listOf("stroke:-2360,200 -2340,240 -2380,280", "stroke:-2380,280 -2360,200"),
                 base.actions.filter { it.startsWith("stroke:") })
             assertTrue("stroke x1" in script.plans.first())
-            assertEquals(2, script.plans.size)
+            assertEquals(3, script.plans.size)
             assertFalse(base.actions.any { it.startsWith("type:") })
         }
     }

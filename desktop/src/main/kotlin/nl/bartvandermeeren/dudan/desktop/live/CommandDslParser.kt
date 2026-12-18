@@ -72,6 +72,7 @@ object CommandDslParser {
 
         return when (verb) {
             "reflex", "reflex_el" -> if (forcedRisky) null else ReflexCommand.parse(rest, verb == "reflex_el")
+            "replan" -> RequestReplan
             "click", "left_click" -> parseClick(rest, button = "left", count = 1, forcedRisky = forcedRisky)
             "double_click", "dclick", "doubleclick" -> parseClick(rest, button = "left", count = 2, forcedRisky = forcedRisky)
             "triple_click", "tclick" -> parseClick(rest, button = "left", count = 3, forcedRisky = forcedRisky)
@@ -109,10 +110,11 @@ object CommandDslParser {
                 if (text.isEmpty()) null else LiveCommand.TypeText(text)
             }
             "press", "key", "hotkey" -> {
-                if (rest.isEmpty()) return null
-                val (chord, label) = splitFirstTokenAndLabel(rest)
-                if (chord.isEmpty()) null
-                else LiveCommand.Press(chord, label = label, risky = forcedRisky || isRiskyLabel(label))
+                val (key, label) = splitFirstTokenAndLabel(rest)
+                // Preserve an invalid proposal for structured feedback. Never silently execute
+                // just its first word (e.g. "press page down" or "press enter enter").
+                val chord = LiveKeys.normalize(key) ?: key
+                LiveCommand.Press(chord, label = label, risky = forcedRisky || isRiskyLabel(label) || LiveKeys.sidedRisk(chord))
             }
             "focus", "window", "focus_window" -> {
                 val query = unquote(rest).trim()
@@ -261,12 +263,10 @@ object CommandDslParser {
 
     private fun splitFirstTokenAndLabel(text: String): Pair<String, String> {
         val firstQuote = text.indexOf('"')
-        return if (firstQuote >= 0) {
+        return if (firstQuote > 0) {
             text.substring(0, firstQuote).trim() to unquote(text.substring(firstQuote)).trim()
         } else {
-            val token = text.substringBefore(' ').trim()
-            val tail = text.substringAfter(' ', "").trim()
-            token to tail
+            unquote(text) to ""
         }
     }
 

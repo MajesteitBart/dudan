@@ -569,11 +569,14 @@ fun HelperFrame.sameTargetAs(planned: HelperFrame): Boolean =
 // on top of that work. Takeover and cancellation still preempt a write immediately.
 internal fun typingTimeoutMs(text: String): Long = 10_000L + 60L * text.length
 
-internal class TypingInterrupted(cause: Throwable) : Exception("Typing interrupted", cause)
+internal sealed class TypingFailure(message: String, cause: Throwable) : Exception(message, cause)
+internal class TypingInterrupted(cause: Throwable) : TypingFailure("typing_interrupted", cause)
+internal class TypingUnverified(cause: Throwable) : TypingFailure("typing_unverified", cause)
 
 // Rust reports window/lease rejection before sending any keys. Only uncertain delivery
 // (including a broken connection) needs the non-replayable typing error.
 internal fun typingFailure(error: Exception): Exception = when {
+    error.message == "typing_unverified" -> TypingUnverified(error)
     error is java.io.IOException || error is HelperCaptureBlockedException ||
         error.message == "typing_interrupted" -> TypingInterrupted(error)
     else -> error
@@ -1307,7 +1310,7 @@ class NativeHelperClient(
         call(buildJsonObject {
             put("cmd", "press")
             if (gen != null) put("gen", gen)
-            put("chord", chord)
+            put("chord", LiveKeys.normalize(chord) ?: throw UnknownLiveKey())
         })
     }
 

@@ -395,11 +395,11 @@ class LiveMemoryTest {
         assertEquals("gpt-6.1-terra", LivePrefs.DEFAULT_PLANNER_MODEL)
         assertEquals("gpt-6.1-terra", LivePrefs().plannerModel)
 
-        // Adaptive reasoning effort: Terra uses none on iteration 1 and low on retry/iteration >= 2; Astra uses low.
-        assertEquals("none", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "auto", iteration = 1))
-        assertEquals("low", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "auto", iteration = 2))
-        assertEquals("low", StreamingPlanner.resolveReasoningEffort("gpt-6.3-astra", "auto", iteration = 1))
-        assertEquals("medium", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "medium", iteration = 1))
+        // Only a stall raises automatic Terra effort.
+        assertEquals("none", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "auto", stalled = false))
+        assertEquals("low", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "auto", stalled = true))
+        assertEquals("low", StreamingPlanner.resolveReasoningEffort("gpt-6.3-astra", "auto", stalled = false))
+        assertEquals("medium", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "medium", stalled = false))
 
         val chatGpt = ChatGptAuth(
             clientId = "app_1",
@@ -558,7 +558,7 @@ class LiveMemoryTest {
             withTimeout(2_000L) { cancelReceived.await() }
             assertTrue("WebSocket must stay warm across mid-stream cancellation", planner.isWebSocketWarm)
 
-            // 3. Turn 2 (iteration 2 -> effort=low) reuses the EXACT SAME WS and never sees stale Turn 1 commands!
+            // 3. Turn 2 (healthy progress) reuses the EXACT SAME WS and never sees stale Turn 1 commands!
             val req2 = req1.copy(goal = "open github instead", iteration = 2, imageDetail = "auto")
             val turn2Events = planner.streamPlan(req2, prefs).toList()
             planner.close()
@@ -575,13 +575,15 @@ class LiveMemoryTest {
             assertEquals("priority", p1["service_tier"]!!.jsonPrimitive.content)
             val content1 = p1["input"]!!.jsonArray[0].jsonObject["content"]!!.jsonArray
             val text1 = content1[0].jsonObject["text"]!!.jsonPrimitive.content
-            assertTrue(text1.contains("[4] Edit \"Address bar\""))
-            assertTrue(text1.contains("2s gap missing"))
+            val latest = content1.last().jsonObject["text"]!!.jsonPrimitive.content
+            assertFalse(text1.contains("Address bar"))
+            assertTrue(latest.contains("[4] Edit \"Address bar\""))
+            assertTrue(latest.contains("2s gap missing"))
             assertTrue(text1.contains("Whenever I say next"))
             assertEquals("low", content1[1].jsonObject["detail"]!!.jsonPrimitive.content)
 
             val p2 = createPayloads[1]
-            assertEquals("low", p2["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
+            assertEquals("none", p2["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
             val content2 = p2["input"]!!.jsonArray[0].jsonObject["content"]!!.jsonArray
             assertEquals("auto", content2[1].jsonObject["detail"]!!.jsonPrimitive.content)
 

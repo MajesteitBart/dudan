@@ -39,6 +39,9 @@ use crate::privacy;
 use crate::protocol::{MonitorInfo, RectDto, WindowInfo};
 
 mod apps_folder;
+#[path = "verified_typing.rs"]
+mod verified_typing;
+pub(crate) use verified_typing::UNVERIFIED as TYPING_UNVERIFIED;
 
 /// `dwExtraInfo` tag stamped on every event Dudan injects so our low-level hooks
 /// ignore Dudan's own input and only trip on real physical user mouse/keyboard input.
@@ -889,7 +892,8 @@ fn advance_typing(ticket: &mut Ticket, foreground: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Lossless per-character typing with native virtual-key injection for standard layout characters
+/// Batch literal text in a verified UIA field. Otherwise use per-character typing with
+/// native virtual-key injection for standard layout characters
 /// (paced key-hold + Shift-settle with 1ms timer resolution) and paced `KEYEVENTF_UNICODE`
 /// fallback (22ms/code-unit) for dead keys, accented/non-ASCII characters, and surrogate pairs so
 /// Windows 11 WinUI 3 / RichEditD2DPT editors (such as Notepad) never drop, shift-corrupt, or
@@ -900,6 +904,9 @@ pub fn type_text(
     foreground: u64,
 ) -> Result<(), String> {
     action.check_start()?;
+    if verified_typing::try_type(text, action, foreground)? {
+        return Ok(());
+    }
     let mut typing = Ticket::lease(
         action.ticket.id,
         action.ticket.gen,
@@ -1002,7 +1009,8 @@ fn line_break_inputs() -> [INPUT; 4] {
 
 /// Complete Win32 virtual key parser supporting any keyboard chord (modifiers + key).
 pub fn parse_vk(token: &str) -> Option<(u16, bool)> {
-    let t = token.trim().to_ascii_lowercase();
+    let lower = token.trim().to_ascii_lowercase();
+    let t = lower.strip_prefix("vk_").unwrap_or(&lower);
     let extended = |vk: u16| (vk, true);
     let normal = |vk: u16| (vk, false);
     if t.len() == 1 {
@@ -1014,7 +1022,18 @@ pub fn parse_vk(token: &str) -> Option<(u16, bool)> {
             return Some(normal(b as u16));
         }
     }
-    match t.as_str() {
+    match t {
+        "back" if lower == "vk_back" => Some(normal(0x08)),
+        "menu" if lower == "vk_menu" => Some(normal(0xA4)),
+        "multiply" => Some(normal(0x6A)),
+        "add" => Some(normal(0x6B)),
+        "subtract" => Some(normal(0x6D)),
+        "decimal" => Some(normal(0x6E)),
+        "divide" => Some(extended(0x6F)),
+        name if name.starts_with("numpad") && name.len() == 7 => name[6..]
+            .parse::<u16>()
+            .ok()
+            .map(|digit| normal(0x60 + digit)),
         "ctrl" | "control" | "lctrl" => Some(normal(0xA2)),
         "rctrl" | "rightctrl" | "right_ctrl" => Some(extended(0xA3)),
         "alt" | "option" | "lalt" => Some(normal(0xA4)),
@@ -1062,11 +1081,11 @@ pub fn parse_vk(token: &str) -> Option<(u16, bool)> {
         "f22" => Some(normal(0x85)),
         "f23" => Some(normal(0x86)),
         "f24" => Some(normal(0x87)),
-        "plus" | "=" | "equals" | "equal" => Some(normal(0xBB)),
-        "minus" | "-" | "dash" => Some(normal(0xBD)),
+        "plus" | "+" | "=" | "equals" | "equal" | "oem_plus" => Some(normal(0xBB)),
+        "minus" | "-" | "dash" | "oem_minus" => Some(normal(0xBD)),
         "comma" | "," => Some(normal(0xBC)),
         "period" | "." | "dot" => Some(normal(0xBE)),
-        "slash" | "/" => Some(normal(0xBF)),
+        "slash" | "/" | "oem_2" => Some(normal(0xBF)),
         "backslash" | "\\" => Some(normal(0xDC)),
         "semicolon" | ";" => Some(normal(0xBA)),
         "quote" | "'" | "apostrophe" => Some(normal(0xDE)),
@@ -1091,24 +1110,58 @@ pub fn parse_vk(token: &str) -> Option<(u16, bool)> {
     }
 }
 
+fn parse_chord(chord: &str) -> Result<Vec<(u16, bool)>, String> {
+    parse_chord_with_layout(chord, |symbol| unsafe {
+        VkKeyScanExW(symbol as u16, foreground_keyboard_layout())
+    })
+}
+
+fn parse_chord_with_layout(
+    chord: &str,
+    lookup: impl Fn(char) -> i16,
+) -> Result<Vec<(u16, bool)>, String> {
+    let mut keys: Vec<(u16, bool)> = Vec::new();
+    let mut rest = chord.trim();
+    loop {
+        let (part, tail) = if rest == "+" {
+            (rest, None)
+        } else if let Some((head, tail)) = rest.split_once('+') {
+            (head, Some(tail.trim()))
+        } else {
+            (rest, None)
+        };
+        // Literal symbols can require Shift on the foreground layout. Never synthesize
+        // Ctrl or Alt, or silently substitute a keypad operator in a shortcut.
+        let part = part.trim();
+        let key = if part == "*" || (keys.is_empty() && (part == "+" || part.eq_ignore_ascii_case("plus"))) {
+            let mapped = lookup(if part == "*" { '*' } else { '+' }) as u16;
+            let vk = mapped & 0xFF;
+            if mapped >> 8 > 1 || vk == 0 || (0x60..=0x6F).contains(&vk) {
+                return Err("unknown_key".into());
+            }
+            if mapped >> 8 == 1 && !keys.iter().any(|key| matches!(key.0, 0xA0 | 0xA1)) {
+                keys.push((0xA0, false));
+            }
+            (vk, false)
+        } else {
+            parse_vk(part).ok_or("unknown_key")?
+        };
+        if keys.len() >= 5 || keys.contains(&key)
+            || (tail.is_some() && !matches!(key.0, 0xA0..=0xA5 | 0x5B | 0x5C))
+        {
+            return Err("invalid_chord".into());
+        }
+        keys.push(key);
+        match tail {
+            Some(next) => rest = next,
+            None => return Ok(keys),
+        }
+    }
+}
+
 pub fn press_chord(chord: &str, guard: &Action<'_>) -> Result<(), String> {
     guard.check_start()?;
-    let parts: Vec<&str> = chord
-        .split('+')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
-        return Err("empty key chord".to_string());
-    }
-    if parts.len() > 8 {
-        return Err("key chord too long".into());
-    }
-    let mut keys = Vec::with_capacity(parts.len());
-    for part in parts {
-        let parsed = parse_vk(part).ok_or("unknown key")?;
-        keys.push(parsed);
-    }
+    let keys = parse_chord(chord)?;
     let mut events = Vec::with_capacity(keys.len() * 2);
     for &(vk, ext) in &keys {
         let flags = if ext {
@@ -1856,6 +1909,36 @@ mod tests {
             })
             .is_err());
             assert_eq!(attempts, [2 * count as usize, 1]);
+        }
+    }
+
+    #[test]
+    fn operator_keys_and_chords_are_one_batch() {
+        for (name, key) in [
+            ("VK_MULTIPLY", (0x6A, false)),
+            ("VK_ADD", (0x6B, false)),
+            ("VK_SUBTRACT", (0x6D, false)),
+            ("VK_DIVIDE", (0x6F, true)),
+            ("-", (0xBD, false)),
+            ("/", (0xBF, false)),
+            ("VK_OEM_2", (0xBF, false)),
+        ] {
+            assert_eq!(parse_chord(name), Ok(vec![key]));
+        }
+        assert_eq!(parse_chord("ctrl++"), Ok(vec![(0xA2, false), (0xBB, false)]));
+        assert_eq!(parse_chord("ctrl+/"), Ok(vec![(0xA2, false), (0xBF, false)]));
+        assert_eq!(parse_chord("shift+/"), Ok(vec![(0xA0, false), (0xBF, false)]));
+        assert_eq!(parse_chord("ctrl+slash"), parse_chord("ctrl+/"));
+        assert_eq!(parse_chord("shift+slash"), parse_chord("shift+/"));
+        let layout = |symbol| if symbol == '*' { 0x138 } else { 0x1BB };
+        assert_eq!(parse_chord_with_layout("*", layout), Ok(vec![(0xA0, false), (0x38, false)]));
+        assert_eq!(parse_chord_with_layout("+", layout), Ok(vec![(0xA0, false), (0xBB, false)]));
+        assert_eq!(parse_chord_with_layout("*", |_| 0xDC), Ok(vec![(0xDC, false)]));
+        assert!(parse_chord_with_layout("*", |_| -1).is_err());
+        assert_eq!(parse_vk("VK_NUMPAD8"), Some((0x68, false)));
+        assert_eq!(parse_vk("VK_DECIMAL"), Some((0x6E, false)));
+        for invalid in ["", "ctrl+", "ctrl++r", "ctrl+ctrl+x", "r+enter", "ctrl+unknown"] {
+            assert!(parse_chord(invalid).is_err());
         }
     }
 
