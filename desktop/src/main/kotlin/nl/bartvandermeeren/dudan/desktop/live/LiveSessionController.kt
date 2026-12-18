@@ -3020,8 +3020,9 @@ class LiveSessionController(
                     finishTier3Overlay(run)
                     return
                 }
-                if (conversation.active) conversation.notice(ConversationState.Notice.Routing)
-                val msg = if (conversation.active) liveText("Action interrupted.", "Actie onderbroken.") else e.message?.take(100) ?: "Couldn't complete that action. Try again."
+                val panel = e is SystemPanelHidden
+                if (conversation.active) conversation.notice(if (panel) ConversationState.Notice.SystemPanel else ConversationState.Notice.Routing)
+                val msg = if (conversation.active && !panel) liveText("Action interrupted.", "Actie onderbroken.") else e.message?.take(100) ?: "Couldn't complete that action. Try again."
                 val detail = e.message?.take(120)?.let { " (${e.javaClass.simpleName}: $it)" }.orEmpty()
                 _state.update { it.copy(phase = LivePhase.Error, statusText = msg) }
                 appendLog("Error: $msg$detail")

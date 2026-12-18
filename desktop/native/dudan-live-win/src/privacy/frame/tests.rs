@@ -57,6 +57,30 @@ fn task_dialog_and_parent_survive_but_gaps_unowned_documents_and_overlays_do_not
 }
 
 #[test]
+fn shell_panels_are_distinct_from_tooltips_and_toasts_and_never_grant_a_frame() {
+    let display = Bounds(0, 0, 600, 400);
+    for class in [
+        "Windows.UI.Core.CoreWindow",
+        "Shell_TrayWnd",
+        "TaskSwitcherWnd",
+        "MultitaskingViewFrame",
+        "ControlCenterWindow",
+        "NotificationCenterWindow",
+    ] {
+        assert!(system_panel(class));
+        let mut panel = window(1, 21, display);
+        panel.private = notification_surface(class);
+        for whole in [false, true] {
+            assert!(Mask::plan(display, 1, std::slice::from_ref(&panel), whole).is_none());
+        }
+    }
+    for class in ["ToastWnd", "tooltips_class32"] {
+        assert!(!system_panel(class));
+        assert!(notification_surface(class));
+    }
+}
+
+#[test]
 fn full_monitor_still_hides_shell_and_other_process_tools() {
     let area = Bounds(0, 0, 600, 400);
     let task = window(1, 11, Bounds(0, 0, 200, 400));

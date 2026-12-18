@@ -796,6 +796,7 @@ class NativeHelperClient(
             if (isGuardedInput) releaseTokenThrough(payload["gen"]?.jsonPrimitive?.longOrNull, owner)
             val err = resp["error"]?.jsonPrimitive?.contentOrNull ?: "Unknown helper error"
             if (err == "capture_blocked") throw HelperCaptureBlockedException()
+            if (err == "system_panel_hidden") throw SystemPanelHidden()
             error(err)
         }
         return resp["data"] ?: buildJsonObject {}

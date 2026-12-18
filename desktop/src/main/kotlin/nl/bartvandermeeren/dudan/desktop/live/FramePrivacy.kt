@@ -3,6 +3,9 @@ package nl.bartvandermeeren.dudan.desktop.live
 import java.security.MessageDigest
 import java.util.Base64
 import nl.bartvandermeeren.dudan.desktop.liveText
+import nl.bartvandermeeren.dudan.desktop.message
+
+internal class SystemPanelHidden : IllegalStateException(ConversationState.Notice.SystemPanel.message())
 
 internal data class FrameMask(
     val frameId: Long,

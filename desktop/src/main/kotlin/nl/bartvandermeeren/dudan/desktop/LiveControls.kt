@@ -76,6 +76,10 @@ internal fun ConversationState.Notice.message() = when (this) {
         "No screen image available. Check that Windows is unlocked and the active window allows capture.",
         "Geen schermbeeld beschikbaar. Controleer of Windows ontgrendeld is en het actieve venster opnames toestaat.",
     )
+    ConversationState.Notice.SystemPanel -> liveText(
+        "I can’t look at the Start menu or system panels. I’ll open apps another way.",
+        "Ik kan het startmenu en de systeempanelen niet bekijken. Ik open apps op een andere manier.",
+    )
     ConversationState.Notice.ShareFirst -> liveText(
         "Say “Share screen” to let Dudan operate Windows.",
         "Zeg “Deel scherm” om Dudan Windows te laten bedienen.",

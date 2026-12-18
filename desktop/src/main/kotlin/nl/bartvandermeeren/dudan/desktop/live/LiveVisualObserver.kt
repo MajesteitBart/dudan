@@ -622,6 +622,7 @@ class LiveVisualObserver internal constructor(
                 includeWindows = includeWindows,
                 maxWidth = config.snapshotMaxWidth,
                 quality = config.snapshotQuality,
+                reportSystemPanel = includeImage,
             )
             freshCaptureSucceeded = captured != null
             false
@@ -691,6 +692,7 @@ class LiveVisualObserver internal constructor(
         includeWindows: Boolean = true,
         maxWidth: Int = config.snapshotMaxWidth,
         quality: Int = config.snapshotQuality,
+        reportSystemPanel: Boolean = false,
     ): HelperFrame? {
         val (myGen, epoch) = synchronized(lock) {
             if (!isActivelyConsentedLocked() || !helper.isRunning) return null
@@ -713,6 +715,7 @@ class LiveVisualObserver internal constructor(
                     publishStateLocked()
                 }
             }
+            if (reportSystemPanel && err is SystemPanelHidden) throw err
             return null
         }
         val frame = result.getOrThrow()

@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const UNAVAILABLE: &str = "frame_mask_unavailable";
+pub const SYSTEM_PANEL: &str = "system_panel_hidden";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Bounds(i32, i32, i32, i32);
@@ -100,7 +101,7 @@ struct Window {
 
 // Windows shell surfaces can take focus (Win+N) and do not consistently have
 // text, owners or the tool-window style. Never consult localized titles.
-fn notification_surface(class: &str) -> bool {
+fn system_panel(class: &str) -> bool {
     matches!(
         class,
         "Windows.UI.Core.CoreWindow"
@@ -113,11 +114,14 @@ fn notification_surface(class: &str) -> bool {
             | "XamlExplorerHostIslandWindow"
             | "NativeHWNDHost"
             | "ActionCenterWindow"
-            | "ToastWnd"
-            | "ToastWindow"
             | "NotificationCenterWindow"
-            | "tooltips_class32"
+            | "MultitaskingViewFrame"
+            | "TaskSwitcherWnd"
     )
+}
+
+fn notification_surface(class: &str) -> bool {
+    system_panel(class) || matches!(class, "ToastWnd" | "ToastWindow" | "tooltips_class32")
 }
 
 fn class_name(hwnd: HWND) -> Option<String> {
@@ -230,7 +234,8 @@ pub struct Mask {
 impl Mask {
     pub fn observe(area: RectDto, foreground: u64, whole: bool) -> Result<Self, String> {
         let rows = windows(whole)?;
-        if foreground == 0 || unsafe { GetForegroundWindow() }.0 as usize as u64 != foreground {
+        let focused = unsafe { GetForegroundWindow() };
+        if foreground == 0 || focused.0 as usize as u64 != foreground {
             return Err(UNAVAILABLE.into());
         }
         let bounds = Bounds(
@@ -239,7 +244,13 @@ impl Mask {
             area.x.saturating_add(area.width),
             area.y.saturating_add(area.height),
         );
-        Self::plan(bounds, foreground, &rows, whole).ok_or_else(|| UNAVAILABLE.to_string())
+        Self::plan(bounds, foreground, &rows, whole).ok_or_else(|| {
+            if class_name(focused).as_deref().is_some_and(system_panel) {
+                SYSTEM_PANEL.to_string()
+            } else {
+                UNAVAILABLE.to_string()
+            }
+        })
     }
 
     // EnumWindows returns topmost first. Only the focused ownership group can

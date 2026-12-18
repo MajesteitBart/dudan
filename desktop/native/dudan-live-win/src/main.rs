@@ -774,7 +774,10 @@ fn worker_command(
                 lease_steps,
                 allow_hwnd_change,
             )
-            .map_err(|_| privacy::BLOCKED)?;
+            .map_err(|reason| match reason.as_str() {
+                privacy::frame::SYSTEM_PANEL => privacy::frame::SYSTEM_PANEL,
+                _ => privacy::BLOCKED,
+            })?;
         if gen.is_some() {
             guard.check_action_allowed(gen)?;
             *latest = Some(ticket);

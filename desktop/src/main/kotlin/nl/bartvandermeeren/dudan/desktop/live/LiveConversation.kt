@@ -28,7 +28,7 @@ data class ConversationState(
     val activeRules: List<LiveRule> = emptyList(),
 ) {
     enum class ReplyKind { Message, Question, Completed }
-    enum class Notice { Funding, Quota, Connection, Protected, ShareFirst, Routing, Handoff, Helper }
+    enum class Notice { Funding, Quota, Connection, Protected, SystemPanel, ShareFirst, Routing, Handoff, Helper }
 }
 
 private val focusPrefix = Regex(
@@ -528,7 +528,7 @@ internal class LiveConversation(
             LiveTrace.current()?.event("route.failed", "kind" to err.javaClass.simpleName)
             System.err.println("[LiveConversation.launchRoute] ${err::class.simpleName}: ${err.message}")
             ensureActive()
-            notice(ConversationState.Notice.Routing)
+            notice(if (err is SystemPanelHidden) ConversationState.Notice.SystemPanel else ConversationState.Notice.Routing)
         } finally {
             if (thinking && generation == started) mutable.update { it.copy(thinking = it.thinking - 1) }
         }
