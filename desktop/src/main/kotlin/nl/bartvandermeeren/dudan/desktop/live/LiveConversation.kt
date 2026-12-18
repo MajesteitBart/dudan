@@ -128,6 +128,8 @@ internal class LiveConversation(
     private val stopCues: () -> Unit = {},
     private val localSpeech: (((SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
     private val debugTrace: LiveTrace? = null,
+    // Integration seam for LiveRuleEngine::matchesStableTrigger. Only reserve the matching trigger.
+    private val matchesStableTrigger: (String) -> Boolean = { ruleEngine.matchTrigger(it) != null },
 ) {
     private val codes = java.security.SecureRandom()
     private val mutable = MutableStateFlow(ConversationState())
@@ -155,7 +157,14 @@ internal class LiveConversation(
     private var orderOffset = 0L
     private var retriedAt: Long? = null
     private var sequence = 0L
+    private val deciding = mutableMapOf<Long, Job>()
     private var accepted = 0L
+        set(value) {
+            field = value
+            // Acknowledgements never advance this boundary. A real correction can retire a
+            // slow decision even if the provider has yet to send its first response byte.
+            deciding.filterKeys { it < value }.values.toList().forEach { it.cancel() }
+        }
     private var currentRisk = ActionRisk.Safe
     internal val goals = GoalStack()
     private val provisional = ProvisionalRoute()
@@ -319,6 +328,8 @@ internal class LiveConversation(
 
     private suspend fun refreshContextAndKeywords() {
         if (!helper.isRunning || !state.value.connected) return
+        val goal = goals.current
+        val observedAt = System.nanoTime() / 1_000_000L
         val windows = if (!state.value.sharing) emptyList() else runCatching { helper.listWindows() }
             .onFailure { if (it is CancellationException) throw it }
             .getOrDefault(emptyList())
@@ -329,6 +340,9 @@ internal class LiveConversation(
         if (state.value.sharing) {
             val focused = windows.firstOrNull { it.focused }
             if (focused != null) {
+                if (goal != null && goal === goals.current) {
+                    goals.observe(GoalAnchor(focused.hwnd, focused.process, focused.title, observedAt))
+                }
                 val key = "${focused.hwnd}|${focused.title}"
                 if (key != lastObservedWindowKey) {
                     lastObservedWindowKey = key
@@ -640,6 +654,7 @@ internal class LiveConversation(
         if (!final) {
             if (turn.number < accepted) return skipped("superseded")
             if (turn.takenOver) return
+            provisional.reconcile(turn.number, text)
             if (state.value.localOnly) {
                 if (earlyActionableClause != null && text.startsWith(earlyActionableClause, true)) {
                     val tail = afterPrefix(text.drop(earlyActionableClause.length))
@@ -649,8 +664,9 @@ internal class LiveConversation(
                 }
                 return
             }
-            if (!earlyActionableClause.isNullOrBlank()) {
-                routeStable(turn, text, stable, clause, earlyActionableClause, isLikelySensitive)
+            val prefix = earlyActionableClause?.takeIf { it.isNotBlank() } ?: clause.trim()
+            if (prefix.isNotBlank()) {
+                routeStable(turn, text, stable, clause, prefix, isLikelySensitive, earlyActionableClause != null)
                 return
             }
             if (turn.approval == null && text.endsWith('.') && liveCountChange(text) != null &&
@@ -661,7 +677,9 @@ internal class LiveConversation(
                 ruleEngine.allRules().isEmpty() &&
                 research?.preview(turn.number, text, stable, allowNavigation = state.value.sharing) == true
             ) return
-            probe(turn, stable.trim(), clause, earlyActionableClause, isLikelySensitive)
+            if (state.value.sharing && !acting() && !isLikelySensitive && !turn.omitSpeech) {
+                controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), stable.trim())
+            }
             return
         }
         trace("turn.${turn.number}.final")
@@ -806,10 +824,16 @@ internal class LiveConversation(
             // Resolve an explicit self-repair only after the whole turn has arrived.
             // Neither quoted dictation nor a mention of another app is a first command.
             val semantic = if (state.value.localOnly) null else {
-                if (state.value.sharing && !acting() && !addressed.containsMatchIn(remaining)) {
-                    controls?.prepare(this, remaining)
+                if (state.value.sharing && !addressed.containsMatchIn(remaining) && !turn.omitSpeech) {
+                    controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), remaining)
                 }
-                val decision = decide(remaining)
+                val job = coroutineContext.job
+                deciding[turn.number] = job
+                val decision = try {
+                    decide(remaining, hadApproval = turn.approval != null)
+                } finally {
+                    deciding.remove(turn.number, job)
+                }
                 ensureActive()
                 if (turn.number < accepted) return@launchRoute skipped("superseded")
                 if (decision.intent !in listOf(ConversationIntent.Start, ConversationIntent.Replace) ||
@@ -1050,7 +1074,7 @@ internal class LiveConversation(
         }
     }
 
-    private suspend fun decide(text: String, stableClause: String? = null): DecisionOutput {
+    private suspend fun decide(text: String, stableClause: String? = null, hadApproval: Boolean = false): DecisionOutput {
         val obs = visuals.latestObservation()
         val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.activeContextRules().map { it.action }
@@ -1059,7 +1083,7 @@ internal class LiveConversation(
             partial = stableClause != null,
             stableClause = stableClause,
             previousGoals = if (state.value.sharing) goals.choices() else emptyList(),
-            pending = approvals.pending.value != null,
+            pending = hadApproval || approvals.pending.value != null,
             assignments = if (!addressed.containsMatchIn(text)) emptyList()
             else handoff?.assignments().orEmpty().takeLast(8).map { it.id to it.title },
             recentVisualChanges = recentVisuals,
@@ -1111,17 +1135,22 @@ internal class LiveConversation(
 
     private fun routeStable(
         turn: Utterance, text: String, stable: String, clause: String, prefix: String, sensitive: Boolean,
+        actionable: Boolean,
     ) {
-        if (!state.value.sharing || !text.startsWith(prefix, true) || text.length > 2000 ||
+        if (!state.value.sharing || !StableClausePolicy.stillPresent(text, prefix) || text.length > 2000 ||
             hasActiveClarkLead(turn) || hasActiveRuleLead(turn) || turn.omitSpeech ||
-            turn.focusUncertain || turn.executedPrefix != null || turn.focused != null
+            turn.focusUncertain || turn.executedPrefix != null || turn.focused != null ||
+            matchesStableTrigger(prefix)
         ) return
-        provisional.offer(turn.number, text) {
+        if (!sensitive && !addressed.containsMatchIn(text)) {
+            controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), prefix)
+        }
+        provisional.offer(turn.number, prefix) {
             scope.launch(routing + LiveTrace.context(), start = CoroutineStart.UNDISPATCHED) {
                 val working = acting() || approvals.pending.value != null
-                val result = decide(text, prefix)
+                val result = decide(text, prefix, hadApproval = turn.approval != null)
                 ensureActive()
-                if (turn.latest != text || turn.number < accepted || turn.takenOver ||
+                if (!StableClausePolicy.stillPresent(turn.latest, prefix) || turn.number < accepted || turn.takenOver ||
                     !state.value.sharing || state.value.paused || turn.number < sequence
                 ) return@launch
                 when (StableClausePolicy.effect(result, working)) {
@@ -1132,18 +1161,22 @@ internal class LiveConversation(
                     }
                     StableClausePolicy.Effect.Redirect -> {
                         accepted = turn.number
+                        release()
                         approvals.invalidate()
+                        if (result.intent == ConversationIntent.Replace) {
+                            GoalAnchor.from(visuals.latestObservation())?.let(goals::observe)
+                            goals.suspendCurrent()
+                        }
                         memory.task.sendingMessage = false
                         controls?.clear()
                         visuals.invalidateActions("steering")
-                        release()
                     }
                     StableClausePolicy.Effect.Start -> Unit
                 }
                 if (sensitive || turn.approval != null || result.risk != ActionRisk.Safe ||
-                    isConsequentialUtterance(text) || ruleEngine.matchTrigger(prefix) != null
+                    isConsequentialUtterance(turn.latest) || matchesStableTrigger(prefix)
                 ) return@launch
-                probe(turn, stable.trim(), clause, prefix, false)
+                probe(turn, stable.trim(), clause, prefix.takeIf { actionable }, false)
             }
         }
     }
@@ -1551,13 +1584,14 @@ internal class LiveConversation(
         if (currentlyActing || turn.approval != null || returning != null) controls?.clear()
         // An ordinary correction can withdraw the request. Only the semantic send decision
         // can keep the countdown on a clarification, never the previous risk level alone.
-        memory.task.sendingMessage = decision.intent == ConversationIntent.SendMessage
+        memory.task.sendingMessage = decision.intent == ConversationIntent.SendMessage && turn.approval == null
         accepted = turn.number
         mutable.update { it.copy(pendingQuestion = "", reply = "", notice = null) }
         replies?.cancel()
         memory.add("user", "\n$text")
         approvals.invalidate()
         currentRisk = when {
+            decision.intent == ConversationIntent.Retarget -> ActionRisk.Irreversible
             correction && currentRisk == ActionRisk.Irreversible -> currentRisk
             decision.intent != ConversationIntent.ReadOnly && isConsequentialUtterance(text) -> ActionRisk.Irreversible
             else -> decision.risk

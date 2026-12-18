@@ -63,21 +63,21 @@ internal suspend inline fun <T> OkHttpClient.decisionResponse(
     reader.invokeOnCompletion { if (it != null) call.cancel() }
     try {
         call.execute().use { response ->
-        response.checkModelStatus(trace)
-        val raw = response.body?.string().orEmpty()
-        trace?.response(raw)
-        parse(raw).also { result ->
-            when (result) {
-                is DecisionOutput -> trace?.event(
-                    "decision.result", "route" to result.route.name, "intent" to result.intent?.name,
-                    "confidence" to result.confidence, "risk" to result.risk.name,
-                )
-                is TargetSelectionResult -> trace?.event(
-                    "target.result", "outcome" to result.outcome.name, "controlId" to result.controlId,
-                    "confidence" to result.confidence,
-                )
+            response.checkModelStatus(trace)
+            val raw = response.body?.string().orEmpty()
+            trace?.response(raw)
+            parse(raw).also { result ->
+                when (result) {
+                    is DecisionOutput -> trace?.event(
+                        "decision.result", "route" to result.route.name, "intent" to result.intent?.name,
+                        "confidence" to result.confidence, "risk" to result.risk.name,
+                    )
+                    is TargetSelectionResult -> trace?.event(
+                        "target.result", "outcome" to result.outcome.name, "controlId" to result.controlId,
+                        "confidence" to result.confidence,
+                    )
+                }
             }
-        }
         }
     } finally {
         reader.complete()

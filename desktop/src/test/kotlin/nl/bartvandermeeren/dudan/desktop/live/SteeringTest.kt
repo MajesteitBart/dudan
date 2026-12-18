@@ -98,6 +98,7 @@ class SteeringTest {
                 execute = { goal, _ -> dispatched += goal },
                 executeLocal = { _, text -> early += text; LocalActionOutcome.Ready },
                 focus = { _, query -> early += query },
+                matchesStableTrigger = { it.equals("next", ignoreCase = true) },
                 answer = { _, _ -> "" }, nowMs = { scope.testScheduler.currentTime },
             )
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fixture"), shareImmediately = true)
@@ -130,8 +131,10 @@ class SteeringTest {
         val start = currentTime
         val words = "De atlas liever, the map by the coast."
         live.stableClauses.offer("redirect", 3, 1, words, words, false)
+        advanceTimeBy(25)
+        live.stableClauses.offer("redirect", 3, 2, "$words That blue one.", words, false)
         assertEquals(words, fixture.inputs.last().conversation?.stableClause)
-        advanceTimeBy(38)
+        advanceTimeBy(13)
         assertEquals(37L, cancelledAt - start)
         advanceTimeBy(1_001)
         assertTrue(commands.isEmpty())
@@ -161,8 +164,49 @@ class SteeringTest {
         fixture.approvals.respond(old.id, true)
         live.speech("Actually for Noor. Just show the draft.", true, "new")
         runCurrent()
+        assertTrue(fixture.inputs.last().conversation!!.pending)
         assertFalse(fixture.memory.task.sendingMessage)
         assertFalse(fixture.dispatched.single().contains("Alex"))
+        live.stop()
+    }
+
+    @Test fun matchingRuleAndRetractedClauseCannotSupersedeWork() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.active = backgroundScope.launch { awaitCancellation() }
+        fixture.decide = { delay(50); ConversationIntent.Replace }
+        live.stableClauses.offer("shortcut", 1, 1, "Next", "Next", false)
+        assertTrue(fixture.inputs.isEmpty())
+        live.stableClauses.offer("new", 2, 1, "Open Art", "Open Art", false)
+        advanceTimeBy(10)
+        live.speech("Open Artemis", false, "new", revision = 2)
+        advanceTimeBy(60)
+        assertTrue(fixture.active!!.isActive)
+        assertTrue(fixture.early.isEmpty())
+        assertEquals(0, fixture.releases)
+        live.stop()
+    }
+
+    @Test fun onlyAnAcceptedChangeCancelsASlowFinal() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        var ended = false
+        fixture.decide = { input ->
+            when (input.utterance) {
+                "First" -> try { awaitCancellation() } finally { ended = true }
+                "Fine" -> ConversationIntent.Ignore
+                else -> ConversationIntent.Start
+            }
+        }
+        live.speech("First", true, "old")
+        runCurrent()
+        live.speech("Fine", true, "aside")
+        runCurrent()
+        assertFalse(ended)
+        live.speech("Use the blue one", true, "new")
+        runCurrent()
+        assertTrue(ended)
+        assertEquals(listOf("Use the blue one"), fixture.dispatched)
         live.stop()
     }
 

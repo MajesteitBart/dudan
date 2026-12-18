@@ -226,13 +226,14 @@ class LiveConversationTest {
             assertEquals(listOf("show me the issues we missed last week"), desktopGoals)
             assertTrue(working)
 
-            // 2. Casual aside while acting MUST NOT pause OR hit Decisions on partial!
+            // 2. A stable aside is classified while work continues. Raw speech alone does nothing.
             decisionCalls.clear()
             conversation.speech("No, that's fine", final = false, id = "t2", clause = "No, that's fine", revision = 1)
             yield()
             assertTrue("Aside must not stop work", working)
             assertTrue("Aside partial must not trigger release", releases.isEmpty())
-            assertTrue("Aside partial must skip Decisions completely", decisionCalls.isEmpty())
+            assertEquals(listOf("P:No, that's fine"), decisionCalls)
+            decisionCalls.clear()
 
             conversation.speech("Nee, het andere venster", final = false, id = "t3", revision = 1)
             yield()

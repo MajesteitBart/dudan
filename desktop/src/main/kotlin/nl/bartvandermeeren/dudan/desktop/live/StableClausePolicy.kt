@@ -12,6 +12,10 @@ internal fun interface StableClauseSink {
 internal object StableClausePolicy {
     enum class Effect { Wait, Withdraw, Redirect, Start }
 
+    fun stillPresent(transcript: String, prefix: String): Boolean =
+        prefix.isNotBlank() && transcript.startsWith(prefix, true) &&
+            (transcript.length == prefix.length || !transcript[prefix.length].isLetterOrDigit())
+
     fun effect(decision: DecisionOutput, acting: Boolean): Effect {
         if (!decision.forMe || decision.route != LiveRoute.ScreenAction) return Effect.Wait
         return when (decision.intent) {
@@ -41,12 +45,16 @@ internal class ProvisionalRoute {
     private var words = ""
     private var job: Job? = null
 
-    fun offer(number: Long, transcript: String, launch: () -> Job) {
-        if (number < order || (number == order && transcript == words)) return
+    fun offer(number: Long, clause: String, launch: () -> Job) {
+        if (number < order || (number == order && clause == words)) return
         job?.cancel()
         order = number
-        words = transcript
+        words = clause
         job = launch()
+    }
+
+    fun reconcile(number: Long, transcript: String) {
+        if (number == order && !StableClausePolicy.stillPresent(transcript, words)) discard(number)
     }
 
     fun discard(number: Long? = null) {
