@@ -81,7 +81,13 @@ internal fun agentBarState(
     }
     if (session.paused) return AgentBarState(BarMode.Paused, liveText("Paused", "Gepauzeerd"))
     if (session.active && !session.connected) return AgentBarState(BarMode.Paused, liveText("Connecting…", "Verbinden…"))
-    return AgentBarState(BarMode.Listening)
+    val count = session.activeRules.size
+    val rules = when (count) {
+        0 -> ""
+        1 -> liveText("1 rule", "1 regel")
+        else -> liveText("$count rules", "$count regels")
+    }
+    return AgentBarState(BarMode.Listening, rules)
 }
 
 private fun barPosition(monitor: HelperMonitor?, size: DpSize): WindowPosition {
@@ -177,7 +183,7 @@ internal fun AgentBar(
     val targetWidth = when {
         expanded -> 352.dp
         mode == BarMode.Done -> 54.dp
-        meter -> 96.dp
+        meter -> if (bar.text.isEmpty()) 96.dp else 108.dp + with(density) { layout.size.width.toDp() }
         away -> with(density) { layout.size.width.toDp() } + 42.dp
         else -> with(density) { layout.size.width.toDp() } + 78.dp
     }
@@ -215,6 +221,9 @@ internal fun AgentBar(
         } else if (meter) {
             LevelMeter(audioLevel, Modifier.align(Alignment.CenterStart).offset(x = 57.dp).size(21.dp, 16.dp)
                 .semantics { contentDescription = liveText("Listening", "Luisteren") })
+            if (bar.text.isNotEmpty()) {
+                BasicText(bar.text, Modifier.align(Alignment.CenterStart).offset(x = 90.dp), style = label, maxLines = 1)
+            }
         } else if (mode != BarMode.Done) {
             val available = (width - if (away) 42.dp else 78.dp).coerceAtLeast(0.dp)
             val rowWidth = minOf(available, with(density) { layout.size.width.toDp() })

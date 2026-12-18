@@ -164,6 +164,11 @@ class LiveControlsTest {
                     show(bar)
                     val meter = if (nl) "Luisteren" else "Listening"
                     onNodeWithContentDescription(meter).assertIsDisplayed()
+                    val rule = LiveRule("1", LiveRuleKind.Snap, "", "", "Zoom", "")
+                    val withRule = listening.copy(activeRules = listOf(rule))
+                    show(agentBarState(withRule, null, null)!!)
+                    onNodeWithText(if (nl) "1 regel" else "1 rule").assertIsDisplayed()
+                    onNodeWithContentDescription(meter).assertIsDisplayed()
                     val hearing = listening.copy(transcript = if (nl) "Open de map" else "Open the folder")
                     show(agentBarState(hearing, null, null)!!)
                     onNodeWithContentDescription(meter).assertIsDisplayed()
@@ -254,8 +259,8 @@ class LiveControlsTest {
                         LiveRule(
                             id = "rule_1",
                             kind = LiveRuleKind.VoiceTrigger,
-                            trigger = "next",
-                            normalizedTrigger = "next",
+                            trigger = if (nl) "volgende" else "next",
+                            normalizedTrigger = if (nl) "volgende" else "next",
                             action = if (nl) "Open het volgende ongelezen gesprek" else "Open the next unread conversation",
                             rawUtterance = "Whenever I say next, open the next unread conversation",
                         ),
@@ -266,6 +271,15 @@ class LiveControlsTest {
                             normalizedTrigger = "session",
                             action = if (nl) "Negeer alles ouder dan vorige maand" else "Ignore anything older than last month",
                             rawUtterance = "While we're doing this, ignore anything older than last month",
+                        ),
+                        LiveRule(
+                            id = "rule_3",
+                            kind = LiveRuleKind.Snap,
+                            trigger = "",
+                            normalizedTrigger = "",
+                            action = if (nl) "Verstuur het concept" else "Send the draft",
+                            condition = if (nl) "Als de ontvanger klopt" else "If the recipient matches",
+                            rawUtterance = "",
                             requiresApproval = true,
                         ),
                     )
@@ -321,6 +335,9 @@ class LiveControlsTest {
                     onNodeWithText(if (nl) "Microfoon pauzeren" else "Pause mic").performClick()
                     assertEquals(1, pauseToggled)
                     onNodeWithText(if (nl) "Microfoon hervatten" else "Resume mic").assertIsDisplayed()
+                    onNodeWithText(if (nl) "3. Vingerknip" else "3. Finger snap").performScrollTo().assertIsDisplayed()
+                    onNodeWithText(rules.last().condition).performScrollTo().assertIsDisplayed()
+                    onNodeWithText(rules.last().action).performScrollTo().assertIsDisplayed()
                     shot("live-controls-rules-$tag")
 
                     val removeLabel = if (nl) "Verwijder" else "Remove"
