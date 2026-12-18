@@ -43,6 +43,9 @@ internal data class AgentBarState(
     val pointing: Boolean = false,
 )
 
+internal val LiveSessionController.Overlay?.isWorking: Boolean
+    get() = this?.state == "acting" || this?.state == "working"
+
 internal fun agentBarState(
     session: ConversationState,
     approval: LiveApproval?,
@@ -50,7 +53,7 @@ internal fun agentBarState(
     pointing: Boolean = false,
 ): AgentBarState? {
     if (approval != null) return AgentBarState(BarMode.Confirm, approval.detail, approval)
-    val working = signal?.state == "acting" || signal?.state == "working"
+    val working = signal.isWorking
     if (!working && !session.paused) {
         if (session.transcript.isNotBlank()) return AgentBarState(BarMode.Hearing)
         if (session.thinking > 0) return AgentBarState(BarMode.Thinking, liveText("Thinking…", "Even denken…"))

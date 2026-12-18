@@ -135,7 +135,8 @@ internal fun ApplicationScope.LiveControlWindows(
     }
     if (bar != null) {
         val note = session.clarkNotifications.firstOrNull { it.id == bar.notification }
-        val link: (() -> Unit)? = if (note == null || openClarkThread == null) null else ({
+        // Keep the bar click-through while Dudan is sending desktop input.
+        val link: (() -> Unit)? = if (note == null || openClarkThread == null || signal.isWorking) null else ({
             openClarkThread(note.sessionId)
             live.conversation.dismissClarkNotification(note.id)
         })

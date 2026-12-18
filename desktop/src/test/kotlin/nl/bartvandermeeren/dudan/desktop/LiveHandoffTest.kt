@@ -44,6 +44,7 @@ import nl.bartvandermeeren.dudan.desktop.live.LiveAssignmentState
 import nl.bartvandermeeren.dudan.desktop.live.LiveClarkNotificationKind
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LiveReceipt
+import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
 import nl.bartvandermeeren.dudan.desktop.live.LiveStatus
 import nl.bartvandermeeren.dudan.ui.DudanRoot
 import nl.bartvandermeeren.dudan.ui.MainViewModel
@@ -293,6 +294,14 @@ class LiveHandoffTest {
                 profile.deleteRecursively()
             }
         }
+    }
+
+    @Test fun clarkLinkLeavesDesktopInputAloneWhileWorking() {
+        for (state in listOf("acting", "working")) {
+            assertTrue(LiveSessionController.Overlay(state, "", null).isWorking)
+        }
+        assertFalse(LiveSessionController.Overlay("done", "", null).isWorking)
+        assertFalse(null.isWorking)
     }
 
     @OptIn(ExperimentalTestApi::class)
