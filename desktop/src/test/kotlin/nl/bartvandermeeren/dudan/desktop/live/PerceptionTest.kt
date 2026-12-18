@@ -1,7 +1,9 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import kotlinx.serialization.json.Json
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import org.junit.Assert.*
 import org.junit.Test
@@ -93,6 +95,69 @@ class PerceptionTest {
         val popup = other.copy(hwnd = 39, layer = "popup", owner = 32, title = "")
         val menu = popup.copy(hwnd = 73, layer = "menu", zOrder = 1)
         assertEquals(menu, listOf(focused, popup, menu).windowTargets("ReefAtlas").single())
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun slowWindowCostsOneBudgetPerTurnAndOnlyThatWindowFallsBack() = runTest {
+        val calls = mutableListOf<Long?>()
+        val controls = LiveControlsLookup(object : LiveHelper by FakeLiveHelper() {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                calls.add(hwnd)
+                assertEquals(145L, timeoutMs)
+                if (hwnd == null) delay(500)
+                return UiElementListResult(hwnd = requireNotNull(hwnd))
+            }
+        }) { testScheduler.currentTime }
+        val turn = TurnControlReads()
+        val slow = HelperFrame(foregroundHwnd = 32)
+        assertTrue(turn.observe(controls) { slow }.second!!.timedOut)
+        assertEquals(175L, testScheduler.currentTime)
+        assertNull(turn.observe(controls) { slow }.second)
+        assertEquals(47L, turn.observe(controls) { HelperFrame(foregroundHwnd = 47) }.second!!.hwnd)
+        assertNull(turn.observe(controls) { slow }.second)
+        assertEquals(175L, testScheduler.currentTime)
+        assertTrue(TurnControlReads().observe(controls) { slow }.second!!.timedOut)
+        assertEquals(350L, testScheduler.currentTime)
+        assertEquals(listOf(null, 47L, null), calls)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun timedOutSpeechProbeDoesNotRepeatOnHandoffToPlanner() = runTest {
+        var calls = 0
+        val controls = LiveControlsLookup(object : LiveHelper by FakeLiveHelper() {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                calls++
+                delay(500)
+                return UiElementListResult()
+            }
+            override val capabilities = setOf("uia")
+        }) { testScheduler.currentTime }
+        controls.prepare(this, "Click Bathymetry")
+        val first = requireNotNull(controls.take(32))
+        assertTrue(first.timedOut)
+        val turn = TurnControlReads(first)
+        val slow = HelperFrame(foregroundHwnd = 32)
+        assertSame(first, turn.observe(controls) { slow }.second)
+        assertNull(turn.observe(controls) { slow }.second)
+        assertEquals(1, calls)
+        assertEquals(175L, testScheduler.currentTime)
+    }
+
+    @Test fun partialRowsStayWithTheirWindowEvenIfFocusMovesDuringHandoff() = runTest {
+        val link = HelperUiElement(7, "Reef charts", "link")
+        val partial = UiElementListResult(hwnd = 32, elements = listOf(link), truncated = true, timedOut = true)
+        val controls = LiveControlsLookup(object : LiveHelper by FakeLiveHelper() {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long) =
+                if (hwnd == 32L) partial else UiElementListResult(hwnd = requireNotNull(hwnd))
+        }) { 0L }
+        val first = controls.take(32)
+        val original = HelperFrame(foregroundHwnd = 32)
+        assertSame(partial, TurnControlReads(first).observe(controls) { original }.second)
+        val changed = TurnControlReads(first)
+        val current = changed.observe(controls) { HelperFrame(foregroundHwnd = 47) }.second
+        assertEquals(47L, current!!.hwnd)
+        assertTrue(current.elements.isEmpty())
+        assertNull(changed.observe(controls) { original }.second)
     }
 
     @Test fun routingReusesOneInventoryUntilTheWindowChangesOrTheReadExpires() = runBlocking {

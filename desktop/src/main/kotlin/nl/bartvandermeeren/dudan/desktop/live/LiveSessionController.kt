@@ -10,8 +10,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.cancelAndJoin
@@ -1540,9 +1538,10 @@ class LiveSessionController(
         val correctionNote: String,
         val decisionRisk: ActionRisk,
         val turnStarted: Long,
-        var prefetchedUia: UiElementListResult? = null,
+        prefetchedUia: UiElementListResult? = null,
         val task: LiveMemory.Task,
     ) {
+        val controlReads = TurnControlReads(prefetchedUia)
         val history = mutableListOf<String>()
         val checkedMonitors = mutableSetOf<Int>()
         var currentUiElements: List<HelperUiElement> = emptyList()
@@ -2231,10 +2230,10 @@ class LiveSessionController(
         execGen: Long,
     ): Pair<String, ConversationState.ReplyKind>? {
         val opening = LocalCommandGrammar.stripLeadingFillers(goal).startsWith("open ", ignoreCase = true)
-        repeat(2) { attempt ->
+        for (attempt in 0..1) {
             if (attempt > 0) delay(75)
             checkExecutionCurrent(execGen)
-            val after = controls.query(0L) ?: return@repeat
+            val after = controls.query(0L) ?: continue
             if (after.activeWindow != before.activeWindow && after.activeWindow.contains(label, ignoreCase = true)) {
                 return liveText("Opened $label", "$label geopend") to ConversationState.ReplyKind.Completed
             }
@@ -2242,6 +2241,7 @@ class LiveSessionController(
                 after.elements.any { it.focused && it.name.equals(label, ignoreCase = true) } &&
                 before.elements.none { it.focused && it.name.equals(label, ignoreCase = true) }
             ) return liveText("Selected $label", "$label geselecteerd") to ConversationState.ReplyKind.Completed
+            if (after.timedOut) break
         }
         checkExecutionCurrent(execGen)
         if (!conversation.state.value.sharing || !sessionPrefs().hasPlannerCredentials) return null
@@ -3060,12 +3060,7 @@ class LiveSessionController(
         run.activeTurnLease = null
         run.planningLeaseStepsLeft = 0
 
-        // The helper has independent capture and accessibility workers. Read both now,
-        // then discard controls if the foreground changed while either was in flight.
-        val (frame, uiaResult) = coroutineScope {
-            val prefetched = run.prefetchedUia.takeIf { iteration == 1 && controls.isCurrent(it) }
-            run.prefetchedUia = null
-            val lookup = if (prefetched == null) async { controls.query(0L) } else null
+        val (frame, uiaResult) = run.controlReads.observe(controls) {
             val visuals = conversation.visuals
             val candidate = if (conversation.active && iteration == 1 && helper.supportsLease) {
                 visuals.planningFrame(run.targetMonitor)
@@ -3086,7 +3081,7 @@ class LiveSessionController(
                 }
                 matches
             }
-            val frame = reused ?: run {
+            reused ?: run {
                 val snap = helper.guardedSnapshot(
                     gen = frameGen,
                     maxWidth = LIVE_FRAME_WIDTH,
@@ -3098,11 +3093,6 @@ class LiveSessionController(
                 )
                 run.planningLeaseStepsLeft = if (helper.supportsLease) DEFAULT_TURN_LEASE_STEPS else 1
                 snap
-            }
-            val list = prefetched ?: lookup?.await()
-            frame to list?.takeIf {
-                (it.timedOut && it.elements.isEmpty()) ||
-                    frame.foregroundHwnd == 0L || it.hwnd == frame.foregroundHwnd
             }
         }
 

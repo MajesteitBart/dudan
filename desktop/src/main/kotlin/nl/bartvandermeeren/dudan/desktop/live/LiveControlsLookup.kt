@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -85,7 +86,12 @@ internal class LiveControlsLookup(
                 currentCoroutineContext().ensureActive()
                 null
             }
-            accept(result, hwnd, probe.started, probe.screen)?.let { return it }
+            // A transport timeout on a foreground probe has no HWND or rows.
+            // Avoid spending another full budget on the same screen.
+            val observed = if (result?.timedOut == true && result.hwnd == 0L && result.elements.isEmpty()) {
+                result.copy(hwnd = hwnd)
+            } else result
+            accept(observed, hwnd, probe.started, probe.screen)?.let { return it }
         }
         val version = synchronized(this) { screen }
         val started = clock()
@@ -104,7 +110,7 @@ internal class LiveControlsLookup(
 
     private suspend fun readControls(hwnd: Long): UiElementListResult? = try {
         // Preserve the helper's partial rows while the pipe drains a dense result.
-        withTimeoutOrNull(225L) {
+        withTimeoutOrNull(175L) {
             helper.listUiElements(hwnd.takeIf { it != 0L }, maxElements = 512, timeoutMs = 145L)
         } ?: UiElementListResult(hwnd = hwnd, timedOut = true)
     } catch (timeout: TimeoutCancellationException) {
@@ -118,6 +124,39 @@ internal class LiveControlsLookup(
 
     private companion object {
         const val MAX_AGE_MS = 450L
+    }
+}
+
+/** Scope slow-window fallback to a single planner run. Never suppress pre-input validation. */
+internal class TurnControlReads(private var initial: UiElementListResult? = null) {
+    private val timedOutWindows = mutableSetOf<Long>()
+
+    suspend fun observe(
+        controls: LiveControlsLookup,
+        capture: suspend () -> HelperFrame,
+    ): Pair<HelperFrame, UiElementListResult?> = coroutineScope {
+        val first = initial
+        initial = null
+        if (first?.timedOut == true && first.hwnd != 0L) timedOutWindows.add(first.hwnd)
+        val prefetched = first?.takeIf(controls::isCurrent)
+        // Normally capture and accessibility run in parallel. After a timeout,
+        // identify the foreground window before spending another lookup budget.
+        val lookup = if (prefetched == null && timedOutWindows.isEmpty()) async { controls.query(0L) } else null
+        val frame = capture()
+        val hwnd = frame.foregroundHwnd
+        val result = when {
+            prefetched != null && (hwnd == 0L || prefetched.hwnd == hwnd) -> prefetched
+            lookup != null -> lookup.await()
+            hwnd in timedOutWindows -> null
+            else -> controls.query(hwnd)
+        }
+        if (result?.timedOut == true) {
+            val slow = result.hwnd.takeUnless { it == 0L } ?: hwnd
+            if (slow != 0L) timedOutWindows.add(slow)
+        }
+        frame to result?.takeIf {
+            (it.timedOut && it.elements.isEmpty()) || hwnd == 0L || it.hwnd == hwnd
+        }
     }
 }
 
