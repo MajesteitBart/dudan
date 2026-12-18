@@ -29,6 +29,8 @@ The script refuses to run with uncommitted changes or without `signing.propertie
 
 ## Developing without a live agent
 
+The [Dudan Live benchmark guide](../tools/live-bench/README.md) shows how to replay the morning workflow, compare voice and vision models on synthetic cases and score independently verified desktop runs.
+
 `tools/mock-hermes/server.mjs` imitates the Hermes API server (sessions, runs with SSE, approvals, model options, skills with their SKILL.md, and jobs) with scripted replies:
 
 ```

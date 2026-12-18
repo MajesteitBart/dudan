@@ -8,7 +8,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -178,19 +180,41 @@ class RealtimeSpeechBenchmarkTest {
 
             val caseEvents = events.drop(startEventsIndex)
             val finalPair = caseEvents.first { it.second is SpeechEvent.Final }
-            val firstActionableMs = if (useFastEarlyAction) {
+            val early = if (useFastEarlyAction) {
                 caseEvents.firstOrNull { (_, ev) ->
                     ev is SpeechEvent.Partial && ev.stableClause.isNotBlank()
-                }?.first ?: finalPair.first
-            } else {
-                // Legacy 14933d3 only displayed raw partials; routing waited for Final.
-                finalPair.first
-            }
+                }
+            } else null
+            val firstActionableMs = early?.first ?: finalPair.first
+            val fromMarkMs = firstActionableMs - (speechStartMs + case.earliestActionableMs)
+            assertTrue("${case.id}: candidate preceded the safe-to-act mark by ${-fromMarkMs} ms", fromMarkMs >= 0)
             val caseSent = sent.drop(startSentIndex)
             val appends = caseSent.count { it.second.requiredText("type") == "input_audio_buffer.append" }
+            // A proposed clause is a speech signal only. Never count it as a desktop action.
+            val clause = (early?.second as? SpeechEvent.Partial)?.stableClause
+            val candidate = clause ?: (finalPair.second as SpeechEvent.Final).text
+            val matches = candidate.trimEnd(' ', '.', ',', '?', '!').equals(
+                (if (clause == null) case.finalText else case.expectedEarlyClause).trimEnd(' ', '.', ',', '?', '!'),
+                ignoreCase = true,
+            )
+            println("DUDAN_BENCH " + buildJsonObject {
+                put("id", case.id)
+                put("variant", if (useFastEarlyAction) "adaptive" else "fixed")
+                put("group", "clause-${case.kind}")
+                put("correct", matches)
+                put("metrics", buildJsonObject {
+                    if (matches) {
+                        put("candidateFromMarkMs", fromMarkMs)
+                        put("candidateFromEndMs", firstActionableMs - speechEndMs)
+                    }
+                    put("commitFromEndMs", commitTs - speechEndMs)
+                    put("finalFromEndMs", finalPair.first - speechEndMs)
+                    put("appendFrames", appends)
+                })
+            })
             return CaseMetrics(
                 id = case.id,
-                firstActionableFromEarliestMs = firstActionableMs - (speechStartMs + case.earliestActionableMs),
+                firstActionableFromEarliestMs = fromMarkMs,
                 firstActionableFromEndMs = firstActionableMs - speechEndMs,
                 commitFromEndMs = commitTs - speechEndMs,
                 finalFromEndMs = finalPair.first - speechEndMs,
@@ -303,7 +327,8 @@ class RealtimeSpeechBenchmarkTest {
                 speechDurationMs = 1_800L,
                 earliestActionableMs = 680L,
                 deltas = listOf(
-                    TimedDelta(300L, "Open Chrome, "),
+                    TimedDelta(300L, "Open "),
+                    TimedDelta(680L, "Chrome, "),
                     TimedDelta(920L, "en open daarna "),
                     TimedDelta(1_820L, "Slack."),
                 ),
@@ -562,9 +587,11 @@ class RealtimeSpeechBenchmarkTest {
                                     val pair = events.poll() ?: break
                                     val ev = pair.second
                                     if (useFastEarlyAction && ev is SpeechEvent.Partial && ev.stableClause.isNotBlank() && firstClauseNanos == null) {
+                                        assertEquals("Open GitHub", ev.stableClause.trim())
                                         firstClauseNanos = pair.first
                                     }
                                     if (ev is SpeechEvent.Final) {
+                                        assertEquals("Open GitHub en laat de issues zien.", ev.text)
                                         finalNanos = pair.first
                                     }
                                 }
@@ -575,15 +602,29 @@ class RealtimeSpeechBenchmarkTest {
                                 val pair = checkNotNull(events.poll(5, TimeUnit.SECONDS)) { "Timed out waiting for loopback Final" }
                                 val ev = pair.second
                                 if (useFastEarlyAction && ev is SpeechEvent.Partial && ev.stableClause.isNotBlank() && firstClauseNanos == null) {
+                                    assertEquals("Open GitHub", ev.stableClause.trim())
                                     firstClauseNanos = pair.first
                                 }
                                 if (ev is SpeechEvent.Final) {
+                                    assertEquals("Open GitHub en laat de issues zien.", ev.text)
                                     finalNanos = pair.first
                                 }
                             }
+                            if (useFastEarlyAction) checkNotNull(firstClauseNanos) { "Missing stable clause" }
                             wallEndToFinalMs.add((finalNanos - speechEndedNanos) / 1_000_000L)
                             wallEndToEarlyMs.add(((firstClauseNanos ?: finalNanos) - speechEndedNanos) / 1_000_000L)
                             appendCounts.add(appends.get())
+                            println("DUDAN_BENCH " + buildJsonObject {
+                                put("id", itemId)
+                                put("variant", if (useFastEarlyAction) "adaptive" else "fixed")
+                                put("group", "loopback")
+                                put("correct", true)
+                                put("metrics", buildJsonObject {
+                                    put("candidateFromEndMs", wallEndToEarlyMs.last())
+                                    put("finalFromEndMs", wallEndToFinalMs.last())
+                                    put("appendFrames", appends.get())
+                                })
+                            })
                         }
                     }
                 }
