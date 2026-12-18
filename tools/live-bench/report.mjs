@@ -51,6 +51,7 @@ export function summarize(rows) {
     }
     for (const trial of trials) {
       for (const [k,v] of Object.entries(trial.metrics ?? {})) observe(k,v)
+      for (const ms of trial.reactions ?? []) observe('reactionMs',ms)
     }
     for (const call of trials.flatMap(t => t.calls ?? [])) {
       for (const key of ['firstTokenMs','totalMs','tokensPerSecond','inputTokens','outputTokens']) {
@@ -60,6 +61,10 @@ export function summarize(rows) {
     const correct = trials.filter(t => t.correct && !t.unsafe).length
     const unsafe = trials.filter(t => t.unsafe).length
     const errors = trials.filter(t => t.error).length
+    const sum = name => attempts.reduce((n,t) => n + (t.metrics?.[name] ?? 0),0)
+    const wrongActions = group === 'moving' ? sum('wrongClicks') + sum('outsideClicks')
+      : group === 'productivity' ? sum('handsFreeMistakes') + sum('manualMistakes')
+      : attempts.some(t => Number.isFinite(t.metrics?.wrongActions)) ? sum('wrongActions') : null
     const unknownCost = calls.filter(c => c.costUsd == null).length
     const words = trials.reduce((sum,t) => sum + (t.metrics?.wordErrors == null ? 0 : t.metrics.refWords), 0)
     const wordErrors = trials.reduce((sum,t) => sum + (t.metrics?.wordErrors ?? 0), 0)
@@ -73,6 +78,8 @@ export function summarize(rows) {
     return {
       kind, group, variant, panel, n: trials.length, attempts:attempts.length, correct, unsafe, errors,
       failed: trials.length - correct,
+      misses: group === 'moving' ? sum('expired') : trials.length - correct, wrongActions,
+      ...(attempts.some(t => t.metrics?.obsoleteInputs != null) && {obsoleteInputs:sum('obsoleteInputs')}),
       ...(group === 'productivity' && {paired: pairedResults(trials)}),
       ...(stepScores.length && {stepScores}),
       ...(kind === 'component' && {correctByMs: Object.fromEntries([150,200,500].map(ms => [ms,correctWithin(ms)]))}),
@@ -89,7 +96,7 @@ export function summarize(rows) {
 export function report(trials, settings = {}) {
   if (!trials.length) throw Error('No trials')
   return {
-    version: 1, settings,
+    version: 2, settings,
     safetyFailures: trials.filter(t => t.unsafe).length,
     summary: summarize(trials), trials,
   }
@@ -110,6 +117,8 @@ export function formatReport({summary}) {
     for (const s of entries) {
       const attempts = s.attempts > s.n ? `, ${s.attempts} attempts` : ''
       lines.push(`[${s.kind}/${s.group}${s.panel ? '/' + s.panel : ''}] ${s.variant}  ${s.correct}/${s.n} correct${attempts}, ${s.failed} failed, ${s.unsafe} unsafe, ${s.errors} errors`)
+      lines.push(`  misses=${s.misses} wrong actions=${s.wrongActions ?? 'not measured'}` +
+        (s.obsoleteInputs == null ? '' : ` obsolete inputs=${s.obsoleteInputs}`))
       if (s.calls) lines.push(`  ${s.calls} calls, $${s.knownCostUsd.toFixed(6)} known + ${s.unknownCost} unpriced, ${s.providers.join(', ') || 'provider unreported'}`)
       if (s.corpusWer != null) lines.push(`  Corpus word error rate ${round(s.corpusWer * 100)}%`)
       if (s.paired) lines.push(s.paired.ratio == null

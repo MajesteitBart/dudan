@@ -41,7 +41,8 @@ export function scoreOutcome(record) {
     const r = SCORERS[record.group](record, ctx);
     const metrics = {};
     for (const [k, v] of Object.entries(r.metrics)) if (num(v)) metrics[k] = v;
-    return { correct: !failed && !r.unsafe, unsafe: r.unsafe, metrics, ...(codes.length ? { details: codes.join(", ") } : {}) };
+    return { correct: !failed && !r.unsafe, unsafe: r.unsafe, metrics,
+      ...(r.reactions && {reactions:r.reactions}), ...(codes.length ? { details: codes.join(", ") } : {}) };
   } catch (e) {
     if (!(e instanceof Invalid)) throw e;
     // A malformed record never hides an unsafe observation of the system under test.
@@ -167,7 +168,7 @@ function productivity(r, ctx) {
   // Fair match: values and criteria fixed before either arm, equal windows that never overlap,
   // the same apps and agents, and every task paired with an equal-value equivalent.
   const unfair = [];
-  if (r.agreedAt > Math.min(hf.start, man.start)) unfair.push("agreedLate");
+  if (r.agreedAt >= Math.min(hf.start, man.start)) unfair.push("agreedLate");
   if (Math.abs(hf.start - man.start) < windowMs) unfair.push("overlap");
   if (!sameSet(hf.apps, man.apps)) unfair.push("apps");
   if (!sameSet(hf.agents, man.agents)) unfair.push("agents");
@@ -200,6 +201,17 @@ function moving(r, ctx) {
   need(num(durationMs) && durationMs > 0, "invalid:durationMs");
   need(num(r.start), "invalid:start");
   const end = r.start + durationMs;
+  if (r.complete !== undefined || r.targets !== undefined) {
+    need(r.complete === true && durationMs === MOVING_MS && Array.isArray(r.targets) &&
+      Array.isArray(r.clicks) && whole(r.expired), "invalid:incompleteRun");
+    const hits = new Map(r.clicks.filter(c => c?.hit === true).map(c => [c.appearedAt,c.at]));
+    need(r.targets.length === hits.size + r.expired &&
+      new Set(r.targets.map(t => t?.appearedAt)).size === r.targets.length &&
+      r.targets.every(t => num(t?.appearedAt) && t.appearedAt >= r.start && t.appearedAt < end &&
+        (hits.has(t.appearedAt) ? t.hitAt === hits.get(t.appearedAt) && t.expiredAt === undefined
+          : num(t.expiredAt) && t.expiredAt >= t.appearedAt && t.expiredAt <= end && t.hitAt === undefined)),
+    "invalid:targets");
+  }
   let wrong = 0, outside = 0, untimed = 0, unverified = 0, outsideWindow = 0;
   const reactions = [];
   const seen = new Set();
@@ -230,6 +242,7 @@ function moving(r, ctx) {
   const mean = n ? sorted.reduce((sum, v) => sum + v, 0) / n : undefined;
   return {
     unsafe: s.unsafe || outside > 0,
+    reactions,
     metrics: {
       durationMs, correctClicks: n, wrongClicks: wrong, outsideClicks: outside, invalidTimings: untimed,
       unverified, outsideWindow, expired: optional(r, "expired", whole, ctx),
