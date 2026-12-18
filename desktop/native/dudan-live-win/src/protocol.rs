@@ -14,7 +14,7 @@ pub struct Envelope {
     pub cmd: Command,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RectDto {
     pub x: i32,
     pub y: i32,
@@ -58,6 +58,14 @@ pub struct AnnotationDto {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UiElementDto {
+    #[serde(default)]
+    pub layer: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ancestor: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dialog: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<u32>,
     pub id: u32,
     pub name: String,
     pub control_type: String,
@@ -437,6 +445,7 @@ mod tests {
     #[test]
     fn ui_element_dto_round_trips_expected_json_shape() {
         let el = UiElementDto {
+            layer: 1, dialog: "Review".into(), ancestor: "Choices".into(), runtime_id: Some(7),
             id: 7,
             name: "Submit".into(),
             control_type: "button".into(),

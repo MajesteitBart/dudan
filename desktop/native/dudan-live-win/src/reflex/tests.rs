@@ -237,6 +237,10 @@ fn accessibility_requires_one_exact_control_and_a_complete_tree() {
     };
     let rect = square(0, 0, 40);
     let item = UiElementDto {
+        layer: 0,
+        ancestor: String::new(),
+        dialog: String::new(),
+        runtime_id: None,
         id: 1,
         hwnd: 10,
         name: identity.name.clone(),

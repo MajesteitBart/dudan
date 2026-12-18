@@ -10,8 +10,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.cancelAndJoin
@@ -1546,9 +1544,10 @@ class LiveSessionController(
         val correctionNote: String,
         val decisionRisk: ActionRisk,
         val turnStarted: Long,
-        var prefetchedUia: UiElementListResult? = null,
+        prefetchedUia: UiElementListResult? = null,
         val task: LiveMemory.Task,
     ) {
+        val controlReads = TurnControlReads(prefetchedUia)
         val history = mutableListOf<String>()
         val checkedMonitors = mutableSetOf<Int>()
         val inspection = RegionInspection()
@@ -1736,14 +1735,15 @@ class LiveSessionController(
             !isConsequentialUtterance(effectiveGoal)
         // A slow launch can leave the old window in front. Inspect a fresh view before
         // interpreting a continuation like "type hello" or "click Downloads".
+        val inventory = TurnWindows(helper)
         val waitingForWindow = precomputedDecision?.pendingLaunch != null
         if (!needsPlanner && !waitingForWindow && !step.bypassLocalAndDecision && riskIsSafe) {
             if ((conversation.active || memory.visitedLocations().isNotEmpty()) &&
-                tryMemoryBackNavigation(effectiveGoal, utterance, sttMs, turnStarted, execGen)
+                tryMemoryBackNavigation(effectiveGoal, utterance, sttMs, turnStarted, execGen, inventory)
             ) {
                 return
             }
-            val matchedAction = resolveSafeTier1Action(effectiveGoal, handsFree)
+            val matchedAction = resolveSafeTier1Action(effectiveGoal, handsFree, inventory)
             if (matchedAction != null) {
                 executeLocalActionTurn(matchedAction, utterance, sttMs, turnStarted, prefs, execGen)
                 return
@@ -1818,7 +1818,7 @@ class LiveSessionController(
         // ==================== Initial Multi-Monitor Target Resolution ====================
         var targetMonitor: Int? = step.forcedStartMonitor
         if (targetMonitor == null && knownMonitors.size >= 2) {
-            val initialWindows = runCatching { helper.listWindows() }.getOrElse { emptyList() }
+            val initialWindows = inventory.read(cursor.foregroundHwnd)
             when (
                 val resolved = MonitorNavigator.resolveInitialMonitor(
                     utterance = effectiveGoal,
@@ -1907,7 +1907,7 @@ class LiveSessionController(
         )
     }
 
-    private suspend fun resolveSafeTier1Action(goal: String, handsFree: Boolean): LocalActionResult? {
+    private suspend fun resolveSafeTier1Action(goal: String, handsFree: Boolean, inventory: TurnWindows): LocalActionResult? {
         val action = grammar.matchAction(goal) ?: return null
         if (action is LocalActionResult.Commands) {
             // Avoid hijacking "Type <text> into the draft" / "Typ <text> in het zoekveld" as literal typing.
@@ -1919,18 +1919,15 @@ class LiveSessionController(
             // In hands-free mode, only focus a window locally when it actually exists; otherwise let planner handle.
             if (handsFree && action.commands.size == 1 && action.commands.first() is LiveCommand.FocusWindow) {
                 val query = (action.commands.first() as LiveCommand.FocusWindow).query
-                val windows = runCatching { helper.listWindows() }.getOrDefault(emptyList())
-                val matches = windows.filter {
-                    it.title.contains(query, ignoreCase = true) || it.process.contains(query, ignoreCase = true)
-                }
-                if (matches.isEmpty()) return null
+                if (inventory.read().windowTargets(query).size != 1) return null
             }
             // Only accept targeted window tiling at Tier 1 when the target is a known app or open window,
             // so canvas/in-app targets like "Move that box left" fall through to the visual planner.
             if (action.commands.size == 1 && action.commands.first() is LiveCommand.ArrangeWindow) {
                 val target = (action.commands.first() as LiveCommand.ArrangeWindow).target.trim()
                 if (target.isNotEmpty() && LocalCommandGrammar.lookupKnownApp(target) == null) {
-                    val windows = runCatching { helper.listWindows() }.getOrDefault(emptyList())
+                    val windows = inventory.read()
+                    if (windows.windowTargets(target).size > 1) return null
                     val hints = listOf(target)
                     if (findBestMatchingWindow(windows, hints) == null) return null
                 }
@@ -1947,6 +1944,7 @@ class LiveSessionController(
         sttMs: Long,
         turnStarted: Long,
         execGen: Long,
+        inventory: TurnWindows = TurnWindows(helper),
     ): Boolean {
         val hint = extractBackToLocationHint(goal)
             ?: goal.takeIf { it.contains("\nCorrection:") }
@@ -1959,9 +1957,7 @@ class LiveSessionController(
             ?: return false
         val hintNorm = LocalCommandGrammar.normalize(hint)
 
-        val windows = runCatching { helper.listWindows() }
-            .onFailure { if (it is CancellationException) throw it }
-            .getOrDefault(emptyList())
+        val windows = inventory.read()
         if (windows.isEmpty()) return false
         val windowsByHwnd = windows.filter { it.hwnd != 0L }.associateBy { it.hwnd }
         val currentFocused = windows.firstOrNull { it.focused }
@@ -2062,7 +2058,10 @@ class LiveSessionController(
         execGen: Long,
     ): Boolean {
         // An exact, unique name can go straight to Windows for validation.
-        val exactMatches = uiList.elements.filter { it.name.equals(targetPhrase, ignoreCase = true) }
+        if (uiList.timedOut || uiList.truncated) return false
+        val front = uiList.elements.frontControls()
+        if (front.isEmpty()) return false
+        val exactMatches = front.filter { it.name.equals(targetPhrase, ignoreCase = true) }
         if (exactMatches.size > 1) return false
         if (exactMatches.size == 1) {
             val el = exactMatches.single()
@@ -2077,7 +2076,7 @@ class LiveSessionController(
                         timeoutMs = 45L,
                     )
                 }.onFailure { if (it is CancellationException) throw it }.getOrNull()
-                if (check != null && check.valid) {
+                if (check != null && check.matchesTarget(el)) {
                     val tx = check.element?.centerX ?: el.centerX
                     val ty = check.element?.centerY ?: el.centerY
                     return executeValidatedUiaClick(
@@ -2119,9 +2118,9 @@ class LiveSessionController(
         when (sel.outcome) {
             TargetSelectionOutcome.Control -> {
                 if (sel.confidence < 0.72) return false
-                val el = uiList.elements.firstOrNull { it.id.toString() == sel.controlId } ?: return false
+                val el = front.firstOrNull { it.id.toString() == sel.controlId } ?: return false
                 if (CommandDslParser.isRiskyLabel(el.name)) return false
-                if (uiList.elements.any { it.id != el.id && it.name.equals(el.name, ignoreCase = true) }) return false
+                if (front.any { it.id != el.id && it.name.equals(el.name, ignoreCase = true) }) return false
                 val check = runCatching {
                     helper.validateUiElement(
                         hwnd = uiList.hwnd.takeIf { it != 0L },
@@ -2132,7 +2131,7 @@ class LiveSessionController(
                         timeoutMs = 50L,
                     )
                 }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: return false
-                if (!check.valid) return false
+                if (!check.matchesTarget(el)) return false
                 val tx = check.element?.centerX ?: el.centerX
                 val ty = check.element?.centerY ?: el.centerY
                 return executeValidatedUiaClick(
@@ -2246,10 +2245,10 @@ class LiveSessionController(
         execGen: Long,
     ): Pair<String, ConversationState.ReplyKind>? {
         val opening = LocalCommandGrammar.stripLeadingFillers(goal).startsWith("open ", ignoreCase = true)
-        repeat(2) { attempt ->
+        for (attempt in 0..1) {
             if (attempt > 0) delay(75)
             checkExecutionCurrent(execGen)
-            val after = controls.query(0L) ?: return@repeat
+            val after = controls.query(0L) ?: continue
             if (after.activeWindow != before.activeWindow && after.activeWindow.contains(label, ignoreCase = true)) {
                 return liveText("Opened $label", "$label geopend") to ConversationState.ReplyKind.Completed
             }
@@ -2257,6 +2256,7 @@ class LiveSessionController(
                 after.elements.any { it.focused && it.name.equals(label, ignoreCase = true) } &&
                 before.elements.none { it.focused && it.name.equals(label, ignoreCase = true) }
             ) return liveText("Selected $label", "$label geselecteerd") to ConversationState.ReplyKind.Completed
+            if (after.timedOut) break
         }
         checkExecutionCurrent(execGen)
         if (!conversation.state.value.sharing || !sessionPrefs().hasPlannerCredentials) return null
@@ -3080,12 +3080,7 @@ class LiveSessionController(
         run.activeTurnLease = null
         run.planningLeaseStepsLeft = 0
 
-        // The helper has independent capture and accessibility workers. Read both now,
-        // then discard controls if the foreground changed while either was in flight.
-        val (frame, uiaResult) = coroutineScope {
-            val prefetched = run.prefetchedUia.takeIf { iteration == 1 && controls.isCurrent(it) }
-            run.prefetchedUia = null
-            val lookup = if (prefetched == null) async { controls.query(0L) } else null
+        val (frame, uiaResult) = run.controlReads.observe(controls) {
             val visuals = conversation.visuals
             val candidate = if (conversation.active && helper.supportsLease) {
                 visuals.planningFrame(run.targetMonitor, afterFrameId = run.lastPlanningFrameId, afterInputMs = run.lastInputCompletedMs)
@@ -3106,7 +3101,7 @@ class LiveSessionController(
                 }
                 matches
             }
-            val frame = reused ?: run {
+            reused ?: run {
                 val snap = helper.guardedSnapshot(
                     gen = frameGen,
                     maxWidth = LIVE_FRAME_WIDTH,
@@ -3118,11 +3113,6 @@ class LiveSessionController(
                 )
                 run.planningLeaseStepsLeft = if (helper.supportsLease) DEFAULT_TURN_LEASE_STEPS else 1
                 snap
-            }
-            val list = prefetched ?: lookup?.await()
-            frame to list?.takeIf {
-                (it.timedOut && it.elements.isEmpty()) ||
-                    frame.foregroundHwnd == 0L || it.hwnd == frame.foregroundHwnd
             }
         }
 
@@ -3162,7 +3152,7 @@ class LiveSessionController(
         val req = PlannerRequest(
             goal = run.effectiveGoal,
             frame = frame,
-            windows = frame.windows.orEmpty(),
+            windows = MonitorNavigator.forPlanner(run.effectiveGoal, frame.windows.orEmpty()),
             history = run.history.takeLast(8),
             iteration = iteration,
             sessionSummary = if (conversation.active) {
@@ -3174,8 +3164,11 @@ class LiveSessionController(
             excludedMonitors = rejectedMonitors,
             checkedMonitors = run.checkedMonitors.toSet(),
             correctionNote = run.correctionNote,
-            uiElements = run.currentUiElements.map { it.toSummary() },
-            visualSummary = if (conversation.active) conversation.visuals.taskSummary(frame) else "",
+            uiElements = run.currentUiElements.forPlanner(run.effectiveGoal),
+            visualSummary = listOfNotNull(
+                uiaResult.plannerHint(run.effectiveGoal).ifEmpty { null },
+                if (conversation.active) conversation.visuals.taskSummary(frame).ifEmpty { null } else null,
+            ).joinToString(" "),
             sourceJpeg = detail?.frame?.jpegB64 ?: run.task.sourceFor(frame),
             inspectedRegion = detail?.box,
             taskNotes = run.task.notes,
@@ -3417,6 +3410,15 @@ class LiveSessionController(
         prefs: LivePrefs,
     ) {
         checkExecutionCurrent(run.execGen)
+        val targets = frame.windows.orEmpty().windowTargets(cmd.query)
+        if (targets.size > 1) {
+            run.askedQuestion = liveText("Which window do you mean?", "Welk venster bedoel je?")
+            pendingClarificationGoal = run.effectiveGoal
+            run.finished = true
+            run.discardRemainingInTurn = true
+            runCatching { helper.setActing(false, gen = run.actionGen) }
+            return
+        }
         safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = frame.monitorIndex)
         val (inputFrame, lease) = inputGrantFor(run, frame)
         if (inputFrame == null && lease == null) return replanAfterTargetChange(run, rawLine)
@@ -3424,7 +3426,9 @@ class LiveSessionController(
             executeUnderGrant(inputFrame, lease, run.actionGen) {
                 try {
                     if (run.firstActionMs == 0L) run.firstActionMs = elapsedMs(run.turnStarted)
-                    helper.focusWindow(cmd.query, gen = run.actionGen)
+                    targets.singleOrNull()?.takeIf { it.zOrder != Int.MAX_VALUE }
+                        ?.let { helper.focusWindowByHwnd(it.hwnd, gen = run.actionGen) }
+                        ?: helper.focusWindow(cmd.query, gen = run.actionGen)
                 } catch (e: IllegalStateException) {
                     // A lookup miss sends no input. Consume the frame/lease but keep the generation
                     // for a fresh observation. Any other failure still disarms guardedInput.
@@ -3539,7 +3543,7 @@ class LiveSessionController(
         var resolvedElementPoint: Pair<Int, Int>? = null
         var resolvedElementLabel: String? = null
         if (cmd is LiveCommand.ClickElement) {
-            val el = run.currentUiElements.firstOrNull { it.id == cmd.elementId }
+            val el = run.currentUiElements.plannerTarget(cmd.elementId)
             if (el == null) {
                 replanAfterTargetChange(run, rawLine)
                 return
@@ -3554,12 +3558,11 @@ class LiveSessionController(
                     timeoutMs = 50L,
                 )
             }.onFailure { if (it is CancellationException) throw it }.getOrNull()
-            val uiaSupported = "uia" in helper.capabilities
-            if ((check == null && uiaSupported) || (check != null && !check.valid && (check.reason != null || uiaSupported))) {
+            if (check == null || !check.matchesTarget(el)) {
                 replanAfterTargetChange(run, rawLine)
                 return
             }
-            resolvedElementPoint = check?.element?.let { it.centerX to it.centerY } ?: (el.centerX to el.centerY)
+            resolvedElementPoint = check.element?.let { it.centerX to it.centerY } ?: (el.centerX to el.centerY)
             resolvedElementLabel = el.name
         }
 

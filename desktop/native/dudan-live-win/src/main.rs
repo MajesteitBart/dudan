@@ -9,6 +9,7 @@ mod protocol;
 mod reflex;
 mod synthetic_smoke;
 mod uia;
+mod window_catalog;
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufWriter, Write};
@@ -27,7 +28,7 @@ use crate::capture::{enumerate_monitors, monitor_for_point, CaptureService, Tick
 use crate::hooks::{EventEmitter, HookHandle};
 use crate::input::{
     active_window_info, active_window_monitor, arrange_window, click, cursor_pos, drag,
-    focus_window, launch_app, list_windows, move_cursor, press_chord, scroll, stroke, type_text,
+    focus_window, launch_app, move_cursor, press_chord, scroll, stroke, type_text,
     virtual_desktop_bounds, Action, CursorSpeed, InputGuard,
 };
 use crate::overlay::{OverlayHandle, OverlaySpec, OverlayTheme};
@@ -328,7 +329,9 @@ fn main() {
                     let id = env.id;
                     let generation = env.gen.unwrap_or_else(|| guard.current_gen());
                     nudger.glance_for(&env.cmd);
+                    let changes_ui = !matches!(env.cmd, Command::AuthorizeTurn { .. } | Command::Snapshot { .. });
                     let result = worker_command(env, &guard, &capture, &mut ticket);
+                    if changes_ui { uia::invalidate(); }
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
@@ -505,6 +508,7 @@ fn main() {
             }
             Command::SetActing { acting } => match guard.begin_acting_for_generation(acting, gen) {
                 Ok(applied) => {
+                    uia::invalidate();
                     overlay.nudge();
                     Response::ok(
                         id,
@@ -516,6 +520,7 @@ fn main() {
             Command::Cancel => {
                 // Preempt any in-flight click/move/drag/type immediately without waiting on input_worker!
                 let active_gen = guard.cancel_for_generation(gen);
+                uia::invalidate();
                 overlay.nudge();
                 Response::ok(id, json!({ "aborted": true, "gen": active_gen }))
             }
@@ -612,7 +617,7 @@ fn main() {
             }
             Command::ListWindows => {
                 let windows = if privacy::unlocked() {
-                    list_windows()
+                    window_catalog::list(&enumerate_monitors())
                 } else {
                     Vec::new()
                 };
@@ -775,7 +780,7 @@ fn worker_command(
                 monitor,
                 max_width,
                 quality,
-                include_windows,
+                false, // Attach the same window inventory as list_windows below.
                 crop.as_ref(),
                 whole_screen,
                 gen,
@@ -790,7 +795,7 @@ fn worker_command(
             guard.check_action_allowed(gen)?;
             *latest = Some(ticket);
         }
-        return Ok(json!(frame));
+        return Ok(window_catalog::snapshot(frame, include_windows));
     }
 
     guard.check_action_allowed(gen)?;

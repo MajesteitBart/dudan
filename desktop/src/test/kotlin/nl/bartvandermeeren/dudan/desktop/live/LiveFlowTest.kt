@@ -146,6 +146,40 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun plannerClicksTheValidatedLinkNextToANonModalWidget() {
+        val helper = FakeLiveHelper(capabilities = setOf("uia"))
+        helper.uiElements.add(HelperUiElement(17, "Depth profiles", "link", centerX = -1200, centerY = 250, runtimeId = 83))
+        helper.uiElements.add(HelperUiElement(19, "Dismiss", "button", layer = 1, dialog = "Consent"))
+        journey(helper) { _, script, speech ->
+            script.responses.add("click_el 17\ndone \"Depth profiles opened.\"")
+            speech.finish("Bring up the depth profiles")
+            until { helper.actions.any { it.startsWith("click:") } }
+            assertEquals(listOf("click:-1200,250:left:1"), helper.actions.filter { it.startsWith("click:") })
+            assertTrue(script.plans.single().contains("Depth profiles"))
+        }
+    }
+
+    @Test fun aSlowPostClickCheckFallsBackToTheScreenshotWithoutRetryingTheWindow() {
+        val base = FakeLiveHelper(capabilities = setOf("uia"))
+        base.uiElements.add(HelperUiElement(1, "Contours", "button", centerX = 100, centerY = 200))
+        var checks = 0
+        val helper = object : LiveHelper by base {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                if (base.actions.none { it.startsWith("click:") }) return base.listUiElements(hwnd, maxElements, timeoutMs)
+                checks++
+                return UiElementListResult(hwnd = 100, timedOut = true, truncated = true)
+            }
+        }
+        journey(helper) { live, script, speech ->
+            script.responses.add("done \"The contour map is visible.\"")
+            speech.finish("Open Contours")
+            until { live.conversation.state.value.reply.contains("contour map") }
+            assertEquals(1, checks)
+            assertEquals(1, base.actions.count { it.startsWith("click:") })
+            assertEquals(1, script.plans.size)
+        }
+    }
+
     @Test fun correctionsAndStopPreemptASlowClickLocallyWhileAsidesDoNot() {
         val base = FakeLiveHelper(allWindows = listOf(HelperWindow(7, "Notepad", "notepad.exe")))
         var starts = 0

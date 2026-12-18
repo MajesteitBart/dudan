@@ -80,6 +80,9 @@ data class HelperWindow(
     @SerialName("monitor_index") val monitorIndex: Int = 0,
     val focused: Boolean = false,
     val minimized: Boolean = false,
+    @SerialName("z_order") val zOrder: Int = Int.MAX_VALUE,
+    val owner: Long = 0L,
+    val layer: String = "window",
 )
 
 @Serializable
@@ -179,6 +182,10 @@ data class HelperUiElement(
     @SerialName("center_y") val centerY: Int = 0,
     val focused: Boolean = false,
     val hwnd: Long = 0L,
+    val layer: Int = 0,
+    val ancestor: String = "",
+    val dialog: String = "",
+    @SerialName("runtime_id") val runtimeId: Int? = null,
 ) {
     fun toSummary(): UiElementSummary = UiElementSummary(
         id = id,
@@ -198,7 +205,7 @@ data class HelperUiElement(
         name = name,
         role = controlType,
         bounds = "${rect.x},${rect.y} ${rect.width}x${rect.height}",
-        state = if (focused) "focused" else "",
+        state = listOfNotNull("focused".takeIf { focused }, contextLabel()).joinToString(", "),
     )
 }
 
@@ -222,6 +229,7 @@ data class FindUiElementResult(
     val query: String = "",
     val elements: List<HelperUiElement> = emptyList(),
     val matched: HelperUiElement? = null,
+    val ambiguous: Boolean = false,
     @SerialName("timed_out") val timedOut: Boolean = false,
     @SerialName("uia_ms") val uiaMs: Long = 0L,
     @SerialName("capture_ms") val captureMs: Long = 0L,
@@ -390,8 +398,8 @@ interface LiveHelper {
     suspend fun focusedUiElement(hwnd: Long): HelperUiElement? = null
     suspend fun listUiElements(
         hwnd: Long? = null,
-        maxElements: Int = 60,
-        timeoutMs: Long = 65L,
+        maxElements: Int = 200,
+        timeoutMs: Long = 145L,
     ): UiElementListResult = UiElementListResult()
     suspend fun findUiElement(
         query: String,
@@ -1148,7 +1156,7 @@ class NativeHelperClient(
                 put("cmd", "list_ui_elements")
                 if (focusedOnly) put("focused_only", true)
                 if (hwnd != null && hwnd > 0L) put("hwnd", hwnd)
-                put("max_elements", maxElements.coerceIn(1, 200))
+                put("max_elements", maxElements.coerceIn(1, 512))
                 put("timeout_ms", timeoutMs.coerceIn(20L, 250L))
             },
             timeoutMs = (timeoutMs + 500L).coerceAtLeast(1_000L),
@@ -1170,7 +1178,7 @@ class NativeHelperClient(
                 if (hwnd != null && hwnd > 0L) put("hwnd", hwnd)
                 put("query", query)
                 if (!controlType.isNullOrBlank()) put("control_type", controlType)
-                put("max_elements", maxElements.coerceIn(1, 200))
+                put("max_elements", maxElements.coerceIn(1, 512))
                 put("timeout_ms", timeoutMs.coerceIn(20L, 250L))
             },
             timeoutMs = (timeoutMs + 500L).coerceAtLeast(1_000L),
