@@ -57,7 +57,9 @@ class LocalCommandGrammar {
 
         internal fun stripLeadingFillers(text: String): String {
             var rest = text.trim()
-            for (prefix in listOf("hey dudan", "dudan", "please", "alsjeblieft")) {
+            for (prefix in listOf("hey dudan", "dudan", "could you", "can you", "would you", "will you",
+                "kun je", "kan je", "wil je", "zou je", "kunt u", "wilt u", "zou u",
+                "please", "alsjeblieft", "alstublieft")) {
                 if (rest.startsWith("$prefix ", true) || rest.startsWith("$prefix,", true)) {
                     rest = rest.drop(prefix.length).trimStart(' ', ',')
                 }

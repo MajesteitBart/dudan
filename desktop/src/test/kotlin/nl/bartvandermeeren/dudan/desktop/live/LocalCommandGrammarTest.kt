@@ -6,6 +6,12 @@ import org.junit.Test
 class LocalCommandGrammarTest {
     private val grammar = LocalCommandGrammar()
 
+    @Test fun politePrefixesPreserveTheRequestForRiskAssessment() {
+        assertEquals("open the deploy logs?", LocalCommandGrammar.stripLeadingFillers("Could you please open the deploy logs?"))
+        assertEquals("de logs openen?", LocalCommandGrammar.stripLeadingFillers("Dudan, kun je alsjeblieft de logs openen?"))
+        assertNull(grammar.matchAction("Could you please open the deploy logs?"))
+    }
+
     @Test fun destinationsAndFollowUpActionsNeverBecomeLiteralKeystrokes() {
         for (text in listOf(
             "Type hello world in Notepad", "Typ hallo in Kladblok", "Please type this in Slack.",
