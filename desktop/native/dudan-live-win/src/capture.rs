@@ -549,7 +549,7 @@ impl StreamChanges {
 
 /// Row-major 48px tiles of the overview, before JPEG quantization. Compare
 /// any two retained frames, even if intermediate events were coalesced.
-fn tile_hashes(rgb: &[u8], width: u32, height: u32) -> Vec<u32> {
+pub(crate) fn tile_hashes(rgb: &[u8], width: u32, height: u32) -> Vec<u32> {
     const TILE: usize = 48;
     let (w, h) = (width as usize, height as usize);
     let mut hashes = Vec::with_capacity(w.div_ceil(TILE) * h.div_ceil(TILE));
@@ -639,19 +639,26 @@ fn downscale_bgra_region_to_rgb(
         let scale_y = rh as f32 / target_h as f32;
         let max_sx = rx + rw - 1;
         let max_sy = ry + rh - 1;
+        // Compute column offsets once per capture, outside the per-row loop that
+        // holds the duplication surface. Keep the existing sampling grid exactly.
+        let columns: Vec<_> = (0..target_w)
+            .map(|x| {
+                let sx0 = (rx + ((x as f32) * scale_x) as u32).min(max_sx);
+                let sx1 = (rx + (((x as f32 + 0.5) * scale_x) as u32)).min(max_sx);
+                (sx0 as usize * 4, sx1 as usize * 4)
+            })
+            .collect();
         for y in 0..target_h {
             let sy0 = (ry + ((y as f32) * scale_y) as u32).min(max_sy);
             let sy1 = (ry + (((y as f32 + 0.5) * scale_y) as u32)).min(max_sy);
             let row0 = (sy0 as usize) * stride;
             let row1 = (sy1 as usize) * stride;
             let dst_row = (y as usize) * (target_w as usize) * 3;
-            for x in 0..target_w {
-                let sx0 = (rx + ((x as f32) * scale_x) as u32).min(max_sx);
-                let sx1 = (rx + (((x as f32 + 0.5) * scale_x) as u32)).min(max_sx);
-                let i00 = row0 + (sx0 as usize) * 4;
-                let i01 = row0 + (sx1 as usize) * 4;
-                let i10 = row1 + (sx0 as usize) * 4;
-                let i11 = row1 + (sx1 as usize) * 4;
+            for (x, &(left, right)) in columns.iter().enumerate() {
+                let i00 = row0 + left;
+                let i01 = row0 + right;
+                let i10 = row1 + left;
+                let i11 = row1 + right;
                 let r = (bgra[i00 + 2] as u16
                     + bgra[i01 + 2] as u16
                     + bgra[i10 + 2] as u16
@@ -664,7 +671,7 @@ fn downscale_bgra_region_to_rgb(
                     >> 2;
                 let b = (bgra[i00] as u16 + bgra[i01] as u16 + bgra[i10] as u16 + bgra[i11] as u16)
                     >> 2;
-                let di = dst_row + (x as usize) * 3;
+                let di = dst_row + x * 3;
                 rgb[di] = r as u8;
                 rgb[di + 1] = g as u8;
                 rgb[di + 2] = b as u8;
@@ -701,6 +708,7 @@ pub fn now_ms() -> u64 {
 struct RingEntry {
     payload: FramePayload,
     raw_bytes: usize,
+    expires_ms: u64,
 }
 
 enum DxgiSlot {
@@ -766,14 +774,19 @@ impl CaptureService {
 
     fn push_ring(&self, payload: FramePayload, ring_seconds: u64) {
         let raw_bytes = payload.jpeg_b64.len() + payload.tile_hashes.len() * 4;
-        let cutoff = payload.ts_ms.saturating_sub(ring_seconds.clamp(1, 300) * 1000);
+        let expires_ms = payload.ts_ms.saturating_add(ring_seconds.clamp(1, 300) * 1000);
         let mut ring = self.ring.lock().unwrap();
         let mut total = self.ring_bytes.lock().unwrap();
-        ring.push_back(RingEntry { payload, raw_bytes });
+        ring.push_back(RingEntry {
+            payload,
+            raw_bytes,
+            expires_ms,
+        });
         *total += raw_bytes;
+        let now = now_ms();
         while ring.len() > MAX_RING_FRAMES
             || *total > MAX_RING_BYTES
-            || ring.front().is_some_and(|e| e.payload.ts_ms < cutoff)
+            || ring.front().is_some_and(|e| e.expires_ms < now)
         {
             if let Some(old) = ring.pop_front() {
                 *total = total.saturating_sub(old.raw_bytes);
@@ -784,15 +797,18 @@ impl CaptureService {
     }
 
     pub fn clear_ring(&self) {
-        self.ring.lock().unwrap().clear();
+        let mut ring = self.ring.lock().unwrap();
+        ring.clear();
         *self.ring_bytes.lock().unwrap() = 0;
     }
 
     pub fn ring_list(&self, limit: Option<usize>) -> Vec<RingMeta> {
         let ring = self.ring.lock().unwrap();
+        let now = now_ms();
         let take = limit.unwrap_or(ring.len());
         ring.iter()
             .rev()
+            .filter(|e| e.expires_ms >= now)
             .take(take)
             .map(|e| RingMeta {
                 frame_id: e.payload.frame_id,
@@ -809,9 +825,10 @@ impl CaptureService {
 
     pub fn ring_get(&self, frame_id: u64) -> Option<FramePayload> {
         let ring = self.ring.lock().unwrap();
+        let now = now_ms();
         ring.iter()
             .rev()
-            .find(|e| e.payload.frame_id == frame_id)
+            .find(|e| e.payload.frame_id == frame_id && e.expires_ms >= now)
             .map(|e| e.payload.clone())
     }
 
@@ -937,13 +954,15 @@ impl CaptureService {
         }
 
         let monitors = enumerate_monitors();
-        let (cx, cy) = cursor_pos();
         let idx = monitor_idx
             .filter(|&i| i < monitors.len())
             .or_else(|| crop.map(|r| monitor_for_rect(&monitors, r.x, r.y, r.width, r.height)))
             .unwrap_or_else(|| {
                 crate::input::active_window_monitor(&monitors)
-                    .unwrap_or_else(|| monitor_for_point(&monitors, cx, cy))
+                    .unwrap_or_else(|| {
+                        let (cx, cy) = cursor_pos();
+                        monitor_for_point(&monitors, cx, cy)
+                    })
             });
         let mon = &monitors[idx];
 
@@ -1041,9 +1060,11 @@ impl CaptureService {
         }
 
         let monitors = enumerate_monitors();
-        let (cx, cy) = cursor_pos();
         let idx = crate::input::active_window_monitor(&monitors)
-            .unwrap_or_else(|| monitor_for_point(&monitors, cx, cy));
+            .unwrap_or_else(|| {
+                let (cx, cy) = cursor_pos();
+                monitor_for_point(&monitors, cx, cy)
+            });
         let mon = &monitors[idx];
 
         let changed =
@@ -1116,11 +1137,12 @@ impl CaptureService {
                     let loop_start = Instant::now();
                     match me.poll_stream_frame(max_width, quality, &mut changes) {
                         Ok(Some(payload)) => {
-                            me.push_ring(payload.clone(), ring_seconds);
-                            emit(json!({
+                            let event = json!({
                                 "event": "frame_changed",
-                                "frame": payload,
-                            }));
+                                "frame": &payload,
+                            });
+                            me.push_ring(payload, ring_seconds);
+                            emit(event);
                         }
                         Ok(None) => {}
                         Err(err) if err == BLOCKED => {
@@ -1281,6 +1303,21 @@ mod tests {
                 times[94]
             );
         }
+    }
+
+    #[test]
+    fn ring_expires_during_a_quiet_stream_and_clears_its_byte_count() {
+        let capture = CaptureService::new();
+        let sample = crate::synthetic_smoke::frame(&stream_monitor(), 11, 96, 80, false).unwrap();
+        assert_eq!(sample.tile_hashes.len(), 2);
+        capture.push_ring(sample, 1);
+        assert_eq!(capture.ring_list(None).len(), 1);
+        assert!(capture.ring_get(11).is_some());
+        capture.ring.lock().unwrap().front_mut().unwrap().expires_ms = 0;
+        assert!(capture.ring_list(None).is_empty());
+        assert!(capture.ring_get(11).is_none());
+        capture.clear_ring();
+        assert_eq!(*capture.ring_bytes.lock().unwrap(), 0);
     }
 
     fn stream_monitor() -> MonitorInfo {

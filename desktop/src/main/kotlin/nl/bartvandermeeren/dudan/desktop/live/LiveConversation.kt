@@ -1616,9 +1616,9 @@ internal class LiveConversation(
                 mutable.update { it.copy(missed = true) }
                 return@launchRoute
             }
-            val image = frame?.jpeg ?: context?.imageJpeg
+            val image = frame?.let { Base64.getEncoder().encodeToString(it.jpeg) } ?: context?.helperFrame?.jpegB64
             context?.observation?.let { visuals.markLook(it) }
-            val response = answer(question, image?.let { Base64.getEncoder().encodeToString(it) })
+            val response = answer(question, image)
             ensureActive()
             memory.add("question", question)
             memory.add("answer", response)

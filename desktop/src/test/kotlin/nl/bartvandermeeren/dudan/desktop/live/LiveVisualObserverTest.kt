@@ -1147,6 +1147,40 @@ class LiveVisualObserverTest {
     }
 
     @Test
+    fun laterPlannerStepsReuseOnlyNewPostInputFramesAndRecentCursorProbes() = runTest {
+        var time = 0L
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0)) { time }
+        val display = HelperMonitor(0, width = 1920, height = 1080)
+        val left = display.copy(index = 1, x = -1920)
+        val frame = syntheticFrame(10, tsMs = 90, cursorX = -33, monitors = listOf(display, left))
+            .copy(foregroundHwnd = 8, windows = listOf(HelperWindow(8, "Editor", "code.exe", focused = true)))
+        assertTrue(observer.start(true))
+        helper.emit(HelperEvent.FrameChanged(frame))
+        runCurrent()
+        val cursor = checkNotNull(observer.freshCursorIfRecent())
+        assertEquals(1, cursor.monitorIndex)
+        assertEquals(0, cursor.activeWindowMonitor)
+        assertEquals(-33, cursor.x)
+        assertNull(observer.planningFrame(0, afterFrameId = 10))
+        assertNull(observer.planningFrame(0, afterFrameId = 9, afterInputMs = 90))
+        time = 10
+        helper.emit(HelperEvent.FrameChanged(frame.copy(frameId = 11, tsMs = 91)))
+        runCurrent()
+        assertEquals(11L, observer.planningFrame(0, afterFrameId = 10, afterInputMs = 90)?.frameId)
+        time += 121
+        assertNull(observer.freshCursorIfRecent())
+        assertNull(observer.planningFrame(0, afterFrameId = 10, afterInputMs = 90))
+        observer.ingestCursorInfo(cursor.copy(x = -99))
+        assertEquals(-99, observer.freshCursorIfRecent()?.x)
+        assertNull(observer.planningFrame(0))
+        observer.invalidateActions()
+        assertNull(observer.freshCursorIfRecent())
+        assertTrue(helper.cursorInfoCalls.isEmpty() && helper.snapshotCalls.isEmpty())
+        observer.close()
+    }
+
+    @Test
     fun queuedFramesCoalesceWithoutHidingTakeoverAndDelayedImagesCannotBecomeFresh() = runTest {
         val helper = SyntheticLiveHelper()
         val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L))

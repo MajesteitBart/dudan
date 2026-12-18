@@ -1546,6 +1546,8 @@ class LiveSessionController(
         val history = mutableListOf<String>()
         val checkedMonitors = mutableSetOf<Int>()
         val inspection = RegionInspection()
+        var lastPlanningFrameId = 0L
+        var lastInputCompletedMs: Long? = null
         var currentUiElements: List<HelperUiElement> = emptyList()
         var currentWindowRect: HelperRect? = null
         var totalCaptureMs = 0L
@@ -1756,7 +1758,8 @@ class LiveSessionController(
             safeOverlayIfCurrent(execGen, "working", taskTitle, monitor = step.forcedStartMonitor)
         }
 
-        val cursor = step.prefetchedCursor ?: runCatching { helper.cursorInfo() }.getOrElse { HelperCursorInfo() }
+        val cursor = step.prefetchedCursor ?: conversation.visuals.freshCursorIfRecent()
+            ?: runCatching { helper.cursorInfo() }.getOrElse { HelperCursorInfo() }
         if (cursor.monitors.isNotEmpty()) {
             knownMonitors = cursor.monitors
         }
@@ -3068,8 +3071,8 @@ class LiveSessionController(
             run.prefetchedUia = null
             val lookup = if (prefetched == null) async { controls.query(0L) } else null
             val visuals = conversation.visuals
-            val candidate = if (conversation.active && iteration == 1 && helper.supportsLease) {
-                visuals.planningFrame(run.targetMonitor)
+            val candidate = if (conversation.active && helper.supportsLease) {
+                visuals.planningFrame(run.targetMonitor, afterFrameId = run.lastPlanningFrameId, afterInputMs = run.lastInputCompletedMs)
             } else null
             val reused = candidate?.takeIf { frame ->
                 val lease = helper.authorizeTurn(
@@ -3107,6 +3110,7 @@ class LiveSessionController(
             }
         }
 
+        run.lastPlanningFrameId = frame.frameId
         run.unusedPlanningFrame = frame
         run.unusedPlanningGen = frameGen
         run.unusedPlanningAtMs = System.currentTimeMillis()
@@ -3202,6 +3206,7 @@ class LiveSessionController(
                         LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
                     } else {
                         handleStreamedCommand(run, event, frame, prefs)
+                        if (isNativeInput(event.command)) run.lastInputCompletedMs = System.currentTimeMillis()
                     }
                 }
             }
