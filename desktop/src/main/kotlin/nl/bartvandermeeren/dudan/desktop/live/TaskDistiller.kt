@@ -170,7 +170,7 @@ object TaskDistiller {
             is LiveCommand.Annotate -> if (first.label.isNotBlank()) {
                 liveText("Highlight ${target(first.label)}", "${target(first.label)} markeren")
             } else liveText("Highlight item", "Onderdeel markeren")
-            LiveCommand.ClearAnnotations -> liveText("Clear highlights", "Markeringen wissen")
+            LiveCommand.ClearAnnotations, is LiveCommand.ClearMarks -> liveText("Clear highlights", "Markeringen wissen")
             is LiveCommand.SetSpeed -> liveText("Change cursor speed", "Cursorsnelheid wijzigen")
             is LiveCommand.LearnMacro -> liveText("Save shortcut", "Snelkoppeling opslaan")
             LiveCommand.PauseAlwaysOn -> liveText("Pause listening", "Luisteren pauzeren")

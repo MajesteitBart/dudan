@@ -125,6 +125,7 @@ internal class LiveConversation(
     private val stopCues: () -> Unit = {},
     private val localSpeech: (((SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
     private val debugTrace: LiveTrace? = null,
+    private val answerCurrent: (suspend (String, HelperFrame) -> String)? = null,
 ) {
     private val codes = java.security.SecureRandom()
     private val mutable = MutableStateFlow(ConversationState())
@@ -1635,9 +1636,14 @@ internal class LiveConversation(
                 missingView()
                 return@launchRoute
             }
-            val image = frame?.let { Base64.getEncoder().encodeToString(it.jpeg) } ?: context?.helperFrame?.jpegB64
             context?.observation?.let { visuals.markLook(it) }
-            val response = answer(question, image)
+            val current = context?.helperFrame?.takeIf { context.recalledFrame != null && it.jpegB64.isNotBlank() }
+            val response = if (answerCurrent != null && current != null) {
+                answerCurrent.invoke(question, current)
+            } else {
+                val image = frame?.let { Base64.getEncoder().encodeToString(it.jpeg) } ?: current?.jpegB64
+                answer(question, image)
+            }
             ensureActive()
             memory.add("question", question)
             memory.add("answer", response)

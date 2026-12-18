@@ -214,8 +214,12 @@ sealed interface LiveCommand {
         val h: Int = 0,
         val label: String = "",
         val colorHex: String = "",
+        val elementId: Int? = null,
+        val group: String? = null,
+        val ttlMs: Long? = 15_000L,
     ) : LiveCommand
 
+    data class ClearMarks(val kind: String? = null, val group: String? = null, val last: Boolean = false) : LiveCommand
     data object ClearAnnotations : LiveCommand
 
     data class ArrangeWindow(

@@ -268,6 +268,10 @@ data class LiveOverlayAnnotation(
     @SerialName("rel_x") val relX: Int? = null,
     @SerialName("rel_y") val relY: Int? = null,
     @SerialName("ttl_ms") val ttlMs: Long? = null,
+    val group: String? = null,
+    val element: AnnotationElement? = null,
+    @SerialName("anchor_width") val anchorWidth: Int? = null,
+    @SerialName("anchor_height") val anchorHeight: Int? = null,
 )
 
 @Serializable
@@ -422,6 +426,10 @@ interface LiveHelper {
     ): ArrangeWindowResult = ArrangeWindowResult(arranged = false, layout = layout)
     suspend fun launchApp(target: String, gen: Long? = null): LaunchAppResult = LaunchAppResult(launched = false, target = target)
     suspend fun overlayAnnotations(annotations: List<LiveOverlayAnnotation>, mode: String = "replace") {}
+    suspend fun presentAnnotation(mark: LiveOverlayAnnotation): Long? {
+        overlayAnnotations(listOf(mark), "upsert")
+        return null
+    }
     suspend fun overlayUpdate(
         state: String,
         caption: String,
@@ -576,6 +584,7 @@ class NativeHelperClient(
     private val json = Json { ignoreUnknownKeys = true }
     private val seq = AtomicLong(1)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonObject>>()
+    private val annotationFrames = AnnotationFrames()
     private val writeLock = Any()
     private val startLock = Mutex()
     @Volatile private var session: Any? = null
@@ -703,6 +712,7 @@ class NativeHelperClient(
                 ready.complete(true)
                 _events.tryEmit(HelperEvent.Ready(monitors))
             }
+            "annotation_visible", "annotation_dropped" -> annotationFrames.receive(obj)
             "hotkey_down" -> _events.tryEmit(HelperEvent.HotkeyDown(ts))
             "hotkey_up" -> _events.tryEmit(HelperEvent.HotkeyUp(ts))
             "hotkey_cancel" -> {
@@ -1328,8 +1338,15 @@ class NativeHelperClient(
         return json.decodeFromJsonElement(data)
     }
 
+    override suspend fun presentAnnotation(mark: LiveOverlayAnnotation): Long {
+        check("annotation_frames" in capabilities) { "Annotation frames unavailable" }
+        return annotationFrames.present(this, mark)
+    }
+
     override suspend fun overlayAnnotations(annotations: List<LiveOverlayAnnotation>, mode: String) {
         if (!isRunning) return
+        // Older helpers interpret unknown selectors as a replacement, clearing other marks.
+        if (mode == "remove" || mode == "remove_last") check("annotation_frames" in capabilities)
         call(buildJsonObject {
             put("cmd", "overlay_annotations")
             put("mode", mode)
@@ -1388,6 +1405,9 @@ class NativeHelperClient(
         activeRules: List<String>?,
         micPaused: Boolean?,
     ) {
+        // Compose owns status and captions. The native pointer follows the input
+        // command directly, so a status update needs no pipe write or acknowledgement.
+        if ("input_glance" in capabilities && highlight == null && annotations == null) return
         call(buildJsonObject {
             put("cmd", "overlay_update")
             put("state", state)

@@ -296,6 +296,7 @@ class LiveSessionController(
         execute = { goal, decision -> startExecution(goal, 0, false, decision) },
         focus = ::focusEarly,
         answer = { text, image -> answerQuestion(text, image) },
+        answerCurrent = { text, frame -> answerQuestion(text, frame.jpegB64, annotationFrame = frame) },
         handoff = handoff,
         grammar = grammar,
         budget = budget,
@@ -576,11 +577,19 @@ class LiveSessionController(
         }
     }
 
-    private suspend fun answerQuestion(text: String, image: String?, currentViewOnly: Boolean = false): String {
+    private suspend fun answerQuestion(
+        text: String, image: String?, currentViewOnly: Boolean = false, annotationFrame: HelperFrame? = null,
+    ): String {
         val effectivePrefs = sessionPrefs()
+        val targets = if (annotationFrame != null && conversation.state.value.sharing &&
+            "uia" in helper.capabilities && annotationFrame.foregroundHwnd != 0L
+        ) controls.query(annotationFrame.foregroundHwnd)?.elements.orEmpty().filter {
+            it.hwnd == annotationFrame.foregroundHwnd
+        } else emptyList()
         val request = PlannerRequest(
             goal = text,
-            frame = HelperFrame(jpegB64 = image.orEmpty()),
+            frame = annotationFrame ?: HelperFrame(jpegB64 = image.orEmpty()),
+            uiElements = targets.map { it.toSummary() },
             windows = emptyList(),
             history = if (currentViewOnly) emptyList() else memory.recent(),
             iteration = 0,
@@ -596,6 +605,13 @@ class LiveSessionController(
                     is LiveCommand.Done -> answer = cmd.summary
                     is LiveCommand.Say -> answer = cmd.text
                     is LiveCommand.AskUser -> answer = cmd.question
+                    is LiveCommand.Annotate -> if (answer.isBlank() && annotationFrame != null &&
+                        conversation.state.value.sharing && cmd.isAnswerNote()
+                    ) {
+                        answer = cmd.label
+                        helper.showAnswerNote(cmd, "ann_${annotationSeq.incrementAndGet()}", annotationFrame, targets)
+                            ?.let { trace("annotation.visible.${it}ms") }
+                    }
                     else -> Unit
                 }
                 is PlannerEvent.Complete -> {
@@ -1552,6 +1568,7 @@ class LiveSessionController(
         val sendingMessage = task.sendingMessage
         var messageSent = false
         var drewAnnotation = false
+        var missedAnnotation = false
         var consecutiveNoteUpdates = 0
         var actedOnFrame = false
         var discardRemainingInTurn = false
@@ -3592,7 +3609,10 @@ class LiveSessionController(
                 resolvedElementPoint = resolvedElementPoint,
             )
             checkExecutionCurrent(run.execGen)
-            if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight || cmd == LiveCommand.ClearAnnotations) {
+            if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight) {
+                run.missedAnnotation = false
+                run.drewAnnotation = true
+            } else if (cmd is LiveCommand.ClearMarks || cmd == LiveCommand.ClearAnnotations) {
                 run.drewAnnotation = true
             }
             if (isNativeInput(cmd)) run.inspection.afterInput()
@@ -3622,7 +3642,14 @@ class LiveSessionController(
             run.history.add(rawLine)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            if (isForegroundOrLeaseRevoked(t)) {
+            if (t is MissingAnnotationTarget && run.missedAnnotation) {
+                run.askedQuestion = liveText("I lost the target. Which item should I mark?", "Ik zie het doel niet meer. Welk onderdeel zal ik markeren?")
+                run.finished = true
+                run.discardRemainingInTurn = true
+                return
+            }
+            if (t is MissingAnnotationTarget || isForegroundOrLeaseRevoked(t)) {
+                if (t is MissingAnnotationTarget) run.missedAnnotation = true
                 replanAfterTargetChange(run, rawLine)
                 return
             }
@@ -3999,34 +4026,10 @@ class LiveSessionController(
                 updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
                 helper.launchApp(normalizeLaunchTarget(cmd.target), gen = effectiveGen)
             }
-            is LiveCommand.Annotate -> {
-                val (sx, sy) = mapPoint(cmd.x, cmd.y)
-                val (ex, ey) = if (cmd.w > 0 || cmd.h > 0) mapPoint(cmd.x + cmd.w, cmd.y + cmd.h) else (sx to sy)
-                val sw = if (cmd.w > 0) (ex - sx).coerceAtLeast(12) else 0
-                val sh = if (cmd.h > 0) (ey - sy).coerceAtLeast(12) else 0
-                val fgHwnd = frame?.foregroundHwnd?.takeIf { it != 0L }
-                val winRect = if (fgHwnd != null) {
-                    run?.currentWindowRect?.takeIf { it.width > 0 && it.height > 0 }
-                        ?: frame.windows?.firstOrNull { it.hwnd == fgHwnd }?.let { HelperRect(it.x, it.y, it.width, it.height) }
-                } else {
-                    null
-                }
-                val ann = LiveOverlayAnnotation(
-                    id = "ann_${annotationSeq.incrementAndGet()}",
-                    kind = cmd.kind,
-                    x = sx,
-                    y = sy,
-                    w = sw,
-                    h = sh,
-                    label = cmd.label.ifBlank { null },
-                    colorHex = cmd.colorHex.ifBlank { null },
-                    anchorHwnd = if (winRect != null) fgHwnd else null,
-                    relX = if (winRect != null) sx - winRect.x else null,
-                    relY = if (winRect != null) sy - winRect.y else null,
-                    ttlMs = 15_000L,
-                )
-                helper.overlayAnnotations(listOf(ann), mode = "upsert")
-            }
+            is LiveCommand.Annotate -> helper.showAnnotation(
+                cmd, "ann_${annotationSeq.incrementAndGet()}", frame, run?.currentUiElements.orEmpty(), run?.currentWindowRect,
+            )?.let { trace("annotation.visible.${it}ms") }
+            is LiveCommand.ClearMarks -> helper.clearMarks(cmd)
             LiveCommand.ClearAnnotations -> {
                 helper.overlayAnnotations(emptyList(), mode = "clear")
             }
@@ -4034,17 +4037,9 @@ class LiveSessionController(
                 val remaining = conversation.visuals.remainingDelayMs(cmd.ms, frame?.tsMs ?: 0L)
                 if (remaining > 0L) delay(remaining)
             }
-            is LiveCommand.Highlight -> {
-                val (sx, sy) = mapPoint(cmd.x, cmd.y)
-                val (ex, ey) = mapPoint(cmd.x + cmd.width, cmd.y + cmd.height)
-                updateOverlay(
-                    "acting",
-                    taskTitle,
-                    highlight = intArrayOf(sx, sy, (ex - sx).coerceAtLeast(12), (ey - sy).coerceAtLeast(12)),
-                    monitor = frame?.monitorIndex,
-                )
-                delay(400)
-            }
+            is LiveCommand.Highlight -> helper.showAnnotation(
+                cmd.asTemporaryMark(), "ann_${annotationSeq.incrementAndGet()}", frame, emptyList(), run?.currentWindowRect,
+            )?.let { trace("annotation.visible.${it}ms") }
             else -> Unit
         }
     }

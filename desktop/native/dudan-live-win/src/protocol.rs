@@ -23,9 +23,19 @@ pub struct RectDto {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AnnotationElement {
+    pub name: String,
+    pub control_type: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AnnotationDto {
     pub id: String,
-    pub kind: String, // "circle" | "box" | "arrow" | "callout" | "pin"
+    pub kind: String, // circle, box, underline, arrow, callout, pin
+    pub group: Option<String>,
+    pub element: Option<AnnotationElement>,
+    pub anchor_width: Option<i32>,
+    pub anchor_height: Option<i32>,
     pub x: i32,
     pub y: i32,
     #[serde(default)]

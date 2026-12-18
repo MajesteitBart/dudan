@@ -418,7 +418,7 @@ fn spawn_uia_worker() -> Option<mpsc::Sender<UiaJob>> {
     }
 }
 
-unsafe fn create_automation() -> Option<IUIAutomation> {
+pub(crate) unsafe fn create_automation() -> Option<IUIAutomation> {
     if let Ok(auto2) =
         CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
     {
@@ -432,7 +432,7 @@ unsafe fn create_automation() -> Option<IUIAutomation> {
     CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
 }
 
-unsafe fn build_cache_request(
+pub(crate) unsafe fn build_cache_request(
     auto: &IUIAutomation,
 ) -> windows::core::Result<IUIAutomationCacheRequest> {
     let req = auto.CreateCacheRequest()?;
