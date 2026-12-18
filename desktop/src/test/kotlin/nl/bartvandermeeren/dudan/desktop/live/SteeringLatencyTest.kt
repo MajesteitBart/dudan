@@ -76,7 +76,11 @@ class SteeringLatencyTest {
         }
     }
 
-    @Test fun redirectionStopsTheOldClickDropsQueuedKeysAndStartsBeforeTheCancelReply() = runBlocking {
+    @Test fun redirectionStopsTheOldClickDropsQueuedKeysAndStartsBeforeTheCancelReply() = redirect(false)
+
+    @Test fun stableRedirectStopsTheClickBeforeTheFinalTranscript() = redirect(true)
+
+    private fun redirect(provisional: Boolean) = runBlocking {
         val base = FakeLiveHelper().apply { strictGenerations = true }
         val clickStarted = CompletableDeferred<Long>()
         val clickStopped = CompletableDeferred<Long>()
@@ -117,6 +121,7 @@ class SteeringLatencyTest {
         val gate = object : DecisionBackend {
             override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
                 val intent = if (input.acting) ConversationIntent.Replace else ConversationIntent.Start
+                if (input.conversation?.partial == true) delay(20)
                 if (input.acting) understood = System.nanoTime()
                 return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = intent)
             }
@@ -132,13 +137,19 @@ class SteeringLatencyTest {
             withTimeout(5_000) { while (!live.conversation.state.value.sharing) delay(5) }
             live.conversation.speech("Find the missing row", true, "one")
             withTimeout(5_000) { clickStarted.await() }
+            val words = "I would like to see the next photograph instead"
             val start = System.nanoTime()
-            live.conversation.speech("I would like to see the next photograph instead", true, "two")
+            if (provisional) {
+                live.conversation.stableClauses.offer("two", 2, 1, words, words, false)
+                withTimeout(3_000) { clickStopped.await() }
+                assertFalse(keySent.isCompleted)
+            }
+            live.conversation.speech(words, true, "two")
             withTimeout(3_000) {
                 val stopMs = (clickStopped.await() - start) / 1_000_000.0
                 val cancelMs = (cancelSent.await() - start) / 1_000_000.0
                 val nextMs = (keySent.await() - understood) / 1_000_000.0
-                println("Synthetic transcript to click exit, ms = $stopMs, cancel sent = $cancelMs, decision to replacement key = $nextMs")
+                println("Synthetic transcript (provisional=$provisional) to click exit, ms = $stopMs, cancel sent = $cancelMs, decision to replacement key = $nextMs")
                 assertTrue("Old input took $stopMs ms to stop", stopMs <= 200)
                 assertTrue("Helper cancellation took $cancelMs ms", cancelMs <= 200)
                 assertTrue("Replacement took $nextMs ms", nextMs <= 500)

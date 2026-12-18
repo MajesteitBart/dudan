@@ -61,6 +61,23 @@ class SteeringTest {
             assertEquals(words, intent !in listOf(ConversationIntent.Ignore, ConversationIntent.SideTalk), decision.forMe)
         }
         assertEquals(cases.size, prompts.size)
+        // Keep the old prefix and venting examples as model fixtures, including punctuation
+        // variants. None of these words should decide routing in the client.
+        val asides = listOf(
+            "no that's fine", "no thats fine", "no that is fine", "no it's fine", "no its fine",
+            "no it is fine", "no i'm fine", "no im fine", "no we're fine", "no all good",
+            "no it's good", "no that's good", "no problem", "no worries", "no thanks", "no thank you",
+            "no way", "no kidding", "oh no worries", "that's fine", "thats fine",
+            "nee dat is prima", "nee dat is goed", "nee is goed", "nee prima", "nee hoor",
+            "nee dank je", "nee dankje", "nee bedankt", "nee joh", "nee gek", "nee geeft niet",
+            "nee maakt niet uit", "nee het is prima", "nee het is goed", "geen probleem",
+            "dat is prima", "is goed", "prima hoor", "ja hoor", "oh okay", "oh oké", "ah okay", "ah oké",
+            "Jezus Christus", "Jesus Christ", "Godverdomme!", "Godver", "Oh my god", "Wat een gedoe",
+            "dit werkt echt niet", "what the hell", "oh man", "hahaha!",
+        )
+        for (words in asides) assertTrue(words, route(words, "Ignore").isAside)
+        assertEquals(ConversationIntent.Correct, route("No problem, maar pak die eronder", "Correct").intent)
+        assertEquals(ConversationIntent.Cancel, route("Oh man, stop hiermee", "Cancel").intent)
         assertEquals(72L, route("Go back to the issue we were looking at.", "Return0").returnGoalId)
         assertNull(route("Take me back", "Return1").intent)
         assertNull(route("Send this to Alex", "SendMessage", context.copy(partial = true)).intent)
@@ -113,6 +130,7 @@ class SteeringTest {
         val live = fixture.start(this)
         var cancelledAt = -1L
         val commands = mutableListOf<String>()
+        fixture.memory.steer("start", "Write a memo for the project")
         fixture.active = backgroundScope.launch {
             try {
                 delay(1_000)
@@ -139,6 +157,10 @@ class SteeringTest {
         advanceTimeBy(1_001)
         assertTrue(commands.isEmpty())
         assertTrue(fixture.early.isEmpty())
+        fixture.decide = { ConversationIntent.Correct }
+        live.speech("$words That blue one.", true, "redirect")
+        runCurrent()
+        assertEquals(listOf("$words That blue one."), fixture.dispatched)
         live.stop()
     }
 

@@ -1164,21 +1164,32 @@ internal class LiveConversation(
                     StableClausePolicy.Effect.Redirect -> {
                         accepted = turn.number
                         release()
+                        replies?.cancel()
                         approvals.invalidate()
                         if (result.intent == ConversationIntent.Replace) {
                             GoalAnchor.from(visuals.latestObservation())?.let(goals::observe)
                             goals.suspendCurrent()
+                            // The final may contain only a refinement of this new request.
+                            // Never feed unfinished input for the old goal back into that plan.
+                            memory.pause()
+                            mutable.update { it.copy(pendingQuestion = "") }
+                            currentRisk = ActionRisk.Safe
                         }
                         memory.task.sendingMessage = false
                         controls?.clear()
                         visuals.invalidateActions("steering")
                     }
-                    StableClausePolicy.Effect.Start -> Unit
+                    StableClausePolicy.Effect.Start -> if (result.intent == ConversationIntent.Start) {
+                        // A reversible switch may change the foreground before the final.
+                        // Remember the previous task's place while it is still visible.
+                        GoalAnchor.from(visuals.latestObservation())?.let(goals::observe)
+                        goals.suspendCurrent()
+                    }
                 }
-                if (sensitive || turn.approval != null || result.risk != ActionRisk.Safe ||
+                if (sensitive || turn.omitSpeech || turn.approval != null || result.risk != ActionRisk.Safe ||
                     isConsequentialUtterance(turn.latest) || matchesStableTrigger(prefix)
                 ) return@launch
-                probe(turn, stable.trim(), clause, prefix.takeIf { actionable }, false)
+                probe(turn, stable.trim(), clause, prefix.takeIf { actionable })
             }
         }
     }
@@ -1188,21 +1199,18 @@ internal class LiveConversation(
         text: String,
         clause: String,
         earlyActionableClause: String?,
-        isLikelySensitive: Boolean,
     ) {
         if (state.value.pendingQuestion.isNotBlank() || turn.number < accepted ||
             turn.focusing?.isActive == true || turn.focusUncertain || turn.focused != null ||
             turn.executedPrefix != null || turn.executedAction != null || !state.value.sharing
         ) return
 
-        if (isLikelySensitive || addressed.containsMatchIn(turn.latest) || addressed.containsMatchIn(text) ||
+        if (addressed.containsMatchIn(turn.latest) || addressed.containsMatchIn(text) ||
             hasActiveClarkLead(turn) || isLikelyAside(text)
         ) return
         if (hasActiveRuleLead(turn)) return
 
         if (acting()) return
-
-        controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), text)
 
         // 2a. Explicit "Dudan, open <App> and ..." single-window early focus.
         val prefix = focusPrefix.find(text)

@@ -294,14 +294,17 @@ class LiveSessionController(
         release = ::releaseOperator,
         execute = { goal, decision -> startExecution(goal, 0, false, decision) },
         focus = ::focusEarly,
-        answer = { text, image -> answerQuestion(text, image) },
+        answer = { text, image ->
+            val execution = GoalExecution(executionGeneration.get()) { it == executionGeneration.get() }
+            kotlinx.coroutines.withContext(execution) { answerQuestion(text, image) }
+        },
         handoff = handoff,
         grammar = grammar,
         budget = budget,
         onAudioLevel = { level -> audioLevel.value = level },
         executeLocal = ::executeEarlyLocalAction,
         returnToWindow = { clause ->
-            earlyAction { tryMemoryBackNavigation(clause, clause, 0L, System.nanoTime(), nextExecutionGen()) }
+            earlyAction { exec -> tryMemoryBackNavigation(clause, clause, 0L, System.nanoTime(), exec) }
         },
         controls = controls,
         onOverlaySync = ::syncUnifiedOverlayFromConversation,
@@ -498,11 +501,12 @@ class LiveSessionController(
     private fun nextExecutionGen(): Long =
         executionGeneration.incrementAndGet().also { cancelledReason = null }
 
-    private suspend fun <T> earlyAction(block: suspend () -> T): T {
+    private suspend fun <T> earlyAction(block: suspend (Long) -> T): T {
         val job = currentCoroutineContext()[Job]
+        val exec = nextExecutionGen()
         activeJob = job
         try {
-            return block()
+            return kotlinx.coroutines.withContext(GoalExecution(exec, ::isExecutionCurrent)) { block(exec) }
         } finally {
             if (activeJob === job) activeJob = null
         }
@@ -551,8 +555,7 @@ class LiveSessionController(
         }
     }
 
-    private suspend fun focusEarly(target: HelperWindow, query: String) = earlyAction {
-        val exec = nextExecutionGen()
+    private suspend fun focusEarly(target: HelperWindow, query: String) = earlyAction { exec ->
         val gen = actionGeneration.incrementAndGet()
         try {
             helper.setActing(true, gen)
@@ -571,8 +574,7 @@ class LiveSessionController(
         }
     }
 
-    private suspend fun executeEarlyLocalAction(action: LocalActionResult, clause: String) = earlyAction {
-        val exec = nextExecutionGen()
+    private suspend fun executeEarlyLocalAction(action: LocalActionResult, clause: String) = earlyAction { exec ->
         val prefs = sessionPrefs()
         val started = System.nanoTime()
         try {
