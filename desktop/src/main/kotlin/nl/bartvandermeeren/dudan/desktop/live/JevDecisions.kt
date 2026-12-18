@@ -15,46 +15,43 @@ import okhttp3.RequestBody.Companion.toRequestBody
 internal class JevDecisions(http: OkHttpClient) {
     private val client = http.newBuilder().retryOnConnectionFailure(false).followRedirects(false)
         .followSslRedirects(false).callTimeout(5, TimeUnit.SECONDS).build()
+    private val activeClient = client.newBuilder().callTimeout(1, TimeUnit.SECONDS).build()
     // Reserve time for the next provider within the one-second active-work deadline.
     private val firstAttempt = client.newBuilder().callTimeout(300, TimeUnit.MILLISECONDS).build()
 
     suspend fun route(
         prefs: LivePrefs,
-        payload: JsonObject,
-        choices: Map<String, String>,
+        input: DecisionInput,
+        split: Pair<String, String>?,
+        openAiPayload: () -> JsonObject,
+        choices: Set<String>,
         read: (JsonObject, String) -> DecisionOutput,
     ): DecisionOutput {
-        val direct = prefs.typeSafeApiKey.trim()
-        val router = prefs.openRouterApiKey.trim()
+        check(prefs.decisionProvider != DecisionProvider.LocalOnly)
+        val direct = prefs.typeSafeApiKey.trim().takeIf { prefs.conversationProvider == ConversationProvider.Automatic }.orEmpty()
+        val router = prefs.openRouterApiKey.trim().takeUnless { prefs.conversationProvider == ConversationProvider.OpenAi }.orEmpty()
         val openAi = prefs.openAiApiKey.trim()
+        val active = input.acting || input.conversation?.pending == true
+        val lastAttempt = if (active) activeClient else client
+        val questions by lazy(LazyThreadSafetyMode.NONE) { JevQuestions(input, split) }
         suspend fun jev(url: String, key: String, model: String, provider: String, hasFallback: Boolean): DecisionOutput? {
             if (key.isEmpty()) return null
             currentCoroutineContext().ensureActive()
-            val body = buildJsonObject {
-                put("model", model)
-                put("state", payload.getValue("input"))
-                putJsonObject("questions") {
-                    putJsonObject("route") {
-                        put("type", "choice")
-                        put("instructions", payload.getValue("questions").jsonArray.single().jsonObject.getValue("instructions"))
-                        putJsonObject("criteria") { choices.forEach { (name, description) -> put(name, description) } }
-                    }
-                }
-            }
+            val body = questions.request(model)
+            var received = false
             return try {
-                val http = if (hasFallback) firstAttempt else client
-                http.decisionResponse("decision.$provider", request(url, key, body), body) { raw ->
+                val http = if (!hasFallback) lastAttempt else if (active) firstAttempt else activeClient
+                http.decisionResponse("decision.$provider", request(url, key, body), body, provider) { raw ->
+                    received = true
                     val answers = Json.parseToJsonElement(raw).jsonObject.getValue("answers").jsonObject
-                    require(answers.keys == setOf("route"))
-                    val answer = answers.getValue("route").jsonObject
-                    require(answer.requiredText("type") == "choice" && answer.requiredText("choice") in choices)
-                    answer["confidence"]?.jsonPrimitive?.let { require(!it.isString && it.double in 0.0..1.0) }
-                    read(answer, provider)
+                    read(questions.read(answers, choices), provider)
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
+                // Retry a service failure, never reinterpret a malformed judgment as consent.
+                if (received) throw failure
                 null
             }
         }
@@ -67,7 +64,8 @@ internal class JevDecisions(http: OkHttpClient) {
         currentCoroutineContext().ensureActive()
         check(openAi.isNotEmpty()) { "No available conversation decision service" }
         val base = prefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }.trimEnd('/')
-        return client.decisionResponse("decision.conversation", request("$base/decisions", openAi, payload), payload) { raw ->
+        val payload = openAiPayload()
+        return lastAttempt.decisionResponse("decision.conversation", request("$base/decisions", openAi, payload), payload, "openai-decisions") { raw ->
             val answer = Json.parseToJsonElement(raw).jsonObject.getValue("answers").jsonArray.single().jsonObject
             require(answer.requiredText("name") == "route" && answer.requiredText("type") == "choice")
             read(answer, "openai-decisions")

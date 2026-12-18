@@ -56,8 +56,10 @@ internal suspend inline fun <T> OkHttpClient.decisionResponse(
     kind: String,
     request: Request,
     payload: JsonObject,
+    provider: String? = null,
     parse: (String) -> T,
 ): T = tracedModelRequest(kind, payload) { trace ->
+    val started = System.nanoTime()
     val call = newCall(request)
     val reader = Job(currentCoroutineContext()[Job])
     reader.invokeOnCompletion { if (it != null) call.cancel() }
@@ -81,6 +83,9 @@ internal suspend inline fun <T> OkHttpClient.decisionResponse(
         }
     } finally {
         reader.complete()
+        if (provider != null) trace?.event(
+            "decision.attempt", "provider" to provider, "latencyMs" to (System.nanoTime() - started) / 1_000_000L,
+        )
     }
 }
 
@@ -137,7 +142,8 @@ interface DecisionBackend {
 }
 
 /**
- * Pluggable fast decision gate supporting:
+ * Conversation turns use Jev with OpenAI fallback and never fall through to local execution.
+ * Standalone commands use:
  * 1. OpenAI Decisions API (`POST /v1/decisions` with `gpt-6-luna`)
  * 2. Custom Jev / Clef-Omni HTTP endpoint
  * 3. Instant local heuristic fallback (used offline or if remote returns an error)

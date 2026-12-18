@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.Script
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.TranscriptReplay
@@ -11,6 +12,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
+import okio.Buffer
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
@@ -298,6 +300,83 @@ class LiveFlowTest {
                 if (aside) assertTrue(live.conversation.state.value.reply.contains("correcti", true))
                 assertFalse(base.actions.any { it.startsWith("click:") || it == "press:enter" })
             }
+        }
+    }
+
+    @Test fun jevLeavesAnAsideAloneThenCancelsTheOldClickBeforeTheRedirectIsFinal() {
+        val base = FakeLiveHelper().apply { clickDelayMs = 10_000 }
+        val started = CompletableDeferred<Unit>()
+        base.onClickStarted = { started.complete(Unit) }
+        val turns = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        val answers = listOf("instruction", "other_person", "redirection", "instruction")
+        val backend = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("api.typesafe.ai", request.url.host)
+            val body = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
+            val choice = answers[turns.size]
+            turns += body.getValue("state").jsonObject.getValue("partial").jsonPrimitive.boolean
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                .body(body.jevReply(choice, addressed = if (choice == "other_person") 0.02 else 0.98).toResponseBody()).build()
+        }.build())
+        val gate = object : DecisionBackend {
+            override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) =
+                backend.evaluate(input, prefs.copy(typeSafeApiKey = "fixture-direct"))
+        }
+        journey(base, gate) { live, script, speech ->
+            script.responses.add("click 200 200 \"Periods\"\npress enter")
+            speech.finish("Review the time grid")
+            withTimeout(4_000) { started.await() }
+            val session = live.conversation
+            session.speech("Kim, haal je de sleutel op?", true, "aside")
+            until { turns.size == 2 && session.state.value.thinking == 0 }
+            assertTrue(base.isHelperActing)
+            val change = "Set that aside and compare the two curves."
+            val start = System.nanoTime()
+            session.speech(change, false, "change", earlyActionableClause = change)
+            until { !base.isHelperActing }
+            println("Offline component fake Jev redirect to fake helper release, ms = ${(System.nanoTime() - start) / 1_000_000.0}")
+            assertEquals(listOf(false, false, true), turns)
+            assertEquals(1, script.plans.size)
+            script.responses.add("ask \"Which curves?\"")
+            session.speech(change, true, "change")
+            until { session.state.value.pendingQuestion == "Which curves?" }
+            assertEquals(2, script.plans.size)
+            assertEquals(listOf(false, false, true, false), turns)
+            assertTrue(change in script.plans.last())
+            assertFalse(base.actions.any { it.startsWith("click:") || it == "press:enter" })
+        }
+    }
+
+    @Test fun aStalledJevCallIsCancelledAndWithdrawsInputWithinTheActiveDeadline() {
+        val base = FakeLiveHelper().apply { clickDelayMs = 10_000 }
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        base.onClickStarted = { started.complete(Unit) }
+        val stalled = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
+            assertEquals("api.typesafe.ai", chain.request().url.host)
+            val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (!chain.call().isCanceled() && System.nanoTime() < limit) Thread.sleep(5)
+            if (chain.call().isCanceled()) cancelled.complete(Unit)
+            throw java.io.IOException("No reply")
+        }.build())
+        val gate = object : DecisionBackend {
+            override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput =
+                if (!started.isCompleted) DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe,
+                    intent = ConversationIntent.Start)
+                else stalled.evaluate(input, prefs.copy(typeSafeApiKey = "fixture-direct", openAiApiKey = ""))
+        }
+        journey(base, gate) { live, script, speech ->
+            script.responses.add("click 200 200 \"Invoices\"\npress enter")
+            speech.finish("Find this month's invoices")
+            withTimeout(4_000) { started.await() }
+            val start = System.nanoTime()
+            live.conversation.speech("Kies liever de rij daarboven.", true, "redirect")
+            withTimeout(1_500) {
+                cancelled.await()
+                until { !base.isHelperActing && live.conversation.state.value.reply.contains("correcti", true) }
+            }
+            println("Offline component stalled Jev to fake helper release, ms = ${(System.nanoTime() - start) / 1_000_000.0}")
+            assertFalse(base.actions.any { it.startsWith("click:") || it == "press:enter" })
         }
     }
 
