@@ -55,7 +55,7 @@ For tasks like summarizing a page in a new note, Live can send a source screensh
 
 **Live has no automatic spending limit.** One request can take several planner calls, including a final check of the result. Live settings show the session's planner calls, screenshots sent and estimated cost. The estimate uses local rates and can differ from your provider's bill. Live keeps the planner connection open across long tasks. The usage meter never interrupts work. Stop Live when you're finished.
 
-Address [Clark assignments](windows-live-handoff.md) to Clark directly. “Hey Clark, investigate failed build 42. Meanwhile open the second pull request” sends only the first part to Booper and runs the desktop step locally. Live does not forward your screen to Clark.
+Address [Clark assignments](dudan-live-handoff.md) to Clark directly. “Hey Clark, investigate failed build 42. Meanwhile open the second pull request” sends only the first part to Booper and runs the desktop step locally. While screen sharing is on, Live can include the active window title, application, and brief recent changes without sending screenshots or drafts.
 
 When you explicitly ask Live to send one message or email now, the green **Send** button fills over five seconds for a recognized Send control or a send action using Enter or Ctrl+Enter. Unverified clicks and other shortcuts still require explicit approval. Press **Enter** or click it to send immediately. If you wait, Live sends automatically. Press **Esc twice** to stop. Live checks the target again before sending.
 

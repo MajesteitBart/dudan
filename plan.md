@@ -100,7 +100,7 @@ The moving-target exercise measures how quickly a model sees a new target and cl
 | Eligible multi-clause requests started before speech ends | ≥90% |
 | Spoken redirection to cessation of superseded actions | ≤200 ms |
 | Understood goal change to first correct action toward the new goal | ≤500 ms |
-| Physical mouse or keyboard takeover | ≤50 ms |
+| Physical click, wheel, or keyboard takeover (and halt after a deliberate mouse shake) | ≤50 ms |
 | Screen change to updated visual understanding | ≤150 ms |
 | Relevant visual annotation appearing | ≤300 ms |
 | Correct interpretation of contextual references | ≥98% |

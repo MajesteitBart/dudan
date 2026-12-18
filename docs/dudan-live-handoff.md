@@ -1,8 +1,8 @@
-# Clark assignments in Windows Live
+# Clark assignments in Dudan Live
 
 Each new assignment starts its own Booper chat. You can keep typing in the current window or switch apps. A follow-up goes to the assignment's chat, even if another chat is open. If two jobs could fit, choose one before sending. You can open either chat from the normal chat list.
 
-Windows Live sends the assignment text and any specific context approved for that assignment. It leaves out your draft, screenshots, other Live turns and the local desktop task. A handoff gives Clark no control over your PC.
+Dudan Live sends the assignment text. While screen sharing is on, it can also include the active window title, application, and a short summary of recent visual changes captured before switching windows. It leaves out your draft, raw screenshots in this build, other Live turns, and the local desktop task. A handoff gives Clark no control over your PC.
 
 ## Delivery
 
