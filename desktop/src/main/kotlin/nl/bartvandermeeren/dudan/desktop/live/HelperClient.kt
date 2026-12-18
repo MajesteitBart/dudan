@@ -35,7 +35,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -406,9 +405,7 @@ interface LiveHelper {
         throw UnsupportedOperationException("Helper does not support strokes")
     }
     suspend fun scroll(dx: Int, dy: Int, x: Int? = null, y: Int? = null, gen: Long? = null)
-    suspend fun editExcel(edit: LiveCommand.ExcelEdit, gen: Long): Unit = error("Excel is unavailable")
     suspend fun typeText(text: String, gen: Long? = null)
-    suspend fun typeBrowserAddress(url: String, gen: Long) = typeText(url, gen)
     suspend fun press(chord: String, gen: Long? = null)
     suspend fun focusWindow(query: String, gen: Long? = null): HelperWindow
     suspend fun focusWindowByHwnd(hwnd: Long, gen: Long? = null): HelperWindow = focusWindow(hwnd.toString(), gen)
@@ -1227,34 +1224,10 @@ class NativeHelperClient(
         })
     }
 
-    override suspend fun editExcel(edit: LiveCommand.ExcelEdit, gen: Long) {
-        call(buildJsonObject {
-            put("gen", gen)
-            when (edit) {
-                is LiveCommand.ExcelTable -> {
-                    check("excel_table" in capabilities)
-                    put("cmd", "excel_table")
-                    put("headers", JsonArray(edit.headers.map { JsonPrimitive(it) }))
-                    put("rows", JsonArray(edit.rows.map { JsonArray(it) }))
-                    edit.barTitle?.let { put("bar_title", it) }
-                }
-                is LiveCommand.ExcelBarChart -> {
-                    check("excel_bar_chart" in capabilities)
-                    put("cmd", "excel_bar_chart")
-                    edit.title?.let { put("title", it) }
-                }
-            }
-        })
-    }
-
-    override suspend fun typeText(text: String, gen: Long?) = sendText(text, gen, false)
-    override suspend fun typeBrowserAddress(url: String, gen: Long) = sendText(url, gen, true)
-
-    private suspend fun sendText(text: String, gen: Long?, browserAddress: Boolean) {
+    override suspend fun typeText(text: String, gen: Long?) {
         try {
             call(buildJsonObject {
                 put("cmd", "type_text")
-                if (browserAddress) put("browser_address", true)
                 if (gen != null) put("gen", gen)
                 put("text", text)
             }, timeoutMs = typingTimeoutMs(text))
@@ -1473,7 +1446,7 @@ class NativeHelperClient(
         private const val EXE_NAME = "dudan-live-helper.exe"
         private val TRACE_OBSERVATIONS = setOf("list_ui_elements", "find_ui_element", "validate_ui_element", "list_windows")
         private val GUARDED_INPUT_COMMANDS = setOf(
-            "click", "move", "drag", "stroke", "scroll", "type_text", "excel_table", "excel_bar_chart", "press",
+            "click", "move", "drag", "stroke", "scroll", "type_text", "press",
             "focus_window", "arrange_window", "launch_app",
         )
 

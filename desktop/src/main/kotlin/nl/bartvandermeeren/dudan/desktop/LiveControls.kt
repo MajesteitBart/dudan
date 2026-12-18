@@ -123,12 +123,7 @@ internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController, se
     val signal by live.overlay.collectAsState()
     val pointing by live.pointerVisible.collectAsState()
     val demoMode by live.demoMode.collectAsState()
-    val research by live.researchPanel.collectAsState()
-    val search = research?.takeIf { it.busy && !session.paused && session.connected }
-    val bar = agentBarState(session, pending, signal, pointing)?.let { current ->
-        if (search == null || current.mode != BarMode.Listening) current
-        else AgentBarState(BarMode.Thinking, liveText("Searching ${search.source}…", "Zoeken op ${search.source}…"))
-    }
+    val bar = agentBarState(session, pending, signal, pointing)
     if (bar != null) {
         AgentBarWindow(bar, signal?.monitor, scale, live.audioLevel, demoMode, live::sendNow, live::armSendKey) {
             when {
@@ -176,20 +171,6 @@ internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController, se
                     content()
                 }
             }
-        }
-    }
-
-    research?.let { panel ->
-        // Keep the window in place across partial results, corrections and pointer movement.
-        val bounds = remember(scale) { researchWindowBounds(scale, signal?.monitor) }
-        FloatingWindow(
-            title = liveText("Dudan Live results", "Dudan Live-resultaten"),
-            size = DpSize(bounds.width.dp, bounds.height.dp),
-            position = WindowPosition(bounds.x.dp, bounds.y.dp),
-            onCloseRequest = live::dismissResearch,
-            recordable = demoMode,
-        ) {
-            LiveResearchPanel(panel, live::researchImage, live::dismissResearch)
         }
     }
 

@@ -104,11 +104,6 @@ class LocalCommandGrammar {
             }
         }
 
-        if (stripped.contains("excel", ignoreCase = true)) {
-            spokenExcelTable(stripped)?.let { return listOf(it) }
-            spokenExcelChart(stripped)?.let { return listOf(it) }
-        }
-
         // Literal typing: "type hello world" / "typ hallo wereld" (preserves original casing)
         TYPE_PREFIX.matchEntire(stripped)?.let { m ->
             val text = m.groupValues[2].trim()
@@ -424,7 +419,6 @@ class LocalCommandGrammar {
             app("calculator", "calc.exe", "Calculator", listOf("calculator", "rekenmachine"), "rekenmachine", "calc")
             app("outlook", "outlook.exe", "Outlook", listOf("outlook", "olk"), "microsoft outlook")
             app("word", "winword.exe", "Word", listOf("winword", "microsoft word"), "microsoft word")
-            app("excel", "excel.exe", "Excel", listOf("excel"), "microsoft excel")
             app("powerpoint", "powerpnt.exe", "PowerPoint", listOf("powerpnt", "powerpoint"), "power point", "microsoft powerpoint")
             app("teams", "msteams:", "Teams", listOf("teams", "ms-teams"), "microsoft teams")
             app("slack", "slack:", "Slack")

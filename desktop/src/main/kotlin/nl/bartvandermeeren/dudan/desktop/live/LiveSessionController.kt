@@ -59,7 +59,6 @@ class LiveSessionController(
     speechFactory: ((String, (SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
     targetSelector: LunaTargetSelector? = null,
     diagnosticsDir: File? = null,
-    researchClient: OkHttpClient? = null,
     private val cueModelDir: File? = System.getProperty("jpackage.app-path")?.let { File(File(it).parentFile, "app/live-asr") },
 ) {
     private val diagnostics = diagnosticsDir?.let { LiveDiagnostics(scope, it) }
@@ -131,21 +130,6 @@ class LiveSessionController(
         if (debugTrace?.span() == null) beginTrace("shortcut")
         return debugTrace?.span(turn)
     }
-
-    private val transport = ResearchTransport(prefsProvider, budget, researchClient ?: OkHttpClient(), ::trace)
-    private val research = LiveResearch(
-        scope, SourceResearch(transport, transport::complete),
-        enabled = {
-            val prefs = prefsProvider()
-            prefs.enabled && prefs.openAiApiKey.isNotBlank() && prefs.decisionProvider == DecisionProvider.OpenAiDecisions &&
-                StreamingPlanner.isOfficialOpenAiOrigin(prefs.plannerBaseUrl)
-        },
-        trace = ::trace,
-        visit = ::visitResearchSource,
-    )
-    internal val researchPanel: StateFlow<ResearchPanel?> = research.panel
-    fun dismissResearch() = research.dismiss()
-    internal suspend fun researchImage(url: String): ByteArray? = transport.image(url)
 
     private var cues: LocalSpeechCues? = null
     val hasLocalSpeechModel get() = cueModelDir?.resolve("tokens.txt")?.isFile == true
@@ -279,7 +263,6 @@ class LiveSessionController(
         },
         trace = ::trace,
         debugTrace = debugTrace,
-        research = research,
         resetCues = { cues?.reset() },
         stopCues = { cues?.close(); cues = null },
         localSpeech = cueModelDir?.takeIf { hasLocalSpeechModel }?.let { dir ->
@@ -507,49 +490,6 @@ class LiveSessionController(
         }
     }
 
-    /** The source page and the result cards load concurrently. A visit never retries input. */
-    private suspend fun visitResearchSource(url: String, reuse: HelperCursorInfo?): HelperCursorInfo? {
-        if (!helper.isRunning || activeJob?.isActive == true ||
-            (conversation.active && (!conversation.state.value.sharing || conversation.state.value.paused))
-        ) return null
-        val exec = nextExecutionGen()
-        val gen = actionGeneration.incrementAndGet()
-        try {
-            val window = helper.cursorInfo()
-            checkExecutionCurrent(exec)
-            currentCoroutineContext().ensureActive()
-            if (window.foregroundHwnd == 0L) return null
-            if (reuse != null && (window.foregroundHwnd != reuse.foregroundHwnd ||
-                    window.activeWindow != reuse.activeWindow || window.activeProcess != reuse.activeProcess)
-            ) {
-                trace("research.browser-changed")
-                return null
-            }
-            val open = try {
-                helper.setActing(true, gen)
-                runWithTurnLease(gen, maxSteps = 4) {
-                    checkExecutionCurrent(exec)
-                    currentCoroutineContext().ensureActive()
-                    helper.visitPublicSource(url, window, gen, reuseTab = reuse != null, trace = ::trace)
-                }
-            } finally {
-                if (isExecutionCurrent(exec)) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                    runCatching { helper.setActing(false, gen) }
-                }
-            }
-            trace(if (open) "research.browser-input" else "research.browser-unavailable")
-            if (!open) return null
-            val loaded = helper.awaitSourceWindow(url, window)
-            trace(if (loaded == null) "research.browser-unconfirmed" else "research.browser-visible")
-            return loaded
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: Exception) {
-            trace("research.browser-failed")
-            return null
-        }
-    }
-
     private suspend fun focusEarly(target: HelperWindow, query: String) = earlyAction {
         val exec = nextExecutionGen()
         val gen = actionGeneration.incrementAndGet()
@@ -773,7 +713,6 @@ class LiveSessionController(
 
     fun stopService() {
         stopTrace("service_stop")
-        research.dismiss()
         stopConversation()
         clearStandaloneReply()
         serviceGeneration.incrementAndGet()
@@ -836,7 +775,7 @@ class LiveSessionController(
         if (reason != "changed_plan") {
             // Physical input stops Dudan's work. What the user is still saying is new input.
             val physical = reason == "mouse" || reason == "keyboard"
-            if (conversation.active) conversation.invalidatePending(keepSpeech = physical) else research.dismiss()
+            if (conversation.active) conversation.invalidatePending(keepSpeech = physical)
         }
         approvals.invalidate()
         val cancelExecGen = executionGeneration.incrementAndGet()
@@ -1085,7 +1024,7 @@ class LiveSessionController(
             is HelperEvent.SendNow -> sendNow(event.request)
             is HelperEvent.KillEscTwice -> {
                 if (conversation.active) {
-                    if (activeJob?.isActive == true || research.working) {
+                    if (activeJob?.isActive == true) {
                         cancelActive("esc_twice")
                     } else {
                         stopConversation()
@@ -1106,7 +1045,7 @@ class LiveSessionController(
             }
             is HelperEvent.OverlayStopClick -> {
                 if (conversation.active) {
-                    if (activeJob?.isActive == true || research.working) {
+                    if (activeJob?.isActive == true) {
                         cancelActive("stop_button")
                     } else {
                         stopConversation()
@@ -1674,10 +1613,6 @@ class LiveSessionController(
         checkExecutionCurrent(execGen)
 
         clearStandaloneReply()
-        if (!handsFree) {
-            if (research.accept(utterance)) return
-            research.leaveForDesktop()
-        }
         var taskTitle = if (precomputedDecision?.intent == ConversationIntent.SendMessage) {
             liveText("Send message", "Bericht versturen")
         } else TaskDistiller.distill(utterance)
@@ -2557,9 +2492,6 @@ class LiveSessionController(
             return try {
                 runLocalGrammarTurn(action.commands, utterance, sttMs, turnStarted, prefs, execGen)
                 LocalActionOutcome.Ready
-            } catch (e: ExcelActionFailed) {
-                reportInputFailure(execGen, e.feedback)
-                LocalActionOutcome.Failed
             } catch (_: TypingInterrupted) {
                 reportTypingInterrupted(execGen)
                 LocalActionOutcome.Failed
@@ -2639,10 +2571,6 @@ class LiveSessionController(
             else -> LocalActionOutcome.WaitingForWindow
         }
     }
-
-    private fun HelperFrame.isExcelWindow() = activeProcess.substringBeforeLast('.').equals("excel", true)
-
-    private class ExcelActionFailed(val feedback: String, cause: Exception) : Exception(feedback, cause)
 
     private suspend fun reportTypingInterrupted(execGen: Long) = reportInputFailure(
         execGen,
@@ -2789,7 +2717,7 @@ class LiveSessionController(
                 runWithTurnLease(
                     myActionGen,
                     maxSteps = (localCmds.size * 3 + 4).coerceAtMost(32),
-                    allowHwndChange = localCmds.none { it is LiveCommand.ExcelEdit },
+                    allowHwndChange = true,
                 ) {
                     for (cmd in localCmds) runOne(cmd)
                 }
@@ -3002,10 +2930,6 @@ class LiveSessionController(
         } catch (e: Exception) {
             LiveTrace.current()?.event("planner.error", "cause" to e.javaClass.simpleName)
             if (execGen == executionGeneration.get()) {
-                if (e is ExcelActionFailed) {
-                    reportInputFailure(execGen, e.feedback)
-                    return
-                }
                 if (e is TypingInterrupted) {
                     reportTypingInterrupted(execGen)
                     return
@@ -3030,7 +2954,7 @@ class LiveSessionController(
         }
     }
 
-    /** Waits briefly for a launched app (e.g. Excel, Notepad, browser) to create and focus its window. */
+    /** Waits briefly for a launched app to create and focus its window. */
     private suspend fun awaitLaunchedWindow(run: PlannerRunState, previousHwnd: Long) {
         val deadlineMs = System.nanoTime() / 1_000_000L + 2_500L
         while (scope.isActive && isExecutionCurrent(run.execGen)) {
@@ -3150,8 +3074,6 @@ class LiveSessionController(
             retryEmpty = run.retryEmpty,
             sendingMessage = run.sendingMessage,
             supportsStroke = "stroke" in helper.capabilities,
-            supportsExcelTable = "excel_table" in helper.capabilities && frame.isExcelWindow(),
-            supportsExcelChart = "excel_bar_chart" in helper.capabilities && frame.isExcelWindow(),
             activeRules = conversation.ruleEngine.activeContextRules().map { it.action },
         )
 
@@ -3232,7 +3154,7 @@ class LiveSessionController(
             val previous = run.lastInput
             // Caret movement is invisible at this tolerance. Enter and Space can submit a form.
             val repeatedInput = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement ||
-                cmd is LiveCommand.TypeText || cmd is LiveCommand.ExcelEdit || (cmd is LiveCommand.Press &&
+                cmd is LiveCommand.TypeText || (cmd is LiveCommand.Press &&
                     !NAVIGATION_CHORD.matches(cmd.chord))) &&
                 previous != null &&
                 previous.first == run.inputKey(cmd, frame) &&
@@ -3564,7 +3486,7 @@ class LiveSessionController(
                 run.completedApprovedAction = true
             }
             // Fluid multi-step execution: NO 1-command cap! Replan only on approval, app launch, or unexpected window shift.
-            if (usedApproval || cmd is LiveCommand.LaunchApp || cmd is LiveCommand.ExcelEdit) {
+            if (usedApproval || cmd is LiveCommand.LaunchApp) {
                 run.discardRemainingInTurn = true
                 if (cmd is LiveCommand.LaunchApp) {
                     run.launchedApps.add(normalizeLaunchTarget(cmd.target).lowercase())
@@ -3654,7 +3576,6 @@ class LiveSessionController(
         is LiveCommand.Stroke,
         is LiveCommand.Scroll,
         is LiveCommand.TypeText,
-        is LiveCommand.ExcelEdit,
         is LiveCommand.Press,
         is LiveCommand.FocusWindow,
         is LiveCommand.ArrangeWindow,
@@ -3865,43 +3786,6 @@ class LiveSessionController(
                 updateOverlay("acting", taskTitle, targetX = pt?.first, targetY = pt?.second, monitor = frame?.monitorIndex)
                 helper.scroll(cmd.dx, cmd.dy, pt?.first, pt?.second, gen = effectiveGen)
             }
-            is LiveCommand.ExcelEdit -> {
-                updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
-                trace("excel.begin")
-                try {
-                    check(frame == null || frame.isExcelWindow()) { "excel_grid_required" }
-                    helper.editExcel(cmd, effectiveGen)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    trace("excel.failed")
-                    // Excel may already have written cells. Never replay a failed insertion.
-                    val feedback = when (e.message) {
-                        "excel_select_table" -> liveText(
-                            "Select a cell in a two-column Excel table with labels and numbers.",
-                            "Selecteer een cel in een Excel-tabel met twee kolommen voor namen en getallen.",
-                        )
-                        "excel_grid_required", "excel_editable_sheet_required" -> liveText(
-                            "Select a cell on an editable Excel sheet.",
-                            "Selecteer een cel op een bewerkbaar Excel-werkblad.",
-                        )
-                        "excel_clear_space_required", "excel_empty_range_required", "excel_visible_cells_required",
-                        "excel_chart_space_required" -> liveText(
-                            "Select a blank area in Excel with room for the table and chart.",
-                            "Kies een leeg gebied in Excel met ruimte voor de tabel en grafiek.",
-                        )
-                        else -> liveText(
-                            "I couldn’t finish the Excel edit. Check the sheet before continuing.",
-                            "Ik kon de bewerking in Excel niet afmaken. Controleer het werkblad voordat je doorgaat.",
-                        )
-                    }
-                    throw ExcelActionFailed(feedback, e)
-                }
-                trace(when (cmd) {
-                    is LiveCommand.ExcelBarChart -> "excel.chart"
-                    is LiveCommand.ExcelTable -> if (cmd.barTitle == null) "excel.table" else "excel.table-chart"
-                })
-            }
             is LiveCommand.TypeText -> {
                 updateOverlay("acting", taskTitle, monitor = frame?.monitorIndex)
                 helper.typeText(cmd.text, gen = effectiveGen)
@@ -4047,7 +3931,6 @@ class LiveSessionController(
         is LiveCommand.Stroke,
         is LiveCommand.Scroll,
         is LiveCommand.TypeText,
-        is LiveCommand.ExcelEdit,
         -> true
         else -> false
     }

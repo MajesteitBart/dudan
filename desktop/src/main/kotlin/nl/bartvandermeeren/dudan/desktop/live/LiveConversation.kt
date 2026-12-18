@@ -122,7 +122,6 @@ internal class LiveConversation(
     private val onRuleEvent: ((LiveRule) -> Unit)? = null,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val controls: LiveControlsLookup? = null,
-    private val research: LiveResearch? = null,
     private val trace: (String) -> Unit = {},
     private val resetCues: () -> Unit = {},
     private val stopCues: () -> Unit = {},
@@ -161,7 +160,6 @@ internal class LiveConversation(
     private val completed = mutableSetOf<String>()
     @Volatile private var cachedOpenWindows: List<String> = emptyList()
     private var lastObservedWindowKey: String = ""
-    private var preparedBrowser = 0L
     private var pendingRuleLead: Pair<String, Long>? = null
     private var pendingClarkLead: Pair<String, Long>? = null
     // Monotonic time of the last physical takeover, on the clock speech timing uses.
@@ -328,15 +326,6 @@ internal class LiveConversation(
                     lastObservedWindowKey = key
                     memory.recordLocation(focused.title, focused.process, focused.hwnd)
                 }
-                // The first UI Automation request can start the browser's accessibility
-                // provider. Pay that cost while listening. Never reuse the observed field.
-                if (focused.hwnd > 0 && focused.hwnd != preparedBrowser && focused.isResearchBrowser() &&
-                    !state.value.paused && !state.value.localOnly && !acting() && "uia_focus" in helper.capabilities
-                ) {
-                    preparedBrowser = focused.hwnd
-                    runCatching { helper.focusedUiElement(focused.hwnd) }
-                        .onFailure { if (it is CancellationException) throw it }
-                }
             } else {
                 val obs = visuals.latestObservation()
                 if (obs != null && obs.activeWindow.isNotBlank()) {
@@ -360,7 +349,6 @@ internal class LiveConversation(
         }
         if (paused) {
             resetCues()
-            research?.discardPreview(null)
             client?.discardPending()
             onAudioLevel(0f)
             unfinished.values.forEach { it.focusing?.cancel() }
@@ -464,7 +452,6 @@ internal class LiveConversation(
                 connection++
                 orderOffset = sequence
                 resetCues()
-                research?.discardPreview(null)
                 unfinished.values.forEach { it.focusing?.cancel() }
                 unfinished.clear()
                 completed.clear()
@@ -488,7 +475,6 @@ internal class LiveConversation(
      * saying: it is new input, and clearing the audio would turn its tail into a cut-off request.
      */
     fun invalidatePending(keepSpeech: Boolean = false) {
-        research?.dismiss()
         // Mark kept speech before cancelling, so an early step cut off mid-dispatch stays uncertain.
         if (keepSpeech) {
             takeoverAtMonoMs = System.nanoTime() / 1_000_000
@@ -551,8 +537,6 @@ internal class LiveConversation(
                 "speech.cleared", "itemId" to id, "final" to final,
             )
             if (order == 0L || order >= sequence) mutable.update { it.copy(transcript = "") }
-            if (id.isEmpty()) research?.discardPreview(null)
-            else unfinished[id]?.let { research?.discardPreview(it.number) }
             // A capture reset has no item id. Its probes must never affect later work.
             if (id.isEmpty()) {
                 unfinished.values.forEach { it.focusing?.cancel() }
@@ -596,7 +580,7 @@ internal class LiveConversation(
         }
         turn.revision = revision
         turn.latest = text
-        // Probes and browser previews can start synchronously. Capture the same
+        // Probes can start synchronously. Capture the same
         // immutable turn context when their jobs outlive this callback.
         LiveTrace.withSpan(turn.span.takeUnless { turn.omitSpeech }) {
             routeSpeech(turn, id, text, final, stable, clause, earlyActionableClause, isLikelySensitive)
@@ -641,14 +625,6 @@ internal class LiveConversation(
             }
             if (BilingualClauseAnalyzer.isInterruptionCue(text) && (earlyActionableClause != null || text.endsWith('.')) &&
                 interrupt(text, turn.number)
-            ) return
-            if (turn.approval == null && text.endsWith('.') && liveCountChange(text) != null &&
-                research?.cue(text) == true
-            ) return
-            if (!isLikelySensitive && !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) &&
-                turn.approval == null && !acting() && state.value.pendingQuestion.isBlank() &&
-                ruleEngine.allRules().isEmpty() &&
-                research?.preview(turn.number, text, stable, allowNavigation = state.value.sharing) == true
             ) return
             probe(turn, stable.trim(), clause, earlyActionableClause, isLikelySensitive)
             return
@@ -704,18 +680,6 @@ internal class LiveConversation(
                 text
             }
         } ?: text
-
-        if (!state.value.localOnly && turn.approval == null && !addressed.containsMatchIn(effectiveFinalText) &&
-            pendingRuleLead == null && ruleEngine.allRules().isEmpty() && state.value.pendingQuestion.isBlank() &&
-            research?.accept(effectiveFinalText, turn.number, allowNavigation = state.value.sharing) == true
-        ) {
-            LiveTrace.current()?.event("route.research", "instruction" to effectiveFinalText)
-            accepted = turn.number
-            turn.focusing?.cancel()
-            if (acting()) release()
-            clearSettledTranscript()
-            return
-        }
 
         // A final stop must preempt even a pending decision or a slow early gesture.
         if ((acting() || state.value.thinking > 0 || state.value.pendingQuestion.isNotBlank() ||
@@ -805,15 +769,9 @@ internal class LiveConversation(
                 return@launchRoute
             }
             val instruction = revision ?: remaining
-            // A second clause can arrive as its own utterance. Resolve "add a bar chart"
-            // against the user's current selection, never an old workbook from memory.
-            val contextual = "In Excel, $instruction"
-            val inExcel = state.value.sharing && !acting() && turn.approval == null &&
-                (focused != null && spokenExcelTable(contextual) != null || spokenExcelChart(contextual) != null) &&
-                (focused ?: helper.listWindows().singleOrNull { it.focused })?.process.equals("excel.exe", true)
             if (turn.number < accepted) return@launchRoute skipped("superseded")
             val direct = directLocalCommand(
-                if (inExcel) contextual else instruction,
+                instruction,
                 afterEarlyStep = turn.executedPrefix != null || turn.focused != null,
             )
             if (direct != null) {
@@ -843,7 +801,6 @@ internal class LiveConversation(
     /** Local PCM cues may withdraw work. Only a final instruction can start a replacement. */
     fun interrupt(text: String, order: Long = sequence): Boolean {
         if (!active || state.value.paused || !state.value.connected || order < accepted) return false
-        if (research?.cue(text) == true) return true
         if (!BilingualClauseAnalyzer.isInterruptionCue(text) ||
             (!acting() && state.value.thinking == 0 && approvals.pending.value == null &&
                 unfinished.values.none { it.focusing?.isActive == true })
@@ -878,9 +835,7 @@ internal class LiveConversation(
         if (!partial) {
             val rest = afterPrefix(text.drop(prefix.length))
             if (redirectPrefix.containsMatchIn(rest) || BilingualClauseAnalyzer.isInterruptionCue(rest)) return
-            val contextual = app.appId == "excel" && (spokenExcelTable("In Excel, $rest") != null ||
-                spokenExcelChart("In Excel, $rest") != null)
-            if (!contextual && directLocalCommand(rest, afterEarlyStep = true) == null) return
+            if (directLocalCommand(rest, afterEarlyStep = true) == null) return
         }
         focusExisting(turn, prefix, app.displayLabel, app.executableOrUri)
     }
@@ -894,9 +849,7 @@ internal class LiveConversation(
             val marker = redirectPrefix.find(suffix) ?: continue
             val before = text.substring(0, boundary.range.first)
             val earlier = grammar.matchAction(before) ?: return null
-            if (isLikelyAside(before) || !(isSafeEarlyLocalAction(earlier) ||
-                    earlier is LocalActionResult.Commands && earlier.commands.singleOrNull() is LiveCommand.ExcelTable)
-            ) return null
+            if (isLikelyAside(before) || !isSafeEarlyLocalAction(earlier)) return null
             // The replacement still has to stand on its own in directLocalCommand.
             return suffix.drop(marker.value.length)
         }
@@ -914,10 +867,6 @@ internal class LiveConversation(
         if (LiveSessionController.isSimpleWindowReturn(command)) return command
         if (!state.value.localOnly && isDirectClick(command) && directControlName(command) != null) return command
         val action = grammar.matchAction(command) ?: return null
-        // Workbook changes require a complete utterance and stay out of the partial path.
-        if (action is LocalActionResult.Commands && action.commands.singleOrNull() is LiveCommand.ExcelEdit) {
-            return command
-        }
         if ((afterEarlyStep || state.value.localOnly) && action is LocalActionResult.Commands &&
             action.commands.singleOrNull() is LiveCommand.TypeText && LiveSessionController.isDirectDictation(command)
         ) return command
@@ -1336,7 +1285,6 @@ internal class LiveConversation(
                 }
             }
             ConversationIntent.Cancel -> {
-                research?.dismiss()
                 accepted = turn.number
                 currentRisk = ActionRisk.Safe
                 approvals.invalidate()
@@ -1469,7 +1417,6 @@ internal class LiveConversation(
 
     private fun desktop(turn: Utterance, text: String, decision: DecisionOutput) {
         if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
-        research?.leaveForDesktop()
         val currentlyActing = acting()
         val standaloneLocal = LiveSessionController.matchesBackToLocation(text) ||
             grammar.matchAction(text) != null
@@ -1649,7 +1596,6 @@ internal class LiveConversation(
         recall.clear()
         memory.clear()
         cachedOpenWindows = emptyList()
-        preparedBrowser = 0L
         lastObservedWindowKey = ""
     }
 }

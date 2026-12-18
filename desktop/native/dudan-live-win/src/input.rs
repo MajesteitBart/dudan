@@ -870,26 +870,6 @@ fn advance_typing(ticket: &mut Ticket, foreground: u64) -> Result<(), String> {
     Ok(())
 }
 
-// A confirmed browser address field accepts literal input in small batches. Keep the
-// slower per-character keyboard path for ordinary dictation, shortcuts and rich editors.
-fn address_inputs(address: &str) -> Result<Vec<INPUT>, String> {
-    if !address.starts_with("https://")
-        || address.len() > 1024
-        || !address.bytes().all(|c| c.is_ascii_graphic())
-    {
-        return Err("invalid browser address".into());
-    }
-    Ok(address
-        .encode_utf16()
-        .flat_map(|unit| {
-            [
-                key_input(0, unit, KEYEVENTF_UNICODE),
-                key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
-            ]
-        })
-        .collect())
-}
-
 /// Lossless per-character typing with native virtual-key injection for standard layout characters
 /// (paced key-hold + Shift-settle with 1ms timer resolution) and paced `KEYEVENTF_UNICODE`
 /// fallback (22ms/code-unit) for dead keys, accented/non-ASCII characters, and surrogate pairs so
@@ -899,22 +879,8 @@ pub fn type_text(
     text: &str,
     action: &Action<'_>,
     foreground: u64,
-    browser_address: bool,
 ) -> Result<(), String> {
     action.check_start()?;
-    if browser_address {
-        for batch in address_inputs(text)?.chunks(32) {
-            action.commit(|| {
-                if foreground == 0
-                    || unsafe { GetForegroundWindow() }.0 as usize as u64 != foreground
-                {
-                    return Err("typing_interrupted".into());
-                }
-                deliver(batch, raw_send)
-            })?;
-        }
-        return Ok(());
-    }
     let mut typing = Ticket::lease(
         action.ticket.id,
         action.ticket.gen,
@@ -925,11 +891,6 @@ pub fn type_text(
     );
     let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
     let total_chars = chars.len();
-    // In a worksheet Tab moves right, and Return after tabbing starts the next row.
-    // The soft line break used by chat editors would move up and overwrite a cell.
-    let worksheet_rows = text.contains('\t')
-        && text.contains('\n')
-        && crate::excel::focused_grid(foreground).is_some();
     let hkl = foreground_keyboard_layout();
     let caps_lock_on = unsafe { (GetKeyState(0x14) & 1) != 0 };
 
@@ -948,7 +909,7 @@ pub fn type_text(
         match ch {
             '\n' => {
                 let inputs = line_break_inputs();
-                send_paced_vk_sequence(row_break_keys(&inputs, worksheet_rows), guard)?;
+                send_paced_vk_sequence(&inputs, guard)?;
                 prev_was_vk = true;
                 if !is_last {
                     thread::sleep(Duration::from_millis(VK_GAP_MS));
@@ -1007,14 +968,6 @@ pub fn type_text(
         }
     }
     Ok(())
-}
-
-fn row_break_keys(keys: &[INPUT; 4], worksheet_rows: bool) -> &[INPUT] {
-    if worksheet_rows {
-        &keys[1..3] // Return down and up, without Shift.
-    } else {
-        keys
-    }
 }
 
 fn line_break_inputs() -> [INPUT; 4] {
@@ -2060,23 +2013,8 @@ mod tests {
         assert!(is_own_injection(injection_tag(), true));
         assert!(!is_own_injection(injection_tag(), false), "physical input never passes as own");
         assert!(!is_own_injection(input_tag(std::process::id() + 4), true));
-        let url = "https://example.com/results?query=A%20B&hl=nl";
-        let inputs = address_inputs(url).unwrap();
-        assert_eq!(inputs.len(), url.len() * 2);
-        for (pair, code) in inputs.chunks(2).zip(url.encode_utf16()) {
-            unsafe {
-                let key = pair[0].Anonymous.ki;
-                let release = pair[1].Anonymous.ki;
-                assert_eq!(key.dwExtraInfo, injection_tag());
-                assert_eq!(key.dwExtraInfo, release.dwExtraInfo);
-                assert_eq!(key.wScan, code);
-                assert!(key.dwFlags.contains(KEYEVENTF_UNICODE));
-                assert!(release.dwFlags.contains(KEYEVENTF_KEYUP));
-            }
-        }
         let mouse = mouse_input(0, 0, 0, MOUSEEVENTF_MOVE);
         assert_eq!(unsafe { mouse.Anonymous.mi.dwExtraInfo }, injection_tag());
-        assert!(address_inputs("https://example.com/\n").is_err());
     }
 
     // Struct checks cannot catch what Windows changes between SendInput and the hook.
@@ -2471,16 +2409,9 @@ mod tests {
 
     #[test]
     fn multiline_type_newline_uses_shift_enter_not_bare_return() {
-        let keys = line_break_inputs();
-        let seq = row_break_keys(&keys, false);
+        let seq = line_break_inputs();
         assert_eq!(seq.len(), 4);
-        let sheet = row_break_keys(&keys, true);
-        assert_eq!(sheet.len(), 2);
         unsafe {
-            assert_eq!(sheet[0].Anonymous.ki.wVk.0, 0x0D);
-            assert_eq!(sheet[0].Anonymous.ki.dwFlags.0, 0);
-            assert_eq!(sheet[1].Anonymous.ki.wVk.0, 0x0D);
-            assert_eq!(sheet[1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
             assert_eq!(seq[0].Anonymous.ki.wVk.0, 0x10); // VK_SHIFT down
             assert_eq!(seq[0].Anonymous.ki.dwFlags.0, 0);
             assert_eq!(seq[1].Anonymous.ki.wVk.0, 0x0D); // VK_RETURN down
