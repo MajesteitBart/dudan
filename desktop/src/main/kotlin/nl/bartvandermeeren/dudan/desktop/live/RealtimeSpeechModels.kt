@@ -85,6 +85,8 @@ data class EndpointingConfig(
     val noDeltaNoiseClearFrames: Int = 300,
     /** Hard upper bound on a single uncommitted turn even with active deltas (3,000 = 60 s). */
     val maxUtteranceFrames: Int = 3_000,
+    /** Maximum silence saved when several deltas agree and the tail has stopped changing. */
+    val stableReductionFrames: Int = 3,
 ) {
     init {
         require(fastOnsetFrames in 1..10)
@@ -99,6 +101,7 @@ data class EndpointingConfig(
         require(minCommitVoicedFrames in 0..50)
         require(noDeltaNoiseClearFrames in 50..maxUtteranceFrames)
         require(maxUtteranceFrames >= 50)
+        require(stableReductionFrames in 0..10)
     }
 
     companion object {
@@ -116,6 +119,7 @@ data class EndpointingConfig(
             minCommitVoicedFrames = 0,
             noDeltaNoiseClearFrames = 3_000,
             maxUtteranceFrames = 3_000,
+            stableReductionFrames = 0,
         )
     }
 }

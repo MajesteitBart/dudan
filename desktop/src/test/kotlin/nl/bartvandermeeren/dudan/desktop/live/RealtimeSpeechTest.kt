@@ -537,9 +537,17 @@ class RealtimeSpeechTest {
         assertEquals("Open GitHub", enPartials[1].stableText)
         assertEquals("", enPartials[1].stableClause)
         assertEquals("Open GitHub and", enPartials[2].stableText)
-        assertEquals("Open GitHub", enPartials[2].stableClause)
+        assertTrue(enPartials.all { it.clauseUpdate == null && it.stableClause.isEmpty() })
         assertEquals(listOf(1, 2, 3), enPartials.map { it.revision })
         assertTrue(enPartials.all { it.itemId == "m1" && it.turnSeq == 1L })
+        s.feed(speech, 5)
+        val proposal = s.events.filterIsInstance<SpeechEvent.Partial>().mapNotNull { it.clauseUpdate }.single()
+        assertEquals("Open GitHub", proposal.text)
+        assertEquals(SpeechClause.State.Provisional, proposal.state)
+        assertEquals("m1", proposal.itemId)
+        assertEquals(1L, proposal.turnSeq)
+        assertEquals(4, proposal.revision)
+        assertTrue(proposal.stableAtMs - proposal.firstSeenMs in 40..100)
         // Still speaking — no commit yet!
         assertEquals(0, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
 
@@ -549,15 +557,69 @@ class RealtimeSpeechTest {
         s.receive(final("m1", "Open GitHub and show me the issues we missed last week."))
         val enFinal = s.events.filterIsInstance<SpeechEvent.Final>().single()
         assertEquals("m1", enFinal.itemId)
+        assertEquals(proposal.copy(state = SpeechClause.State.Confirmed), enFinal.clauseUpdate)
         assertEquals(1L, enFinal.turnSeq)
 
         // Dutch multi-clause mid-speech
         s.feed(speech, 10)
-        s.receive(delta("m2", "Open de tweede pull request en "))
+        s.receive(delta("m2", "  Open de tweede pull request en "))
+        s.feed(speech, 6)
+        assertNull((s.events.last() as SpeechEvent.Partial).clauseUpdate)
+        s.receive(delta("m2", "bekijk "))
         val nlPartial = s.events.filterIsInstance<SpeechEvent.Partial>().last()
         assertEquals("m2", nlPartial.itemId)
         assertEquals("Open de tweede pull request", nlPartial.stableClause)
+        val nl = checkNotNull(nlPartial.clauseUpdate)
+        assertEquals(2, nl.start)
+        assertEquals(nl.text, nlPartial.text.substring(nl.start, nl.endExclusive))
         assertEquals(2L, nlPartial.turnSeq)
+    }
+
+    @Test fun revisedMissingAndEmptyFinalsRevokeExactlyTheProposedSpan() {
+        for (replacement in listOf("Don't open Mail.", "Open Mailbox.", "", null)) Session().use { s ->
+            s.ready()
+            s.feed(speech, 10)
+            s.receive(delta("id", "Open Mail "))
+            s.feed(speech, 5)
+            s.receive(delta("id", "and "))
+            s.receive(delta("id", "read the draft."))
+            s.feed(silence, 11)
+            val proposal = s.events.filterIsInstance<SpeechEvent.Partial>().mapNotNull { it.clauseUpdate }.single()
+            s.receive(ack("id"))
+            if (replacement != null) s.receive(final("id", replacement)) else {
+                s.feed(silence, 150)
+                s.client.checkTimeout()
+            }
+            val last = s.events.last()
+            val update = if (last is SpeechEvent.Final) last.clauseUpdate else (last as SpeechEvent.Partial).clauseUpdate
+            assertEquals(proposal.copy(state = SpeechClause.State.Retracted), update)
+            val size = s.events.size
+            s.receive(final("id", "Open Mail."))
+            assertEquals(size, s.events.size)
+        }
+    }
+
+    @Test fun stableDeltasShortenTheEndpointButAResumedSyllableKeepsTheTurnOpen() = Session().use { s ->
+        s.ready()
+        s.feed(speech, 12)
+        s.receive(delta("a", "Focus "))
+        s.feed(speech, 5)
+        s.receive(delta("a", "Atlas."))
+        s.feed(silence, 7)
+        assertEquals(0, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
+        s.feed(silence)
+        assertEquals(1, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
+        s.receive(ack("a"))
+        s.receive(final("a", "Focus Atlas."))
+        s.feed(speech, 15)
+        s.receive(delta("b", "Focus "))
+        s.feed(silence, 7)
+        s.feed(speech, 3)
+        s.receive(delta("b", "Atlas."))
+        s.feed(silence, 8)
+        assertEquals(1, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
+        s.feed(silence)
+        assertEquals(2, s.sent.count { it.requiredText("type") == "input_audio_buffer.commit" })
     }
 
     @Test fun clauseAnalyzerGuardsVocativesEllipsisAndPairedIdioms() {

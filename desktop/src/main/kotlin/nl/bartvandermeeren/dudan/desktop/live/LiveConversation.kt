@@ -417,6 +417,7 @@ internal class LiveConversation(
             }
             is SpeechEvent.Partial -> {
                 if (state.value.paused) return
+                reconcileClause(event.clauseUpdate)
                 if (event.revision == 1 && event.timing.speechStartMs > 0) {
                     trace("speech.partial.${speechOrder(event.turnSeq)}.${event.timing.fromSpeechStartMs}")
                 }
@@ -428,14 +429,16 @@ internal class LiveConversation(
                     order = speechOrder(event.turnSeq),
                     revision = event.revision,
                     stable = event.stableText,
-                    earlyActionableClause = event.earlyActionableClause,
-                    isLikelySensitive = event.isLikelySensitive,
+                    earlyActionableClause = event.clauseUpdate?.takeIf { it.state == SpeechClause.State.Provisional }?.text
+                        ?: event.earlyActionableClause,
+                    isLikelySensitive = event.isLikelySensitive || isConsequentialUtterance(event.text),
                     timing = event.timing,
                     settling = event.isSettling,
                 )
             }
             is SpeechEvent.Final -> {
                 if (state.value.paused) return
+                reconcileClause(event.clauseUpdate)
                 with(event.timing) {
                     if (committedMs > 0) {
                         trace("speech.final.${speechOrder(event.turnSeq)}.${endpointWaitMs ?: 0}.${commitToEmitMs ?: 0}")
@@ -514,6 +517,13 @@ internal class LiveConversation(
                 reply = if (it.replyKind == ConversationState.ReplyKind.Question) "" else it.reply,
             )
         }
+    }
+
+    private fun reconcileClause(update: SpeechClause?) {
+        if (update?.state != SpeechClause.State.Retracted) return
+        val turn = unfinished[update.itemId] ?: return
+        turn.focusing?.cancel()
+        research?.discardPreview(turn.number)
     }
 
     private fun launchRoute(thinking: Boolean = false, block: suspend CoroutineScope.() -> Unit) = scope.launch(routing + LiveTrace.context()) {
@@ -639,13 +649,13 @@ internal class LiveConversation(
                 }
                 return
             }
-            if (BilingualClauseAnalyzer.isInterruptionCue(text) && (earlyActionableClause != null || text.endsWith('.')) &&
+            if (earlyActionableClause != null && BilingualClauseAnalyzer.isInterruptionCue(text) &&
                 interrupt(text, turn.number)
             ) return
-            if (turn.approval == null && text.endsWith('.') && liveCountChange(text) != null &&
+            if (earlyActionableClause != null && turn.approval == null && text.endsWith('.') && liveCountChange(text) != null &&
                 research?.cue(text) == true
             ) return
-            if (!isLikelySensitive && !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) &&
+            if (earlyActionableClause != null && !isLikelySensitive && !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) &&
                 turn.approval == null && !acting() && state.value.pendingQuestion.isBlank() &&
                 ruleEngine.allRules().isEmpty() &&
                 research?.preview(turn.number, text, stable, allowNavigation = state.value.sharing) == true

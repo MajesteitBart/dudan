@@ -50,7 +50,7 @@ sealed interface SpeechEvent {
         val itemId: String = "",
         /** Word-boundary-settled prefix of [text]; never splits an in-flight word. */
         val stableText: String = "",
-        /** Completed early clause prefix when a clean EN/NL boundary or settling pause is reached. */
+        /** Stable prefix on the revision that proposes it. See [clauseUpdate] for identity and span. */
         val stableClause: String = "",
         /** Monotonic per-item partial revision (`1, 2, ...`; `0` on reset). */
         val revision: Int = 0,
@@ -60,10 +60,11 @@ sealed interface SpeechEvent {
         val isSettling: Boolean = false,
         /** Local timing measurements for telemetry and synthetic/loopback benchmarking. */
         val timing: SpeechTiming = SpeechTiming.EMPTY,
-        /** Non-null only when [stableClause] is safe and ready for provisional early execution. */
+        /** Compatibility input for non-streaming sources. Never authorizes an action. */
         val earlyActionableClause: String? = null,
         /** True when the utterance touches sensitive/irreversible boundaries (send, delete, buy, publish, merge). */
         val isLikelySensitive: Boolean = false,
+        val clauseUpdate: SpeechClause? = null,
     ) : SpeechEvent
 
     data class Final(
@@ -74,6 +75,8 @@ sealed interface SpeechEvent {
         val turnSeq: Long = 0L,
         /** Local timing measurements for telemetry and synthetic/loopback benchmarking. */
         val timing: SpeechTiming = SpeechTiming.EMPTY,
+        /** Resolution of the earlier provisional revision, if any. [text] is authoritative. */
+        val clauseUpdate: SpeechClause? = null,
     ) : SpeechEvent
 
     data class Error(val message: String, val failure: SpeechFailure = SpeechFailure.Unknown) : SpeechEvent
@@ -203,16 +206,13 @@ class OpenAiRealtimeSpeech internal constructor(
             if (reset != null) onEvent(reset) else if (notifyReset) onEvent(SpeechEvent.Partial(""))
         },
         onSettling = { timing ->
-            val event = transcripts.onSettling(now(), timing)
-            if (event != null) {
-                val batch = generation
-                if (!closed && batch == generation) onEvent(event)
-            }
+            transcripts.onAudioFrame(now(), timing, settling = true)?.let(onEvent)
         },
         onLevel = { level ->
             audioLevelListener?.let { cb -> runCatching { cb(level) } }
         },
         endpointHint = transcripts::activeEndpointHint,
+        stableEndpoint = { transcripts.stableEndpoint(now()) },
         hasPartialText = transcripts::hasActivePartial,
         config = config.endpointing,
         coalescePreRoll = config.coalescePreRoll,
@@ -483,6 +483,9 @@ class OpenAiRealtimeSpeech internal constructor(
                         }
                         config.onPcmFrame?.let { runCatching { it(frame) } }
                         detector.capture(frame)
+                        if (!closed && detector.speaking) {
+                            transcripts.onAudioFrame(lastActivity, detector.currentTiming())?.let(onEvent)
+                        }
                     }
                 },
                 failed = { fail(SpeechFailure.Microphone) },
