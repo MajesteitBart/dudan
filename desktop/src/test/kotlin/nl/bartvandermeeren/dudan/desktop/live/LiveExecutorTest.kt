@@ -384,6 +384,59 @@ class LiveExecutorTest {
         assertFalse(base.actions.any { it.startsWith("press:") })
     }
 
+    @Test fun spindleAtlasFindsTheMarkedChordAfterAnInventedKeyAndChecksTheNamedSpool() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val name = "Zilte maan boven de duinen 🧵"
+        val goal = "Geef in Spindle Atlas de getijdenklos de naam '$name' en laat drie windingen zien."
+        var turns = 0
+        val field = HelperUiElement(81, "Klosnaam", "edit", focused = true)
+        base.uiElements.add(field)
+        base.uiElements.add(HelperUiElement(82, "Wikkelen (Ctrl+Shift+F19)", "button"))
+        val helper = object : LiveHelper by base {
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ) = base.snapshot(maxWidth, quality, includeWindows, monitor)
+                .copy(activeWindow = "Spindle Atlas · windingen $turns", activeProcess = "spindle-fixture")
+
+            override suspend fun typeText(text: String, gen: Long?) {
+                assertTrue(base.uiElements[0].focused)
+                base.typeText(text, gen)
+                base.uiElements[0] = field.copy(name = text)
+            }
+
+            override suspend fun press(chord: String, gen: Long?) {
+                assertEquals(name, base.uiElements[0].name)
+                assertEquals("ctrl+shift+f19", chord)
+                base.press(chord, gen)
+                turns++
+            }
+        }
+        val state = exercise(goal, helper, true, listOf(0, 1, 6, 4)) { role, prompt ->
+            assertTrue(goal in prompt && "Spindle Atlas · windingen $turns" in prompt)
+            when {
+                role == PlannerStage.Plan -> "remember \"Benoem de getijdenklos, wikkel drie slagen en controleer de stand.\""
+                role == PlannerStage.Verify -> {
+                    assertTrue("edit \"$name\"" in prompt)
+                    if (turns == 3) "done \"complete\"" else "done \"verified\""
+                }
+                "edit \"Klosnaam\"" in prompt -> if ("\"reason\":\"unknown_key\"" in prompt) {
+                    assertTrue("draadslag" in prompt && "validKeys" in prompt)
+                    "type \"$name\"\npress draadslag"
+                } else "press draadslag\npress enter"
+                turns == 3 -> "done \"Drie windingen\""
+                else -> {
+                    assertTrue("Wikkelen (Ctrl+Shift+F19)" in prompt)
+                    if (turns > 0) assertTrue("ctrl+shift+f19 x$turns" in prompt)
+                    "press VK_CONTROL+VK_SHIFT+VK_F19"
+                }
+            }
+        }
+        assertEquals(3, turns)
+        assertEquals(1, base.actions.count { it.startsWith("type:") })
+        assertEquals("Drie windingen", state.statusText)
+    }
+
     @Test fun uncertainTimeoutReturnsAnObservationAndNeverReplaysThePress() {
         val base = FakeLiveHelper().apply { strictGenerations = true }
         val helper = object : LiveHelper by base {

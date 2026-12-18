@@ -244,6 +244,24 @@ mod tests {
     }
 
     #[test]
+    fn spindle_atlas_label_round_trips_through_the_batched_field() {
+        let label = "Zilte maan boven de duinen 🧵";
+        let mut field = String::new();
+        batches(label, |events| {
+            let pressed: Vec<_> = events
+                .chunks_exact(2)
+                .map(|pair| unsafe { pair[0].Anonymous.ki.wScan })
+                .collect();
+            field.push_str(&String::from_utf16(&pressed).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert!(read_back("Klosnaam", label, &field));
+        field.pop();
+        assert!(!read_back("Klosnaam", label, &field));
+    }
+
+    #[test]
     fn readback_requires_the_whole_insertion_or_selection_replacement() {
         assert!(read_back("AB", "é🦉", "Aé🦉B"));
         assert!(read_back("old", "abc", "abc"));
