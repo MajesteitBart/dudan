@@ -32,6 +32,13 @@ internal fun HelperFrame.nativeRegion(box: HelperRect): HelperRect? {
 internal class RegionInspection {
     private var pending: Pair<HelperFrame, HelperRect>? = null
     private var consecutive = 0
+    val hasPending get() = pending != null
+    val hasInspected get() = consecutive > 0
+
+    fun afterInput() {
+        pending = null
+        consecutive = 0
+    }
 
     fun request(frame: HelperFrame, box: HelperRect): Boolean {
         val crop = frame.nativeRegion(box) ?: return false
@@ -44,10 +51,7 @@ internal class RegionInspection {
     data class Detail(val box: HelperRect, val frame: HelperFrame)
 
     suspend fun take(helper: LiveHelper, overview: HelperFrame): Detail? {
-        val (original, box) = pending ?: run {
-            consecutive = 0
-            return null
-        }
+        val (original, box) = pending ?: return null
         pending = null
         if (!overview.sameTargetAs(original)) return null
         val crop = overview.nativeRegion(box) ?: return null

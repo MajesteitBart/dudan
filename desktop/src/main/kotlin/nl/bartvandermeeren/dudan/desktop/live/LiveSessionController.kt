@@ -2940,14 +2940,18 @@ class LiveSessionController(
                 })
                 runSinglePlannerIteration(run, iteration, plannerPrefs)
                 if (run.finished || run.escalatedToAgent) break
-                // Reading can make progress without sending input. Don't let a model rewrite
-                // notes indefinitely while looking at the same screen.
+                // Close-ups and notes share a limited number of read-only turns.
                 if (run.sawAnyActionInTurn) run.consecutiveNoteUpdates = 0
-                else if (run.task.notes != previousNotes && ++run.consecutiveNoteUpdates <= 2) {
+                else if ((run.inspection.hasPending || run.task.notes != previousNotes) && ++run.consecutiveNoteUpdates <= 2) {
                     run.sawAnyActionInTurn = true
                 }
                 if (!run.sawAnyActionInTurn && (!conversation.active || run.retryEmpty)) {
-                    if (conversation.active) {
+                    if (run.inspection.hasInspected) {
+                        run.askedQuestion = liveText(
+                            "I couldn't read that. Can you show me the detail you mean?",
+                            "Ik kon dat niet lezen. Kun je laten zien welk detail je bedoelt?",
+                        )
+                    } else if (conversation.active) {
                         run.askedQuestion = liveText(
                             "I couldn't find the next step. What should I do next?",
                             "Ik kon de volgende stap niet bepalen. Wat moet ik nu doen?",
@@ -3311,8 +3315,8 @@ class LiveSessionController(
             is InspectRegion -> {
                 run.discardRemainingInTurn = true
                 if (run.actedOnFrame) return // Windows has already received input based on this image.
-                run.sawAnyActionInTurn = run.inspection.request(frame, cmd.region)
-                run.history.add(if (run.sawAnyActionInTurn) event.rawLine else "Close-up unavailable. Use a smaller box or ask for help.")
+                val accepted = run.inspection.request(frame, cmd.region)
+                run.history.add(if (accepted) event.rawLine else "Close-up unavailable. Use a smaller box or ask for help.")
             }
             is LiveCommand.InspectMonitor -> {
                 val valid = knownMonitors.isEmpty() || knownMonitors.any { it.index == cmd.monitorIndex }
@@ -3396,6 +3400,7 @@ class LiveSessionController(
         if (focused != null) {
             run.consecutiveFocusErrors = 0
             run.actedOnFrame = true
+            run.inspection.afterInput()
             val movedMonitor = focused.monitorIndex != frame.monitorIndex
             val changedActive = !focused.title.equals(frame.activeWindow, ignoreCase = true)
             run.targetMonitor = focused.monitorIndex
@@ -3571,6 +3576,7 @@ class LiveSessionController(
             if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight || cmd == LiveCommand.ClearAnnotations) {
                 run.drewAnnotation = true
             }
+            if (isNativeInput(cmd)) run.inspection.afterInput()
             if (conversation.active) {
                 memory.operator(rawLine.take(220))
                 memory.recordVisualTarget(run.task, frame, cmd, run.currentUiElements)

@@ -32,6 +32,57 @@ class RegionInspectionTest {
         assertTrue(inspect.request(overview, edge))
         assertNull(inspect.take(helper, overview)) // Helper fell back to the full frame.
         assertFalse(inspect.request(overview, edge))
+        assertNull(inspect.take(helper, overview))
+        assertFalse(inspect.request(overview, edge))
+        inspect.afterInput()
+        assertTrue(inspect.request(overview, edge))
+    }
+
+    @Test fun endlesslyInspectingTheSameAreaStopsAfterTwoCloseUpsAndOneRetry() = runBlocking {
+        val base = FakeLiveHelper(overview)
+        var crops = 0
+        val helper = object : LiveHelper by base {
+            override suspend fun snapshotCropped(
+                crop: HelperRect, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+            ): HelperFrame {
+                crops++
+                return overview.copy(
+                    frameId = 10L + crops, jpegB64 = "Ag==", originX = crop.x, originY = crop.y,
+                    screenWidth = crop.width, screenHeight = crop.height, imageWidth = crop.width, imageHeight = crop.height,
+                )
+            }
+        }
+        val script = Script()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            if (chain.request().url.encodedPath == "/v1/responses") script.responses.add("inspect 30 60 120 180")
+            script.intercept(chain)
+        }.build()
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        lateinit var speech: TranscriptReplay
+        val live = LiveSessionController(
+            scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+            prefsProvider = { LivePrefs(enabled = true, openAiApiKey = "fixture") },
+            speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+        )
+        try {
+            live.applyPrefs(LivePrefs(enabled = true, openAiApiKey = "fixture"))
+            withTimeout(5_000) {
+                while (!live.state.value.helperRunning) delay(5)
+                live.startConversation(allowApiPlanning = true)
+                while (!live.conversation.state.value.sharing) delay(5)
+                speech.finish("Find the narrowest contour in this map and select it")
+                while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            }
+            val reply = live.conversation.state.value.reply
+            assertTrue(reply, reply.startsWith("I couldn't read that") || reply.startsWith("Ik kon dat niet lezen"))
+            assertEquals(2, crops)
+            assertEquals(4, script.plans.size)
+            assertEquals(listOf(1, 2, 2, 1), script.images.map { it.size })
+            assertTrue(base.actions.none { it.startsWith("click:") })
+        } finally {
+            live.stopService()
+            scope.cancel()
+        }
     }
 
     @Test fun plannerGetsOneNativeCloseUpAndClicksOnlyOnTheOverview() = runBlocking {
