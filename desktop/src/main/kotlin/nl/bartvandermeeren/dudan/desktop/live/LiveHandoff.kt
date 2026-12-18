@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -46,7 +47,7 @@ data class LiveAssignmentRequest(
     val screen: ClarkScreen? = null,
 )
 
-enum class LiveStatus { Queued, Accepted, Uncertain, Ambiguous, Unavailable, MissingScreen }
+enum class LiveStatus { Queued, Accepted, Uncertain, Ambiguous, Unavailable, MissingScreen, StopRequested }
 data class LiveReceipt(val status: LiveStatus, val assignmentId: String? = null)
 
 enum class LiveClarkNotificationKind {
@@ -147,7 +148,7 @@ internal class LiveHandoffBinding(
         var paused = false
         var sessionCreated = false
         var generation = 0
-        var pauseGeneration = 0
+        var cancelWait = CompletableDeferred<Unit>()
         var submissionSeq = 0
         var completedSeq = 0
         var status: LiveAssignmentState = LiveAssignmentState.Active
@@ -273,10 +274,13 @@ internal class LiveHandoffBinding(
         }
         if (!current(target)) return refused
         val id = target.thread.id
-        // Fence queued refinements, but let the initial admission settle. A pause is a
-        // keyed instruction in the original thread, never a local stop or a new chat.
-        if (request.pause) target.pauseGeneration++
-        val pauseGeneration = target.pauseGeneration
+        // Wake a refinement waiting for the current run. An in-flight admission
+        // must still settle before we decide whether it is safe to steer or stop.
+        if (request.pause) {
+            target.cancelWait.complete(Unit)
+            target.cancelWait = CompletableDeferred()
+        }
+        val cancelWait = target.cancelWait
         val myGeneration = target.generation
         val mySeq = ++target.submissionSeq
         val queued = LiveReceipt(LiveStatus.Queued, id)
@@ -288,7 +292,7 @@ internal class LiveHandoffBinding(
             // A second utterance can be queued before Booper admits the first. Only the
             // preceding receipt tells us whether this thread already exists.
             fun valid() = synchronized(this@LiveHandoffBinding) {
-                current(target, myGeneration) && (!request.followUp || target.pauseGeneration == pauseGeneration) &&
+                current(target, myGeneration) && (!request.followUp || !cancelWait.isCompleted) &&
                     screen?.shared?.invoke() != false
             }
             val createSession = synchronized(this@LiveHandoffBinding) { !target.sessionCreated }
@@ -299,6 +303,9 @@ internal class LiveHandoffBinding(
                 account = account,
                 requestId = request.requestId,
                 text = input,
+                allowResume = target.paused && !request.pause,
+                stopIfUnsteerable = request.pause,
+                cancelWait = cancelWait,
             ) { valid() }
             val delivery = when {
                 !valid() -> ChatEngine.LiveDelivery.Unavailable
@@ -306,6 +313,7 @@ internal class LiveHandoffBinding(
                 else -> admit(text)
             }
             val status = when (delivery) {
+                ChatEngine.LiveDelivery.StopRequested -> LiveStatus.StopRequested
                 ChatEngine.LiveDelivery.Accepted -> LiveStatus.Accepted
                 ChatEngine.LiveDelivery.Uncertain -> LiveStatus.Uncertain
                 ChatEngine.LiveDelivery.Unavailable -> if (screen != null) LiveStatus.MissingScreen else LiveStatus.Unavailable
@@ -314,12 +322,14 @@ internal class LiveHandoffBinding(
             synchronized(this@LiveHandoffBinding) {
                 if (receipts[request.requestId] == queued) receipts[request.requestId] = receipt
                 when (status) {
-                    LiveStatus.Accepted -> {
+                    LiveStatus.Accepted, LiveStatus.StopRequested -> {
                         target.sessionCreated = true
                         if (target.account == currentAccount() && targets[id] === target) {
                             target.paused = request.pause
                             if (request.pause) {
-                                target.status = LiveAssignmentState.Paused
+                                if (status == LiveStatus.StopRequested || target.status != LiveAssignmentState.NeedsApproval) {
+                                    target.status = LiveAssignmentState.Paused
+                                }
                             } else if (target.completedSeq < mySeq && !target.uncertain &&
                                 target.status != LiveAssignmentState.NeedsApproval) {
                                 target.status = LiveAssignmentState.Active
@@ -331,7 +341,9 @@ internal class LiveHandoffBinding(
                                     sessionId = id,
                                     title = target.title,
                                     kind = if (request.pause) LiveClarkNotificationKind.Paused else LiveClarkNotificationKind.Accepted,
-                                    previewText = if (request.pause) {
+                                    previewText = if (status == LiveStatus.StopRequested) {
+                                        receipt.caption() + " · " + target.title
+                                    } else if (request.pause) {
                                         liveText("Pause requested", "Pauze aangevraagd") + " · " + target.title
                                     } else if (request.followUp) {
                                         liveText("Follow-up sent", "Vervolgvraag verstuurd") + " · " + target.title
@@ -416,7 +428,7 @@ internal class LiveHandoffBinding(
     private fun onTurnFailed(failed: ChatEngine.FailedTurn) {
         val account = currentAccount() ?: return
         val target = targets[failed.sessionId] ?: return
-        if (target.account != account || target.paused) return
+        if (target.account != account) return
         target.completedSeq = target.submissionSeq
         target.summary = concisePreview(failed.error)
         if (!target.uncertain) {
@@ -476,11 +488,15 @@ internal class LiveHandoffBinding(
         synchronized(this) {
             val account = currentAccount() ?: return
             for ((sessionId, target) in targets) {
-                if (target.account != account || target.paused || target.uncertain) continue
+                if (target.account != account || target.uncertain) continue
                 val pair = snapshots[sessionId]
                 if (pair == null) {
                     if (target.status == LiveAssignmentState.NeedsApproval) {
-                        target.status = if (target.latestReply.isNotBlank()) LiveAssignmentState.Completed else LiveAssignmentState.Active
+                        target.status = when {
+                            target.paused -> LiveAssignmentState.Paused
+                            target.latestReply.isNotBlank() -> LiveAssignmentState.Completed
+                            else -> LiveAssignmentState.Active
+                        }
                     }
                     continue
                 }
@@ -509,7 +525,7 @@ internal class LiveHandoffBinding(
                     }
                     WorkState.Running, WorkState.Reconnecting, WorkState.Background -> {
                         if (target.status == LiveAssignmentState.NeedsApproval) {
-                            target.status = LiveAssignmentState.Active
+                            target.status = if (target.paused) LiveAssignmentState.Paused else LiveAssignmentState.Active
                         }
                     }
                     WorkState.Stopping -> Unit

@@ -71,6 +71,7 @@ class LiveHandoffTest {
         val runs = CopyOnWriteArrayList<JsonObject>()
         val keys = CopyOnWriteArrayList<String>()
         val steers = CopyOnWriteArrayList<Triple<String, String, String>>()
+        val steerAttempts = CopyOnWriteArrayList<String>()
         val stoppedRuns = CopyOnWriteArrayList<String>()
         val resolvedApprovals = CopyOnWriteArrayList<Pair<String, String>>()
         val release = CountDownLatch(1)
@@ -118,6 +119,7 @@ class LiveHandoffTest {
                 }
                 path.startsWith("/v1/runs/") && path.endsWith("/steer") -> {
                     val runId = path.removePrefix("/v1/runs/").removeSuffix("/steer")
+                    steerAttempts += runId
                     if (!supportsSteer) {
                         MockResponse().setResponseCode(404).setBody("""{"error":{"message":"Steer not supported"}}""")
                     } else {
@@ -618,6 +620,112 @@ class LiveHandoffTest {
             } finally {
                 deployLatch.countDown()
                 fixLatch.countDown()
+            }
+        }
+    }
+
+    @Test fun unsupportedSteeringStopsOnlyTheFixAndReleasesAWaitingRefinement() {
+        val mock = Booper().apply {
+            firstRunDrops = true
+            runEventOverrides["job2"] = {
+                release.await(10, TimeUnit.SECONDS)
+                MockResponse().setHeader("Content-Type", "text/event-stream")
+                    .setBody("event: run.completed\ndata: {\"output\":\"Investigation complete\"}\n\n")
+            }
+        }
+        exercise(mock) {
+            try {
+                val fix = requireNotNull(deliver(bug).assignmentId)
+                val investigation = requireNotNull(deliver(deployment).assignmentId)
+                val waiting = CompletableDeferred<LiveReceipt>()
+                binding.submit(migration.copy(assignmentId = fix)) { waiting.complete(it) }
+                while (mock.steerAttempts.isEmpty()) delay(5)
+                assertFalse(waiting.isCompleted)
+                assertEquals(LiveReceipt(LiveStatus.Queued, fix), binding.pause(fix))
+                val note = binding.notifications.first { notes ->
+                    notes.any { it.sessionId == fix && it.kind == LiveClarkNotificationKind.Paused }
+                }.first { it.kind == LiveClarkNotificationKind.Paused }
+                assertTrue(note.previewText.contains("stop", ignoreCase = true))
+                assertEquals(LiveStatus.Unavailable, waiting.await().status)
+                while (mock.stoppedRuns.isEmpty() || fix in engine.activity.value) delay(5)
+                assertEquals(listOf("job1"), mock.stoppedRuns)
+                assertTrue(investigation in engine.activity.value)
+                assertEquals(2, mock.runs.size)
+                mock.release.countDown()
+                val resume = deliver(LiveAssignmentRequest("resume", "Continue the fix", followUp = true, assignmentId = fix))
+                assertEquals(LiveReceipt(LiveStatus.Accepted, fix), resume)
+                assertEquals(3, mock.runs.size)
+            } finally {
+                mock.release.countDown()
+            }
+        }
+    }
+
+    @Test fun pendingApprovalStopsOnlyTheRunWithoutAnsweringForTheUser() = approvalDuringPause(alreadyPending = true)
+
+    @Test fun approvalAfterAcceptedPauseStillAppearsInTheBar() = approvalDuringPause(alreadyPending = false)
+
+    private fun approvalDuringPause(alreadyPending: Boolean) {
+        val mock = Booper().apply {
+            supportsSteer = true
+            runEventOverrides["job1"] = {
+                if (!alreadyPending) release.await(10, TimeUnit.SECONDS)
+                MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+                    "event: approval.request\ndata: {\"run_id\":\"job1\",\"request_id\":\"apr-1\",\"command\":\"Publish\",\"choices\":[\"once\",\"deny\"]}\n\n",
+                )
+            }
+            runStatusOverrides["job1"] = {
+                MockResponse().setBody(
+                    """{"session_id":"${created.first()}","status":"running","approval":{"run_id":"job1","request_id":"apr-1","command":"Publish","choices":["once","deny"]}}""",
+                )
+            }
+        }
+        exercise(mock) {
+            val id = requireNotNull(deliver(bug).assignmentId)
+            try {
+                if (!alreadyPending) {
+                    binding.pause(id)
+                    binding.notifications.first { notes -> notes.any { it.kind == LiveClarkNotificationKind.Paused } }
+                    mock.release.countDown()
+                }
+                binding.notifications.first { notes -> notes.any { it.kind == LiveClarkNotificationKind.ApprovalNeeded } }
+                assertEquals(LiveAssignmentState.NeedsApproval, binding.assignments().single().status)
+                if (alreadyPending) {
+                    binding.pause(id)
+                    while (mock.stoppedRuns.isEmpty()) delay(5)
+                    assertEquals(listOf("job1"), mock.stoppedRuns)
+                    assertTrue(mock.steers.isEmpty())
+                } else {
+                    assertTrue(mock.stoppedRuns.isEmpty())
+                    assertEquals("job1", mock.steers.single().first)
+                }
+                assertTrue(mock.resolvedApprovals.isEmpty())
+                assertEquals(1, mock.runs.size)
+            } finally {
+                mock.release.countDown()
+            }
+        }
+    }
+
+    @Test fun failureAfterAcceptedPauseStillAppearsInTheBar() {
+        val mock = Booper().apply {
+            supportsSteer = true
+            runEventOverrides["job1"] = {
+                release.await(10, TimeUnit.SECONDS)
+                MockResponse().setHeader("Content-Type", "text/event-stream")
+                    .setBody("event: run.failed\ndata: {\"error\":\"Review failed\"}\n\n")
+            }
+        }
+        exercise(mock) {
+            try {
+                val id = requireNotNull(deliver(bug).assignmentId)
+                binding.pause(id)
+                binding.notifications.first { notes -> notes.any { it.kind == LiveClarkNotificationKind.Paused } }
+                mock.release.countDown()
+                val notes = binding.notifications.first { notes -> notes.any { it.kind == LiveClarkNotificationKind.Error } }
+                assertTrue(notes.any { it.sessionId == id && "Review failed" in it.previewText })
+            } finally {
+                mock.release.countDown()
             }
         }
     }

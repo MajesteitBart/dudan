@@ -8,7 +8,7 @@ Say “Hey Clark, can you investigate that deployment failure? Meanwhile, open t
 
 “Laat Clark uitzoeken waarom de build faalt” gives Clark a job. “Clark heeft een pull request gemaakt, open die” asks Dudan to open it. “Typ Clark in de titel” types the name.
 
-“Clark, leave the fix for now, but keep looking into the deployment” asks Clark to pause the fix and its review. Only the fix chat gets that instruction. **Pause requested** means Booper received it. Check Clark’s reply to see what stopped.
+“Clark, leave the fix for now, but keep looking into the deployment” asks Clark to pause the fix and its review. Only the fix chat gets that instruction. **Pause requested** means Booper received it. Check Clark’s reply to see what stopped. If the run can’t take instructions, Dudan requests a stop for that run and tells you. Check the chat for any work already running separately. Approvals and failures can still appear after you ask to pause.
 
 ## What Clark sees
 

@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -351,7 +352,7 @@ class ChatEngine(
         val id = newSessionId(ModelProfile.Assistant)
     }
 
-    enum class LiveDelivery { Accepted, Uncertain, Unavailable }
+    enum class LiveDelivery { Accepted, Uncertain, Unavailable, StopRequested }
 
     private class LiveAdmission(val key: String, val current: (AppSettings) -> Boolean) {
         val receipt = CompletableDeferred<LiveDelivery>()
@@ -362,7 +363,8 @@ class ChatEngine(
      * Called on the engine dispatcher. For a follow-up while a run is actively running on Booper,
      * tries steering (`POST /v1/runs/{runId}/steer`) first so the caller does not wait for the
      * active run to end; otherwise waits only for this thread's previous turn before admitting the
-     * next run. The engine owns streaming, recovery, approvals and background results as usual.
+     * next run. An explicit pause may request a scoped stop when the same run cannot take steering.
+     * [cancelWait] only interrupts the wait before a new admission, never an in-flight POST.
      */
     suspend fun handoffLive(
         thread: LiveThread,
@@ -371,6 +373,8 @@ class ChatEngine(
         requestId: String,
         text: String,
         allowResume: Boolean = false,
+        stopIfUnsteerable: Boolean = false,
+        cancelWait: Job? = null,
         stillCurrent: () -> Boolean,
     ): LiveDelivery {
         val refused = LiveDelivery.Unavailable
@@ -381,12 +385,22 @@ class ChatEngine(
                 settings.server.placementAccount() == account && stillCurrent()
         }
         if (!create) {
+            val original = turns[id]
             val steered = trySteerLive(id, text, live)
             if (steered != null) return steered
+            if (stopIfUnsteerable && original != null) {
+                if (turns[id] !== original || !live.current(currentSettings())) return refused
+                return if (stopLive(id)) LiveDelivery.StopRequested else refused
+            }
             while (true) {
                 val activeTurn = turns[id]
                 if (activeTurn != null) {
-                    activeTurn.job?.join()
+                    val job = activeTurn.job ?: return refused
+                    if (cancelWait == null) job.join() else select<Unit> {
+                        job.onJoin {}
+                        cancelWait.onJoin {}
+                    }
+                    if (cancelWait?.isCompleted == true || !live.current(currentSettings())) return refused
                     continue
                 }
                 val flow = conversations[id] ?: break

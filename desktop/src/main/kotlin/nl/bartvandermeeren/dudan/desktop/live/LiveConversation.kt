@@ -1622,6 +1622,10 @@ internal class LiveConversation(
 }
 
 internal fun LiveReceipt.caption() = when (status) {
+    LiveStatus.StopRequested -> liveText(
+        "Couldn’t send a pause. Requested a stop for this run.",
+        "Pauzeren lukte niet. Ik heb gevraagd deze taak te stoppen.",
+    )
     LiveStatus.MissingScreen -> missingClarkScreen()
     LiveStatus.Queued -> liveText("Queued for Clark", "In de wachtrij voor Clark")
     LiveStatus.Accepted -> liveText("Clark accepted the task", "Clark heeft de taak aangenomen")
