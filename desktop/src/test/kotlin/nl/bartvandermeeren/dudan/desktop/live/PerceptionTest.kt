@@ -61,6 +61,20 @@ class PerceptionTest {
         assertTrue(ValidateUiElementResult(valid = true, element = link).matchesTarget(link))
     }
 
+    @Test fun nonModalWidgetLeavesExposedPlannerTargetsAvailableForLiveValidation() {
+        val link = HelperUiElement(17, "Depth profiles", "link", runtimeId = 83)
+        val heading = HelperUiElement(18, "Reef charts", "heading")
+        val widget = HelperUiElement(19, "Dismiss", "button", layer = 1, dialog = "Consent")
+        val controls = listOf(link, heading, widget)
+        val offered = controls.forPlanner("Open depth profiles").single { it.id == link.id }
+        val target = requireNotNull(controls.plannerTarget(offered.id))
+        assertEquals(link, target)
+        assertNull(controls.plannerTarget(heading.id))
+        assertFalse(ValidateUiElementResult(valid = false, reason = "window_changed").matchesTarget(target))
+        assertFalse(ValidateUiElementResult(valid = true, element = widget).matchesTarget(target))
+        assertTrue(ValidateUiElementResult(valid = true, element = link).matchesTarget(target))
+    }
+
     @Test fun frontmostMenuWinsAndDuplicateNamesPromptForClarification() {
         val behind = HelperUiElement(1, "Report", "button", focused = true)
         val menuItem = behind.copy(id = 2, controlType = "menuitem", focused = false, layer = 3, dialog = "Transect")

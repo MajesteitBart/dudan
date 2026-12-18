@@ -3487,7 +3487,7 @@ class LiveSessionController(
         var resolvedElementPoint: Pair<Int, Int>? = null
         var resolvedElementLabel: String? = null
         if (cmd is LiveCommand.ClickElement) {
-            val el = run.currentUiElements.frontControls().firstOrNull { it.id == cmd.elementId }
+            val el = run.currentUiElements.plannerTarget(cmd.elementId)
             if (el == null) {
                 replanAfterTargetChange(run, rawLine)
                 return

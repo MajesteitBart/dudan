@@ -148,6 +148,11 @@ internal fun List<HelperUiElement>.frontControls(): List<HelperUiElement> {
     return filter { it.layer == front && it.controlType != "heading" }
 }
 
+// A non-modal overlay can leave controls on the page visible and clickable.
+// The live point and runtime identity checks decide whether a click can land.
+internal fun List<HelperUiElement>.plannerTarget(id: Int): HelperUiElement? =
+    firstOrNull { it.id == id && it.controlType != "heading" }
+
 internal fun List<HelperUiElement>.forSelection(target: String): List<UiControlCandidate> =
     frontControls().byRelevance(target).take(LunaTargetSelector.MAX_CONTROLS).map { it.toControlCandidate() }
 
