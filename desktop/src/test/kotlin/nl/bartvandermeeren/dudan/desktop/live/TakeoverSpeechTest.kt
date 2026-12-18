@@ -11,6 +11,7 @@ import org.junit.Test
 class TakeoverSpeechTest {
     private class Session(scope: CoroutineScope) {
         val actions = mutableListOf<String>()
+        var releases = 0
         lateinit var emit: (SpeechEvent) -> Unit
         val live = LiveConversation(
             scope, FakeLiveHelper().apply { isRunning = true }, LiveMemory(),
@@ -25,7 +26,7 @@ class TakeoverSpeechTest {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) =
                     DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
             },
-            approvals = LiveApprovals(), acting = { false }, release = {},
+            approvals = LiveApprovals(), acting = { false }, release = { releases++ },
             execute = { goal, _ -> actions.add(goal) }, focus = { _, query -> actions.add(query) },
             answer = { _, _ -> "" },
             research = LiveResearch(scope, object : ResearchEngine {
@@ -49,6 +50,47 @@ class TakeoverSpeechTest {
         session.emit(SpeechEvent.Final(request, "new", 2, SpeechTiming(now - 40, now + 1000, now + 1200, now + 1300)))
         runCurrent()
         assertEquals(listOf(request), session.actions)
+    }
+
+    @Test fun aDelayedStopSharingStillRevokesAccessButLateConsentCannotRestoreIt() = runTest {
+        val session = Session(backgroundScope)
+        runCurrent()
+        assertTrue(session.live.state.value.sharing)
+        val now = System.nanoTime() / 1_000_000
+        val finished = SpeechTiming(now - 900, now - 400, now - 200, now + 800)
+        session.live.invalidatePending(keepSpeech = true)
+        session.emit(SpeechEvent.Final("Stop sharing", "hide", 1, finished))
+        runCurrent()
+        assertFalse(session.live.state.value.sharing)
+        session.emit(SpeechEvent.Final("Share my screen", "consent", 2, finished))
+        runCurrent()
+        assertFalse(session.live.state.value.sharing)
+        assertTrue(session.actions.isEmpty())
+    }
+
+    @Test fun stopAndHoldStillReleaseControlWhenTheirFinalArrivesLate() = runTest {
+        val session = Session(backgroundScope)
+        runCurrent()
+        val now = System.nanoTime() / 1_000_000
+        session.live.invalidatePending(keepSpeech = true)
+        for ((i, request) in listOf("Stop", "Hold on", "Wacht even").withIndex()) {
+            val before = session.releases
+            session.emit(SpeechEvent.Final(request, "stop-$i", i + 1L, SpeechTiming(now - 900, now - 400)))
+            runCurrent()
+            assertEquals(request, before + 1, session.releases)
+        }
+        assertTrue(session.actions.isEmpty())
+    }
+
+    @Test fun bogusHookTimingCannotMoveTakeoverWeeksIntoThePast() = runTest {
+        val session = Session(backgroundScope)
+        runCurrent()
+        val now = System.nanoTime() / 1_000_000
+        session.live.invalidatePending(keepSpeech = true, physicalEventMs = System.currentTimeMillis() - 0xffff_ffffL)
+        session.emit(SpeechEvent.Final("Find the chart", "late", 1, SpeechTiming(now - 9_000, now - 6_000)))
+        runCurrent()
+        assertTrue(session.actions.isEmpty())
+        assertTrue(session.live.state.value.reply.isNotBlank())
     }
 
     @Test fun finalDoesNotRepeatInterruptedNavigation() = runTest {

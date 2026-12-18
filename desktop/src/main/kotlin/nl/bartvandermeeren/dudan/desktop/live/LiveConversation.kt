@@ -511,7 +511,7 @@ internal class LiveConversation(
         if (keepSpeech) {
             // Native timestamps use UTC. Compare audio on its monotonic clock,
             // excluding the delay in delivering the hook notification.
-            val lag = if (physicalEventMs > 0) (System.currentTimeMillis() - physicalEventMs).coerceAtLeast(0) else 0
+            val lag = if (physicalEventMs > 0) (System.currentTimeMillis() - physicalEventMs).coerceIn(0L, 5_000L) else 0L
             takeoverAtMonoMs = maxOf(takeoverAtMonoMs, System.nanoTime() / 1_000_000 - lag)
             unfinished.values.forEach { it.takenOver = true }
         }
@@ -689,11 +689,15 @@ internal class LiveConversation(
         trace("turn.${turn.number}.final")
         unfinished.remove(id)
         if (id.isNotBlank()) completed.add(id)
+        // Taking over must never suppress a request to withdraw screen access.
+        // Consent, approvals and any new work still require a current utterance.
+        if (stopSharingPhrase.matches(text)) return stopSharing()
         // Reconcile before any branch can consume the final, including navigation,
         // approvals and rules. A late commit cannot move the last voiced frame.
         val ended = timing.speechEndMs.takeIf { it > 0 } ?: turn.committedEndMs.takeIf { it > 0 } ?: timing.emittedMs
         val interrupted = turn.earlyGeneration?.let { it != generation } == true
         if (interrupted || ended in 1..takeoverAtMonoMs) {
+            if (text.length <= 2000 && stopOrHold(turn, text)) return
             skipped(if (interrupted) "step_interrupted" else "speech_before_takeover")
             if (turn.number >= accepted) reply(
                 if (interrupted) liveText("You took over during that step. Say it again to continue.",
@@ -708,7 +712,7 @@ internal class LiveConversation(
         }
         if (turn.number < accepted) return skipped("superseded")
 
-        // Voice screen-sharing consent (with OR without 4-digit code) and stop-sharing.
+        // Voice screen-sharing consent (with OR without 4-digit code).
         shareResponseWithCode.matchEntire(text)?.let {
             val matched = state.value.shareCode == it.groupValues[1].filter(Char::isDigit).toInt()
             turn.span?.event("route.share_code", "matched" to matched)
@@ -717,10 +721,6 @@ internal class LiveConversation(
         }
         if (!state.value.sharing && shareResponseBare.matches(text)) {
             share()
-            return
-        }
-        if (state.value.sharing && stopSharingPhrase.matches(text)) {
-            stopSharing()
             return
         }
 
@@ -767,13 +767,8 @@ internal class LiveConversation(
         if ((acting() || state.value.thinking > 0 || state.value.pendingQuestion.isNotBlank() ||
                 approvals.pending.value != null || unfinished.values.any { it.focusing?.isActive == true } ||
                 turn.focusing?.isActive == true) &&
-            (grammar.match(effectiveFinalText) == listOf(LiveCommand.Stop) || holdTask.matches(effectiveFinalText))
-        ) {
-            turn.focusing?.cancel()
-            unfinished.values.forEach { it.focusing?.cancel() }
-            apply(turn, effectiveFinalText, localDecision(ConversationIntent.Cancel))
-            return
-        }
+            stopOrHold(turn, effectiveFinalText)
+        ) return
 
         // The first pause may have passed while the local recognizer was loading.
         if (state.value.localOnly && effectiveFinalText == text) localSwitch(turn, text, partial = false)
@@ -878,6 +873,14 @@ internal class LiveConversation(
             if (turn.number < accepted) return@launchRoute skipped("superseded")
             apply(turn, remaining, decision)
         }
+    }
+
+    private fun stopOrHold(turn: Utterance, text: String): Boolean {
+        if (grammar.match(text) != listOf(LiveCommand.Stop) && !holdTask.matches(text)) return false
+        turn.focusing?.cancel()
+        unfinished.values.forEach { it.focusing?.cancel() }
+        apply(turn, text, localDecision(ConversationIntent.Cancel))
+        return true
     }
 
     /** Local PCM cues may withdraw work. Only a final instruction can start a replacement. */
@@ -1382,7 +1385,7 @@ internal class LiveConversation(
             }
             ConversationIntent.Cancel -> {
                 research?.dismiss()
-                accepted = turn.number
+                accepted = maxOf(accepted, turn.number)
                 currentRisk = ActionRisk.Safe
                 approvals.invalidate()
                 replies?.cancel()

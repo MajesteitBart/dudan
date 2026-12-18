@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows::Win32::Media::timeGetTime;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -416,17 +416,20 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-// Both hook timestamps and timeGetTime use the wrapping Windows uptime clock.
+// Both hook timestamps and GetTickCount use the wrapping Windows uptime clock.
 // Measure before serialization and IPC, including the delay reaching the hook.
 fn halt_timing(event_tick: u32, halt_tick: u32, halt_ms: u64) -> (u64, u32) {
     let elapsed = halt_tick.wrapping_sub(event_tick);
+    // Keep a genuine rollover, but never backdate takeover by a whole tick
+    // cycle if a hook timestamp is slightly ahead or otherwise implausible.
+    let elapsed = if elapsed <= 5_000 { elapsed } else { 0 };
     (halt_ms.saturating_sub(u64::from(elapsed)), elapsed)
 }
 
 impl HookContext {
     fn takeover(&self, reason: &str, event_tick: u32, detail: impl serde::Serialize) {
         self.guard.abort();
-        let halted = unsafe { timeGetTime() };
+        let halted = unsafe { GetTickCount() };
         let halted_ms = now_ms();
         let (event_ms, elapsed) = halt_timing(event_tick, halted, halted_ms);
         let mut detail = json!(detail);
@@ -551,7 +554,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 };
                 if sample.interrupts() {
                     // A shake qualifies on recognition, not at the first movement.
-                    let tick = if wparam.0 as u32 == WM_MOUSEMOVE { timeGetTime() } else { ms.time };
+                    let tick = if wparam.0 as u32 == WM_MOUSEMOVE { GetTickCount() } else { ms.time };
                     ctx.takeover("mouse", tick, &sample);
                 }
                 ctx.activity.record(sample);
@@ -570,6 +573,13 @@ mod tests {
         assert_eq!(halt_timing(10, 65, 900), (845, 55));
         assert_eq!(halt_timing(u32::MAX - 2, 1, 900), (896, 4));
         assert_eq!(halt_timing(72, 72, 900), (900, 0));
+    }
+
+    #[test]
+    fn inverted_or_implausible_hook_ticks_do_not_backdate_takeover() {
+        assert_eq!(halt_timing(73, 72, 9_000), (9_000, 0));
+        assert_eq!(halt_timing(1, 5_002, 9_000), (9_000, 0));
+        assert_eq!(halt_timing(1, 5_001, 9_000), (4_000, 5_000));
     }
 
     #[test]

@@ -173,6 +173,36 @@ class LiveInputTargetTest {
         stale { helper.plannedInputTarget(key, frame, emptyList(), null, 32, plan) }
     }
 
+    @Test fun oneAuthorizedStringCompletesWhenTheEditorGrowsAndMarksTheTitleDirty() = runTest {
+        val original = frame.copy(activeWindow = "Untitled")
+        val field = chart.copy(name = "Draft", controlType = "edit", focused = true)
+        screen = original
+        observed = observed.copy(name = field.name, role = field.controlType)
+        val typed = StringBuilder()
+        val editor = object : LiveHelper by helper {
+            override suspend fun typeText(text: String, gen: Long?) {
+                val payload = Json.parseToJsonElement("""{"cmd":"type_text","gen":$gen}""").jsonObject
+                assertEquals(observed.token, inputTargetToken(payload))
+                for (character in text) {
+                    if (character == '\n') observed = observed.copy(rect = observed.rect.copy(height = 40))
+                    screen = screen.copy(activeWindow = "*Untitled")
+                    assertEquals(original.foregroundHwnd, screen.foregroundHwnd)
+                    typed.append(character)
+                }
+            }
+        }
+        val command = LiveCommand.TypeText("Harbor East\nHigh water at noon")
+        val plan = observation.copy(focus = editor.planningFocus(31))
+        val target = editor.plannedInputTarget(command, original, listOf(field), null, 31, plan)
+        withInputTarget(target) { editor.typeText(command.text, 31) }
+        assertEquals(command.text, typed.toString())
+        assertEquals(1, requests.size)
+        assertNotEquals(field.rect, observed.rect)
+        assertNotEquals(original.activeWindow, screen.activeWindow)
+        // A separate command still needs a fresh plan.
+        stale { editor.plannedInputTarget(command, original, listOf(field), null, 31, plan) }
+    }
+
     @Test fun directClickMustStillMatchTheOriginallySelectedControl() = runTest {
         val controls = UiElementListResult(hwnd = 12, elements = listOf(chart))
         suspend fun inspect() = helper.validatedClickTarget(31, 8, 8, chart.name, controls)

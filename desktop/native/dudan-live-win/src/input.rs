@@ -857,13 +857,13 @@ fn deliver_paced_vk_sequence(
 }
 
 fn send_paced_vk_sequence(inputs: &[INPUT], guard: &Action<'_>) -> Result<(), String> {
+    // The full target was verified before this string started. Typing can
+    // resize a field, dirty a title or move focus to the next cell. Keep
+    // checking the lease and foreground for every event, including key-up.
     deliver_paced_vk_sequence(
         inputs,
         || guard.is_aborted(),
         |slice| {
-            if !unsafe { slice[0].Anonymous.ki.dwFlags }.contains(KEYEVENTF_KEYUP) {
-                guard.verify_target(None)?;
-            }
             guard.commit(|| {
                 let hwnd = unsafe { GetForegroundWindow() }.0 as usize as u64;
                 guard.ticket.validate_foreground(hwnd)?;
@@ -958,7 +958,7 @@ pub fn type_text(
         let guard = &Action {
             guard: action.guard,
             ticket: &typing,
-            target_token: action.target_token,
+            target_token: None,
         };
         if guard.is_aborted() {
             return Err("aborted".to_string());
