@@ -1389,6 +1389,9 @@ class NativeHelperClient(
         activeRules: List<String>?,
         micPaused: Boolean?,
     ) {
+        // Compose owns status and captions. The native pointer follows the input
+        // command directly, so a status update needs no pipe write or acknowledgement.
+        if ("input_glance" in capabilities && highlight == null && annotations == null) return
         call(buildJsonObject {
             put("cmd", "overlay_update")
             put("state", state)

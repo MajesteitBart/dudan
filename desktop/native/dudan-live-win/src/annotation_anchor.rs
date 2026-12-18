@@ -130,9 +130,31 @@ fn center(rect: RectDto) -> POINT {
     }
 }
 
+fn exposed(rect: RectDto, mut belongs_to_window: impl FnMut(POINT) -> bool) -> bool {
+    if !belongs_to_window(center(rect)) {
+        return false;
+    }
+    if rect.width <= 1 || rect.height <= 1 {
+        return true;
+    }
+    let right = rect.x.saturating_add(rect.width - 1);
+    let bottom = rect.y.saturating_add(rect.height - 1);
+    let dx = (rect.width / 4).min(4);
+    let dy = (rect.height / 4).min(4);
+    [rect.x.saturating_add(dx), right.saturating_sub(dx)]
+        .into_iter()
+        .all(|x| {
+            [rect.y.saturating_add(dy), bottom.saturating_sub(dy)]
+                .into_iter()
+                .all(|y| belongs_to_window(POINT { x, y }))
+        })
+}
+
 pub(super) unsafe fn uncovered(hwnd: i64, rect: RectDto) -> bool {
-    let hit = WindowFromPoint(center(rect));
-    !hit.0.is_null() && GetAncestor(hit, GA_ROOT).0 as i64 == hwnd
+    exposed(rect, |point| {
+        let hit = WindowFromPoint(point);
+        !hit.0.is_null() && GetAncestor(hit, GA_ROOT).0 as i64 == hwnd
+    })
 }
 
 unsafe fn bounds(element: &IUIAutomationElement) -> Option<RectDto> {
@@ -281,6 +303,27 @@ pub(super) fn window_bounds(dto: &AnnotationDto, window: WindowAnchorState) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_covering_window_at_the_center_or_edge_hides_the_mark() {
+        let rect = RectDto {
+            x: -800,
+            y: 120,
+            width: 400,
+            height: 50,
+        };
+        assert!(exposed(rect, |_| true));
+        assert!(!exposed(rect, |p| p.x != -600));
+        assert!(!exposed(rect, |p| p.x < -420));
+        assert!(exposed(
+            RectDto {
+                width: 0,
+                height: 0,
+                ..rect
+            },
+            |p| p.x == -800 && p.y == 120
+        ));
+    }
 
     #[test]
     fn stale_provider_results_hide_and_removed_observations_cannot_be_revived() {

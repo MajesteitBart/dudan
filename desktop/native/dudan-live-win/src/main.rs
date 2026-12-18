@@ -326,6 +326,7 @@ fn main() {
                     }
                     let id = env.id;
                     let generation = env.gen.unwrap_or_else(|| guard.current_gen());
+                    nudger.glance_for(&env.cmd);
                     let result = worker_command(env, &guard, &capture, &mut ticket);
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
@@ -430,6 +431,7 @@ fn main() {
             "stroke",
             "overlay_annotations",
             "annotation_frames",
+            "input_glance",
             "multi_monitor_overlay"
         ],
         "virtual_screen": { "x": vx, "y": vy, "width": vw, "height": vh },

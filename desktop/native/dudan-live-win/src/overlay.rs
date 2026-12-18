@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -21,10 +21,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
     IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, UpdateLayeredWindow, MSG,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_QUIT,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, UpdateLayeredWindowIndirect,
+    MSG, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 #[path = "annotation_anchor.rs"]
@@ -33,8 +33,9 @@ use annotation_anchor::{Observation, Position, Tracker};
 
 use crate::capture::enumerate_monitors;
 use crate::input::{cursor_pos, InputGuard};
-use crate::protocol::{AnnotationDto, MonitorInfo, RectDto};
+use crate::protocol::{AnnotationDto, Command, MonitorInfo, RectDto};
 
+static DISPLAYS_CHANGED: AtomicBool = AtomicBool::new(true);
 const WM_OVERLAY_UPDATE: u32 = WM_APP + 7;
 const TIMER_ANIM_ID: usize = 1;
 const ANIM_INTERVAL_MS: u32 = 16; // ~60 fps while visible; killed when idle (0% CPU at rest)
@@ -152,6 +153,14 @@ impl LiveAnnotation {
         })
     }
 
+    fn clear_last(marks: &mut Vec<Self>) {
+        if let Some(last) = marks.pop() {
+            if let Some(group) = last.dto.group {
+                marks.retain(|a| a.dto.group.as_ref() != Some(&group));
+            }
+        }
+    }
+
     fn selected_by(&self, selector: &AnnotationDto) -> bool {
         if !selector.id.is_empty() {
             return self.dto.id == selector.id;
@@ -163,9 +172,10 @@ impl LiveAnnotation {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ResolvedAnnotation {
     index: usize,
+    control: bool,
     kind: String,
     x: i32,
     y: i32,
@@ -178,6 +188,9 @@ struct ResolvedAnnotation {
 
 impl ResolvedAnnotation {
     fn intersects_monitor(&self, mon: &MonitorInfo) -> bool {
+        if self.control && matches!(self.kind.as_str(), "pin" | "callout" | "arrow") {
+            return self.label_on(mon);
+        }
         self.x.saturating_add(self.w.max(1)) > mon.x
             && self.x < mon.x + mon.width
             && self.y.saturating_add(self.h.max(1)) > mon.y
@@ -237,8 +250,36 @@ pub struct OverlayNudger {
 }
 
 impl OverlayNudger {
+    // The target travels with the actual input, with no preceding overlay RPC.
+    pub fn glance_for(&self, command: &Command) {
+        let target = match command {
+            Command::Move { x, y, .. }
+            | Command::Click { x, y, .. }
+            | Command::Scroll {
+                x: Some(x),
+                y: Some(y),
+                ..
+            } => Some((*x, *y)),
+            Command::Drag { x2, y2, .. } => Some((*x2, *y2)),
+            Command::Stroke { points, .. } => points.last().copied(),
+            _ => None,
+        };
+        if target.is_some() {
+            let _ = self.tx.send(OverlayMsg::Update(OverlaySpec {
+                target,
+                highlight: None,
+                annotations: None,
+            }));
+            self.wake();
+        }
+    }
+
     pub fn nudge(&self) {
         let _ = self.tx.send(OverlayMsg::Nudge);
+        self.wake();
+    }
+
+    fn wake(&self) {
         if self.hwnd_raw != 0 {
             unsafe {
                 let hwnd = HWND(self.hwnd_raw as *mut std::ffi::c_void);
@@ -450,6 +491,9 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+        DISPLAYS_CHANGED.store(true, Ordering::Release);
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
@@ -553,8 +597,7 @@ impl LayeredSurface {
         }
     }
 
-    unsafe fn present(&self, hwnd: HWND, dst_x: i32, dst_y: i32) -> bool {
-        let screen_dc = GetDC(None);
+    unsafe fn present(&self, hwnd: HWND, dst_x: i32, dst_y: i32, dirty: Option<RECT>) -> bool {
         let dst = POINT { x: dst_x, y: dst_y };
         let src = POINT { x: 0, y: 0 };
         let size = SIZE {
@@ -567,20 +610,26 @@ impl LayeredSurface {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let presented = UpdateLayeredWindow(
-            hwnd,
-            Some(screen_dc),
-            Some(&dst),
-            Some(&size),
-            Some(self.mem_dc),
-            Some(&src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-        let _ = ReleaseDC(None, screen_dc);
-        presented.is_ok()
+        let mut info = UPDATELAYEREDWINDOWINFO {
+            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            pptDst: &dst,
+            psize: &size,
+            hdcSrc: self.mem_dc,
+            pptSrc: &src,
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: dirty.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+            ..Default::default()
+        };
+        if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
+            return true;
+        }
+        // A display transition may invalidate the previous layer dimensions.
+        if dirty.is_none() {
+            return false;
+        }
+        info.prcDirty = std::ptr::null();
+        UpdateLayeredWindowIndirect(hwnd, &info).as_bool()
     }
 
     unsafe fn destroy(&mut self) {
@@ -603,7 +652,67 @@ impl Drop for LayeredSurface {
     }
 }
 
+// Keep the static artwork in the DIB. Only save the few pixels under the companion,
+// so moving it can restore a crossed mark without repainting every annotation.
+struct PointerPatch {
+    rect: DirtyRect,
+    pixels: Vec<u8>,
+}
+
+impl PointerPatch {
+    fn save(canvas: &Canvas<'_>, (x, y): (i32, i32), scale: f32) -> Self {
+        let rect = DirtyRect {
+            x0: (x - (TIP_X * scale).ceil() as i32).clamp(0, canvas.w - 1),
+            y0: (y - (TIP_Y * scale).ceil() as i32).clamp(0, canvas.h - 1),
+            x1: (x + ((32.0 - TIP_X) * scale).ceil() as i32).clamp(0, canvas.w - 1),
+            y1: (y + ((32.0 - TIP_Y) * scale).ceil() as i32).clamp(0, canvas.h - 1),
+        };
+        let row_bytes = (rect.x1 - rect.x0 + 1) as usize * 4;
+        let mut pixels = Vec::with_capacity(row_bytes * (rect.y1 - rect.y0 + 1) as usize);
+        for y in rect.y0..=rect.y1 {
+            let at = (y * canvas.w + rect.x0) as usize * 4;
+            pixels.extend_from_slice(&canvas.px[at..at + row_bytes]);
+        }
+        Self { rect, pixels }
+    }
+
+    fn restore(self, canvas: &mut Canvas<'_>) -> DirtyRect {
+        let row_bytes = (self.rect.x1 - self.rect.x0 + 1) as usize * 4;
+        for (i, row) in self.pixels.chunks_exact(row_bytes).enumerate() {
+            let at = ((self.rect.y0 + i as i32) * canvas.w + self.rect.x0) as usize * 4;
+            canvas.px[at..at + row_bytes].copy_from_slice(row);
+        }
+        self.rect
+    }
+}
+
+fn damage(rects: impl Iterator<Item = DirtyRect>) -> Option<RECT> {
+    rects
+        .reduce(|a, b| DirtyRect {
+            x0: a.x0.min(b.x0),
+            y0: a.y0.min(b.y0),
+            x1: a.x1.max(b.x1),
+            y1: a.y1.max(b.y1),
+        })
+        .map(|r| RECT {
+            left: r.x0,
+            top: r.y0,
+            right: r.x1 + 1,
+            bottom: r.y1 + 1,
+        })
+}
+
+#[derive(PartialEq)]
+struct Artwork {
+    monitor: MonitorInfo,
+    marks: Vec<ResolvedAnnotation>,
+    highlight: Option<RectDto>,
+    accent: u32,
+}
+
 struct MonitorSurfaceSlot {
+    artwork: Option<Artwork>,
+    pointer: Option<PointerPatch>,
     hwnd: HWND,
     owned_hwnd: bool,
     surface: Option<LayeredSurface>,
@@ -612,6 +721,7 @@ struct MonitorSurfaceSlot {
 
 impl MonitorSurfaceSlot {
     unsafe fn hide(&mut self) {
+        self.artwork = None;
         if self.visible && !self.hwnd.0.is_null() {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             self.visible = false;
@@ -1088,7 +1198,6 @@ fn draw_annotation(
     canvas: &mut Canvas<'_>,
     ann: &ResolvedAnnotation,
     mon: &MonitorInfo,
-    t: f32,
     label: Option<&CachedGlyphMask>,
 ) {
     // UIA and screenshot bounds are already physical pixels. Scale only the decoration.
@@ -1098,8 +1207,9 @@ fn draw_annotation(
     let px = |n| dp(n, scale);
     let color = ann.color;
     let alpha = ann.alpha;
-    let pulse = 1.0 + 0.04 * (t * 4.5).sin();
-    let mut label_anchor = (x + ann.w / 2, y - px(6));
+    let mut label_anchor = (x + ann.w / 2, y - px(9));
+    let mut below = y + ann.h + px(16);
+    let mut leader = None;
     match ann.kind.as_str() {
         "circle" => {
             let rx = ann.w as f32 * 0.5;
@@ -1127,10 +1237,15 @@ fn draw_annotation(
             );
         }
         "arrow" => {
-            let (tail, tip) = if ann.w == 0 && ann.h == 0 {
+            let (tail, tip) = if ann.control || (ann.w == 0 && ann.h == 0) {
+                let x = x + ann.w / 2;
                 let dx = if x < px(50) { px(42) } else { -px(42) };
-                let dy = if y < px(44) { px(34) } else { -px(34) };
-                ((x + dx, y + dy), (x, y))
+                if y < px(70) {
+                    let tip = y + ann.h;
+                    ((x + dx, tip + px(34)), (x, tip))
+                } else {
+                    ((x + dx, y - px(34)), (x, y))
+                }
             } else {
                 ((x, y), (x + ann.w, y + ann.h))
             };
@@ -1143,14 +1258,35 @@ fn draw_annotation(
                 alpha,
                 scale,
             );
-            label_anchor = (tail.0, tail.1 - px(4));
+            if tail.1 > tip.1 {
+                label_anchor = (tail.0, 0);
+                below = tail.1 + px(4);
+            } else {
+                label_anchor = (tail.0, tail.1 - px(4));
+            }
         }
         "callout" | "pin" => {
-            let r = if ann.kind == "pin" { 8.0 } else { 4.0 } * scale;
-            canvas.fill_circle(x as f32, y as f32, r * 1.6 * pulse, color, 0.25 * alpha);
+            // Keep the text inside the target legible. Pin its leading edge or
+            // connect a note directly to the nearest horizontal edge.
+            let (x, y) = if !ann.control {
+                (x, y)
+            } else if ann.kind == "pin" {
+                (if x < px(13) { x + ann.w } else { x }, y + ann.h / 2)
+            } else {
+                let top_room = label.map_or(0, |mask| mask.h) + px(22);
+                (x + ann.w / 2, if y < top_room { y + ann.h } else { y })
+            };
+            let r = if ann.kind == "pin" { 7.0 } else { 4.0 } * scale;
+            canvas.fill_circle(x as f32, y as f32, r * 1.6, color, 0.25 * alpha);
             canvas.fill_circle(x as f32, y as f32, r, color, 0.98 * alpha);
             canvas.fill_circle(x as f32, y as f32, r * 0.4, 0xFFFFFF, 0.98 * alpha);
             label_anchor = (x, y - px(16));
+            if ann.kind == "callout" {
+                if ann.control && y != ann.y - mon.y {
+                    label_anchor.1 = 0;
+                }
+                leader = Some((x, y));
+            }
         }
         _ => {
             canvas.fill_rounded_rect(x, y, ann.w, ann.h, 8.0 * scale, color, 0.13 * alpha);
@@ -1172,13 +1308,9 @@ fn draw_annotation(
         let h = mask.h;
         let left = (label_anchor.0 - w / 2).clamp(margin, (canvas.w - w - margin).max(margin));
         let above = label_anchor.1 - h;
-        let top = if above < margin {
-            y + ann.h + px(16)
-        } else {
-            above
-        }
-        .clamp(margin, (canvas.h - h - margin).max(margin));
-        if ann.kind == "callout" {
+        let top = if above < margin { below } else { above }
+            .clamp(margin, (canvas.h - h - margin).max(margin));
+        if let Some((x, y)) = leader {
             canvas.draw_line(
                 x as f32,
                 y as f32,
@@ -1189,10 +1321,9 @@ fn draw_annotation(
                 0.85 * alpha,
             );
         }
-        let radius = h as f32 * 0.45;
+        let radius = 5.0 * scale;
         canvas.fill_rounded_rect(left, top + px(2), w, h, radius, 0, 0.28 * alpha);
         canvas.fill_rounded_rect(left, top, w, h, radius, 0x0a0a0a, 0.95 * alpha);
-        canvas.stroke_rounded_rect(left, top, w, h, radius, 1.4 * scale, color, 0.92 * alpha);
         canvas.blit_text_mask(left + px(10), top, mask, DUDAN_LAVENDER_WHITE, alpha);
     }
 }
@@ -1300,6 +1431,7 @@ struct OverlayRunner {
     tracker: Option<Tracker>,
     emit: crate::hooks::EventEmitter,
     started_at: Instant,
+    monitors: Vec<MonitorInfo>,
     slots: Vec<MonitorSurfaceSlot>,
     text_cache: TextCache,
     timer_running: bool,
@@ -1317,6 +1449,8 @@ impl OverlayRunner {
     ) -> Self {
         let now = Instant::now();
         let primary_slot = MonitorSurfaceSlot {
+            artwork: None,
+            pointer: None,
             hwnd: primary_hwnd,
             owned_hwnd: false,
             surface: None,
@@ -1332,6 +1466,7 @@ impl OverlayRunner {
             tracker: None,
             emit,
             started_at: now,
+            monitors: Vec::new(),
             slots: vec![primary_slot],
             text_cache: TextCache::new(),
             timer_running: false,
@@ -1356,8 +1491,10 @@ impl OverlayRunner {
             if dto.rel_x.is_none() && dto.rel_y.is_none() {
                 let st = query_window_anchor_state(h);
                 if st.exists && st.visible && !st.minimized {
-                    dto.rel_x = Some(dto.x - st.left);
-                    dto.rel_y = Some(dto.y - st.top);
+                    dto.rel_x = dto.x.checked_sub(st.left);
+                    dto.rel_y = dto.y.checked_sub(st.top);
+                    dto.anchor_width = st.right.checked_sub(st.left);
+                    dto.anchor_height = st.bottom.checked_sub(st.top);
                 }
             }
         }
@@ -1388,7 +1525,9 @@ impl OverlayRunner {
         {
             "clear" => {
                 self.annotations.clear();
+                self.text_cache.masks.clear();
             }
+            "remove_last" => LiveAnnotation::clear_last(&mut self.annotations),
             "remove" => {
                 self.annotations
                     .retain(|a| !incoming.iter().any(|selector| a.selected_by(selector)));
@@ -1437,6 +1576,7 @@ impl OverlayRunner {
         self.pointing = false;
         self.spec = None;
         self.annotations.clear();
+        self.text_cache.masks.clear();
         self.gaze = (0.0, 0.0);
         self.glance = None;
         self.stop_timer();
@@ -1468,6 +1608,8 @@ impl OverlayRunner {
         while self.slots.len() < count {
             let hwnd = create_overlay_hwnd(self.hinst, self.theme.allow_capture);
             self.slots.push(MonitorSurfaceSlot {
+                artwork: None,
+                pointer: None,
                 hwnd,
                 owned_hwnd: true,
                 surface: None,
@@ -1511,7 +1653,10 @@ impl OverlayRunner {
                     .entry(h)
                     .or_insert_with(|| query_window_anchor_state(h));
                 if !st.exists {
-                    return false; // anchored window closed -> remove automatically
+                    if !ann.presented {
+                        (self.emit)(serde_json::json!({"event": "annotation_dropped", "annotation_id": ann.dto.id}));
+                    }
+                    return false;
                 }
             }
             true
@@ -1532,8 +1677,6 @@ impl OverlayRunner {
                     continue;
                 }
             }
-            let point = ann.dto.element.is_some()
-                && matches!(ann.dto.kind.as_str(), "pin" | "callout" | "arrow");
             let age_ms = now.saturating_duration_since(ann.created_at).as_millis() as f32;
             let fade_in = (0.75 + age_ms / 200.0).min(1.0);
             let fade_out = match ann.dto.ttl_ms {
@@ -1547,18 +1690,11 @@ impl OverlayRunner {
             resolved_annotations.push(ResolvedAnnotation {
                 kind: ann.dto.kind.trim().to_ascii_lowercase(),
                 index,
-                x: if point {
-                    rect.x.saturating_add(rect.width / 2)
-                } else {
-                    rect.x
-                },
-                y: if point {
-                    rect.y.saturating_add(rect.height / 2)
-                } else {
-                    rect.y
-                },
-                w: if point { 0 } else { rect.width },
-                h: if point { 0 } else { rect.height },
+                control: ann.dto.element.is_some(),
+                x: rect.x,
+                y: rect.y,
+                w: rect.width,
+                h: rect.height,
                 label: ann
                     .dto
                     .label
@@ -1581,11 +1717,11 @@ impl OverlayRunner {
 
         self.start_timer();
 
-        let monitors = enumerate_monitors();
-        if monitors.is_empty() {
-            return;
+        if DISPLAYS_CHANGED.swap(false, Ordering::AcqRel) || self.monitors.is_empty() {
+            self.monitors = enumerate_monitors();
+            self.ensure_monitor_slots(self.monitors.len());
         }
-        self.ensure_monitor_slots(monitors.len());
+        let monitors = &self.monitors;
 
         let t = now.saturating_duration_since(self.started_at).as_secs_f32();
         let mut first_presentations = Vec::new();
@@ -1634,49 +1770,81 @@ impl OverlayRunner {
                 .map(|s| s.w != mon.width || s.h != mon.height)
                 .unwrap_or(true);
             if need_new {
+                slot.pointer = None;
+                slot.artwork = None;
                 slot.surface = LayeredSurface::create(mon.width, mon.height);
             }
             let Some(surface) = slot.surface.as_mut() else {
                 continue;
             };
 
-            surface.clear_dirty();
-            let mut canvas = surface.as_canvas();
-
-            if let Some(rect) = highlight {
-                canvas.stroke_rounded_rect(
-                    rect.x - mon.x,
-                    rect.y - mon.y,
-                    rect.width,
-                    rect.height,
-                    8.0,
-                    2.0,
-                    self.theme.accent_rgb,
-                    0.92,
-                );
+            let artwork = Artwork {
+                monitor: mon.clone(),
+                marks: resolved_annotations
+                    .iter()
+                    .filter(|a| a.intersects_monitor(mon))
+                    .cloned()
+                    .collect(),
+                highlight: highlight.copied(),
+                accent: self.theme.accent_rgb,
+            };
+            let full = !slot.visible || slot.artwork.as_ref().is_none_or(|old| old.monitor != *mon);
+            let repaint = full
+                || slot.artwork.as_ref() != Some(&artwork)
+                || artwork
+                    .marks
+                    .iter()
+                    .any(|a| !self.annotations[a.index].presented);
+            if !repaint && on_monitor.is_none() && slot.pointer.is_none() {
+                continue;
             }
+            let old_pointer = slot
+                .pointer
+                .take()
+                .map(|patch| patch.restore(&mut surface.as_canvas()));
+            let mut dirty: Vec<DirtyRect> = old_pointer.into_iter().collect();
             let mut painted = Vec::new();
-            for ann in resolved_annotations
-                .iter()
-                .filter(|a| a.intersects_monitor(mon))
-            {
-                let label = ann
-                    .label
-                    .as_deref()
-                    .filter(|_| ann.label_on(mon))
-                    .map(|text| {
-                        let scale = annotation_scale(mon);
-                        let width = (mon.width - dp(36, scale)).min(dp(760, scale));
-                        self.text_cache
-                            .get_or_rasterize(text, scale, width, ann.kind == "callout")
-                    });
-                let before = canvas.dirty.len();
-                draw_annotation(&mut canvas, ann, mon, t, label);
-                if canvas.dirty.len() > before && !self.annotations[ann.index].presented {
-                    painted.push(ann.index);
+            if repaint {
+                dirty.extend_from_slice(&surface.dirty);
+                surface.clear_dirty();
+                let mut canvas = surface.as_canvas();
+                if let Some(rect) = highlight {
+                    canvas.stroke_rounded_rect(
+                        rect.x - mon.x,
+                        rect.y - mon.y,
+                        rect.width,
+                        rect.height,
+                        8.0,
+                        2.0,
+                        self.theme.accent_rgb,
+                        0.92,
+                    );
                 }
-            }
+                for ann in &artwork.marks {
+                    let label = ann
+                        .label
+                        .as_deref()
+                        .filter(|_| ann.label_on(mon))
+                        .map(|text| {
+                            let scale = annotation_scale(mon);
+                            let width = (mon.width - dp(36, scale)).min(dp(760, scale));
+                            self.text_cache.get_or_rasterize(
+                                text,
+                                scale,
+                                width,
+                                ann.kind == "callout",
+                            )
+                        });
+                    let before = canvas.dirty.len();
+                    draw_annotation(&mut canvas, ann, mon, label);
+                    if canvas.dirty.len() > before && !self.annotations[ann.index].presented {
+                        painted.push(ann.index);
+                    }
+                }
 
+                dirty.extend_from_slice(canvas.dirty);
+                slot.artwork = Some(artwork);
+            }
             if let Some((x, y)) = on_monitor {
                 let scale = (mon.dpi_x as f32 / 96.0).clamp(1.0, 4.0);
                 let target = companion_tip(x - mon.x, y - mon.y, mon.width, mon.height, scale);
@@ -1689,14 +1857,29 @@ impl OverlayRunner {
                 let reach = 0.63 * (distance / (42.0 * scale)).tanh();
                 self.gaze.0 += (reach * dx / distance - self.gaze.0) * 0.27;
                 self.gaze.1 += (reach * dy / distance - self.gaze.1) * 0.27;
+                let mut canvas = surface.as_canvas();
+                let patch = PointerPatch::save(&canvas, target, scale);
+                let before = canvas.dirty.len();
                 draw_pointer(&mut canvas, target, scale, self.gaze, blink, press);
+                canvas.dirty.truncate(before);
+                dirty.push(patch.rect);
+                slot.pointer = Some(patch);
             }
-            drop(canvas);
-            slot.visible = surface.present(slot.hwnd, mon.x, mon.y);
+            let region = if full {
+                None
+            } else {
+                damage(dirty.into_iter())
+            };
+            if !surface.present(slot.hwnd, mon.x, mon.y, region) {
+                slot.hide();
+                continue;
+            }
+            if !slot.visible {
+                let _ = ShowWindow(slot.hwnd, SW_SHOWNOACTIVATE);
+                slot.visible = true;
+            }
             self.pointing |= slot.visible && on_monitor.is_some();
-            if slot.visible {
-                first_presentations.extend(painted);
-            }
+            first_presentations.extend(painted);
         }
         // Only count an actual painted layer after a composition boundary. The
         // overlay has its own thread, independent of hooks and the input queue.
@@ -1917,6 +2100,18 @@ mod tests {
     }
 
     #[test]
+    fn clearing_the_latest_set_preserves_other_marks_even_when_the_shape_matches() {
+        let mut unrelated = synthetic_mark();
+        unrelated.dto.group = None;
+        let mut marks = vec![synthetic_mark(), unrelated, synthetic_mark()];
+        LiveAnnotation::clear_last(&mut marks);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].dto.group, None);
+        LiveAnnotation::clear_last(&mut marks);
+        assert!(marks.is_empty());
+    }
+
+    #[test]
     fn a_mark_spanning_mixed_dpi_displays_has_only_one_label() {
         let left = MonitorInfo {
             index: 1,
@@ -1943,6 +2138,7 @@ mod tests {
             scale_percent: 100,
         };
         let mut ann = ResolvedAnnotation {
+            control: false,
             index: 0,
             kind: "box".into(),
             x: -55,
@@ -2004,6 +2200,7 @@ mod tests {
                 ("underline", 80, 190, 160, 30),
             ] {
                 let ann = ResolvedAnnotation {
+                    control: false,
                     index: 0,
                     kind: kind.into(),
                     x,
@@ -2015,12 +2212,58 @@ mod tests {
                     alpha: 1.0,
                 };
                 assert!(ann.intersects_monitor(&mon));
-                draw_annotation(&mut canvas, &ann, &mon, 0.5, None);
+                draw_annotation(&mut canvas, &ann, &mon, None);
             }
         }
         let non_zero = px.chunks_exact(4).filter(|c| c[3] > 0).count();
         assert!(non_zero > 1200);
         assert!(!dirty.is_empty());
+    }
+
+    #[test]
+    fn pointer_damage_restores_the_underlying_mark_and_uses_exclusive_edges() {
+        let w = 640;
+        let h = 360;
+        let original = vec![110u8; (w * h * 4) as usize];
+        let mut pixels = original.clone();
+        let mut dirty = vec![];
+        let mut canvas = Canvas {
+            w,
+            h,
+            px: &mut pixels,
+            dirty: &mut dirty,
+        };
+        let mut changes = vec![];
+        for tip in [(122, 102), (132, 104)] {
+            let patch = PointerPatch::save(&canvas, tip, 1.5);
+            draw_pointer(&mut canvas, tip, 1.5, (0.25, 0.1), 1.0, 0.5);
+            assert_ne!(canvas.px, original.as_slice());
+            changes.push(patch.restore(&mut canvas));
+            assert_eq!(canvas.px, original.as_slice());
+        }
+        let rect = damage(changes.into_iter()).unwrap();
+        assert_eq!((rect.left, rect.top), (120, 88));
+        assert_eq!((rect.right, rect.bottom), (180, 140));
+        assert!(damage(std::iter::empty()).is_none());
+    }
+
+    #[test]
+    fn pointer_target_is_forwarded_without_a_window_or_input_rpc() {
+        let (tx, rx) = mpsc::channel();
+        let nudger = OverlayNudger { tx, hwnd_raw: 0 };
+        nudger.glance_for(&Command::Press {
+            chord: "enter".into(),
+        });
+        assert!(rx.try_recv().is_err());
+        nudger.glance_for(&Command::Stroke {
+            points: vec![(-445, 83), (-113, 122)],
+            speed: None,
+        });
+        let OverlayMsg::Update(spec) = rx.try_recv().unwrap() else {
+            panic!("missing target")
+        };
+        assert_eq!(spec.target, Some((-113, 122)));
+        assert!(spec.annotations.is_none() && spec.highlight.is_none());
     }
 
     #[test]
