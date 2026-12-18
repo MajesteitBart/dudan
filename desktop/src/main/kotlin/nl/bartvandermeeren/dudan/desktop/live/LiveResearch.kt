@@ -31,6 +31,8 @@ internal class LiveResearch(
     private var sourceLead: ResearchSource? = null
     private var lastSpeech = 0L
     private var revision = 0L
+    // A recognized but incomplete preview can return true without starting work.
+    internal val previewRevision get() = revision
     private var job: Job? = null
     private var available: ResearchPanel? = null
     private var visitPending = false

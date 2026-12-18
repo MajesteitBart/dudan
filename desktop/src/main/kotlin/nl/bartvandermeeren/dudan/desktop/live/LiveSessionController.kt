@@ -829,14 +829,14 @@ class LiveSessionController(
     }
 
     /** Stops any running command sequence immediately and yields control back to the user. */
-    fun cancelActive(reason: String = "manual") {
+    fun cancelActive(reason: String = "manual", physicalEventMs: Long = 0L) {
         debugTrace?.span()?.event("execution.cancel", "reason" to reason, "execution" to executionGeneration.get(),
             "active" to (activeJob?.isActive == true))
         clearStandaloneReply()
         if (reason != "changed_plan") {
             // Physical input stops Dudan's work. What the user is still saying is new input.
             val physical = reason == "mouse" || reason == "keyboard"
-            if (conversation.active) conversation.invalidatePending(keepSpeech = physical) else research.dismiss()
+            if (conversation.active) conversation.invalidatePending(physical, physicalEventMs) else research.dismiss()
         }
         approvals.invalidate()
         val cancelExecGen = executionGeneration.incrementAndGet()
@@ -1129,7 +1129,7 @@ class LiveSessionController(
             }
             is HelperEvent.UserTakeover -> if (conversation.active && event.reason == "capture_blocked") {
                 conversation.stop(ConversationState.Notice.Protected)
-            } else cancelActive(event.reason)
+            } else cancelActive(event.reason, event.tsMs)
             is HelperEvent.Disconnected -> {
                 conversation.stop(ConversationState.Notice.Protected)
                 alwaysOn.stop()
