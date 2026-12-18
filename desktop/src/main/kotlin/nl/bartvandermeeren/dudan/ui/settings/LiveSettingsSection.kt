@@ -63,7 +63,6 @@ import nl.bartvandermeeren.dudan.desktop.live.LiveAudioDevices
 import nl.bartvandermeeren.dudan.desktop.live.LivePhase
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveRule
-import nl.bartvandermeeren.dudan.desktop.live.LiveRuleKind
 import nl.bartvandermeeren.dudan.desktop.live.SttProvider
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
 import nl.bartvandermeeren.dudan.desktop.liveText
@@ -742,10 +741,13 @@ internal fun LiveActiveRulesCard(
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            liveRuleTriggerLabel(rule),
+                            "${index + 1}. ${rule.label()}",
                             style = MaterialTheme.typography.labelMedium,
                             color = Palette.TextSecondary,
                         )
+                        if (rule.condition.isNotBlank()) {
+                            Text(rule.condition, style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
+                        }
                         Text(
                             rule.action,
                             style = MaterialTheme.typography.bodyMedium,
@@ -766,13 +768,6 @@ internal fun LiveActiveRulesCard(
             }
         }
     }
-}
-
-internal fun liveRuleTriggerLabel(rule: LiveRule): String = when (rule.kind) {
-    LiveRuleKind.VoiceTrigger -> liveText("When I say “${rule.trigger}”", "Wanneer ik “${rule.trigger}” zeg")
-    LiveRuleKind.SessionContext -> liveText("Session rule", "Sessieregel")
-    LiveRuleKind.ClarkBehavior -> liveText("When Clark replies", "Als Clark antwoordt")
-    LiveRuleKind.EventTrigger -> liveText("When I ${rule.trigger}", "Wanneer ik ${rule.trigger}")
 }
 
 @Composable

@@ -287,8 +287,10 @@ class LiveConversationTest {
                     override fun close() {}
                 }
             },
+            ruleEngine = fakeRuleEngine(ruleExamples),
             gate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    if (input.utterance in ruleExamples) return fakeRuleDecision
                     val text = input.utterance
                     return when {
                         text.startsWith("Clark, leave the fix") -> DecisionOutput(
@@ -332,10 +334,11 @@ class LiveConversationTest {
             assertEquals(2, conversation.state.value.activeRules.size)
             assertTrue(conversation.state.value.activeRules.last().requiresApproval)
 
-            // Trigger safe rule -> executes locally!
+            // Shortcuts go through the same desktop pipeline, even for simple navigation.
             conversation.speech("next", final = true, id = "r3")
             yield()
-            assertEquals(listOf("scroll down"), localExecuted)
+            assertTrue(localExecuted.isEmpty())
+            assertEquals("scroll down" to ActionRisk.Safe, desktopCalls.single())
 
             // Trigger sensitive rule -> routes with ActionRisk.Irreversible (never bypasses approval!).
             conversation.speech("ship it", final = true, id = "r4")
@@ -520,6 +523,7 @@ class LiveConversationTest {
     @Test fun splitUtteranceRuleStitchingAndSpokenTldTailDedup() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val helper = FakeLiveHelper().apply { start() }
+        val leadModel = CompletableDeferred<Unit>()
         var clockMs = 1_000L
         val localExecuted = mutableListOf<Pair<LocalActionResult, String>>()
         val desktopGoals = mutableListOf<String>()
@@ -534,8 +538,13 @@ class LiveConversationTest {
                     override fun close() {}
                 }
             },
+            ruleEngine = LiveRuleEngine { text, _, _, _ ->
+                leadModel.await()
+                ruleExamples.getValue(text)
+            },
             gate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    if (input.utterance in ruleExamples) return fakeRuleDecision
                     decisionCalls.add(input.utterance)
                     return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
                 }
@@ -559,7 +568,7 @@ class LiveConversationTest {
             // 1. Split-utterance rule stitching: Final #1 "Whenever I say next," + Final #2 "Switch to the next tab."
             conversation.speech("Whenever I say next,", final = true, id = "split1")
             yield()
-            assertTrue("Incomplete rule lead must NOT hit decide()", decisionCalls.isEmpty())
+            assertTrue("Only the rule model should handle the incomplete lead", decisionCalls.isEmpty())
             assertTrue("No rule yet before action clause arrives", conversation.state.value.activeRules.isEmpty())
 
             // Partial of action clause must NOT prematurely execute while lead is pending!
@@ -579,11 +588,14 @@ class LiveConversationTest {
             clockMs += 500L
             conversation.speech("Switch to the next tab.", final = true, id = "split2")
             yield()
+            assertTrue(desktopGoals.isEmpty() && localExecuted.isEmpty())
+            leadModel.complete(Unit)
+            withTimeout(2000) { while (conversation.state.value.thinking != 0) yield() }
             assertEquals(1, conversation.state.value.activeRules.size)
             val stitched = conversation.state.value.activeRules.single()
             assertEquals("next", stitched.normalizedTrigger)
             assertEquals("Switch to the next tab", stitched.action)
-            assertTrue("Stitched rule must not call decide()", decisionCalls.isEmpty())
+            assertTrue("Stitched action must not become an independent task", decisionCalls.isEmpty())
 
             // Also stitch Dutch rule split with trailing period on lead!
             clockMs += 1_000L
@@ -890,7 +902,7 @@ class LiveConversationTest {
         }
     }
 
-    @Test fun nextTabRuleFiresCtrlTabAndOnlyClearCommandsInterrupt() = runBlocking {
+    @Test fun nextTabRuleUsesDesktopPipelineAndOnlyClearCommandsInterrupt() = runBlocking {
         // 1. Grammar matches next/previous tab phrases BEFORE FOCUS_PREFIX.
         val grammar = LocalCommandGrammar()
         for (phrase in listOf(
@@ -906,7 +918,7 @@ class LiveConversationTest {
             assertEquals("Expected ctrl+shift+tab for '$phrase'", listOf(LiveCommand.Press("ctrl+shift+tab")), grammar.match(phrase))
         }
 
-        // 2. Temporary rule "Whenever I say next, switch to the next tab" -> "next" fires Press("ctrl+tab")!
+        // 2. Even a shortcut with a local grammar match goes through normal planning.
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val helper = FakeLiveHelper().apply { start() }
         val localExecuted = mutableListOf<Pair<LocalActionResult, String>>()
@@ -923,8 +935,10 @@ class LiveConversationTest {
                     override fun close() {}
                 }
             },
+            ruleEngine = fakeRuleEngine(ruleExamples),
             gate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    if (input.utterance in ruleExamples) return fakeRuleDecision
                     check(input.conversation?.partial == false)
                     val intent = when (input.utterance) {
                         "You can leave it there" -> ConversationIntent.Cancel
@@ -953,11 +967,21 @@ class LiveConversationTest {
             yield()
             conversation.speech("next", final = true, id = "tab2")
             yield()
-            assertEquals(1, localExecuted.size)
-            assertEquals(
-                LocalActionResult.Commands(listOf(LiveCommand.Press("ctrl+tab"))),
-                localExecuted.single().first,
-            )
+            assertTrue(localExecuted.isEmpty())
+            assertEquals("switch to the next tab", desktopGoals.single())
+            desktopGoals.clear()
+
+            // Reserve only the matching clause. An unrelated redirection can still start before final.
+            val redirect = "Actually, switch to Notepad."
+            assertTrue(conversation.ruleEngine.matchesStableTrigger("Dudan, next!"))
+            assertFalse(conversation.ruleEngine.matchesStableTrigger(redirect))
+            conversation.speech(redirect, false, "early", stable = redirect, clause = redirect,
+                earlyActionableClause = redirect)
+            assertEquals("switch to Notepad.", desktopGoals.single())
+            conversation.speech(redirect, true, "early")
+            yield()
+            assertEquals(1, desktopGoals.size)
+            desktopGoals.clear()
 
             working = true
             conversation.speech("Actually", final = false, id = "aside", revision = 1, stable = "")
@@ -1110,8 +1134,10 @@ class LiveConversationTest {
                     override fun close() {}
                 }
             },
+            ruleEngine = fakeRuleEngine(ruleExamples),
             gate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    if (input.utterance in ruleExamples) return fakeRuleDecision
                     decisionCalls.add(input.utterance)
                     val split = splitAssignment(input.utterance)
                     return when {
@@ -1246,7 +1272,7 @@ class LiveConversationTest {
             yield()
             assertEquals(1, conversation.state.value.activeRules.size)
             assertEquals("archive", conversation.state.value.activeRules.single().normalizedTrigger)
-            assertEquals("Long stitched rule must not hit decide()", decisionsBeforeRule, decisionCalls.size)
+            assertEquals("The rule body must not become a separate task", decisionsBeforeRule, decisionCalls.size)
         } finally {
             conversation.stop()
             scope.cancel()

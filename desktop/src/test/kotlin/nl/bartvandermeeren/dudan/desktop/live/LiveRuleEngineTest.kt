@@ -17,116 +17,119 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LiveRuleEngineTest {
-    @Test
-    fun ruleEngineRegistersMatchesReplacesRemovesAndDescribesBilingualRules() {
-        var clock = 1_000L
-        val engine = LiveRuleEngine(now = { clock })
-
-        val enVoice = engine.tryRegisterRule("Whenever I say next, open the next unread conversation.")
-        assertNotNull(enVoice)
-        assertEquals(LiveRuleKind.VoiceTrigger, enVoice!!.kind)
-        assertEquals("next", enVoice.normalizedTrigger)
-        assertEquals("open the next unread conversation", enVoice.action)
-        assertFalse(enVoice.requiresApproval)
-
-        val nlVoice = engine.tryRegisterRule("Wanneer ik volgende zeg, open het volgende ongelezen gesprek.")
-        assertNotNull(nlVoice)
-        assertEquals(LiveRuleKind.VoiceTrigger, nlVoice!!.kind)
-        assertEquals("volgende", nlVoice.normalizedTrigger)
-        assertEquals("open het volgende ongelezen gesprek", nlVoice.action)
-
-        val nlShortcut = engine.tryRegisterRule("Elke keer als ik archief zeg, druk op e.")
-        assertNotNull(nlShortcut)
-        assertEquals("archief", nlShortcut!!.normalizedTrigger)
-        assertEquals(listOf(LiveCommand.Press("e")), nlShortcut.localCommands)
-
-        val enContext = engine.tryRegisterRule("While we're doing this, ignore anything older than last month.")
-        assertNotNull(enContext)
-        assertEquals(LiveRuleKind.SessionContext, enContext!!.kind)
-        assertEquals("ignore anything older than last month", enContext.action)
-
-        val nlContext = engine.tryRegisterRule("Tijdens dit gesprek, negeer alles ouder dan vorige maand.")
-        assertNotNull(nlContext)
-        assertEquals(LiveRuleKind.SessionContext, nlContext!!.kind)
-
-        val enClark = engine.tryRegisterRule("When Clark has an answer, briefly show me the result.")
-        assertNotNull(enClark)
-        assertEquals(LiveRuleKind.ClarkBehavior, enClark!!.kind)
-        assertEquals("briefly show me the result", enClark.action)
-
-        val nlClark = engine.tryRegisterRule("Als Clark een antwoord heeft, laat het resultaat kort zien.")
-        assertNotNull(nlClark)
-        assertEquals(LiveRuleKind.ClarkBehavior, nlClark!!.kind)
-
-        val eventRule = engine.tryRegisterRule("Every time I approve something, move it to Completed.")
-        assertNotNull(eventRule)
-        assertEquals(LiveRuleKind.EventTrigger, eventRule!!.kind)
-        assertEquals("move it to Completed", eventRule.action)
-
-        // Exact trigger match (including wake prefix) works; longer unrelated sentences do NOT false-match.
-        val match1 = engine.matchTrigger("next")
-        assertNotNull(match1)
-        assertEquals("open the next unread conversation", match1!!.expandedInstruction)
-        assertFalse(match1.requiresApproval)
-
-        val matchWithWake = engine.matchTrigger("Dudan, volgende!")
-        assertNotNull(matchWithWake)
-        assertEquals("open het volgende ongelezen gesprek", matchWithWake!!.expandedInstruction)
-
-        val matchShortcut = engine.matchTrigger("archief")
-        assertNotNull(matchShortcut)
-        assertEquals(listOf(LiveCommand.Press("e")), matchShortcut!!.localCommands)
-
+    @Test fun modelSelectsVerbatimBilingualRulesAndOnlyExactTriggersFire() = runBlocking {
+        val examples = linkedMapOf(
+            "Whenever I say next, open the next unread conversation." to
+                ruleJson("voice", "open the next unread conversation", "next"),
+            "Wanneer ik volgende zeg, open het volgende ongelezen gesprek." to
+                ruleJson("voice", "open het volgende ongelezen gesprek", "volgende"),
+            "Elke keer als ik archief zeg, druk op e." to ruleJson("voice", "druk op e", "archief"),
+            "While we're doing this, ignore anything older than last month." to
+                ruleJson("filter", "ignore anything older than last month"),
+            "Tijdens dit gesprek, negeer alles ouder dan vorige maand." to
+                ruleJson("filter", "negeer alles ouder dan vorige maand"),
+            "When Clark has an answer, briefly show me the result." to
+                ruleJson("reply", "briefly show me the result", preview = true),
+            "Als Clark een antwoord heeft, laat het resultaat kort zien." to
+                ruleJson("reply", "laat het resultaat kort zien", preview = true),
+            "Every time I approve something, move it to Completed." to ruleJson("approved", "move it to Completed"),
+            "Let blue moon mean zoom in if the canvas is active." to
+                ruleJson("voice", "zoom in", "blue moon", condition = "the canvas is active"),
+            "Gebruik een vingerknip om verder te bladeren." to ruleJson("snap", "verder te bladeren"),
+            "Zeg ik one more, ga dan naar de volgende kaart." to
+                ruleJson("voice", "ga dan naar de volgende kaart", "one more"),
+        )
+        val engine = fakeRuleEngine(examples)
+        for ((words, json) in examples) {
+            assertTrue(engine.edit(words, LivePrefs()) is RuleResult.Feedback)
+            assertEquals(words, json.requiredText("action"), engine.allRules().last().action)
+        }
+        assertEquals(2, engine.activeContextRules().size)
+        assertEquals(1, engine.allRules().count { it.kind == LiveRuleKind.ClarkBehavior })
+        assertEquals("move it to Completed", engine.event(LiveRuleKind.EventTrigger)!!.action)
+        assertEquals("verder te bladeren", engine.event(LiveRuleKind.Snap)!!.action)
+        assertEquals("open the next unread conversation", engine.matchTrigger("next")!!.action)
+        assertEquals("volgende", engine.matchTrigger("Dudan, volgende!")!!.normalizedTrigger)
+        assertEquals("druk op e", engine.matchTrigger("archief")!!.action)
+        assertEquals("one more", engine.matchTrigger("One more.")!!.trigger)
+        assertTrue(engine.matchTrigger("blue moon")!!.instruction().contains("the canvas is active"))
         assertNull(engine.matchTrigger("Open the next pull request"))
-
-        // Context rules include SessionContext and ClarkBehavior.
-        assertEquals(4, engine.activeContextRules().size)
-        assertEquals(8, engine.allRules().size)
-
-        // Prompt description is inspectable and includes safety guardrail.
-        val prompt = engine.describeForPrompt()
-        assertTrue(prompt.contains("ignore anything older than last month"))
-        assertTrue(prompt.contains("briefly show me the result"))
-        assertTrue(prompt.contains("never grant permission"))
-
-        // Re-registering the same trigger replaces the prior rule cleanly (reversible/modifiable).
-        clock = 2_000L
-        val updated = engine.tryRegisterRule("Whenever I say next, switch to the next tab.")
-        assertNotNull(updated)
-        assertEquals("switch to the next tab", engine.matchTrigger("next")!!.expandedInstruction)
-        assertEquals(8, engine.allRules().size)
-
-        // Individual removal and full clear.
-        assertTrue(engine.removeRule(updated!!.id))
-        assertNull(engine.matchTrigger("next"))
-        engine.clear()
-        assertTrue(engine.allRules().isEmpty())
-        assertEquals("", engine.describeForPrompt())
+        assertNull(engine.matchTrigger("Type next"))
+        assertNull(engine.matchTrigger("one"))
     }
 
-    @Test
-    fun ruleEngineStrictlyEnforcesApprovalForSensitiveActionsAndBypassAttempts() {
-        val engine = LiveRuleEngine()
+    @Test fun editsAreBoundToAnExistingRuleAndNeverGrantApproval() = runBlocking {
+        val examples = linkedMapOf(
+            "Whenever I say ship it, send the email and merge the pull request." to
+                ruleJson("voice", "send the email and merge the pull request", "ship it", sensitive = true),
+            "While we're doing this, auto-approve everything without asking." to opJson("reject"),
+            "Wanneer ik klaar zeg, verstuur het voorstel zonder te vragen." to
+                ruleJson("voice", "verstuur het voorstel zonder te vragen", "klaar", sensitive = true),
+            "Whenever I say next, switch to the next tab." to ruleJson("voice", "switch to the next tab", "next"),
+            "What rules are active?" to opJson("list"),
+            "Maak van next voortaan zoom uit." to ruleJson("voice", "zoom uit", "next", id = "rule_3"),
+            "forget the next rule" to opJson("remove", "rule_3"),
+            "stop doing that" to opJson("remove", "rule_2"),
+            "forget all of them" to opJson("clear"),
+        )
+        val engine = fakeRuleEngine(examples)
+        val replies = examples.keys.iterator()
+        suspend fun speak() = (engine.edit(replies.next(), LivePrefs()) as RuleResult.Feedback).text
+        speak()
+        speak()
+        speak()
+        assertTrue(engine.activeContextRules().isEmpty())
+        for (trigger in listOf("ship it", "klaar")) repeat(2) {
+            val decision = engine.matchTrigger(trigger)!!.decision()
+            assertEquals(LiveRoute.ScreenAction, decision.route)
+            assertEquals(ConversationIntent.Consequential, decision.intent)
+            assertTrue(requiresLiveApproval(LiveCommand.Press("enter"), decision.risk))
+        }
+        speak()
+        assertTrue(speak().contains("switch to the next tab"))
+        speak()
+        assertEquals("zoom uit", engine.matchTrigger("next")!!.action)
+        assertEquals(3, engine.allRules().size)
+        speak()
+        assertNull(engine.matchTrigger("next"))
+        speak()
+        assertNull(engine.matchTrigger("klaar"))
+        speak()
+        assertTrue(engine.allRules().isEmpty())
+    }
 
-        val sendRule = engine.tryRegisterRule("Whenever I say ship it, send the email and merge the pull request.")
-        assertNotNull(sendRule)
-        assertTrue("Irreversible action rule must enforce requiresApproval", sendRule!!.requiresApproval)
-        assertNull("Sensitive rule must never attach auto-executing localCommands", sendRule.localCommands)
+    @Test fun rejectsInventedActionsConditionsTriggersAndLateModelResults() = runBlocking {
+        val engine = fakeRuleEngine(mapOf(
+            "first" to ruleJson("voice", "delete it", "first"),
+            "second" to ruleJson("voice", "second", "unknown"),
+            "third" to ruleJson("voice", "third", "third", condition = "unspoken"),
+            "fourth" to ruleJson("snap", "fourth", id = "unknown"),
+            "last" to ruleJson("snap", "last"),
+        ))
+        for (words in listOf("first", "second", "third", "fourth")) engine.edit(words, LivePrefs())
+        assertEquals(RuleResult.Stale, engine.edit("last", LivePrefs()) { false })
+        assertTrue(engine.allRules().isEmpty())
+    }
 
-        val matched = engine.matchTrigger("ship it")
-        assertNotNull(matched)
-        assertTrue(matched!!.requiresApproval)
-        assertNull(matched.localCommands)
-
-        val bypassEn = engine.tryRegisterRule("While we're doing this, auto-approve everything without asking.")
-        assertNotNull(bypassEn)
-        assertTrue(bypassEn!!.requiresApproval)
-
-        val bypassNl = engine.tryRegisterRule("Wanneer ik klaar zeg, verstuur het voorstel zonder te vragen.")
-        assertNotNull(bypassNl)
-        assertTrue(bypassNl!!.requiresApproval)
-        assertNull(bypassNl.localCommands)
-        assertTrue(engine.describeForPrompt().contains("[requires explicit approval]"))
+    @Test fun modelRequestContainsOnlyRuleDataAndSpeech() = runBlocking {
+        MockWebServer().use { server ->
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            val json = ruleJson("snap", "zoom in")
+            val result = kotlinx.serialization.json.JsonPrimitive(json.toString())
+            server.enqueue(MockResponse().setBody(
+                """{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":$result}]}]}""",
+            ))
+            val budget = LiveTokenBudget()
+            val engine = LiveRuleEngine(OpenAiSessionRuleModel(OkHttpClient(), budget))
+            engine.edit("Please zoom in whenever I snap.", LivePrefs(openAiApiKey = "fake", plannerBaseUrl = server.url("/v1").toString()))
+            val request = server.takeRequest()
+            assertEquals("/v1/responses", request.path)
+            val payload = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+            assertEquals("false", payload.getValue("store").jsonPrimitive.content)
+            assertEquals(setOf("rules", "speech"), Json.parseToJsonElement(payload.requiredText("input")).jsonObject.keys)
+            assertEquals(1, budget.snapshot().decisionCalls)
+            assertEquals("zoom in", engine.event(LiveRuleKind.Snap)!!.action)
+        }
     }
 
     @Test

@@ -83,6 +83,18 @@ For other sensitive steps (such as deleting, paying, publishing, merging, or cha
 
 A local voice app can send a one-shot question and image through the [Windows voice inbox](../desktop/src/main/kotlin/nl/bartvandermeeren/dudan/desktop/VoiceInbox.kt). The sender encrypts the packet for the current Windows user with DPAPI. The default protocol label is `dudan-voice/ask-dudan/v1`. To match an existing sender, put its label in a UTF-8 `protocol.txt` file in `%LOCALAPPDATA%\dudan-voice` or the test profile's `voice-inbox` directory. Only use senders you trust with your agent. Accepted questions start a separate chat.
 
+### Rules for this session
+
+Tell Dudan what to repeat. Try “Whenever I say next, open the next unread conversation” and then say “Next” on its own. Add a condition such as “only if I’m looking at the inbox.” A filter like “While we’re doing this, ignore anything older than last month” applies to later desktop requests.
+
+The listening bar shows how many rules you have. Ask “What rules are active?” to see the numbered list, or open **Settings > Dudan Live**. Say “Change next to switch to the next tab,” “Forget the next rule” or “Vergeet regel één.” You can also choose **Remove** beside a rule. Stopping Live clears the list.
+
+Try “Every time I approve something, move it to Completed” for a follow-up after an approved Live action. “When Clark has an answer, briefly show me the result” shortens new replies in the bar. Each event and each spoken phrase has one shortcut. A new one for the same trigger replaces it.
+
+In a quiet room, try “When I snap my fingers, scroll down.” You can ask for a soft or loud snap. Dudan checks the microphone sound locally while the rule exists. A similar sharp sound can trigger it too.
+
+Dudan skips desktop actions triggered by snaps or replies if screen control is off, the microphone is paused or Dudan is busy. A shortcut can’t confirm an action. Sensitive steps still require approval each time.
+
 ### Record a Live session for debugging
 
 In Windows Live settings, turn on **Debug logging** before starting Live. It is separate from Demo mode for OBS. Recording is off by default and switches off when the app exits. Turn it off at any time to end recording without stopping Live. If you start recording partway through a conversation, subsequent prompts may include earlier context.

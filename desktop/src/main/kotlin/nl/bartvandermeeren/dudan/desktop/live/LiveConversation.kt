@@ -76,9 +76,6 @@ private val leadingSpokenTldTail = Regex(
 private val leadingBareTldAfterDot = Regex(
     """(?i)^(?:nl|com|org|net|io|dev|ai|eu|co|app|gg|tv|be|de|uk|gov|edu)(?=$|[\s.,!?;:])""",
 )
-private val incompleteRuleOpenerPattern = Regex(
-    """(?i)^(?:(?:hey|hi|ok|okay|oké|ja|nou|dudan|please|alsjeblieft)[,:\s]+)*(?:(?:whenever|when|every time)\s+(?:i (?:say|ask|tell you)|clark (?:asks|needs|finishes))\b[^?!]{1,50}|(?:wanneer|elke keer als|als)\s+(?:ik [^?!]{1,40} (?:zeg|vraag)|clark [^?!]{1,40}))[,.:;]?$""",
-)
 private val explicitDesktopAddress = Regex(
     """(?i)^(?:(?:hey|hé|hi|hoi|ok|oké|okay|actually|eigenlijk|please)[,.\s]+)*(?:dudan|type|typ|dictate|dicteer)\b""",
 )
@@ -119,7 +116,6 @@ internal class LiveConversation(
     private val returnToWindow: (suspend (String) -> Boolean)? = null,
     private val onOverlaySync: (ConversationState) -> Unit = {},
     private val onPrewarm: () -> Unit = {},
-    private val onRuleEvent: ((LiveRule) -> Unit)? = null,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val controls: LiveControlsLookup? = null,
     private val research: LiveResearch? = null,
@@ -163,6 +159,7 @@ internal class LiveConversation(
     private var lastObservedWindowKey: String = ""
     private var preparedBrowser = 0L
     private var pendingRuleLead: Pair<String, Long>? = null
+    private var parsingRule: Job? = null
     private var pendingClarkLead: Pair<String, Long>? = null
     // Monotonic time of the last physical takeover, on the clock speech timing uses.
     private var takeoverAtMonoMs = 0L
@@ -299,13 +296,15 @@ internal class LiveConversation(
     private fun startClarkNotificationObserver(sessionEpoch: Long) {
         notifJob?.cancel()
         val delivery = handoff ?: return
+        val events = SessionReplyEvents(state.value.clarkNotifications)
         notifJob = scope.launch {
             delivery.notifications.collect { list ->
                 if (epoch != sessionEpoch || !active) return@collect
                 for (item in list) {
                     memory.recordActiveThread(item.assignmentId, item.title)
                 }
-                mutable.update { it.copy(clarkNotifications = list) }
+                val notifications = events.update(list, ruleEngine.event(LiveRuleKind.ClarkBehavior)) { fireRuleEvent(it) }
+                mutable.update { it.copy(clarkNotifications = notifications) }
                 onOverlaySync(state.value)
             }
         }
@@ -385,11 +384,24 @@ internal class LiveConversation(
     }
 
     fun removeRule(id: String) {
-        if (ruleEngine.removeRule(id)) {
-            mutable.update { it.copy(activeRules = ruleEngine.allRules()) }
-            onOverlaySync(state.value)
-            scope.launch { refreshContextAndKeywords() }
+        if (ruleEngine.removeRule(id)) publishRules()
+    }
+
+    private fun publishRules() {
+        val rules = ruleEngine.allRules()
+        val running = ruleEngine.invocation
+        if (running != null && rules.none { it === running }) {
+            ruleEngine.invoked(null)
+            if (acting() || state.value.pendingQuestion.isNotBlank()) {
+                approvals.invalidate()
+                memory.steer("cancel", "")
+                mutable.update { it.copy(pendingQuestion = "", reply = "") }
+                release()
+            }
         }
+        mutable.update { it.copy(activeRules = rules) }
+        onOverlaySync(state.value)
+        scope.launch { refreshContextAndKeywords() }
     }
 
     fun dismissClarkNotification(id: String) {
@@ -489,6 +501,7 @@ internal class LiveConversation(
      */
     fun invalidatePending(keepSpeech: Boolean = false) {
         research?.dismiss()
+        ruleEngine.invoked(null)
         // Mark kept speech before cancelling, so an early step cut off mid-dispatch stays uncertain.
         if (keepSpeech) {
             takeoverAtMonoMs = System.nanoTime() / 1_000_000
@@ -500,6 +513,7 @@ internal class LiveConversation(
         visuals.invalidateActions()
         generation++
         if (::routing.isInitialized) routing.cancelChildren()
+        parsingRule = null
         unfinished.values.forEach { it.focusing?.cancel() }
         if (!keepSpeech) {
             unfinished.clear()
@@ -647,7 +661,7 @@ internal class LiveConversation(
             ) return
             if (!isLikelySensitive && !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) &&
                 turn.approval == null && !acting() && state.value.pendingQuestion.isBlank() &&
-                ruleEngine.allRules().isEmpty() &&
+                parsingRule == null && ruleEngine.allRules().isEmpty() &&
                 research?.preview(turn.number, text, stable, allowNavigation = state.value.sharing) == true
             ) return
             probe(turn, stable.trim(), clause, earlyActionableClause, isLikelySensitive)
@@ -706,7 +720,7 @@ internal class LiveConversation(
         } ?: text
 
         if (!state.value.localOnly && turn.approval == null && !addressed.containsMatchIn(effectiveFinalText) &&
-            pendingRuleLead == null && ruleEngine.allRules().isEmpty() && state.value.pendingQuestion.isBlank() &&
+            pendingRuleLead == null && parsingRule == null && ruleEngine.allRules().isEmpty() && state.value.pendingQuestion.isBlank() &&
             research?.accept(effectiveFinalText, turn.number, allowNavigation = state.value.sharing) == true
         ) {
             LiveTrace.current()?.event("route.research", "instruction" to effectiveFinalText)
@@ -755,38 +769,22 @@ internal class LiveConversation(
                 window
             }
 
-            // Temporary session rules: stitch split rule leads, register new rules, or expand matching voice triggers.
-            val now = nowMs()
-            val pendingLead = pendingRuleLead
-            if (pendingLead != null) {
-                pendingRuleLead = null
-                val (leadText, leadAtMs) = pendingLead
-                if ((turn.startedAtMs - leadAtMs) <= PENDING_LEAD_ONSET_GAP_MS &&
-                    (now - leadAtMs) <= PENDING_RULE_LEAD_MAX_MS &&
-                    !addressed.containsMatchIn(remaining)
-                ) {
-                    val normalizedLead = leadText.trimEnd('.', ',', ';', ':', ' ')
-                    val stitched = ruleEngine.tryRegisterRule("$leadText $remaining")
-                        ?: ruleEngine.tryRegisterRule("$normalizedLead, $remaining")
-                    if (stitched != null) {
-                        onRuleRegistered(stitched)
-                        return@launchRoute
-                    }
-                }
+            // A second final can arrive while the rule model is still extracting the first clause.
+            if (!acting() && turn.approval == null && !addressed.containsMatchIn(remaining) &&
+                !redirectPrefix.containsMatchIn(remaining)
+            ) {
+                parsingRule?.join()
+                if (turn.number < accepted) return@launchRoute skipped("superseded")
             }
-
-            if (!addressed.containsMatchIn(remaining)) {
-                ruleEngine.tryRegisterRule(remaining)?.let { registered ->
-                    onRuleRegistered(registered)
+            val lead = pendingRuleLead?.takeIf { hasActiveRuleLead(turn) }
+            pendingRuleLead = null
+            if (!addressed.containsMatchIn(remaining) && turn.approval == null) {
+                if (lead != null) {
+                    editRules(turn, "${lead.first} $remaining", stitched = true)
                     return@launchRoute
                 }
-                if (incompleteRuleOpenerPattern.matches(remaining)) {
-                    LiveTrace.current()?.event("route.wait", "reason" to "rule_lead")
-                    pendingRuleLead = remaining to now
-                    return@launchRoute
-                }
-                ruleEngine.matchTrigger(remaining)?.let { ruleMatch ->
-                    handleMatchedRule(turn, remaining, ruleMatch)
+                ruleEngine.matchTrigger(remaining)?.let { rule ->
+                    desktop(turn, rule.instruction(), rule.decision(), rule)
                     return@launchRoute
                 }
             }
@@ -836,7 +834,8 @@ internal class LiveConversation(
             val decision = decide(remaining)
             ensureActive()
             if (turn.number < accepted) return@launchRoute skipped("superseded")
-            apply(turn, remaining, decision)
+            if (decision.intent == ConversationIntent.Rule) editRules(turn, remaining)
+            else apply(turn, remaining, decision)
         }
     }
 
@@ -976,65 +975,67 @@ internal class LiveConversation(
         return text
     }
 
-    private fun onRuleRegistered(rule: LiveRule) {
-        LiveTrace.current()?.event("route.rule_registered", "kind" to rule.kind.name)
-        mutable.update { it.copy(activeRules = ruleEngine.allRules()) }
-        memory.add("rule", rule.rawUtterance)
-        val label = when (rule.kind) {
-            LiveRuleKind.VoiceTrigger -> "\"${rule.trigger}\" → ${rule.action}"
-            else -> rule.action
+    private suspend fun editRules(turn: Utterance, text: String, stitched: Boolean = false) {
+        if (state.value.localOnly || state.value.paused || text.length > 2000) return
+        val at = nowMs()
+        val before = ruleEngine.allRules()
+        val job = currentCoroutineContext().job
+        parsingRule = job
+        val result = try {
+            ruleEngine.edit(text, checkNotNull(prefs)) {
+                active && !state.value.paused && turn.number >= accepted
+            }
+        } finally {
+            if (parsingRule === job) parsingRule = null
         }
-        val suffix = if (rule.requiresApproval) {
-            liveText(" (still asks approval)", " (vraagt nog bevestiging)")
-        } else {
-            ""
-        }
-        reply(liveText("Rule active: $label$suffix", "Regel actief: $label$suffix"))
-        onOverlaySync(state.value)
-        scope.launch { refreshContextAndKeywords() }
-    }
-
-    private suspend fun handleMatchedRule(turn: Utterance, spoken: String, match: RuleMatch) {
-        LiveTrace.current()?.event("route.rule", "instruction" to match.expandedInstruction)
-        if (!state.value.sharing) {
-            notice(ConversationState.Notice.ShareFirst)
-            return
+        when (result) {
+            RuleResult.Stale -> return
+            RuleResult.Lead -> pendingRuleLead = text to at
+            is RuleResult.Feedback -> {
+                // Only an explicit rejection of a standalone turn can be a misrouted one-off request.
+                if (result.rejectedByModel && !stitched) {
+                    val decision = decide(text, allowRule = false)
+                    currentCoroutineContext().ensureActive()
+                    if (!active || state.value.paused || turn.number < accepted) return
+                    return apply(turn, text, decision)
+                }
+                if (before !== ruleEngine.allRules()) publishRules()
+                reply(result.text)
+            }
         }
         accepted = turn.number
-        memory.add("user", "\n$spoken")
-        if (match.localCommands != null && !match.requiresApproval && executeLocal != null) {
-            executeLocal(LocalActionResult.Commands(match.localCommands), match.expandedInstruction)
-            memory.operator("Ran rule \"${match.rule.trigger}\": ${match.expandedInstruction}")
-            return
-        }
-        val risk = if (match.requiresApproval) ActionRisk.Irreversible else ActionRisk.Safe
-        desktop(
-            turn,
-            match.expandedInstruction,
-            DecisionOutput(
-                forMe = true,
-                route = LiveRoute.ScreenAction,
-                risk = risk,
-                provider = "rule_engine",
-                intent = if (match.requiresApproval) ConversationIntent.Consequential else ConversationIntent.Start,
-            ),
+    }
+
+    internal fun snapListener(): (ByteArray) -> Unit {
+        val socket = connection
+        return SnapListener(
+            current = {
+                if (socket == connection && state.value.acceptsRuleEvent()) ruleEngine.event(LiveRuleKind.Snap) else null
+            },
+            detected = { rule ->
+                val token = generation
+                scope.launch {
+                    if (socket == connection && token == generation) fireRuleEvent(rule)
+                }
+            },
         )
     }
 
-    internal fun fireApprovalEventRules() {
-        val approveRules = ruleEngine.eventTriggerRules().filter { rule ->
-            val t = rule.normalizedTrigger
-            t.contains("approve") || t.contains("goedkeur")
-        }
-        for (rule in approveRules) {
-            onRuleEvent?.invoke(rule)
-        }
+    internal fun fireApprovalEvent(rule: LiveRule) = fireRuleEvent(rule, afterApproval = true)
+
+    private fun fireRuleEvent(rule: LiveRule, afterApproval: Boolean = false) {
+        // Ambient sounds and incoming results must never take over, answer a question or confirm input.
+        if (!state.value.acceptsRuleEvent() || ruleEngine.event(rule.kind) !== rule ||
+            approvals.pending.value != null || unfinished.isNotEmpty() || research?.working == true || (!afterApproval && acting())
+        ) return
+        ruleEngine.invoked(rule)
+        execute(rule.instruction(), rule.decision())
     }
 
-    private suspend fun decide(text: String): DecisionOutput {
+    private suspend fun decide(text: String, allowRule: Boolean = true): DecisionOutput {
         val obs = visuals.latestObservation()
         val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
-        val activeRules = ruleEngine.activeContextRules().map { it.action }
+        val activeRules = ruleEngine.allRules().map { it.summary() }
         val ctx = ConversationContext(
             memory = memory.context(),
             partial = false,
@@ -1045,6 +1046,7 @@ internal class LiveConversation(
             openWindows = cachedOpenWindows.take(10),
             activeRules = activeRules,
             extendedIntents = true,
+            allowRule = allowRule,
             pendingQuestion = state.value.pendingQuestion,
             pendingSendQuestion = memory.task.sendingMessage && state.value.pendingQuestion.isNotBlank(),
         )
@@ -1103,13 +1105,15 @@ internal class LiveConversation(
         if (isLikelySensitive || addressed.containsMatchIn(turn.latest) || addressed.containsMatchIn(text) ||
             hasActiveClarkLead(turn) || isLikelyAside(text)
         ) return
-        if (hasActiveRuleLead(turn)) return
+        if (hasActiveRuleLead(turn) || ruleEngine.matchesStableTrigger(clause) ||
+            ruleEngine.matchesStableTrigger(earlyActionableClause)
+        ) return
 
         if (acting()) {
             // An explicit redirect to a known app can be complete before the provider's final
             // event. Bare prefixes ("No", "Actually", "Switch to") and asides leave work alone.
             if (earlyActionableClause != turn.latest || turn.latest.lastOrNull() !in listOf('.', '!') ||
-                !redirectPrefix.containsMatchIn(turn.latest) || ruleEngine.voiceTriggerRules().isNotEmpty()
+                !redirectPrefix.containsMatchIn(turn.latest)
             ) return
             val command = directLocalCommand(turn.latest, afterEarlyStep = false) ?: return
             val action = grammar.matchAction(command)
@@ -1122,6 +1126,7 @@ internal class LiveConversation(
             return
         }
 
+        if (parsingRule != null || ruleEngine.activeContextRules().isNotEmpty()) return
         controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), text)
 
         // 2a. Explicit "Dudan, open <App> and ..." single-window early focus.
@@ -1160,8 +1165,6 @@ internal class LiveConversation(
         val earlyClause = earlyActionableClause?.trim()?.takeIf { it.isNotEmpty() } ?: return
         if (isConsequentialUtterance(earlyClause) ||
             addressed.containsMatchIn(earlyClause) ||
-            LiveRuleEngine.looksLikeRuleStatement(earlyClause) ||
-            incompleteRuleOpenerPattern.matches(earlyClause) ||
             isLikelyAside(earlyClause)
         ) return
 
@@ -1326,15 +1329,7 @@ internal class LiveConversation(
                 // (handled above via `approvalResponse`).
                 notice(ConversationState.Notice.Routing)
             }
-            ConversationIntent.Rule -> {
-                val ruleText = decision.ruleUtterance ?: text
-                val registered = ruleEngine.tryRegisterRule(ruleText)
-                if (registered != null) {
-                    onRuleRegistered(registered)
-                } else {
-                    notice(ConversationState.Notice.Routing)
-                }
-            }
+            ConversationIntent.Rule -> return // Handled during final routing, before apply.
             ConversationIntent.Cancel -> {
                 research?.dismiss()
                 accepted = turn.number
@@ -1467,7 +1462,7 @@ internal class LiveConversation(
         else onOverlaySync(state.value)
     }
 
-    private fun desktop(turn: Utterance, text: String, decision: DecisionOutput) {
+    private fun desktop(turn: Utterance, text: String, decision: DecisionOutput, rule: LiveRule? = null) {
         if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
         research?.leaveForDesktop()
         val currentlyActing = acting()
@@ -1502,6 +1497,7 @@ internal class LiveConversation(
             "route.desktop", "intent" to decision.intent?.name, "correction" to correction,
             "instruction" to goal.instruction, "prefix" to turn.executedPrefix, "risk" to currentRisk.name,
         )
+        ruleEngine.invoked(rule)
         execute(goal.instruction, decision.copy(risk = currentRisk, pendingLaunch = pendingLaunch))
     }
 
