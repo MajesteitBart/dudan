@@ -442,7 +442,7 @@ class ChatEngine(
         if (!live.current(currentSettings())) return LiveDelivery.Unavailable
         if (!steering.add(live.key)) return LiveDelivery.Unavailable
         return try {
-            val receipt = turn.client.steerReceipt(runId, text, live.key)
+            val receipt = turn.client.steerReceipt(runId, text, live.key, oneShot = true)
             if (receipt == null) null
             else {
                 if (conversations[sessionId] === flow) {

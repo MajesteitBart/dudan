@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.data
 
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +25,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -440,10 +442,10 @@ class HermesApi(
 
     data class SteerReceipt(val inputId: String?)
 
-    suspend fun steerReceipt(runId: String, text: String, idempotencyKey: String): SteerReceipt? {
+    suspend fun steerReceipt(runId: String, text: String, idempotencyKey: String, oneShot: Boolean = false): SteerReceipt? {
         val request = request("v1", "runs", runId, "steer")
             .header("Idempotency-Key", idempotencyKey)
-            .post(buildJsonObject { put("input", text) }.toBody())
+            .post(buildJsonObject { put("input", text) }.toBody(oneShot))
             .build()
         return try {
             // Only an explicit acceptance counts: a server without the steer route may answer 200 with
@@ -569,7 +571,14 @@ class HermesApi(
 
     /** The answer's JSON, and the server's clock when it answered in seconds, from its Date header; null without one. */
     private suspend fun exchange(request: Request): Pair<JsonElement, Double?> {
-        val response = client(request).newCall(request).await()
+        val base = client(request)
+        // A pooled socket may have just been closed by the server after another
+        // response. Live admissions cannot safely replay their body on failure.
+        // Start them on a fresh connection, keeping the pinned origin and relay policy.
+        val transport = if (request.body?.isOneShot() == true) {
+            base.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
+        } else base
+        val response = transport.newCall(request).await()
         // Own the response from here on, so cancellation before the IO switch still closes it.
         try {
             return withContext(Dispatchers.IO) {

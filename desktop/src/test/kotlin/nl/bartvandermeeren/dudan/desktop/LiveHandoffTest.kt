@@ -54,6 +54,7 @@ import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -76,6 +77,7 @@ class LiveHandoffTest {
         val resolvedApprovals = CopyOnWriteArrayList<Pair<String, String>>()
         val release = CountDownLatch(1)
         @Volatile var firstRunDrops = false
+        @Volatile var closeAfterListing = false
         @Volatile var supportsSteer = false
         @Volatile var steerReply: MockResponse? = null
         @Volatile var activeRun: String? = null
@@ -109,7 +111,9 @@ class LiveHandoffTest {
                             put("preview", first?.get("input")?.jsonPrimitive?.content?.substringBefore('\n'))
                         }.toString()
                     }
-                    json("""{"data":[$chats]}""")
+                    json("""{"data":[$chats]}""").apply {
+                        if (closeAfterListing) setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+                    }
                 }
                 path == "/v1/runs" -> {
                     keys += request.getHeader("Idempotency-Key").orEmpty()
@@ -460,6 +464,18 @@ class LiveHandoffTest {
             mock.activeRun = null
             phone.load(id, force = true)
             assertEquals(chat.messages.map { it.text }, phone.conversation(id).first { !it.loading }.messages.map { it.text })
+            assertEquals(1, mock.runs.size)
+        }
+    }
+
+    @Test fun sessionListSocketClosingBeforeAdmissionDoesNotLoseTheAssignment() {
+        val mock = Booper().apply { closeAfterListing = true }
+        exercise(mock) {
+            engine.refreshSessions()
+            engine.sessions.first { it.loadedOnce && !it.loading }
+            val receipt = deliver(deployment)
+            assertEquals("Session POSTs: ${mock.created.size}, run POSTs: ${mock.runs.size}", LiveStatus.Accepted, receipt.status)
+            assertEquals(listOf(receipt.assignmentId), mock.created)
             assertEquals(1, mock.runs.size)
         }
     }
