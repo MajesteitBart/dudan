@@ -74,7 +74,7 @@ class LiveMorningJourneyTest {
                     val prompt = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray
                     check(prompt.any { it.jsonObject["type"] == JsonPrimitive("input_image") })
                     images.add(prompt.mapNotNull { it.jsonObject["image_url"]?.jsonPrimitive?.content?.substringAfter(',') })
-                    plans += prompt.first().jsonObject["text"]!!.jsonPrimitive.content
+                    plans += prompt.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
                     val commands = checkNotNull(responses.poll()) { "Unexpected planner call" }
                     if (commands == "<full>") return Response.Builder().request(req).code(400).message("Full")
                         .protocol(Protocol.HTTP_1_1).body("""{"error":{"code":"context_length_exceeded"}}""".toResponseBody()).build()
@@ -304,7 +304,7 @@ class LiveMorningJourneyTest {
             until { session.value.reply == "Saved" }
             assertTrue("Which folder?" in script.prompts.last())
             assertTrue(script.plans.last().let { "Summarize this page" in it && "In de map Reizen" in it && "April opening" in it })
-            assertEquals(listOf("note", "page"), script.images.last())
+            assertEquals(listOf("page", "note"), script.images.last())
             assertEquals(1, base.actions.count { it == "type:April opening" })
             assertEquals("", session.value.pendingQuestion)
             assertFalse(live.state.value.recentLogs.any { "Keep unfinished parts" in it })
@@ -354,7 +354,7 @@ class LiveMorningJourneyTest {
             until { live.conversation.state.value.reply == "Checked the note" }
             assertEquals(4, script.plans.size)
             assertEquals(listOf("page"), script.images.first())
-            assertEquals(listOf("note", "page"), script.images.last())
+            assertEquals(listOf("page", "note"), script.images.last())
             assertTrue(script.plans.last().contains("April opening"))
             assertTrue(script.plans[2].contains("No usable command"))
             assertEquals(listOf("type:$text"), helper.actions.filter { it.startsWith("type:") || it.startsWith("press:") })
@@ -429,7 +429,7 @@ class LiveMorningJourneyTest {
             assertTrue("type:'s middags" in base.actions)
             assertTrue(script.plans.none { "No usable command" in it })
             assertTrue(script.plans.last().let { "Opened in April" in it && "Grant of 12000" in it })
-            assertEquals(listOf("note", "page"), script.images.last())
+            assertEquals(listOf("page", "note"), script.images.last())
             assertTrue(live.state.value.sessionUsage.estimatedCostUsd > 1.50)
             assertFalse(live.conversation.state.value.paused)
 

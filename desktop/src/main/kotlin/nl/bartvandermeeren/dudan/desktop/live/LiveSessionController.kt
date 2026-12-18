@@ -605,7 +605,7 @@ class LiveSessionController(
             activeRules = conversation.ruleEngine.activeContextRules().map { it.action },
         )
         var answer = ""
-        planner.readOnlyPlanner().streamPlan(request, effectivePrefs.forLiveStep(stalled = false)).collect { event ->
+        planner.streamPlan(request, effectivePrefs.forLiveStep(stalled = false)).collect { event ->
             when (event) {
                 is PlannerEvent.Command -> when (val cmd = event.command) {
                     is LiveCommand.Done -> answer = cmd.summary
@@ -1561,6 +1561,7 @@ class LiveSessionController(
         var askedQuestion: String? = null
         var consecutiveFocusErrors = 0
         var sawAnyActionInTurn = false
+        val stalled get() = retryEmpty || consecutiveNoteUpdates > 1 || executor.issue != null
         var retryEmpty = false
         val sendingMessage = task.sendingMessage
         var messageSent = false
@@ -1572,6 +1573,7 @@ class LiveSessionController(
         var pendingLaunchFromHwnd: Long? = null
         var completedApprovedAction = false
         var lastInput: Pair<LiveCommand, HelperFrame>? = null
+        var focusedWindow: HelperWindow? = null
         var unusedPlanningFrame: HelperFrame? = null
         var unusedPlanningGen = 0L
         var unusedPlanningAtMs = 0L
@@ -1755,6 +1757,13 @@ class LiveSessionController(
             safeOverlayIfCurrent(execGen, "working", taskTitle, monitor = step.forcedStartMonitor)
         }
 
+        val preparedWindows = if (precomputedDecision?.route == LiveRoute.ScreenAction && precomputedDecision.forMe) {
+            CoroutineScope(currentCoroutineContext()).prepareExecution(
+                helper, controls, effectiveGoal,
+                needWindows = step.forcedStartMonitor == null && knownMonitors.size >= 2,
+                needControls = !waitingForWindow && riskIsSafe,
+            )
+        } else null
         val cursor = step.prefetchedCursor ?: runCatching { helper.cursorInfo() }.getOrElse { HelperCursorInfo() }
         if (cursor.monitors.isNotEmpty()) {
             knownMonitors = cursor.monitors
@@ -1804,7 +1813,7 @@ class LiveSessionController(
         // ==================== Initial Multi-Monitor Target Resolution ====================
         var targetMonitor: Int? = step.forcedStartMonitor
         if (targetMonitor == null && knownMonitors.size >= 2) {
-            val initialWindows = runCatching { helper.listWindows() }.getOrElse { emptyList() }
+            val initialWindows = preparedWindows?.await() ?: runCatching { helper.listWindows() }.getOrElse { emptyList() }
             when (
                 val resolved = MonitorNavigator.resolveInitialMonitor(
                     utterance = effectiveGoal,
@@ -1853,8 +1862,10 @@ class LiveSessionController(
         }
         checkExecutionCurrent(execGen)
 
+        var initialIssue: ExecutionIssue? = null
         if (targetName != null && prefetchedUia != null && prefetchedUia.elements.isNotEmpty()) {
-            if (tryFastUiaTargetClick(
+            try {
+                if (tryFastUiaTargetClick(
                     uiList = prefetchedUia,
                     targetPhrase = targetName,
                     effectiveGoal = effectiveGoal,
@@ -1864,15 +1875,24 @@ class LiveSessionController(
                     sttMs = sttMs,
                     turnStarted = turnStarted,
                     execGen = execGen,
-                )
-            ) {
-                return
+                )) return
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                checkExecutionCurrent(execGen)
+                if (e is CancellationException && e !is TimeoutCancellationException) throw e
+                if (e is HelperCaptureBlockedException || isHelperAbortError(e) && !isForegroundOrLeaseRevoked(e)) throw e
+                initialIssue = ExecutionIssue.from(e, "click $targetName")
+                controls.clear()
             }
         }
 
         // ==================== TIER 3: Terra / Astra Warm WebSocket Streaming Planner ====================
         if (!prefs.hasPlannerCredentials) {
-            val msg = "Sign in with ChatGPT in Settings > Dudan Live."
+            val msg = initialIssue?.message ?: liveText(
+                "Sign in with ChatGPT in Settings > Dudan Live.",
+                "Meld je aan met ChatGPT via Instellingen > Dudan Live.",
+            )
+            conversation.reply(msg)
             _state.update { it.copy(phase = LivePhase.Error, statusText = msg) }
             safeOverlayIfCurrent(execGen, "error", msg, monitor = targetMonitor)
             delay(1500)
@@ -1890,6 +1910,7 @@ class LiveSessionController(
             sttMs = sttMs,
             turnStarted = turnStarted,
             prefetchedUia = prefetchedUia,
+            initialIssue = initialIssue,
         )
     }
 
@@ -2057,35 +2078,18 @@ class LiveSessionController(
         if (exactMatches.size == 1) {
             val el = exactMatches.single()
             if (!CommandDslParser.isRiskyLabel(el.name)) {
-                val check = runCatching {
-                    helper.validateUiElement(
-                        hwnd = uiList.hwnd.takeIf { it != 0L },
-                        x = el.centerX,
-                        y = el.centerY,
-                        name = el.name,
-                        controlType = el.controlType,
-                        timeoutMs = 45L,
-                    )
-                }.onFailure { if (it is CancellationException) throw it }.getOrNull()
-                if (check != null && check.valid) {
-                    val tx = check.element?.centerX ?: el.centerX
-                    val ty = check.element?.centerY ?: el.centerY
-                    return executeValidatedUiaClick(
-                        x = tx,
-                        y = ty,
-                        label = el.name,
-                        route = "uia_exact",
-                        effectiveGoal = effectiveGoal,
-                        taskTitle = taskTitle,
-                        prefs = prefs,
-                        sttMs = sttMs,
-                        captureMs = uiList.uiaMs + check.uiaMs,
-                        decisionMs = decision.latencyMs,
-                        turnStarted = turnStarted,
-                        execGen = execGen,
-                        before = uiList,
-                    )
-                }
+                return executeValidatedUiaClick(
+                    target = el,
+                    route = "uia_exact",
+                    effectiveGoal = effectiveGoal,
+                    taskTitle = taskTitle,
+                    prefs = prefs,
+                    sttMs = sttMs,
+                    decisionMs = decision.latencyMs,
+                    turnStarted = turnStarted,
+                    execGen = execGen,
+                    before = uiList,
+                )
             }
         }
 
@@ -2111,29 +2115,13 @@ class LiveSessionController(
                 val el = uiList.elements.firstOrNull { it.id.toString() == sel.controlId } ?: return false
                 if (CommandDslParser.isRiskyLabel(el.name)) return false
                 if (uiList.elements.any { it.id != el.id && it.name.equals(el.name, ignoreCase = true) }) return false
-                val check = runCatching {
-                    helper.validateUiElement(
-                        hwnd = uiList.hwnd.takeIf { it != 0L },
-                        x = el.centerX,
-                        y = el.centerY,
-                        name = el.name,
-                        controlType = el.controlType,
-                        timeoutMs = 50L,
-                    )
-                }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: return false
-                if (!check.valid) return false
-                val tx = check.element?.centerX ?: el.centerX
-                val ty = check.element?.centerY ?: el.centerY
                 return executeValidatedUiaClick(
-                    x = tx,
-                    y = ty,
-                    label = el.name,
+                    target = el,
                     route = "uia_luna",
                     effectiveGoal = effectiveGoal,
                     taskTitle = taskTitle,
                     prefs = prefs,
                     sttMs = sttMs,
-                    captureMs = uiList.uiaMs + check.uiaMs,
                     decisionMs = decision.latencyMs + sel.latencyMs,
                     turnStarted = turnStarted,
                     execGen = execGen,
@@ -2146,32 +2134,29 @@ class LiveSessionController(
     }
 
     private suspend fun executeValidatedUiaClick(
-        x: Int,
-        y: Int,
-        label: String,
+        target: HelperUiElement,
         route: String,
         effectiveGoal: String,
         taskTitle: String,
         prefs: LivePrefs,
         sttMs: Long,
-        captureMs: Long,
         decisionMs: Long,
         turnStarted: Long,
         execGen: Long,
         before: UiElementListResult,
     ): Boolean {
-        val expectedHwnd = before.hwnd
+        val label = target.name
+        val captureMs: Long
         val myActionGen = actionGeneration.incrementAndGet()
         var firstActionAt = 0L
         try {
             checkExecutionCurrent(execGen)
             helper.setActing(true, gen = myActionGen)
             safeOverlayIfCurrent(execGen, "acting", taskTitle, monitor = lastCapturedMonitor)
-            if (helper.supportsLease) {
-                val lease = helper.authorizeTurn(myActionGen, maxSteps = 2, ttlMs = 8_000L, allowHwndChange = false)
-                if (expectedHwnd != 0L && lease.foregroundHwnd != 0L && lease.foregroundHwnd != expectedHwnd) {
-                    return false
-                }
+            val (x, y, lease, validationMs) = helper.checkControl(before, target, myActionGen)
+            captureMs = before.uiaMs + validationMs
+            checkExecutionCurrent(execGen)
+            if (lease != null) {
                 helper.guardedLeaseStep(lease, myActionGen) {
                     checkExecutionCurrent(execGen)
                     updateOverlay("acting", taskTitle, targetX = x, targetY = y, monitor = lastCapturedMonitor)
@@ -2186,10 +2171,6 @@ class LiveSessionController(
                     helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen)
                 }
             }
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            if (isForegroundOrLeaseRevoked(t)) return false
-            throw t
         } finally {
             if (execGen == executionGeneration.get()) {
                 runCatching { helper.setActing(false, gen = myActionGen) }
@@ -2883,6 +2864,7 @@ class LiveSessionController(
         sttMs: Long,
         turnStarted: Long,
         prefetchedUia: UiElementListResult? = null,
+        initialIssue: ExecutionIssue? = null,
     ) {
         lastActiveGoal = effectiveGoal
         val run = PlannerRunState(
@@ -2898,6 +2880,7 @@ class LiveSessionController(
             prefetchedUia = prefetchedUia,
             task = if (conversation.active && decision.provider != "rule_engine") memory.task else LiveMemory.Task(),
         )
+        initialIssue?.let(run.executor::recordFailure)
         decision.pendingLaunch?.let { launch ->
             run.history.add("Windows already accepted \"$launch\". Wait for or focus that window before continuing. Do not launch it again.")
         }
@@ -2933,7 +2916,7 @@ class LiveSessionController(
             while (scope.isActive && isExecutionCurrent(execGen)) {
                 iteration++
                 val previousNotes = run.task.notes
-                val plannerPrefs = prefs.forLiveStep(run.retryEmpty || run.consecutiveNoteUpdates > 1)
+                val plannerPrefs = prefs.forLiveStep(run.stalled)
                 trace("planner.step.$iteration." + when (plannerPrefs.plannerModel) {
                     LivePrefs.DEFAULT_PLANNER_MODEL -> "terra"
                     "gpt-6.3-astra" -> "astra"
@@ -3157,7 +3140,9 @@ class LiveSessionController(
             correctionNote = run.correctionNote,
             uiElements = run.currentUiElements.map { it.toSummary() },
             visualSummary = if (conversation.active) conversation.visuals.describeWhatChanged(15) else "",
-            sourceJpeg = run.task.sourceFor(frame),
+            stalled = run.stalled,
+            imageDetail = if (run.stalled || run.sendingMessage || run.decisionRisk == ActionRisk.Irreversible) "high" else "low",
+            sourceJpeg = if (run.task.notes.isNotBlank()) run.task.sourceFor(frame) else null,
             taskNotes = run.task.notes,
             retryEmpty = run.retryEmpty,
             sendingMessage = run.sendingMessage,
@@ -3193,7 +3178,7 @@ class LiveSessionController(
                         distilledTask = if (iteration == 1) run.taskTitle else "",
                         actualInputTokens = event.inputTokens,
                         actualOutputTokens = event.outputTokens,
-                        framesSent = if (call.sourceJpeg == null) 1 else 2,
+                        framesSent = 1 + listOfNotNull(call.sourceJpeg, call.detailJpeg).size,
                         cachedInputTokens = event.cachedInputTokens ?: 0L,
                         model = modelPrefs.plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
                     )
@@ -3206,6 +3191,7 @@ class LiveSessionController(
             LiveTrace.current()?.event("command.proposed", "line" to event.rawLine,
                 "iteration" to iteration, "elapsedMs" to event.elapsedMs)
             if (run.discardRemainingInTurn) {
+                if (run.actedOnFrame && run.decisionRisk == ActionRisk.Safe) run.executor.discarded(event.command)
                 LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
             } else {
                 executeProposal(run, event, frame, prefs)
@@ -3234,9 +3220,10 @@ class LiveSessionController(
             handleStreamedCommand(run, event, frame, prefs)
             if (run.actedOnFrame) {
                 val target = (cmd as? LiveCommand.ClickElement)?.let { click ->
-                    run.currentUiElements.firstOrNull { it.id == click.elementId }?.name
+                    run.currentUiElements.firstOrNull { it.id == click.elementId }
                 }
-                run.executor.recordInput(event.rawLine, target)
+                run.executor.recordInput(event, frame, target, run.focusedWindow)
+                run.focusedWindow = null
                 run.discardRemainingInTurn = true
             }
             if (cmd is LiveCommand.Wait) run.discardRemainingInTurn = true
@@ -3431,6 +3418,7 @@ class LiveSessionController(
         }
         if (focused != null) {
             run.consecutiveFocusErrors = 0
+            run.focusedWindow = focused
             run.actedOnFrame = true
             run.lastInput = cmd to frame
             val movedMonitor = focused.monitorIndex != frame.monitorIndex

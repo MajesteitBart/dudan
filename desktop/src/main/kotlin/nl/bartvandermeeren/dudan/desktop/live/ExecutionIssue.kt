@@ -35,6 +35,7 @@ internal data class ExecutionIssue(
         fun from(error: Exception, action: String): ExecutionIssue {
             val text = error.message.orEmpty().lowercase()
             return when {
+                text == "validation_timeout" -> rejected("timeout", action)
                 error is UnknownLiveKey || text in setOf("unknown key", "unknown_key", "invalid_chord") ->
                     rejected("unknown_key", action)
                 text in setOf("missing_target", "target_missing", "window_not_found", "launch_failed") ->

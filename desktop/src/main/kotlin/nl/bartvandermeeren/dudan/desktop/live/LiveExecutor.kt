@@ -12,6 +12,9 @@ internal data object RequestReplan : LiveCommand
 internal class LiveExecutor(private val planner: StreamingPlanner) {
     private var plan = ""
     private var pending = ""
+    private var evidence: LiveActionEvidence? = null
+    private var finalFocus = false
+    private var skippedLines = 0
     private var failures = 0
     private var replans = 0
     private val calls = mutableMapOf<PlannerStage, Int>()
@@ -24,10 +27,23 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         LiveTrace.current()?.event("executor.failure", "reason" to problem.reason, "uncertain" to problem.uncertain)
     }
 
-    fun recordInput(line: String, target: String?) {
-        pending = line.take(240) + (target?.let { " (observed control: " + it.take(100) + ")" } ?: "")
+    fun recordInput(
+        event: PlannerEvent.Command,
+        frame: HelperFrame,
+        target: HelperUiElement?,
+        focused: HelperWindow?,
+    ) {
+        pending = event.rawLine.take(240) + (target?.let { " (observed control: " + it.name.take(100) + ")" } ?: "")
+        evidence = LiveActionEvidence(frame, event.command, target, focused)
+        skippedLines = 0
+        finalFocus = false
         issue = null
         failures = 0
+    }
+
+    fun discarded(command: LiveCommand) {
+        // A terminal hint is never evidence. Only a fresh, matching focus transition can close the task.
+        finalFocus = ++skippedLines == 1 && command is LiveCommand.Done
     }
 
     fun exhausted(iteration: Int) = failures >= 3 || iteration >= 48
@@ -46,7 +62,14 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         observe: (PlannerRequest, LivePrefs, PlannerEvent) -> Unit,
         execute: suspend (PlannerEvent.Command) -> Unit,
     ): Boolean {
-        val request = screen.copy(previousInput = pending, actionError = issue?.observation())
+        val proof = evidence?.confirmedFocus(screen)
+        if (proof != null && finalFocus && issue == null && !screen.sendingMessage) {
+            execute(PlannerEvent.Command(LiveCommand.Done(proof), "done", 0))
+            return false
+        }
+        val crop = if (proof == null && screen.imageDetail == "low") evidence?.changedRegion(screen.frame) else null
+        val request = screen.copy(previousInput = pending, actionError = issue?.observation(), detailJpeg = crop)
+        evidence = null
         fun count(stage: PlannerStage) {
             calls[stage] = calls.getOrDefault(stage, 0) + 1
         }
@@ -76,9 +99,10 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         }
 
         val fast = prefs.copy(plannerModel = LivePrefs.DEFAULT_DECISION_MODEL, plannerReasoningEffort = "none")
-        val select = request.copy(stage = PlannerStage.Select, plan = plan, sourceJpeg = null)
-        val verify = select.copy(stage = PlannerStage.Verify)
-        val checkLast = pending.isNotEmpty()
+        val select = request.copy(stage = PlannerStage.Select, plan = plan, sourceJpeg = null, detailJpeg = null)
+        val verify = select.copy(stage = PlannerStage.Verify, detailJpeg = crop)
+        val checkLast = pending.isNotEmpty() && proof == null
+        if (proof != null) pending = ""
         count(select.stage)
         if (checkLast) count(verify.stage)
         val (choices, checks) = coroutineScope {

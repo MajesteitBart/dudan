@@ -29,7 +29,7 @@ class LiveExecutorTest {
             val fast = stage == PlannerStage.Select || stage == PlannerStage.Verify
             assertEquals(if (fast) "gpt-6-luna" else "gpt-6.1-terra", body.getValue("model").jsonPrimitive.content)
             val content = body.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray
-            val text = content.first().jsonObject.getValue("text").jsonPrimitive.content
+            val text = content.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
             calls += stage
             val commands = answer(stage, text)
             val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
@@ -243,5 +243,98 @@ class LiveExecutorTest {
         }
         assertEquals(1, base.actions.count { it == "press:pagedown" })
         assertEquals(ExecutionIssue.from(java.net.SocketTimeoutException(), "").message, state.statusText)
+    }
+
+    @Test fun localFocusProofNeedsTheActualEditAndUsesAFreshObservation() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val field = HelperUiElement(7, "Folio", "edit", centerX = -206, centerY = 18)
+        base.uiElements.add(field)
+        base.onClickStarted = { base.uiElements[0] = field.copy(focused = true) }
+        val state = exercise("Put the caret inside the Folio field", base, false, listOf(1, 0, 0, 0)) { _, _ ->
+            "click_el 7\ndone \"Untrusted summary\""
+        }
+        assertEquals(2, base.snapshotMonitors.size)
+        assertTrue(state.statusText.contains("Folio"))
+        assertFalse(state.statusText.contains("Untrusted"))
+    }
+
+    @Test fun motionElsewhereCannotProveAClickAndAChangedCropIsEvidenceOnly() = runBlocking {
+        fun image(x: Int): String {
+            val pixels = java.awt.image.BufferedImage(640, 480, java.awt.image.BufferedImage.TYPE_INT_RGB)
+            for (i in 0..15) for (j in 0..15) pixels.setRGB(x + i, 100 + j, 0xffffff)
+            val bytes = java.io.ByteArrayOutputStream()
+            javax.imageio.ImageIO.write(pixels, "jpg", bytes)
+            return java.util.Base64.getEncoder().encodeToString(bytes.toByteArray())
+        }
+        val before = HelperFrame(imageWidth = 640, imageHeight = 480, foregroundHwnd = 1, jpegB64 = image(600))
+        val evidence = LiveActionEvidence(before, LiveCommand.Click(120, 110), null, null)
+        assertNull(evidence.changedRegion(before.copy(jpegB64 = image(480))))
+        val after = before.copy(jpegB64 = image(120))
+        assertNotNull(evidence.changedRegion(after))
+        assertNull(evidence.confirmedFocus(PlannerRequest("Show titles", after, emptyList(), emptyList(), 2)))
+        assertNull(evidence.changedRegion(after.copy(foregroundHwnd = 2)))
+    }
+
+    @Test fun selectorCanRequestANewPlanAndAskBeforeActing() {
+        val base = FakeLiveHelper()
+        var plans = 0
+        val state = exercise("Light up the next empty workbench", base, true, listOf(0, 2, 2, 0)) { role, prompt ->
+            when (role) {
+                PlannerStage.Plan -> "remember \"Find workbench " + (++plans) + "\""
+                else -> if (plans == 1) "replan" else {
+                    assertTrue("Find workbench 2" in prompt)
+                    "ask \"Which workbench?\"\npress enter"
+                }
+            }
+        }
+        assertEquals("Which workbench?", state.statusText)
+        assertFalse(base.actions.any { it.startsWith("press:") })
+    }
+
+    @Test fun incompleteFinalCheckDiscardsSuccessAndAllowsClarification() {
+        val base = FakeLiveHelper()
+        val state = exercise("Place both pages on the light table", base, true, listOf(0, 1, 3, 1)) { role, prompt ->
+            when (role) {
+                PlannerStage.Plan -> "remember \"Check both pages on the light table.\""
+                PlannerStage.Verify -> "done \"verified\""
+                else -> when {
+                    "\"reason\":\"incomplete\"" in prompt -> "ask \"Where is the second page?\""
+                    "Previous input to verify" in prompt -> "done \"Both pages\""
+                    else -> "press enter"
+                }
+            }
+        }
+        assertEquals("Where is the second page?", state.statusText)
+        assertEquals(1, base.actions.count { it.startsWith("press:") })
+    }
+
+    @Test fun controlValidationAndAuthorizationOverlapButAnInvalidTargetNeverReceivesInput() {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "authorize_turn")).apply { strictGenerations = true }
+        base.uiElements.add(HelperUiElement(7, "Folio", "button", centerX = -206, centerY = 18))
+        val validating = CompletableDeferred<Unit>()
+        val authorized = CompletableDeferred<Unit>()
+        val helper = object : LiveHelper by base {
+            override suspend fun validateUiElement(
+                hwnd: Long?, x: Int?, y: Int?, name: String?, controlType: String?, timeoutMs: Long,
+            ): ValidateUiElementResult {
+                validating.complete(Unit)
+                authorized.await()
+                return ValidateUiElementResult(valid = false, reason = "timeout")
+            }
+
+            override suspend fun authorizeTurn(gen: Long, maxSteps: Int, ttlMs: Long, allowHwndChange: Boolean): TurnLease {
+                validating.await()
+                val lease = base.authorizeTurn(gen, maxSteps, ttlMs, allowHwndChange)
+                authorized.complete(Unit)
+                return lease
+            }
+        }
+        val state = exercise("Click Folio", helper, false, listOf(1, 0, 0, 0)) { _, text ->
+            assertTrue(text, "\"reason\":\"timeout\"" in text && "\"outcome\":\"failed\"" in text)
+            "ask \"Is the folio still open?\""
+        }
+        assertEquals("Is the folio still open?", state.statusText)
+        assertTrue(authorized.isCompleted)
+        assertFalse(base.actions.any { it.startsWith("click:") })
     }
 }
