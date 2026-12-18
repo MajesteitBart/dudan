@@ -429,6 +429,7 @@ fn main() {
             "launch_app",
             "stroke",
             "overlay_annotations",
+            "annotation_frames",
             "multi_monitor_overlay"
         ],
         "virtual_screen": { "x": vx, "y": vy, "width": vw, "height": vh },

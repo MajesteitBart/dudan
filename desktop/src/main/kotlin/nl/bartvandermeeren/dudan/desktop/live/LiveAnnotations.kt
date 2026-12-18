@@ -89,7 +89,7 @@ internal suspend fun LiveHelper.showAnnotation(
     frame: HelperFrame?,
     controls: List<HelperUiElement>,
     window: HelperRect?,
-) {
+): Long? {
     if (frame == null) throw MissingAnnotationTarget()
     val element = command.elementId?.let { wanted ->
         controls.singleOrNull { it.id == wanted }?.takeIf {
@@ -125,5 +125,5 @@ internal suspend fun LiveHelper.showAnnotation(
         ttlMs = command.ttlMs, group = command.group,
         element = element?.let { AnnotationElement(it.name, it.controlType) },
     )
-    overlayAnnotations(listOf(mark), mode = "upsert")
+    return presentAnnotation(mark)
 }

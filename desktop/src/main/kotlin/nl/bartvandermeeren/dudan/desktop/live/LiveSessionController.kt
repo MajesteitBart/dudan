@@ -1564,6 +1564,7 @@ class LiveSessionController(
         val sendingMessage = task.sendingMessage
         var messageSent = false
         var drewAnnotation = false
+        var missedAnnotation = false
         var consecutiveNoteUpdates = 0
         var actedOnFrame = false
         var discardRemainingInTurn = false
@@ -3576,7 +3577,14 @@ class LiveSessionController(
             run.history.add(rawLine)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
+            if (t is MissingAnnotationTarget && run.missedAnnotation) {
+                run.askedQuestion = liveText("I lost the target. Which item should I mark?", "Ik zie het doel niet meer. Welk onderdeel zal ik markeren?")
+                run.finished = true
+                run.discardRemainingInTurn = true
+                return
+            }
             if (t is MissingAnnotationTarget || isForegroundOrLeaseRevoked(t)) {
+                if (t is MissingAnnotationTarget) run.missedAnnotation = true
                 replanAfterTargetChange(run, rawLine)
                 return
             }
@@ -3952,7 +3960,7 @@ class LiveSessionController(
             }
             is LiveCommand.Annotate -> helper.showAnnotation(
                 cmd, "ann_${annotationSeq.incrementAndGet()}", frame, run?.currentUiElements.orEmpty(), run?.currentWindowRect,
-            )
+            )?.let { trace("annotation.visible.${it}ms") }
             is LiveCommand.ClearMarks -> helper.clearMarks(cmd)
             LiveCommand.ClearAnnotations -> {
                 helper.overlayAnnotations(emptyList(), mode = "clear")

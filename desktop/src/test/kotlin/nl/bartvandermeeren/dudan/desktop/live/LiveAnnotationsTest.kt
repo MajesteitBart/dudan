@@ -1,6 +1,11 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
@@ -21,6 +26,37 @@ class LiveAnnotationsTest {
         val top = 40 + 60 * index
         HelperUiElement(id, "Awaiting inspection", "listitem", HelperRect(-1510, top, 300, 40),
             -1360, top + 20, hwnd = 92)
+    }
+
+    @Test fun aQueueReceiptAndAnUnrelatedFrameCannotConfirmVisibility() = runBlocking {
+        val helper = FakeLiveHelper().apply { start() }
+        val frames = AnnotationFrames()
+        val mark = LiveOverlayAnnotation("a1", "pin", 12, 31)
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { frames.present(helper, mark) }
+        assertEquals(listOf(mark), helper.annotations.toList())
+        frames.receive(buildJsonObject { put("annotation_id", "other"); put("render_ms", 7) })
+        assertFalse(waiting.isCompleted)
+        frames.receive(buildJsonObject { put("annotation_id", "a1"); put("render_ms", 28) })
+        assertEquals(28L, waiting.await())
+        assertEquals(listOf(mark), helper.annotations.toList())
+    }
+
+    @Test fun anEarlyDropOrCancellationRemovesOnlyTheUnconfirmedMark() = runBlocking {
+        val fake = FakeLiveHelper().apply { start() }
+        val frames = AnnotationFrames()
+        val mark = LiveOverlayAnnotation("old", "circle", 5, 6)
+        fake.overlayAnnotations(listOf(mark))
+        val helper = object : LiveHelper by fake {
+            override suspend fun overlayAnnotations(annotations: List<LiveOverlayAnnotation>, mode: String) {
+                fake.overlayAnnotations(annotations, mode)
+                if (mode == "upsert") frames.receive(buildJsonObject { put("annotation_id", "gone") })
+            }
+        }
+        val failure = runCatching { frames.present(helper, mark.copy(id = "gone")) }.exceptionOrNull()
+        assertTrue(failure is MissingAnnotationTarget)
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { frames.present(helper, mark.copy(id = "later")) }
+        pending.cancelAndJoin()
+        assertEquals(listOf(mark), fake.annotations.toList())
     }
 
     @Test fun sixShapesAndSelectiveClears() {
