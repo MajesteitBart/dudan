@@ -25,6 +25,8 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         private set
     var literalAppeared = false
         private set
+    var lastWasCoordinateClick = false
+        private set
     val failureMessage get() = issue?.message ?: screenProblem?.message
 
     fun missedScreen(error: Exception) {
@@ -51,6 +53,7 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         controls: List<HelperUiElement>,
         focused: HelperWindow?,
     ) {
+        lastWasCoordinateClick = event.command is LiveCommand.Click
         val target = (event.command as? LiveCommand.ClickElement)?.let { click ->
             controls.firstOrNull { it.id == click.elementId }
         }

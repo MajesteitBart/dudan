@@ -17,6 +17,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
 
 const INTERRUPTED: &str = "typing_interrupted";
+pub(crate) const UNVERIFIED: &str = "typing_unverified";
 const BATCH_UNITS: usize = 16;
 
 fn plain(text: &str) -> bool {
@@ -59,17 +60,45 @@ pub(super) fn try_type(text: &str, action: &Action<'_>, foreground: u64) -> Resu
         // No verified value pattern. No input has been issued, so paced typing is still safe.
         return Ok(false);
     };
-    batches(text, |batch| {
-        action.commit(|| {
-            if unsafe { GetForegroundWindow() }.0 as usize as u64 != foreground {
-                return Err(INTERRUPTED.into());
-            }
-            deliver(batch, raw_send)
-        })
-    })?;
-    probe.finish()?;
-    action.check_step()?;
+    deliver_checked(
+        text,
+        |batch| {
+            action.commit(|| {
+                if unsafe { GetForegroundWindow() }.0 as usize as u64 != foreground {
+                    return Err(INTERRUPTED.into());
+                }
+                deliver(batch, raw_send)
+            })
+        },
+        || probe.finish(),
+        || action.check_step(),
+    )?;
     Ok(true)
+}
+
+// Never expose a retryable stale-ticket error after dispatch. The RPC worker must
+// still see a privacy block before reporting the interrupted typing to the client.
+fn deliver_checked(
+    text: &str,
+    send: impl FnMut(&[INPUT]) -> Result<(), String>,
+    read: impl FnOnce() -> bool,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let interrupted = |e: String| {
+        if e == privacy::BLOCKED {
+            e
+        } else {
+            INTERRUPTED.into()
+        }
+    };
+    batches(text, send).map_err(interrupted)?;
+    let verified = read();
+    check().map_err(interrupted)?;
+    if verified {
+        Ok(())
+    } else {
+        Err(UNVERIFIED.into())
+    }
 }
 
 struct Probe {
@@ -102,12 +131,9 @@ impl Probe {
         Some(Self { sent, verified })
     }
 
-    fn finish(self) -> Result<(), String> {
-        self.sent.send(()).map_err(|_| INTERRUPTED)?;
-        match self.verified.recv_timeout(Duration::from_millis(450)) {
-            Ok(true) => Ok(()),
-            _ => Err(INTERRUPTED.into()),
-        }
+    fn finish(self) -> bool {
+        self.sent.send(()).is_ok()
+            && self.verified.recv_timeout(Duration::from_millis(450)) == Ok(true)
     }
 }
 
@@ -259,6 +285,47 @@ mod tests {
         assert!(read_back("Klosnaam", label, &field));
         field.pop();
         assert!(!read_back("Klosnaam", label, &field));
+    }
+
+    #[test]
+    fn autocomplete_after_full_delivery_is_unverified_and_never_retyped() {
+        let text = "Dune glass collection";
+        let mut batches_sent = 0;
+        let result = deliver_checked(
+            text,
+            |_| {
+                batches_sent += 1;
+                Ok(())
+            },
+            || read_back("", text, "Dune glass collection 2027"),
+            || Ok(()),
+        );
+        assert_eq!(batches_sent, 2);
+        assert_eq!(result, Err("typing_unverified".into()));
+    }
+
+    #[test]
+    fn a_stale_guard_after_dispatch_never_looks_retryable() {
+        let mut sent = 0;
+        let result = deliver_checked(
+            "Cobalt weathervanes on a hillside",
+            |_| {
+                sent += 1;
+                if sent == 2 {
+                    Err("stale frame".into())
+                } else {
+                    Ok(())
+                }
+            },
+            || panic!("partial delivery cannot reach read-back"),
+            || Ok(()),
+        );
+        assert_eq!(sent, 2);
+        assert_eq!(result, Err("typing_interrupted".into()));
+        assert_eq!(
+            deliver_checked("one", |_| Ok(()), || true, || Err("stale frame".into())),
+            Err("typing_interrupted".into())
+        );
     }
 
     #[test]

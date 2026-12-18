@@ -2571,8 +2571,8 @@ class LiveSessionController(
             } catch (e: ExcelActionFailed) {
                 reportInputFailure(execGen, e.feedback)
                 LocalActionOutcome.Failed
-            } catch (_: TypingInterrupted) {
-                reportTypingInterrupted(execGen)
+            } catch (e: TypingFailure) {
+                reportInputFailure(execGen, ExecutionIssue.from(e, "type").message)
                 LocalActionOutcome.Failed
             }
         }
@@ -2654,14 +2654,6 @@ class LiveSessionController(
     private fun HelperFrame.isExcelWindow() = activeProcess.substringBeforeLast('.').equals("excel", true)
 
     private class ExcelActionFailed(val feedback: String, cause: Exception) : Exception(feedback, cause)
-
-    private suspend fun reportTypingInterrupted(execGen: Long) = reportInputFailure(
-        execGen,
-        liveText(
-            "Typing stopped. Check the last line before continuing.",
-            "Typen gestopt. Controleer de laatste regel voordat je doorgaat.",
-        ),
-    )
 
     private suspend fun reportInputFailure(execGen: Long, msg: String) {
         if (!isExecutionCurrent(execGen)) return
@@ -3023,8 +3015,8 @@ class LiveSessionController(
                     reportInputFailure(execGen, e.feedback)
                     return
                 }
-                if (e is TypingInterrupted) {
-                    reportTypingInterrupted(execGen)
+                if (e is TypingFailure) {
+                    reportInputFailure(execGen, ExecutionIssue.from(e, "type").message)
                     return
                 }
                 if (e is PlannerContextFull && conversation.active) {
@@ -3178,7 +3170,8 @@ class LiveSessionController(
             uiElements = run.currentUiElements.map { it.toSummary() },
             visualSummary = if (conversation.active) conversation.visuals.describeWhatChanged(15) else "",
             stalled = run.stalled,
-            imageDetail = if (run.stalled || uiaResult?.timedOut == true || run.sendingMessage ||
+            imageDetail = if (run.currentUiElements.isEmpty() || run.executor.lastWasCoordinateClick ||
+                run.stalled || uiaResult?.timedOut == true || run.sendingMessage ||
                 run.decisionRisk == ActionRisk.Irreversible) "high" else "low",
             sourceJpeg = if (run.task.notes.isNotBlank()) run.task.sourceFor(frame) else null,
             taskNotes = run.task.notes,

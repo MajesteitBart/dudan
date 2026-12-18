@@ -73,7 +73,7 @@ If speech stalls, Live drops a missing transcript after three seconds and can re
 
 When the planner controls the screen, Live looks again after each click, shortcut or block of text. If a button moves or a key is unavailable, Live can try another way or ask for help. If Windows may already have received the input, Live asks you to check before continuing.
 
-In a focused text field that Windows can read, Live can type plain text in small batches and check the result locally. It leaves the clipboard alone. If the check fails, look at the last line before asking Live to continue. Some editors still need slower typing.
+In a focused text field that Windows can read, Live can type plain text in small batches and check the result locally. It leaves the clipboard alone. Live tells you if typing stopped partway through or if it typed everything but couldn't confirm the result, for example when the app adds a suggestion. Check the field before asking Live to continue. Some editors still need slower typing.
 
 By default, Terra or Astra chooses each step. To try using one plan for a whole task, set `DUDAN_LIVE_EXECUTOR=reuse` before starting Dudan. Luna chooses the next target while checking the previous result. This can take more model calls. Remove the setting and restart Dudan to switch back.
 

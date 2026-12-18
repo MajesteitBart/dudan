@@ -33,16 +33,20 @@ internal object LiveKeys {
         key("down", "arrowdown", "down arrow", "omlaag", "pijl omlaag")
         key("left", "arrowleft", "left arrow", "links", "pijl links", "pijl naar links")
         key("right", "arrowright", "right arrow", "rechts", "pijl rechts", "pijl naar rechts")
-        key("multiply", "*", "×", "times", "asterisk", "numpad multiply", "keer", "maal", "vermenigvuldigen")
-        key("divide", "/", "÷", "numpad divide", "delen", "gedeeld door")
-        key("add", "+", "numpad add", "numpad plus", "optellen")
-        key("subtract", "-", "−", "numpad subtract", "numpad minus", "min", "aftrekken")
-        key("decimal", "numpad decimal")
-        key("equals", "=", "equal", "oem plus", "is gelijk aan")
+        // Keypad operators use Windows VK names. Literal punctuation stays on the main keyboard.
+        key("multiply")
+        key("divide")
+        key("add")
+        key("subtract")
+        key("decimal")
+        key("*")
+        key("plus")
+        key("minus", "-")
+        key("equals", "=", "equal", "oem plus")
         key("dash", "oem minus")
         key("comma", ",", "komma", "oem comma")
         key("period", ".", "dot", "punt", "oem period")
-        key("slash", "oem 2")
+        key("slash", "/", "oem 2")
         key("backslash", "\\", "oem 5")
         key("semicolon", ";", "oem 1")
         key("quote", "'", "apostrophe", "oem 7")
@@ -82,9 +86,6 @@ internal object LiveKeys {
             when {
                 lower == "vk_back" -> "backspace"
                 lower == "vk_menu" -> "alt"
-                name == "plus" -> if (parts.size == 1) "add" else "plus"
-                name == "minus" -> if (parts.size == 1) "subtract" else "minus"
-                name == "-" && parts.size > 1 -> "minus"
                 name.length == 1 && (name[0] in 'a'..'z' || name[0] in '0'..'9') -> name
                 else -> names[name] ?: return null
             }

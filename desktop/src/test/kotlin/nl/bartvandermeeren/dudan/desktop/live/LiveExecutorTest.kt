@@ -16,6 +16,7 @@ import org.junit.Test
 class LiveExecutorTest {
     private class Models(
         private val inspectFrame: (String?) -> Unit,
+        private val inspectDetail: (String?) -> Unit,
         private val answer: (PlannerStage, String) -> String,
     ) : Interceptor {
         val calls = CopyOnWriteArrayList<PlannerStage>()
@@ -32,8 +33,9 @@ class LiveExecutorTest {
             val fast = stage == PlannerStage.Select || stage == PlannerStage.Verify
             assertEquals(if (fast) "gpt-6-luna" else "gpt-6.1-terra", body.getValue("model").jsonPrimitive.content)
             val content = body.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray
-            inspectFrame(content.lastOrNull { "image_url" in it.jsonObject }
-                ?.jsonObject?.getValue("image_url")?.jsonPrimitive?.content?.substringAfter(','))
+            val current = content.lastOrNull { "image_url" in it.jsonObject }?.jsonObject
+            inspectFrame(current?.getValue("image_url")?.jsonPrimitive?.content?.substringAfter(','))
+            inspectDetail(current?.getValue("detail")?.jsonPrimitive?.content)
             val text = content.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
             calls += stage
             val commands = answer(stage, text)
@@ -49,9 +51,10 @@ class LiveExecutorTest {
         reuse: Boolean,
         expected: List<Int>,
         inspectFrame: (String?) -> Unit = {},
+        inspectDetail: (String?) -> Unit = {},
         answer: (PlannerStage, String) -> String,
     ): LiveUiState = runBlocking {
-        val models = Models(inspectFrame, answer)
+        val models = Models(inspectFrame, inspectDetail, answer)
         val http = OkHttpClient.Builder().addInterceptor(models).build()
         val planner = StreamingPlanner(http, preferWebSocket = false, reusePlan = reuse)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -454,6 +457,65 @@ class LiveExecutorTest {
         }
         assertEquals(1, base.actions.count { it == "press:pagedown" })
         assertEquals(ExecutionIssue.from(java.net.SocketTimeoutException(), "").message, state.statusText)
+    }
+
+    @Test fun detailIncreasesForEmptyControlListsAndCoordinateClicksOnly() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val details = mutableListOf<String?>()
+        val helper = object : LiveHelper by base {
+            override suspend fun press(chord: String, gen: Long?) {
+                base.press(chord, gen)
+                base.uiElements.add(HelperUiElement(8, "Set pivot", "button", centerX = -400, centerY = 180))
+            }
+        }
+        exercise("In Reedwheel, centre the motif around its pivot", helper, false, listOf(4, 0, 0, 0),
+            inspectDetail = { details.add(it) }) { _, _ ->
+            when (details.size) {
+                1 -> "press VK_F21"
+                2 -> "click 50 50"
+                3 -> "click_el 8"
+                else -> "done \"Pivot set\""
+            }
+        }
+        assertEquals(listOf("high", "low", "high", "low"), details)
+    }
+
+    @Test fun autocompleteAfterFullDeliveryReportsUnverifiedAndNeverRepeatsTheText() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val field = HelperUiElement(7, "Collection", "edit", focused = true)
+        base.uiElements.add(field)
+        val failure = typingFailure(IllegalStateException("typing_unverified"))
+        assertTrue(failure is TypingUnverified)
+        val helper = object : LiveHelper by base {
+            override suspend fun typeText(text: String, gen: Long?) {
+                base.typeText(text, gen)
+                base.uiElements[0] = field.copy(name = "$text 2027")
+                throw failure
+            }
+        }
+        val state = exercise("Find the dune glass collection in Reedwheel", helper, false, listOf(2, 0, 0, 0)) { _, text ->
+            if (base.actions.any { it.startsWith("type:") }) {
+                assertTrue("Dune glass collection 2027" in text)
+                assertTrue("\"reason\":\"typing_unverified\"" in text && "\"outcome\":\"unknown\"" in text)
+            }
+            "type \"Dune glass collection\"\npress enter"
+        }
+        assertEquals(ExecutionIssue.from(failure, "").message, state.statusText)
+        assertNotEquals(ExecutionIssue.from(TypingInterrupted(failure), "").message, state.statusText)
+        assertEquals(listOf("type:Dune glass collection"), base.actions.filter { it.startsWith("type:") || it.startsWith("press:") })
+    }
+
+    @Test fun typingAfterDispatchStaysUncertainAcrossNativeAndTransportFailures() {
+        for (error in listOf(
+            typingFailure(HelperCaptureBlockedException()),
+            typingFailure(IllegalStateException("typing_interrupted")),
+            TypingInterrupted(IllegalStateException("stale frame")),
+            TypingInterrupted(IllegalStateException("foreground_changed")),
+        )) {
+            val issue = ExecutionIssue.from(error, "type")
+            assertEquals("typing_interrupted", issue.reason)
+            assertTrue(issue.uncertain)
+        }
     }
 
     @Test fun partialAddressNeverTriggersEnterOrAnAutomaticRetry() {

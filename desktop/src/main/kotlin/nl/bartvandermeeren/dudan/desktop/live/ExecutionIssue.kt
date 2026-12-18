@@ -35,6 +35,14 @@ internal data class ExecutionIssue(
         fun from(error: Exception, action: String): ExecutionIssue {
             val text = error.message.orEmpty().lowercase()
             return when {
+                error is TypingUnverified || text == "typing_unverified" -> ExecutionIssue("typing_unverified", action, liveText(
+                    "I typed it but couldn't confirm what the field shows.",
+                    "Ik heb het getypt, maar kon niet controleren wat er in het veld staat.",
+                ), uncertain = true)
+                error is TypingInterrupted || text == "typing_interrupted" -> ExecutionIssue("typing_interrupted", action, liveText(
+                    "Typing stopped. Check the last line before continuing.",
+                    "Typen gestopt. Controleer de laatste regel voordat je doorgaat.",
+                ), uncertain = true)
                 text == "validation_timeout" -> rejected("timeout", action)
                 error is UnknownLiveKey || text in setOf("unknown key", "unknown_key", "invalid_chord") ->
                     rejected("unknown_key", action)
@@ -48,10 +56,6 @@ internal data class ExecutionIssue(
                     "timed out" in text || "timeout" in text -> ExecutionIssue("timeout", action, liveText(
                     "The app timed out. Check the last step before continuing.",
                     "De app reageerde te laat. Controleer de laatste stap voordat je doorgaat.",
-                ), uncertain = true)
-                error is TypingInterrupted -> ExecutionIssue("typing_interrupted", action, liveText(
-                    "Typing stopped. Check the last line before continuing.",
-                    "Typen gestopt. Controleer de laatste regel voordat je doorgaat.",
                 ), uncertain = true)
                 else -> ExecutionIssue("helper_error", action, liveText(
                     "I couldn't confirm the last action. Check the screen before continuing.",
