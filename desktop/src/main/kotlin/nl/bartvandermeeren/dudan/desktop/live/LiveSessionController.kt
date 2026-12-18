@@ -4,6 +4,8 @@ import java.io.File
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -17,6 +19,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -58,7 +63,74 @@ class LiveSessionController(
     private val cueModelDir: File? = System.getProperty("jpackage.app-path")?.let { File(File(it).parentFile, "app/live-asr") },
 ) {
     private val diagnostics = diagnosticsDir?.let { LiveDiagnostics(scope, it) }
-    private fun trace(stage: String) { diagnostics?.event(stage) }
+    internal val debugTrace = diagnosticsDir?.let { LiveTrace(scope, it) }
+    internal val debugEnabled = MutableStateFlow(false)
+
+    internal fun setDebugEnabled(enabled: Boolean) {
+        if (debugEnabled.value == enabled) return
+        debugEnabled.value = enabled
+        if (!enabled) stopTrace("disabled")
+        else if (conversation.active) beginTrace("in_progress")
+    }
+
+    private var inputRecording: Job? = null
+    private var inputInterval = 0L
+
+    private fun beginTrace(source: String) {
+        if (!debugEnabled.value) return
+        debugTrace?.start(prefsProvider())
+        inputRecording?.cancel()
+        val span = debugTrace?.span() ?: return
+        span.event("recording", "source" to source, "demo" to demoMode.value)
+        if (source == "shortcut" || "input_activity" !in helper.capabilities) return
+        inputRecording = scope.launch {
+            conversation.state.map { it.active && it.sharing && !it.paused }.distinctUntilChanged().collectLatest { shared ->
+                if (!shared) return@collectLatest
+                val interval = ++inputInterval
+                while (currentCoroutineContext().isActive) {
+                    try {
+                        val batch = helper.inputActivity(interval)
+                        currentCoroutineContext().ensureActive()
+                        if (batch != null) span.event("input.activity", "batch" to batch)
+                    } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        span.event("input.unavailable", "cause" to e.javaClass.simpleName)
+                    }
+                    delay(200)
+                }
+            }
+        }
+    }
+
+    private fun stopTrace(reason: String) {
+        inputRecording?.cancel()
+        inputRecording = null
+        debugTrace?.span()?.let { span ->
+            val usage = budget.snapshot()
+            span.event("usage.meter", "inputTokens" to usage.inputTokens, "outputTokens" to usage.outputTokens,
+                "cachedTokens" to usage.cachedInputTokens, "estimatedUsd" to usage.estimatedCostUsd,
+                "audioSeconds" to usage.audioSeconds, "images" to usage.imageFrames)
+            if (activeJob?.isActive == true) span.event("execution.cancel", "reason" to reason,
+                "execution" to executionGeneration.get(), "active" to true)
+        }
+        debugTrace?.stop(reason)
+    }
+
+    private fun trace(stage: String) {
+        diagnostics?.event(stage)
+        if (!debugEnabled.value) return
+        when {
+            stage == "session.start" -> beginTrace("live")
+            stage.startsWith("session.stop.") -> stopTrace(stage.substringAfter("session.stop."))
+            else -> (LiveTrace.current() ?: debugTrace?.span())?.event("stage", "name" to stage)
+        }
+    }
+
+    private fun standaloneTrace(turn: Long): TraceSpan? {
+        if (!debugEnabled.value || conversation.active) return null
+        if (debugTrace?.span() == null) beginTrace("shortcut")
+        return debugTrace?.span(turn)
+    }
 
     private val transport = ResearchTransport(prefsProvider, budget, researchClient ?: OkHttpClient(), ::trace)
     private val research = LiveResearch(
@@ -99,6 +171,10 @@ class LiveSessionController(
         openCues()
         val local = cues
         return RealtimeSpeechConfig(
+            onSessionUpdate = { payload -> debugTrace?.span()?.event("speech.config", "payload" to TraceJson(payload)) },
+            onServerStatus = { type, item, code ->
+                debugTrace?.span()?.event("speech.server", "type" to type, "itemId" to item, "code" to code)
+            },
             microphoneDevice = prefsProvider().microphoneDevice,
             onStage = {
                 // A rejected handshake must not load a second copy of the offline model.
@@ -202,6 +278,7 @@ class LiveSessionController(
             OpenAiRealtimeSpeech(apiKey = apiKey, onEvent = event, config = speechConfig())
         },
         trace = ::trace,
+        debugTrace = debugTrace,
         research = research,
         resetCues = { cues?.reset() },
         stopCues = { cues?.close(); cues = null },
@@ -543,7 +620,7 @@ class LiveSessionController(
                         actualOutputTokens = event.outputTokens,
                         framesSent = if (image == null) 0 else 1,
                         cachedInputTokens = event.cachedInputTokens ?: 0L,
-                        model = effectivePrefs.plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
+                        model = effectivePrefs.forLiveStep(stalled = false).plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
                     )
                     _state.update { it.copy(sessionUsage = budget.snapshot()) }
                 }
@@ -695,6 +772,7 @@ class LiveSessionController(
     }
 
     fun stopService() {
+        stopTrace("service_stop")
         research.dismiss()
         stopConversation()
         clearStandaloneReply()
@@ -752,6 +830,8 @@ class LiveSessionController(
 
     /** Stops any running command sequence immediately and yields control back to the user. */
     fun cancelActive(reason: String = "manual") {
+        debugTrace?.span()?.event("execution.cancel", "reason" to reason, "execution" to executionGeneration.get(),
+            "active" to (activeJob?.isActive == true))
         clearStandaloneReply()
         if (reason != "changed_plan") {
             if (conversation.active) conversation.invalidatePending() else research.dismiss()
@@ -774,7 +854,7 @@ class LiveSessionController(
             if (reason == "esc_twice" || reason == "mouse" || reason == "keyboard" || reason == "stop_button" || reason == "voice_stop") {
                 val msg = when (reason) {
                     "esc_twice", "stop_button", "voice_stop" -> liveText("Stopped. You have control.", "Gestopt. Jij hebt de controle.")
-                    "mouse" -> liveText("Paused. You moved the mouse.", "Gepauzeerd. Je bewoog de muis.")
+                    "mouse" -> liveText("Paused. You took over with the mouse.", "Gepauzeerd. Je nam de muis over.")
                     "keyboard" -> liveText("Paused. You pressed a key.", "Gepauzeerd. Je drukte op een toets.")
                     else -> "Stopped."
                 }
@@ -811,7 +891,10 @@ class LiveSessionController(
         val cancelPrevGen = actionGeneration.incrementAndGet()
         val hadActiveWork = activeJob?.isActive == true || activeTaskTitle.isNotBlank()
         activeJob?.cancel()
-        val job = scope.launch {
+        val span = LiveTrace.current() ?: if (precomputedDecision == null) standaloneTrace(sttGeneration.get()) else null
+        span?.event("execution.start", "execution" to execGen, "goal" to utterance,
+            "intent" to precomputedDecision?.intent?.name, "replacesActive" to hadActiveWork)
+        val job = scope.launch(span?.context() ?: kotlin.coroutines.EmptyCoroutineContext) {
             // Preempt any in-flight helper motion from a superseded generation before starting this turn.
             if (hadActiveWork && helper.isRunning) {
                 runCatching { helper.cancel(gen = cancelPrevGen) }
@@ -835,6 +918,10 @@ class LiveSessionController(
                     }
                 }
             }
+        }
+        if (span != null) job.invokeOnCompletion { error ->
+            span.event("execution.end", "execution" to execGen, "exception" to error?.javaClass?.simpleName,
+                "superseded" to (execGen != executionGeneration.get()))
         }
         activeJob = job
         return job
@@ -966,6 +1053,17 @@ class LiveSessionController(
     }
 
     private fun onHelperEvent(event: HelperEvent) {
+        if (event !is HelperEvent.FrameChanged) debugTrace?.span()?.let { span ->
+            when (event) {
+                is HelperEvent.UserTakeover -> span.event("input.takeover", "reason" to event.reason,
+                    "detail" to event.detail, "nativeMs" to event.tsMs, "execution" to executionGeneration.get(),
+                    "phase" to state.value.phase.name)
+                is HelperEvent.HotkeyDown, is HelperEvent.HotkeyUp, is HelperEvent.HotkeyCancel,
+                is HelperEvent.KillEscTwice, is HelperEvent.OverlayStopClick, is HelperEvent.SendNow ->
+                    span.event("input.control", "kind" to event.javaClass.simpleName)
+                else -> Unit
+            }
+        }
         if (event is HelperEvent.FrameChanged || event is HelperEvent.UserTakeover ||
             event is HelperEvent.Disconnected
         ) controls.invalidateScreen()
@@ -1291,7 +1389,9 @@ class LiveSessionController(
         val mySttGen = sttGeneration.incrementAndGet()
         transcriptionJob?.cancel()
         transcriptionInFlight.set(true)
-        transcriptionJob = scope.launch {
+        val span = standaloneTrace(mySttGen)
+        transcriptionJob = scope.launch(span?.context() ?: kotlin.coroutines.EmptyCoroutineContext) {
+            span?.event("speech.begin", "durationMs" to audio.durationMs, "alwaysOn" to fromAlwaysOn)
             runDecoupledTranscription(audio, fromAlwaysOn, mySttGen)
         }
     }
@@ -1314,6 +1414,9 @@ class LiveSessionController(
         val transcript = runCatching {
             transcriber.transcribe(audio.wavBytes, prefsProvider(), assistantName = assistantNameProvider())
         }
+        LiveTrace.current()?.event("speech.final", "text" to transcript.getOrNull()?.text,
+            "latencyMs" to transcript.getOrNull()?.latencyMs, "error" to transcript.exceptionOrNull()?.javaClass?.simpleName,
+            "stale" to (mySttGen != sttGeneration.get()))
         // Discard stale STT results if a newer utterance or cancel already took over.
         if (mySttGen != sttGeneration.get()) return
         transcriptionInFlight.set(false)
@@ -2504,6 +2607,7 @@ class LiveSessionController(
         }
         checkExecutionCurrent(execGen)
         val ready = accepted && window != null
+        LiveTrace.current()?.event("launch.result", "target" to label, "accepted" to accepted, "focused" to ready)
         if (ready) recordLaunch(requireNotNull(window), url?.url.orEmpty())
         val caption = when {
             !accepted -> liveText("Couldn't open $label.", "Kon $label niet openen.")
@@ -2573,6 +2677,7 @@ class LiveSessionController(
 
         suspend fun runOne(cmd: LiveCommand) {
             checkExecutionCurrent(execGen)
+            LiveTrace.current()?.event("command.local", "command" to cmd.toString())
             if (count == 0) firstActionAt = elapsedMs(turnStarted)
             when (cmd) {
                 LiveCommand.Stop -> {
@@ -2871,6 +2976,8 @@ class LiveSessionController(
                 }
             }
         } catch (cancel: CancellationException) {
+            LiveTrace.current()?.event("planner.cancel", "cause" to cancel.javaClass.simpleName,
+                "approval" to (cancel as? ApprovalStopped)?.result?.name)
             if (execGen == executionGeneration.get() && cancelledReason == null) {
                 val message = when (cancel) {
                     is ApprovalStopped -> when (cancel.result) {
@@ -2891,6 +2998,7 @@ class LiveSessionController(
                 conversation.reply(message)
             }
         } catch (e: Exception) {
+            LiveTrace.current()?.event("planner.error", "cause" to e.javaClass.simpleName)
             if (execGen == executionGeneration.get()) {
                 if (e is ExcelActionFailed) {
                     reportInputFailure(execGen, e.feedback)
@@ -3045,6 +3153,10 @@ class LiveSessionController(
             activeRules = conversation.ruleEngine.activeContextRules().map { it.action },
         )
 
+        LiveTrace.current()?.event("planner.screen", "iteration" to iteration, "frame" to frame.frameId,
+            "monitor" to frame.monitorIndex, "captureMs" to frame.captureMs, "process" to frame.activeProcess,
+            "title" to frame.activeWindow, "uiaTimeout" to uiaResult?.timedOut, "uia" to Json.encodeToJsonElement(req.uiElements),
+            "retryEmpty" to run.retryEmpty, "model" to prefs.plannerModel)
         // A status produced before the previous input describes the old screen.
         // The next view can confirm a different outcome or supply an updated answer.
         if (run.actedOnFrame) run.lastMessageText = null
@@ -3074,7 +3186,11 @@ class LiveSessionController(
                     _state.update { it.copy(sessionUsage = budget.snapshot()) }
                 }
                 is PlannerEvent.Command -> {
-                    if (!run.discardRemainingInTurn) {
+                    LiveTrace.current()?.event("command.proposed", "line" to event.rawLine,
+                        "iteration" to iteration, "elapsedMs" to event.elapsedMs)
+                    if (run.discardRemainingInTurn) {
+                        LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
+                    } else {
                         handleStreamedCommand(run, event, frame, prefs)
                     }
                 }
@@ -3104,6 +3220,7 @@ class LiveSessionController(
         val cmd = event.command
         if (conversation.active && isNativeInput(cmd)) {
             if (run.messageSent) {
+                LiveTrace.current()?.event("command.skipped", "reason" to "already_sent")
                 // A send is a single operation. Only observation is allowed afterwards.
                 run.finished = true
                 run.askedQuestion = liveText("Did that send the message?", "Is het bericht daarmee verstuurd?")
@@ -3120,6 +3237,7 @@ class LiveSessionController(
                 previous.second !== frame &&
                 previous.second.sameApprovalTarget(frame)
             if (repeatedInput) {
+                LiveTrace.current()?.event("command.skipped", "reason" to "repeated_input")
                 run.finished = true
                 run.discardRemainingInTurn = true
                 run.askedQuestion = if (cmd is LiveCommand.TypeText) liveText(
@@ -3135,6 +3253,7 @@ class LiveSessionController(
         if (conversation.active && (cmd is LiveCommand.Done || cmd == LiveCommand.Stop) &&
             run.lastInput == null && run.lastMessageText.isNullOrBlank() && !run.drewAnnotation
         ) {
+            LiveTrace.current()?.event("command.skipped", "reason" to "unverified_completion")
             // A bare completion cannot establish that a requested action happened.
             run.discardRemainingInTurn = true
             return
@@ -3155,6 +3274,7 @@ class LiveSessionController(
             }
             is LiveCommand.Done -> {
                 if (conversation.active && run.actedOnFrame) {
+                    LiveTrace.current()?.event("command.skipped", "reason" to "verify_new_frame")
                     // This plan was made before Windows received the input. Observe its result first.
                     run.discardRemainingInTurn = true
                     run.needsNavigationSettle = true
@@ -3282,6 +3402,7 @@ class LiveSessionController(
         }
 
         run.consecutiveFocusErrors++
+        LiveTrace.current()?.event("command.skipped", "reason" to "window_not_found", "line" to rawLine)
         run.history.add("$rawLine failed (window not found)")
         // A named drawing or notes app can be installed but closed.
         val app = LocalCommandGrammar.lookupKnownApp(normalizeLaunchTarget(cmd.query))?.appId
@@ -3323,6 +3444,7 @@ class LiveSessionController(
         checkExecutionCurrent(run.execGen)
         if (frame.monitorIndex in rejectedMonitors && isDirectScreenMutation(cmd)) {
             run.discardRemainingInTurn = true
+            LiveTrace.current()?.event("command.skipped", "reason" to "excluded_monitor")
             val nextMon = knownMonitors.firstOrNull {
                 it.index !in rejectedMonitors && it.index !in run.checkedMonitors
             } ?: knownMonitors.firstOrNull { it.index !in rejectedMonitors }
@@ -3507,6 +3629,7 @@ class LiveSessionController(
     }
 
     private suspend fun replanAfterTargetChange(run: PlannerRunState, rawLine: String) {
+        LiveTrace.current()?.event("command.replan", "reason" to "target_changed", "line" to rawLine)
         checkExecutionCurrent(run.execGen)
         run.sawAnyActionInTurn = true
         run.discardRemainingInTurn = true
@@ -3538,6 +3661,8 @@ class LiveSessionController(
     }
 
     private fun finishTier3Overlay(run: PlannerRunState) {
+        LiveTrace.current()?.event("planner.end", "finished" to run.finished, "caption" to run.finalCaption,
+            "question" to run.askedQuestion, "commands" to run.commandsRun, "handoff" to run.escalatedToAgent)
         if (!isExecutionCurrent(run.execGen)) return
         val result = run.askedQuestion ?: run.lastMessageText ?: run.finalCaption
         if (conversation.active) {
@@ -3599,7 +3724,9 @@ class LiveSessionController(
         helper.setActing(false, gen = run.actionGen)
         checkExecutionCurrent(run.execGen)
         _state.update { it.copy(phase = LivePhase.Confirming) }
+        LiveTrace.current()?.event("approval.requested", "send" to sendMessage)
         val approval = approvals.ask(detail, frame, 60_000, target, recipientOrContent = fingerprint, sendMessage = sendMessage)
+        LiveTrace.current()?.event("approval.result", "result" to approval.name)
         checkExecutionCurrent(run.execGen)
         if (approval != ApprovalResult.Allowed) throw ApprovalStopped(approval)
         run.actionGen = actionGeneration.incrementAndGet()
@@ -3923,6 +4050,10 @@ class LiveSessionController(
     }
 
     private fun recordTelemetry(sample: SixClockSample) {
+        LiveTrace.current()?.event("turn.timing", "route" to sample.route, "sttMs" to sample.sttMs,
+            "captureMs" to sample.captureMs, "decisionMs" to sample.decisionMs, "firstTokenMs" to sample.firstTokenMs,
+            "firstActionMs" to sample.firstActionMs, "totalMs" to sample.totalMs, "commands" to sample.commandsRun,
+            "tier" to sample.returnedTier, "cancelled" to sample.cancelledReason)
         diagnostics?.timing(sample)
         appendLog("[${TaskDistiller.distill(sample.utterance)}] ${sample.summaryLine()}")
         _state.update { it.copy(lastTelemetry = sample, sessionUsage = budget.snapshot()) }

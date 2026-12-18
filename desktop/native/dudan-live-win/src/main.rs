@@ -2,6 +2,7 @@ mod capture;
 mod excel;
 mod hooks;
 mod input;
+mod motion;
 mod overlay;
 mod privacy;
 mod protocol;
@@ -415,6 +416,7 @@ fn main() {
         "version": env!("CARGO_PKG_VERSION"),
         "capabilities": [
             "high_res_timer",
+            "input_activity",
             "dxgi_multi_monitor_cache",
             "snapshot_crop",
             "ring_clear",
@@ -452,6 +454,7 @@ fn main() {
         let id = env.id;
         let gen = env.gen;
         let response = match env.cmd {
+            Command::InputActivity { session } => Response::ok(id, hooks.activity(session)),
             Command::DesktopUnlocked => {
                 let unlocked = privacy::unlocked();
                 if !unlocked {

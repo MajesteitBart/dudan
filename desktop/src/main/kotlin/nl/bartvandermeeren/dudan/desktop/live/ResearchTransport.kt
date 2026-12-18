@@ -79,24 +79,28 @@ internal class ResearchTransport(
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()
         val start = System.nanoTime()
-        val response = Json.parseToJsonElement(read(request, 256 * 1024).decodeToString()).jsonObject
-        response["usage"]?.jsonObject?.let { usage ->
-            val input = usage["input_tokens"]?.jsonPrimitive?.longOrNull ?: 0
-            val output = usage["output_tokens"]?.jsonPrimitive?.longOrNull ?: 0
-            val ms = (System.nanoTime() - start) / 1_000_000
-            trace("research.${if (simple) "query-model" else "summary-model"}.$ms.$input.$output")
-            if (simple) budget.recordDecisionCall(input, ms, output)
-            else budget.recordPlannerTurn("", input, output, framesSent = 0, model = model)
+        return tracedModelRequest(if (simple) "research.query" else "research.summary", body) { call ->
+            val raw = read(request, 256 * 1024, modelCall = call).decodeToString()
+            call?.response(raw)
+            val response = Json.parseToJsonElement(raw).jsonObject
+            response["usage"]?.jsonObject?.let { usage ->
+                val input = usage["input_tokens"]?.jsonPrimitive?.longOrNull ?: 0
+                val output = usage["output_tokens"]?.jsonPrimitive?.longOrNull ?: 0
+                val ms = (System.nanoTime() - start) / 1_000_000
+                trace("research.${if (simple) "query-model" else "summary-model"}.$ms.$input.$output")
+                if (simple) budget.recordDecisionCall(input, ms, output)
+                else budget.recordPlannerTurn("", input, output, framesSent = 0, model = model)
+            }
+            val message = response.getValue("output").jsonArray.first {
+                it.jsonObject["type"]?.jsonPrimitive?.contentOrNull == "message"
+            }.jsonObject
+            val text = message.getValue("content").jsonArray.first().jsonObject.getValue("text").jsonPrimitive.content
+            Json.parseToJsonElement(text).jsonObject
         }
-        val message = response.getValue("output").jsonArray.first {
-            it.jsonObject["type"]?.jsonPrimitive?.contentOrNull == "message"
-        }.jsonObject
-        val text = message.getValue("content").jsonArray.first().jsonObject.getValue("text").jsonPrimitive.content
-        return Json.parseToJsonElement(text).jsonObject
     }
 
     // Consume on OkHttp's dispatcher. A correction cancels the socket even during the body read.
-    private suspend fun read(request: Request, limit: Int, image: Boolean = false): ByteArray =
+    private suspend fun read(request: Request, limit: Int, image: Boolean = false, modelCall: TraceCall? = null): ByteArray =
         suspendCancellableCoroutine { continuation ->
             val call = http.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
@@ -106,7 +110,7 @@ internal class ResearchTransport(
                 override fun onResponse(call: Call, response: Response) {
                     continuation.resumeWith(runCatching {
                         response.use {
-                            check(it.isSuccessful)
+                            if (modelCall == null) check(it.isSuccessful) else it.checkModelStatus(modelCall)
                             val body = checkNotNull(it.body)
                             if (image) check(body.contentType()?.type == "image")
                             check(body.contentLength() <= limit)

@@ -83,7 +83,7 @@ internal class LiveResearch(
         lastSpeech = now()
         val home = if (source == ResearchSource.YouTube) "https://www.youtube.com/" else "https://www.wikipedia.org/"
         trace("research.destination")
-        opening = scope.async { open(home, null) }
+        opening = scope.async(LiveTrace.context()) { open(home, null) }
     }
 
     private fun tail(text: String, previous: Draft?): String {
@@ -241,7 +241,7 @@ internal class LiveResearch(
         if (result.items.isEmpty() && !result.pageUrl.startsWith("https://www.youtube.com/results?")) return
         visitPending = false
         val home = opening
-        visiting = scope.launch {
+        visiting = scope.launch(LiveTrace.context()) {
             val tab = if (home == null) null else home.await() ?: return@launch
             open(result.pageUrl, tab)
         }
@@ -263,7 +263,7 @@ internal class LiveResearch(
         mutable.value = mutable.value?.takeIf { available != null && it.source == next.source.name }
             ?.copy(busy = true, paused = false, message = "") ?: next.emptyPanel()
         trace("research.begin.${next.source}")
-        job = scope.launch {
+        job = scope.launch(LiveTrace.context()) {
             val owner = this
             try {
                 var finished = false

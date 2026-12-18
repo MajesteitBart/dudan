@@ -60,6 +60,9 @@ internal fun spokenApprovalCode(text: String): Int? {
 }
 
 private val shareResponseWithCode = Regex("""(?i)(?:share screen|deel scherm|scherm delen)[,\s]+(\d(?:\s*\d){3})[.!]?""")
+private val codeResponsePrefix = Regex(
+    """(?i)^(?:(?:yes|ja)[,\s]+)?(?:approve|bevestig|share screen|deel scherm|scherm delen)[,\s]+[\p{L}\d]""",
+)
 private val shareResponseBare = Regex("""(?i)^(?:(?:dudan|hey\s+dudan)[,\s]+)?(?:share screen|start sharing|share my screen|deel scherm|deel mijn scherm|scherm delen)[.!]?$""")
 private val stopSharingPhrase = Regex("""(?i)^(?:(?:dudan|hey\s+dudan)[,\s]+)?(?:stop sharing|stop screen sharing|hide screen|delen stoppen|stop scherm delen|stop met delen)[.!]?$""")
 private val whatChangedPhrase = Regex(
@@ -124,6 +127,7 @@ internal class LiveConversation(
     private val resetCues: () -> Unit = {},
     private val stopCues: () -> Unit = {},
     private val localSpeech: (((SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
+    private val debugTrace: LiveTrace? = null,
 ) {
     private val codes = java.security.SecureRandom()
     private val mutable = MutableStateFlow(ConversationState())
@@ -169,7 +173,9 @@ internal class LiveConversation(
         val number: Long,
         val approval: LiveApproval?,
         val startedAtMs: Long,
+        val span: TraceSpan?,
     ) {
+        var omitSpeech = approval?.sendMessage == false
         var revision = 0
         var latest = ""
         var focusUncertain = false
@@ -220,8 +226,12 @@ internal class LiveConversation(
             try {
                 while (isActive && epoch == id) {
                     if (!helper.isRunning) return@launch stop(ConversationState.Notice.Protected)
+                    val pulse = System.nanoTime()
                     val unlocked = helper.isDesktopUnlocked()
                     ensureActive()
+                    debugTrace?.span()?.event("session.pulse", "helperMs" to (System.nanoTime() - pulse) / 1_000_000,
+                        "connected" to state.value.connected, "paused" to state.value.paused, "acting" to acting(),
+                        "unfinished" to unfinished.size, "unlocked" to unlocked)
                     when (unlocked) {
                         true -> missedChecks = 0
                         false -> return@launch stop(ConversationState.Notice.Protected)
@@ -239,9 +249,15 @@ internal class LiveConversation(
                         trace(if (local) "speech.local" else "speech.connect")
                         val forward: (SpeechEvent) -> Unit = { event ->
                             val current = generation
+                            val queued = System.nanoTime()
                             scope.launch {
-                                if (id == epoch && socket == connection && (current == generation || event is SpeechEvent.Error || event == SpeechEvent.Ready)) {
-                                    receive(event)
+                                if (id == epoch && socket == connection) {
+                                    val stale = current != generation && event !is SpeechEvent.Error && event != SpeechEvent.Ready
+                                    val waitMs = (System.nanoTime() - queued) / 1_000_000
+                                    if (stale || waitMs >= 100) debugTrace?.span()?.event(
+                                        "speech.dispatch", "waitMs" to waitMs, "stale" to stale,
+                                    )
+                                    if (!stale) receive(event)
                                 }
                             }
                         }
@@ -332,6 +348,7 @@ internal class LiveConversation(
 
     fun setPaused(paused: Boolean) {
         if (!active || state.value.paused == paused) return
+        debugTrace?.span()?.event("speech.pause", "paused" to paused)
         if (!paused && state.value.localOnly) {
             // Drop both queued decoder work and any audio captured during the pause.
             generation++
@@ -409,6 +426,8 @@ internal class LiveConversation(
                     stable = event.stableText,
                     earlyActionableClause = event.earlyActionableClause,
                     isLikelySensitive = event.isLikelySensitive,
+                    timing = event.timing,
+                    settling = event.isSettling,
                 )
             }
             is SpeechEvent.Final -> {
@@ -418,7 +437,7 @@ internal class LiveConversation(
                         trace("speech.final.${speechOrder(event.turnSeq)}.${endpointWaitMs ?: 0}.${commitToEmitMs ?: 0}")
                     }
                 }
-                speech(event.text, true, event.itemId, order = speechOrder(event.turnSeq))
+                speech(event.text, true, event.itemId, order = speechOrder(event.turnSeq), timing = event.timing)
             }
             is SpeechEvent.Error -> {
                 trace("speech.error." + event.failure.name)
@@ -482,14 +501,16 @@ internal class LiveConversation(
         }
     }
 
-    private fun launchRoute(thinking: Boolean = false, block: suspend CoroutineScope.() -> Unit) = scope.launch(routing) {
+    private fun launchRoute(thinking: Boolean = false, block: suspend CoroutineScope.() -> Unit) = scope.launch(routing + LiveTrace.context()) {
         val started = generation
         if (thinking) mutable.update { it.copy(thinking = it.thinking + 1) }
         try {
             block()
         } catch (cancel: CancellationException) {
+            LiveTrace.current()?.event("route.cancelled", "kind" to cancel.javaClass.simpleName)
             throw cancel
         } catch (err: Exception) {
+            LiveTrace.current()?.event("route.failed", "kind" to err.javaClass.simpleName)
             System.err.println("[LiveConversation.launchRoute] ${err::class.simpleName}: ${err.message}")
             ensureActive()
             notice(ConversationState.Notice.Routing)
@@ -502,10 +523,18 @@ internal class LiveConversation(
         raw: String, final: Boolean, id: String = "", clause: String = "",
         order: Long = 0L, revision: Int = 0, stable: String = raw,
         earlyActionableClause: String? = null, isLikelySensitive: Boolean = false,
+        timing: SpeechTiming = SpeechTiming.EMPTY, settling: Boolean = false,
     ) {
-        if (!state.value.connected || id in completed) return
+        if (!state.value.connected) return
+        if (id in completed) {
+            debugTrace?.span(order.takeIf { it > 0 })?.event("speech.duplicate", "itemId" to id)
+            return
+        }
         val text = raw.trim()
         if (text.isEmpty()) {
+            debugTrace?.span(unfinished[id]?.number ?: order.takeIf { it > 0 })?.event(
+                "speech.cleared", "itemId" to id, "final" to final,
+            )
             if (order == 0L || order >= sequence) mutable.update { it.copy(transcript = "") }
             if (id.isEmpty()) research?.discardPreview(null)
             else unfinished[id]?.let { research?.discardPreview(it.number) }
@@ -521,11 +550,49 @@ internal class LiveConversation(
             val number = if (order > 0) order else sequence + 1
             sequence = maxOf(sequence, number)
             trace("turn.$number.begin")
-            Utterance(number, approvals.pending.value, nowMs())
+            Utterance(number, approvals.pending.value, nowMs(), debugTrace?.span(number))
         }
-        if (revision > 0 && revision <= turn.revision) return
+        turn.span?.let { span ->
+            // A code can arrive in fragments. Keep the whole reply private even if
+            // the approval expires before its final transcript or a later revision.
+            if (approvals.pending.value?.sendMessage == false || codeResponsePrefix.containsMatchIn(text)) {
+                turn.omitSpeech = true
+            }
+            span.event(
+                if (final) "speech.final" else "speech.partial",
+                "itemId" to id, "revision" to if (final) turn.revision else revision,
+                "local" to state.value.localOnly, "settling" to settling,
+                "redacted" to turn.omitSpeech, "text" to raw.takeUnless { turn.omitSpeech },
+                "stable" to stable.takeUnless { final || turn.omitSpeech },
+                "clause" to clause.takeUnless { final || turn.omitSpeech },
+                "earlyClause" to earlyActionableClause.takeUnless { turn.omitSpeech },
+                "speechStartMs" to timing.speechStartMs, "speechEndMs" to timing.speechEndMs,
+                "committedMs" to timing.committedMs, "emittedMs" to timing.emittedMs,
+                "fromSpeechStartMs" to timing.fromSpeechStartMs, "fromSpeechEndMs" to timing.fromSpeechEndMs,
+                "endpointWaitMs" to timing.endpointWaitMs, "commitToEmitMs" to timing.commitToEmitMs,
+            )
+        }
+        if (revision > 0 && revision <= turn.revision) {
+            turn.span?.event("route.skipped", "reason" to "stale_revision")
+            return
+        }
         turn.revision = revision
         turn.latest = text
+        // Probes and browser previews can start synchronously. Capture the same
+        // immutable turn context when their jobs outlive this callback.
+        LiveTrace.withSpan(turn.span.takeUnless { turn.omitSpeech }) {
+            routeSpeech(turn, id, text, final, stable, clause, earlyActionableClause, isLikelySensitive)
+        }
+    }
+
+    private fun skipped(reason: String) {
+        LiveTrace.current()?.event("route.skipped", "reason" to reason)
+    }
+
+    private fun routeSpeech(
+        turn: Utterance, id: String, text: String, final: Boolean, stable: String, clause: String,
+        earlyActionableClause: String?, isLikelySensitive: Boolean,
+    ) {
         if (turn.number >= sequence) {
             val current = state.value
             if (current.transcript.isBlank() && current.reply.isBlank() && current.notice == null && turn.approval == null) {
@@ -543,7 +610,7 @@ internal class LiveConversation(
             if (final) onOverlaySync(state.value)
         }
         if (!final) {
-            if (turn.number < accepted) return
+            if (turn.number < accepted) return skipped("superseded")
             if (state.value.localOnly) {
                 if (earlyActionableClause != null && text.startsWith(earlyActionableClause, true)) {
                     val tail = afterPrefix(text.drop(earlyActionableClause.length))
@@ -570,12 +637,17 @@ internal class LiveConversation(
         trace("turn.${turn.number}.final")
         unfinished.remove(id)
         if (id.isNotBlank()) completed.add(id)
-        if (text.length > 2000) return notice(ConversationState.Notice.Routing)
-        if (turn.number < accepted) return
+        if (text.length > 2000) {
+            skipped("too_long")
+            return notice(ConversationState.Notice.Routing)
+        }
+        if (turn.number < accepted) return skipped("superseded")
 
         // Voice screen-sharing consent (with OR without 4-digit code) and stop-sharing.
         shareResponseWithCode.matchEntire(text)?.let {
-            if (state.value.shareCode == it.groupValues[1].filter(Char::isDigit).toInt()) share()
+            val matched = state.value.shareCode == it.groupValues[1].filter(Char::isDigit).toInt()
+            turn.span?.event("route.share_code", "matched" to matched)
+            if (matched) share()
             return
         }
         if (!state.value.sharing && shareResponseBare.matches(text)) {
@@ -589,16 +661,15 @@ internal class LiveConversation(
 
         spokenApprovalCode(text)?.let { code ->
             pendingClarkLead = null
-            val approval = turn.approval
-            if (approval != null && !approval.sendMessage && approvals.pending.value === approval &&
-                approval.code == code) {
-                approvals.respond(approval.id, true)
-            }
+            val matched = turn.approval?.takeIf { !it.sendMessage && approvals.pending.value === it && it.code == code }
+            turn.span?.event("route.approval", "matched" to (matched != null))
+            if (matched != null) approvals.respond(matched.id, true)
             return
         }
 
         val nowAtFinal = nowMs()
         if (isClarkLead(text)) {
+            LiveTrace.current()?.event("route.wait", "reason" to "clark_lead")
             pendingRuleLead = null
             pendingClarkLead = text to nowAtFinal
             return
@@ -619,6 +690,7 @@ internal class LiveConversation(
             pendingRuleLead == null && ruleEngine.allRules().isEmpty() && state.value.pendingQuestion.isBlank() &&
             research?.accept(effectiveFinalText, turn.number, allowNavigation = state.value.sharing) == true
         ) {
+            LiveTrace.current()?.event("route.research", "instruction" to effectiveFinalText)
             accepted = turn.number
             turn.focusing?.cancel()
             if (acting()) release()
@@ -642,14 +714,16 @@ internal class LiveConversation(
         if (state.value.localOnly && effectiveFinalText == text) localSwitch(turn, text, partial = false)
         launchRoute(thinking = true) {
             turn.focusing?.join()
-            if (turn.number < accepted || turn.focusUncertain) return@launchRoute
+            if (turn.number < accepted) return@launchRoute skipped("superseded")
+            if (turn.focusUncertain) return@launchRoute skipped("focus_uncertain")
             val remaining = stripExecutedPrefix(effectiveFinalText, turn)
-            if (remaining.isBlank()) return@launchRoute
+            if (remaining.isBlank()) return@launchRoute skipped("already_executed")
             if (remaining == effectiveFinalText) turn.waitingForWindow = false
             val focused = turn.localFocusHwnd?.takeIf { remaining != effectiveFinalText }?.let { expected ->
                 val window = helper.listWindows().singleOrNull { it.focused }
-                if (turn.number < accepted) return@launchRoute
+                if (turn.number < accepted) return@launchRoute skipped("superseded")
                 if (window?.hwnd != expected) {
+                    skipped("focus_changed")
                     reply(liveText("The active window changed.", "Het actieve venster is veranderd."))
                     return@launchRoute
                 }
@@ -682,6 +756,7 @@ internal class LiveConversation(
                     return@launchRoute
                 }
                 if (incompleteRuleOpenerPattern.matches(remaining)) {
+                    LiveTrace.current()?.event("route.wait", "reason" to "rule_lead")
                     pendingRuleLead = remaining to now
                     return@launchRoute
                 }
@@ -694,10 +769,12 @@ internal class LiveConversation(
             // Resolve an explicit self-repair only after the whole turn has arrived.
             // Neither quoted dictation nor a mention of another app is a first command.
             val revision = localRevision(remaining)
+            if (revision != null) LiveTrace.current()?.event("route.revision", "replacement" to revision)
             if ((revision != null || focused != null) &&
                 BilingualClauseAnalyzer.isHardStop(revision ?: remaining.replaceFirst(redirectPrefix, ""))
             ) {
                 trace("turn.withdrawn")
+                LiveTrace.current()?.event("route.withdrawn")
                 accepted = turn.number
                 reply(liveText("Cancelled. Still listening.", "Geannuleerd. Ik luister nog."))
                 return@launchRoute
@@ -709,16 +786,18 @@ internal class LiveConversation(
             val inExcel = state.value.sharing && !acting() && turn.approval == null &&
                 (focused != null && spokenExcelTable(contextual) != null || spokenExcelChart(contextual) != null) &&
                 (focused ?: helper.listWindows().singleOrNull { it.focused })?.process.equals("excel.exe", true)
-            if (turn.number < accepted) return@launchRoute
+            if (turn.number < accepted) return@launchRoute skipped("superseded")
             val direct = directLocalCommand(
                 if (inExcel) contextual else instruction,
                 afterEarlyStep = turn.executedPrefix != null || turn.focused != null,
             )
             if (direct != null) {
+                LiveTrace.current()?.event("route.local", "instruction" to direct)
                 desktop(turn, direct, localDecision(if (acting()) ConversationIntent.Replace else ConversationIntent.Start))
                 return@launchRoute
             }
             if (state.value.localOnly) {
+                skipped(if (state.value.sharing) "local_unavailable" else "not_sharing")
                 if (!state.value.sharing) notice(ConversationState.Notice.ShareFirst)
                 else reply(liveText(
                     "That needs OpenAI. Only local commands are available.",
@@ -731,7 +810,7 @@ internal class LiveConversation(
             }
             val decision = decide(remaining)
             ensureActive()
-            if (turn.number < accepted) return@launchRoute
+            if (turn.number < accepted) return@launchRoute skipped("superseded")
             apply(turn, remaining, decision)
         }
     }
@@ -745,6 +824,9 @@ internal class LiveConversation(
                 unfinished.values.none { it.focusing?.isActive == true })
         ) return false
         accepted = order
+        (LiveTrace.current() ?: debugTrace?.span(order))?.event(
+            "route.interrupt", "hardStop" to BilingualClauseAnalyzer.isHardStop(text),
+        )
         routing.cancelChildren()
         unfinished.values.forEach { it.focusing?.cancel() }
         approvals.invalidate()
@@ -870,6 +952,7 @@ internal class LiveConversation(
     }
 
     private fun onRuleRegistered(rule: LiveRule) {
+        LiveTrace.current()?.event("route.rule_registered", "kind" to rule.kind.name)
         mutable.update { it.copy(activeRules = ruleEngine.allRules()) }
         memory.add("rule", rule.rawUtterance)
         val label = when (rule.kind) {
@@ -887,6 +970,7 @@ internal class LiveConversation(
     }
 
     private suspend fun handleMatchedRule(turn: Utterance, spoken: String, match: RuleMatch) {
+        LiveTrace.current()?.event("route.rule", "instruction" to match.expandedInstruction)
         if (!state.value.sharing) {
             notice(ConversationState.Notice.ShareFirst)
             return
@@ -953,6 +1037,11 @@ internal class LiveConversation(
         )
         trace("decision.begin")
         val output = gate.evaluate(input, checkNotNull(prefs))
+        LiveTrace.current()?.event(
+            "route.decision", "intent" to output.intent?.name, "route" to output.route.name,
+            "risk" to output.risk.name, "provider" to output.provider, "latencyMs" to output.latencyMs,
+            "confidence" to output.confidence, "aside" to output.isAside, "acting" to input.acting,
+        )
         trace("decision." + (output.intent?.name ?: "unknown") + "." + output.latencyMs)
         if (output.provider == "openai-decisions") {
             val estTokens = ((text.length + ctx.memory.length + 220) / 4L).coerceAtLeast(64L)
@@ -1008,7 +1097,7 @@ internal class LiveConversation(
             return
         }
 
-        controls?.prepare(CoroutineScope(scope.coroutineContext + routing), text)
+        controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), text)
 
         // 2a. Explicit "Dudan, open <App> and ..." single-window early focus.
         val prefix = focusPrefix.find(text)
@@ -1030,6 +1119,7 @@ internal class LiveConversation(
                 ) return@launchRoute
                 accepted = turn.number
                 turn.focusUncertain = true
+                LiveTrace.current()?.event("route.early", "kind" to "focus", "query" to query)
                 focus(window, query)
                 ensureActive()
                 turn.focusUncertain = false
@@ -1057,7 +1147,9 @@ internal class LiveConversation(
                 if (acting() || turn.number < accepted || !state.value.sharing ||
                     !turn.latest.startsWith(earlyClause, ignoreCase = true)
                 ) return@launchRoute
-                if (returnToWindow(earlyClause)) {
+                val returned = returnToWindow(earlyClause)
+                LiveTrace.current()?.event("route.early", "kind" to "return", "clause" to earlyClause, "accepted" to returned)
+                if (returned) {
                     ensureActive()
                     accepted = maxOf(accepted, turn.number)
                     turn.executedPrefix = earlyClause
@@ -1102,7 +1194,10 @@ internal class LiveConversation(
                 // A timeout may happen after the helper acted. A later partial must not retry it.
                 turn.executedAction = safeEarlyAction
                 try {
-                    when (executeLocal(safeEarlyAction, earlyClause)) {
+                    LiveTrace.current()?.event("route.early", "kind" to "local", "clause" to earlyClause)
+                    val outcome = executeLocal(safeEarlyAction, earlyClause)
+                    LiveTrace.current()?.event("route.early_result", "outcome" to outcome.name)
+                    when (outcome) {
                         LocalActionOutcome.Failed -> return@launchRoute
                         LocalActionOutcome.WaitingForWindow -> turn.waitingForWindow = true
                         LocalActionOutcome.Ready -> Unit
@@ -1141,6 +1236,7 @@ internal class LiveConversation(
             ) return@launchRoute
             accepted = turn.number
             turn.focusUncertain = true
+            LiveTrace.current()?.event("route.early", "kind" to "focus", "query" to query, "alreadyFocused" to window.focused)
             if (!window.focused) focus(window, query)
             ensureActive()
             turn.focusUncertain = false
@@ -1171,6 +1267,7 @@ internal class LiveConversation(
     }
 
     private fun apply(turn: Utterance, text: String, decision: DecisionOutput) {
+        LiveTrace.current()?.event("route.apply", "intent" to decision.intent?.name, "provider" to decision.provider)
         when (val intent = decision.intent) {
             null -> notice(ConversationState.Notice.Routing)
             ConversationIntent.Clarify -> {
@@ -1311,8 +1408,10 @@ internal class LiveConversation(
             assignmentId = assignmentId,
             context = capturePermittedClarkContext(),
         )
+        val context = LiveTrace.context()
+        LiveTrace.current()?.event("route.clark", "brief" to brief, "context" to request.context, "followUp" to followUp)
         val initial = delivery.submit(request) { receipt ->
-            scope.launch {
+            scope.launch(context) {
                 if (session != epoch) return@launch
                 if (!followUp && receipt.status == LiveStatus.Unavailable && receipt.assignmentId != null) {
                     memory.removeActiveThread(receipt.assignmentId)
@@ -1325,6 +1424,7 @@ internal class LiveConversation(
     }
 
     private fun showClarkReceipt(receipt: LiveReceipt) {
+        LiveTrace.current()?.event("route.clark_receipt", "status" to receipt.status.name)
         val caption = receipt.caption()
         mutable.update { it.copy(receipt = caption) }
         // Accepted and uncertain runs already produce Clark notifications. A refused
@@ -1363,10 +1463,15 @@ internal class LiveConversation(
             else -> decision.risk
         }
         val pendingLaunch = turn.executedPrefix.takeIf { turn.waitingForWindow }
+        LiveTrace.current()?.event(
+            "route.desktop", "intent" to decision.intent?.name, "correction" to correction,
+            "instruction" to goal.instruction, "prefix" to turn.executedPrefix, "risk" to currentRisk.name,
+        )
         execute(goal.instruction, decision.copy(risk = currentRisk, pendingLaunch = pendingLaunch))
     }
 
     fun reply(text: String, kind: ConversationState.ReplyKind = ConversationState.ReplyKind.Message) {
+        LiveTrace.current()?.event("route.reply", "kind" to kind.name, "text" to text)
         mutable.update {
             val question = if (it.active && kind == ConversationState.ReplyKind.Question) text else it.pendingQuestion
             it.copy(reply = text, replyKind = kind, replyId = it.replyId + 1, pendingQuestion = question)
@@ -1386,6 +1491,7 @@ internal class LiveConversation(
     }
 
     fun notice(value: ConversationState.Notice) {
+        LiveTrace.current()?.event("route.notice", "notice" to value.name)
         mutable.update { it.copy(notice = value) }
         onOverlaySync(state.value)
     }
@@ -1396,6 +1502,7 @@ internal class LiveConversation(
 
     fun share() {
         if (!state.value.connected || state.value.sharing) return
+        debugTrace?.span()?.event("screen.sharing", "enabled" to true)
         invalidatePending()
         mutable.update { it.copy(sharing = true, preview = null, notice = null, shareCode = null) }
         onOverlaySync(state.value)
@@ -1416,6 +1523,7 @@ internal class LiveConversation(
 
     fun stopSharing() {
         if (!state.value.sharing) return
+        debugTrace?.span()?.event("screen.sharing", "enabled" to false)
         visuals.stopNow()
         recall.clear()
         scope.launch {
@@ -1452,7 +1560,9 @@ internal class LiveConversation(
 
     fun sendPreview(frame: RecalledFrame) {
         if (!state.value.sharing || state.value.preview !== frame || !recall.contains(frame)) return
-        explain(liveText("What was shown here?", "Wat was hier te zien?"), frame)
+        LiveTrace.withSpan(debugTrace?.span()) {
+            explain(liveText("What was shown here?", "Wat was hier te zien?"), frame)
+        }
         dismissPreview()
     }
 

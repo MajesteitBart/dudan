@@ -51,7 +51,7 @@ Click the Dudan avatar at the top of the chat list to start or stop Live. When t
 
 When **Allow screen control** is on, changed frames stay in local memory for up to five minutes so you can ask about earlier screens, while Dudan always checks a fresh view before sending input. Turning screen control off clears that history and keeps the microphone on.
 
-Try “Open Notepad and type hello world.” Live can switch windows while you finish speaking. If it has to launch Notepad first, it waits for the window before typing. “Actually, switch to Chrome” can interrupt the current task as soon as the complete command comes through. You can also say “Nee, het andere scherm” to continue on another display. For immediate takeover, move the mouse or press a key.
+Try “Open Notepad and type hello world.” Live can switch windows while you finish speaking. If it has to launch Notepad first, it waits for the window before typing. “Actually, switch to Chrome” can interrupt the current task as soon as the complete command comes through. You can also say “Nee, het andere scherm” to continue on another display. To interrupt with motion, shake the mouse back and forth. Live looks for three alternating strokes of at least 36 screen pixels each on the same axis within 650 ms. A nudge or a single sweep lets the task continue. Clicking, scrolling or pressing an ordinary key still interrupts immediately while Dudan controls input.
 
 For “Click Downloads,” Live can look up controls while you speak. It checks the target before clicking. If it can’t tell what opened, it inspects the result and reports what it sees. For “Draw a banana,” Live can use the pen tool to draw a series of strokes on a canvas. It can also open an installed copy of tldraw office.
 
@@ -79,9 +79,23 @@ Turn on **Demo mode for OBS** in Live settings and record the display to include
 
 The token count is cumulative across calls. If the planner runs out of context before issuing a command, Live tries once more with less history, keeping the goal and working notes. An empty plan or an immediate completion without any action gets a fresh look, then Live asks for direction.
 
-For other sensitive steps (such as deleting, paying, publishing, merging, or changing permissions), check the exact action and screen. Say **Approve** or **Bevestig** and the four digits in the bar, or tell Dudan to cancel. You can say each digit separately. Live checks the window, screen content and recipient again. A different target cancels the action. Silence cancels the request after a minute. Physical mouse or keyboard takeover cancels desktop work immediately. Press Esc twice to stop the current action. When idle, press Esc twice to end Live. You can also ask Dudan to end the session or use the tray menu.
+For other sensitive steps (such as deleting, paying, publishing, merging, or changing permissions), check the exact action and screen. Say **Approve** or **Bevestig** and the four digits in the bar, or tell Dudan to cancel. You can say each digit separately. Live checks the window, screen content and recipient again. A different target cancels the action. Silence cancels the request after a minute. Press Esc twice to stop the current action. When idle, press Esc twice to end Live. You can also ask Dudan to end the session or use the tray menu.
 
 A local voice app can send a one-shot question and image through the [Windows voice inbox](../desktop/src/main/kotlin/nl/bartvandermeeren/dudan/desktop/VoiceInbox.kt). The sender encrypts the packet for the current Windows user with DPAPI. The default protocol label is `dudan-voice/ask-dudan/v1`. To match an existing sender, put its label in a UTF-8 `protocol.txt` file in `%LOCALAPPDATA%\dudan-voice` or the test profile's `voice-inbox` directory. Only use senders you trust with your agent. Accepted questions start a separate chat.
+
+### Record a Live session for debugging
+
+In Windows Live settings, turn on **Debug logging** before starting Live. It is separate from Demo mode for OBS. Recording is off by default and switches off when the app exits. Turn it off at any time to end recording without stopping Live. If you start recording partway through a conversation, subsequent prompts may include earlier context.
+
+Use **Open log folder** to find `live-traces` in the current profile. Each session has a folder named with its local start time. A shortcut command outside a conversation starts a separate recording that stays open until you disable logging, stop the service or start Live. With OBS running, click **Mark moment** during a session to put a numbered marker in the timeline and on the settings screen.
+
+- `timeline.txt` lists key events, milliseconds from the start and the utterance number. A dash means a session event. A helper acknowledgement means Windows accepted the command. It does not establish that the task succeeded.
+- `events.jsonl` contains one event per line. Match `turn` across speech revisions, decisions and actions. Match `callId` for model requests and streamed replies, and `requestId` for native commands. `at` is UTC and `offsetMs` uses a monotonic clock. The final row reports dropped events. An interrupted recording can lack that row. Token counts and costs may be estimates.
+- `input.activity` summarizes external input during unpaused screen sharing. The helper groups mouse moves into 40 ms intervals and counts ordinary key presses without recording key codes. Batches include native timestamps in Unix milliseconds, screen coordinates, net movement, buttons, wheel deltas, gesture progress and thresholds. `unmarked` means Windows did not flag the event as injected. `other_injected` means another source generated it. Dudan's own movement does not count towards a shake. A pause, interruption in polling or session end may discard the last batch.
+- `input.takeover` records the event that actually interrupted control, even between batches. `input.control` covers Live shortcuts and stop controls. The model context and screenshots may still contain text you typed.
+- `images/` holds the exact images from model requests, once per distinct image. To reconstruct an image input, concatenate its `prefix` with the base64 encoding of its referenced `file`.
+
+Treat the folder as private. It contains plaintext transcripts, prompts, model output, UI Automation labels, window titles, typed text and screenshots. Request headers, microphone audio and configured API keys are excluded from text logs. Anything visible on screen can still appear in an image. Dudan keeps these files locally until you delete them. Resetting context clears working memory, not these recordings.
 
 ## Build
 

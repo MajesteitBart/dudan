@@ -10,6 +10,9 @@ import javax.sound.sampled.TargetDataLine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -527,26 +530,37 @@ class SpeechTranscriber(http: OkHttpClient) {
             .post(builder.build())
             .build()
 
-        client.newCall(req).execute().use { resp ->
-            if (resp.code == 422 && provider == SttProvider.Mistral && includeBias) {
-                return executeRequest(
-                    url = url,
-                    key = key,
-                    provider = provider,
-                    model = model,
-                    wavBytes = wavBytes,
-                    forcedLanguage = forcedLanguage,
-                    includeBias = false,
-                    assistantName = assistantName,
-                )
+        val call = LiveTrace.current()?.request("speech.clip", buildJsonObject {
+            put("model", model)
+            put("temperature", "0")
+            if (!forcedLanguage.isNullOrBlank()) put("language", forcedLanguage)
+            when {
+                provider == SttProvider.Mistral -> if (includeBias) put("context_bias", Json.encodeToJsonElement(mistralBias(assistantName)))
+                model == "whisper-1" -> put("prompt", whisperVocab(assistantName))
+                else -> put("prompt", bilingualPrompt(assistantName))
             }
-            if (!resp.isSuccessful) error("STT HTTP ${resp.code}: ${resp.body?.string().orEmpty().take(200)}")
-            val raw = resp.body?.string().orEmpty()
-            val obj = json.parseToJsonElement(raw).jsonObject
-            val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
-            val lang = obj["language"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            return RawTranscript(text, lang)
+        })
+        val result = try {
+            client.newCall(req).execute().use { resp ->
+                call?.event("http.response", "status" to resp.code)
+                if (resp.code == 422 && provider == SttProvider.Mistral && includeBias) {
+                    call?.response(resp.peekBody(256L * 1024).string())
+                    return@use null
+                }
+                val raw = resp.body?.string().orEmpty()
+                call?.response(raw)
+                if (!resp.isSuccessful) error("STT HTTP ${resp.code}: ${raw.take(200)}")
+                val obj = json.parseToJsonElement(raw).jsonObject
+                val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                val lang = obj["language"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                RawTranscript(text, lang)
+            }
+        } catch (e: Exception) {
+            call?.finish("error." + e.javaClass.simpleName)
+            throw e
         }
+        call?.finish(if (result == null) "retry_without_bias" else "ok")
+        return result ?: executeRequest(url, key, provider, model, wavBytes, forcedLanguage, false, assistantName)
     }
 
     companion object {

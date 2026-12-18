@@ -93,7 +93,16 @@ internal class LiveControlsLookup(
     }
 
     /** A slow app must not hold screenshot planning behind the helper's transport timeout. */
-    suspend fun query(hwnd: Long): UiElementListResult? = try {
+    suspend fun query(hwnd: Long): UiElementListResult? {
+        val trace = LiveTrace.current() ?: return readControls(hwnd)
+        val start = System.nanoTime()
+        val result = readControls(hwnd)
+        trace.event("uia.lookup", "elapsedMs" to (System.nanoTime() - start) / 1_000_000,
+            "timeout" to result?.timedOut, "count" to result?.elements?.size)
+        return result
+    }
+
+    private suspend fun readControls(hwnd: Long): UiElementListResult? = try {
         withTimeoutOrNull(95L) {
             helper.listUiElements(hwnd.takeIf { it != 0L }, maxElements = 60, timeoutMs = 65L)
         } ?: UiElementListResult(hwnd = hwnd, timedOut = true)

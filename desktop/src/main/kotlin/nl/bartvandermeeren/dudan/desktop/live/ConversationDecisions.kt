@@ -335,9 +335,8 @@ internal class ConversationDecisions(http: OkHttpClient) {
             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
         try {
             ensureActive()
-            client.newCall(req).execute().use { response ->
-                check(response.isSuccessful)
-                val root = Json.parseToJsonElement(response.body!!.string()).jsonObject
+            client.decisionResponse("decision.conversation", req, payload) { raw ->
+                val root = Json.parseToJsonElement(raw).jsonObject
                 val answer = root.getValue("answers").jsonArray.single().jsonObject
                 require(answer.requiredText("name") == "route" && answer.requiredText("type") == "choice")
                 val value = answer.requiredText("choice")

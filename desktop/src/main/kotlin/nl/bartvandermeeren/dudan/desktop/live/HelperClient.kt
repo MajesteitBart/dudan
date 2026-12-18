@@ -300,7 +300,7 @@ sealed interface HelperEvent {
     data class HotkeyCancel(val reason: String, val tsMs: Long) : HelperEvent
     data class SendNow(val request: Long) : HelperEvent
     data class KillEscTwice(val tsMs: Long) : HelperEvent
-    data class UserTakeover(val reason: String, val tsMs: Long) : HelperEvent
+    data class UserTakeover(val reason: String, val tsMs: Long, val detail: JsonObject? = null) : HelperEvent
     data class OverlayStopClick(val tsMs: Long) : HelperEvent
     data class FrameChanged(val frame: HelperFrame) : HelperEvent
     data class Disconnected(val exitCode: Int?) : HelperEvent
@@ -334,6 +334,7 @@ interface LiveHelper {
         includeWindows: Boolean = false,
         monitor: Int? = null,
     ): HelperFrame = snapshot(maxWidth, quality, includeWindows, monitor)
+    suspend fun inputActivity(session: Long): JsonObject? = null
     suspend fun isDesktopUnlocked(): Boolean? = true
 
     /** Fast lightweight turn lease (~1 ms) authorizing a bounded multi-step batch on `(gen, foreground_hwnd)`. */
@@ -710,7 +711,7 @@ class NativeHelperClient(
             "kill_esc_twice" -> _events.tryEmit(HelperEvent.KillEscTwice(ts))
             "user_takeover" -> {
                 val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "input"
-                _events.tryEmit(HelperEvent.UserTakeover(reason, ts))
+                _events.tryEmit(HelperEvent.UserTakeover(reason, ts, obj["detail"] as? JsonObject))
             }
             "overlay_stop_click" -> _events.tryEmit(HelperEvent.OverlayStopClick(ts))
             "frame_changed" -> {
@@ -755,6 +756,8 @@ class NativeHelperClient(
             payload.forEach { (k, v) -> put(k, v) }
         }
 
+        val trace = if (isGuardedInput || cmdName in TRACE_OBSERVATIONS) LiveTrace.current() else null
+        trace?.event("helper.request", "requestId" to id, "payload" to full)
         val resp = try {
             withContext(Dispatchers.IO) {
                 synchronized(writeLock) {
@@ -770,10 +773,14 @@ class NativeHelperClient(
                 withTimeoutOrNull(timeoutMs) { deferred.await() }
                     ?: throw java.io.IOException("Typing timed out")
             } else withTimeout(timeoutMs) { deferred.await() }
+        } catch (e: Exception) {
+            trace?.event("helper.interrupted", "requestId" to id, "cause" to e.javaClass.simpleName)
+            throw e
         } finally {
             pending.remove(id)
         }
         val ok = resp["ok"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
+        trace?.event("helper.response", "requestId" to id, "ok" to ok, "data" to resp["data"], "error" to resp["error"])
         if (!ok) {
             if (isGuardedInput) releaseTokenThrough(payload["gen"]?.jsonPrimitive?.longOrNull, owner)
             val err = resp["error"]?.jsonPrimitive?.contentOrNull ?: "Unknown helper error"
@@ -833,6 +840,11 @@ class NativeHelperClient(
         if (!isRunning) return
         runCatching { call(buildJsonObject { put("cmd", "stop_stream") }, timeoutMs = 2_000L) }
     }
+
+    override suspend fun inputActivity(session: Long): JsonObject? = call(buildJsonObject {
+        put("cmd", "input_activity")
+        put("session", session)
+    }, timeoutMs = 500L) as? JsonObject
 
     override suspend fun isDesktopUnlocked(): Boolean? = runCatching {
         call(buildJsonObject { put("cmd", "desktop_unlocked") }, timeoutMs = 1_000L)
@@ -1459,6 +1471,7 @@ class NativeHelperClient(
 
     companion object {
         private const val EXE_NAME = "dudan-live-helper.exe"
+        private val TRACE_OBSERVATIONS = setOf("list_ui_elements", "find_ui_element", "validate_ui_element", "list_windows")
         private val GUARDED_INPUT_COMMANDS = setOf(
             "click", "move", "drag", "stroke", "scroll", "type_text", "excel_table", "excel_bar_chart", "press",
             "focus_window", "arrange_window", "launch_app",

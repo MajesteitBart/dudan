@@ -158,6 +158,9 @@ data class RealtimeSpeechConfig(
     val onStage: ((SpeechStage) -> Unit)? = null,
     /** Borrowed 20 ms frames, 24 kHz mono PCM16 LE. Copy before returning if queuing locally. */
     val onPcmFrame: ((ByteArray) -> Unit)? = null,
+    /** Session configuration only. Audio buffer messages never enter this callback. */
+    val onSessionUpdate: ((String) -> Unit)? = null,
+    val onServerStatus: ((type: String, item: String?, code: String?) -> Unit)? = null,
 ) {
     init {
         require(languages.isNotEmpty() && languages.all { it.isNotBlank() })

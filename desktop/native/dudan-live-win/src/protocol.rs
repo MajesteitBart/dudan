@@ -63,6 +63,7 @@ pub struct UiElementDto {
 pub enum Command {
     Ping,
     DesktopUnlocked,
+    InputActivity { session: u64 },
     Configure {
         #[serde(default)]
         hotkey: Option<String>,

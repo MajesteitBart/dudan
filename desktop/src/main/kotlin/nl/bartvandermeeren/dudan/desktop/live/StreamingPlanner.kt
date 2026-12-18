@@ -170,6 +170,7 @@ class StreamingPlanner(
             }
         } catch (full: PlannerContextFull) {
             if (emitted) throw full
+            LiveTrace.current()?.event("planner.retry", "reason" to "context_length_exceeded", "iteration" to request.iteration)
             // Keep the task, rules, working notes and current view. Never replay streamed input.
             val compact = request.copy(
                 history = request.history.takeLast(2), windows = emptyList(), sessionSummary = "",
@@ -208,6 +209,7 @@ class StreamingPlanner(
             // so replaying the original screenshot over SSE would duplicate actions.
             val err = wsResult.exceptionOrNull()
             if (err !is WebSocketFallbackException || emittedCommand) throw err!!
+            LiveTrace.current()?.event("planner.fallback", "reason" to err.reason, "afterMs" to elapsedMs(started))
         }
 
         streamViaSse(base, bearer, useChatCompletions, request, prefs, started) { emit(it) }
@@ -248,12 +250,14 @@ class StreamingPlanner(
         val turnChannel = sock.beginTurn()
         var currentResponseId: String? = null
         var turnCompleted = false
+        val trace = LiveTrace.current()?.request("planner.ws", payload)
+        var outcome = "cancelled"
         try {
             if (!sock.send(payload.toString())) {
                 sock.close()
                 activeSocket = null
                 activeWsKey = null
-                throw WebSocketFallbackException("WebSocket send failed")
+                throw WebSocketFallbackException("send", "WebSocket send failed")
             }
 
             var sawFirstToken = false
@@ -264,11 +268,12 @@ class StreamingPlanner(
             while (currentCoroutineContext().isActive) {
                 val frameResult = withTimeoutOrNull(15_000L) { turnChannel.receiveCatching() }
                 if (frameResult == null) {
+                    trace?.event("planner.timeout", "commands" to commandCount)
                     sock.close()
                     activeSocket = null
                     activeWsKey = null
                     if (commandCount == 0) {
-                        throw WebSocketFallbackException("WebSocket response timed out before emitting any commands")
+                        throw WebSocketFallbackException("timeout", "WebSocket response timed out before emitting any commands")
                     }
                     throw java.io.IOException("WebSocket response timed out after emitting $commandCount command(s)")
                 }
@@ -277,16 +282,23 @@ class StreamingPlanner(
                         sock.close()
                         activeSocket = null
                         activeWsKey = null
-                        throw WebSocketFallbackException("WebSocket closed before emitting any commands")
+                        throw WebSocketFallbackException("closed", "WebSocket closed before emitting any commands")
                     } else {
                         throw java.io.IOException("WebSocket closed after emitting $commandCount command(s)")
                     }
-                val obj = runCatching { json.parseToJsonElement(frame).jsonObject }.getOrNull() ?: continue
+                val obj = runCatching { json.parseToJsonElement(frame).jsonObject }.getOrNull()
+                if (obj == null) {
+                    trace?.response(frame)
+                    trace?.event("planner.invalid_frame")
+                    continue
+                }
                 val type = obj["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val frameResponseId = extractResponseId(obj)
                 if (frameResponseId != null && sock.isCancelledResponseId(frameResponseId)) {
+                    trace?.event("planner.stale_frame")
                     continue
                 }
+                trace?.response(frame)
                 if (currentResponseId == null && frameResponseId != null) {
                     currentResponseId = frameResponseId
                 }
@@ -302,7 +314,7 @@ class StreamingPlanner(
                                 sawFirstToken = true
                                 emitEvent(PlannerEvent.FirstToken(elapsedMs(started)))
                             }
-                            commandCount += drainLines(delta, lineBuf, started, emitEvent)
+                            commandCount += drainLines(delta, lineBuf, started, trace, emitEvent)
                         }
                     }
                     "response.completed" -> {
@@ -317,7 +329,7 @@ class StreamingPlanner(
                         val inTok = usage?.get("input_tokens")?.jsonPrimitive?.longOrNull
                         val outTok = usage?.get("output_tokens")?.jsonPrimitive?.longOrNull
                         val cachedTok = extractCachedInputTokens(usage)
-                        commandCount += flushTail(lineBuf, started, emitEvent)
+                        commandCount += flushTail(lineBuf, started, trace, emitEvent)
                         emitEvent(
                             PlannerEvent.Complete(
                                 totalMs = elapsedMs(started),
@@ -329,6 +341,7 @@ class StreamingPlanner(
                                 cachedInputTokens = cachedTok,
                             ),
                         )
+                        outcome = "ok"
                         return
                     }
                     "response.cancelled" -> {
@@ -342,7 +355,7 @@ class StreamingPlanner(
                             sock.close()
                             activeSocket = null
                             activeWsKey = null
-                            throw WebSocketFallbackException("WebSocket planner error ($msg)")
+                            throw WebSocketFallbackException("provider", "WebSocket planner error ($msg)")
                         }
                         error("Planner error ($type): $msg")
                     }
@@ -359,6 +372,7 @@ class StreamingPlanner(
             }
             throw cancel
         } catch (t: Throwable) {
+            outcome = "error." + t.javaClass.simpleName
             if (t !is WebSocketFallbackException) {
                 sock.close()
                 activeSocket = null
@@ -367,6 +381,7 @@ class StreamingPlanner(
             throw t
         } finally {
             sock.endTurn(turnChannel)
+            trace?.finish(outcome)
         }
     }
 
@@ -400,7 +415,7 @@ class StreamingPlanner(
                 holder.markClosed()
                 if (!opened.isCompleted) {
                     opened.completeExceptionally(
-                        WebSocketFallbackException("WebSocket connect failed (${response?.code ?: t.message})"),
+                        WebSocketFallbackException("connect", "WebSocket connect failed (${response?.code ?: t.message})"),
                     )
                 }
             }
@@ -408,7 +423,7 @@ class StreamingPlanner(
         holder.setPendingSocket(ws)
         try {
             return withTimeoutOrNull(2_000L) { opened.await() }
-                ?: throw WebSocketFallbackException("WebSocket connection timed out")
+                ?: throw WebSocketFallbackException("connect_timeout", "WebSocket connection timed out")
         } catch (failure: Throwable) {
             ws.cancel()
             throw failure
@@ -457,10 +472,14 @@ class StreamingPlanner(
         // cancelled immediately on a redirect and closes the socket from the caller.
         val readerJob = Job(currentCoroutineContext()[Job])
         readerJob.invokeOnCompletion { call.cancel() }
+        val trace = LiveTrace.current()?.request("planner.sse", payload)
+        var outcome = "ok"
         try {
             call.execute().use { resp ->
+                trace?.event("http.response", "status" to resp.code)
                 if (!resp.isSuccessful) {
                     val bodyText = resp.body?.string().orEmpty()
+                    trace?.response(bodyText)
                     (runCatching { json.parseToJsonElement(bodyText) }.getOrNull() as? JsonObject)?.let { checkContext(it) }
                     val errText = bodyText.take(300)
                     error("Planner HTTP ${resp.code}: $errText")
@@ -491,7 +510,12 @@ class StreamingPlanner(
                         break
                     }
 
-                    val root = runCatching { json.parseToJsonElement(data) }.getOrNull() as? JsonObject ?: continue
+                    trace?.response(data)
+                    val root = runCatching { json.parseToJsonElement(data) }.getOrNull() as? JsonObject
+                    if (root == null) {
+                        trace?.event("planner.invalid_frame")
+                        continue
+                    }
                     val type = root["type"]?.jsonPrimitive?.contentOrNull ?: currentEventType
                     when (type) {
                         "response.completed" -> {
@@ -534,18 +558,24 @@ class StreamingPlanner(
                         sawFirstToken = true
                         emitEvent(PlannerEvent.FirstToken(elapsedMs(started)))
                     }
-                    commandCount += drainLines(delta, lineBuf, started, emitEvent)
+                    commandCount += drainLines(delta, lineBuf, started, trace, emitEvent)
                 }
                 if (!completedSuccessfully) {
                     throw java.io.IOException("Planner SSE stream ended before completion")
                 }
-                commandCount += flushTail(lineBuf, started, emitEvent)
+                commandCount += flushTail(lineBuf, started, trace, emitEvent)
             }
-        } catch (failure: java.io.IOException) {
-            currentCoroutineContext().ensureActive()
+        } catch (failure: Throwable) {
+            outcome = if (failure is CancellationException || !currentCoroutineContext().isActive) {
+                "cancelled"
+            } else {
+                "error." + failure.javaClass.simpleName
+            }
+            if (failure is java.io.IOException) currentCoroutineContext().ensureActive()
             throw failure
         } finally {
             readerJob.complete()
+            trace?.finish(outcome)
         }
 
         emitEvent(
@@ -565,6 +595,7 @@ class StreamingPlanner(
         delta: String,
         lineBuf: StringBuilder,
         started: Long,
+        trace: TraceCall?,
         emitEvent: suspend (PlannerEvent) -> Unit,
     ): Int {
         var count = 0
@@ -581,6 +612,8 @@ class StreamingPlanner(
                     if (cmd != null) {
                         count++
                         emitEvent(PlannerEvent.Command(cmd, finishedLine, elapsedMs(started)))
+                    } else {
+                        trace?.event("planner.unparsed", "line" to finishedLine)
                     }
                 }
             } else if (ch != '\r') {
@@ -593,13 +626,17 @@ class StreamingPlanner(
     private suspend fun flushTail(
         lineBuf: StringBuilder,
         started: Long,
+        trace: TraceCall?,
         emitEvent: suspend (PlannerEvent) -> Unit,
     ): Int {
         val tail = lineBuf.toString().trim()
         lineBuf.setLength(0)
         if (tail.isEmpty()) return 0
         check(!CommandDslParser.awaitingClosingQuote(tail)) { "Unfinished quoted text" }
-        val cmd = CommandDslParser.parseLine(tail) ?: return 0
+        val cmd = CommandDslParser.parseLine(tail) ?: run {
+            trace?.event("planner.unparsed", "line" to tail)
+            return 0
+        }
         emitEvent(PlannerEvent.Command(cmd, tail, elapsedMs(started)))
         return 1
     }
@@ -841,7 +878,7 @@ class StreamingPlanner(
 
     private fun elapsedMs(startNanos: Long): Long = (System.nanoTime() - startNanos) / 1_000_000L
 
-    private class WebSocketFallbackException(message: String) : Exception(message)
+    private class WebSocketFallbackException(val reason: String, message: String) : Exception(message)
 
     private class TcpNoDelaySocketFactory(
         private val delegate: SocketFactory = getDefault(),

@@ -53,7 +53,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.desktop.live.BudgetAlertLevel
 import nl.bartvandermeeren.dudan.desktop.live.CursorSpeed
 import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
@@ -149,6 +151,47 @@ fun LiveSettingsSection(vm: MainViewModel) {
             ),
             demoMode,
         ) { vm.live.setDemoMode(it) }
+
+        vm.live.debugTrace?.let { trace ->
+            val recording by vm.live.debugEnabled.collectAsState()
+            val failed by trace.failed.collectAsState()
+            val latest by trace.latest.collectAsState()
+            var openFailed by remember { mutableStateOf(false) }
+            Toggle(
+                liveText("Debug logging", "Debuglogboek"),
+                liveText(
+                    "Save speech transcripts, prompts, replies, screenshots and actions locally. While sharing, also log mouse input and key counts. Logs stay after you quit.",
+                    "Bewaar transcripties, prompts, antwoorden, screenshots en acties lokaal. Bij schermdelen ook muisinvoer en het aantal toetsaanslagen. De logs blijven na afsluiten staan.",
+                ),
+                recording,
+            ) { vm.live.setDebugEnabled(it) }
+            if (failed || openFailed) {
+                Text(
+                    if (openFailed) liveText("Could not open the log folder.", "Kon de logmap niet openen.")
+                    else liveText("The log is incomplete. Check free disk space.", "Het logboek is onvolledig. Controleer de vrije schijfruimte."),
+                    color = Palette.SparkAmber, style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = {
+                    scope.launch {
+                        openFailed = withContext(Dispatchers.IO) {
+                            runCatching {
+                                trace.directory.mkdirs()
+                                java.awt.Desktop.getDesktop().open(trace.directory)
+                            }.isFailure
+                        }
+                    }
+                }) { Text(liveText("Open log folder", "Logmap openen"), color = LocalAccent.current.soft) }
+                if (recording && latest != null && session.active) {
+                    val markers by trace.markers.collectAsState()
+                    TextButton(onClick = trace::mark) {
+                        Text(liveText("Mark moment", "Markeer moment") + if (markers == 0) "" else " ($markers)",
+                            color = LocalAccent.current.soft)
+                    }
+                }
+            }
+        }
 
         LiveSessionControls(
             session = session,

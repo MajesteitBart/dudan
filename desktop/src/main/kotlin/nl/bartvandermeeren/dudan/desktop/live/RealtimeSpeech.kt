@@ -260,7 +260,7 @@ class OpenAiRealtimeSpeech internal constructor(
         currentKeywords = cleanKeywords
         pendingKeywords = null
         if (!isBusyTranscribing()) {
-            send(buildSessionUpdate())
+            sendSessionUpdate()
         } else {
             pendingKeywords = cleanKeywords
         }
@@ -288,7 +288,7 @@ class OpenAiRealtimeSpeech internal constructor(
         lastKeywordUpdateMs = currentTime
         currentKeywords = merged
         pendingKeywords = null
-        send(buildSessionUpdate())
+        sendSessionUpdate()
     }
 
     private fun isBusyTranscribing(): Boolean =
@@ -347,6 +347,12 @@ class OpenAiRealtimeSpeech internal constructor(
             if (event is SpeechEvent.Partial) stage(SpeechStage.TranscriptExpired)
             onEvent(event)
         }
+    }
+
+    private fun sendSessionUpdate() {
+        val update = buildSessionUpdate()
+        send(update)
+        config.onSessionUpdate?.invoke(update)
     }
 
     private fun send(payload: String) {
@@ -501,7 +507,7 @@ class OpenAiRealtimeSpeech internal constructor(
     private inner class Listener : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) = guarded {
             stage(SpeechStage.Configuring)
-            send(buildSessionUpdate())
+            sendSessionUpdate()
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -511,6 +517,10 @@ class OpenAiRealtimeSpeech internal constructor(
                 require(text.length <= 128 * 1024)
                 val message = Json.parseToJsonElement(text).jsonObject
                 val type = message.requiredText("type")
+                if (type == "error" || type == "input_audio_buffer.committed" || type.endsWith(".completed") || type.endsWith(".failed")) {
+                    config.onServerStatus?.invoke(type, (message["item_id"] as? JsonPrimitive)?.contentOrNull,
+                        ((message["error"] as? JsonObject)?.get("code") as? JsonPrimitive)?.contentOrNull)
+                }
                 if (type == "error") {
                     val error = message["error"] as? JsonObject
                     // A spent budget is distinct from a bad key or transient connection failure.
@@ -523,13 +533,13 @@ class OpenAiRealtimeSpeech internal constructor(
                         if (specific.isNotEmpty()) {
                             enabledOptionalParams.removeAll(specific.toSet())
                             setupRetries++
-                            send(buildSessionUpdate())
+                            sendSessionUpdate()
                             return@guarded
                         }
                         if (isGenericSetupParameterError(message)) {
                             enabledOptionalParams.clear()
                             setupRetries++
-                            send(buildSessionUpdate())
+                            sendSessionUpdate()
                             return@guarded
                         }
                     }

@@ -292,7 +292,12 @@ impl SendKey {
     }
 }
 
+thread_local! {
+    static MOTION: std::cell::RefCell<crate::motion::Motion> = Default::default();
+}
+
 struct HookContext {
+    activity: crate::motion::Activity,
     send_key: SendKey,
     guard: Arc<InputGuard>,
     emit: EventEmitter,
@@ -319,6 +324,7 @@ impl HookHandle {
         let ctx = CTX
             .get_or_init(|| {
                 Arc::new(HookContext {
+                    activity: Default::default(),
                     guard,
                     emit,
                     hotkey: HotkeyState::new(default_spec),
@@ -366,6 +372,10 @@ impl HookHandle {
             join: Some(join),
             ctx,
         }
+    }
+
+    pub fn activity(&self, session: u64) -> serde_json::Value {
+        self.ctx.activity.take(session, now_ms())
     }
 
     pub fn send_key(&self, request: u64, enabled: bool) -> bool {
@@ -475,13 +485,16 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 }
                 let matched_hotkey = outcome.matched_hotkey;
 
+                if is_key_down && !matched_hotkey {
+                    ctx.activity.key_down(ts);
+                }
                 // 3. Any other physical key while Dudan is actively operating yields control immediately.
                 if is_key_down && !matched_hotkey && ctx.guard.acting.load(Ordering::Acquire) {
                     ctx.guard.abort();
                     (ctx.emit)(json!({
                         "event": "user_takeover",
                         "reason": "keyboard",
-                        "vk": vk,
+                        "detail": {"kind":"key_down", "source": if (kb.flags & LLKHF_INJECTED).0 != 0 { "other_injected" } else { "unmarked" }},
                         "ts_ms": ts
                     }));
                 }
@@ -506,19 +519,26 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 ctx.guard.abort();
                 return LRESULT(1);
             }
-            if !injected {
-                if ctx.guard.acting.load(Ordering::Acquire) {
-                    // Even a small physical movement or a wheel event invalidates ownership.
+            let generation = ctx.guard.acting.load(Ordering::Acquire).then(|| ctx.guard.current_gen());
+            let ts = now_ms();
+            MOTION.with(|state| {
+                let mut motion = state.borrow_mut();
+                if generation.is_none() && !ctx.activity.enabled(ts) {
+                    *motion = Default::default();
+                    return;
+                }
+                motion.seed();
+                let Some(sample) = motion.observe(generation, injected, wparam.0 as u32, ms, ts) else {
+                    return;
+                };
+                if sample.interrupts() {
                     ctx.guard.abort();
                     (ctx.emit)(json!({
-                        "event": "user_takeover",
-                        "reason": "mouse",
-                        "x": ms.pt.x,
-                        "y": ms.pt.y,
-                        "ts_ms": now_ms()
+                        "event":"user_takeover", "reason":"mouse", "ts_ms":ts, "detail":sample
                     }));
                 }
-            }
+                ctx.activity.record(sample);
+            });
         }
     }
     CallNextHookEx(None, code, wparam, lparam)

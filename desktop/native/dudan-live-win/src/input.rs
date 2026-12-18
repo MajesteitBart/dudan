@@ -491,7 +491,9 @@ fn click_batch(ax: i32, ay: i32, button: Option<&str>, count: u32) -> Vec<INPUT>
     let (down, up) = button_flags(button);
     let flags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     [
-        mouse_input(ax, ay, 0, down | flags),
+        // An incidental nudge no longer cancels the gesture. Reassert the target
+        // in the same input as button-down, including on repeated clicks.
+        mouse_input(ax, ay, 0, down | flags | MOUSEEVENTF_MOVE),
         mouse_input(ax, ay, 0, up | flags),
     ]
     .repeat(count as usize)
@@ -515,7 +517,7 @@ fn mouse_down(
             ax,
             ay,
             0,
-            down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            down | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         )],
         Some((x, y)),
         true,
@@ -663,6 +665,10 @@ pub fn scroll(
         _ => return Err("incomplete scroll target".into()),
     };
     let mut events = Vec::new();
+    if let (Some(tx), Some(ty)) = (x, y) {
+        let (ax, ay) = to_abs_virtual(tx, ty);
+        events.push(mouse_input(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK));
+    }
     if dy != 0 {
         let delta = dy.checked_mul(120).ok_or("invalid scroll")? as u32;
         events.push(mouse_input(0, 0, delta, MOUSEEVENTF_WHEEL));
@@ -1895,6 +1901,11 @@ mod tests {
     fn approved_multi_click_is_one_batch_and_partial_delivery_only_releases() {
         for count in 1..=3 {
             let inputs = click_batch(12, 14, None, count);
+            for click in inputs.chunks_exact(2) {
+                let down = unsafe { click[0].Anonymous.mi };
+                assert!(down.dwFlags.contains(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE));
+                assert_eq!((down.dx, down.dy), (12, 14));
+            }
             let mut batches = vec![];
             deliver(&inputs, |events| {
                 batches.push(events.len());

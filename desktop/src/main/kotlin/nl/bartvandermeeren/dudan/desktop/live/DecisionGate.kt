@@ -23,6 +23,57 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+
+// Trace only the JSON exchanged with a model. Never serialize a Request, URL or headers.
+internal inline fun <T> tracedModelRequest(kind: String, payload: JsonObject, block: (TraceCall?) -> T): T {
+    val trace = LiveTrace.current()?.request(kind, payload) ?: return block(null)
+    return try {
+        block(trace).also { trace.finish("ok") }
+    } catch (cancel: CancellationException) {
+        trace.finish("cancelled")
+        throw cancel
+    } catch (e: Exception) {
+        trace.finish("error." + e.javaClass.simpleName)
+        throw e
+    }
+}
+
+internal fun Response.checkModelStatus(trace: TraceCall?) {
+    trace?.event("http.response", "status" to code)
+    if (!isSuccessful && trace != null) {
+        // Error bodies would otherwise be discarded. Bound even non-JSON failures from custom endpoints.
+        val preview = peekBody(256L * 1024 + 1)
+        if (preview.contentLength() <= 256L * 1024) trace.response(preview.string())
+        else trace.event("http.errorBodyTooLarge")
+    }
+    check(isSuccessful) { "HTTP $code" }
+}
+
+internal inline fun <T> OkHttpClient.decisionResponse(
+    kind: String,
+    request: Request,
+    payload: JsonObject,
+    parse: (String) -> T,
+): T = tracedModelRequest(kind, payload) { trace ->
+    newCall(request).execute().use { response ->
+        response.checkModelStatus(trace)
+        val raw = response.body?.string().orEmpty()
+        trace?.response(raw)
+        parse(raw).also { result ->
+            when (result) {
+                is DecisionOutput -> trace?.event(
+                    "decision.result", "route" to result.route.name, "intent" to result.intent?.name,
+                    "confidence" to result.confidence, "risk" to result.risk.name,
+                )
+                is TargetSelectionResult -> trace?.event(
+                    "target.result", "outcome" to result.outcome.name, "controlId" to result.controlId,
+                    "confidence" to result.confidence,
+                )
+            }
+        }
+    }
+}
 
 enum class LiveRoute {
     ScreenAction,
@@ -325,9 +376,7 @@ class OpenAiDecisionsBackend(
 
         try {
             ensureActive()
-            shortClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val raw = resp.body?.string().orEmpty()
+            shortClient.decisionResponse("decision.hotkey", req, bodyJson) { raw ->
                 parseDecisionResponse(json.parseToJsonElement(raw), elapsedMs(started), "openai-decisions")
             }
         } catch (cancel: CancellationException) {
@@ -371,9 +420,7 @@ class JevClefDecisionBackend(
         }
         try {
             ensureActive()
-            shortClient.newCall(builder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val raw = resp.body?.string().orEmpty()
+            shortClient.decisionResponse("decision.jev", builder.build(), payload) { raw ->
                 parseDecisionResponse(json.parseToJsonElement(raw), elapsedMs(started), "jev-clef")
             }
         } catch (cancel: CancellationException) {
@@ -507,9 +554,7 @@ class LunaTargetSelector(http: OkHttpClient) {
 
         try {
             ensureActive()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val raw = resp.body?.string().orEmpty()
+            client.decisionResponse("decision.target", req, payload) { raw ->
                 val root = json.parseToJsonElement(raw).jsonObject
                 val answers = root["answers"]?.jsonArray ?: error("Missing answers")
                 val answer = answers.firstOrNull {
