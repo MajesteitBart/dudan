@@ -6,11 +6,16 @@ import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -23,6 +28,7 @@ import okio.ByteString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.ceil
 
 /**
  * Repeatable synthetic and localhost loopback timing comparison between the original `14933d3`
@@ -37,6 +43,7 @@ import org.junit.Test
  * - Remote OpenAI provider latency (network RTT + `gpt-live-transcribe` inference under
  *   `delay = "minimal"` vs `"low"`) is NOT measured here because live/paid API calls are excluded.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class RealtimeSpeechBenchmarkTest {
     private companion object {
         val SPEECH_FRAME = ByteArray(FRAME_BYTES) { if (it % 2 == 0) 0 else -8 }
@@ -145,7 +152,7 @@ class RealtimeSpeechBenchmarkTest {
             mic.capture(frame)
         }
 
-        fun runCase(case: UtteranceCase, useFastEarlyAction: Boolean): CaseMetrics {
+        fun runCase(case: UtteranceCase, useFastEarlyAction: Boolean, reportCandidate: Boolean = true): CaseMetrics {
             val startSentIndex = sent.size
             val startChars = totalSentChars
             val startEventsIndex = events.size
@@ -197,7 +204,7 @@ class RealtimeSpeechBenchmarkTest {
                 (if (clause == null) case.finalText else case.expectedEarlyClause).trimEnd(' ', '.', ',', '?', '!'),
                 ignoreCase = true,
             )
-            println("DUDAN_BENCH " + buildJsonObject {
+            if (reportCandidate) println("DUDAN_BENCH " + buildJsonObject {
                 put("id", case.id)
                 put("variant", if (useFastEarlyAction) "adaptive" else "fixed")
                 put("group", "clause-${case.kind}")
@@ -227,10 +234,141 @@ class RealtimeSpeechBenchmarkTest {
 
     private fun summarize(values: List<Long>): SummaryStats {
         val sorted = values.sorted()
-        val median = sorted[sorted.size / 2]
-        val p95Index = ((sorted.size - 1) * 0.95).toInt().coerceIn(0, sorted.lastIndex)
+        val median = (sorted[(sorted.size - 1) / 2] + sorted[sorted.size / 2]) / 2
+        val p95Index = ceil(sorted.size * 0.95).toInt() - 1
         val mean = sorted.sum() / sorted.size
         return SummaryStats(sorted.size, median, sorted[p95Index], mean)
+    }
+
+    // Marks and intended windows are fixture labels, independent of the recognized text.
+    // An absent target means that no partial may trigger even a window switch.
+    private data class RoutingFixture(
+        val id: String,
+        val end: Long,
+        val deltas: List<TimedDelta>,
+        val mark: Long? = null,
+        val target: String? = null,
+        val finalizeMs: Long = 80,
+    )
+
+    private data class RoutingSample(val fromMark: Long?, val lead: Long?, val final: Long)
+
+    /** Real VAD, wire decoder and LiveConversation with synthetic audio, server and desktop. */
+    private suspend fun TestScope.replay(fixture: RoutingFixture, finalOnly: Boolean): RoutingSample {
+        val case = UtteranceCase(
+            fixture.id, "mixed", "routing", fixture.end, fixture.mark ?: 0L,
+            fixture.deltas, fixture.deltas.joinToString("") { it.text }, "",
+        )
+        val (onset, events) = SyntheticHarness(RealtimeSpeechConfig(), fixture.finalizeMs).use { harness ->
+            val start = harness.nowMs
+            harness.runCase(case, useFastEarlyAction = !finalOnly, reportCandidate = false)
+            start to harness.events.toList()
+        }
+        val windows = listOf("Atlas", "Mosaic", "Cedar").mapIndexed { index, name ->
+            HelperWindow(index + 1L, name, "$name.exe")
+        }
+        val helper = FakeLiveHelper(allWindows = windows).apply { start() }
+        var clock = 0L
+        val proposed = mutableListOf<Pair<Long, String>>()
+        var routed: Long? = null
+        lateinit var emit: (SpeechEvent) -> Unit
+        val conversation = LiveConversation(
+            backgroundScope, helper, LiveMemory(),
+            factory = { _, callback ->
+                emit = callback
+                object : RealtimeSpeech {
+                    override fun start() = callback(SpeechEvent.Ready)
+                    override fun close() {}
+                }
+            },
+            gate = object : DecisionBackend {
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) =
+                    DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.Ignore)
+            },
+            approvals = LiveApprovals(), acting = { false }, release = {},
+            execute = { _, _ -> check(routed != null) { "A partial started a desktop task" } },
+            focus = { window, _ -> if (routed == null) proposed += clock to window.title },
+            executeLocal = { action, _ ->
+                if (routed == null) {
+                    val command = (action as? LocalActionResult.Commands)?.commands?.singleOrNull()
+                    val target = (command as? LiveCommand.FocusWindow)?.query
+                    proposed += clock to (target ?: "unexpected action")
+                }
+                LocalActionOutcome.Ready
+            },
+            answer = { _, _ -> "" }, nowMs = { clock },
+            trace = { if (it == "turn.1.final") routed = clock },
+        )
+        try {
+            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fixture"), shareImmediately = true)
+            runCurrent()
+            check(conversation.state.value.sharing)
+            for ((at, event) in events) {
+                if (event == SpeechEvent.Ready || finalOnly && event is SpeechEvent.Partial) continue
+                clock = at - onset
+                emit(event)
+                runCurrent()
+            }
+        } finally {
+            conversation.stop()
+        }
+        val expected = if (finalOnly) null else fixture.target
+        assertEquals(fixture.id, listOfNotNull(expected), proposed.map { it.second })
+        val first = proposed.singleOrNull()?.first
+        val sample = RoutingSample(
+            first?.minus(checkNotNull(fixture.mark)), first?.minus(fixture.end),
+            checkNotNull(routed) { "Missing final routing for ${fixture.id}" } - fixture.end,
+        )
+        if (!finalOnly) println("speech replay ${fixture.id} $sample")
+        return sample
+    }
+
+    @Test fun timestampedSpeechThroughTheDecisionLayer() = runTest {
+        val eligible = listOf(
+            RoutingFixture("en", 1780, listOf(
+                TimedDelta(320, "Focus "), TimedDelta(560, "Atlas "), TimedDelta(680, "and "),
+                TimedDelta(1220, "tell me about "), TimedDelta(1820, "the current view."),
+            ), 540, "Atlas"),
+            RoutingFixture("nl", 2140, listOf(
+                TimedDelta(420, "Wissel naar "), TimedDelta(820, "Cedar "), TimedDelta(960, "en "),
+                TimedDelta(1540, "toon de laatste "), TimedDelta(2180, "versie"),
+            ), 760, "Cedar"),
+            RoutingFixture("mixed", 1960, listOf(
+                TimedDelta(740, "Switch to Mosaic, "), TimedDelta(920, "en geef "),
+                TimedDelta(1360, "een korte "), TimedDelta(2000, "samenvatting."),
+            ), 700, "Mosaic"),
+            RoutingFixture("burst", 1380, listOf(
+                TimedDelta(580, "Open Atlas "), TimedDelta(580, "and "), TimedDelta(680, "find "),
+                TimedDelta(1420, "our notes."),
+            ), 540, "Atlas"),
+            RoutingFixture("slow-final", 2120, listOf(
+                TimedDelta(400, "Focus "), TimedDelta(800, "Cedar, "), TimedDelta(940, "then "),
+                TimedDelta(2160, "show the changes."),
+            ), 780, "Cedar", finalizeMs = 850),
+        )
+        val withheld = listOf(
+            "Don't open Atlas", "Open Atlas niet", "Type: open Atlas", "Typ: wissel naar Cedar",
+            "Sam, switch to Mosaic", "No, that's fine", "Send that to Alex", "Verwijder dat",
+            "Buy the tickets", "Publish my draft", "Give everyone access", "Type in Alex's reply",
+        ).mapIndexed { i, text ->
+            RoutingFixture("hold-$i", 1760, listOf(
+                TimedDelta(640, "$text "), TimedDelta(840, "and "), TimedDelta(1800, "wait."),
+            ))
+        } + RoutingFixture("correction", 2040, listOf(
+            TimedDelta(600, "Send that to Alex... "), TimedDelta(1220, "actually, "),
+            TimedDelta(2080, "just show me the draft."),
+        ))
+        val cases = eligible + withheld
+        val samples = cases.map { replay(it, finalOnly = false) }
+        val control = cases.map { replay(it, finalOnly = true) }
+        val fromMark = samples.mapNotNull { it.fromMark }
+        val leads = samples.mapNotNull { it.lead }
+        assertEquals(eligible.size, fromMark.size)
+        assertTrue(fromMark.all { it in 0..500 })
+        assertTrue(leads.all { it < 0 })
+        assertEquals(control.map { it.final }, samples.map { it.final })
+        println("speech replay action from mark ${summarize(fromMark)}, lead ${summarize(leads)}, " +
+            "final routing ${summarize(samples.map { it.final })}, withheld=${withheld.size}")
     }
 
     @Test fun repeatableSyntheticComparisonBaselineVsFastPath() {
