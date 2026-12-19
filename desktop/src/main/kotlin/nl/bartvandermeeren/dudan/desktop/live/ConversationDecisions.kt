@@ -54,6 +54,11 @@ data class ConversationContext(
     val previousGoals: List<Pair<Long, String>> = emptyList(),
     val stableClause: String? = null,
     val pendingAuthority: Boolean = false,
+    /** The current desktop goal stays available for refinements until suspended or replaced. */
+    val goal: String = "",
+    val correction: String = "",
+    val confirmedResults: List<String> = emptyList(),
+    val pendingSteps: List<String> = emptyList(),
 )
 
 private val EXTRA_CONSEQUENTIAL_UTTERANCE_REGEX = Regex(
@@ -174,6 +179,12 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     appendLine("Active rules: " + activeRules.joinToString("; "))
                 }
                 if (ctx.memory.isNotBlank()) appendLine(ctx.memory)
+                if (ctx.goal.isNotBlank()) {
+                    appendLine("Current or last goal: ${JsonPrimitive(ctx.goal)}")
+                    appendLine("Latest correction: ${JsonPrimitive(ctx.correction)}")
+                    appendLine("Confirmed results: ${ctx.confirmedResults.map(::JsonPrimitive)}")
+                    appendLine("Pending steps: ${ctx.pendingSteps.map(::JsonPrimitive)}")
+                }
                 input.recentActions.takeLast(6).forEach { appendLine(it) }
                 appendLine("Use Ignore for asides, acknowledgements and venting. Use SideTalk for speech directed to another person. Both leave current work running.")
                 if ("SendMessage" in choices) {

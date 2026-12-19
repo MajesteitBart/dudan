@@ -1024,7 +1024,12 @@ internal class LiveConversation(
         val obs = if (addressed.containsMatchIn(text)) turn.clark.focusedWindow(visuals) else visuals.latestObservation()
         val recentVisuals = visuals.taskChanges(obs, 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.allRules().map { it.summary() }
+        val goal = goals.current ?: heldGoal?.takeIf { it.order == turn.number }?.goal
         val ctx = ConversationContext(
+            goal = goal?.instruction.orEmpty(),
+            correction = goal?.correction.orEmpty(),
+            confirmedResults = goal?.confirmed.orEmpty(),
+            pendingSteps = listOfNotNull(goal?.pending),
             memory = memory.context(includeLocations = false),
             partial = stableClause != null,
             stableClause = stableClause,

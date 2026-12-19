@@ -124,6 +124,29 @@ class JevDecisionsTest {
         assertEquals(payloads[1]["state"], payloads[2]["state"])
     }
 
+    @Test fun everyTurnHasTheSameBoundedGoalProgressHistoryAndFocusFields() = runBlocking {
+        val ctx = input.conversation!!.copy(goal = "Compare drafts", correction = "Only the headers",
+            confirmedResults = listOf("First draft open"), pendingSteps = listOf("Compare titles"))
+        val turn = input.copy(conversation = ctx, activeProcess = "reader.exe",
+            recentActions = (1..20).map { "turn $it" })
+        val backend = gate { 200 to jev() }
+        backend.evaluate(turn, prefs)
+        backend.evaluate(turn.copy(conversation = ctx.copy(partial = true, stableClause = "Only titles")), prefs)
+        backend.evaluate(input.copy(acting = false), prefs)
+        val states = payloads.map { it.getValue("state").jsonObject }
+        assertEquals(1, states.map { it.keys }.distinct().size)
+        for (state in states.take(2)) {
+            assertEquals("Compare drafts", state.requiredText("goal"))
+            assertEquals("Only the headers", state.requiredText("correction"))
+            assertEquals("First draft open", state.getValue("confirmedResults").jsonArray.single().jsonPrimitive.content)
+            assertEquals("Compare titles", state.getValue("pendingSteps").jsonArray.single().jsonPrimitive.content)
+            assertEquals("reader.exe", state.requiredText("process"))
+            assertEquals((15..20).map { "turn $it" }, state.getValue("turns").jsonArray.map { it.jsonPrimitive.content })
+        }
+        assertTrue(states.last().getValue("confirmedResults").jsonArray.isEmpty())
+        assertTrue(states.last().getValue("pendingSteps").jsonArray.isEmpty())
+    }
+
     @Test fun explicitProviderPreferencesSkipUnselectedServices() = runBlocking {
         val backend = gate { if (it == openAi) 200 to luna else 200 to jev() }
         backend.evaluate(input, prefs.copy(conversationProvider = ConversationProvider.OpenRouter))

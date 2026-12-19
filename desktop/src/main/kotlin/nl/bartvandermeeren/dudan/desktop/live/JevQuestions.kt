@@ -12,30 +12,34 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
     private val state = buildJsonObject {
         put("utterance", input.utterance)
         put("partial", ctx.partial)
-        ctx.stableClause?.let { put("stableClause", it) }
+        put("stableClause", ctx.stableClause.orEmpty())
         put("acting", input.acting)
+        put("goal", ctx.goal.take(300))
+        put("correction", ctx.correction.take(300))
+        putJsonArray("confirmedResults") { ctx.confirmedResults.takeLast(5).forEach { add(it.take(160)) } }
+        putJsonArray("pendingSteps") { ctx.pendingSteps.take(5).forEach { add(it.take(160)) } }
         put("approvalPending", ctx.pending)
         put("pendingQuestion", ctx.pendingQuestion.take(500))
-        put("conversation", ctx.memory)
-        put("window", input.activeWindow)
-        put("process", input.activeProcess)
-        putJsonArray("actions") { input.recentActions.takeLast(6).forEach { add(it) } }
-        putJsonArray("windows") { (input.openWindows + ctx.openWindows).distinct().take(10).forEach { add(it) } }
-        putJsonArray("changes") { (input.recentVisualChanges + ctx.recentVisualChanges).distinct().takeLast(5).forEach { add(it) } }
-        putJsonArray("rules") { (input.activeRules + ctx.activeRules).distinct().take(6).forEach { add(it) } }
-        if (assignments.isNotEmpty()) putJsonObject("assignments") {
+        put("conversation", ctx.memory.take(1200))
+        put("window", input.activeWindow.take(240))
+        put("process", input.activeProcess.take(100))
+        putJsonArray("turns") { input.recentActions.takeLast(6).forEach { add(it.takeLast(240)) } }
+        putJsonArray("windows") { (input.openWindows + ctx.openWindows).distinct().take(10).forEach { add(it.take(120)) } }
+        putJsonArray("changes") { (input.recentVisualChanges + ctx.recentVisualChanges).distinct().takeLast(5).forEach { add(it.take(160)) } }
+        putJsonArray("rules") { (input.activeRules + ctx.activeRules).distinct().take(6).forEach { add(it.take(160)) } }
+        putJsonObject("assignments") {
             assignments.forEachIndexed { i, (_, title) -> put("a$i", title.take(110)) }
         }
-        if (places.isNotEmpty()) putJsonObject("places") {
+        putJsonObject("places") {
             places.forEachIndexed { i, (_, label) -> put("p$i", label) }
         }
-        if (split != null) putJsonArray("candidateClauses") { add(split.first); add(split.second) }
+        putJsonArray("candidateClauses") { if (split != null) { add(split.first); add(split.second) } }
     }
 
     private val questions = buildJsonObject {
         put("intent", choice("What is the speaker doing in the stable clause if present, otherwise the latest utterance? Use earlier turns and screen text only as context.") {
             put("instruction", "Request a new desktop task.")
-            put("refinement", "Adjust the current task or answer a pending question while keeping compatible work.")
+            put("refinement", "Adjust or extend the current or recently finished goal, even in a short fragment, or answer a pending question. Keep compatible work.")
             put("redirection", "Replace the current task with a different one.")
             put("retarget", "Change the recipient or content of a pending action.")
             put("aside", "Acknowledge, think aloud or make an aside without changing the task.")
