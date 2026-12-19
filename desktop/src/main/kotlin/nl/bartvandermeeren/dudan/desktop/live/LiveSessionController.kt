@@ -1541,7 +1541,6 @@ class LiveSessionController(
         val sendingMessage = task.sendingMessage
         var messageSent = false
         var drewAnnotation = false
-        var missedAnnotation = false
         var consecutiveNoteUpdates = 0
         var actedOnFrame = false
         var discardRemainingInTurn = false
@@ -3096,6 +3095,13 @@ class LiveSessionController(
                 return
             }
         }
+        if (run.executor.missedAnnotation && (cmd is LiveCommand.Done || cmd == LiveCommand.Stop)) {
+            run.finished = true
+            run.discardRemainingInTurn = true
+            run.askedQuestion = liveText("I couldn't verify the mark because its target or overlay wasn't visible. Which item should I mark?",
+                "Ik kon de markering niet controleren omdat het doel of de overlay niet zichtbaar was. Welk onderdeel moet ik markeren?")
+            return
+        }
         val uncheckedFinish = cmd is LiveCommand.Done && run.task.plannerProgress.delivered > 0 &&
             !run.executor.completionVerified
         val bareFinish = conversation.active && (cmd is LiveCommand.Done || cmd == LiveCommand.Stop) &&
@@ -3451,8 +3457,9 @@ class LiveSessionController(
                 return
             }
             if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight) {
-                run.missedAnnotation = false
+                run.executor.missedAnnotation = false
                 run.drewAnnotation = true
+                run.task.plannerProgress.markVisible(rawLine)
             } else if (cmd is LiveCommand.ClearMarks || cmd == LiveCommand.ClearAnnotations) {
                 run.drewAnnotation = true
             }
@@ -3483,7 +3490,18 @@ class LiveSessionController(
             run.history.add(rawLine)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            if (t is MissingAnnotationTarget && run.missedAnnotation) {
+            if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight) {
+                LiveTrace.current()?.event("annotation.failed",
+                    "reason" to if (t is MissingAnnotationTarget) "not_visible" else "overlay_unavailable")
+            }
+            if ((cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight) && t !is MissingAnnotationTarget) {
+                run.askedQuestion = liveText("I couldn't show the mark because the overlay didn't confirm it. Which item should I try?",
+                    "De overlay bevestigde de markering niet. Welk onderdeel moet ik proberen?")
+                run.finished = true
+                run.discardRemainingInTurn = true
+                return
+            }
+            if (t is MissingAnnotationTarget && run.executor.missedAnnotation) {
                 run.askedQuestion = liveText("I lost the target. Which item should I mark?", "Ik zie het doel niet meer. Welk onderdeel zal ik markeren?")
                 run.finished = true
                 run.discardRemainingInTurn = true
@@ -3491,7 +3509,7 @@ class LiveSessionController(
             }
             if (t is MissingAnnotationTarget) {
                 // There was no desktop input to verify. Resolve the mark on a new view.
-                run.missedAnnotation = true
+                run.executor.missedAnnotation = true
                 run.history.add("Annotation target missing. Check the latest controls before marking.")
                 run.discardRemainingInTurn = true
                 return
@@ -3863,7 +3881,7 @@ class LiveSessionController(
             }
             is LiveCommand.Annotate -> helper.showAnnotation(
                 cmd, "ann_${annotationSeq.incrementAndGet()}", frame, run?.currentUiElements.orEmpty(), run?.currentWindowRect,
-            )?.let { trace("annotation.visible.${it}ms") }
+            )?.let { trace("annotation.visible.${it}ms") } ?: throw MissingAnnotationTarget()
             is LiveCommand.ClearMarks -> helper.clearMarks(cmd)
             LiveCommand.ClearAnnotations -> {
                 helper.overlayAnnotations(emptyList(), mode = "clear")
@@ -3874,7 +3892,7 @@ class LiveSessionController(
             }
             is LiveCommand.Highlight -> helper.showAnnotation(
                 cmd.asTemporaryMark(), "ann_${annotationSeq.incrementAndGet()}", frame, emptyList(), run?.currentWindowRect,
-            )?.let { trace("annotation.visible.${it}ms") }
+            )?.let { trace("annotation.visible.${it}ms") } ?: throw MissingAnnotationTarget()
             else -> Unit
         }
         return null

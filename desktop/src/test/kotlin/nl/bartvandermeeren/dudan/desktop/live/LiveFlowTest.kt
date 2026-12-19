@@ -917,7 +917,7 @@ class LiveFlowTest {
         }
         journey(helper) { live, script, speech ->
             script.verdicts.add("done \"verified\"")
-            script.verdicts.add("done \"complete\"")
+            script.verdicts.add("outcomes [[\"verified\",\"Result visible\"]]")
             script.responses.add("stroke 100 100 110 120 90 140\nstroke 90 140 100 100\ndone \"Premature\"")
             script.responses.add("stroke 90 140 100 100")
             script.responses.add("done \"Banaan getekend\"")

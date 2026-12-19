@@ -1103,7 +1103,7 @@ class LiveConversationTest {
                 1 -> "click 120 80 \"Chart\"\nclick 140 120 \"Bar\"\n"
                 2 -> "click 140 120 \"Bar\"\ndone \"Premature\"\n"
                 3 -> "done \"Inserted chart\"\n"
-                else -> "done \"complete\"\n"
+                else -> "outcomes [[\"verified\",\"Result visible\"]]\n"
             }
             val sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":${kotlinx.serialization.json.JsonPrimitive(dsl)}}\n\n" +
                 "data: {\"type\":\"response.completed\",\"response\":{\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":100,\"output_tokens\":12}}}\n\n"

@@ -39,7 +39,7 @@ class LiveExecutorTest {
             inspectDetail(current?.getValue("detail")?.jsonPrimitive?.content)
             val text = content.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
             calls += stage
-            val commands = if (!reuse && stage == PlannerStage.Verify) "done \"complete\"" else answer(stage, text)
+            val commands = if (!reuse && stage == PlannerStage.Verify) "outcomes [[\"verified\",\"Result visible\"]]" else answer(stage, text)
             val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
             return Response.Builder().request(request).code(200).message("OK").protocol(Protocol.HTTP_1_1)
                 .body("data: $delta\n\ndata: {\"type\":\"response.completed\"}\n\n".toResponseBody()).build()
@@ -124,7 +124,7 @@ class LiveExecutorTest {
                             base.actions.filter { it.startsWith("press:") })
                         "say \"failed\""
                     }
-                    "36" -> "done \"complete\""
+                    "36" -> "outcomes [[\"verified\",\"Result visible\"]]"
                     else -> "done \"verified\""
                 }
                 else -> when (display) {
@@ -270,7 +270,7 @@ class LiveExecutorTest {
                 if (presses > 0) assertTrue(prompt, "Consecutive inputs delivered: ctrl+plus x$presses" in prompt)
                 when {
                     role == PlannerStage.Plan -> "remember \"Open Dictionaries. Increase zoom exactly twice.\""
-                    role == PlannerStage.Verify -> if (presses == 2) "done \"complete\"" else "done \"verified\""
+                    role == PlannerStage.Verify -> if (presses == 2) "outcomes [[\"verified\",\"Result visible\"]]" else "done \"verified\""
                     !opened -> "click_el 7"
                     presses == 0 -> "press Ctrl+plus\npress Ctrl+plus\npress Ctrl+plus\ndone \"Zoomed twice\""
                     presses == 1 -> "press ctrl++"
@@ -334,7 +334,7 @@ class LiveExecutorTest {
             when (role) {
                 PlannerStage.Plan -> "remember \"Select only March invoices for Acme, Birch, Cobalt and Delta.\""
                 PlannerStage.Verify -> when {
-                    all -> "done \"complete\""
+                    all -> "outcomes [[\"verified\",\"Result visible\"]]"
                     clicked.size == 1 -> "say \"failed\""
                     else -> "done \"verified\""
                 }
@@ -422,7 +422,7 @@ class LiveExecutorTest {
                 role == PlannerStage.Plan -> "remember \"Benoem de getijdenklos, wikkel drie slagen en controleer de stand.\""
                 role == PlannerStage.Verify -> {
                     assertTrue("edit \"$name\"" in prompt)
-                    if (turns == 3) "done \"complete\"" else "done \"verified\""
+                    if (turns == 3) "outcomes [[\"verified\",\"Result visible\"]]" else "done \"verified\""
                 }
                 "edit \"Klosnaam\"" in prompt -> if ("\"reason\":\"unknown_key\"" in prompt) {
                     assertTrue("draadslag" in prompt && "validKeys" in prompt)

@@ -86,7 +86,11 @@ class LiveMorningJourneyTest {
                     val text = prompt.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
                     val commands = if (body.getValue("instructions").jsonPrimitive.content.startsWith("Check the previous")) {
                         checks += text
-                        verdicts.poll() ?: "done \"complete\""
+                        verdicts.poll() ?: run {
+                            val checkpoint = text.lineSequence().first { it.startsWith("Task checkpoint (") }.substringAfter("): ")
+                            val parts = Json.parseToJsonElement(checkpoint).jsonObject.getValue("requestedParts").jsonArray
+                            parts.joinToString(prefix = "outcomes [", postfix = "]") { "[\"verified\",\"Result visible\"]" }
+                        }
                     } else {
                         images.add(prompt.mapNotNull { it.jsonObject["image_url"]?.jsonPrimitive?.content?.substringAfter(',') })
                         plans += text

@@ -22,6 +22,13 @@ class PlannerProgressTest {
         var index = 0
         var context = "initial"
         var frozen = false
+        var dropMarks = false
+        var attempts = 0
+
+        override suspend fun presentAnnotation(mark: LiveOverlayAnnotation): Long? {
+            attempts++
+            return if (dropMarks) null else base.presentAnnotation(mark)
+        }
 
         init {
             base.strictGenerations = true
@@ -85,7 +92,7 @@ class PlannerProgressTest {
             repeat(3) { script.responses.add("click_el 999") }
             script.responses.add("press right")
             for (index in 1..120) {
-                script.verdicts.add(if (index < 120) "progress \"Item $index checked | Check the rest\"" else "done \"complete\"")
+                script.verdicts.add(if (index < 120) "progress \"Item $index checked | Check the rest\"" else "outcomes [[\"verified\",\"Result visible\"]]")
                 val next = if (index < 120) "press right" else "done \"Checked all items\""
                 script.responses.add("progress \"Item $index checked | Check the rest\"\n$next")
             }
@@ -109,7 +116,7 @@ class PlannerProgressTest {
             val instructions = body.getValue("instructions").jsonPrimitive.content
             val line = when {
                 instructions.startsWith("Plan the requested") -> "remember \"Check each item in order\""
-                instructions.startsWith("Check the previous") -> if (index == 120) "done \"complete\"" else "done \"verified\""
+                instructions.startsWith("Check the previous") -> if (index == 120) "outcomes [[\"verified\",\"Result visible\"]]" else "done \"verified\""
                 index == 120 -> "done \"Finished\""
                 else -> "press right"
             }
@@ -149,6 +156,106 @@ class PlannerProgressTest {
         }
     }
 
+    @Test fun plannerStoppingAfterTheLeftSideCannotDropTheRightSide() {
+        val surface = Surface { count -> listOf("Empty", "Index left", "Index left and ledger right")[count] }
+        journey(surface) { live, script, speech ->
+            script.responses.add("parts [\"Put the index on the left\",\"and the ledger on the right\"]\npress left")
+            script.responses.add("done \"Everything is arranged\"")
+            script.verdicts.add("outcomes [[\"verified\",\"Index visible on left\"],[\"pending\",\"Right side empty\"]]")
+            script.responses.add("press right")
+            script.responses.add("done \"Both sides arranged\"")
+            script.verdicts.add("outcomes [[\"verified\",\"Index visible on left\"],[\"verified\",\"Ledger visible on right\"]]")
+            speech.finish("Put the index on the left and the ledger on the right")
+            while (live.conversation.state.value.reply.isEmpty()) delay(5)
+            assertEquals("Both sides arranged", live.conversation.state.value.reply)
+            assertEquals(listOf("press:left", "press:right"), surface.base.actions.filter { it.startsWith("press:") })
+            val afterFirst = script.plans[2]
+            assertTrue(afterFirst, "\"part\":\"Put the index on the left\",\"status\":\"verified\"" in afterFirst)
+            assertTrue(afterFirst, "\"part\":\"and the ledger on the right\",\"status\":\"pending\"" in afterFirst)
+        }
+    }
+
+    @Test fun aBlockedSecondPartIsReportedWithItsReason() {
+        val surface = Surface()
+        journey(surface) { live, script, speech ->
+            script.responses.add("parts [\"Show the table\",\"and the attachment\"]\npress right")
+            script.responses.add("stop")
+            script.verdicts.add("outcomes [[\"verified\",\"Table visible\"],[\"blocked\",\"Permission denied\"]]")
+            speech.finish("Show the table and the attachment")
+            while (live.conversation.state.value.reply.isEmpty()) delay(5)
+            val reply = live.conversation.state.value.reply
+            assertTrue(reply, "attachment" in reply && "Permission denied" in reply)
+            assertNotEquals(ConversationState.ReplyKind.Completed, live.conversation.state.value.replyKind)
+        }
+    }
+
+    @Test fun omittedOrMergedClausesCannotBecomeVerified() {
+        val parts = TaskOutcomes()
+        parts.begin("Put A here and B there")
+        assertFalse(parts.split(RequestedParts(listOf("Put A here"))))
+        assertTrue(parts.split(RequestedParts(listOf("Put A here", "and B there"))))
+        assertFalse(parts.split(RequestedParts(listOf("Put A here and B there"))))
+        assertFalse(parts.accept(OutcomeReview(listOf(OutcomeReview.Row("verified", "A here")))))
+        assertTrue("B there" in parts.missing())
+        val partial = OutcomeReview(listOf(OutcomeReview.Row("verified", "A here"), OutcomeReview.Row("pending", "B missing")))
+        assertTrue(parts.accept(partial))
+        assertEquals("A here", parts.newEvidence)
+        assertTrue(parts.accept(partial))
+        assertNull(parts.newEvidence)
+        parts.refine("Continue")
+        assertTrue("B there" in parts.missing() && "A here" !in parts.missing())
+    }
+
+    @Test fun sayingThatItemsWereMarkedWithoutAnyRenderReceiptCannotFinishTheTask() {
+        val surface = Surface()
+        journey(surface) { live, script, speech ->
+            script.responses.add("say \"Everything is marked\"\ndone \"Marked\"")
+            script.verdicts.add("outcomes [[\"blocked\",\"No mark was displayed on either row\"]]")
+            speech.finish("Mark the two overdue rows")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            val question = live.conversation.state.value.pendingQuestion
+            assertTrue(question, "Mark the two overdue rows" in question && "No mark was displayed" in question)
+            assertFalse(question, "Everything is marked" in question)
+            assertEquals(0, surface.attempts)
+            assertTrue(script.checks.single().contains("\"confirmedCount\":0"))
+        }
+    }
+
+    @Test fun aNewVisibleMarkResetsTheStallBudgetButTheSameReceiptDoesNot() {
+        val progress = PlannerProgress()
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false)
+        val executor = LiveExecutor(planner, progress)
+        try {
+            repeat(7) { assertFalse(executor.finishRound(false)) }
+            progress.markVisible("annotate circle el 4")
+            assertFalse(executor.finishRound(false))
+            repeat(7) {
+                progress.markVisible("annotate circle el 4")
+                assertFalse(executor.finishRound(false))
+            }
+            assertTrue(executor.finishRound(false))
+            assertEquals(1, progress.confirmed)
+        } finally {
+            planner.close()
+        }
+    }
+
+    @Test fun anUnpaintedAnnotationCannotDisappearBehindDone() {
+        val surface = Surface().apply { dropMarks = true }
+        journey(surface) { live, script, speech ->
+            script.responses.add("annotate box 100 100 100 100\ndone \"Marked\"")
+            script.responses.add("done \"Everything marked\"")
+            speech.finish("Mark the items that need attention")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            val question = live.conversation.state.value.pendingQuestion
+            assertTrue(question, "mark" in question)
+            assertTrue(surface.base.annotations.isEmpty())
+            assertEquals(1, surface.attempts)
+            assertTrue(script.checks.isEmpty())
+            assertTrue("\"confirmedCount\":0" in script.plans[1])
+        }
+    }
+
     @Test fun doneWithOneRequestedElementMissingIsRejectedUntilBothAreVisible() {
         val surface = Surface { count -> listOf("No links", "One link visible", "Two links visible")[count] }
         journey(surface) { live, script, speech ->
@@ -157,7 +264,7 @@ class PlannerProgressTest {
             script.verdicts.add("progress \"First link visible | Second link missing\"")
             script.responses.add("press down")
             script.responses.add("done \"Both links visible\"")
-            script.verdicts.add("done \"complete\"")
+            script.verdicts.add("outcomes [[\"verified\",\"Result visible\"]]")
             speech.finish("Connect the two pairs with a link for each pair")
             while (live.conversation.state.value.reply.isEmpty()) delay(5)
             assertEquals("Both links visible", live.conversation.state.value.reply)
@@ -248,7 +355,6 @@ class PlannerProgressTest {
             surface.index = 1
             surface.redraw()
             script.responses.add("done \"Next item visible\"")
-            script.verdicts.add("done \"complete\"")
             speech.finish("Continue")
             while (live.conversation.state.value.reply != "Next item visible") delay(5)
             val prompt = script.plans[pausedAt]
@@ -341,7 +447,7 @@ class PlannerProgressTest {
     @Test fun lastCallChecksThePendingEffectInsteadOfPlanningAnotherInput() = runBlocking {
         val script = Script()
         script.responses.add("press right")
-        script.verdicts.add("done \"complete\"")
+        script.verdicts.add("outcomes [[\"verified\",\"Result visible\"]]")
         val http = OkHttpClient.Builder().addInterceptor(script).build()
         val planner = StreamingPlanner(http, preferWebSocket = false, reusePlan = false)
         val progress = PlannerProgress(limit = 2)

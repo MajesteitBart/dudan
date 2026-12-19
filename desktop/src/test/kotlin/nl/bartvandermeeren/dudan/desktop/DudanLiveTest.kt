@@ -368,6 +368,11 @@ internal class FakeLiveHelper(
         return LaunchAppResult(launched = true, target = target, resolved = target, kind = if (target.startsWith("http")) "url" else "app")
     }
 
+    override suspend fun presentAnnotation(mark: LiveOverlayAnnotation): Long {
+        overlayAnnotations(listOf(mark), "upsert")
+        return 0L
+    }
+
     override suspend fun overlayAnnotations(annotations: List<LiveOverlayAnnotation>, mode: String) {
         if (!isRunning) return
         when (mode) {
@@ -451,7 +456,7 @@ internal class FakeLiveHelper(
 private fun RecordedRequest.verification(): MockResponse? {
     if (!body.clone().readUtf8().contains("\"instructions\":\"Check the previous")) return null
     return MockResponse().setBody(
-        """data: {"type":"response.output_text.delta","delta":"done \"complete\""}""" +
+        """data: {"type":"response.output_text.delta","delta":"outcomes [[\"verified\",\"Result visible\"]]"}""" +
             "\n\ndata: {\"type\":\"response.completed\"}\n\n",
     )
 }
