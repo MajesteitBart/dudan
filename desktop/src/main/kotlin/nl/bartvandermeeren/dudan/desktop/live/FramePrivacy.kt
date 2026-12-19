@@ -7,6 +7,8 @@ import nl.bartvandermeeren.dudan.desktop.message
 
 internal class SystemPanelHidden : IllegalStateException(ConversationState.Notice.SystemPanel.message())
 
+internal class HelperCaptureTransientException : IllegalStateException("stale frame: window changed during capture")
+
 internal data class FrameMask(
     val frameId: Long,
     val width: Int,

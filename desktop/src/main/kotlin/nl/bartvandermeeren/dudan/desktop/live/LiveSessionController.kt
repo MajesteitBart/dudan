@@ -1020,6 +1020,10 @@ class LiveSessionController(
             event is HelperEvent.Disconnected
         ) controls.invalidateScreen()
         when (event) {
+            is HelperEvent.CaptureTransient -> {
+                controls.invalidateScreen()
+                debugTrace?.span()?.event("capture.transient", "source" to event.source)
+            }
             is HelperEvent.FrameChanged -> {
                 FramePrivacy.trace(event.frame, debugTrace?.span())
                 event.frame.monitors?.takeIf { it.isNotEmpty() }?.let { knownMonitors = it }
@@ -2707,7 +2711,7 @@ class LiveSessionController(
 
     private suspend fun observePlannerScreen(
         run: PlannerRunState,
-        iteration: Int,
+        allowStream: Boolean,
     ): Pair<HelperFrame, UiElementListResult?> {
         checkExecutionCurrent(run.execGen)
         val frameGen = run.actionGen
@@ -2718,7 +2722,7 @@ class LiveSessionController(
             val focus = async { helper.planningFocus(frameGen) }
             run.controlReads.observe(controls) {
                 val visuals = conversation.visuals
-                val candidate = if (conversation.active && helper.supportsLease) {
+                val candidate = if (allowStream && conversation.active && helper.supportsLease) {
                     visuals.planningFrame(run.targetMonitor, afterFrameId = run.lastPlanningFrameId, afterInputMs = run.lastInputCompletedMs)
                 } else null
                 val reused = candidate?.takeIf { frame ->
@@ -2754,13 +2758,30 @@ class LiveSessionController(
         }
     }
 
+    // Retry the entire read (including focus and UIA), never the action. During a resize
+    // let the window settle without spending the executor's failure budget on each frame.
+    private suspend fun readStableScreen(run: PlannerRunState): Pair<HelperFrame, UiElementListResult?> {
+        val deadline = System.nanoTime() + 1_000_000_000L
+        var allowStream = true
+        while (true) {
+            try {
+                return observePlannerScreen(run, allowStream)
+            } catch (e: HelperCaptureTransientException) {
+                if (System.nanoTime() >= deadline) throw e
+                controls.invalidateScreen()
+                allowStream = false
+                delay(50)
+            }
+        }
+    }
+
     private suspend fun runSinglePlannerIteration(
         run: PlannerRunState,
         iteration: Int,
         prefs: LivePrefs,
     ) {
         val (frame, uiaResult) = try {
-            observePlannerScreen(run, iteration)
+            readStableScreen(run)
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             checkExecutionCurrent(run.execGen)

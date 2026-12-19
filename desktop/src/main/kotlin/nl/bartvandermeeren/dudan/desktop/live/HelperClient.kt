@@ -319,6 +319,7 @@ sealed interface HelperEvent {
     data class UserTakeover(val reason: String, val tsMs: Long, val detail: JsonObject? = null) : HelperEvent
     data class OverlayStopClick(val tsMs: Long) : HelperEvent
     data class FrameChanged(val frame: HelperFrame) : HelperEvent
+    data class CaptureTransient(val source: String) : HelperEvent
     data class Disconnected(val exitCode: Int?) : HelperEvent
 }
 
@@ -750,6 +751,7 @@ class NativeHelperClient(
                 _events.tryEmit(HelperEvent.UserTakeover(reason, ts, obj["detail"] as? JsonObject))
             }
             "overlay_stop_click" -> _events.tryEmit(HelperEvent.OverlayStopClick(ts))
+            "capture_transient" -> _events.tryEmit(HelperEvent.CaptureTransient("stream"))
             "frame_changed" -> {
                 val frameEl = obj["frame"] ?: return
                 runCatching { json.decodeNativeFrame(frameEl) }.getOrNull()?.let { frame ->
@@ -821,8 +823,13 @@ class NativeHelperClient(
         val ok = resp["ok"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
         trace?.event("helper.response", "requestId" to id, "ok" to ok, "data" to resp["data"], "error" to resp["error"])
         if (!ok) {
-            if (isGuardedInput) releaseTokenThrough(payload["gen"]?.jsonPrimitive?.longOrNull, owner)
+            val gen = payload["gen"]?.jsonPrimitive?.longOrNull
+            if (isGuardedInput || (cmdName == "snapshot" && gen != null)) releaseTokenThrough(gen, owner)
             val err = resp["error"]?.jsonPrimitive?.contentOrNull ?: "Unknown helper error"
+            if (err == "capture_transient") {
+                _events.tryEmit(HelperEvent.CaptureTransient("snapshot"))
+                throw HelperCaptureTransientException()
+            }
             if (err == "capture_blocked") throw HelperCaptureBlockedException()
             if (err == "system_panel_hidden") throw SystemPanelHidden()
             error(err)

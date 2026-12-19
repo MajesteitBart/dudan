@@ -294,8 +294,11 @@ fn main() {
         let frames = stdout.frame_emitter();
         let queue = stdout.rpc_queue();
         Arc::new(move |event| {
-            if event["reason"] == privacy::BLOCKED {
-                guard.abort();
+            let blocked = event["reason"] == privacy::BLOCKED;
+            if blocked || event["event"] == privacy::frame::TRANSIENT {
+                if blocked {
+                    guard.abort();
+                }
                 queue.lock.lock().unwrap().latest_frame = None;
                 queue.push_control_event(event);
             } else {
@@ -781,10 +784,7 @@ fn worker_command(
                 lease_steps,
                 allow_hwnd_change,
             )
-            .map_err(|reason| match reason.as_str() {
-                privacy::frame::SYSTEM_PANEL => privacy::frame::SYSTEM_PANEL,
-                _ => privacy::BLOCKED,
-            })?;
+            .map_err(|reason| capture.capture_error(&reason))?;
         if gen.is_some() {
             guard.check_action_allowed(gen)?;
             *latest = Some(ticket);
@@ -796,6 +796,7 @@ fn worker_command(
     let token_id = lease_id.or(source_frame);
     let ticket = latest.take().ok_or("planning frame required")?;
     ticket.validate(token_id, gen)?;
+    capture.check_ticket(&ticket)?;
 
     if !privacy::unlocked() {
         return Err(privacy::BLOCKED.into());

@@ -1391,6 +1391,14 @@ class LiveVisualObserver internal constructor(
     private fun onHelperEvent(event: HelperEvent, expectedGen: Long) {
         when (event) {
             is HelperEvent.FrameChanged -> Unit // Handled by the conflated image collector.
+            is HelperEvent.CaptureTransient -> synchronized(lock) {
+                if (sessionGen == expectedGen && isActivelyConsentedLocked()) {
+                    actionEpoch++
+                    pendingFrame = null
+                    recordGapLocked(nowMs(), "capture_transient")
+                    publishStateLocked()
+                }
+            }
             is HelperEvent.Ready -> {
                 synchronized(lock) {
                     if (sessionGen == expectedGen && event.monitors.isNotEmpty()) {
