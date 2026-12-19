@@ -191,13 +191,20 @@ internal fun AgentBar(
                     ConversationState.Outcome.Asked -> liveText("Listening for details", "Ik luister verder")
                     ConversationState.Outcome.Aside -> liveText("Heard as an aside", "Geen opdracht gehoord")
                     ConversationState.Outcome.Skipped -> liveText("Request skipped", "Opdracht overgeslagen")
-                    ConversationState.Outcome.Repeat -> if (feedback.transcriptExpired) liveText(
-                        "I didn't catch that, please say it again.",
-                        "Dat verstond ik niet, zeg het nog eens.",
-                    ) else liveText(
-                        "Not sure that was for me. Say it again if it was.",
-                        "Ik weet niet zeker of dat voor mij was. Zeg het dan nog eens.",
-                    )
+                    ConversationState.Outcome.Repeat -> when (feedback.repeatReason) {
+                        ConversationState.RepeatReason.FreshSpeechRequired -> liveText(
+                            "That came in late. Say it again to confirm.",
+                            "Dat kwam te laat. Zeg het nog eens ter bevestiging.",
+                        )
+                        ConversationState.RepeatReason.TranscriptExpired -> liveText(
+                            "I didn't catch that, please say it again.",
+                            "Dat verstond ik niet, zeg het nog eens.",
+                        )
+                        null -> liveText(
+                            "Not sure that was for me. Say it again if it was.",
+                            "Ik weet niet zeker of dat voor mij was. Zeg het dan nog eens.",
+                        )
+                    }
                 },
                 Modifier.padding(top = 5.dp).background(surface, RoundedCornerShape(8.dp))
                     .padding(horizontal = 12.dp, vertical = 4.dp),

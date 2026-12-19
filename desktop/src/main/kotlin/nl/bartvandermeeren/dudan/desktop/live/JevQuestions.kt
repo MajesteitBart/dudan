@@ -198,6 +198,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             "redirection" to intent.probabilities["redirection"])
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
+            if (authorization >= MIN_AUTHORIZATION) put("authorizationDetected", true)
             if (inspectScreen) put("checkRestatement", true)
             // A low addressee score agrees with a clear aside. For a command it
             // conflicts with the intent, so give the speaker a second hearing.

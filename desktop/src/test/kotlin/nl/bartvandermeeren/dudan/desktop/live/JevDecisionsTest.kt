@@ -597,6 +597,21 @@ class JevDecisionsTest {
         assertEquals(List(mutations.size) { direct }, sent)
     }
 
+    @Test fun recoveredAuthorizationAtTheThresholdCannotBeReclassifiedAsRoutineWork() = runBlocking {
+        val recovered = input.copy(conversation = input.conversation!!.copy(recovered = true))
+        val backend = gate {
+            if (it == openAi) 200 to judgment("Correct", 0.97)
+            else 200 to jev("instruction", addressed = 0.2, authorized = JevQuestions.MIN_AUTHORIZATION)
+        }
+        val result = backend.evaluate(recovered, prefs)
+        assertEquals(ConversationIntent.Ignore, result.intent)
+        assertTrue(result.needsRepeat)
+        assertTrue(result.authorizationDetected)
+        assertEquals(listOf(direct), sent)
+        val ordinary = gate { 200 to jev("instruction", authorized = JevQuestions.MIN_AUTHORIZATION - 0.01) }
+        assertFalse(ordinary.evaluate(recovered, prefs).authorizationDetected)
+    }
+
     @Test fun sendNeedsBothPredicatesAndACompleteTurnWithoutPendingApproval() = runBlocking {
         val ctx = input.conversation!!.copy(extendedIntents = true)
         val complete = input.copy(utterance = "Bezorg mijn bericht nu bij Mira.", conversation = ctx)
