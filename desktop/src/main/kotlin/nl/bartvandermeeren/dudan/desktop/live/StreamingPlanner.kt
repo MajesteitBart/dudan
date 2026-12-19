@@ -9,15 +9,20 @@ import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -89,7 +94,7 @@ internal class PlannerDeadline(val reason: String) : java.io.IOException("Planne
 internal class PlannerContextFull : IllegalStateException("Planner context full")
 
 sealed interface PlannerEvent {
-    data class FirstToken(val elapsedMs: Long) : PlannerEvent
+    data class FirstToken(val elapsedMs: Long, val transport: String = "sse") : PlannerEvent
     data class Command(val command: LiveCommand, val rawLine: String, val elapsedMs: Long) : PlannerEvent
     data class Complete(
         val totalMs: Long,
@@ -138,6 +143,7 @@ class StreamingPlanner(
         .build()
 
     private val wsLock = Mutex()
+    private val directStreams = SupervisorJob()
     @Volatile private var cacheSession = UUID.randomUUID()
     @Volatile private var activeSocket: PersistentResponsesSocket? = null
     @Volatile private var activeWsKey: Pair<String, String>? = null
@@ -191,6 +197,7 @@ class StreamingPlanner(
     }
 
     internal fun disconnect() {
+        directStreams.cancelChildren()
         val sock = activeSocket
         activeSocket = null
         activeWsKey = null
@@ -230,6 +237,28 @@ class StreamingPlanner(
                     throw PlannerDeadline(reason)
                 }
                 delay(minOf(remaining, idle))
+            }
+        }
+    }
+
+    // The foreground consumer owns cancellation until it hands off a slow socket
+    // tail. Keep the generation and trace context, and the original request deadlines.
+    internal suspend fun directStream(
+        request: PlannerRequest, prefs: LivePrefs, budget: PlannerCallBudget,
+    ): ReceiveChannel<PlannerEvent> {
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        return streamPlan(request, prefs, budget).produceIn(CoroutineScope(context + directStreams))
+    }
+
+    // Only the transport keeps working. No references to the controller, its input
+    // callbacks or a future turn's channel are available to this consumer.
+    internal fun discardTail(events: ReceiveChannel<PlannerEvent>) {
+        CoroutineScope(directStreams + Dispatchers.IO).launch {
+            try {
+                while (events.receiveCatching().isSuccess) Unit
+            } finally {
+                events.cancel()
             }
         }
     }
@@ -417,7 +446,7 @@ class StreamingPlanner(
                             clock.token()
                             if (!sawFirstToken) {
                                 sawFirstToken = true
-                                emitEvent(PlannerEvent.FirstToken(elapsedMs(started)))
+                                emitEvent(PlannerEvent.FirstToken(elapsedMs(started), "ws"))
                             }
                             commandCount += drainLines(delta, lineBuf, started, trace, emitEvent)
                         }

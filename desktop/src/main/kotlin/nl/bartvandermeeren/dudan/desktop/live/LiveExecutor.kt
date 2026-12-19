@@ -3,7 +3,8 @@ package nl.bartvandermeeren.dudan.desktop.live
 import java.awt.Rectangle
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
@@ -358,7 +359,9 @@ internal class LiveExecutor(
             supervisorScope {
                 // Both requests use this observation. Buffer proposals until the fast check
                 // returns. No controller callbacks run concurrently.
-                val events = planner.streamPlan(request, prefs, budget).produceIn(this)
+                val events = planner.directStream(request, prefs, budget)
+                var socket = false
+                var backgroundDrain = false
                 // Never wait on a stale plan for the next observation. Only the controller
                 // can consume trailing hints, with input disabled for the rest of the turn.
                 suspend fun drain() {
@@ -370,8 +373,12 @@ internal class LiveExecutor(
                         }
                         true
                     }
-                    if (drained == null) LiveTrace.current()?.event("planner.deadline",
-                        "reason" to if (evidence != null) "input_sent" else "turn_ended", "iteration" to request.iteration)
+                    if (drained == null) {
+                        backgroundDrain = socket && evidence != null
+                        LiveTrace.current()?.event("planner.deadline",
+                            "reason" to if (evidence != null) "input_sent" else "turn_ended",
+                            "backgroundDrain" to backgroundDrain, "iteration" to request.iteration)
+                    }
                 }
                 try {
                     var checks = stepCheck?.let { check(it, fast) }
@@ -385,6 +392,7 @@ internal class LiveExecutor(
                     }
                     for (event in events) {
                         if (event !is PlannerEvent.Command) {
+                            if (event is PlannerEvent.FirstToken) socket = event.transport == "ws"
                             observe(request, prefs, event)
                             continue
                         }
@@ -414,7 +422,8 @@ internal class LiveExecutor(
                     }
                     if (checks != null) retry = resolve(checks, null) == Check.Retry
                 } finally {
-                    events.cancel()
+                    if (backgroundDrain && currentCoroutineContext().isActive) planner.discardTail(events)
+                    else events.cancel()
                 }
             }
             return retry

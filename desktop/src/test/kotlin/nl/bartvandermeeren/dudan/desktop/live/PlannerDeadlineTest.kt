@@ -125,6 +125,76 @@ class PlannerDeadlineTest {
             }
         })
 
+    @Test fun lateSocketCommandsAreDiscardedAndTheNextFreeTurnReusesTheConnection() {
+        val planner = StreamingPlanner(OkHttpClient(), reusePlan = false)
+        exercise(planner) { server, prefs ->
+            val old = CompletableDeferred<WebSocket>()
+            val cancelled = CompletableDeferred<Unit>()
+            server.enqueue(socket { ws, text ->
+                when {
+                    "response.cancel" in text -> cancelled.complete(Unit)
+                    old.complete(ws) -> ws.send(delta)
+                    else -> {
+                        ws.send(delta.replace("press right", "press down"))
+                        ws.send(completed)
+                    }
+                }
+            })
+            // A new observation can proceed over SSE while the original socket is busy.
+            server.enqueue(MockResponse().setBody("data: $completed\n\n"))
+            val sent = mutableListOf<String>()
+            val observed = mutableListOf<PlannerEvent>()
+            val executor = LiveExecutor(planner)
+            withTimeout(1_500) {
+                executor.step(request, prefs, null, { _, _, event -> observed.add(event) }) {
+                    sent.add(it.rawLine)
+                    executor.recordInput(it, request.frame, emptyList(), null, null)
+                }
+            }
+            val busy = planner.streamPlan(request.copy(iteration = 2), prefs).toList()
+            assertEquals("sse", busy.filterIsInstance<PlannerEvent.Complete>().single().transport)
+            val ws = old.await()
+            // Exceed the event buffer so ignoring the stream without consuming it would stall.
+            repeat(80) { assertTrue(ws.send(delta.replace("press right", "press enter"))) }
+            assertTrue(ws.send(completed))
+            assertTrue(planner.prewarm(prefs)) // waits for the current socket turn to release its lock
+            val next = planner.streamPlan(request.copy(iteration = 3), prefs).toList()
+            assertEquals("ws", next.filterIsInstance<PlannerEvent.Complete>().single().transport)
+            assertEquals("press down", next.filterIsInstance<PlannerEvent.Command>().single().rawLine)
+            assertEquals(listOf("press right"), sent)
+            assertTrue(observed.single() is PlannerEvent.FirstToken)
+            assertFalse(cancelled.isCompleted)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test fun aSupersededDirectStreamCannotDispatchAndStillCancelsBeforeInput() {
+        val planner = StreamingPlanner(OkHttpClient(), reusePlan = false)
+        exercise(planner) { server, prefs ->
+            val socketReady = CompletableDeferred<WebSocket>()
+            val cancelled = CompletableDeferred<Unit>()
+            server.enqueue(socket { ws, text ->
+                if ("response.cancel" in text) cancelled.complete(Unit) else socketReady.complete(ws)
+            })
+            val current = java.util.concurrent.atomic.AtomicBoolean(true)
+            val executor = LiveExecutor(planner)
+            val sent = mutableListOf<String>()
+            coroutineScope {
+                val turn = launch(GoalExecution(1) { current.get() }) {
+                    executor.step(request, prefs, null, { _, _, _ -> }) { sent.add(it.rawLine) }
+                }
+                val ws = socketReady.await()
+                current.set(false)
+                ws.send(delta)
+                turn.join()
+                assertTrue(turn.isCancelled)
+                cancelled.await()
+            }
+            assertTrue(sent.isEmpty())
+            assertEquals(1, server.requestCount)
+        }
+    }
+
     @Test fun anUndrainedSocketIsRetiredAndTheTurnAfterTheRedirectUsesANewSocket() {
         val planner = StreamingPlanner(OkHttpClient())
         exercise(planner) { server, prefs ->
