@@ -479,6 +479,39 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun splitDesktopVotesNeedAnAddresseeAndRetireTheQuestionOnlyWhenAccepted() {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val gate = scriptedJev { body ->
+            requests += body
+            when (requests.size) {
+                1, 3 -> body.jevReply("refinement", addressed = if (requests.size == 1) 0.4 else 0.96,
+                    distribution = mapOf("refinement" to 0.45, "instruction" to 0.40, "aside" to 0.15))
+                2 -> """{"answers":[{"name":"route","type":"choice","choice":"Correct","probability":0.55}]}"""
+                else -> body.jevReply("other_person")
+            }
+        }
+        journey(FakeLiveHelper(), gate = gate) { live, script, speech ->
+            val session = live.conversation
+            val question = "Which item should I open?"
+            session.reply(question, ConversationState.ReplyKind.Question)
+            val words = "Open the latest pull request"
+            speech.finish(words)
+            until { session.state.value.feedback?.outcome == ConversationState.Outcome.Repeat }
+            assertEquals(question, session.state.value.pendingQuestion)
+            assertTrue(script.plans.isEmpty())
+            script.responses.add("say \"The requested item is open\"\ndone \"Checked\"")
+            speech.finish(words)
+            until { session.state.value.reply == "The requested item is open" }
+            assertEquals("", session.state.value.pendingQuestion)
+            assertEquals(ConversationState.Outcome.Acted, session.state.value.feedback?.outcome)
+            assertTrue(words in script.plans.single())
+            assertEquals(question, requests[2].getValue("state").jsonObject.requiredText("pendingQuestion"))
+            speech.finish("Sam, do you have a minute?")
+            until { requests.size == 4 && session.state.value.thinking == 0 }
+            assertFalse(question in requests.last().getValue("state").toString())
+        }
+    }
+
     @Test fun jevLeavesAnAsideAloneThenCancelsTheOldClickBeforeTheRedirectIsFinal() {
         val base = FakeLiveHelper().apply { clickDelayMs = 10_000 }
         val started = CompletableDeferred<Unit>()
@@ -496,7 +529,9 @@ class LiveFlowTest {
                 val choice = answers[turns.size]
                 turns += body.getValue("state").jsonObject.getValue("partial").jsonPrimitive.boolean
                 body.jevReply(choice, addressed = if (choice == "other_person") 0.02 else 0.98,
-                    probability = if (choice == "refinement") 0.6 else 0.97)
+                    probability = if (choice == "refinement") 0.6 else 0.97,
+                    distribution = if (choice == "redirection")
+                        mapOf("redirection" to 0.45, "instruction" to 0.40, "aside" to 0.15) else null)
             }
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
                 .body(reply.toResponseBody()).build()

@@ -5,7 +5,7 @@ import kotlin.math.abs
 
 /** Everything supplied by the speaker or desktop stays in state. Only local indices cross
  * the wire as choices. A reply can neither invent a thread ID nor change the user's words. */
-internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) {
+internal class JevQuestions(private val input: DecisionInput, split: Pair<String, String>?) {
     private val ctx = requireNotNull(input.conversation)
     private val hasTask = input.acting || ctx.pending || ctx.pendingQuestion.isNotBlank() || ctx.recentTask
     private val assignments = ctx.assignments.takeIf { !ctx.partial }.orEmpty()
@@ -81,8 +81,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         put("questions", questions)
     }
 
-    /** Validate every answer before considering a second opinion. Only an uncertain
-     * aside or unmatched final can qualify. Never reconsider a denial of authority. */
+    /** Validate the entire distribution before combining compatible desktop choices. */
     fun read(answers: JsonObject, allowed: Set<String>): JsonObject {
         require(answers.keys == questions.keys)
         val intent = selection(answers, "intent")
@@ -93,6 +92,15 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         val active = "Replace" in allowed || ctx.pending
         val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
         val background = intent.name == "aside" || intent.name == "no_match"
+        // These alternatives agree about acting now. Keep the winning distinction
+        // between a correction and a replacement so the old task is fenced correctly.
+        val desktopProbability = DESKTOP_INTENTS.sumOf { intent.probabilities.getValue(it) }
+        val combinedDesktop = intent.probability < MIN_INTENT && (intent.name in DESKTOP_INTENTS || background) &&
+            desktopProbability >= MIN_INTENT && addressed >= MIN_ADDRESSED && authorization < MIN_AUTHORIZATION &&
+            "Correct" in allowed && !isConsequentialUtterance(input.utterance)
+        val desktopIntent = if (combinedDesktop && background) {
+            DESKTOP_INTENTS.maxBy { intent.probabilities.getValue(it) }
+        } else intent.name
         val pendingAuthority = ctx.pending || ctx.pendingSendQuestion || ctx.pendingAuthority
         val uncertain = when {
             pendingAuthority -> "Cancel"
@@ -104,7 +112,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
             intent.name == "withdraw" -> "Cancel"
             intent.name == "retarget" -> if (addressed >= MIN_ADDRESSED && intent.probability >= MIN_INTENT &&
                 "Retarget" in allowed) "Retarget" else "Cancel"
-            background -> "Ignore"
+            background && !combinedDesktop -> "Ignore"
             intent.name == "other_person" -> "SideTalk"
             clarkIntent -> {
                 val combined = intent.name == "both"
@@ -124,7 +132,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
             // Ambiguity about a pending target can remove authority but cannot grant it.
             addressed > MAX_ROUTINE && addressed < MIN_ADDRESSED && pendingAuthority -> "Cancel"
             addressed < MIN_ADDRESSED -> "Ignore"
-            intent.probability < MIN_INTENT -> uncertain
+            intent.probability < MIN_INTENT && !combinedDesktop -> uncertain
             intent.name == "hide" -> "Hide"
             intent.name == "end" -> "End"
             intent.name == "send" || intent.name == "consequential" -> when {
@@ -135,7 +143,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
             // An uncertain authorization score confers no permission and cannot turn a
             // routine refinement into a cancellation. A clear contradiction needs review.
             authorization >= MIN_AUTHORIZATION -> uncertain
-            else -> when (intent.name) {
+            else -> when (desktopIntent) {
                 "return" -> if (place != null && place.probability >= MIN_TARGET && place.index != null)
                     "Return${place.index}" else "Ignore"
                 "refinement" -> "Correct"
@@ -151,6 +159,8 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
                 else -> "Ignore"
             }
         }
+        if (combinedDesktop) LiveTrace.current()?.event("decision.aggregated", "intent" to desktopIntent,
+            "probability" to desktopProbability, "selected" to intent.name, "confidence" to intent.probability)
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
             // A low addressee score agrees with a clear aside. For a command it
@@ -164,7 +174,8 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         }
     }
 
-    private data class Selection(val name: String, val probability: Double) {
+    private data class Selection(val name: String, val probabilities: Map<String, Double>) {
+        val probability get() = probabilities.getValue(name)
         val index get() = name.drop(1).toIntOrNull()
     }
 
@@ -177,10 +188,10 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         answer.probability("confidence")
         val probabilities = answer.getValue("probabilities").jsonObject
         require(probabilities.keys == criteria.keys)
-        val top = probabilities.probability(selected)
-        val values = probabilities.keys.map { probabilities.probability(it) }
-        require(values.all { it <= top } && abs(values.sum() - 1.0) < 0.01)
-        return Selection(selected, top)
+        val values = probabilities.keys.associateWith { probabilities.probability(it) }
+        val top = values.getValue(selected)
+        require(values.values.all { it <= top } && abs(values.values.sum() - 1.0) < 0.01)
+        return Selection(selected, values)
     }
 
     private fun JsonObject.noul(key: String) = getValue(key).jsonObject.run {
@@ -195,7 +206,8 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
     }
 
     companion object {
-        // Threshold the selected option's probability, not distribution confidence.
+        private val DESKTOP_INTENTS = setOf("refinement", "instruction", "redirection")
+        // Use choice probabilities, not distribution confidence.
         const val MIN_INTENT = 0.70
         const val MIN_ADDRESSED = 0.70
         const val MIN_TARGET = 0.90
