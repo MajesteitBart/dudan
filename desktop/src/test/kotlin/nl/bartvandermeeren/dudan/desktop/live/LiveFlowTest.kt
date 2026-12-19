@@ -229,6 +229,39 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun plannerCannotSwitchBackToAUserRejectedDisplay() {
+        val monitors = (0..2).map { HelperMonitor(it, primary = it == 0, x = it * 1920) }
+        val frames = monitors.associate { it.index to HelperFrame(
+            frameId = it.index + 1L, monitorIndex = it.index, originX = it.x, jpegB64 = "view${it.index}",
+        ) }
+        val helper = FakeLiveHelper(frame = frames.getValue(0), monitors = monitors, framesByMonitor = frames)
+        val gate = object : DecisionBackend {
+            override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) = DecisionOutput(
+                true, LiveRoute.ScreenAction, ActionRisk.Safe,
+                intent = if (input.utterance == "Find the chart") ConversationIntent.Start else ConversationIntent.Correct,
+            )
+        }
+        journey(helper, gate = gate, trace = true) { live, script, speech ->
+            val trace = checkNotNull(live.debugTrace)
+            trace.start(LivePrefs())
+            script.responses.add("ask \"Which screen?\"")
+            speech.finish("Find the chart")
+            until { live.conversation.state.value.pendingQuestion == "Which screen?" }
+            script.responses.addAll(listOf("monitor 0", "monitor 2", "ask \"Which chart?\""))
+            speech.finish("Wrong screen, use the second monitor")
+            until { live.conversation.state.value.pendingQuestion == "Which chart?" }
+            trace.stop("test")?.join()
+            val events = trace.latest.value!!.resolve("events.jsonl").readLines().map { Json.parseToJsonElement(it).jsonObject }
+            val skipped = events.single {
+                it["event"] == JsonPrimitive("command.skipped") && it["reason"] == JsonPrimitive("rejected_monitor")
+            }
+            assertEquals(JsonPrimitive(0), skipped["requested"])
+            assertEquals(JsonPrimitive(1), skipped["monitor"])
+            assertTrue("Skipped monitor 0. The user rejected this display." in script.plans[2])
+            assertEquals(listOf("view0", "view1", "view1", "view2"), script.images.map { it.single() })
+        }
+    }
+
     @Test fun aMovedWindowGetsOneFreshCaptureOnItsNewDisplay() {
         val monitors = listOf(HelperMonitor(0, primary = true), HelperMonitor(1, x = -1920))
         val base = FakeLiveHelper(monitors = monitors)

@@ -3306,7 +3306,13 @@ class LiveSessionController(
             }
             is LiveCommand.InspectMonitor -> {
                 val valid = knownMonitors.isEmpty() || knownMonitors.any { it.index == cmd.monitorIndex }
-                if (valid) {
+                if (cmd.monitorIndex in rejectedMonitors) {
+                    run.sawAnyActionInTurn = true
+                    run.discardRemainingInTurn = true
+                    run.history.add("Skipped monitor ${cmd.monitorIndex}. The user rejected this display.")
+                    LiveTrace.current()?.event("command.skipped", "reason" to "rejected_monitor",
+                        "monitor" to frame.monitorIndex, "requested" to cmd.monitorIndex)
+                } else if (valid) {
                     val userMonitor = run.userMonitor
                     if (userMonitor != null && run.targetMonitor == userMonitor && cmd.monitorIndex != userMonitor) {
                         LiveTrace.current()?.event("planner.monitor_override", "from" to userMonitor,
