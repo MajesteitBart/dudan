@@ -92,7 +92,25 @@ impl Node {
                 ))
     }
 
-    pub unsafe fn read(el: &IUIAutomationElement, hwnd: i64) -> Self {
+    // Providers can use Window for ordinary layout containers, including
+    // children with their own HWND. Only the root inherits native ownership.
+    pub(crate) fn control_layer(
+        ct: UIA_CONTROLTYPE_ID,
+        aria: &str,
+        is_dialog: bool,
+        is_modal: bool,
+        root_layer: u8,
+    ) -> u8 {
+        if aria == "menu" || ct == UIA_MenuControlTypeId {
+            3
+        } else if is_dialog || is_modal || matches!(aria, "dialog" | "alertdialog") {
+            root_layer.max(1)
+        } else {
+            root_layer
+        }
+    }
+
+    pub unsafe fn read(el: &IUIAutomationElement, hwnd: i64, surface_layer: u8) -> Self {
         let ct = el.CachedControlType().unwrap_or_default();
         let aria = el.CachedAriaRole().unwrap_or_default().to_string();
         let mut role = control_type_label(ct).unwrap_or("");
@@ -118,20 +136,26 @@ impl Node {
                 _ => "",
             };
         }
-        let layer = match aria.as_str() {
-            "menu" => 3,
-            "dialog" | "alertdialog" => 1,
-            _ if ct == UIA_MenuControlTypeId => 3,
-            _ if el
-                .GetCachedPropertyValue(UIA_IsDialogPropertyId)
-                .ok()
-                .and_then(|v| bool::try_from(&v).ok())
-                .unwrap_or(false) =>
-            {
-                1
-            }
-            _ => 0,
+        let flag = |id| {
+            el.GetCachedPropertyValue(id)
+                .is_ok_and(|value| bool::try_from(&value) == Ok(true))
         };
+        let root_layer = if surface_layer != 0
+            && el
+                .CachedNativeWindowHandle()
+                .is_ok_and(|h| h.0 as i64 == hwnd)
+        {
+            surface_layer
+        } else {
+            0
+        };
+        let layer = Self::control_layer(
+            ct,
+            &aria,
+            flag(UIA_IsDialogPropertyId),
+            flag(UIA_WindowIsModalPropertyId),
+            root_layer,
+        );
         let r = el.CachedBoundingRectangle().unwrap_or_default();
         let password = el.CachedIsPassword().is_ok_and(|v| v.as_bool());
         let name = if password {
@@ -284,13 +308,14 @@ pub(super) unsafe fn batch(
         .client
         .ElementFromHandleBuildCache(hwnd, &auto.subtree)?;
     let id = hwnd.0 as i64;
+    let surface_layer = scope.layer;
     let table = walk(
         root,
         id,
         scope,
         deadline,
         progress,
-        |el| Node::read(el, id),
+        |el| Node::read(el, id, surface_layer),
         |element| {
             // A successful null array is an empty leaf. A failed cache read
             // must leave the result incomplete, never an apparent unique hit.
@@ -664,6 +689,39 @@ mod tests {
             es[0].id
         );
         assert_ne!(id, identity(43, [42, 18, 3]));
+    }
+
+    #[test]
+    fn only_a_dialog_signal_or_owned_root_elevates_a_window_in_the_inventory() {
+        let frame = Scope {
+            viewport: WINDOW,
+            ..Default::default()
+        };
+        for (aria, dialog, modal, root_layer, expected) in [
+            ("", false, false, 0, 0),
+            ("", false, true, 0, 1),
+            ("", true, false, 0, 1),
+            ("dialog", false, false, 0, 1),
+            ("alertdialog", false, false, 0, 1),
+            ("", false, false, 1, 1),
+            ("", false, false, 2, 2),
+            ("menu", false, false, 2, 3),
+        ] {
+            let window = Node {
+                layer: Node::control_layer(
+                    UIA_WindowControlTypeId,
+                    aria,
+                    dialog,
+                    modal,
+                    root_layer,
+                ),
+                ..node("", "Navigation", 20)
+            };
+            let scope = frame.descend(&window).unwrap();
+            let row = node("listitem", "Depth", 35).target(7, &scope).unwrap();
+            assert_eq!(row.layer, expected);
+            assert_eq!(row.dialog, if expected == 0 { "" } else { "Navigation" });
+        }
     }
 
     #[test]
