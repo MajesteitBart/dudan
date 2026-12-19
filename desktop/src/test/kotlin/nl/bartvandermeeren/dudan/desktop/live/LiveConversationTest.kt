@@ -9,6 +9,8 @@ import org.junit.Test
 class LiveConversationTest {
     @Test fun directAddressCannotLeakToDesktopWhenPunctuationChanges() {
         val ctx = ConversationContext("", false, false, listOf("job" to "Investigate the deployment"))
+        assertEquals(setOf("Ignore", "Assign"),
+            conversationChoices("Clark, kan jij mij vertellen of dit schema klopt?", ctx.copy(assignments = emptyList())).keys)
         val two = "Clark, investigate that deployment; meanwhile, open the second pull request."
         assertEquals(setOf("Ignore", "Both"), conversationChoices(two, ctx).keys)
         assertEquals("open the second pull request.", splitAssignment(two)?.second)

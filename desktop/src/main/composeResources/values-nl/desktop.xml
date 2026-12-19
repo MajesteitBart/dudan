@@ -122,7 +122,7 @@
     <string name="desktop_live_enable">Dudan Live aanzetten</string>
     <string name="desktop_live_enable_detail">Zet de Live-sneltoets en spraakbesturing aan.</string>
     <string name="desktop_live_allow_screen">Schermbesturing toestaan</string>
-    <string name="desktop_live_allow_screen_detail">Laat Dudan Windows zien en bedienen en tot 5 minuten lokale schermgeschiedenis bewaren zolang Live actief is. Zet dit op elk moment uit om je scherm privé te houden.</string>
+    <string name="desktop_live_allow_screen_detail">Dudan kan Windows bedienen en bewaart tot 5 minuten schermgeschiedenis op deze pc. Vraag je Clark iets over wat je ziet? Dan kan Dudan Clark in de chat een screenshot van het actieve venster sturen.</string>
     <string name="desktop_live_start">Start Live</string>
     <string name="desktop_live_stop_live">Stop Live</string>
     <string name="desktop_live_pause_mic">Microfoon pauzeren</string>

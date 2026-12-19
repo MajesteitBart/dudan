@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import nl.bartvandermeeren.dudan.desktop.liveText
+import nl.bartvandermeeren.dudan.ui.components.ImageCodec
 
 data class ConversationState(
     val active: Boolean = false,
@@ -500,10 +501,16 @@ internal class LiveConversation(
                 }
             }
 
-            val decision = decide(remaining)
+            // Freeze the source before routing can wait on the network or a second clause switches apps.
+            val toClark = addressed.containsMatchIn(remaining)
+            val consent = visuals.consentEpoch
+            val observed = visuals.latestObservation()
+            val context = if (toClark) capturePermittedClarkContext() else null
+            val reference = if (toClark && state.value.sharing && observed != null) captureClarkWindow(observed) else null
+            val decision = decide(remaining, observed)
             ensureActive()
             if (turn.number < accepted) return@launchRoute
-            apply(turn, remaining, decision)
+            apply(turn, remaining, decision, context?.takeIf { state.value.sharing && visuals.consentEpoch == consent }, reference)
         }
     }
 
@@ -590,8 +597,7 @@ internal class LiveConversation(
         }
     }
 
-    private suspend fun decide(text: String): DecisionOutput {
-        val obs = visuals.latestObservation()
+    private suspend fun decide(text: String, obs: VisualObservation?): DecisionOutput {
         val recentVisuals = visuals.recentChanges(limit = 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.activeContextRules().map { it.action }
         val ctx = ConversationContext(
@@ -802,7 +808,10 @@ internal class LiveConversation(
         }
     }
 
-    private fun apply(turn: Utterance, text: String, decision: DecisionOutput) {
+    private fun apply(
+        turn: Utterance, text: String, decision: DecisionOutput,
+        context: String?, reference: ClarkScreenshot?,
+    ) {
         when (val intent = decision.intent) {
             null -> notice(ConversationState.Notice.Routing)
             ConversationIntent.Clarify -> {
@@ -869,6 +878,17 @@ internal class LiveConversation(
                     pauseAssignment(text, decision.assignmentId)
                     return
                 }
+                if (decision.needsOtherWindow) return reply(liveText(
+                    "Bring the window you mean to the front and ask Clark again.",
+                    "Haal het bedoelde venster naar voren en stel je vraag aan Clark opnieuw.",
+                ))
+                val screenshot = if (decision.attachScreenForAgent) {
+                    if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
+                    reference?.takeIf { it.stillShared() } ?: return reply(liveText(
+                        "I couldn't capture that window. Show it again and repeat your question for Clark.",
+                        "Ik kon dat venster niet vastleggen. Laat het opnieuw zien en herhaal je vraag aan Clark.",
+                    ))
+                } else null
                 val split = splitAssignment(text)
                 if (intent == ConversationIntent.Both) {
                     val clarkClause = decision.clarkPart?.takeIf { it.isNotBlank() } ?: split?.first
@@ -876,22 +896,48 @@ internal class LiveConversation(
                     if (clarkClause.isNullOrBlank() || desktopClause.isNullOrBlank()) {
                         return notice(ConversationState.Notice.Handoff)
                     }
-                    // Capture permitted screen context AT REFERENCE TIME before desktop action switches windows!
-                    val permittedContext = capturePermittedClarkContext()
                     val isFollowUp = decision.assignmentId != null
-                    assign(clarkClause, decision.assignmentId, followUp = isFollowUp, context = permittedContext)
+                    assign(clarkClause, decision.assignmentId, isFollowUp, context, screenshot)
                     desktop(turn, desktopClause, decision.copy(intent = ConversationIntent.Start))
                 } else {
                     if (split != null) return notice(ConversationState.Notice.Handoff)
-                    val permittedContext = capturePermittedClarkContext()
-                    assign(text, decision.assignmentId, followUp = intent == ConversationIntent.FollowUp, context = permittedContext)
+                    assign(text, decision.assignmentId, intent == ConversationIntent.FollowUp, context, screenshot)
                 }
             }
             else -> desktop(turn, text, decision)
         }
     }
 
-    /** Captures concise permitted screen context (active window/process + brief visual summary, <=400 chars, zero raw screenshots/drafts). */
+    /** Capture only the visible part of the foreground window, never fall back to a monitor. */
+    private suspend fun captureClarkWindow(observed: VisualObservation): ClarkScreenshot? {
+        val consent = visuals.consentEpoch
+        val shared = { state.value.sharing && visuals.consentEpoch == consent }
+        return try {
+            val window = helper.listWindows().singleOrNull { it.focused && !it.minimized } ?: return null
+            if (window.hwnd == 0L || window.title != observed.activeWindow ||
+                window.process != observed.activeProcess || window.monitorIndex != observed.monitorIndex || !shared()
+            ) return null
+            val frame = helper.snapshotCropped(
+                HelperRect(window.x, window.y, window.width, window.height),
+                maxWidth = 1600, quality = 88, includeWindows = true, monitor = window.monitorIndex,
+            )
+            if (!shared() || frame.foregroundHwnd != window.hwnd || frame.activeWindow != window.title ||
+                frame.activeProcess != window.process || frame.monitorIndex != window.monitorIndex ||
+                frame.windows?.singleOrNull { it.focused } != window ||
+                frame.originX < window.x || frame.originY < window.y ||
+                frame.originX + frame.screenWidth > window.x + window.width ||
+                frame.originY + frame.screenHeight > window.y + window.height
+            ) return null
+            val bytes = Base64.getDecoder().decode(frame.jpegB64)
+            ClarkScreenshot(ImageCodec.prepareFast(bytes, frame.jpegB64), shared)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Text metadata only. Image bytes travel as a separate attachment. */
     internal fun capturePermittedClarkContext(): String? {
         if (!state.value.sharing) return null
         val obs = visuals.latestObservation() ?: return null
@@ -933,7 +979,7 @@ internal class LiveConversation(
         reply(caption)
     }
 
-    private fun assign(brief: String, assignmentId: String?, followUp: Boolean, context: String? = null) {
+    private fun assign(brief: String, assignmentId: String?, followUp: Boolean, context: String?, screenshot: ClarkScreenshot?) {
         val delivery = handoff ?: return notice(ConversationState.Notice.Handoff)
         val session = epoch
         val request = LiveAssignmentRequest(
@@ -941,7 +987,8 @@ internal class LiveConversation(
             brief = brief,
             followUp = followUp,
             assignmentId = assignmentId,
-            context = context,
+            context = if (screenshot == null) context else null,
+            screenshot = screenshot,
         )
         fun show(receipt: LiveReceipt) {
             if (session == epoch) {

@@ -123,7 +123,7 @@
     <string name="desktop_live_enable">Enable Dudan Live</string>
     <string name="desktop_live_enable_detail">Turns on the Live hotkey and voice control.</string>
     <string name="desktop_live_allow_screen">Allow screen control</string>
-    <string name="desktop_live_allow_screen_detail">Lets Dudan see and control Windows and keep up to 5 minutes of local screen history while active. Turn off anytime to keep your screen private.</string>
+    <string name="desktop_live_allow_screen_detail">Dudan can control Windows and keeps up to 5 minutes of screen history on this PC. If you ask Clark about what you see, Dudan can send Clark a screenshot of the active window in the chat.</string>
     <string name="desktop_live_start">Start Live</string>
     <string name="desktop_live_stop_live">Stop Live</string>
     <string name="desktop_live_pause_mic">Pause mic</string>

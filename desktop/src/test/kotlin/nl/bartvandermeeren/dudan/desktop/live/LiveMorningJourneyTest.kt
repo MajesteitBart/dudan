@@ -68,7 +68,7 @@ class LiveMorningJourneyTest {
                         context.contains("Pending desktop question") || context.contains("Acting=true") -> "Replace"
                         else -> "Start"
                     }
-                    val choices = body["questions"]!!.jsonArray.single().jsonObject["choices"]!!.jsonArray
+                    val choices = body["questions"]!!.jsonArray.first().jsonObject["choices"]!!.jsonArray
                     check(choices.any { it.jsonObject["value"] == JsonPrimitive(choice) }) { context }
                     """{"answers":[{"name":"route","type":"choice","choice":"$choice"}]}"""
                 }
@@ -102,6 +102,92 @@ class LiveMorningJourneyTest {
         val ctx = ConversationContext("", false, false, extendedIntents = true)
         assertFalse("Clarify" in conversationChoices("The other one", ctx, acting = true))
         assertFalse("Clarify" in conversationChoices("The other one", ctx.copy(pendingQuestion = "Which?")))
+    }
+
+    @Test fun visualClarkQuestionUsesOnlyTheWindowAtReferenceTime() {
+        val mock = LiveHandoffTest.Booper()
+        LiveHandoffTest().exercise(mock) {
+            val base = FakeLiveHelper()
+            val window = base.listWindows().single()
+            val source = base.snapshot().copy(foregroundHwnd = window.hwnd)
+            var changed = false
+            var captures = 0
+            val helper = object : LiveHelper by base {
+                override suspend fun snapshotCropped(
+                    crop: HelperRect, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                ): HelperFrame {
+                    assertEquals(HelperRect(window.x, window.y, window.width, window.height), crop)
+                    assertEquals(window.monitorIndex, monitor)
+                    captures++
+                    return if (changed) source.copy(foregroundHwnd = 222) else source
+                }
+            }
+            val question = "Clark, kan jij mij vertellen of dit schema klopt?"
+            val http = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val body = Json.parseToJsonElement(Buffer().apply { req.body!!.writeTo(this) }.readUtf8()).jsonObject
+                val questions = body.getValue("questions").jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content }
+                check(questions == listOf("route", "clark_view"))
+                check("data:image" !in body.toString())
+                val visual = body.getValue("input").jsonPrimitive.content.endsWith(question)
+                val view = when {
+                    visual -> "Current"
+                    body.getValue("input").jsonPrimitive.content.endsWith("the other window?") -> "Elsewhere"
+                    else -> "Text"
+                }
+                if (visual) changed = true // The user switches apps while the decision is in flight.
+                val result = """{"answers":[{"name":"clark_view","type":"choice","choice":"$view"},{"name":"route","type":"choice","choice":"Assign"}]}"""
+                Response.Builder().request(req).code(200).message("OK")
+                    .protocol(Protocol.HTTP_1_1).body(result.toResponseBody()).build()
+            }.build()
+            val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+            lateinit var speech: TranscriptReplay
+            val live = LiveSessionController(
+                scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+                prefsProvider = { prefs }, handoff = binding,
+                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+            )
+            suspend fun until(condition: () -> Boolean) {
+                withTimeout(2500) { while (!condition()) delay(5) }
+            }
+            val session = live.conversation
+            try {
+                live.applyPrefs(prefs)
+                until { live.state.value.helperRunning }
+                live.startConversation(allowApiPlanning = true)
+                until { session.visuals.latestObservation() != null }
+                speech.finish(question)
+                until { mock.photos.isNotEmpty() && engine.activity.value.isEmpty() }
+                val (id, body) = mock.photos.single()
+                val parts = body.getValue("message").jsonArray
+                assertEquals(2, parts.size)
+                assertEquals(question, parts[0].jsonObject["text"]!!.jsonPrimitive.content)
+                assertEquals("data:image/jpeg;base64," + source.jpegB64, parts[1].jsonObject["image_url"]!!.jsonObject["url"]!!.jsonPrimitive.content)
+                assertTrue(body["system_message"]!!.jsonPrimitive.content.contains("active window"))
+                assertEquals("Diagram reviewed", engine.conversation(id).value.messages.last().text)
+                assertEquals(1, engine.conversation(id).value.messages.first().images.size)
+                assertEquals(1, captures)
+
+                speech.finish(question)
+                until { session.state.value.reply.isNotEmpty() && session.state.value.thinking == 0 && captures == 2 }
+                assertEquals(1, mock.created.size)
+                changed = false
+                speech.finish("Clark, what's in the other window?")
+                until { session.state.value.thinking == 0 && captures == 3 && session.state.value.reply.isNotEmpty() }
+                assertEquals(1, mock.created.size)
+                speech.finish("Clark, investigate the deployment")
+                until { mock.runs.size == 1 }
+                assertEquals(1, mock.photos.size)
+                session.stopSharing()
+                val before = captures
+                speech.finish(question)
+                until { session.state.value.notice == ConversationState.Notice.ShareFirst }
+                assertEquals(before, captures)
+                assertEquals(2, mock.created.size)
+            } finally {
+                live.stopService()
+            }
+        }
     }
 
     @Test fun oneMorningAcrossDesktopAndTwoClarkThreads() {

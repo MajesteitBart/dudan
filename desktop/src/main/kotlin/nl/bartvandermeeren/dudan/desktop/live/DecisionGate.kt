@@ -64,6 +64,7 @@ data class DecisionOutput(
     val ruleUtterance: String? = null,
     val isAside: Boolean = false,
     val confidence: Double? = null,
+    val needsOtherWindow: Boolean = false,
 )
 
 interface DecisionBackend {

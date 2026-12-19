@@ -225,7 +225,7 @@ enum class RunOutcome { Completed, Failed, Cancelled, Interrupted }
 
 /** Normalized agent event. Hermes' Runs stream and session stream use slightly different names. */
 sealed interface AgentEvent {
-    data class RunStarted(val runId: String?) : AgentEvent
+    data class RunStarted(val runId: String?, val sessionId: String? = null) : AgentEvent
     data class TextDelta(val text: String) : AgentEvent
     data class Reasoning(val text: String) : AgentEvent
     data class ToolStarted(val tool: String, val preview: String?) : AgentEvent
@@ -247,7 +247,10 @@ object AgentEventParser {
         // Runs stream frames carry the name inside the payload; session streams use the SSE event line.
         val name = sseEventName?.takeIf { it.isNotBlank() && it != "message" } ?: o.str("event") ?: return null
         return when (name) {
-            "run.started" -> AgentEvent.RunStarted(o.str("run_id"))
+            "run.started" -> AgentEvent.RunStarted(
+                (o["run_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
+                o.str("session_id"),
+            )
             "message.delta", "assistant.delta" -> o.str("delta")?.let { AgentEvent.TextDelta(it) }
             "reasoning.available" -> o.str("text")?.takeIf { it.isNotEmpty() }?.let { AgentEvent.Reasoning(it) }
             "tool.progress" ->
