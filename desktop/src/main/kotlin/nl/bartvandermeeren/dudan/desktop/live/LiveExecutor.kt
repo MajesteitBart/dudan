@@ -30,6 +30,9 @@ internal class LiveExecutor(
     private var lastKey: Pair<Long, String>? = null
     private var keyCount = 0
     private var noProgress = 0
+    private var consecutiveWaits = 0
+    private var totalWaitMs = 0L
+    private var consecutiveRejections = 0
     private var confirmedAtStart = progress.confirmed
     private var observation = 0
     private var screenProblem: ExecutionIssue? = null
@@ -105,12 +108,27 @@ internal class LiveExecutor(
     val atCallLimit get() = budget.calls >= budget.limit
     val needsProof get() = noProgress >= MAX_STALLED_ROUNDS
 
-    // A round at the boundary may still dispatch an input. Give it a fresh observation
-    // and a chance to prove the effect before permitting any further input.
-    fun finishRound(acted: Boolean): Boolean {
-        noProgress = if (progress.confirmed == confirmedAtStart) noProgress + 1 else 0
+    // Waiting and pre-dispatch refusals neither prove an effect nor consume the
+    // action budget. Each has a separate bound, including very short repeated waits.
+    fun finishRound(acted: Boolean, waitMs: Long = 0L, staleTarget: Boolean = false): String? {
+        val advanced = progress.confirmed != confirmedAtStart
         confirmedAtStart = progress.confirmed
-        return needsProof && !acted
+        if (advanced) noProgress = 0
+        if (advanced || acted || waitMs == 0L) {
+            consecutiveWaits = 0
+            totalWaitMs = 0L
+        }
+        if (advanced || acted || !staleTarget) consecutiveRejections = 0
+        if (!acted && staleTarget) {
+            return if (++consecutiveRejections >= MAX_REJECTIONS) "stale_target" else null
+        }
+        if (!acted && waitMs > 0) {
+            totalWaitMs += waitMs
+            return if (++consecutiveWaits >= MAX_WAITS || totalWaitMs >= MAX_WAIT_MS) "wait_limit" else null
+        }
+        if (!advanced) noProgress++
+        // A final delivered input still gets a fresh observation to prove its effect.
+        return if (needsProof && !acted) "no_progress" else null
     }
 
     private fun verified(result: String, remaining: String = "") {
@@ -126,6 +144,9 @@ internal class LiveExecutor(
 
     private companion object {
         const val MAX_STALLED_ROUNDS = 8
+        const val MAX_REJECTIONS = 3
+        const val MAX_WAITS = 32
+        const val MAX_WAIT_MS = 45_000L
     }
 
     fun traceCalls() {

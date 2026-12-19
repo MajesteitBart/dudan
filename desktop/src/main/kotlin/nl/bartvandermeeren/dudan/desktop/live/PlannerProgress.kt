@@ -149,6 +149,10 @@ internal class PlannerProgress {
         needsResumeCheck = unverified.isNotEmpty()
         LiveTrace.current()?.event("executor.checkpoint", "reason" to reason, "confirmed" to confirmed,
             "delivered" to delivered, "calls" to budget.calls, "limit" to budget.limit)
+        if (reason == "stale_target") return liveText(
+            "The target changed three times before I could act. Which window or control should I use now?",
+            "Het doel veranderde drie keer voordat ik kon handelen. Welk venster of onderdeel moet ik nu gebruiken?",
+        )
         val count = when (delivered) {
             0 -> liveText("I haven't verified a step yet.", "Ik heb nog geen stap kunnen bevestigen.")
             1 -> if (confirmed == 1) liveText("I verified one action.", "Ik heb één actie bevestigd.")
@@ -158,6 +162,7 @@ internal class PlannerProgress {
         val why = when (reason) {
             "call_limit" -> liveText("I reached the limit of ${budget.limit} planner calls for this run.",
                 "Ik heb de limiet van ${budget.limit} planneraanvragen voor deze beurt bereikt.")
+            "wait_limit" -> liveText("I'm still waiting for the screen to change.", "Ik wacht nog op een verandering op het scherm.")
             "no_command" -> liveText("I couldn't find the next step.", "Ik kon de volgende stap niet bepalen.")
             "deadline" -> liveText("The planner timed out.", "De planner reageerde te laat.")
             else -> liveText("I couldn't verify further progress.", "Ik kon geen verdere voortgang vaststellen.")

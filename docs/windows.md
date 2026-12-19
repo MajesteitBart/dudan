@@ -115,6 +115,8 @@ Local troubleshooting files `live-timing.log` and `live-timing.previous.log` in 
 
 After acting, Live checks each requested outcome before reporting completion. It compares the views before and after a drag or drawing stroke and waits for Windows to confirm that a mark appeared. If a part is blocked, Live names it and explains why.
 
+Live pauses after 32 consecutive waits or 45 seconds of waiting, whichever comes first. If the target changes three times in a row before Live can act, it asks which window or control to use.
+
 If Live stops seeing progress or the planner times out, it tells you how many actions it could verify. In a hands-free conversation, say “continue” to have Live check the current screen and pick up the unfinished work. A new task or ending screen sharing clears the checkpoint.
 
 Live pauses after 512 planner calls in one run, including checks and retries. A correction or a request to continue starts a new run and keeps the task checkpoint. There is no session spending limit. Live settings show the session's planner calls, screenshots sent and estimated cost. The estimate uses local rates and can differ from your provider's bill. Stop Live when you're finished.

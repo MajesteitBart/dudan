@@ -1539,6 +1539,8 @@ class LiveSessionController(
         var sawAnyActionInTurn = false
         val stalled get() = retryEmpty || consecutiveNoteUpdates > 1 || executor.needsReasoning
         var retryEmpty = false
+        var requestedWaitMs = 0L
+        var staleTarget = false
         val sendingMessage = task.sendingMessage
         var messageSent = false
         var drewAnnotation = false
@@ -2621,6 +2623,9 @@ class LiveSessionController(
                 })
                 if (run.actedOnFrame) run.lastMessageText = null
                 run.actedOnFrame = false
+                run.requestedWaitMs = 0L
+                run.staleTarget = false
+                val roundStarted = System.nanoTime()
                 try {
                     runSinglePlannerIteration(run, iteration, plannerPrefs)
                 } catch (_: MissingGestureView) {
@@ -2638,8 +2643,13 @@ class LiveSessionController(
                 }
                 if (run.finished || run.escalatedToAgent) break
                 if (run.executor.issue?.uncertain == true && !run.sawAnyActionInTurn) break
-                if (run.executor.atCallLimit || run.executor.finishRound(run.actedOnFrame)) {
-                    checkpoint(if (run.executor.atCallLimit) "call_limit" else "no_progress")
+                // Wait commands already include time since capture. Count that interval
+                // once, including slow planning when it exceeds the requested delay.
+                val waitMs = if (run.requestedWaitMs > 0) maxOf(run.requestedWaitMs, elapsedMs(roundStarted)) else 0L
+                val stop = if (run.executor.atCallLimit) "call_limit"
+                    else run.executor.finishRound(run.actedOnFrame, waitMs, run.staleTarget)
+                if (stop != null) {
+                    checkpoint(stop)
                     break
                 }
                 // Close-ups and notes share a limited number of read-only turns.
@@ -2952,7 +2962,7 @@ class LiveSessionController(
                     if (event.command is LiveCommand.Done) run.needsNavigationSettle = true
                 }
                 LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
-            } else if ((run.executor.needsProof || run.executor.atCallLimit) &&
+            } else if ((run.executor.atCallLimit || run.executor.needsProof && event.command !is LiveCommand.Wait) &&
                 event.command !is LiveCommand.Done && event.command !is LiveCommand.AskUser &&
                 event.command !is LiveCommand.Say && event.command !is LiveCommand.TaskTitle
             ) {
@@ -3020,7 +3030,10 @@ class LiveSessionController(
                 run.focusedWindow = null
                 run.discardRemainingInTurn = true
             }
-            if (cmd is LiveCommand.Wait) run.discardRemainingInTurn = true
+            if (cmd is LiveCommand.Wait) {
+                run.requestedWaitMs = cmd.ms
+                run.discardRemainingInTurn = true
+            }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             checkExecutionCurrent(run.execGen)
@@ -3591,6 +3604,7 @@ class LiveSessionController(
     private suspend fun reobserve(run: PlannerRunState, problem: ExecutionIssue) {
         checkExecutionCurrent(run.execGen)
         run.executor.recordFailure(problem)
+        run.staleTarget = problem.reason == "stale_target" && !problem.uncertain
         run.lastMessageText = null
         run.sawAnyActionInTurn = true
         run.discardRemainingInTurn = true
