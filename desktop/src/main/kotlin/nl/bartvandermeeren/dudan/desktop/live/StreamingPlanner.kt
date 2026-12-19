@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -91,6 +92,22 @@ private fun PlannerRequest.requireGestureViews() {
 }
 
 internal class PlannerDeadline(val reason: String) : java.io.IOException("Planner deadline: $reason")
+
+// Three times p95 time to first text, rounded up to 100 ms. Selection and step
+// verification share a model. Other configurations use the normal stream timers.
+internal enum class StepDeadline(val limitMs: Long, private val model: String) {
+    FAST_VERIFY(1_700, LivePrefs.DEFAULT_DECISION_MODEL),
+    SELECT(1_700, LivePrefs.DEFAULT_DECISION_MODEL),
+    PARALLEL_PLAN(4_000, LivePrefs.DEFAULT_PLANNER_MODEL),
+    GOAL_REVIEW(4_500, LivePrefs.DEFAULT_PLANNER_MODEL);
+
+    fun appliesTo(payload: JsonObject, prefs: LivePrefs, bearer: String): Boolean =
+        StreamingPlanner.shouldPreferApiKeyForPriority(prefs) && bearer == prefs.openAiApiKey.trim() &&
+            payload["service_tier"] == JsonPrimitive("priority") && payload["model"] == JsonPrimitive(model) &&
+            (payload["reasoning"] as? JsonObject)?.get("effort") == JsonPrimitive("none")
+}
+
+internal class StepTimedOut(val deadline: StepDeadline, val elapsedMs: Long) : Exception()
 
 internal class PlannerContextFull : IllegalStateException("Planner context full")
 
@@ -207,21 +224,46 @@ class StreamingPlanner(
 
     // One clock spans the handshake, transport fallback and compact retry. Cancelling this
     // scope interrupts both channel receives and blocked HTTP reads via the reader job.
-    private inner class RequestClock(val budget: PlannerCallBudget?, private val queuedAt: Long) {
+    private inner class RequestClock(
+        val budget: PlannerCallBudget?,
+        private val queuedAt: Long,
+        private val deadline: StepDeadline?,
+        private val scope: CoroutineScope,
+        private val timeout: (StepTimedOut) -> Unit,
+    ) {
         private val started = System.nanoTime()
         private val firstToken = CompletableDeferred<Unit>()
         @Volatile private var lastToken = started
         var timing: PlannerTiming? = null
             private set
 
-        fun beginAttempt() {
+        private var firstOutputTimer: Job? = null
+
+        fun finishAttempt() {
+            firstOutputTimer?.cancel()
             timing?.finish()
+        }
+
+        fun beginAttempt() {
+            finishAttempt()
             timing = LiveTrace.current()?.let { PlannerTiming(it, queuedAt, (started - queuedAt) / 1_000_000L) }
+        }
+
+        // Use the actual outgoing fields, including any effort change on a compact retry.
+        // Observe first text at the transport, even while the executor awaits another stream.
+        fun sent(payload: JsonObject, prefs: LivePrefs, bearer: String) {
+            val cap = deadline ?: return
+            if (firstToken.isCompleted || !cap.appliesTo(payload, prefs, bearer)) return
+            val sentAt = System.nanoTime()
+            firstOutputTimer = scope.launch(Dispatchers.Default) {
+                delay(cap.limitMs - elapsedMs(sentAt))
+                if (!firstToken.isCompleted) timeout(StepTimedOut(cap, elapsedMs(sentAt)))
+            }
         }
 
         fun token() {
             lastToken = System.nanoTime()
-            firstToken.complete(Unit)
+            if (firstToken.complete(Unit)) firstOutputTimer?.cancel()
         }
 
         suspend fun watch(iteration: Int) {
@@ -246,11 +288,11 @@ class StreamingPlanner(
     // Keep generation and trace context. A blocked provider cannot hold the caller
     // past its step deadline while the transport unwinds on the IO dispatcher.
     internal suspend fun stepEvents(
-        request: PlannerRequest, prefs: LivePrefs, budget: PlannerCallBudget,
+        request: PlannerRequest, prefs: LivePrefs, budget: PlannerCallBudget, deadline: StepDeadline?,
     ): ReceiveChannel<PlannerEvent> {
         val context = currentCoroutineContext()
         context.ensureActive()
-        return streamPlan(request, prefs, budget).produceIn(CoroutineScope(context + activeStreams))
+        return streamPlan(request, prefs, budget, deadline).produceIn(CoroutineScope(context + activeStreams))
     }
 
     // Only the transport keeps working. No references to the controller, its input
@@ -267,10 +309,16 @@ class StreamingPlanner(
 
     fun streamPlan(request: PlannerRequest, prefs: LivePrefs): Flow<PlannerEvent> = streamPlan(request, prefs, null)
 
-    internal fun streamPlan(request: PlannerRequest, prefs: LivePrefs, budget: PlannerCallBudget?): Flow<PlannerEvent> = channelFlow {
+    internal fun streamPlan(
+        request: PlannerRequest, prefs: LivePrefs, budget: PlannerCallBudget?, deadline: StepDeadline? = null,
+    ): Flow<PlannerEvent> = channelFlow {
         val queuedAt = System.nanoTime()
         withContext(Dispatchers.IO) {
-            val clock = RequestClock(budget, queuedAt)
+            val clock = RequestClock(budget, queuedAt, deadline, this) { timeout ->
+                // Release the consumer even if a blocked provider takes time to unwind.
+                this@channelFlow.close(timeout)
+                cancel()
+            }
             val watchdog = launch(Dispatchers.Default) { clock.watch(request.iteration) }
             try {
                 streamWithRetry(request, prefs, clock).collect {
@@ -279,7 +327,7 @@ class StreamingPlanner(
                 }
             } finally {
                 watchdog.cancel()
-                clock.timing?.finish()
+                clock.finishAttempt()
             }
         }
     }
@@ -402,6 +450,7 @@ class StreamingPlanner(
                 activeWsKey = null
                 throw WebSocketFallbackException("send", "WebSocket send failed")
             }
+            clock.sent(payload, prefs, bearer)
             clock.timing?.sent()
             trace = LiveTrace.current()?.request("planner.ws", payload)
             clock.timing?.callId = trace?.callId ?: -1
@@ -610,6 +659,7 @@ class StreamingPlanner(
         // cancelled immediately on a redirect and closes the socket from the caller.
         val readerJob = Job(currentCoroutineContext()[Job])
         readerJob.invokeOnCompletion { call.cancel() }
+        clock.sent(payload, prefs, bearer)
         val trace = LiveTrace.current()?.request("planner.sse", payload)
         clock.timing?.callId = trace?.callId ?: -1
         var outcome = "ok"
