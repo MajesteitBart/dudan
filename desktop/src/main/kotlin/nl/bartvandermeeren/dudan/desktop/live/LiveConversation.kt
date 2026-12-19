@@ -155,6 +155,10 @@ internal class LiveConversation(
     private val deciding = mutableMapOf<Long, Job>()
     private data class HeldGoal(val order: Long, val instruction: String, val goal: GoalStack.Goal, val replaced: Boolean)
     private var heldGoal: HeldGoal? = null
+    private data class DesktopRequest(
+        val order: Long, val goalId: Long, val text: String, val speechEndMs: Long, val finalAtMs: Long,
+    )
+    private var previousRequest: DesktopRequest? = null
     private var lastInstruction = ""
     private var accepted = 0L
         set(value) {
@@ -197,6 +201,10 @@ internal class LiveConversation(
         var omitSpeech = approval?.sendMessage == false
         var revision = 0
         var latest = ""
+        var speechStartMs = 0L
+        var finalAtMs = 0L
+        var held = false
+        var stopped = false
         var dictationGoal: Long? = null
         var focusUncertain = false
         var focusedHwnd: Long? = null
@@ -664,6 +672,7 @@ internal class LiveConversation(
      */
     fun invalidatePending(keepSpeech: Boolean = false, physicalEventMs: Long = 0L) {
         expiredTurn = null
+        previousRequest = null
         ruleEngine.invoked(null)
         heldGoal = null
         lastInstruction = ""
@@ -790,10 +799,12 @@ internal class LiveConversation(
         }
         turn.revision = revision
         turn.latest = text
+        if (timing.speechStartMs > 0) turn.speechStartMs = timing.speechStartMs
+        if (final) turn.finalAtMs = nowMs()
         // A commit can reach us on a partial before the final, and timing can
         // be absent on a later revision. An uncommitted pause is not the end.
         if (timing.speechStartMs in 1..takeoverAtMonoMs) turn.takenOver = true
-        if (timing.committedMs > 0 && turn.committedEndMs == 0L) {
+        if ((timing.committedMs > 0 || final) && turn.committedEndMs == 0L) {
             turn.committedEndMs = timing.speechEndMs.takeIf { it > 0 } ?: timing.committedMs
         }
         if (!localCommandsOnly && (addressed.containsMatchIn(text) || hasActiveClarkLead(turn))) {
@@ -852,7 +863,11 @@ internal class LiveConversation(
             // They can remove authority or stop sharing, never start an action.
             if ((earlyActionableClause != null || text.endsWith('.')) &&
                 BilingualClauseAnalyzer.isInterruptionCue(text) && interrupt(text, turn.number)
-            ) return
+            ) {
+                turn.stopped = BilingualClauseAnalyzer.isHardStop(text)
+                turn.held = !turn.stopped
+                return
+            }
             if (localCommandsOnly || parsingRule != null || matchesStableTrigger(clause) ||
                 earlyActionableClause?.let(matchesStableTrigger) == true
             ) return
@@ -878,7 +893,12 @@ internal class LiveConversation(
             acknowledge(turn, Outcome.Acted)
             return stopSharing()
         }
-        if (text.length <= 2000 && stopOrHold(turn, text)) return acknowledge(turn, Outcome.Acted, reason = RouteReason.Withdrawal)
+        if (text.length <= 2000 && BilingualClauseAnalyzer.isInterruptionCue(text)) {
+            val stop = BilingualClauseAnalyzer.isHardStop(text)
+            val decision = localDecision(if (stop) ConversationIntent.Cancel else ConversationIntent.Hold)
+            apply(turn, text, decision)
+            return acknowledge(turn, decision.outcome(), reason = decision.reason)
+        }
         // Reconcile before any branch can consume the final, including navigation,
         // approvals and rules. A late commit cannot move the last voiced frame.
         val ended = timing.speechEndMs.takeIf { it > 0 } ?: turn.committedEndMs.takeIf { it > 0 } ?: timing.emittedMs
@@ -1029,14 +1049,6 @@ internal class LiveConversation(
         }
     }
 
-    private fun stopOrHold(turn: Utterance, text: String): Boolean {
-        if (!BilingualClauseAnalyzer.isInterruptionCue(text)) return false
-        turn.focusing?.cancel()
-        unfinished.values.forEach { it.focusing?.cancel() }
-        apply(turn, text, localDecision(ConversationIntent.Cancel))
-        return true
-    }
-
     /** Local PCM cues may withdraw work. Only a final instruction can start a replacement. */
     fun interrupt(text: String, order: Long = sequence): Boolean {
         if (!active || state.value.paused || !state.value.connected || order < accepted) return false
@@ -1054,13 +1066,15 @@ internal class LiveConversation(
         approvals.invalidate()
         release()
         trace("turn.interrupt")
+        memory.task.sendingMessage = false
         if (BilingualClauseAnalyzer.isHardStop(text)) {
             goals.suspendCurrent()
             clearPendingQuestion()
             memory.steer("cancel", "")
             currentRisk = ActionRisk.Safe
+            previousRequest = null
+            reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
         }
-        reply(liveText("Task stopped. Still listening.", "Taak gestopt. Ik luister nog."))
         return true
     }
 
@@ -1194,6 +1208,18 @@ internal class LiveConversation(
     private fun expectsDictation() = !localCommandsOnly && state.value.sharing &&
         (pendingDetail == MissingDetail.Content || (memory.task.dictating && (acting() || nowMs() < recentTaskUntilMs)))
 
+    private fun precedingRequest(turn: Utterance, goal: GoalStack.Goal?, working: Boolean): String {
+        val previous = previousRequest ?: return ""
+        if (turn.number != previous.order + 1 || previous.goalId != goal?.id || turn.takenOver ||
+            currentRisk != ActionRisk.Safe || memory.task.sendingMessage ||
+            (!working && !turn.held && memory.task.plannerProgress.delivered > 0)
+        ) return ""
+        // Prefer the audio timeline over variable transcription and decision latency.
+        val gap = if (turn.speechStartMs > 0 && previous.speechEndMs > 0)
+            turn.speechStartMs - previous.speechEndMs else turn.startedAtMs - previous.finalAtMs
+        return previous.text.takeIf { gap in 0..PENDING_LEAD_ONSET_GAP_MS }.orEmpty()
+    }
+
     private fun decisionInput(
         text: String, turn: Utterance, stableClause: String?, hadApproval: Boolean, working: Boolean, allowRule: Boolean,
         deadlineNanos: Long, onUncertain: ((DecisionOutput) -> Unit)?,
@@ -1216,6 +1242,7 @@ internal class LiveConversation(
                 currentRisk == ActionRisk.Safe && !memory.task.sendingMessage
         }?.second.orEmpty()
         val ctx = ConversationContext(
+            previousRequest = precedingRequest(turn, goal, working),
             pendingDetail = pendingDetail,
             dictationField = if (state.value.sharing && (previousWasDictation || pendingDetail == MissingDetail.Content))
                 field?.describe(window) ?: goal?.observed?.selection?.role?.take(40) ?: "unknown" else "",
@@ -1353,7 +1380,7 @@ internal class LiveConversation(
         if (!state.value.sharing || !StableClausePolicy.stillPresent(text, prefix) || text.length > 2000 ||
             hasActiveClarkLead(turn) || hasActiveRuleLead(turn) || turn.omitSpeech ||
             turn.focusUncertain || turn.executedPrefix != null || turn.focusedHwnd != null ||
-            matchesStableTrigger(prefix) || expectsDictation()
+            matchesStableTrigger(prefix)
         ) return
         provisional.offer(turn.number, prefix) {
             scope.launch(routing + LiveTrace.context(), start = CoroutineStart.UNDISPATCHED) {
@@ -1364,8 +1391,12 @@ internal class LiveConversation(
                     !state.value.sharing || state.value.paused || turn.number < sequence
                 ) return@launch
                 if (working && result.intent == null) return@launch withdraw(turn, unavailable = true)
+                if (expectsDictation() && !result.continuesRequest &&
+                    result.intent !in setOf(ConversationIntent.Cancel, ConversationIntent.Hold, ConversationIntent.Retarget)
+                ) return@launch
                 when (StableClausePolicy.effect(result, working)) {
                     StableClausePolicy.Effect.Wait -> return@launch
+                    StableClausePolicy.Effect.Hold -> return@launch hold(turn, final = false)
                     StableClausePolicy.Effect.Withdraw -> {
                         apply(turn, text, result.copy(intent = ConversationIntent.Cancel))
                         return@launch
@@ -1403,7 +1434,7 @@ internal class LiveConversation(
                         goals.suspendCurrent()
                     }
                 }
-                if (sensitive || turn.omitSpeech || turn.approval != null || result.risk != ActionRisk.Safe ||
+                if (result.continuesRequest || sensitive || turn.omitSpeech || turn.approval != null || result.risk != ActionRisk.Safe ||
                     isConsequentialUtterance(turn.latest) || matchesStableTrigger(prefix)
                 ) return@launch
                 probe(turn, stable.trim(), prefix.takeIf { actionable })
@@ -1505,7 +1536,31 @@ internal class LiveConversation(
         }
     }
 
+    /** Stop input and revoke approval without retiring the goal, checkpoint or replay guard. */
+    private fun hold(turn: Utterance, final: Boolean) {
+        if (!turn.held) {
+            turn.held = true
+            accepted = maxOf(accepted, turn.number)
+            approvals.invalidate()
+            memory.task.sendingMessage = false
+            release()
+            replies?.cancel()
+            turn.focusing?.cancel()
+            unfinished.values.filter { it.number <= turn.number }.forEach { it.focusing?.cancel() }
+            controls?.clear()
+            visuals.invalidateActions("steering")
+        }
+        if (final) {
+            heldGoal = null
+            reply(liveText("I paused. Should I stop this task?", "Ik heb gepauzeerd. Zal ik deze taak stoppen?"),
+                ConversationState.ReplyKind.Question)
+        }
+    }
+
     private fun withdraw(turn: Utterance, unavailable: Boolean = false) {
+        if (turn.stopped) return
+        turn.stopped = true
+        previousRequest = null
         if (acting() || goals.current != null) recentTaskUntilMs = nowMs() + FOLLOW_UP_TIMEOUT_MS
         accepted = maxOf(accepted, turn.number)
         heldGoal = null
@@ -1575,6 +1630,7 @@ internal class LiveConversation(
             }
             ConversationIntent.Rule -> return // Handled during final routing, before apply.
             ConversationIntent.Cancel -> withdraw(turn)
+            ConversationIntent.Hold -> hold(turn, final = true)
             ConversationIntent.WholeScreenQuestion -> {
                 if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
                 clearPendingQuestion()
@@ -1680,7 +1736,10 @@ internal class LiveConversation(
         if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
         val returning = decision.returnGoalId?.let { goals.find(it) ?: return notice(ConversationState.Notice.Routing) }
         val currentlyActing = acting()
-        val replaced = heldGoal?.takeIf { it.order == turn.number }?.replaced == true
+        val held = heldGoal?.takeIf { it.order == turn.number }
+        if (decision.continuesRequest && held?.replaced == true && goals.current == null)
+            goals.begin(held.instruction, false, held.goal)
+        val replaced = held?.replaced == true && !decision.continuesRequest
         heldGoal = null
         val standaloneLocal = grammar.matchAction(text) != null
         val moreDictation = decision.intent == ConversationIntent.Dictate && turn.dictationGoal != null &&
@@ -1688,7 +1747,7 @@ internal class LiveConversation(
         val requestedText = decision.dictationMode == DictationMode.RequestedText
         val correction = when {
             returning != null || replaced -> false
-            moreDictation || requestedText -> true
+            moreDictation || requestedText || decision.continuesRequest -> true
             decision.intent == ConversationIntent.Replace || decision.intent == ConversationIntent.Retarget -> false
             decision.intent == ConversationIntent.SendMessage -> currentlyActing || state.value.pendingQuestion.isNotBlank()
             // After a stop there is nothing left to correct. Start fresh so the stopped work stays context only.
@@ -1703,12 +1762,16 @@ internal class LiveConversation(
             returning == null && turn.approval == null && decision.intent == ConversationIntent.Start)
         val goal = memory.steer(if (correction) "correct" else "start", text) ?: return
         goals.begin(text, correction, returning)
+        previousRequest = goals.current?.takeIf { rule == null && decision.risk == ActionRisk.Safe }?.let {
+            DesktopRequest(turn.number, it.id, text, turn.committedEndMs, turn.finalAtMs)
+        }
         if (currentlyActing || turn.approval != null || returning != null) controls?.clear()
         else controls?.handoff(turn.number)
         // An ordinary correction can withdraw the request. Only the semantic send decision
         // can keep the countdown on a clarification, never the previous risk level alone.
         memory.task.sendingMessage = decision.intent == ConversationIntent.SendMessage && turn.approval == null
-        memory.task.dictating = decision.intent == ConversationIntent.Dictate
+        memory.task.dictating = decision.intent == ConversationIntent.Dictate ||
+            (decision.continuesRequest && memory.task.dictating)
         if (!memory.task.dictating) memory.task.dictationField = null
         recentTaskUntilMs = nowMs() + FOLLOW_UP_TIMEOUT_MS
         accepted = turn.number
@@ -1750,10 +1813,11 @@ internal class LiveConversation(
         ruleEngine.invoked(rule)
         lastInstruction = instruction
         execute(instruction, decision.copy(risk = currentRisk,
-            resumeFromObservation = moreDictation || requestedText || decision.resumeFromObservation))
+            resumeFromObservation = moreDictation || requestedText || decision.continuesRequest || decision.resumeFromObservation))
     }
 
     internal fun taskFinished() {
+        previousRequest = null
         recentTaskUntilMs = nowMs() + FOLLOW_UP_TIMEOUT_MS
         clearPendingQuestion()
     }

@@ -2560,7 +2560,7 @@ class LiveSessionController(
             effectiveGoal = effectiveGoal,
             correctionNote = correctionNote,
             decisionRisk = decision.risk,
-            dictating = decision.intent == ConversationIntent.Dictate,
+            dictating = decision.intent == ConversationIntent.Dictate || (decision.continuesRequest && task.dictating),
             dictationMode = decision.dictationMode,
             turnStarted = turnStarted,
             prefetchedUia = prefetchedUia,

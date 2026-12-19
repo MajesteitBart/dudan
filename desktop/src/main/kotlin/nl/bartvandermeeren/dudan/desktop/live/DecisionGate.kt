@@ -107,7 +107,7 @@ enum class DictationMode { RequestedText, Continuation, Paragraph, Line }
 internal enum class RouteReason {
     Local, Unavailable, Uncertain, SecondOpinion, Clarification, Restatement, DesktopAgreement,
     RequestedText, ContinuedText, ParagraphBreak, LineBreak, Dictation, Withdrawal, SideTalk, Aside,
-    Assignment, Direct,
+    Assignment, Direct, Held, ContinuedRequest,
 }
 
 data class DecisionInput(
@@ -155,12 +155,15 @@ data class DecisionOutput(
     val missingDetail: MissingDetail? = null,
     val combinedDesktop: Boolean = false,
     val dictationMode: DictationMode? = null,
+    val continuesRequest: Boolean = false,
 )
 
 internal val DecisionOutput.reason: RouteReason
     get() = when {
         intent == null -> RouteReason.Unavailable
         needsRepeat -> RouteReason.Uncertain
+        intent == ConversationIntent.Hold -> RouteReason.Held
+        continuesRequest -> RouteReason.ContinuedRequest
         secondOpinionIntent != null && provider == "openai-decisions" -> RouteReason.SecondOpinion
         combinedDesktop -> RouteReason.DesktopAgreement
         intent == ConversationIntent.Replace && resumeFromObservation -> RouteReason.Restatement

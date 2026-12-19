@@ -21,6 +21,7 @@ enum class ConversationIntent(val description: String) {
     Correct("The speaker answers a desktop question, refines the target or adds a step. Keep compatible unfinished work."),
     Consequential("A desktop task or correction involving sending external messages/emails, deleting/wiping files, publishing, buying/paying, merging, or changing permissions. For saving or editing local files choose the appropriate routine desktop intent."),
     Cancel("The speaker clearly asks to abandon or hold the current desktop task. Ignore casual asides and hesitation. Keep listening."),
+    Hold("Pause input while preserving progress until the speaker clarifies."),
     End("Explicitly end the listening session itself."),
     Hide("Revoke screen access, keep listening."),
     Question("Answer a question for Dudan without changing the current work."),
@@ -91,6 +92,8 @@ data class ConversationContext(
     val pendingDetail: MissingDetail? = null,
     /** Coarse focus evidence only. Field names, values and native IDs stay local. */
     val dictationField: String = "",
+    /** Immediately preceding, unfinished desktop request within the speech onset gap. */
+    val previousRequest: String = "",
 ) {
     val awaitingText get() = pendingQuestion.isNotBlank() && pendingDetail == MissingDetail.Content
     // The planner can also ask for missing text, without a structured detail.
@@ -154,7 +157,7 @@ internal fun conversationChoices(
             ConversationIntent.SendMessage -> ctx.extendedIntents && !ctx.partial && !ctx.pending
             ConversationIntent.Rule -> ctx.extendedIntents && ctx.allowRule && !ctx.partial
             ConversationIntent.Consequential -> !ctx.partial
-            ConversationIntent.ApprovalAllow, ConversationIntent.PauseAssignment -> false
+            ConversationIntent.ApprovalAllow, ConversationIntent.PauseAssignment, ConversationIntent.Hold -> false
             ConversationIntent.ApprovalDeny, ConversationIntent.Decline -> ctx.pending && !ctx.partial
             ConversationIntent.Assign, ConversationIntent.Both, ConversationIntent.FollowUp,
             ConversationIntent.Result, ConversationIntent.MissingScreen -> false
@@ -194,7 +197,7 @@ private fun JsonArrayBuilder.addChoice(name: String, instructions: String, optio
 internal fun DecisionOutput.outcome() = when {
     needsRepeat -> ConversationState.Outcome.Repeat
     intent == null -> ConversationState.Outcome.Skipped
-    intent == ConversationIntent.Clarify -> ConversationState.Outcome.Asked
+    intent == ConversationIntent.Clarify || intent == ConversationIntent.Hold -> ConversationState.Outcome.Asked
     intent == ConversationIntent.Ignore || intent == ConversationIntent.SideTalk -> ConversationState.Outcome.Aside
     else -> ConversationState.Outcome.Acted
 }
@@ -282,7 +285,8 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
         }
         try {
             ensureActive()
-            val jevChoices = choices.keys + if (ctx.partial) emptySet() else setOf("Clarify")
+            val jevChoices = choices.keys + (if (ctx.partial) emptySet() else setOf("Clarify")) +
+                (if ("Cancel" in choices) setOf("Hold") else emptySet())
             decisions.route(prefs, input, split, ::openAiPayload, jevChoices) { answer, provider ->
                 val value = answer.requiredText("choice")
                 require(value in if (provider == "openai-decisions") choices.keys else jevChoices)
@@ -333,6 +337,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     returnGoalId = returning,
                     missingDetail = detail,
                     dictationMode = dictationMode,
+                    continuesRequest = provider != "openai-decisions" && answer["continuesRequest"] == JsonPrimitive(true),
                     combinedDesktop = provider != "openai-decisions" && answer["combinedDesktop"] == JsonPrimitive(true),
                     resumeFromObservation = provider != "openai-decisions" && intent == ConversationIntent.Replace &&
                         answer["checkRestatement"] == JsonPrimitive(true),

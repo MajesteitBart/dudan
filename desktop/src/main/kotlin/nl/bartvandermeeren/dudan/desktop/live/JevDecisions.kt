@@ -32,7 +32,11 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
             val stop = BilingualClauseAnalyzer.isInterruptionCue(input.utterance)
             return DecisionOutput(
                 stop, if (stop) LiveRoute.ScreenAction else LiveRoute.Ignore, ActionRisk.Safe,
-                intent = if (stop) ConversationIntent.Cancel else ConversationIntent.Ignore,
+                intent = when {
+                    BilingualClauseAnalyzer.isHardStop(input.utterance) -> ConversationIntent.Cancel
+                    stop -> ConversationIntent.Hold
+                    else -> ConversationIntent.Ignore
+                },
             )
         }
         val direct = prefs.typeSafeApiKey.trim().takeIf { prefs.conversationProvider == ConversationProvider.Automatic }.orEmpty()

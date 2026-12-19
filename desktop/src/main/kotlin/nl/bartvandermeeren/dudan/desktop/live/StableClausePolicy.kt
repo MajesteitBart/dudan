@@ -9,7 +9,7 @@ internal fun interface StableClauseSink {
 
 /** A decision can withdraw authority early. It can never create authority early. */
 internal object StableClausePolicy {
-    enum class Effect { Wait, Withdraw, Redirect, Start }
+    enum class Effect { Wait, Hold, Withdraw, Redirect, Start }
 
     fun stillPresent(transcript: String, prefix: String): Boolean =
         prefix.isNotBlank() && transcript.startsWith(prefix, true) &&
@@ -18,6 +18,7 @@ internal object StableClausePolicy {
     fun effect(decision: DecisionOutput, acting: Boolean): Effect {
         if (!decision.forMe || decision.route != LiveRoute.ScreenAction) return Effect.Wait
         return when (decision.intent) {
+            ConversationIntent.Hold -> Effect.Hold
             ConversationIntent.Cancel, ConversationIntent.Retarget -> Effect.Withdraw
             ConversationIntent.Correct, ConversationIntent.Replace -> if (acting) Effect.Redirect else Effect.Start
             ConversationIntent.Start -> if (acting) Effect.Wait else Effect.Start

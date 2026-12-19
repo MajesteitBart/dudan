@@ -20,6 +20,7 @@ internal fun JsonObject.jevReply(
     assignmentProbability: Double = 0.96, distribution: Map<String, Double>? = null,
     detail: String = "none", restatement: Double = 0.0,
     dictationTurn: String = "other", dictationProbability: Double = 0.97,
+    continuation: Double = 0.0,
 ): String {
     val questions = getValue("questions").jsonObject
     fun choice(key: String, value: String, top: Double) = buildJsonObject {
@@ -44,6 +45,7 @@ internal fun JsonObject.jevReply(
             put("addressed", noul(addressed))
             put("authorize", noul(authorized))
             if ("restatement" in questions) put("restatement", noul(restatement))
+            if ("continuation" in questions) put("continuation", noul(continuation))
             if ("dictationTurn" in questions) put("dictationTurn", choice("dictationTurn", dictationTurn, dictationProbability))
             if ("detail" in questions) put("detail", choice("detail", detail, 0.97))
             if ("assignment" in questions) put("assignment", choice("assignment", assignment, assignmentProbability))
@@ -168,7 +170,8 @@ class JevDecisionsTest {
         backend.evaluate(input, prefs.copy(conversationProvider = ConversationProvider.OpenAi))
         val local = prefs.copy(decisionProvider = DecisionProvider.LocalOnly)
         assertEquals(ConversationIntent.Ignore, backend.evaluate(input, local).intent)
-        assertEquals(ConversationIntent.Cancel, backend.evaluate(input.copy(utterance = "Wacht"), local).intent)
+        assertEquals(ConversationIntent.Hold, backend.evaluate(input.copy(utterance = "Wacht"), local).intent)
+        assertEquals(ConversationIntent.Cancel, backend.evaluate(input.copy(utterance = "Stop"), local).intent)
         assertEquals(listOf(router, openAi), sent)
     }
 
@@ -648,13 +651,15 @@ class JevDecisionsTest {
         }
     }
 
-    @Test fun aWithdrawalCanRemoveAuthorityEvenWithAnUncertainIntentAndNegativeAddressee() = runBlocking {
+    @Test fun anUncertainWithdrawalOnlyHoldsInputWhileAClearStopCancels() = runBlocking {
         for (partial in listOf(false, true)) {
-            val turn = input.copy(utterance = "Leave it there.", conversation = input.conversation!!.copy(partial = partial))
-            for (p in listOf(0.6, 0.97)) {
+            val turn = input.copy(utterance = "Keep that position.", conversation = input.conversation!!.copy(partial = partial))
+            for (p in listOf(0.6, 0.70)) {
                 val result = gate { 200 to jev("withdraw", addressed = 0.05, probability = p) }.evaluate(turn, prefs)
-                assertEquals(ConversationIntent.Cancel, result.intent)
-                assertEquals(StableClausePolicy.Effect.Withdraw, StableClausePolicy.effect(result, true))
+                val hold = p < JevQuestions.MIN_INTENT
+                assertEquals(if (hold) ConversationIntent.Hold else ConversationIntent.Cancel, result.intent)
+                assertEquals(if (hold) StableClausePolicy.Effect.Hold else StableClausePolicy.Effect.Withdraw,
+                    StableClausePolicy.effect(result, true))
             }
         }
     }

@@ -346,6 +346,53 @@ class SteeringTest {
         }
     }
 
+    @Test fun aHoldKeepsProgressAndAsksOnceButAHardStopRetiresTheTask() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.decide = { ConversationIntent.Start }
+        live.speech("Arrange the scans by date", true, "request")
+        runCurrent()
+        val task = fixture.memory.task
+        val goal = checkNotNull(live.goals.current)
+        task.recordInput("First scan moved")
+        fixture.active = backgroundScope.launch { awaitCancellation() }
+        fixture.decide = { ConversationIntent.Hold }
+        val tail = "Keep this order."
+        live.speech(tail, false, "tail", earlyActionableClause = tail)
+        runCurrent()
+        assertEquals(1, fixture.releases)
+        assertTrue(live.state.value.pendingQuestion.isEmpty())
+        live.speech(tail, true, "tail")
+        runCurrent()
+        assertEquals(1, fixture.releases)
+        assertTrue(live.state.value.pendingQuestion.isNotEmpty())
+        assertEquals(ConversationState.Outcome.Asked, live.state.value.feedback?.outcome)
+        assertSame(task, fixture.memory.task)
+        assertEquals("First scan moved", task.progress())
+        assertEquals(goal.id, live.goals.current?.id)
+        live.speech("Stop", true, "stop")
+        assertNotSame(task, fixture.memory.task)
+        assertNull(live.goals.current)
+        assertTrue(live.state.value.pendingQuestion.isEmpty())
+        live.stop()
+    }
+
+    @Test fun aNewRequestAfterAPauseDoesNotInheritThePreviousClause() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.decide = { ConversationIntent.Start }
+        live.speech("Collect the totals", true, "first")
+        runCurrent()
+        fixture.active = backgroundScope.launch { awaitCancellation() }
+        advanceTimeBy(6_000)
+        fixture.decide = { ConversationIntent.Replace }
+        live.speech("Open the catalog", true, "second")
+        runCurrent()
+        assertEquals("", fixture.inputs.last().conversation!!.previousRequest)
+        assertEquals("Open the catalog", fixture.dispatched.last())
+        live.stop()
+    }
+
     @Test fun localWithdrawalWorksWithoutCallingTheModel() = runTest {
         for (words in listOf("Stop.", "Wait.", "Hold on", "Never mind", "Wacht", "Laat maar", "Stop sharing", "Stop met delen")) {
             val fixture = Fixture()

@@ -658,6 +658,46 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun aWeakProvisionalStopHoldsTheTaskUntilTheTrailingConstraintIsUnderstood() {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val gate = scriptedJev { body ->
+            requests += body
+            if (requests.size == 1) body.jevReply("instruction")
+            else body.jevReply("withdraw", probability = 0.53, continuation = 0.89)
+        }
+        val helper = FakeLiveHelper().apply { clickDelayMs = 10_000 }
+        val started = CompletableDeferred<Unit>()
+        helper.onClickStarted = { started.complete(Unit) }
+        journey(helper, gate = gate) { live, script, speech ->
+            val session = live.conversation
+            val first = "Put a violet label in the selected cell."
+            val tail = "Keep the selection unchanged."
+            script.responses.add("click 120 140 \"Cell\"")
+            speech.finish(first)
+            withTimeout(4_000) { started.await() }
+            val goal = checkNotNull(session.goals.current)
+            session.speech(tail, false, "constraint", earlyActionableClause = tail)
+            until { requests.size == 2 && !helper.isHelperActing }
+            assertEquals(goal.id, session.goals.current?.id)
+            assertTrue(session.state.value.pendingQuestion.isEmpty())
+            assertTrue(session.state.value.reply.isEmpty())
+            script.responses.add("type \"violet\"")
+            script.responses.add("done \"Label entered\"")
+            session.speech(tail, true, "constraint")
+            until { session.state.value.reply == "Label entered" }
+            assertEquals(goal.id, session.goals.current?.id)
+            for (request in requests.drop(1)) {
+                assertEquals(first, request.getValue("state").jsonObject.requiredText("previousRequest"))
+                assertTrue("continuation" in request.getValue("questions").jsonObject)
+            }
+            assertTrue(first in script.plans.last() && tail in script.plans.last())
+            assertEquals(listOf("type:violet"), helper.actions.filter { it.startsWith("type:") || it.startsWith("click:") })
+            session.speech("Stop", true, "stop")
+            assertNull(session.goals.current)
+            assertEquals(3, requests.size)
+        }
+    }
+
     @Test fun aSplitDictationKeepsNamesAndInstructionsLiteralThenAcceptsMoreTextAndFormatting() {
         val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
         val gate = scriptedJev { body ->

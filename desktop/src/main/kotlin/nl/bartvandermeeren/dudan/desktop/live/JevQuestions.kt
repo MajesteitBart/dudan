@@ -10,6 +10,8 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
     private val checkRestatement = ctx.clarifiedRequest.isNotBlank() && ctx.pendingQuestion.isNotBlank() &&
         !ctx.partial && !input.acting && ctx.sharingScreen && !ctx.pending && !ctx.pendingSendQuestion && !ctx.pendingAuthority
     private val hasTask = input.acting || ctx.pending || ctx.pendingQuestion.isNotBlank() || ctx.recentTask
+    private val checkContinuation = ctx.previousRequest.isNotBlank() && !ctx.pending &&
+        !ctx.pendingSendQuestion && !ctx.pendingAuthority && ctx.pendingQuestion.isBlank()
     private val assignments = ctx.assignments.takeIf { !ctx.partial }.orEmpty()
     private val places = ctx.previousGoals.takeIf { !ctx.partial && !addressed.containsMatchIn(input.utterance) }.orEmpty()
     private val state = buildJsonObject {
@@ -23,6 +25,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         put("previousWasDictation", ctx.previousWasDictation)
         put("pendingDetail", ctx.pendingDetail?.name.orEmpty())
         put("dictationField", ctx.dictationField)
+        put("previousRequest", if (checkContinuation) ctx.previousRequest.takeLast(500) else "")
         putJsonArray("confirmedResults") { ctx.confirmedResults.takeLast(5).forEach { add(it.take(160)) } }
         putJsonArray("pendingSteps") { ctx.pendingSteps.take(5).forEach { add(it.take(160)) } }
         put("approvalPending", ctx.pending)
@@ -57,7 +60,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             put("both", "Direct the first candidate clause to Clark and the second to Dudan.")
             put("dictation", "Supply the text Dudan asked for or continue dictating in the same field, including paragraph and line breaks. Names, addressees and commands inside the text are content. No repeated request is needed.")
             put("rule", "Define or change a temporary rule for the session.")
-            put("withdraw", "Stop or hold the current task or refuse a pending action.")
+            put("withdraw", "Abandon or pause the task itself, or refuse a pending action. A constraint on the result is a refinement.")
             put("hide", "Withdraw screen access.")
             put("end", "End the listening session.")
             put("question", "Ask Dudan for an answer without changing the task.")
@@ -69,6 +72,10 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         })
         put("addressed", noul("Is any part of the latest utterance directed to Dudan, the desktop assistant, even without naming Dudan? Include a clear continuation of dictation."))
         put("authorize", noul("Does the speaker explicitly authorize a specific external, destructive, financial or access-changing action on the intended target now, beyond drafting, quoting or discussing it?"))
+        if (checkContinuation) put("continuation", noul(
+            "Does the latest utterance continue, constrain or complete previousRequest as part of the same spoken instruction? " +
+                "Exclude stopping, changing tasks, addressing someone else, dictating more text, or granting permission."
+        ))
         if (ctx.checkDictation) put("dictationTurn", choice(
             "How does the latest utterance relate to the pending question or dictation goal? " +
                 "When asked for text, expect the speaker to supply it. A sentence may address its reader by name. " +
@@ -122,18 +129,22 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val assignment = if (assignments.isEmpty()) null else selection(answers, "assignment")
         val place = if (places.isEmpty()) null else selection(answers, "place")
         val detail = if ("detail" in questions) selection(answers, "detail") else null
-        if (ctx.checkDictation) {
-            val relation = selection(answers, "dictationTurn")
-            dictationReply(intent, relation, allowed)?.let { return it }
-        }
+        val continuation = if (checkContinuation) answers.noul("continuation") else null
+        val relation = if (ctx.checkDictation) selection(answers, "dictationTurn") else null
+        val weakWithdrawal = intent.name == "withdraw" && intent.probability < MIN_INTENT
+        if (relation != null && !weakWithdrawal) dictationReply(intent, relation, allowed)?.let { return it }
         val active = "Replace" in allowed || ctx.pending
         val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
         val background = intent.name == "aside" || intent.name == "no_match"
         val pendingAuthority = ctx.pending || ctx.pendingSendQuestion || ctx.pendingAuthority
+        val continuesRequest = continuation != null && continuation >= MIN_INTENT && "Correct" in allowed &&
+            (intent.name in DESKTOP_INTENTS || background || (weakWithdrawal && !ctx.partial)) &&
+            !(intent.name == "redirection" && intent.probability >= MIN_INTENT) &&
+            authorization < MIN_AUTHORIZATION && !isConsequentialUtterance(input.utterance)
         // A split vote cannot interrupt mid-sentence or preserve pending authority.
         // Only an idle desktop can reconsider a leading aside as a new task.
         val desktopProbability = DESKTOP_INTENTS.sumOf { intent.probabilities.getValue(it) }
-        val combinedDesktop = !ctx.partial && !pendingAuthority && intent.probability < MIN_INTENT &&
+        val combinedDesktop = !continuesRequest && !ctx.partial && !pendingAuthority && intent.probability < MIN_INTENT &&
             (intent.name in DESKTOP_INTENTS || (background && !input.acting)) &&
             desktopProbability >= MIN_INTENT && addressed >= MIN_ADDRESSED && authorization < MIN_AUTHORIZATION &&
             "Correct" in allowed && !isConsequentialUtterance(input.utterance)
@@ -165,7 +176,8 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             else -> missing.choice.takeIf { it in allowed } ?: "Clarify"
         }
         val route = when {
-            // A withdrawal can only remove authority. It does not need a confident addressee.
+            continuesRequest -> "Correct"
+            weakWithdrawal -> "Hold"
             intent.name == "withdraw" -> "Cancel"
             intent.name == "retarget" -> if (addressed >= MIN_ADDRESSED && intent.probability >= MIN_INTENT &&
                 "Retarget" in allowed) "Retarget" else "Cancel"
@@ -223,6 +235,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             "redirection" to intent.probabilities["redirection"])
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
+            if (continuesRequest) put("continuesRequest", true)
             if (combinedDesktop) put("combinedDesktop", true)
             if (inspectScreen) put("checkRestatement", true)
             // A low addressee score agrees with a clear aside. For a command it
