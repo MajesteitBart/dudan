@@ -437,6 +437,19 @@ pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Re
     approach_cursor(x, y, speed, guard).map(|_| ())
 }
 
+// Click, drag and stroke share one pre-move capture and the same final
+// proof. The crop is never used for ordinary pointer motion or scrolling.
+fn approach_target(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<Input, String> {
+    let mut approach = guard.ticket.planning_view()?
+        .map(|view| view.before_move((x, y)))
+        .transpose()?;
+    let moved = approach_cursor(x, y, speed, guard)?;
+    if let Some(proof) = &mut approach {
+        proof.moved = moved;
+    }
+    Ok(Input::Down((x, y), approach))
+}
+
 fn approach_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<bool, String> {
     guard.check_start()?;
     let (sx, sy) = checked_cursor()?;
@@ -511,15 +524,12 @@ pub fn click(
         return Err("invalid click count".into());
     }
     validate_button(button)?;
-    let approach = guard.ticket.planning_view()?
-        .map(|view| view.before_click((x, y)))
-        .transpose()?;
-    let moved = approach_cursor(x, y, speed, guard)?;
+    let target = approach_target(x, y, speed, guard)?;
     // One approved gesture has one target proof and one SendInput call. An intervening
     // selection repaint must not split a double-click into two independent actions.
     let (ax, ay) = to_abs_virtual(x, y);
     let inputs = click_batch(ax, ay, button, count);
-    guard.send(&inputs, Some(Input::Down((x, y), approach.filter(|_| moved))))?;
+    guard.send(&inputs, Some(target))?;
     if let Ok(mut click) = guard.last_click.lock() {
         *click = Some(Instant::now());
     }
@@ -545,7 +555,7 @@ fn mouse_down(
     speed: CursorSpeed,
     guard: &Action<'_>,
 ) -> Result<(), String> {
-    move_cursor(x, y, speed, guard)?;
+    let target = approach_target(x, y, speed, guard)?;
     if let Ok(mut click) = guard.last_click.lock() {
         *click = Some(Instant::now());
     }
@@ -558,7 +568,7 @@ fn mouse_down(
             0,
             down | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         )],
-        Some(Input::Down((x, y), None)),
+        Some(target),
     )
 }
 

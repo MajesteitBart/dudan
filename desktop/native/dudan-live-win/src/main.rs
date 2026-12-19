@@ -927,16 +927,6 @@ fn worker_command(
         if target_token.is_some() && !view.same_window(fg_hwnd, &fg_title, &fg_process) {
             return Err(target::Reason::Window.into());
         }
-        let point = match &cmd {
-            // Click keeps this crop for the duration of its pointer approach.
-            // It performs the same preflight inside input::click.
-            Command::Drag { x1, y1, .. } => Some((*x1, *y1)),
-            Command::Stroke { points, .. } => points.first().copied(),
-            _ => None,
-        };
-        if point.is_some() {
-            view.check(point, None)?;
-        }
     }
     let action = Action {
         guard,

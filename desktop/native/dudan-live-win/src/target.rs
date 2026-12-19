@@ -148,6 +148,10 @@ impl Target {
             && (self.control() == 0 || self.path[self.control()].role == "document")
     }
 
+    fn region_control(&self) -> &Node {
+        &self.path[if self.opaque_hit() { 0 } else { self.control() }]
+    }
+
     fn anchors(&self, surface: bool) -> impl Iterator<Item = (usize, &Node)> {
         let control = self.control();
         let keep_leaf = self.point.is_none() || !self.path[control].allows_hover_repaint();
@@ -532,20 +536,31 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 };
                 let current = observe()?;
                 if let Some(input) = job.input {
-                    let control = &current.target.path[current.target.control()];
+                    let control = current.target.region_control();
                     if let Some(view) = job.view.filter(|_| input.needs_region(control)) {
-                        if let Input::Down(_, Some(approach)) = input {
-                            view.after_move(approach, control, || {
-                                // Keep the original token and watchdog deadline. This
-                                // second hit is a read, never another pointer move.
-                                let next = observe()?;
-                                if next.target.path[next.target.control()].rect != control.rect {
-                                    return Err(Reason::Rect.into());
-                                }
-                                Ok(())
-                            })?;
+                        if let Input::Down(_, approach) = input {
+                            let original = saved
+                                .as_ref()
+                                .ok_or(Reason::Token)?
+                                .observation
+                                .target
+                                .region_control();
+                            view.after_move(
+                                approach.ok_or(Reason::View)?,
+                                original.rect,
+                                control,
+                                || {
+                                    // Keep the original token and watchdog deadline. This
+                                    // second hit is a read, never another pointer move.
+                                    let next = observe()?;
+                                    if next.target.region_control().rect != control.rect {
+                                        return Err(Reason::Rect.into());
+                                    }
+                                    Ok(())
+                                },
+                            )?;
                         } else {
-                            view.check(job.point, Some(control))?;
+                            view.check_focus(control)?;
                         }
                     }
                     // A provider call or screen read may have yielded to a

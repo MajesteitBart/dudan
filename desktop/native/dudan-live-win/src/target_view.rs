@@ -51,12 +51,20 @@ pub(crate) struct View {
     layered: bool,
 }
 
-// Private to one click. The overview's downsampling can skip the exact
-// physical pixel, so keep the masked pre-move crop until button-down.
+// One masked pre-move crop per pointer gesture. The overview's
+// downsampling may skip the exact physical pixel at the hit.
 pub(crate) struct Approach {
     point: (i32, i32),
     patch: Patch,
     pixels: Vec<u8>,
+    pub moved: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Region {
+    Focus,
+    Target(RectDto),
+    Border(RectDto),
 }
 
 impl View {
@@ -91,19 +99,11 @@ impl View {
         Ok(())
     }
 
-    pub fn check(&self, point: Option<(i32, i32)>, control: Option<&Node>) -> Result<(), String> {
-        let center = match point {
-            Some(p) => p,
-            None => self
-                .visible_center(control.ok_or(Reason::Rect)?.rect)
-                .ok_or(Reason::Rect)?,
-        };
+    pub fn check_focus(&self, control: &Node) -> Result<(), String> {
+        let center = self.visible_center(control.rect).ok_or(Reason::Rect)?;
         let patch = self.patch(center).ok_or(Reason::Rect)?;
         let pixels = self.read(patch.area)?;
-        let hover = control
-            .filter(|n| point.is_some() && n.allows_hover_repaint())
-            .map(|n| n.rect);
-        if !self.matches(&patch, &pixels, hover, point.is_none()) {
+        if !self.matches(&patch, &pixels, Region::Focus) {
             return Err(Reason::Region.into());
         }
         Ok(())
@@ -129,13 +129,23 @@ impl View {
         Ok(pixels)
     }
 
-    pub fn before_click(&self, point: (i32, i32)) -> Result<Approach, String> {
+    pub fn before_move(&self, point: (i32, i32)) -> Result<Approach, String> {
         let patch = self.patch(point).ok_or(Reason::Rect)?;
         let pixels = self.read(patch.area)?;
-        if !self.matches(&patch, &pixels, None, false) {
+        // The original control lives on the UIA apartment. Check the
+        // destination now, then validate this same crop against the original
+        // bounds on that apartment before button-down.
+        let hit = RectDto {
+            x: point.0,
+            y: point.1,
+            width: 1,
+            height: 1,
+        };
+        if !self.matches(&patch, &pixels, Region::Target(hit)) {
             return Err(Reason::Region.into());
         }
         Ok(Approach {
+            moved: false,
             point,
             patch,
             pixels,
@@ -145,12 +155,13 @@ impl View {
     pub fn after_move(
         &self,
         approach: Approach,
+        original: RectDto,
         control: &Node,
         recheck: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         let area = approach.patch.area;
         let first = self.read(area)?;
-        self.verify_approach(&approach, control, &first, || {
+        self.verify_approach(&approach, original, control, &first, || {
             std::thread::sleep(std::time::Duration::from_millis(16));
             recheck()?;
             if crate::input::checked_cursor().map_err(|_| Reason::Point)? != approach.point {
@@ -163,17 +174,38 @@ impl View {
     fn verify_approach(
         &self,
         approach: &Approach,
+        original: RectDto,
         control: &Node,
         first: &[u8],
         settle: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
-        let hover = control.allows_hover_repaint().then_some(control.rect);
-        if self.matches(&approach.patch, first, hover, false) {
+        let patch = &approach.patch;
+        if !self.matches(patch, &approach.pixels, Region::Target(original)) {
+            return Err(Reason::Region.into());
+        }
+        if first == approach.pixels && original == control.rect {
             return Ok(());
         }
-        // Never rebase a lease on a new scene. A side card or thin outline
-        // must be stable across a second hit test and a second physical read.
-        if !approach.peripheral_change(control, first) || first != settle()? {
+        let unchanged = |pixels: &[u8]| {
+            self.matches(patch, pixels, Region::Target(control.rect)) && approach.same_hit(pixels)
+        };
+        if !unchanged(first) {
+            // Preserve a named compact control's own hover repaint, but
+            // never ignore a card that extends across its boundary.
+            if approach.moved
+                && control.allows_hover_repaint()
+                && self.matches(patch, first, Region::Border(control.rect))
+                && approach.same_hit_or_recolor(first, control.rect)
+            {
+                return Ok(());
+            }
+            return Err(Reason::Region.into());
+        }
+
+        // A new card beside the hit can keep animating. Give the UI one
+        // frame to expose its hit target, then recheck identity and only
+        // the destination pixels. Never repeat the move or the gesture.
+        if approach.moved && !unchanged(&settle()?) {
             return Err(Reason::Hover.into());
         }
         Ok(())
@@ -205,8 +237,8 @@ impl View {
         let area = RectDto {
             x: s.x + columns[0].first,
             y: s.y + rows[0].first,
-            width: columns.last()?.second - columns[0].first + 1,
-            height: rows.last()?.second - rows[0].first + 1,
+            width: columns.last()?.second.max(x - s.x) - columns[0].first + 1,
+            height: rows.last()?.second.max(y - s.y) - rows[0].first + 1,
         };
         Some(Patch {
             columns,
@@ -215,38 +247,44 @@ impl View {
         })
     }
 
-    fn matches(
-        &self,
-        patch: &Patch,
-        pixels: &[u8],
-        hover: Option<RectDto>,
-        keyboard: bool,
-    ) -> bool {
+    fn matches(&self, patch: &Patch, pixels: &[u8], region: Region) -> bool {
         let area = patch.area;
         if pixels.len() != area.width as usize * area.height as usize * 4 {
             return false;
         }
-        // A very large control may surround the entire patch. In that case
-        // compare it normally instead of granting a vacuous hover exception.
-        let hover = hover.filter(|r| {
-            r.x > area.x
-                || r.y > area.y
-                || r.x.saturating_add(r.width) < area.x.saturating_add(area.width)
-                || r.y.saturating_add(r.height) < area.y.saturating_add(area.height)
-        });
         let mut checked = false;
         let mut caret = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
         for row in &patch.rows {
             for col in &patch.columns {
-                // One overview pixel can straddle the button edge. Test
-                // the whole sampling footprint, including its second tap.
-                if hover.is_some_and(|r| {
-                    self.screen.x + col.second >= r.x
+                // Include every overview cell that intersects the control.
+                // At fractional scales the last sample can precede the
+                // physical hit, so use the cell's full extent for inclusion.
+                let overlaps = |r: RectDto| {
+                    self.screen.x + col.last.max(col.second) >= r.x
                         && self.screen.x + col.first < r.x.saturating_add(r.width)
-                        && self.screen.y + row.second >= r.y
+                        && self.screen.y + row.last.max(row.second) >= r.y
                         && self.screen.y + row.first < r.y.saturating_add(r.height)
-                }) {
-                    continue;
+                };
+                match region {
+                    Region::Target(r) if !overlaps(r) => continue,
+                    Region::Border(r) => {
+                        // Only the cells bordering a repaint can show that
+                        // it crossed the control edge. Ignore distant motion.
+                        if overlaps(r) {
+                            continue;
+                        }
+                        let dx = col.last - col.first + 1;
+                        let dy = row.last - row.first + 1;
+                        if !overlaps(RectDto {
+                            x: r.x.saturating_sub(dx),
+                            y: r.y.saturating_sub(dy),
+                            width: r.width.saturating_add(2 * dx),
+                            height: r.height.saturating_add(2 * dy),
+                        }) {
+                            continue;
+                        }
+                    }
+                    _ => {}
                 }
                 checked = true;
                 let x = col.first - patch.columns[0].first;
@@ -265,7 +303,7 @@ impl View {
                     self.rgb[planned + c].abs_diff(actual as u8) > 8
                 });
                 if changed {
-                    if !keyboard {
+                    if !matches!(region, Region::Focus) {
                         return false;
                     }
                     // A blinking insertion caret can only change a narrow strip.
@@ -284,56 +322,41 @@ impl View {
 }
 
 impl Approach {
-    fn peripheral_change(&self, control: &Node, after: &[u8]) -> bool {
+    fn hit_offset(&self) -> usize {
         let area = self.patch.area;
-        let (px, py) = self.point;
-        let compact = control.allows_hover_repaint();
-        if control.name.is_empty()
-            || !(compact || matches!(control.role, "treeitem" | "listitem" | "tab"))
-            || !control.contains(self.point)
-            || self.pixels.len() != after.len()
-        {
-            return false;
+        let x = self.point.0 - area.x;
+        let y = self.point.1 - area.y;
+        ((y * area.width + x) * 4) as usize
+    }
+
+    fn same_hit(&self, pixels: &[u8]) -> bool {
+        let i = self.hit_offset();
+        (0..3).all(|c| self.pixels[i + c].abs_diff(pixels[i + c]) <= 8)
+    }
+
+    fn same_hit_or_recolor(&self, pixels: &[u8], rect: RectDto) -> bool {
+        if self.same_hit(pixels) {
+            return true;
         }
-        let r = control.rect;
-        let mut left = true;
-        let mut right = true;
-        let mut above = true;
-        let mut below = true;
-        for (i, (a, b)) in self
-            .pixels
-            .chunks_exact(4)
-            .zip(after.chunks_exact(4))
-            .enumerate()
-        {
-            if (0..3).all(|c| a[c].abs_diff(b[c]) <= 8) {
-                continue;
-            }
-            let x = area.x + i as i32 % area.width;
-            let y = area.y + i as i32 / area.width;
-            // Protect the physical hit even when an overlay is invisible to UIA.
-            if x.abs_diff(px) <= 2 && y.abs_diff(py) <= 2 {
-                return false;
-            }
-            if compact
-                && x >= r.x.saturating_sub(3)
-                && x < r.x.saturating_add(r.width).saturating_add(3)
-                && y >= r.y.saturating_sub(3)
-                && y < r.y.saturating_add(r.height).saturating_add(3)
+        // A hover may recolor a solid fill or text. An icon appearing
+        // over just the hit splits that fill or obscures another color.
+        // Compare physical pixels, including gaps in the overview grid.
+        let area = self.patch.area;
+        let hit = self.hit_offset();
+        let mut corroborated = false;
+        for y in rect.y.max(area.y)..rect.y.saturating_add(rect.height).min(area.y + area.height) {
+            for x in rect.x.max(area.x)..rect.x.saturating_add(rect.width).min(area.x + area.width)
             {
-                continue;
-            }
-            // Apart from the control and its outline, the new pixels must
-            // all lie to one side. Scrolling or replacing the page fails.
-            left &= x < px;
-            right &= x > px;
-            above &= y < py;
-            below &= y > py;
-            if !(left || right || above || below) {
-                return false;
+                let i = (((y - area.y) * area.width + x - area.x) * 4) as usize;
+                let was_same = self.pixels[i..i + 3] == self.pixels[hit..hit + 3];
+                let now_same = pixels[i..i + 3] == pixels[hit..hit + 3];
+                if was_same != now_same {
+                    return false;
+                }
+                corroborated |= i != hit && was_same;
             }
         }
-        true
+        corroborated
     }
 }
 
@@ -341,6 +364,7 @@ struct Sample {
     image: i32,
     first: i32,
     second: i32,
+    last: i32,
 }
 
 struct Patch {
@@ -361,10 +385,17 @@ fn samples(point: i32, origin: i32, span: i32, image: i32) -> Option<Vec<Sample>
     let radius = 72.min((256.0 / scale) as i32).max(1);
     Some(
         ((center - radius).max(0)..(center + radius + 1).min(image))
-            .map(|image| Sample {
-                image,
-                first: ((image as f32 * scale) as i32).min(span - 1),
-                second: (((image as f32 + 0.5) * scale) as i32).min(span - 1),
+            .map(|index| Sample {
+                image: index,
+                first: ((index as f32 * scale) as i32).min(span - 1),
+                second: (((index as f32 + 0.5) * scale) as i32).min(span - 1),
+                // Floating-point multiplication can round the last cell
+                // short of the physical edge. Include the entire last pixel.
+                last: if index + 1 == image {
+                    span - 1
+                } else {
+                    ((index + 1) as f32 * scale) as i32 - 1
+                },
             })
             .collect(),
     )
@@ -420,9 +451,16 @@ mod tests {
             for p in [(-w, -7), (-1, h - 8), (-w / 2, h / 2)] {
                 let patch = view.patch(p).unwrap();
                 let pixels = crop(&view, &patch, &bgra);
-                assert!(view.matches(&patch, &pixels, None, false));
-                assert!(!view.matches(&patch, &pixels[1..], None, false));
-                assert!(!view.matches(&patch, &vec![0; pixels.len()], None, false));
+                assert!(view.matches(&patch, &pixels, Region::Target(view.screen)));
+                let hit = RectDto {
+                    x: p.0,
+                    y: p.1,
+                    width: 1,
+                    height: 1,
+                };
+                assert!(view.matches(&patch, &pixels, Region::Target(hit)));
+                assert!(!view.matches(&patch, &pixels[1..], Region::Target(view.screen)));
+                assert!(!view.matches(&patch, &vec![0; pixels.len()], Region::Target(view.screen)));
             }
             assert!(view.patch((0, 0)).is_none());
         }
@@ -443,9 +481,9 @@ mod tests {
         assert!(view.patch((-195, -4)).is_none());
         let patch = view.patch((-168, 0)).unwrap();
         let mut pixels = crop(&view, &patch, &bgra);
-        assert!(!view.matches(&patch, &pixels, None, false));
+        assert!(!view.matches(&patch, &pixels, Region::Target(view.screen)));
         privacy::frame::mask_region(patch.area, &view.hidden, &mut pixels);
-        assert!(view.matches(&patch, &pixels, None, false));
+        assert!(view.matches(&patch, &pixels, Region::Target(view.screen)));
     }
 
     #[test]
@@ -465,8 +503,8 @@ mod tests {
             }
         }
         let pixels = crop(&view, &patch, &bgra);
-        assert!(view.matches(&patch, &pixels, Some(button), false));
-        assert!(!view.matches(&patch, &pixels, None, false));
+        assert!(view.matches(&patch, &pixels, Region::Border(button)));
+        assert!(!view.matches(&patch, &pixels, Region::Target(view.screen)));
     }
 
     #[test]
@@ -481,7 +519,7 @@ mod tests {
             height: 20,
         };
         let before = crop(&view, &patch, &bgra);
-        assert!(view.matches(&patch, &before, None, false));
+        assert!(view.matches(&patch, &before, Region::Target(view.screen)));
         let card = |top: usize| {
             let mut shown = bgra.clone();
             for y in top..180 {
@@ -501,32 +539,42 @@ mod tests {
         let beside = card(114);
         let covering = card(94);
         let approach = Approach {
+            moved: true,
             point,
             patch,
             pixels: before,
         };
         let swapped = vec![0; beside.len()];
-        // A pre-existing card must still fail preflight. Only changes
-        // observed during this click's pointer movement can settle.
-        assert!(!view.matches(&approach.patch, &beside, None, false));
+        // The card is in the crop, but outside the link.
+        assert!(!view.matches(&approach.patch, &beside, Region::Target(view.screen)));
         assert!(view
-            .verify_approach(&approach, &control, &approach.pixels, || panic!(
-                "unchanged"
-            ))
+            .verify_approach(
+                &approach,
+                control.rect,
+                &control,
+                &approach.pixels,
+                || panic!("unchanged")
+            )
             .is_ok());
         assert!(view
-            .verify_approach(&approach, &control, &beside, || Ok(beside.clone()))
+            .verify_approach(&approach, control.rect, &control, &beside, || Ok(
+                beside.clone()
+            ))
             .is_ok());
         for changed in [&covering, &swapped] {
             assert!(view
-                .verify_approach(&approach, &control, changed, || panic!("unsafe"))
+                .verify_approach(&approach, control.rect, &control, changed, || panic!(
+                    "unsafe"
+                ))
                 .is_err());
         }
         assert!(view
-            .verify_approach(&approach, &control, &beside, || Ok(covering))
+            .verify_approach(&approach, control.rect, &control, &beside, || Ok(covering))
             .is_err());
         assert!(view
-            .verify_approach(&approach, &control, &beside, || Err(Reason::Hover.into()))
+            .verify_approach(&approach, control.rect, &control, &beside, || Err(
+                Reason::Hover.into()
+            ))
             .is_err());
     }
 
@@ -558,14 +606,177 @@ mod tests {
         };
         let changed = crop(&view, &patch, &bgra);
         let approach = Approach {
+            moved: true,
             point,
             patch,
             pixels: before,
         };
-        assert!(!view.matches(&approach.patch, &changed, Some(button), false));
+        assert!(!view.matches(&approach.patch, &changed, Region::Border(button)));
         assert!(view
-            .verify_approach(&approach, &control, &changed, || Ok(changed.clone()))
+            .verify_approach(&approach, control.rect, &control, &changed, || Ok(
+                changed.clone()
+            ))
             .is_ok());
+    }
+
+    #[test]
+    fn a_caret_that_blinks_beside_a_button_before_movement_does_not_invalidate_it() {
+        let (view, bgra) = fixture(1, 200, 200, 200);
+        let point = (-100, 91);
+        let patch = view.patch(point).unwrap();
+        let mut pixels = crop(&view, &patch, &bgra);
+        let button = Node {
+            role: "button",
+            name: "Find".into(),
+            rect: RectDto {
+                x: -110,
+                y: 81,
+                width: 20,
+                height: 20,
+            },
+            ..Default::default()
+        };
+        for y in 60..80 {
+            let i = (patch.area.width as usize * y + 34) * 4;
+            pixels[i..i + 3].fill(0);
+        }
+        let approach = Approach {
+            moved: true,
+            point,
+            patch,
+            pixels,
+        };
+        assert!(view
+            .verify_approach(
+                &approach,
+                button.rect,
+                &button,
+                &approach.pixels,
+                || panic!("unchanged target")
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn a_recolored_button_is_distinct_from_a_new_icon_over_the_hit() {
+        let (mut view, mut bgra) = fixture(1, 200, 200, 200);
+        bgra.fill(0);
+        view.rgb.fill(0);
+        let point = (-100, 91);
+        let patch = view.patch(point).unwrap();
+        let button = Node {
+            role: "button",
+            name: "Find".into(),
+            rect: RectDto {
+                x: -110,
+                y: 81,
+                width: 20,
+                height: 20,
+            },
+            ..Default::default()
+        };
+        let pixels = crop(&view, &patch, &bgra);
+        let approach = Approach {
+            moved: true,
+            point,
+            patch,
+            pixels,
+        };
+        let accepts = |pixels: &[u8]| {
+            view.verify_approach(&approach, button.rect, &button, pixels, || {
+                panic!("inside button")
+            })
+            .is_ok()
+        };
+        let mut repaint = approach.pixels.clone();
+        for y in 62..82 {
+            for x in 62..82 {
+                let i = (y * approach.patch.area.width as usize + x) * 4;
+                repaint[i..i + 3].fill(200);
+            }
+        }
+        assert!(accepts(&repaint));
+        repaint[0..128].fill(200);
+        assert!(accepts(&repaint), "a spinner next to a recolored button");
+        repaint.fill(200);
+        assert!(!accepts(&repaint), "a solid overlay across the button");
+        let mut icon = approach.pixels.clone();
+        let hit = approach.hit_offset();
+        icon[hit..hit + 3].fill(200);
+        assert!(!accepts(&icon));
+    }
+
+    #[test]
+    fn a_canvas_cannot_hide_a_changed_hit_between_overview_samples() {
+        let (view, bgra) = fixture(1, 600, 600, 200);
+        // The original sample grid reads offsets 0 and 1 of each three
+        // physical pixels. Hit the last physical pixel on the monitor.
+        let point = (-1, 592);
+        let patch = view.patch(point).unwrap();
+        let canvas = Node {
+            role: "custom",
+            rect: view.screen,
+            ..Default::default()
+        };
+        let pixels = crop(&view, &patch, &bgra);
+        let approach = Approach {
+            moved: true,
+            point,
+            patch,
+            pixels,
+        };
+        let mut changed = approach.pixels.clone();
+        let hit = changed.len() - 4;
+        changed[hit] ^= 0xff;
+        assert!(view.matches(&approach.patch, &changed, Region::Target(view.screen)));
+        assert!(view
+            .verify_approach(&approach, canvas.rect, &canvas, &changed, || panic!(
+                "covered"
+            ))
+            .is_err());
+        changed = approach.pixels.clone();
+        changed[0..12].fill(0);
+        assert!(view
+            .verify_approach(&approach, canvas.rect, &canvas, &changed, || panic!(
+                "redrawn"
+            ))
+            .is_err());
+    }
+
+    #[test]
+    fn unrelated_animation_can_continue_during_one_hover_recheck() {
+        let (view, bgra) = fixture(1, 200, 200, 200);
+        let point = (-100, 91);
+        let patch = view.patch(point).unwrap();
+        let button = Node {
+            role: "button",
+            name: "Find".into(),
+            rect: RectDto {
+                x: -110,
+                y: 81,
+                width: 20,
+                height: 20,
+            },
+            ..Default::default()
+        };
+        let pixels = crop(&view, &patch, &bgra);
+        let approach = Approach {
+            moved: true,
+            point,
+            patch,
+            pixels,
+        };
+        let mut next = approach.pixels.clone();
+        next[0..128].fill(0);
+        let mut settled = next.clone();
+        settled[0..128].fill(240);
+        let mut rechecks = 0;
+        view.verify_approach(&approach, button.rect, &button, &next, || {
+            rechecks += 1;
+            Ok(settled)
+        })
+        .unwrap();
+        assert_eq!(rechecks, 1);
     }
 
     #[test]
@@ -586,14 +797,16 @@ mod tests {
         for y in 65..78 {
             mark(&mut pixels, 72, y);
         }
-        assert!(view.matches(&patch, &pixels, None, true));
-        assert!(!view.matches(&patch, &pixels, None, false));
+        assert!(view.matches(&patch, &pixels, Region::Focus));
+        assert!(!view.matches(&patch, &pixels, Region::Target(view.screen)));
         mark(&mut pixels, 67, 72);
-        assert!(view.matches(&patch, &pixels, Some(button), false));
-        assert!(!view.matches(&patch, &pixels, None, true));
+        assert!(view.matches(&patch, &pixels, Region::Border(button)));
+        assert!(!view.matches(&patch, &pixels, Region::Focus));
         mark(&mut pixels, 100, 72);
-        assert!(!view.matches(&patch, &pixels, Some(button), false));
-        assert!(!view.matches(&patch, &pixels, Some(patch.area), false));
+        assert!(view.matches(&patch, &pixels, Region::Border(button)));
+        mark(&mut pixels, 82, 72);
+        assert!(!view.matches(&patch, &pixels, Region::Border(button)));
+        assert!(!view.matches(&patch, &pixels, Region::Border(patch.area)));
         assert!(!view.same_window(66, "New page", "atlas"));
         assert!(!view.same_window(67, "Currents", "atlas"));
     }
