@@ -923,17 +923,9 @@ fn worker_command(
     }
 
     if let Some(view) = ticket.planning_view()? {
+        view.check_source(source_frame)?;
         if target_token.is_some() && !view.same_window(fg_hwnd, &fg_title, &fg_process) {
-            return Err(target::STALE.into());
-        }
-        let point = match &cmd {
-            Command::Click { x, y, .. } => Some((*x, *y)),
-            Command::Drag { x1, y1, .. } => Some((*x1, *y1)),
-            Command::Stroke { points, .. } => points.first().copied(),
-            _ => None,
-        };
-        if point.is_some() {
-            view.check(point, None)?;
+            return Err(target::Reason::Window.into());
         }
     }
     let action = Action {
@@ -999,7 +991,7 @@ fn worker_command(
             // After typing starts, a failure may mean partial delivery. Never classify it as a
             // stale planning frame that the caller can retry from the beginning.
             type_text(&text, &action, fg_hwnd).map_err(|err| {
-                if err == privacy::BLOCKED || err == input::TYPING_UNVERIFIED || err == target::STALE {
+                if err == privacy::BLOCKED || err == input::TYPING_UNVERIFIED || target::Rejection::decode(&err).is_some() {
                     err
                 } else {
                     "typing_interrupted".to_string()

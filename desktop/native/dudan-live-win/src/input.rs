@@ -36,6 +36,7 @@ use crate::capture::{
     enumerate_monitor_layouts, enumerate_monitors, monitor_for_rect, Ticket, WorkRect,
 };
 use crate::privacy;
+use crate::target::Input;
 use crate::watchdog::WindowCall;
 use crate::protocol::{MonitorInfo, RectDto, WindowInfo};
 
@@ -325,24 +326,21 @@ impl Action<'_> {
         })
     }
 
-    pub fn verify_target(&self, point: Option<(i32, i32)>) -> Result<(), String> {
+    fn verify_target(&self, input: Input) -> Result<(), String> {
         self.check_step()?;
         // Never hold dispatch across provider calls. commit re-checks ownership
         // and ticket freshness after UIA returns, immediately before SendInput.
-        crate::target::verify(self.ticket.gen, point, self.target_token, self.ticket.planning_view()?)
+        crate::target::verify(
+            self.ticket.gen, input, self.target_token, self.ticket.planning_view()?,
+        )
     }
 
-    fn send(
-        &self,
-        inputs: &[INPUT],
-        point: Option<(i32, i32)>,
-        button_down: bool,
-    ) -> Result<(), String> {
+    fn send(&self, inputs: &[INPUT], target: Option<Input>) -> Result<(), String> {
         if inputs.is_empty() {
             return Ok(());
         }
-        if button_down || point.is_none() {
-            self.verify_target(point)?;
+        if let Some(input) = target {
+            self.verify_target(input)?;
         } else {
             self.check_step()?;
         }
@@ -436,6 +434,23 @@ fn key_input(
 }
 
 pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<(), String> {
+    approach_cursor(x, y, speed, guard).map(|_| ())
+}
+
+// Click, drag and stroke share one pre-move capture and the same final
+// proof. The crop is never used for ordinary pointer motion or scrolling.
+fn approach_target(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<Input, String> {
+    let mut approach = guard.ticket.planning_view()?
+        .map(|view| view.before_move((x, y)))
+        .transpose()?;
+    let moved = approach_cursor(x, y, speed, guard)?;
+    if let Some(proof) = &mut approach {
+        proof.moved = moved;
+    }
+    Ok(Input::Down((x, y), approach))
+}
+
+fn approach_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<bool, String> {
     guard.check_start()?;
     let (sx, sy) = checked_cursor()?;
     let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
@@ -458,14 +473,13 @@ pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Re
                 0,
                 MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             )],
-            Some((cx, cy)),
-            false,
+            None,
         )?;
         if delay_ms > 0 && i < steps {
             thread::sleep(Duration::from_millis(delay_ms));
         }
     }
-    Ok(())
+    Ok((sx, sy) != (x, y))
 }
 
 fn validate_button(button: Option<&str>) -> Result<(), String> {
@@ -510,12 +524,12 @@ pub fn click(
         return Err("invalid click count".into());
     }
     validate_button(button)?;
-    move_cursor(x, y, speed, guard)?;
+    let target = approach_target(x, y, speed, guard)?;
     // One approved gesture has one target proof and one SendInput call. An intervening
     // selection repaint must not split a double-click into two independent actions.
     let (ax, ay) = to_abs_virtual(x, y);
     let inputs = click_batch(ax, ay, button, count);
-    guard.send(&inputs, Some((x, y)), true)?;
+    guard.send(&inputs, Some(target))?;
     if let Ok(mut click) = guard.last_click.lock() {
         *click = Some(Instant::now());
     }
@@ -541,7 +555,7 @@ fn mouse_down(
     speed: CursorSpeed,
     guard: &Action<'_>,
 ) -> Result<(), String> {
-    move_cursor(x, y, speed, guard)?;
+    let target = approach_target(x, y, speed, guard)?;
     if let Ok(mut click) = guard.last_click.lock() {
         *click = Some(Instant::now());
     }
@@ -554,8 +568,7 @@ fn mouse_down(
             0,
             down | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         )],
-        Some((x, y)),
-        true,
+        Some(target),
     )
 }
 
@@ -691,12 +704,11 @@ pub fn scroll(
     guard: &Action<'_>,
 ) -> Result<(), String> {
     guard.check_start()?;
-    if let (Some(tx), Some(ty)) = (x, y) {
-        move_cursor(tx, ty, CursorSpeed::Fast, guard)?;
-    }
-    let point = match (x, y) {
-        (Some(tx), Some(ty)) => (tx, ty),
-        (None, None) => checked_cursor()?,
+    match (x, y) {
+        (Some(tx), Some(ty)) => move_cursor(tx, ty, CursorSpeed::Fast, guard)?,
+        (None, None) => {
+            checked_cursor()?;
+        }
         _ => return Err("incomplete scroll target".into()),
     };
     let mut events = Vec::new();
@@ -712,7 +724,7 @@ pub fn scroll(
         let delta = dx.checked_mul(120).ok_or("invalid scroll")? as u32;
         events.push(mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL));
     }
-    guard.send(&events, Some(point), false)
+    guard.send(&events, None)
 }
 
 const VK_HOLD_MS: u64 = 6;
@@ -1185,7 +1197,7 @@ pub fn press_chord(chord: &str, guard: &Action<'_>) -> Result<(), String> {
         };
         events.push(key_input(vk, 0, flags));
     }
-    guard.send(&events, None, false)
+    guard.send(&events, Some(Input::Press))
 }
 
 pub fn process_name_for_hwnd(hwnd: HWND) -> String {

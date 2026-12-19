@@ -57,6 +57,7 @@ class HelperTransportTest {
         @Volatile var block = false
         @Volatile var drop: String? = null
         @Volatile var reject: Pair<String, String>? = null
+        @Volatile var rejectionDetails = ""
         @Volatile var surviveShutdown = false
 
         init {
@@ -91,12 +92,12 @@ class HelperTransportTest {
                 val id = request.getValue("id")
                 val error = reject?.takeIf { it.first == cmd }?.second
                 if (error != null) {
-                    replies.line("""{"id":$id,"ok":false,"error":"$error"}""")
+                    replies.line("""{"id":$id,"ok":false,"error":"$error"$rejectionDetails}""")
                     return
                 }
                 val gen = request["gen"]
                 val data = when (cmd) {
-                    "authorize_turn" -> """{"lease_id":42,"gen":$gen}"""
+                    "authorize_turn" -> """{"lease_id":42,"gen":$gen,"stream_source":${request["source_frame"]}}"""
                     "inspect_target" -> """{"token":16,"gen":$gen,"hwnd":12,"foreground":12,"leaf":"Icon","name":"Depth","role":"button","dialog":"","runtime_id":7,"rect":{"x":4,"y":2,"width":20,"height":20}}"""
                     "desktop_unlocked" -> """{"unlocked":true}"""
                     else -> "{}"
@@ -210,6 +211,36 @@ class HelperTransportTest {
         }
     }
 
+    @Test(timeout = 10_000) fun nativeRejectionTracesOnlyKnownReasonsAndAnchors() = runBlocking {
+        val pipe = FakeProcess(38)
+        val client = client(pipe)
+        val trace = LiveTrace(this, folder.root)
+        try {
+            assertTrue(client.start())
+            client.setActing(true, 9)
+            trace.start(LivePrefs())
+            withContext(checkNotNull(trace.span(1)).context() + GoalExecution(1) { true }) {
+                pipe.reject = "press" to "stale frame: input target changed"
+                for ((reason, anchor) in listOf("anchor_runtime" to "document", "private-reason" to "private-anchor")) {
+                    pipe.rejectionDetails = ""","target_reason":"$reason","target_anchor":"$anchor""""
+                    val lease = client.authorizeTurn(9)
+                    val failure = runCatching {
+                        client.guardedLeaseStep(lease, 9) { client.press("home", 9) }
+                    }.exceptionOrNull()
+                    assertEquals("stale frame: input target changed", failure?.message)
+                }
+            }
+        } finally {
+            client.close()
+            trace.stop("done")?.join()
+        }
+        val events = trace.latest.value!!.resolve("events.jsonl").readText()
+        assertTrue(events.contains("\"targetReason\":\"anchor_runtime\""))
+        assertTrue(events.contains("\"targetAnchor\":\"document\""))
+        assertFalse(events.contains("private-reason"))
+        assertFalse(events.contains("private-anchor"))
+    }
+
     @Test(timeout = 15_000) fun proposalToClickRequestUsesOnePointProbeAndNoSnapshot() = runBlocking {
         // Real JSONL transport and trace timestamps. The in-memory peer adds
         // no UIA latency and cannot construct a native desktop service.
@@ -252,6 +283,8 @@ class HelperTransportTest {
         assertEquals(count, clicks.size)
         val gaps = proposed.zip(clicks) { start, end ->
             assertEquals(JsonPrimitive(16), end.getValue("payload").jsonObject["target_token"])
+            assertEquals(JsonPrimitive(frame.frameId), end.getValue("payload").jsonObject["source_frame"])
+            assertEquals(JsonPrimitive(42), end.getValue("payload").jsonObject["lease_id"])
             end.getValue("offsetMs").jsonPrimitive.long - start.getValue("offsetMs").jsonPrimitive.long
         }.sorted()
         println("Synthetic proposal to click request ms n=$count mean=${gaps.average()} " +

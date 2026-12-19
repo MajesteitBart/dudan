@@ -372,6 +372,8 @@ pub struct Response {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(flatten)]
+    pub rejection: Option<crate::target::Rejection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
 }
@@ -382,15 +384,19 @@ impl Response {
             id,
             ok: true,
             error: None,
+            rejection: None,
             data: Some(data),
         }
     }
 
     pub fn err(id: Option<u64>, msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        let rejection = crate::target::Rejection::decode(&msg);
         Self {
             id,
             ok: false,
-            error: Some(msg.into()),
+            error: Some(if rejection.is_some() { crate::target::STALE.into() } else { msg }),
+            rejection,
             data: None,
         }
     }

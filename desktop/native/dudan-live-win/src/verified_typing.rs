@@ -60,7 +60,7 @@ pub(super) fn try_type(text: &str, action: &Action<'_>, foreground: u64) -> Resu
     };
     // The value probe can spend 120 ms in another process. Verify the
     // original focus after that wait, before either path can send a key.
-    action.verify_target(None)?;
+    action.verify_target(crate::target::Input::Typing)?;
     let Some(probe) = probe else {
         // No verified value pattern. No input has been issued, so paced typing is still safe.
         return Ok(false);

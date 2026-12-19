@@ -327,6 +327,14 @@ sealed interface HelperEvent {
 class HelperCaptureBlockedException : IllegalStateException("Screen capture blocked")
 private class StaleNativeTarget : IllegalStateException("stale frame: input target changed")
 
+// Keep native diagnostics finite even when working with a different helper version.
+private val targetReasons = setOf(
+    "token", "gen", "foreground", "root", "role", "read_only", "path_len", "anchor_role",
+    "anchor_name", "anchor_runtime", "same_element", "rect", "focus", "point", "provider",
+    "deadline", "unavailable", "window", "region", "capture", "hover", "inspector", "view",
+)
+private val targetAnchors = setOf("leaf", "control", "dialog", "document", "root")
+
 interface LiveHelper {
     val events: SharedFlow<HelperEvent>
     val pointerVisible: StateFlow<Boolean> get() = MutableStateFlow(false)
@@ -513,6 +521,7 @@ internal class InputPermit(
     private val tokenId: Long,
     maxSteps: Int = 1,
     val isLease: Boolean = false,
+    val streamSource: Long? = null,
 ) : AbstractCoroutineContextElement(Key) {
     constructor(session: Any, generation: Long, frame: HelperFrame, maxSteps: Int = 1) : this(
         session = session,
@@ -528,6 +537,7 @@ internal class InputPermit(
         tokenId = lease.leaseId.takeIf { it > 0L } ?: lease.frameId,
         maxSteps = lease.maxSteps.coerceAtLeast(1),
         isLease = true,
+        streamSource = lease.streamSource,
     )
 
     companion object Key : CoroutineContext.Key<InputPermit>
@@ -818,11 +828,12 @@ class NativeHelperClient internal constructor(
         val context = currentCoroutineContext()
         val cmdName = payload["cmd"]?.jsonPrimitive?.contentOrNull
         val isGuardedInput = cmdName in GUARDED_INPUT_COMMANDS
-        var useLeaseField = false
+        var leaseId: Long? = null
         val source = if (isGuardedInput) {
             val permit = checkNotNull(context[InputPermit]) { "Input requires a guarded frame" }
-            useLeaseField = permit.isLease
-            permit.claim(owner, payload["gen"]?.jsonPrimitive?.longOrNull)
+            val id = permit.claim(owner, payload["gen"]?.jsonPrimitive?.longOrNull)
+            if (permit.isLease) leaseId = id
+            permit.streamSource ?: id
         } else {
             null
         }
@@ -835,7 +846,7 @@ class NativeHelperClient internal constructor(
             if (source != null) {
                 put("source_frame", source)
                 if (targetToken != null) put("target_token", targetToken)
-                if (useLeaseField) put("lease_id", source)
+                leaseId?.let { put("lease_id", it) }
             }
             payload.forEach { (k, v) -> put(k, v) }
         }
@@ -858,7 +869,11 @@ class NativeHelperClient internal constructor(
             throw e
         }
         val ok = resp["ok"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
-        trace?.event("helper.response", "requestId" to id, "ok" to ok, "data" to resp["data"], "error" to resp["error"])
+        trace?.event(
+            "helper.response", "requestId" to id, "ok" to ok, "data" to resp["data"], "error" to resp["error"],
+            "targetReason" to (resp["target_reason"] as? JsonPrimitive)?.contentOrNull?.takeIf { it in targetReasons },
+            "targetAnchor" to (resp["target_anchor"] as? JsonPrimitive)?.contentOrNull?.takeIf { it in targetAnchors },
+        )
         if (!ok) {
             if (isGuardedInput || (generation != null && (cmdName == "snapshot" || cmdName == "authorize_turn"))) {
                 synchronized(stateLock) {
@@ -1048,7 +1063,7 @@ class NativeHelperClient internal constructor(
             ) { "Stale turn lease" }
             val steps = tok.remainingSteps
             activeToken = null
-            InputPermit(owner, gen, tok.tokenId, maxSteps = steps, isLease = true)
+            InputPermit(owner, gen, tok.tokenId, maxSteps = steps, isLease = true, streamSource = lease.streamSource)
         }
         return try {
             withContext(permit) { block() }
@@ -1073,7 +1088,7 @@ class NativeHelperClient internal constructor(
             if (tok.remainingSteps <= 0) {
                 activeToken = null
             }
-            InputPermit(owner, gen, tok.tokenId, maxSteps = 1, isLease = true)
+            InputPermit(owner, gen, tok.tokenId, maxSteps = 1, isLease = true, streamSource = lease.streamSource)
         }
         return try {
             withContext(permit) { block() }

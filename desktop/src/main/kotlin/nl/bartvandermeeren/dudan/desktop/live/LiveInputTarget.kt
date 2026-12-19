@@ -10,6 +10,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
 private const val STALE_TARGET = "stale frame: input target changed"
+private val surfaceRoles = setOf("custom", "unknown")
 
 internal val LiveHelper.supportsTargetRegion: Boolean
     get() = "target_guard" in capabilities && "target_region" in capabilities
@@ -35,17 +36,31 @@ data class LiveInputTarget(
     val documents: List<Int> = emptyList(),
     @SerialName("read_only") val readOnly: Boolean? = null,
 ) {
+    internal val opaqueSurface get() = role in surfaceRoles && runtimeId == null
+
     internal fun matches(element: HelperUiElement, point: Pair<Int, Int>? = null): Boolean {
         if (element.hwnd != 0L && hwnd != element.hwnd) return false
         if (element.runtimeId != null && element.runtimeId != runtimeId) return false
         if (element.dialog.isNotBlank() && element.dialog != dialog || inDialog && element.layer == 0) return false
         if (!name.equals(element.name, true) || !role.equals(element.controlType, true)) return false
         if (point != null && (!rect.contains(point) || !element.rect.contains(point))) return false
+        if (point != null && opaqueSurface) return rect == element.rect
         // The inventory clips to the window and document. A point probe
         // returns the full rectangle. Only a native ID can vouch for a shift.
         return rect == element.rect || rect.encloses(element.rect) ||
-            point != null && element.runtimeId != null
+            (point != null || element.focused) && element.runtimeId != null
     }
+
+    // Some painted surfaces report an action pattern only intermittently.
+    // A native crop must still confirm the pixels. A hit on the entire
+    // surface cannot justify clicking a smaller control inside it.
+    internal fun matchesSurface(element: HelperUiElement, point: Pair<Int, Int>): Boolean =
+        opaqueSurface && element.runtimeId == null &&
+            (element.controlType in surfaceRoles ||
+                element.controlType == "button" && name.isNotBlank() && name.equals(element.name, true)) &&
+            hwnd != 0L && hwnd == element.hwnd && rect == element.rect && rect.contains(point) &&
+            !inDialog && dialog.isBlank() && element.dialog.isBlank() && element.layer == 0 &&
+            !CommandDslParser.isRiskyLabel(element.name)
 
     internal fun acceptsPlainText(): Boolean = when (role) {
         "edit" -> readOnly != true
@@ -172,14 +187,19 @@ internal suspend fun LiveHelper.plannedInputTarget(
         }
             .minByOrNull { it.rect.width.toLong() * it.rect.height }
     }
-    if (expected != null) check(target.matches(expected, point)) { STALE_TARGET }
+    if (expected != null) {
+        check(target.matches(expected, point) ||
+            point != null && supportsTargetRegion && target.matchesSurface(expected, point)) { STALE_TARGET }
+    }
     if (point != null) {
         // A visually identical replacement document can reuse the same
         // window and labels. Compare its ancestry with the planner inventory.
         val documents = elements.filter {
             it.controlType == "document" && it.hwnd == target.hwnd && it.rect.contains(point)
         }.mapNotNull { it.runtimeId }
-        if (documents.isNotEmpty() && target.documents.isNotEmpty()) {
+        if (target.opaqueSurface) {
+            check(target.documents.containsAll(documents)) { STALE_TARGET }
+        } else if (documents.isNotEmpty() && target.documents.isNotEmpty()) {
             check(documents.any { it in target.documents }) { STALE_TARGET }
         }
         // A coordinate-only hit inside a dialog needs evidence that the

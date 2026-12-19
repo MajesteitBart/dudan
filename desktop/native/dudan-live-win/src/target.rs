@@ -1,6 +1,6 @@
 //! Short-lived UI Automation evidence, owned by a single MTA thread. Never
 //! retain a COM pointer on the input thread or wait for UIA in the hooks.
-use crate::target_view::View;
+use crate::target_view::{Approach, View};
 use crate::uia::Node;
 use crate::{hooks::EventEmitter, input, privacy, uia, watchdog::Watchdog};
 use serde_json::{json, Value};
@@ -15,6 +15,94 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub(crate) const STALE: &str = "stale frame: input target changed";
+
+// Only these enums can cross the diagnostic boundary. Never include a
+// provider's names, runtime IDs, window handles, key chords or coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Reason {
+    Token,
+    Gen,
+    Foreground,
+    Root,
+    Role,
+    ReadOnly,
+    PathLen,
+    AnchorRole,
+    AnchorName,
+    AnchorRuntime,
+    SameElement,
+    Rect,
+    Focus,
+    Point,
+    Provider,
+    Deadline,
+    Unavailable,
+    Window,
+    Region,
+    Capture,
+    Hover,
+    Inspector,
+    View,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Anchor {
+    Leaf,
+    Control,
+    Dialog,
+    Document,
+    Root,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Rejection {
+    pub target_reason: Reason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_anchor: Option<Anchor>,
+}
+
+impl Reason {
+    fn at(self, anchor: Anchor) -> Rejection {
+        Rejection {
+            target_reason: self,
+            target_anchor: Some(anchor),
+        }
+    }
+}
+
+// The worker and watchdog use Result<_, String>. Carry the fixed fields
+// through that channel, restoring the legacy error at the RPC boundary.
+impl From<Reason> for String {
+    fn from(reason: Reason) -> Self {
+        Rejection {
+            target_reason: reason,
+            target_anchor: None,
+        }
+        .into()
+    }
+}
+
+impl From<Rejection> for String {
+    fn from(rejection: Rejection) -> Self {
+        format!("{STALE}{}", json!(rejection))
+    }
+}
+
+impl Rejection {
+    pub(crate) fn decode(error: &str) -> Option<Self> {
+        let detail = error.strip_prefix(STALE)?;
+        if detail.is_empty() {
+            return Some(Self {
+                target_reason: Reason::Inspector,
+                target_anchor: None,
+            });
+        }
+        serde_json::from_str(detail).ok()
+    }
+}
+
 type Point = Option<(i32, i32)>;
 
 impl Node {
@@ -48,11 +136,28 @@ impl Target {
             .unwrap_or(0)
     }
 
-    fn anchors(&self) -> impl Iterator<Item = (usize, &Node)> {
+    fn opaque_hit(&self) -> bool {
+        let leaf = &self.path[0];
+        self.point.is_some()
+            && leaf.runtime.is_none()
+            && matches!(leaf.role, "" | "custom")
+            && leaf.layer == 0
+            // An untyped leaf can resolve to its document when the
+            // provider omits the custom action pattern. Never walk past
+            // an actual button, link or other actionable ancestor.
+            && (self.control() == 0 || self.path[self.control()].role == "document")
+    }
+
+    fn region_control(&self) -> &Node {
+        &self.path[if self.opaque_hit() { 0 } else { self.control() }]
+    }
+
+    fn anchors(&self, surface: bool) -> impl Iterator<Item = (usize, &Node)> {
         let control = self.control();
         let keep_leaf = self.point.is_none() || !self.path[control].allows_hover_repaint();
         self.path.iter().enumerate().filter(move |(i, node)| {
-            *i == control
+            surface
+                || *i == control
                 || *i + 1 == self.path.len()
                 || node.layer != 0
                 || node.role == "document"
@@ -61,10 +166,10 @@ impl Target {
     }
 
     fn describe(&self, token: u64, gen: u64) -> Result<Value, String> {
-        let leaf = self.path.first().ok_or(STALE)?;
+        let leaf = self.path.first().ok_or(Reason::PathLen)?;
         let control = &self.path[self.control()];
         if self.point.is_some_and(|p| !control.contains(p)) {
-            return Err(STALE.into());
+            return Err(Reason::Rect.into());
         }
         let dialog = self.path.iter().find(|n| n.layer != 0);
         Ok(json!({
@@ -92,56 +197,118 @@ struct Saved<E = IUIAutomationElement> {
     observation: Observation<E>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    Rebind,
+    Native,
+    Pinned,
+}
+
 impl<E> Saved<E> {
-    fn matches(
+    fn compare(
         &self,
         token: u64,
         gen: u64,
-        rebind: bool,
+        proof: Proof,
         current: &Observation<E>,
         same_element: impl Fn(&E, &E) -> bool,
-    ) -> bool {
+    ) -> Result<(), Rejection> {
         let before = &self.observation.target;
         let after = &current.target;
-        if self.token != token
-            || !(self.gen == gen || rebind && gen > self.gen)
-            || before.point != after.point
-            || before.foreground != after.foreground
-            || before.root != after.root
-            || before.expected_role != after.expected_role
-            || before.read_only != after.read_only
-            || before.path.is_empty()
-            || after.path.is_empty()
-        {
-            return false;
+        let mismatch = if self.token != token {
+            Some(Reason::Token)
+        } else if !(self.gen == gen || proof == Proof::Rebind && gen > self.gen) {
+            Some(Reason::Gen)
+        } else if before.point != after.point {
+            Some(Reason::Point)
+        } else if before.foreground != after.foreground {
+            Some(Reason::Foreground)
+        } else if before.root != after.root {
+            Some(Reason::Root)
+        } else if before.expected_role != after.expected_role {
+            Some(Reason::Role)
+        } else if before.read_only != after.read_only {
+            Some(Reason::ReadOnly)
+        } else if before.path.is_empty() || after.path.is_empty() {
+            Some(Reason::PathLen)
+        } else if before.point.is_none() && (!before.path[0].focused || !after.path[0].focused) {
+            Some(Reason::Focus)
+        } else {
+            None
+        };
+        if let Some(target_reason) = mismatch {
+            return Err(Rejection {
+                target_reason,
+                target_anchor: None,
+            });
         }
-        let old_control = before.control();
-        let new_control = after.control();
-        let mut next = after.anchors();
-        for (i, old) in before.anchors() {
-            let Some((j, new)) = next.next() else {
-                return false;
+        // Only a pinned pixel check can stand in for a provider-created
+        // leaf with no ID. Keep every enclosing ancestor as an anchor.
+        let surface = proof == Proof::Pinned && before.opaque_hit() && after.opaque_hit();
+        let old_control = if surface { 0 } else { before.control() };
+        let new_control = if surface { 0 } else { after.control() };
+        // A decorative icon may repaint in place. A new child under the
+        // pointer, even inside a link, can intercept the click.
+        if before.point.is_some() && before.path[old_control].allows_hover_repaint() {
+            let old = &before.path[0];
+            let new = &after.path[0];
+            if (old_control == 0) != (new_control == 0)
+                || old_control != 0 && (old.role != new.role || old.rect != new.rect)
+            {
+                return Err(Reason::Hover.at(Anchor::Leaf));
+            }
+        }
+        let mut next = after.anchors(surface);
+        for (i, old) in before.anchors(surface) {
+            let anchor = if i == old_control {
+                Anchor::Control
+            } else if i + 1 == before.path.len() {
+                Anchor::Root
+            } else if old.layer != 0 {
+                Anchor::Dialog
+            } else if old.role == "document" {
+                Anchor::Document
+            } else {
+                Anchor::Leaf
             };
+            let Some((j, new)) = next.next() else {
+                return Err(Reason::PathLen.at(anchor));
+            };
+            if surface && i == 0 {
+                if old.rect != new.rect || !before.point.is_some_and(|p| old.contains(p)) {
+                    return Err(Reason::Rect.at(anchor));
+                }
+                continue;
+            }
             if (i == old_control) != (j == new_control)
                 || old.role != new.role
-                || old.name != new.name
                 || old.layer != new.layer
-                || old.runtime != new.runtime
-                || !same_element(&self.observation.elements[i], &current.elements[j])
             {
-                return false;
+                return Err(Reason::AnchorRole.at(anchor));
             }
-            // A hover may resize a button. It must still own the exact
-            // pixel, and keyboard focus must stay on the original field.
+            if old.name != new.name {
+                return Err(Reason::AnchorName.at(anchor));
+            }
+            if old.runtime != new.runtime {
+                return Err(Reason::AnchorRuntime.at(anchor));
+            }
+            if !same_element(&self.observation.elements[i], &current.elements[j]) {
+                return Err(Reason::SameElement.at(anchor));
+            }
+            // Only pointer input has a destination pixel. A focused control
+            // may reflow while remaining the same native keyboard target.
             if i == old_control
-                && !before
+                && before
                     .point
-                    .map_or(old.rect == new.rect, |p| old.contains(p) && new.contains(p))
+                    .is_some_and(|p| !old.contains(p) || !new.contains(p))
             {
-                return false;
+                return Err(Reason::Rect.at(anchor));
             }
         }
-        next.next().is_none()
+        if next.next().is_some() {
+            return Err(Reason::PathLen.at(Anchor::Root));
+        }
+        Ok(())
     }
 }
 
@@ -181,7 +348,7 @@ impl Inspector {
         // A parallel focus probe can land between deactivation and activation.
         // It grants no input and must not stop the capture worker's fresh read.
         if root.0.is_null() || foreground.0.is_null() {
-            return Err(STALE.into());
+            return Err(Reason::Root.into());
         }
         if privacy::frame::notification(root)
             || privacy::frame::notification(foreground)
@@ -194,9 +361,9 @@ impl Inspector {
             Some((x, y)) => uia::element_at(&self.auto, POINT { x, y }, &self.request, deadline),
             None => self.auto.GetFocusedElementBuildCache(&self.request),
         }
-        .map_err(|_| STALE)?;
+        .map_err(|_| Reason::Provider)?;
         if point.is_none() && !elem.CachedHasKeyboardFocus().is_ok_and(|v| v.as_bool()) {
-            return Err(STALE.into());
+            return Err(Reason::Focus.into());
         }
         // Ignore UIA's default false for providers without a value pattern.
         // Query only the read-only flag, never the contents of the field.
@@ -211,14 +378,16 @@ impl Inspector {
         let mut elements = vec![];
         for _ in 0..uia::MAX_TREE_DEPTH {
             if Instant::now() >= deadline {
-                return Err(STALE.into());
+                return Err(Reason::Deadline.into());
             }
-            let hwnd = elem.CachedNativeWindowHandle().map_err(|_| STALE)?;
+            let hwnd = elem
+                .CachedNativeWindowHandle()
+                .map_err(|_| Reason::Provider)?;
             if !hwnd.0.is_null() && GetAncestor(hwnd, GA_ROOT) != root {
-                return Err(STALE.into());
+                return Err(Reason::Root.into());
             }
             let mut node = Node::read_hit(&elem, root.0 as i64);
-            if elem.CachedControlType().map_err(|_| STALE)? == UIA_WindowControlTypeId
+            if elem.CachedControlType().map_err(|_| Reason::Provider)? == UIA_WindowControlTypeId
                 && (hwnd != root || GetWindow(root, GW_OWNER).is_ok())
             {
                 node.layer = node.layer.max(1);
@@ -227,7 +396,7 @@ impl Inspector {
                 || node.disabled
                 || node.hidden && (path.is_empty() || node.actionable(None))
             {
-                return Err(STALE.into());
+                return Err(Reason::Unavailable.into());
             }
             path.push(node);
             elements.push(elem.clone());
@@ -237,7 +406,7 @@ impl Inspector {
                         GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != root
                     })
                 {
-                    return Err(STALE.into());
+                    return Err(Reason::Foreground.into());
                 }
                 let target = Target {
                     point,
@@ -252,9 +421,23 @@ impl Inspector {
             elem = self
                 .walker
                 .GetParentElementBuildCache(&elem, &self.request)
-                .map_err(|_| STALE)?;
+                .map_err(|_| Reason::Provider)?;
         }
-        Err(STALE.into())
+        Err(Reason::PathLen.into())
+    }
+}
+
+pub(crate) enum Input {
+    Press,
+    Typing,
+    Down((i32, i32), Option<Approach>),
+}
+
+impl Input {
+    fn needs_region(&self, control: &Node) -> bool {
+        // A key goes to the verified focus even if a reflow changed every
+        // pixel around it. Preserve the crop for weak IDs and text entry.
+        !matches!(self, Self::Press) || control.runtime.is_none()
     }
 }
 
@@ -263,7 +446,7 @@ struct Job {
     point: Point,
     prior: Option<u64>,
     expected_role: Option<String>,
-    check: bool,
+    input: Option<Input>,
     view: Option<Arc<View>>,
     deadline: Instant,
     reply: mpsc::Sender<Result<Value, String>>,
@@ -313,12 +496,12 @@ fn worker(receiver: mpsc::Receiver<Job>) {
             };
             let result = (|| {
                 if Instant::now() >= job.deadline {
-                    return Err(STALE.into());
+                    return Err(Reason::Deadline.into());
                 }
                 let role = if job.prior.is_some() {
                     saved
                         .as_ref()
-                        .ok_or(STALE)?
+                        .ok_or(Reason::Token)?
                         .observation
                         .target
                         .expected_role
@@ -326,25 +509,59 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 } else {
                     job.expected_role
                 };
-                let current = unsafe { inspector.observe(job.point, role, job.deadline) }?;
-                if let Some(prior) = job.prior {
-                    let previous = saved.as_ref().ok_or(STALE)?;
+                let proof = if job.input.is_none() {
+                    Proof::Rebind
+                } else if job.view.is_some() {
+                    Proof::Pinned
+                } else {
+                    Proof::Native
+                };
+                let observe = || -> Result<Observation, String> {
+                    let current =
+                        unsafe { inspector.observe(job.point, role.clone(), job.deadline) }?;
+                    let Some(prior) = job.prior else {
+                        return Ok(current);
+                    };
+                    let previous = saved.as_ref().ok_or(Reason::Token)?;
                     // Rebinding across a normal approval pause is allowed.
                     // Evidence predating a failed window operation is not.
                     if previous.gen <= INVALID_THROUGH.load(Ordering::Acquire) {
-                        return Err(STALE.into());
+                        return Err(Reason::Gen.into());
                     }
-                    if !previous.matches(prior, job.gen, !job.check, &current, |a, b| {
+                    previous.compare(prior, job.gen, proof, &current, |a, b| {
                         unsafe { inspector.auto.CompareElements(a, b) }
                             .is_ok_and(|same| same.as_bool())
-                    }) {
-                        return Err(STALE.into());
-                    }
-                }
-                if job.check {
-                    if let Some(view) = job.view {
-                        let control = &current.target.path[current.target.control()];
-                        view.check(job.point, Some(control))?;
+                    })?;
+                    Ok(current)
+                };
+                let current = observe()?;
+                if let Some(input) = job.input {
+                    let control = current.target.region_control();
+                    if let Some(view) = job.view.filter(|_| input.needs_region(control)) {
+                        if let Input::Down(_, approach) = input {
+                            let original = saved
+                                .as_ref()
+                                .ok_or(Reason::Token)?
+                                .observation
+                                .target
+                                .region_control();
+                            view.after_move(
+                                approach.ok_or(Reason::View)?,
+                                original.rect,
+                                control,
+                                || {
+                                    // Keep the original token and watchdog deadline. This
+                                    // second hit is a read, never another pointer move.
+                                    let next = observe()?;
+                                    if next.target.region_control().rect != control.rect {
+                                        return Err(Reason::Rect.into());
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                        } else {
+                            view.check_focus(control)?;
+                        }
                     }
                     // A provider call or screen read may have yielded to a
                     // popup. Recheck the native owner after the last wait.
@@ -355,7 +572,7 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                                 != current.target.root
                         })
                     {
-                        return Err(STALE.into());
+                        return Err(Reason::Foreground.into());
                     }
                     return Ok(Value::Null);
                 }
@@ -379,22 +596,23 @@ fn request(
     point: Point,
     prior: Option<u64>,
     expected_role: Option<String>,
-    check: bool,
+    input: Option<Input>,
     view: Option<Arc<View>>,
 ) -> Result<Value, String> {
-    INSPECTOR
-        .get()
-        .ok_or(STALE)?
-        .request(gen, crate::watchdog::Work::Inspect, |deadline, reply| Job {
+    INSPECTOR.get().ok_or(Reason::Inspector)?.request(
+        gen,
+        crate::watchdog::Work::Inspect,
+        |deadline, reply| Job {
             gen,
             point,
             prior,
             expected_role,
-            check,
+            input,
             view,
             deadline,
             reply,
-        })
+        },
+    )
 }
 
 pub fn inspect(gen: u64, point: Point, prior: Option<u64>) -> Result<Value, String> {
@@ -407,16 +625,28 @@ pub fn inspect_as(
     prior: Option<u64>,
     role: Option<String>,
 ) -> Result<Value, String> {
-    request(gen, point, prior, role, false, None)
+    request(gen, point, prior, role, None, None)
 }
 
 pub fn verify(
     gen: u64,
-    point: Point,
+    input: Input,
     token: Option<u64>,
     view: Option<Arc<View>>,
 ) -> Result<(), String> {
-    request(gen, point, Some(token.ok_or(STALE)?), None, true, view).map(|_| ())
+    let point = match &input {
+        Input::Down(p, _) => Some(*p),
+        Input::Press | Input::Typing => None,
+    };
+    request(
+        gen,
+        point,
+        Some(token.ok_or(Reason::Token)?),
+        None,
+        Some(input),
+        view,
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -453,7 +683,7 @@ mod tests {
                 point: None,
                 prior: None,
                 expected_role: None,
-                check: false,
+                input: None,
                 view: None,
                 deadline,
                 reply,
@@ -559,12 +789,43 @@ mod tests {
         hover.elements.insert(1, 456);
         hover.target.path.insert(3, Node::default());
         hover.elements.insert(3, 789);
-        assert!(saved.matches(7, 42, false, &hover, PartialEq::eq));
+        assert!(saved
+            .compare(7, 42, Proof::Native, &hover, PartialEq::eq)
+            .is_ok());
         hover.target.path[1].role = "button";
-        assert!(!saved.matches(7, 42, false, &hover, PartialEq::eq));
+        assert!(saved
+            .compare(7, 42, Proof::Native, &hover, PartialEq::eq)
+            .is_err());
         hover.target.path[1].role = "";
         hover.target.path[3].layer = 1;
-        assert!(!saved.matches(7, 42, false, &hover, PartialEq::eq));
+        assert!(saved
+            .compare(7, 42, Proof::Native, &hover, PartialEq::eq)
+            .is_err());
+    }
+
+    #[test]
+    fn hover_cannot_insert_a_new_child_over_the_link() {
+        let mut link = chart();
+        link.target.path.remove(0);
+        link.elements.remove(0);
+        link.target.path[0].role = "link";
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: link,
+        };
+        let mut hover = chart();
+        hover.target.path[1].role = "link";
+        hover.target.path[0].rect = crate::protocol::RectDto {
+            x: -48,
+            y: 4,
+            width: 16,
+            height: 16,
+        };
+        assert_eq!(hover.target.control(), 1);
+        assert!(saved
+            .compare(7, 42, Proof::Native, &hover, PartialEq::eq)
+            .is_err());
     }
 
     #[test]
@@ -579,7 +840,9 @@ mod tests {
                 gen: 42,
                 observation: row,
             };
-            assert!(saved.matches(7, 42, false, &saved.observation, PartialEq::eq));
+            assert!(saved
+                .compare(7, 42, Proof::Native, &saved.observation, PartialEq::eq)
+                .is_ok());
             let mut hover = chart();
             hover.target.path[1].role = role;
             let icon = &mut hover.target.path[0];
@@ -591,7 +854,9 @@ mod tests {
             };
             assert!(icon.contains((-40, 12)));
             assert_eq!(hover.target.control(), 1);
-            assert!(!saved.matches(7, 42, false, &hover, PartialEq::eq));
+            assert!(saved
+                .compare(7, 42, Proof::Native, &hover, PartialEq::eq)
+                .is_err());
         }
     }
 
@@ -602,7 +867,11 @@ mod tests {
             gen: 42,
             observation: chart(),
         };
-        let matches = |new: &Observation<u32>| saved.matches(7, 42, false, new, PartialEq::eq);
+        let matches = |new: &Observation<u32>| {
+            saved
+                .compare(7, 42, Proof::Native, new, PartialEq::eq)
+                .is_ok()
+        };
         assert!(matches(&chart()));
         for i in 1..5 {
             let mut changed = chart();
@@ -620,9 +889,203 @@ mod tests {
     }
 
     #[test]
+    fn rejection_reports_the_failing_anchor_without_provider_text() {
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: chart(),
+        };
+        let mut current = chart();
+        current.target.path[3].name = "Private title".into();
+        let failure = saved
+            .compare(7, 42, Proof::Native, &current, PartialEq::eq)
+            .unwrap_err();
+        assert_eq!(failure, Reason::AnchorName.at(Anchor::Document));
+        let wire = json!(crate::protocol::Response::err(Some(18), failure));
+        assert_eq!(
+            wire,
+            json!({
+                "id":18, "ok":false, "error":STALE,
+                "target_reason":"anchor_name", "target_anchor":"document",
+            })
+        );
+        let region = json!(crate::protocol::Response::err(Some(19), Reason::Region));
+        assert_eq!(
+            region,
+            json!({"id":19, "ok":false, "error":STALE, "target_reason":"region"})
+        );
+        let unrelated = json!(crate::protocol::Response::err(Some(20), "stale frame"));
+        assert_eq!(
+            unrelated,
+            json!({"id":20, "ok":false, "error":"stale frame"})
+        );
+    }
+
+    #[test]
+    fn a_canvas_can_rebuild_its_opaque_hit_but_cannot_replace_its_owner() {
+        let surface = |role: &'static str| {
+            let mut canvas = chart();
+            canvas.target.path.remove(0);
+            canvas.elements.remove(0);
+            canvas.target.path[0].role = role;
+            // A disabled or missing action pattern can flip a provider's
+            // description between "unknown" and "custom".
+            canvas.target.path[1].layer = 0;
+            canvas.target.path[2].runtime = Some(80);
+            canvas
+        };
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: surface(""),
+        };
+        let mut next = surface("custom");
+        next.elements[0] = 90;
+        next.target.path[0].name.clear();
+        let matches = |now: &Observation<u32>| {
+            saved
+                .compare(7, 42, Proof::Pinned, now, PartialEq::eq)
+                .is_ok()
+        };
+        assert!(saved
+            .compare(7, 42, Proof::Native, &next, PartialEq::eq)
+            .is_err());
+        assert!(saved
+            .compare(7, 43, Proof::Rebind, &next, PartialEq::eq)
+            .is_err());
+        assert!(matches(&next));
+        next.target.path[0].rect.width -= 1;
+        assert!(!matches(&next));
+        next.target.path[0].rect.width += 1;
+        next.target.path[0].runtime = Some(71);
+        assert!(!matches(&next));
+        next.target.path[0].runtime = None;
+        next.target.path[0].role = "button";
+        assert!(!matches(&next));
+        next.target.path[0].role = "";
+        assert!(matches(&next));
+        next.target.path[1].layer = 1;
+        assert!(!matches(&next));
+        next.target.path[1].layer = 0;
+        next.elements[1] += 1;
+        assert!(!matches(&next));
+        next.elements[1] -= 1;
+        next.target.path[2].runtime = Some(81);
+        assert!(!matches(&next));
+        next.target.path[2].runtime = Some(80);
+        next.target.root += 1;
+        assert!(!matches(&next));
+        next.target.root -= 1;
+        next.target.foreground += 1;
+        assert!(!matches(&next));
+    }
+
+    #[test]
+    fn focused_button_can_reflow_without_retargeting_a_key() {
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: focused_button(),
+        };
+        let mut next = focused_button();
+        let rect = &mut next.target.path[0].rect;
+        rect.x += 1;
+        rect.y -= 2;
+        rect.width += 8;
+        assert_eq!(
+            saved.compare(7, 42, Proof::Native, &next, PartialEq::eq),
+            Ok(())
+        );
+        assert!(!Input::Press.needs_region(&next.target.path[0]));
+        assert!(Input::Typing.needs_region(&next.target.path[0]));
+        assert!(Input::Down((-40, 12), None).needs_region(&next.target.path[0]));
+        next.target.path[0].runtime = None;
+        assert!(Input::Press.needs_region(&next.target.path[0]));
+    }
+
+    fn focused_button() -> Observation<u32> {
+        let mut focus = chart();
+        focus.target.point = None;
+        focus.target.path.remove(0);
+        focus.elements.remove(0);
+        focus.target.path[0].focused = true;
+        focus.target.path[0].runtime = Some(2);
+        focus.target.path[2].runtime = Some(4);
+        focus
+    }
+
+    #[test]
+    fn a_key_requires_the_focused_element_and_every_document_and_dialog() {
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: focused_button(),
+        };
+        let failure = |now: &Observation<u32>| {
+            saved
+                .compare(7, 42, Proof::Native, now, PartialEq::eq)
+                .unwrap_err()
+        };
+        let mut next = focused_button();
+        next.target.path[0].focused = false;
+        assert_eq!(failure(&next).target_reason, Reason::Focus);
+        next.target.path[0].focused = true;
+        next.elements[0] += 1;
+        assert_eq!(failure(&next), Reason::SameElement.at(Anchor::Control));
+        next = focused_button();
+        next.target.path[0].runtime = Some(9);
+        assert_eq!(failure(&next), Reason::AnchorRuntime.at(Anchor::Control));
+        next = focused_button();
+        next.target.path[2].runtime = Some(9);
+        assert_eq!(failure(&next), Reason::AnchorRuntime.at(Anchor::Document));
+        next = focused_button();
+        next.elements[2] += 1;
+        assert_eq!(failure(&next), Reason::SameElement.at(Anchor::Document));
+        next = focused_button();
+        next.elements[1] += 1;
+        assert_eq!(failure(&next), Reason::SameElement.at(Anchor::Dialog));
+        next = focused_button();
+        next.target.foreground += 1;
+        assert_eq!(failure(&next).target_reason, Reason::Foreground);
+    }
+
+    #[test]
+    fn capture_advances_the_frame_counter_only_a_new_instruction_revokes_focus() {
+        let capture = crate::capture::CaptureService::new();
+        let guard = input::InputGuard::new();
+        guard.hooks_ready.store(true, Ordering::Release);
+        guard.begin_acting_for_generation(true, Some(42)).unwrap();
+        let saved = Saved {
+            token: 7,
+            gen: guard.current_gen(),
+            observation: focused_button(),
+        };
+        let ticket = crate::capture::Ticket::single_use(capture.next_frame_id(), saved.gen);
+        let next_frame = capture.next_frame_id();
+        assert!(next_frame > ticket.id);
+        assert!(ticket
+            .validate(Some(ticket.id), Some(guard.current_gen()))
+            .is_ok());
+        let check = || {
+            saved.compare(
+                7,
+                guard.current_gen(),
+                Proof::Native,
+                &focused_button(),
+                PartialEq::eq,
+            )
+        };
+        assert_eq!(check(), Ok(()));
+        guard.begin_acting_for_generation(true, Some(43)).unwrap();
+        assert_eq!(check().unwrap_err().target_reason, Reason::Gen);
+        assert!(guard.check_action_allowed(Some(ticket.gen)).is_err());
+    }
+
+    #[test]
     fn key_input_requires_the_same_focus_and_generation() {
         let mut before = chart();
         before.target.point = None;
+        before.target.path[0].focused = true;
         let saved = Saved {
             token: 7,
             gen: 42,
@@ -630,15 +1093,30 @@ mod tests {
         };
         let mut next = chart();
         next.target.point = None;
-        assert!(saved.matches(7, 42, false, &next, PartialEq::eq));
-        assert!(!saved.matches(8, 42, false, &next, PartialEq::eq));
-        assert!(!saved.matches(7, 43, false, &next, PartialEq::eq));
-        assert!(saved.matches(7, 43, true, &next, PartialEq::eq));
+        next.target.path[0].focused = true;
+        assert!(saved
+            .compare(7, 42, Proof::Native, &next, PartialEq::eq)
+            .is_ok());
+        assert!(saved
+            .compare(8, 42, Proof::Native, &next, PartialEq::eq)
+            .is_err());
+        assert!(saved
+            .compare(7, 43, Proof::Native, &next, PartialEq::eq)
+            .is_err());
+        assert!(saved
+            .compare(7, 43, Proof::Rebind, &next, PartialEq::eq)
+            .is_ok());
         next.target.read_only = Some(true);
-        assert!(!saved.matches(7, 42, false, &next, PartialEq::eq));
+        assert!(saved
+            .compare(7, 42, Proof::Native, &next, PartialEq::eq)
+            .is_err());
         next.target.read_only = None;
         next.elements[0] = 900;
-        assert!(!saved.matches(7, 43, true, &next, PartialEq::eq));
-        assert!(!saved.matches(7, 42, false, &next, PartialEq::eq));
+        assert!(saved
+            .compare(7, 43, Proof::Rebind, &next, PartialEq::eq)
+            .is_err());
+        assert!(saved
+            .compare(7, 42, Proof::Native, &next, PartialEq::eq)
+            .is_err());
     }
 }
