@@ -299,7 +299,8 @@ impl Action<'_> {
         if !privacy::unlocked_cached() {
             return Err(privacy::BLOCKED.into());
         }
-        Ok(())
+        // A privacy probe can itself cross a process boundary.
+        self.check_action_allowed(Some(self.ticket.gen))
     }
 
     pub(crate) fn commit<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -310,11 +311,15 @@ impl Action<'_> {
             if !privacy::unlocked_cached() {
                 return Err(privacy::BLOCKED.into());
             }
-            self.injecting.store(self.ticket.gen, Ordering::Release);
+            self.injecting.fetch_max(self.ticket.gen, Ordering::AcqRel);
             let result = self
                 .check_action_allowed(Some(self.ticket.gen))
                 .and_then(|_| f());
-            self.injecting.store(0, Ordering::Release);
+            // A timed-out shell call can finish after a replacement command
+            // started injecting. Only clear our own generation's marker.
+            let _ = self.injecting.compare_exchange(
+                self.ticket.gen, 0, Ordering::AcqRel, Ordering::Acquire,
+            );
             result
         })
     }
@@ -1381,13 +1386,15 @@ fn window_info_from_hwnd(hwnd: HWND) -> Result<WindowInfo, String> {
 
 /// Brings `hwnd` reliably to the foreground, falling back to `AttachThreadInput` +
 /// `BringWindowToTop` + `SetForegroundWindow` when Windows' foreground lock resists.
-unsafe fn force_foreground_window(hwnd: HWND) -> bool {
+unsafe fn force_foreground_window(hwnd: HWND, guard: &Action<'_>) -> Result<bool, String> {
     if IsIconic(hwnd).as_bool() {
+        guard.check_step()?;
         let _ = ShowWindow(hwnd, SW_RESTORE);
     }
+    guard.check_step()?;
     let _ = SetForegroundWindow(hwnd);
     if GetForegroundWindow() == hwnd {
-        return true;
+        return Ok(true);
     }
 
     let fg = GetForegroundWindow();
@@ -1399,18 +1406,29 @@ unsafe fn force_foreground_window(hwnd: HWND) -> bool {
     };
     let target_tid = GetWindowThreadProcessId(hwnd, None);
 
+    guard.check_step()?;
     let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
     let attached_target = target_tid != 0
         && target_tid != cur_tid
         && target_tid != fg_tid
+        && guard.check_step().is_ok()
         && AttachThreadInput(cur_tid, target_tid, true).as_bool();
 
-    let _ = BringWindowToTop(hwnd);
-    if !IsIconic(hwnd).as_bool() {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-    }
-    let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-    let _ = SetForegroundWindow(hwnd);
+    // Always detach, including after a takeover or a late return from a hung
+    // window. No subsequent operation may inherit that earlier permission.
+    let result = (|| {
+        guard.check_step()?;
+        let _ = BringWindowToTop(hwnd);
+        if !IsIconic(hwnd).as_bool() {
+            guard.check_step()?;
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        guard.check_step()?;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        guard.check_step()?;
+        let _ = SetForegroundWindow(hwnd);
+        Ok(GetForegroundWindow() == hwnd)
+    })();
 
     if attached_target {
         let _ = AttachThreadInput(cur_tid, target_tid, false);
@@ -1419,7 +1437,7 @@ unsafe fn force_foreground_window(hwnd: HWND) -> bool {
         let _ = AttachThreadInput(cur_tid, fg_tid, false);
     }
 
-    GetForegroundWindow() == hwnd
+    result
 }
 
 pub fn focus_window(
@@ -1453,7 +1471,7 @@ pub fn focus_window(
         return Err("hwnd or query required".into());
     };
 
-    let focused = guard.commit(|| unsafe { Ok(force_foreground_window(target_hwnd)) })?;
+    let focused = unsafe { force_foreground_window(target_hwnd, guard) }?;
     let mut info = window_info_from_hwnd(target_hwnd)?;
     info.focused = focused || unsafe { GetForegroundWindow() == target_hwnd };
     Ok(info)
@@ -1621,7 +1639,8 @@ pub fn arrange_window(
     };
     let desired_rect = compute_arranged_rect(layout, work, Some(cur));
 
-    guard.commit(|| unsafe {
+    guard.check_step()?;
+    unsafe {
         match layout {
             WindowLayout::Minimize => {
                 let _ = ShowWindow(target_hwnd, SW_MINIMIZE);
@@ -1634,6 +1653,7 @@ pub fn arrange_window(
                     let _ = ShowWindow(target_hwnd, SW_RESTORE);
                     let w = (work.right - work.left).max(1);
                     let h = (work.bottom - work.top).max(1);
+                    guard.check_step()?;
                     let _ = SetWindowPos(
                         target_hwnd,
                         None,
@@ -1644,11 +1664,13 @@ pub fn arrange_window(
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
                 }
+                guard.check_step()?;
                 let _ = ShowWindow(target_hwnd, SW_MAXIMIZE);
             }
             _ => {
                 if let Some(rect) = desired_rect {
                     let _ = ShowWindow(target_hwnd, SW_RESTORE);
+                    guard.check_step()?;
                     SetWindowPos(
                         target_hwnd,
                         None,
@@ -1662,15 +1684,15 @@ pub fn arrange_window(
                 }
             }
         }
-        Ok(())
-    })?;
+    }
 
     // Crossing monitors with different DPI scales can trigger Per-Monitor DPI v2 WM_DPICHANGED
     // rescaling right after the first SetWindowPos. Wait ~15ms and re-apply the exact target rect.
     if target_mon_idx != info.monitor_index {
         if let Some(rect) = desired_rect {
             thread::sleep(Duration::from_millis(15));
-            guard.commit(|| unsafe {
+            guard.check_step()?;
+            unsafe {
                 SetWindowPos(
                     target_hwnd,
                     None,
@@ -1680,8 +1702,8 @@ pub fn arrange_window(
                     rect.height,
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 )
-                .map_err(|_| "SetWindowPos failed".to_string())
-            })?;
+                .map_err(|_| "SetWindowPos failed".to_string())?;
+            }
         }
     }
 

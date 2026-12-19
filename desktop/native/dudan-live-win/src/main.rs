@@ -10,6 +10,7 @@ mod reflex;
 mod synthetic_smoke;
 mod target;
 mod uia;
+mod watchdog;
 mod window_catalog;
 
 use std::collections::VecDeque;
@@ -35,6 +36,9 @@ use crate::input::{
 use crate::overlay::{OverlayHandle, OverlaySpec, OverlayTheme};
 use crate::protocol::{Command, Envelope, Response};
 use crate::uia::UiaService;
+use crate::watchdog::Watchdog;
+
+type WindowOperation = Box<dyn FnOnce() + Send>;
 
 const RPC_QUEUE_CAPACITY: usize = 256;
 const CONTROL_EVENT_CAPACITY: usize = 256;
@@ -308,6 +312,15 @@ fn main() {
     let hooks = HookHandle::start(Arc::clone(&guard), hook_emit, "rctrl");
     let overlay = OverlayHandle::start(Arc::clone(&guard), stdout.hook_emitter());
     let mut theme = OverlayTheme::default();
+    target::initialize(guard.clone(), stdout.hook_emitter());
+    let windows = Arc::new(Watchdog::new(
+        "window", guard.clone(), stdout.hook_emitter(),
+        |commands: mpsc::Receiver<WindowOperation>| {
+            for command in commands {
+                command();
+            }
+        },
+    ));
 
     // Slow PrintWindow, UI Automation and OCR calls must never delay a cancel
     // on stdin. The worker exclusively owns the active planning ticket / turn lease.
@@ -315,6 +328,7 @@ fn main() {
     let (input_tx, input_rx) = mpsc::sync_channel::<Envelope>(16);
     let (snapshot_tx, snapshot_rx) = mpsc::sync_channel::<Envelope>(4);
     let spawn_worker = |name: &str, input_rx: mpsc::Receiver<Envelope>| {
+        let windows = windows.clone();
         let guard = Arc::clone(&guard);
         let capture = Arc::clone(&capture);
         let stopping = Arc::clone(&stopping);
@@ -333,7 +347,29 @@ fn main() {
                     nudger.glance_for(&env.cmd);
                     let changes_ui = !matches!(env.cmd, Command::AuthorizeTurn { .. } | Command::Snapshot { .. } | Command::InspectTarget { .. });
                     let typing = matches!(&env.cmd, Command::TypeText { .. });
-                    let mut result = worker_command(env, &guard, &capture, &mut ticket);
+                    let mut result = if matches!(env.cmd,
+                        Command::FocusWindow { .. } | Command::ArrangeWindow { .. } | Command::LaunchApp { .. }
+                    ) {
+                        // Transfer (never clone) the ticket. A late reply cannot put it
+                        // back into the input queue or overwrite a replacement lease.
+                        let guard = guard.clone();
+                        let capture = capture.clone();
+                        let mut owned = ticket.take();
+                        windows.request(generation, Duration::from_millis(1500), |_, reply| {
+                            Box::new(move || {
+                                let result = worker_command(env, &guard, &capture, &mut owned);
+                                let _ = reply.send(result.map(|data| (data, owned)));
+                            })
+                        }).map(|(data, next)| {
+                            ticket = next;
+                            data
+                        })
+                    } else {
+                        worker_command(env, &guard, &capture, &mut ticket)
+                    };
+                    if ticket.as_ref().is_some_and(|t| guard.check_action_allowed(Some(t.gen)).is_err()) {
+                        ticket = None;
+                    }
                     if changes_ui { uia::invalidate(); }
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
