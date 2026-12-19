@@ -46,6 +46,11 @@ internal object FramePrivacy {
         return frame
     }
 
+    fun hasSourceProof(jpeg: String): Boolean {
+        val key = digest(jpeg)
+        return synchronized(proofs) { proofs[key]?.wholeScreen == false }
+    }
+
     fun requireMasked(jpeg: String, allowWholeScreen: Boolean = false): FrameMask {
         val key = digest(jpeg)
         return synchronized(proofs) {

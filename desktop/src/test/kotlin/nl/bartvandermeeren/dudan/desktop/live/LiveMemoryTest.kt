@@ -30,7 +30,7 @@ class LiveMemoryTest {
         val memory = LiveMemory()
         memory.steer("start", "Write a summary")
         val first = memory.task
-        val page = HelperFrame(activeWindow = "Browser", foregroundHwnd = 1, jpegB64 = "page")
+        val page = HelperFrame(activeWindow = "Browser", foregroundHwnd = 1, jpegB64 = "page").asMaskedFixture()
         first.source = page
         assertNull(first.sourceFor(page.copy(jpegB64 = "scrolled")))
         assertEquals("page", first.sourceFor(page.copy(activeWindow = "Notes", jpegB64 = "editor")))

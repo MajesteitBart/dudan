@@ -37,12 +37,14 @@ class PlannerSourcePrivacyTest {
         repeat(8192) { original.copy(frameId = it + 2L, jpegB64 = "other-$it").asMaskedFixture() }
         current.asMaskedFixture()
         assertThrows(HelperCaptureBlockedException::class.java) { FramePrivacy.requireMasked(original.jpegB64) }
+        assertNull(task.sourceFor(current))
         script.responses.add("ask \"Which recipient?\"")
         val events = planner.streamPlan(request, prefs).toList()
         assertEquals(1, (events.last() as PlannerEvent.Complete).framesSent)
         assertEquals(listOf(listOf("current")), script.images)
         assertTrue(task.notes in script.plans.single())
         assertFalse("original source" in script.plans.single())
+        assertNull(task.sourceFor(current.copy(frameId = 9001)))
         assertEquals(1, gate.entries().count { it.kind == EgressKind.Image })
     }
 
