@@ -706,6 +706,35 @@ class JevDecisionsTest {
         }
     }
 
+    @Test fun anOpenStopQuestionStillAllowsIndependentRequestsAtBothProviders() = runBlocking {
+        val ctx = input.conversation!!.copy(awaitingResume = true, pendingQuestion = "Should I stop?",
+            assignments = listOf("archive" to "Check the index"))
+        for ((words, intent, route) in listOf(
+            Triple("Clark, check the labels.", "clark", "Assign"),
+            Triple("Clark, check the index again.", "clark", "FollowUp0"),
+            Triple("Show the newest diagram.", "instruction", "Replace"),
+            Triple("How many rows are visible?", "question", "Question"),
+            Triple("Mira, do you have time?", "other_person", "SideTalk"),
+        )) {
+            val turn = input.copy(acting = false, utterance = words, conversation = ctx)
+            val expected = if (route == "FollowUp0") ConversationIntent.FollowUp else ConversationIntent.valueOf(route)
+            val jev = gate { 200 to payloads.last().jevReply(intent, assignment = if (route == "FollowUp0") "a0" else "new") }
+            assertEquals(words, expected, jev.evaluate(turn, prefs).intent)
+            assertEquals(words, expected, gate { 200 to judgment(route, 0.96) }
+                .evaluate(turn, prefs.copy(conversationProvider = ConversationProvider.OpenAi)).intent)
+        }
+    }
+
+    @Test fun aWeakOpenAiResumeKeepsTheTaskPaused() = runBlocking {
+        val turn = input.copy(acting = false, utterance = "Please continue.",
+            conversation = input.conversation!!.copy(awaitingResume = true, pendingQuestion = "Should I stop?"))
+        val provider = prefs.copy(conversationProvider = ConversationProvider.OpenAi)
+        for (weak in listOf(luna, judgment("Correct", 0.48))) {
+            assertEquals(ConversationIntent.Hold, gate { 200 to weak }.evaluate(turn, provider).intent)
+        }
+        assertEquals(ConversationIntent.Correct, gate { 200 to judgment("Correct", 0.97) }.evaluate(turn, provider).intent)
+    }
+
     @Test fun anOpenAiWithdrawalNeedsAChoiceProbabilityToDiscardWork() = runBlocking {
         val onlyOpenAi = prefs.copy(conversationProvider = ConversationProvider.OpenAi)
         val missing = """{"answers":[{"name":"route","type":"choice","choice":"Cancel","confidence":0.99}]}"""
@@ -764,6 +793,17 @@ class JevDecisionsTest {
             .evaluate(question.copy(conversation = ctx.copy(recovered = true)), prefs)
         assertTrue(recovered.authorizationDetected)
         assertEquals(ConversationIntent.Ignore, recovered.intent)
+    }
+
+    @Test fun aSplitVoteForUnrelatedSpeechCannotBecomeRequestedText() = runBlocking {
+        val turn = input.copy(acting = false, utterance = "Maybe later.",
+            conversation = input.conversation!!.copy(pendingQuestion = "What text?", pendingDetail = MissingDetail.Content))
+        for (kind in listOf("other", "instruction", "aside", "content")) {
+            val result = gate { 200 to payloads.last().jevReply("refinement", probability = 0.46,
+                dictationTurn = kind, dictationProbability = 0.48) }.evaluate(turn, prefs.copy(openAiApiKey = ""))
+            assertEquals(kind, if (kind == "content") ConversationIntent.Dictate else ConversationIntent.Ignore, result.intent)
+            assertEquals(kind, kind != "content", result.needsRepeat)
+        }
     }
 
     @Test fun dictationDistinguishesARealAssignmentAndOtherSpeechFromTheWordsBeingComposed() = runBlocking {

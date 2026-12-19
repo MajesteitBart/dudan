@@ -137,11 +137,6 @@ internal fun isConsequentialUtterance(text: String): Boolean {
 internal fun conversationChoices(
     text: String, ctx: ConversationContext, acting: Boolean = false, focusedTitle: String = "", focusedProcess: String = "",
 ): Map<String, String> = buildMap {
-    if (ctx.awaitingResume) {
-        put("Cancel", "Stop the paused task, including agreement to stop or an unclear answer.")
-        put("Correct", "The speaker clearly wants to resume the paused task.")
-        return@buildMap
-    }
     val continuing = acting || ctx.pendingQuestion.isNotBlank()
     val named = addressed.containsMatchIn(text)
     val split = named && splitAssignment(text) != null
@@ -160,7 +155,7 @@ internal fun conversationChoices(
             ConversationIntent.Retarget -> ctx.pending || continuing || ctx.pendingSendQuestion
             ConversationIntent.Correct -> true
             ConversationIntent.Replace -> continuing
-            ConversationIntent.Start -> !continuing
+            ConversationIntent.Start -> !continuing || (!acting && ctx.awaitingResume)
             ConversationIntent.Dictate -> !ctx.partial
             ConversationIntent.Clarify -> !continuing && ctx.extendedIntents && !ctx.partial && !ctx.pending
             ConversationIntent.SendMessage -> ctx.extendedIntents && !ctx.partial && !ctx.pending
@@ -178,6 +173,10 @@ internal fun conversationChoices(
         } else if (allowed) put(intent.name, intent.description)
     }
 
+    if (!named && ctx.awaitingResume) {
+        put("Cancel", "The speaker agrees to stop the paused task.")
+        put("Correct", "The speaker clearly wants to resume the paused task.")
+    }
     if (!named && !ctx.partial) {
         ctx.previousGoals.forEachIndexed { index, (_, label) ->
             put("Return$index", "Go back to this earlier place without repeating its work: " + label)
@@ -260,7 +259,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                 }
                 if (ctx.pendingQuestion.isNotBlank()) {
                     appendLine("Pending desktop question (context only): ${JsonPrimitive(ctx.pendingQuestion.take(500))}")
-                    if (ctx.awaitingResume) appendLine("Dudan asked whether to stop. Agreement means Cancel. Only choose Correct for an explicit wish to resume.")
+                    if (ctx.awaitingResume) appendLine("Dudan asked whether to stop. For an answer, agreement means Cancel and a request to resume means Correct. Route independent requests normally.")
                     else appendLine("Choose Dictate for the requested text, Correct for other answers, Replace for a different task. An answer never grants approval.")
                 }
                 if (ctx.partial) {
@@ -302,7 +301,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                 require(value in if (provider == "openai-decisions") choices.keys else jevChoices)
                 // Distribution confidence alone cannot decide whether to discard or resume work.
                 val confidence = answer["probability"]?.jsonPrimitive?.doubleOrNull
-                    ?: answer["confidence"]?.jsonPrimitive?.doubleOrNull?.takeUnless { value == "Cancel" || ctx.awaitingResume }
+                    ?: answer["confidence"]?.jsonPrimitive?.doubleOrNull?.takeUnless { value == "Cancel" || (ctx.awaitingResume && value == "Correct") }
                 require(confidence == null || confidence in 0.0..1.0)
                 val returning = if (value.startsWith("Return")) ctx.previousGoals[value.removePrefix("Return").toInt()].first else null
                 val detail = MissingDetail.entries.firstOrNull { it.choice == value }

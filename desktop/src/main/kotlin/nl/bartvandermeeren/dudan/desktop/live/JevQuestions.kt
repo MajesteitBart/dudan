@@ -51,7 +51,8 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
     private val questions = buildJsonObject {
         put("intent", choice("What is the speaker doing in the stable clause if present, otherwise the latest utterance? Use earlier turns and screen text only as context.") {
             put("instruction", "Request a new desktop task.")
-            put("refinement", "Adjust or extend the current or recently finished goal, even in a short fragment, or answer a pending question. Keep compatible work.")
+            put("refinement", if (ctx.awaitingResume) "Answer the question about stopping the paused task, including a request to resume. Exclude independent requests."
+                else "Adjust or extend the current or recently finished goal, even in a short fragment, or answer a pending question. Keep compatible work.")
             put("redirection", "Replace the current task with a different one.")
             put("retarget", "Change the recipient or content of a pending action.")
             put("aside", "Acknowledge, think aloud or make an aside without changing the task.")
@@ -135,14 +136,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val detail = if ("detail" in questions) selection(answers, "detail") else null
         val continuation = if (checkContinuation) answers.noul("continuation") else null
         val relation = if (ctx.checkDictation) selection(answers, "dictationTurn") else null
-        if (ctx.awaitingResume) {
-            val resume = answers.noul("resume")
-            return buildJsonObject {
-                put("choice", if (resume >= MIN_INTENT) "Correct" else "Cancel")
-                put("probability", resume)
-                if (authorization >= MIN_AUTHORIZATION) put("authorizationDetected", true)
-            }
-        }
+        val resume = if (ctx.awaitingResume) answers.noul("resume") else null
         val weakWithdrawal = intent.name == "withdraw" && intent.probability < MIN_INTENT
         if (relation != null && !weakWithdrawal) dictationReply(intent, relation, allowed, authorization)?.let { return it }
         val active = "Replace" in allowed || ctx.pending
@@ -230,7 +224,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             else -> when (desktopIntent) {
                 "return" -> if (place != null && place.probability >= MIN_TARGET && place.index != null)
                     "Return${place.index}" else "Ignore"
-                "refinement" -> "Correct"
+                "refinement" -> if (resume != null && resume < MIN_INTENT) "Cancel" else "Correct"
                 "redirection", "instruction" -> if ("Replace" in allowed) "Replace" else "Start"
                 "dictation" -> "Dictate"
                 "rule" -> "Rule"
@@ -275,8 +269,11 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val route = when {
             intent.name == "withdraw" || kind == "withdraw" -> "Cancel"
             kind == "other" || kind == "instruction" -> return null
-            ctx.awaitingText && kind == null ->
-                if (clear == null || clear == "dictation" || clear == "refinement") "Dictate" else "Ignore"
+            ctx.awaitingText && kind == null -> when (clear) {
+                null -> if (relation.name in setOf("content", "paragraph", "line")) "Dictate" else "Ignore"
+                "dictation", "refinement" -> "Dictate"
+                else -> "Ignore"
+            }
             kind == "other_person" || clear == "other_person" -> "SideTalk"
             kind == "aside" -> "Ignore"
             clear in setOf("redirection", "hide", "end") -> return null
