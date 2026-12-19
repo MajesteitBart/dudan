@@ -123,9 +123,20 @@ enum UiaJob {
     Shutdown,
 }
 
+type WorkItem = (UiaJob, Option<Reservation>);
+
 struct Worker {
-    tx: mpsc::SyncSender<UiaJob>,
+    tx: mpsc::SyncSender<WorkItem>,
     busy: Arc<AtomicBool>,
+}
+
+// Release the slot on all exits, including an expired job or disconnected worker.
+struct Reservation(Arc<AtomicBool>);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Keep the primary worker's short-lived cache hot. A second MTA accepts scans
@@ -157,16 +168,15 @@ impl UiaService {
             if worker.busy.swap(true, Ordering::AcqRel) {
                 continue;
             }
-            match worker.tx.try_send(job) {
+            match worker
+                .tx
+                .try_send((job, Some(Reservation(worker.busy.clone()))))
+            {
                 Ok(()) => return Ok(()),
-                Err(err) => {
-                    worker.busy.store(false, Ordering::Release);
-                    job = match err {
-                        mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => {
-                            job
-                        }
-                    };
-                }
+                Err(
+                    mpsc::TrySendError::Full((request, _))
+                    | mpsc::TrySendError::Disconnected((request, _)),
+                ) => job = request,
             }
         }
         Err("uia worker busy".into())
@@ -174,7 +184,7 @@ impl UiaService {
 
     pub fn shutdown(&self) {
         for worker in self.scans.iter().chain([&self.checks]).flatten() {
-            let _ = worker.tx.try_send(UiaJob::Shutdown);
+            let _ = worker.tx.try_send((UiaJob::Shutdown, None));
         }
     }
 
@@ -369,8 +379,7 @@ fn resolve_and_guard_target_hwnd(
 
 fn spawn_uia_worker() -> Option<Worker> {
     let busy = Arc::new(AtomicBool::new(false));
-    let active = busy.clone();
-    let (tx, rx) = mpsc::sync_channel::<UiaJob>(1);
+    let (tx, rx) = mpsc::sync_channel::<WorkItem>(1);
     let spawned = thread::Builder::new()
         .name("dudan-live-uia".to_string())
         .spawn(move || unsafe {
@@ -382,7 +391,7 @@ fn spawn_uia_worker() -> Option<Worker> {
             loop {
                 let received = rx.recv_timeout(cache::IDLE);
                 snapshots.expire();
-                let job = match received {
+                let (job, reservation) = match received {
                     Ok(job) => job,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -402,7 +411,6 @@ fn spawn_uia_worker() -> Option<Worker> {
                         reply,
                     } => {
                         if Instant::now() >= deadline {
-                            active.store(false, Ordering::Release);
                             continue;
                         }
                         let budget = deadline.saturating_duration_since(Instant::now());
@@ -418,7 +426,7 @@ fn spawn_uia_worker() -> Option<Worker> {
                             ),
                             None => Err("ui automation unavailable".into()),
                         };
-                        active.store(false, Ordering::Release);
+                        drop(reservation);
                         let _ = reply.send(res);
                     }
                     UiaJob::Validate {
@@ -430,7 +438,6 @@ fn spawn_uia_worker() -> Option<Worker> {
                         reply,
                     } => {
                         if Instant::now() >= deadline {
-                            active.store(false, Ordering::Release);
                             continue;
                         }
                         let budget = deadline.saturating_duration_since(Instant::now());
@@ -445,7 +452,7 @@ fn spawn_uia_worker() -> Option<Worker> {
                             ),
                             None => Err("ui automation unavailable".into()),
                         };
-                        active.store(false, Ordering::Release);
+                        drop(reservation);
                         let _ = reply.send(res);
                     }
                 }
@@ -731,14 +738,9 @@ unsafe fn collect_window_elements(
             (t.finish(), partial)
         })
     };
-    let timed_out = Instant::now() >= scan_deadline
-        && batch.as_ref().is_ok_and(|(_, partial)| *partial)
-        || Instant::now() >= deadline
-        || batch.is_err()
-        || batch
-            .as_ref()
-            .is_ok_and(|(rows, partial)| *partial && rows.is_empty());
-    let (mut elements, partial) = batch.unwrap_or_default();
+    let (mut elements, partial) = batch.unwrap_or_else(|_| (Vec::new(), true));
+    let now = Instant::now();
+    let timed_out = now >= deadline || partial && (now >= scan_deadline || elements.is_empty());
     let total = elements.len();
     let truncated = timed_out || partial || total > max_elements;
     elements.truncate(max_elements);

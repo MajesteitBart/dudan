@@ -355,7 +355,13 @@ pub(super) unsafe fn batch(
             } else {
                 element
             };
-            let children = branch.GetCachedChildren().ok();
+            // A successful null array is an empty leaf. A failed cache read
+            // must leave the result incomplete, never an apparent unique hit.
+            let children = match branch.GetCachedChildren() {
+                Ok(array) => Some(array),
+                Err(error) if error.code().is_ok() => None,
+                Err(error) => return Err(error),
+            };
             let count = match &children {
                 Some(array) => array.Length()?.max(0),
                 None => 0,
@@ -507,8 +513,44 @@ mod tests {
     }
 
     #[test]
+    fn failed_branch_cannot_make_a_sibling_look_unique() {
+        let table = walk(
+            0,
+            42,
+            Scope {
+                viewport: WINDOW,
+                ..Default::default()
+            },
+            Instant::now() + Duration::from_secs(1),
+            &ScanProgress::default(),
+            |id| {
+                if *id == 3 {
+                    node("button", "Mark", 205)
+                } else {
+                    Node::default()
+                }
+            },
+            |id, _| {
+                let children = match id {
+                    0 => vec![1, 2],
+                    1 => {
+                        return Err(windows::core::Error::from_hresult(
+                            windows::Win32::Foundation::E_FAIL,
+                        ))
+                    }
+                    2 => vec![3],
+                    _ => vec![],
+                };
+                Ok(children.into_iter().map(Ok))
+            },
+        );
+        assert!(table.truncated);
+        assert_eq!(table.finish()[0].name, "Mark");
+    }
+
+    #[test]
     fn a_blocked_branch_keeps_previous_rows_and_does_not_block_the_next_window() {
-        fn worker() -> (Worker, mpsc::Receiver<UiaJob>) {
+        fn worker() -> (Worker, mpsc::Receiver<WorkItem>) {
             let (tx, rx) = mpsc::sync_channel(1);
             (
                 Worker {
@@ -520,7 +562,6 @@ mod tests {
         }
         let (primary, jobs) = worker();
         let (spare, others) = worker();
-        let busy = primary.busy.clone();
         let service = UiaService {
             scans: [Some(primary), Some(spare)],
             checks: None,
@@ -529,9 +570,12 @@ mod tests {
         let (resume, wait) = mpsc::channel();
         let (ready, released) = mpsc::channel();
         let provider = thread::spawn(move || {
-            let UiaJob::List {
-                progress, reply, ..
-            } = jobs.recv().unwrap()
+            let (
+                UiaJob::List {
+                    progress, reply, ..
+                },
+                reservation,
+            ) = jobs.recv().unwrap()
             else {
                 panic!()
             };
@@ -561,7 +605,7 @@ mod tests {
                     Ok(children.into_iter().map(Ok))
                 },
             );
-            busy.store(false, Ordering::Release);
+            drop(reservation);
             assert!(reply.send(Err("late".into())).is_err());
             ready.send(()).unwrap();
             jobs
@@ -582,9 +626,9 @@ mod tests {
             .unwrap()
             .elements
             .is_empty());
-        let next = |rx: mpsc::Receiver<UiaJob>| {
+        let next = |rx: mpsc::Receiver<WorkItem>| {
             let worker = thread::spawn(move || {
-                let UiaJob::List { hwnd, reply, .. } =
+                let (UiaJob::List { hwnd, reply, .. }, _reservation) =
                     rx.recv_timeout(Duration::from_secs(1)).unwrap()
                 else {
                     panic!()
