@@ -15,7 +15,10 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlannerProgressTest {
-    private class Surface(val base: FakeLiveHelper = FakeLiveHelper()) : LiveHelper by base {
+    private class Surface(
+        val base: FakeLiveHelper = FakeLiveHelper(),
+        val describe: (Int) -> String = { "Item $it" },
+    ) : LiveHelper by base {
         var index = 0
         var context = "initial"
         var frozen = false
@@ -27,7 +30,7 @@ class PlannerProgressTest {
 
         fun redraw() {
             base.uiElements.clear()
-            base.uiElements.add(HelperUiElement(1, "Item $index $context", "text"))
+            base.uiElements.add(HelperUiElement(1, describe(index) + " " + context, "text"))
         }
 
         override suspend fun press(chord: String, gen: Long?) {
@@ -147,7 +150,7 @@ class PlannerProgressTest {
     }
 
     @Test fun doneWithOneRequestedElementMissingIsRejectedUntilBothAreVisible() {
-        val surface = Surface()
+        val surface = Surface { count -> listOf("No links", "One link visible", "Two links visible")[count] }
         journey(surface) { live, script, speech ->
             script.responses.add("press right")
             script.responses.add("progress \"Both links added | Nothing left\"\ndone \"Finished too soon\"")
@@ -160,10 +163,31 @@ class PlannerProgressTest {
             assertEquals("Both links visible", live.conversation.state.value.reply)
             assertEquals(listOf("press:right", "press:down"), surface.base.actions.filter { it.startsWith("press:") })
             assertEquals(2, script.checks.size)
-            assertTrue("Item 1 initial" in script.checks.first() && "Item 2 initial" in script.checks.last())
+            assertTrue("One link visible" in script.checks.first() && "Two links visible" in script.checks.last())
             val next = script.plans[2]
             assertTrue(next, "First link visible" in next && "Second link missing" in next && "incomplete" in next)
             assertFalse(next, "Both links added" in next || "Finished too soon" in next)
+        }
+    }
+
+    @Test fun aContradictedReportOnAChangedScreenCannotEnterTheCheckpoint() {
+        val surface = Surface { if (it == 0) "List" else "Unrelated panel" }
+        journey(surface) { live, script, speech ->
+            script.responses.add("press right")
+            script.responses.add("progress \"Row checked | No work left\"\ndone \"All set\"")
+            script.verdicts.add("say \"failed\"")
+            repeat(12) { script.responses.add("wait 50") }
+            speech.finish("Check the first row")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            val pausedAt = script.plans.size
+            script.responses.clear()
+            script.responses.add("ask \"Where is the list?\"")
+            speech.finish("Continue")
+            while (live.conversation.state.value.pendingQuestion != "Where is the list?") delay(5)
+            val resumed = script.plans[pausedAt]
+            assertTrue(resumed, "\"confirmedCount\":0" in resumed && "\"recentResults\":\"\"" in resumed)
+            assertFalse(resumed, "Row checked" in resumed || "No work left" in resumed)
+            assertEquals(1, surface.index)
         }
     }
 
