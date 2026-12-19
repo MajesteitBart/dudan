@@ -1900,7 +1900,11 @@ class LiveSessionController(
         ) {
             controls.take(cursor.foregroundHwnd)
         } else {
-            controls.clear()
+            // The first planner capture can overlap an unfinished speech probe.
+            // Never reuse it across navigation, recovery or a monitor switch.
+            if (waitingForWindow || initialIssue != null ||
+                targetMonitor != null && targetMonitor != cursor.activeWindowMonitor
+            ) controls.clear()
             null
         }
         checkExecutionCurrent(execGen)

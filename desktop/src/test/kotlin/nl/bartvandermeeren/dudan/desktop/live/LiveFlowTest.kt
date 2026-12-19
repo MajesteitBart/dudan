@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.*
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.Script
@@ -168,6 +169,103 @@ class LiveFlowTest {
         val controls = List(60) { HelperUiElement(it, if (it == 45) "Archived notices" else "Other $it") }
         assertEquals("45", controls.forSelection("my archived messages").first().id)
         assertNull(grammar.matchAction("Open tldraw office"))
+    }
+
+    @Test fun ordinaryInstructionReadsDuringDecisionAndHandsOneScanToThePlanner() {
+        val base = FakeLiveHelper(capabilities = setOf("uia"))
+        base.uiElements.add(HelperUiElement(17, "Current transects", "link"))
+        var reads = 0
+        val read = CompletableDeferred<Unit>()
+        val helper = object : LiveHelper by base {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                reads++
+                read.complete(Unit)
+                return base.listUiElements(hwnd, maxElements, timeoutMs)
+            }
+        }
+        val gate = object : DecisionBackend {
+            override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                // A scan started only after routing would deadlock here.
+                read.await()
+                return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
+            }
+        }
+        journey(helper, gate = gate) { _, script, speech ->
+            script.responses.add("ask \"Which transect?\"")
+            speech.finish("Bring up the depth profiles")
+            until { script.plans.isNotEmpty() }
+            assertTrue(script.plans.single().contains("Current transects"))
+            assertEquals(1, reads)
+        }
+    }
+
+    @Test fun settlingStartsOneProbeAndAnAsideCancelsItWithoutProbingClark() {
+        var reads = 0
+        var decisions = 0
+        val cancelled = CompletableDeferred<Boolean>()
+        val helper = object : LiveHelper by FakeLiveHelper(capabilities = setOf("uia")) {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                reads++
+                try {
+                    awaitCancellation()
+                } catch (e: CancellationException) {
+                    cancelled.complete(e !is TimeoutCancellationException)
+                    throw e
+                }
+            }
+        }
+        val gate = object : DecisionBackend {
+            override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                decisions++
+                return DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.SideTalk)
+            }
+        }
+        journey(helper, gate = gate) { live, script, _ ->
+            val session = live.conversation
+            val aside = "Those measurements look good"
+            session.speech(aside, false, "aside", settling = true)
+            until { reads == 1 }
+            assertEquals(0, decisions)
+            session.speech(aside, true, "aside")
+            until { decisions == 1 && cancelled.isCompleted }
+            assertTrue("The decision must cancel the scan before its transport timeout", cancelled.await())
+            session.speech("Clark, investigate those readings", false, "assignment", settling = true)
+            session.speech("Clark, investigate those readings", true, "assignment")
+            until { decisions == 2 }
+            assertEquals(1, reads)
+            assertTrue(script.plans.isEmpty())
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun lateAsideCannotCancelANewerProbeAndChangedFramesRequireFreshControls() = runTest {
+        var reads = 0
+        val controls = LiveControlsLookup(object : LiveHelper by FakeLiveHelper(capabilities = setOf("uia")) {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                val id = ++reads
+                delay(120)
+                return UiElementListResult(hwnd = 42, elements = listOf(HelperUiElement(id, "Survey")))
+            }
+        }) { testScheduler.currentTime }
+        controls.prepare(this, "That looks fine", turn = 1)
+        yield()
+        controls.prepare(this, "Show me the survey", turn = 2)
+        controls.discard(1)
+        delay(150) // The decision and the second scan run together.
+        controls.handoff(2)
+        val frame = HelperFrame(foregroundHwnd = 42)
+        val rows = TurnControlReads().observe(controls) { frame }.second
+        assertEquals(2, rows?.elements?.single()?.id)
+        assertEquals(150L, testScheduler.currentTime)
+
+        controls.prepare(this, "Find the next entry", turn = 3)
+        controls.handoff(3)
+        val fresh = TurnControlReads().observe(controls) {
+            delay(20)
+            controls.invalidateScreen()
+            frame
+        }.second
+        assertEquals(4, fresh?.elements?.single()?.id)
     }
 
     @Test fun partialReadsOnceAndClickRequiresAFinalEvenWhenFocusChanges() {
