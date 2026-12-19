@@ -171,17 +171,21 @@ impl View {
                 || r.x.saturating_add(r.width) < area.x.saturating_add(area.width)
                 || r.y.saturating_add(r.height) < area.y.saturating_add(area.height)
         });
+        let mut checked = false;
         let mut caret = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
         for row in &patch.rows {
             for col in &patch.columns {
-                let physical = (self.screen.x + col.first, self.screen.y + row.first);
+                // One overview pixel can straddle the button edge. Test
+                // the whole sampling footprint, including its second tap.
                 if hover.is_some_and(|r| {
-                    (r.x..r.x.saturating_add(r.width)).contains(&physical.0)
-                        && (r.y..r.y.saturating_add(r.height)).contains(&physical.1)
+                    self.screen.x + col.second >= r.x
+                        && self.screen.x + col.first < r.x.saturating_add(r.width)
+                        && self.screen.y + row.second >= r.y
+                        && self.screen.y + row.first < r.y.saturating_add(r.height)
                 }) {
                     continue;
                 }
-
+                checked = true;
                 let x = col.first - patch.columns[0].first;
                 let y = row.first - patch.rows[0].first;
                 let start = ((y * area.width + x) * 4) as usize;
@@ -212,7 +216,7 @@ impl View {
                 }
             }
         }
-        true
+        checked
     }
 }
 
@@ -325,6 +329,27 @@ mod tests {
         assert!(!view.matches(&patch, &pixels, None, false));
         privacy::frame::mask_region(patch.area, &view.hidden, &mut pixels);
         assert!(view.matches(&patch, &pixels, None, false));
+    }
+
+    #[test]
+    fn hover_on_a_fractional_pixel_does_not_change_the_surrounding_page() {
+        let (view, mut bgra) = fixture(1, 200, 200, 100);
+        let patch = view.patch((-100, 91)).unwrap();
+        let button = RectDto {
+            x: -111,
+            y: 80,
+            width: 22,
+            height: 22,
+        };
+        for y in 87..109 {
+            for x in 89..111 {
+                let i = (200 * y + x) * 4;
+                bgra[i..i + 3].fill(200);
+            }
+        }
+        let pixels = crop(&view, &patch, &bgra);
+        assert!(view.matches(&patch, &pixels, Some(button), false));
+        assert!(!view.matches(&patch, &pixels, None, false));
     }
 
     #[test]
