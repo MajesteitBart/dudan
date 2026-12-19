@@ -862,22 +862,15 @@ fn resolve_hit(
         viewport,
         ..Default::default()
     };
-    for mut node in chain {
+    if expected.is_none() && role.is_none() {
+        return Err("not_found");
+    }
+    for node in chain {
         if node.password || node.disabled {
             return Err("disabled");
         }
         if node.hidden {
             return Err("offscreen");
-        }
-        // A visual reflex probes the actual drawing surface with no named target.
-        // Never climb through an unrecognized child to approve its parent instead.
-        if expected.is_none() && role.is_none() {
-            if node.role == "heading" {
-                return Err("not_found");
-            }
-            if node.role.is_empty() {
-                node.role = "unknown";
-            }
         }
         if matches!(node.role, "" | "heading") {
             continue;

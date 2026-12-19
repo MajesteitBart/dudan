@@ -22,32 +22,26 @@ class LiveReflexTest {
             Base64.getEncoder().encodeToString(it.toByteArray())
         },
     )
-    private val line = "reflex 80 60 24 24 60 750 \"bright disc\""
-    private val command = CommandDslParser.parseLine(line) as ReflexCommand
+    private val line = "reflex_el 81234 60 750 \"Option\""
+    private val el = HelperUiElement(81234, "Option", "listitem", HelperRect(-200, 80, 60, 40),
+        centerX = -170, centerY = 100, hwnd = 100, runtimeId = 81234)
 
-    @Test fun boundedRuleBindsTheActualApprovedCrop() {
-        val target = command.ground(frame, emptyList())!!
-        assertEquals(80 to 60, target.point)
-        assertEquals(100, target.rule.getValue("proof").jsonArray.size)
-        assertEquals(-184, target.rule.getValue("crop").jsonObject.getValue("x").jsonPrimitive.int)
-        assertEquals(750, target.rule.getValue("limit").jsonPrimitive.int)
-        assertNull(command.ground(frame, emptyList(), threshold = 89))
-        assertEquals(98, command.ground(frame, emptyList(), threshold = 98)!!.rule.getValue("threshold").jsonPrimitive.int)
-        val edge = command.copy(crop = HelperRect(0, 0, 20, 20)).ground(frame.copy(originX = 0), emptyList())!!
-        assertEquals(0, edge.rule.getValue("crop").jsonObject.getValue("x").jsonPrimitive.int)
-        assertNull(command.ground(frame.copy(jpegB64 = ""), emptyList()))
-        assertNull(command.ground(frame.copy(foregroundHwnd = 0), emptyList()))
-        assertNull(command.copy(crop = HelperRect(-1, 0, 20, 20)).ground(frame, emptyList()))
+    @Test fun onlyBoundedSelectionCommandsAreAccepted() {
         for (invalid in listOf(
             line.replace("60 750", "66 750"), line.replace("750", "0"), line.replace("750", "1201"),
-            line.replace("bright disc", "Send"), "confirm $line", "$line press enter", "reflex 12 13",
+            line.replace("Option", "Send"), "confirm $line", "$line press enter", "reflex_el 12 13",
         )) assertNull(invalid, CommandDslParser.parseLine(invalid))
     }
 
     @Test fun accessibleRulesRequireAnUnambiguousNonCommandControl() {
-        val cmd = CommandDslParser.parseLine("reflex_el 1 4 5 \"Option\"") as ReflexCommand
-        val el = HelperUiElement(1, "Option", "listitem", HelperRect(-200, 80, 60, 40), hwnd = 100)
+        val cmd = CommandDslParser.parseLine(line) as ReflexCommand
         val target = cmd.ground(frame, listOf(el))!!
+        assertEquals(75 to 50, target.point)
+        assertEquals(750, target.rule.getValue("limit").jsonPrimitive.int)
+        assertEquals(81234, target.rule.getValue("element").jsonObject.getValue("runtime_id").jsonPrimitive.int)
+        assertNull(cmd.ground(frame.copy(jpegB64 = ""), listOf(el)))
+        assertNull(cmd.ground(frame.copy(foregroundHwnd = 0), listOf(el)))
+        assertNull(cmd.ground(frame, emptyList()))
         assertEquals("Option", target.rule.getValue("element").jsonObject.getValue("name").jsonPrimitive.content)
         assertNull(cmd.ground(frame, listOf(el, el.copy(id = 2))))
         assertNull(cmd.ground(frame, listOf(el.copy(name = "Delete"))))
@@ -59,7 +53,7 @@ class LiveReflexTest {
         while (!condition()) delay(10)
     }
 
-    private enum class Exit { Complete, Decline, Redirect, Takeover, Disabled }
+    private enum class Exit { Complete, Decline, Redirect, Takeover }
 
     private fun journey(exit: Exit) = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
@@ -67,11 +61,13 @@ class LiveReflexTest {
         val http = OkHttpClient.Builder().addInterceptor(script).build()
         val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
         lateinit var speech: TranscriptReplay
-        val base = FakeLiveHelper(frame = frame, capabilities = setOf("reflex"))
+        val base = FakeLiveHelper(frame = frame, capabilities = setOf("uia", "reflex_el"))
+        base.uiElements.add(el)
         val started = CompletableDeferred<Unit>()
         val finished = CompletableDeferred<Unit>()
         val helper = object : LiveHelper by base {
-            override suspend fun reflex(rule: JsonObject, gen: Long): ReflexResult {
+            override suspend fun reflexElement(rule: JsonObject, gen: Long): ReflexResult {
+                assertEquals(el.name, rule.getValue("element").jsonObject.getValue("name").jsonPrimitive.content)
                 assertTrue(started.complete(Unit))
                 try {
                     if (exit != Exit.Complete) awaitCancellation()
@@ -85,7 +81,6 @@ class LiveReflexTest {
             scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
             prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http),
             speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
-            experimentalReflex = exit != Exit.Disabled,
         )
         try {
             live.applyPrefs(prefs)
@@ -93,19 +88,8 @@ class LiveReflexTest {
             live.startConversation(allowApiPlanning = true)
             until { live.conversation.state.value.sharing }
             script.responses.add("$line\ntype \"ignored\"\npress enter")
-            speech.finish(if (exit == Exit.Takeover) "Click the red target whenever it appears" else "Keep clicking the item that lights up")
-            if (exit == Exit.Disabled) {
-                until { live.conversation.state.value.reply.orEmpty().startsWith("Experiment") || live.approval.value != null }
-                val plan = script.plans.single()
-                assertTrue("reflex_el" in plan)
-                assertFalse("reflex " in plan || "solid-color" in plan)
-                assertNull(live.approval.value)
-                assertFalse(started.isCompleted)
-                assertTrue(base.actions.none { it.startsWith("press") || it.startsWith("type") || it.startsWith("click") })
-                return@runBlocking
-            }
+            speech.finish("Keep selecting the Option list item whenever it appears")
             until { live.approval.value != null }
-            assertTrue("reflex <centerX>" in script.plans.single())
             val request = live.approval.value!!
             assertFalse(request.sendMessage)
             assertTrue(request.detail.contains("750"))
@@ -113,7 +97,7 @@ class LiveReflexTest {
             live.respond(request.id, exit != Exit.Decline)
             if (exit != Exit.Decline) {
                 until { started.isCompleted }
-                assertTrue(base.overlays.any { "bright disc" in it && "60" in it })
+                assertTrue(base.overlays.any { el.name in it && "60" in it })
                 if (exit != Exit.Complete) {
                     if (exit == Exit.Takeover) base._events.emit(HelperEvent.UserTakeover("mouse", 123))
                     else speech.finish("Nee. Wacht.")
@@ -134,7 +118,6 @@ class LiveReflexTest {
     }
 
     @Test fun onePlanAndOneApprovalCoverTheWholeRule() = journey(Exit.Complete)
-    @Test fun disabledVisualReflexIsOmittedAndRefusedBeforeApproval() = journey(Exit.Disabled)
     @Test fun decliningNeverArmsInput() = journey(Exit.Decline)
     @Test fun spokenStopCancelsRunningRule() = journey(Exit.Redirect)
     @Test fun takeoverEventCancelsRunningRule() = journey(Exit.Takeover)

@@ -441,7 +441,7 @@ fn main() {
             "authorize_turn",
             "uia",
             "uia_focus",
-            "reflex",
+            "reflex_el",
             "arrange_window",
             "launch_app",
             "stroke",
@@ -504,7 +504,7 @@ fn main() {
             cmd @ (Command::AuthorizeTurn { .. }
             | Command::InspectTarget { .. }
             | Command::Snapshot { .. }
-            | Command::Reflex { .. }
+            | Command::ReflexEl { .. }
             | Command::Move { .. }
             | Command::Click { .. }
             | Command::Drag { .. }
@@ -831,7 +831,7 @@ fn worker_command(
     let typed = matches!(&cmd, Command::TypeText { .. });
 
     let response_data = match cmd {
-        Command::Reflex { rule } => return Ok(reflex::run(rule, &action, capture)),
+        Command::ReflexEl { rule } => return Ok(reflex::run(rule, &action, capture)),
         Command::Move { x, y, speed } => {
             move_cursor(x, y, CursorSpeed::parse(speed.as_deref()), &action)?;
             json!({})
@@ -971,7 +971,7 @@ mod tests {
         let capture = CaptureService::new();
         for cmd in [
             json!({"cmd":"press","gen":3,"chord":"a"}),
-            json!({"cmd":"reflex","gen":3,"rule":{"hwnd":1,"title":"Test","monitor":0,"crop":{"x":2,"y":3,"width":20,"height":20},"proof":[],"seconds":1,"limit":1,"threshold":95}}),
+            json!({"cmd":"reflex_el","gen":3,"rule":{"hwnd":1,"title":"Test","monitor":0,"rect":{"x":2,"y":3,"width":20,"height":20},"element":{"name":"Option","role":"listitem"},"seconds":1,"limit":1}}),
             json!({"cmd":"type_text","text":"demo","source_frame":1}),
             json!({"cmd":"click","x":1,"y":1,"gen":4,"source_frame":1}),
             json!({"cmd":"drag","x1":0,"x2":1,"y1":0,"y2":1,"gen":3,"source_frame":1}),

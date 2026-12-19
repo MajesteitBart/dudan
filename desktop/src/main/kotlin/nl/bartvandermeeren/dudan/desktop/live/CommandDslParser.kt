@@ -71,7 +71,7 @@ object CommandDslParser {
         val rest = line.substringAfter(' ', "").trim()
 
         return when (verb) {
-            "reflex", "reflex_el" -> if (forcedRisky) null else ReflexCommand.parse(rest, verb == "reflex_el")
+            "reflex_el" -> if (forcedRisky) null else ReflexCommand.parse(rest)
             "replan" -> RequestReplan
             "click", "left_click" -> parseClick(rest, button = "left", count = 1, forcedRisky = forcedRisky)
             "double_click", "dclick", "doubleclick" -> parseClick(rest, button = "left", count = 2, forcedRisky = forcedRisky)

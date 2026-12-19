@@ -168,7 +168,7 @@ impl Node {
             || self.role.is_empty()
             || (self.name.is_empty()
                 && !self.focused
-                && !matches!(self.role, "edit" | "combobox" | "document" | "unknown"))
+                && !matches!(self.role, "edit" | "combobox" | "document"))
         {
             return None;
         }
@@ -333,16 +333,16 @@ mod tests {
     }
 
     #[test]
-    fn unlabelled_surface_probe_stays_on_the_hit_child() {
-        let hit = |child| {
-            resolve_hit([child, node("document", "", 200)], 42, (-1655, 210), None, None, WINDOW)
-        };
-        let surface = hit(node("", "", 205)).unwrap();
-        assert_eq!(surface.control_type, "unknown");
-        assert_eq!(surface.rect.y, 205);
-        assert!(hit(node("heading", "Section", 205)).is_err());
-        assert!(hit(Node { password: true, ..node("", "", 205) }).is_err());
-        assert_eq!(hit(node("button", "Next", 205)).unwrap().control_type, "button");
+    fn a_point_without_a_control_identity_cannot_authorize_input() {
+        assert!(resolve_hit(
+            [node("button", "Next", 205)],
+            42,
+            (-1655, 210),
+            None,
+            None,
+            WINDOW
+        )
+        .is_err());
     }
 
     #[test]

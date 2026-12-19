@@ -62,7 +62,6 @@ class LiveSessionController(
     targetSelector: LunaTargetSelector? = null,
     diagnosticsDir: File? = null,
     private val cueModelDir: File? = System.getProperty("jpackage.app-path")?.let { File(File(it).parentFile, "app/live-asr") },
-    private val experimentalReflex: Boolean = System.getenv("DUDAN_LIVE_EXPERIMENTAL_REFLEX") == "1",
 ) {
     private val diagnostics = diagnosticsDir?.let { LiveDiagnostics(scope, it) }
     internal val debugTrace = diagnosticsDir?.let { LiveTrace(scope, it) }
@@ -1986,7 +1985,7 @@ class LiveSessionController(
         val candidates = uiList.elements.forSelection(targetPhrase)
         val sel = lunaTargetSelector.select(
             goal = effectiveGoal,
-            subStep = if ("reflex" in helper.capabilities) REFLEX_SELECTION else "",
+            subStep = if ("reflex_el" in helper.capabilities) REFLEX_SELECTION else "",
             controls = candidates,
             prefs = prefs,
             activeWindow = uiList.activeWindow,
@@ -2802,7 +2801,7 @@ class LiveSessionController(
             memory.recordAnchor(run.task, frame, detail.box)
         }
         val allowReflex = conversation.active && conversation.state.value.sharing && !conversation.state.value.paused &&
-            "reflex" in helper.capabilities && run.decisionRisk == ActionRisk.Safe && !run.sendingMessage &&
+            "reflex_el" in helper.capabilities && run.decisionRisk == ActionRisk.Safe && !run.sendingMessage &&
             !run.messageSent && !isConsequentialUtterance(run.effectiveGoal) && frame.monitorIndex !in rejectedMonitors
         val req = PlannerRequest(
             goal = run.effectiveGoal,
@@ -2813,7 +2812,7 @@ class LiveSessionController(
             sessionSummary = if (conversation.active) {
                 "Hands-free conversation. " + memory.plannerContext(budget.boundedContextSummary(), frame) +
                     "\nRecent conversation for reference only: " + memory.recentForGoal().takeLast(5).joinToString("\n") +
-                    if (allowReflex) reflexGuidance(experimentalReflex) else ""
+                    if (allowReflex) REFLEX_GUIDANCE else ""
             } else budget.boundedContextSummary(),
             monitors = knownMonitors,
             excludedMonitors = rejectedMonitors,
@@ -2897,13 +2896,6 @@ class LiveSessionController(
         val command = reflex ?: return
         run.finished = true
         run.lastMessageText = null
-        if (command.elementId == null && !experimentalReflex) {
-            run.finalCaption = liveText(
-                "Experimental visual clicking is off. Only named controls can be clicked repeatedly.",
-                "Experimenteel visueel klikken staat uit. Alleen bedieningselementen met een naam kunnen herhaaldelijk worden aangeklikt.",
-            )
-            return
-        }
         val target = command.takeIf { allowReflex && !run.actedOnFrame && run.lastInput == null }
             ?.ground(frame, run.currentUiElements)
         if (target == null) {
@@ -2917,7 +2909,7 @@ class LiveSessionController(
         _state.update { it.copy(phase = LivePhase.Acting, statusText = target.caption, distilledTask = target.caption) }
         updateOverlay("acting", target.caption, subPill = target.caption, monitor = frame.monitorIndex)
         checkExecutionCurrent(run.execGen)
-        val (count, reason) = helper.guardedInput(reviewed, run.actionGen) { helper.reflex(target.rule, run.actionGen) }
+        val (count, reason) = helper.guardedInput(reviewed, run.actionGen) { helper.reflexElement(target.rule, run.actionGen) }
         checkExecutionCurrent(run.execGen)
         LiveTrace.current()?.event("reflex.stopped", "clicks" to count, "reason" to reason)
         run.commandsRun += count

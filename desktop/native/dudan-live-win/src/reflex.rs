@@ -1,16 +1,14 @@
 //! A single reviewed rule runs on the input worker. Stdin cancel, hook takeover
 //! and shutdown remain independent. Never hold a dispatch lock while observing.
 pub(crate) mod damage;
-mod vision;
 
 use crate::capture::{enumerate_monitors, CaptureService, Ticket};
 use crate::input::{active_window_info, click, move_cursor, Action, CursorSpeed, InputGuard};
 use crate::privacy;
-use crate::protocol::{MonitorInfo, RectDto as Rect, UiElementDto};
+use crate::protocol::{RectDto as Rect, UiElementDto};
 use crate::uia::{UiaService, ValidateUiElementResult};
 use serde::Deserialize;
 use std::time::{Duration, Instant};
-use vision::{center, contains, Changes, Detector, Frame, Signature};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetWindowRect, WindowFromPoint, GA_ROOT,
@@ -22,12 +20,10 @@ pub struct Rule {
     hwnd: u64,
     title: String,
     monitor: usize,
-    crop: Rect,
-    proof: Vec<[u8; 3]>,
-    element: Option<Identity>,
+    rect: Rect,
+    element: Identity,
     seconds: u64,
     limit: u32,
-    threshold: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -35,11 +31,16 @@ pub struct Rule {
 struct Identity {
     name: String,
     role: String,
+    runtime_id: Option<u32>,
 }
 
 impl Identity {
-    fn matches(&self, el: &UiElementDto) -> bool {
+    fn named(&self, el: &UiElementDto) -> bool {
         self.role == el.control_type && self.name == el.name
+    }
+
+    fn matches(&self, el: &UiElementDto) -> bool {
+        self.named(el) && (self.runtime_id.is_none() || self.runtime_id == el.runtime_id)
     }
 }
 
@@ -49,26 +50,37 @@ impl Rule {
             || self.title.is_empty()
             || !(1..=65).contains(&self.seconds)
             || !(1..=1200).contains(&self.limit)
-            || !(90..=100).contains(&self.threshold)
-            || !(12..=320).contains(&self.crop.width)
-            || !(12..=320).contains(&self.crop.height)
-            || self.proof.len() != 100
+            || !(12..=320).contains(&self.rect.width)
+            || !(12..=320).contains(&self.rect.height)
         {
-            return Err("invalid visual rule".into());
+            return Err("invalid control rule".into());
         }
         // Never repeat an arbitrary command button, link, menu or text input.
-        if self.element.as_ref().is_some_and(|e| {
-            e.name.trim().is_empty()
-                || e.name.chars().count() >= 120
-                || !matches!(
-                    e.role.as_str(),
-                    "listitem" | "treeitem" | "tab" | "checkbox" | "radio"
-                )
-        }) {
+        let e = &self.element;
+        if e.name.trim().is_empty()
+            || e.name.chars().count() >= 120
+            || !matches!(
+                e.role.as_str(),
+                "listitem" | "treeitem" | "tab" | "checkbox" | "radio"
+            )
+        {
             return Err("unsupported repeated control".into());
         }
         Ok(())
     }
+}
+
+fn contains(outer: Rect, inner: Rect) -> bool {
+    inner.width > 0
+        && inner.height > 0
+        && inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x as i64 + inner.width as i64 <= outer.x as i64 + outer.width as i64
+        && inner.y as i64 + inner.height as i64 <= outer.y as i64 + outer.height as i64
+}
+
+fn center(r: Rect) -> (i32, i32) {
+    (r.x + r.width / 2, r.y + r.height / 2)
 }
 
 fn intersection(a: Rect, b: Rect) -> Result<Rect, String> {
@@ -132,8 +144,8 @@ fn hit_test(uia: &UiaService, rule: &Rule, point: (i32, i32)) -> Result<UiElemen
         Some(rule.hwnd as i64),
         Some(point.0),
         Some(point.1),
-        rule.element.as_ref().map(|e| e.name.clone()),
-        rule.element.as_ref().map(|e| e.role.clone()),
+        Some(rule.element.name.clone()),
+        Some(rule.element.role.clone()),
         Some(50),
     )?;
     verified_hit(rule.hwnd, result)
@@ -154,79 +166,6 @@ fn verified_hit(hwnd: u64, result: ValidateUiElementResult) -> Result<UiElementD
         .ok_or_else(|| "unverified pointer target".into())
 }
 
-fn same_surface(a: &UiElementDto, b: &UiElementDto) -> bool {
-    a.hwnd == b.hwnd && a.name == b.name && a.control_type == b.control_type && a.rect == b.rect
-}
-
-fn poll<'a>(
-    capture: &CaptureService,
-    monitors: &[MonitorInfo],
-    idx: usize,
-    hwnd: u64,
-    area: Rect,
-    pixels: &'a mut Vec<u8>,
-) -> Result<Frame<'a>, String> {
-    // Copy only our crop while holding the duplication lock. The stream may
-    // consume frames between polls, so compare against the rule's own last crop.
-    let mask = privacy::frame::Mask::observe(area, hwnd, false)?;
-    if mask.crop() != area {
-        return Err("window moved".into());
-    }
-    let crop = (area.x, area.y, area.width as u32, area.height as u32);
-    capture.with_monitor_bgra(
-        monitors,
-        idx,
-        2,
-        Some(crop),
-        true,
-        |bgra, w, h, cropped, _| {
-            let mon = &monitors[idx];
-            let bounds = Rect {
-                x: if cropped { area.x } else { mon.x },
-                y: if cropped { area.y } else { mon.y },
-                width: w as i32,
-                height: h as i32,
-            };
-            if !contains(bounds, area) {
-                return Err("display changed".into());
-            }
-            pixels.clear();
-            let offset = (area.x - bounds.x) as usize * 4;
-            let top = (area.y - bounds.y) as usize;
-            for y in top..top + area.height as usize {
-                let i = y * w as usize * 4 + offset;
-                pixels.extend_from_slice(&bgra[i..i + area.width as usize * 4]);
-            }
-            Ok(())
-        },
-    )?;
-    let after = privacy::frame::Mask::observe(area, hwnd, false)?;
-    let strict = std::env::var("DUDAN_LIVE_STRICT_MASK").as_deref() == Ok("1");
-    mask.apply(&after, pixels, strict)?;
-    Ok(Frame {
-        bounds: area,
-        bgra: pixels,
-    })
-}
-
-fn read<'a>(
-    capture: &CaptureService,
-    hwnd: u64,
-    area: Rect,
-    pixels: &'a mut Vec<u8>,
-) -> Result<Frame<'a>, String> {
-    let (bounds, ..) = capture.masked_bgra(area, hwnd, false, pixels)?;
-    Ok(Frame {
-        bounds,
-        bgra: pixels,
-    })
-}
-
-enum Matcher {
-    Visual(Detector),
-    Accessible(Signature),
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum Seen {
     Missing,
@@ -234,67 +173,37 @@ enum Seen {
     One(Rect),
 }
 
-fn unique(rects: &[Rect]) -> Seen {
-    match rects {
-        [] => Seen::Missing,
-        [rect] => Seen::One(*rect),
-        _ => Seen::Ambiguous,
-    }
-}
-
 fn select_control(identity: &Identity, controls: &[UiElementDto], incomplete: bool) -> Seen {
     if incomplete {
         return Seen::Ambiguous;
     }
-    let mut matches = controls.iter().filter(|e| identity.matches(e));
+    let mut matches = controls.iter().filter(|e| identity.named(e));
     match (matches.next(), matches.next()) {
-        (Some(el), None) => Seen::One(el.rect),
+        (Some(el), None) if identity.matches(el) => Seen::One(el.rect),
         (None, None) => Seen::Missing,
         _ => Seen::Ambiguous,
     }
 }
 
+#[derive(Default)]
 struct Watch {
-    matcher: Matcher,
-    changes: Changes,
     latched: Option<Rect>,
 }
 
 impl Watch {
-    fn observe(
-        &mut self,
-        frame: &Frame,
-        rule: &Rule,
-        controls: impl FnOnce(&Identity) -> Result<Seen, String>,
-        verify: bool,
-    ) -> Result<Option<Rect>, String> {
-        let dirty = self.changes.dirty(frame);
-        if !verify && dirty.is_empty() {
-            return Ok(None);
-        }
-        let seen = match &mut self.matcher {
-            Matcher::Visual(detector) => unique(detector.observe(frame, &dirty)),
-            Matcher::Accessible(template) => {
-                match controls(rule.element.as_ref().ok_or("missing control")?)? {
-                    Seen::One(rect) if !template.matches(frame, rect, rule.threshold) => {
-                        Seen::Missing
-                    }
-                    other => other,
-                }
-            }
-        };
+    fn observe(&mut self, seen: Seen) -> Option<Rect> {
         match seen {
-            Seen::Ambiguous => Ok(None),
+            Seen::Ambiguous => None,
             Seen::Missing => {
                 self.latched = None;
-                Ok(None)
+                None
             }
             Seen::One(rect) if self.latched.is_some_and(|last| nearby(last, rect)) => {
                 // Animation and unrelated paints never retrigger a held target.
                 self.latched = Some(rect);
-                Ok(None)
+                None
             }
-            Seen::One(rect) => Ok(Some(rect)),
+            Seen::One(rect) => Some(rect),
         }
     }
 
@@ -328,8 +237,7 @@ fn record_candidate(clicks: &mut u32, result: Result<bool, String>) -> Result<()
         Err(e) => match e.as_str() {
             "unverified pointer target"
             | "uia worker unavailable"
-            | "ui automation unavailable"
-            | "BitBlt failed" => (),
+            | "ui automation unavailable" => (),
             _ => return Err(e),
         },
     }
@@ -365,7 +273,7 @@ fn run_rule(
         .cloned()
         .ok_or("monitor unavailable")?;
     let window = window_bounds(rule.hwnd)?;
-    let mut area = intersection(
+    let area = intersection(
         window,
         Rect {
             x: monitor.x,
@@ -374,25 +282,14 @@ fn run_rule(
             height: monitor.height,
         },
     )?;
-    if !contains(area, rule.crop) {
+    let area = privacy::frame::Mask::observe(area, rule.hwnd, false)?.crop();
+    if !contains(area, rule.rect) {
         return Err("target outside window".into());
     }
     let uia = UiaService::new();
-    let original = hit_test(&uia, &rule, center(rule.crop))?;
-    if let Some(identity) = &rule.element {
-        if !identity.matches(&original) || original.rect != rule.crop {
-            return Err("control changed".into());
-        }
-    } else {
-        // A visual rule is confined to the same large drawing surface. An
-        // interactive child, popup or different accessibility host ends it.
-        if !matches!(original.control_type.as_str(), "document" | "unknown")
-            || original.rect.width < rule.crop.width * 2
-            || original.rect.height < rule.crop.height * 2
-        {
-            return Err("expected a drawing surface".into());
-        }
-        area = intersection(area, original.rect)?;
+    let original = hit_test(&uia, &rule, center(rule.rect))?;
+    if !rule.element.matches(&original) || original.rect != rule.rect {
+        return Err("control changed".into());
     }
     let check = || -> Result<(), String> {
         check_foreground(&rule, guard, gen)?;
@@ -401,32 +298,23 @@ fn run_rule(
         }
         Ok(())
     };
-    check()?;
-    let mut pixels = Vec::new();
-    let seed = read(capture, rule.hwnd, area, &mut pixels)?;
-    area = seed.bounds;
-    if !contains(area, rule.crop) || !seed.agrees(rule.crop, &rule.proof) {
-        return Err("approved crop changed".into());
-    }
-    let matcher = if rule.element.is_some() {
-        Matcher::Accessible(Signature::new(&seed, rule.crop))
-    } else {
-        Matcher::Visual(Detector::ground(&seed, rule.crop, rule.threshold)?)
-    };
-    let mut watch = Watch {
-        matcher,
-        changes: Changes::default(),
-        latched: None,
-    };
-    let controls = |identity: &Identity| {
-        // The ranked find result drops the truncation flag. Require an exact
-        // match in a complete list, including during the post-hover check.
+    let mut watch = Watch::default();
+    let controls = || -> Result<Seen, String> {
+        // Require an exact, unique match in a complete tree before and after hover.
         let list = uia.list_elements(Some(rule.hwnd as i64), Some(200), Some(60), false)?;
-        Ok(select_control(
-            identity,
+        let seen = select_control(
+            &rule.element,
             &list.elements,
             list.truncated || list.timed_out || list.hwnd as u64 != rule.hwnd,
-        ))
+        );
+        if let Seen::One(rect) = seen {
+            if !contains(area, rect)
+                || privacy::frame::Mask::observe(area, rule.hwnd, false)?.crop() != area
+            {
+                return Err("control outside window".into());
+            }
+        }
+        Ok(seen)
     };
     let ticket = |started: Instant| {
         // One short-lived ticket per fresh observation. The parent planning
@@ -443,8 +331,7 @@ fn run_rule(
     let mut candidate = || {
         check()?;
         let started = Instant::now();
-        let frame = poll(capture, &monitors, rule.monitor, rule.hwnd, area, &mut pixels)?;
-        if let Some(proposed) = watch.observe(&frame, &rule, controls, false)? {
+        if let Some(proposed) = watch.observe(controls()?) {
             check()?;
             let point = center(proposed);
             hit_window(rule.hwnd, point)?;
@@ -465,6 +352,7 @@ fn run_rule(
             // Hover can open a menu or replace the control. Require a second
             // complete observation and a point hit before the one left click.
             check()?;
+            crate::uia::invalidate();
             // Bind the live hit to the same point and window the input worker
             // will revalidate immediately before button-down.
             let inspect = |point| -> Result<_, String> {
@@ -477,36 +365,22 @@ fn run_rule(
                 let token = target["token"].as_u64().ok_or("missing target token")?;
                 Ok((hit_test(&uia, &rule, point)?, token))
             };
-            let hit = inspect(point)?;
-            let control = rule.element.as_ref().map(controls).transpose()?;
-            check()?;
             let verified = Instant::now();
-            let frame = read(capture, rule.hwnd, area, &mut pixels)?;
-            if frame.bounds != area {
-                return Err("window moved".into());
-            }
-            let fresh = watch.observe(
-                &frame,
-                &rule,
-                |_| control.ok_or_else(|| "missing control".into()),
-                true,
-            )?;
+            let hit = inspect(point)?;
+            check()?;
+            let fresh = watch.observe(controls()?);
             return watch.issue(proposed, fresh, |current| {
                 let (hit, token) = if point == current {
                     hit
                 } else {
                     inspect(current)?
                 };
-                if let Some(identity) = &rule.element {
-                    if !identity.matches(&hit) || Some(hit.rect) != fresh {
-                        return Err("control changed".into());
-                    }
-                } else if !same_surface(&original, &hit) {
-                    return Err("surface changed".into());
+                if !rule.element.matches(&hit) || Some(hit.rect) != fresh {
+                    return Err("control changed".into());
                 }
                 check()?;
                 hit_window(rule.hwnd, current)?;
-                let proof = ticket(verified);
+                let click_ticket = ticket(verified);
                 click(
                     current.0,
                     current.1,
@@ -515,10 +389,12 @@ fn run_rule(
                     CursorSpeed::Instant,
                     &Action {
                         guard,
-                        ticket: &proof,
+                        ticket: &click_ticket,
                         target_token: Some(token),
                     },
-                )
+                )?;
+                crate::uia::invalidate();
+                Ok(())
             });
         }
         Ok(false)

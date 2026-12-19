@@ -113,7 +113,7 @@ In a focused text field that Windows can read, Live can type plain text in small
 
 By default, Terra or Astra chooses each step. To try using one plan for a whole task, set `DUDAN_LIVE_EXECUTOR=reuse` before starting Dudan. Luna chooses the next target while checking the previous result. This can take more model calls. Remove the setting and restart Dudan to switch back.
 
-Live can repeatedly click a unique, named selection control after you approve it. For drawn targets, the experimental local matcher only recognizes solid-color shapes. It is off by default. Set `DUDAN_LIVE_EXPERIMENTAL_REFLEX=1` before starting Dudan to try it. Moving-target scores measure this specific matcher and do not establish general visual reaction speed.
+Repeated clicks work only on named selection controls that Windows UI Automation can identify uniquely, such as a list item, tree item, tab, checkbox or radio button. Live asks you to approve the control, time limit and maximum click count before it starts.
 
 Start a [Clark assignment](dudan-live-handoff.md) with “Hey Clark, investigate failed build 42. Meanwhile open the second pull request.” You can pause after “Hey Clark.” Dudan gives Clark the investigation and opens the pull request while Clark works. If screen sharing is on, the handoff can include a short description of the current window and recent changes.
 

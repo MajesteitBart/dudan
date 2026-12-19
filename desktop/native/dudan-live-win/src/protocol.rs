@@ -187,7 +187,7 @@ pub enum Command {
         #[serde(default)]
         timeout_ms: Option<u64>,
     },
-    Reflex {
+    ReflexEl {
         rule: crate::reflex::Rule,
     },
     Move {
