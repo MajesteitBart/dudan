@@ -91,7 +91,8 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
         // A second Jev endpoint would just repeat the same model. Keep the uncertain
         // response as the safe outcome if the independent decision is late or unavailable.
         ctx.onUncertain?.invoke(first)
-        val remaining = lastAttempt.callTimeoutMillis - (System.nanoTime() - started) / 1_000_000L
+        val remaining = lastAttempt.callTimeoutMillis - (System.nanoTime() - started) / 1_000_000L -
+            if (active) RETURN_BUDGET_MS else 0L
         if (openAi.isEmpty() || remaining <= 0) return first
         LiveTrace.current()?.event("decision.escalated", "from" to first.provider, "to" to "openai-decisions",
             "confidence" to first.confidence, "remainingMs" to remaining)
@@ -111,6 +112,8 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
     }
 
     private companion object {
+        // The one-second limit includes cancelling the HTTP reader and returning to the UI.
+        const val RETURN_BUDGET_MS = 100L
         val routineIntents = setOf(
             ConversationIntent.Start, ConversationIntent.Correct, ConversationIntent.Replace,
             ConversationIntent.Question, ConversationIntent.ReadOnly, ConversationIntent.Dictate,

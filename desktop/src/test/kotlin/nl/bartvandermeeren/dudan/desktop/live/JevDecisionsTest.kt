@@ -299,7 +299,7 @@ class JevDecisionsTest {
             speak(4, "A little further up", ConversationState.Outcome.Repeat)
             val elapsed = (System.nanoTime() - start) / 1_000_000L
             println("Stalled second judgment to repeat prompt: $elapsed ms")
-            assertTrue("Exceeded the one-second cap plus dispatch tolerance: $elapsed", elapsed < 1_150)
+            assertTrue("Exceeded the one-second cap: $elapsed", elapsed <= 1_000)
             assertEquals(0, releases)
             assertSame(task, memory.task)
             assertFalse(task.sendingMessage)
