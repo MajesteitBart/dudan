@@ -25,6 +25,7 @@ class LiveLivenessTest {
         unlocked: suspend () -> Boolean? = { true },
         windows: suspend () -> List<HelperWindow> = { emptyList() },
         speech: (((SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
+        decide: suspend (DecisionInput) -> DecisionOutput = { error("No speech should be routed") },
     ): LiveConversation {
         val native = FakeLiveHelper().apply { start() }
         val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture-secret")
@@ -44,8 +45,7 @@ class LiveLivenessTest {
                 }
             },
             gate = object : DecisionBackend {
-                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput =
-                    error("No speech should be routed")
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) = decide(input)
             },
             approvals = LiveApprovals(), acting = { false }, release = {},
             execute = { _, _ -> error("Unexpected action") }, answer = { _, _ -> "" },
@@ -57,12 +57,14 @@ class LiveLivenessTest {
         return session
     }
 
-    private suspend fun events(): List<String> {
+    private suspend fun recordedEvents(): List<JsonObject> {
         trace.stop("test")!!.join()
         return trace.latest.value!!.resolve("events.jsonl").readLines().map {
-            Json.parseToJsonElement(it).jsonObject.getValue("event").jsonPrimitive.content
+            Json.parseToJsonElement(it).jsonObject
         }
     }
+
+    private suspend fun events() = recordedEvents().map { it.requiredText("event") }
 
     @Test fun repeatedFailuresBackOffToFiveSecondsAndResetAfterASustainedRun() = runTest {
         val starts = mutableListOf<Long>()
@@ -184,6 +186,73 @@ class LiveLivenessTest {
         trace.stop("test")!!.join()
     }
 
+    @Test fun singleExpiryWithoutDeltasShowsRepeatThenRoutesOnlyTheMatchingLateFinalOnce() = runTest {
+        val socket = RealtimeSpeechTest.Session()
+        val decisions = mutableListOf<String>()
+        val finish = CompletableDeferred<Unit>()
+        val session = begin(
+            speech = { callback -> socket.onReceive = callback; socket.ready(); socket.client },
+            decide = {
+                decisions += it.utterance
+                finish.await()
+                DecisionOutput(true, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.Ignore)
+            },
+        )
+        socket.sound.phrase()
+        socket.receive("""{"type":"input_audio_buffer.committed","item_id":"a"}""")
+        socket.feed(ByteArray(FRAME_BYTES), 160)
+        socket.client.checkTimeout()
+        runCurrent()
+        assertEquals(ConversationState.Feedback(1, ConversationState.Outcome.Repeat, transcriptExpired = true),
+            session.state.value.feedback)
+        assertTrue(decisions.isEmpty())
+        assertTrue(session.state.value.connected)
+        val sent = socket.sent.size
+        socket.feed(ByteArray(FRAME_BYTES), 75)
+        val final = """{"type":"conversation.item.input_audio_transcription.completed","item_id":"a","content_index":0,"transcript":"I was thinking about it."}"""
+        socket.receive(final)
+        socket.receive(final)
+        runCurrent()
+        assertNull(session.state.value.feedback)
+        assertEquals(listOf("I was thinking about it."), decisions)
+        assertEquals(sent, socket.sent.size)
+        finish.complete(Unit)
+        runCurrent()
+        assertEquals(ConversationState.Outcome.Aside, session.state.value.feedback?.outcome)
+        session.stop()
+        val events = recordedEvents()
+        val acks = events.filter { it.requiredText("event") == "decision.ack" }
+        assertEquals(listOf("Repeat", "Aside"), acks.map { it.requiredText("outcome") })
+        assertTrue(acks.all { it.getValue("turn").jsonPrimitive.long == 1L })
+        assertTrue(acks.first().getValue("transcriptExpired").jsonPrimitive.boolean)
+        assertEquals(1, events.count { it.requiredText("event") == "speech.recovered" })
+    }
+
+    @Test fun ordinaryResetsStayQuietAndTakeoverInvalidatesAnExpiredTurn() = runTest {
+        val session = begin()
+        val send = callbacks.single()
+        send(SpeechEvent.Partial("Maybe", "first", turnSeq = 1))
+        send(SpeechEvent.Partial("", "first", turnSeq = 1))
+        runCurrent()
+        assertNull(session.state.value.feedback)
+        send(SpeechEvent.Partial("The", "second", turnSeq = 2))
+        send(SpeechEvent.Partial("", "second", turnSeq = 2, expired = true))
+        runCurrent()
+        assertEquals("", session.state.value.transcript)
+        assertEquals(ConversationState.Outcome.Repeat, session.state.value.feedback?.outcome)
+        session.invalidatePending(keepSpeech = true)
+        send(SpeechEvent.Final("The next one.", "second", 2, recovered = true))
+        runCurrent()
+        send(SpeechEvent.Partial("", "third", turnSeq = 3, expired = true))
+        advanceTimeBy(2_100)
+        send(SpeechEvent.Final("Late.", "third", 3, recovered = true))
+        runCurrent()
+        session.stop()
+        val recorded = events()
+        assertEquals(2, recorded.count { it == "decision.ack" })
+        assertFalse("speech.final" in recorded)
+    }
+
     @Test fun threeAcknowledgedTurnsWithoutFinalsReplaceTheSocketOnceWithoutAudioReplay() = runTest {
         val sockets = mutableListOf<RealtimeSpeechTest.Session>()
         val session = begin(speech = { callback ->
@@ -215,9 +284,14 @@ class LiveLivenessTest {
         assertEquals(1, stages.count { it == "speech.reconnect" })
         assertTrue(session.state.value.connected)
         assertRepeatPrompt(session)
+        assertNull(session.state.value.feedback)
         assertTrue(sockets.last().sent.none { it.requiredText("type").startsWith("input_audio_buffer.") })
         session.stop()
-        assertEquals(1, events().count { it == "speech.socket.restart" })
+        val recorded = recordedEvents()
+        assertEquals(1, recorded.count { it.requiredText("event") == "speech.socket.restart" })
+        assertEquals(listOf(1L, 2L, 3L), recorded.filter {
+            it.requiredText("event") == "decision.ack" && it.requiredText("outcome") == "Repeat"
+        }.map { it.getValue("turn").jsonPrimitive.long })
     }
 
     @Test fun deliveredFinalsBreakTheStreakEvenWhenAnEmptyFinalArrivesOutOfOrder() {

@@ -8,6 +8,8 @@ import kotlinx.serialization.json.jsonPrimitive
 internal fun JsonObject.requiredText(key: String): String =
     getValue(key).jsonPrimitive.also { require(it.isString) }.content
 
+internal const val LATE_FINAL_GRACE_MS = 2_000L
+
 /**
  * Tracks ordered Realtime transcription commits, streaming partials, stable item IDs,
  * and non-blocking cancellation/discard state over one WebSocket.
@@ -58,9 +60,13 @@ internal class RealtimeTranscripts {
     private var activeTurnSeq: Long = 0L
     private var nextTurnSeq: Long = 0L
     private var consecutiveMissingFinals = 0
+    private var missingAck = false
     private var latestCompletion = 0L
+    // Keep only the identity and timing of the latest eligible commit, never its audio or deltas.
+    private var grace: PendingCommit? = null
+    private var speechSinceCommit = false
 
-    val finalsStalled: Boolean get() = consecutiveMissingFinals >= MISSING_FINAL_LIMIT
+    val finalsStalled: Boolean get() = missingAck || consecutiveMissingFinals >= MISSING_FINAL_LIMIT
 
     fun hasActivePartial(): Boolean =
         activeUncommittedId?.let { turns[it]?.partial?.isNotEmpty() == true } == true
@@ -83,6 +89,7 @@ internal class RealtimeTranscripts {
      * intact for `previous_item_id` chain verification on the next live turn.
      */
     fun discardPending(clearedUncommitted: Boolean = false) {
+        grace = null
         if (clearedUncommitted || activeUncommittedId != null) clearUncommitted()
 
         val remaining = ArrayList<PendingCommit>(pending.size)
@@ -134,6 +141,8 @@ internal class RealtimeTranscripts {
 
     fun committedLocally(now: Long, timing: TurnAudioTiming = TurnAudioTiming()) {
         if (pending.size >= 8) throw SpeechFault(SpeechFailure.Backpressure)
+        grace = null
+        speechSinceCommit = false
         val seq = if (activeTurnSeq != 0L) activeTurnSeq else ++nextTurnSeq
         pending.addLast(
             PendingCommit(
@@ -149,6 +158,7 @@ internal class RealtimeTranscripts {
 
     /** A missing ack breaks the chain. An isolated missing final only expires that turn. */
     fun expire(now: Long): List<SpeechEvent> {
+        if (grace?.withinGrace(now) == false) grace = null
         val first = pending.firstOrNull() ?: return emptyList()
         if (now - first.committedAtMs < RESULT_DEADLINE_MS) return emptyList()
         return drainReadyFinals(now)
@@ -158,6 +168,7 @@ internal class RealtimeTranscripts {
     fun onAudioFrame(
         now: Long, timing: TurnAudioTiming, settling: Boolean = false, idle: Boolean = false,
     ): SpeechEvent.Partial? {
+        if (!idle) newSpeech()
         // Some providers only stream after commit. Never speculate about the owner of buffered
         // deltas or bring back a prior turn after a new capture has started.
         val slot = if (idle) pending.singleOrNull()?.takeIf {
@@ -204,6 +215,7 @@ internal class RealtimeTranscripts {
         now: Long = 0L,
         currentAudioTiming: TurnAudioTiming = TurnAudioTiming(),
     ): List<SpeechEvent> {
+        if (speaking) newSpeech()
         val type = event.requiredText("type")
         when (type) {
             "error" -> throw SpeechFault(SpeechFailure.Provider)
@@ -221,7 +233,7 @@ internal class RealtimeTranscripts {
         }
 
         val id = event.requiredText("item_id").also { require(it.isNotBlank() && it.length <= 256) }
-        if (id in finished) return emptyList()
+        if (id in finished) return recoverFinal(event, id, type, now)
 
         if (type == "input_audio_buffer.committed") {
             return handleCommitted(event, id, speaking, now, currentAudioTiming)
@@ -235,7 +247,10 @@ internal class RealtimeTranscripts {
 
         var matchedSlot = pending.firstOrNull { it.knownId == id }
         if (matchedSlot != null && matchedSlot.discarded) return emptyList()
-        if (matchedSlot != null && now - matchedSlot.committedAtMs >= RESULT_DEADLINE_MS) return expire(now)
+        if (matchedSlot != null && now - matchedSlot.committedAtMs >= RESULT_DEADLINE_MS) {
+            // The final itself may be the first event to observe the deadline.
+            return expire(now) + recoverFinal(event, id, type, now)
+        }
 
         // A late delta can belong to an older commit even while the next phrase is audible.
         // Never attach that delta to the new microphone turn until its identity is unambiguous.
@@ -411,7 +426,14 @@ internal class RealtimeTranscripts {
             val expired = now - head.committedAtMs >= RESULT_DEADLINE_MS
             val id = head.acknowledgedId
             if (id == null) {
-                if (expired) throw SpeechFault(SpeechFailure.TranscriptTimeout)
+                // The socket must close, but deliver the expiry receipts before disconnecting.
+                if (expired && !missingAck) {
+                    missingAck = true
+                    if (!head.discarded) add(SpeechEvent.Partial(
+                        "", itemId = head.knownId.orEmpty(), turnSeq = head.turnSeq,
+                        timing = head.timingAt(now), expired = true,
+                    ))
+                }
                 break
             }
             val text = turns[id]?.final
@@ -420,13 +442,35 @@ internal class RealtimeTranscripts {
                 // An empty completion can already have retired out of order. An older
                 // timeout cannot start a new streak after that proof of progress.
                 if (head.turnSeq > latestCompletion) consecutiveMissingFinals++
-                add(reset(head, now))
+                if (!speechSinceCommit && head.turnSeq == nextTurnSeq && head.withinGrace(now)) grace = head
+                add(reset(head, now).copy(expired = true))
             } else {
                 completed(head)
                 add(SpeechEvent.Final(text, id, head.turnSeq, head.timingAt(now), turns[id]?.clauses?.resolve(text)))
             }
             retire(pending.removeFirst())
         }
+    }
+
+    private fun newSpeech() {
+        // A new phrase blocks recovery even before it produces its first delta or commit.
+        speechSinceCommit = true
+        grace = null
+    }
+
+    private fun PendingCommit.withinGrace(now: Long) =
+        now - committedAtMs in RESULT_DEADLINE_MS..(RESULT_DEADLINE_MS + LATE_FINAL_GRACE_MS)
+
+    private fun recoverFinal(event: JsonObject, id: String, type: String, now: Long): List<SpeechEvent> {
+        val slot = grace ?: return emptyList()
+        if (slot.acknowledgedId != id || type != "conversation.item.input_audio_transcription.completed") return emptyList()
+        grace = null
+        if (!slot.withinGrace(now) || event["content_index"] != JsonPrimitive(0)) return emptyList()
+        val text = (event["transcript"] as? JsonPrimitive)
+            ?.takeIf { it.isString && it.content.length <= 32_768 }?.content?.trim() ?: return emptyList()
+        if (text.isEmpty()) return emptyList()
+        completed(slot)
+        return listOf(SpeechEvent.Final(text, id, slot.turnSeq, slot.timingAt(now), recovered = true))
     }
 
     private fun completed(slot: PendingCommit) {

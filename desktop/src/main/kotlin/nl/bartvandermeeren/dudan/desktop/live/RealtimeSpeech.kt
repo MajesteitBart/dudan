@@ -65,6 +65,8 @@ sealed interface SpeechEvent {
         /** True when the utterance touches sensitive/irreversible boundaries (send, delete, buy, publish, merge). */
         val isLikelySensitive: Boolean = false,
         val clauseUpdate: SpeechClause? = null,
+        /** A committed turn missed its deadline, distinct from a clear or empty completion. */
+        val expired: Boolean = false,
     ) : SpeechEvent
 
     data class Final(
@@ -77,6 +79,7 @@ sealed interface SpeechEvent {
         val timing: SpeechTiming = SpeechTiming.EMPTY,
         /** Resolution of the earlier provisional revision, if any. [text] is authoritative. */
         val clauseUpdate: SpeechClause? = null,
+        val recovered: Boolean = false,
     ) : SpeechEvent
 
     data class Error(val message: String, val failure: SpeechFailure = SpeechFailure.Unknown) : SpeechEvent
@@ -332,14 +335,13 @@ class OpenAiRealtimeSpeech internal constructor(
         return result
     }
 
-    internal fun checkTimeout() = guarded(::checkDeadlines)
+    internal fun checkTimeout() = guarded { checkDeadlines() }
 
     private fun stage(value: SpeechStage) {
         config.onStage?.let { runCatching { it(value) } }
     }
 
-    private fun checkDeadlines() {
-        val time = now()
+    private fun checkDeadlines(time: Long = now()) {
         if (microphone == null) {
             if (time - lastActivity >= 15_000) throw SpeechFault(SpeechFailure.SetupTimeout)
             return
@@ -348,7 +350,7 @@ class OpenAiRealtimeSpeech internal constructor(
         val batch = generation
         for (event in transcripts.expire(time)) {
             if (closed || generation != batch) return
-            if (event is SpeechEvent.Partial) stage(SpeechStage.TranscriptExpired)
+            if (event is SpeechEvent.Partial && event.expired) stage(SpeechStage.TranscriptExpired)
             onEvent(event)
         }
         // Capture frames only prove the microphone is alive. Revoke stale partials
@@ -581,12 +583,13 @@ class OpenAiRealtimeSpeech internal constructor(
                     else -> {
                         check(microphone != null)
                         val before = generation
-                        checkDeadlines()
+                        val received = now()
+                        checkDeadlines(received)
                         if (closed || before != generation) return@guarded
                         events = transcripts.receive(
                             event = message,
                             speaking = detector.speaking,
-                            now = now(),
+                            now = received,
                             currentAudioTiming = detector.currentTiming(),
                         )
                     }

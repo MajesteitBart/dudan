@@ -657,6 +657,7 @@ class RealtimeSpeechTest {
             val update = if (last is SpeechEvent.Final) last.clauseUpdate else (last as SpeechEvent.Partial).clauseUpdate
             assertEquals(proposal.copy(state = SpeechClause.State.Retracted), update)
             val size = s.events.size
+            if (replacement == null) s.feed(silence, 101) // Past the late-final grace period.
             s.receive(final("id", "Open Mail."))
             assertEquals(size, s.events.size)
         }
@@ -956,16 +957,57 @@ class RealtimeSpeechTest {
         assertEquals("Open Excel", s.events.filterIsInstance<SpeechEvent.Final>().single().text)
     }
 
-    @Test fun staleFinalCannotWinARaceWithTheWatchdog() {
+    @Test fun finalRacingTheWatchdogExpiresFirstAndRecoversExactlyOnce() {
         val transcripts = RealtimeTranscripts()
         transcripts.committedLocally(200L)
         transcripts.receive(Json.parseToJsonElement(ack("old")).jsonObject, speaking = false, now = 220L)
         val late = Json.parseToJsonElement(final("old", "Open mail")).jsonObject
-        val reset = transcripts.receive(late, speaking = false, now = 3_200L).single() as SpeechEvent.Partial
+        val batch = transcripts.receive(late, speaking = false, now = 3_200L)
+        val reset = batch.first() as SpeechEvent.Partial
         assertEquals("old", reset.itemId)
         assertEquals("", reset.text)
+        assertTrue(reset.expired)
+        assertTrue((batch.last() as SpeechEvent.Final).recovered)
         assertTrue(transcripts.expire(3_210L).isEmpty())
         assertTrue(transcripts.receive(late, speaking = false, now = 3_220L).isEmpty())
+    }
+
+    @Test fun graceEndsOnNewAudioEvenWithoutTextOrACommitAndNeverExtendsPastFiveSeconds() {
+        for (reason in listOf("started", "committed", "discarded", "too late", "invalid")) Session().use { s ->
+            s.ready()
+            s.sound.phrase()
+            s.receive(ack("one"))
+            s.feed(silence, 155)
+            s.client.checkTimeout()
+            assertTrue((s.events.last() as SpeechEvent.Partial).expired)
+            when (reason) {
+                "started" -> s.feed(speech, 6)
+                "committed" -> s.sound.phrase()
+                "discarded" -> s.client.discardPending()
+                "too late" -> s.feed(silence, 96)
+                "invalid" -> s.receive("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"one","content_index":0,"transcript":false}""")
+            }
+            s.receive(final("one", "late"))
+            assertTrue(reason, s.events.none { it is SpeechEvent.Final })
+            assertFalse(s.cancelled)
+        }
+    }
+
+    @Test fun recoveryResetsMissingFinalStreakAndIgnoresLateDeltas() = Session().use { s ->
+        s.ready()
+        repeat(4) { i ->
+            s.sound.phrase()
+            s.receive(ack("turn$i", if (i == 0) "null" else "\"turn${i - 1}\""))
+            s.feed(silence, 150)
+            s.client.checkTimeout()
+            if (i == 1) {
+                s.receive(delta("turn$i", "stale partial"))
+                s.receive(final("turn$i", "complete"))
+            }
+        }
+        assertEquals("complete", s.events.filterIsInstance<SpeechEvent.Final>().single().text)
+        assertTrue(s.events.filterIsInstance<SpeechEvent.Partial>().all { it.expired && it.text.isEmpty() })
+        assertFalse(s.cancelled)
     }
 
     @Test fun missingFinalExpiresOnceAndReleasesCompletedSpeechWithoutClosingSocket() {
@@ -1027,6 +1069,7 @@ class RealtimeSpeechTest {
         s.sound.capture(silence)
         s.client.checkTimeout()
         assertEquals(SpeechFailure.TranscriptTimeout, (s.events.last() as SpeechEvent.Error).failure)
+        assertTrue(s.events.filterIsInstance<SpeechEvent.Partial>().single().expired)
         assertTrue(s.cancelled)
         s.receive(ack("pending"))
         assertTrue(s.events.filterIsInstance<SpeechEvent.Final>().isEmpty())
@@ -1169,8 +1212,14 @@ class RealtimeSpeechTest {
             assertTrue(s.cancelled && s.sound.closed)
             s.listener.onClosed(s, 1000, "fixture")
             s.receive(final("a", "after failure"))
-            assertEquals(2, s.events.size)
-            assertFalse((s.events.last() as SpeechEvent.Error).message.contains("fixture"))
+            val error = s.events.filterIsInstance<SpeechEvent.Error>().single()
+            assertEquals(SpeechEvent.Ready, s.events.first())
+            assertEquals(error, s.events.last())
+            if (error.failure == SpeechFailure.TranscriptTimeout) {
+                assertEquals(3, s.events.size)
+                assertTrue((s.events[1] as SpeechEvent.Partial).expired)
+            } else assertEquals(2, s.events.size)
+            assertFalse(error.message.contains("fixture"))
         }
     }
 

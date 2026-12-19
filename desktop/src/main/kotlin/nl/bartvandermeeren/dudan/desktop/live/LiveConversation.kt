@@ -29,7 +29,7 @@ data class ConversationState(
     val activeRules: List<LiveRule> = emptyList(),
     val feedback: Feedback? = null,
 ) {
-    data class Feedback(val turn: Long, val outcome: Outcome)
+    data class Feedback(val turn: Long, val outcome: Outcome, val transcriptExpired: Boolean = false)
     enum class Outcome { Acted, Asked, Aside, Repeat, Skipped }
     enum class ReplyKind { Message, Question, Completed }
     enum class Notice {
@@ -169,6 +169,7 @@ internal class LiveConversation(
             earlyActionableClause = clause, isLikelySensitive = sensitive)
     }
     private val unfinished = mutableMapOf<String, Utterance>()
+    private var expiredTurn: Pair<String, Utterance>? = null
     private val completed = mutableSetOf<String>()
     @Volatile private var cachedOpenWindows: List<String> = emptyList()
     private var lastObservedWindowKey: String = ""
@@ -456,6 +457,7 @@ internal class LiveConversation(
             client?.discardPending()
         }
         if (paused) {
+            expiredTurn = null
             heldGoal = null
             provisional.discard()
             resetCues()
@@ -536,6 +538,8 @@ internal class LiveConversation(
                 ))
                 if (lostTranscript) {
                     lostTranscript = false
+                    // The reconnect message replaces the expiry prompt in the bar.
+                    mutable.update { if (it.feedback?.transcriptExpired == true) it.copy(feedback = null) else it }
                     reply(liveText(
                         "I’m listening again. Please repeat what I missed.",
                         "Ik luister weer. Herhaal wat ik heb gemist.",
@@ -545,6 +549,7 @@ internal class LiveConversation(
             }
             is SpeechEvent.Partial -> {
                 if (state.value.paused) return
+                if (event.expired) return expireSpeech(event)
                 reconcileClause(event.clauseUpdate)
                 val provisional = event.clauseUpdate?.takeIf { it.state == SpeechClause.State.Provisional }?.text
                     ?: event.earlyActionableClause.takeIf { event.clauseUpdate == null }
@@ -567,6 +572,7 @@ internal class LiveConversation(
             }
             is SpeechEvent.Final -> {
                 if (state.value.paused) return
+                if (event.recovered && !restoreExpiredTurn(event)) return
                 reconcileClause(event.clauseUpdate)
                 with(event.timing) {
                     if (committedMs > 0) {
@@ -595,6 +601,7 @@ internal class LiveConversation(
                 contextRefresh?.cancel()
                 retriedAt = now
                 lostTranscript = event.failure == SpeechFailure.TranscriptTimeout || unfinished.isNotEmpty()
+                expiredTurn = null
                 connection++
                 orderOffset = sequence
                 resetCues()
@@ -616,11 +623,44 @@ internal class LiveConversation(
 
     private fun speechOrder(order: Long) = if (order > 0) order + orderOffset else 0L
 
+    private fun expireSpeech(event: SpeechEvent.Partial) {
+        val order = speechOrder(event.turnSeq)
+        val turn = unfinished[event.itemId] ?: Utterance(order, null, nowMs(), debugTrace?.span(order))
+        // Clear speculative work, but retain the original turn's approval and early-step
+        // history. A late final must not acquire new authority or repeat an executed step.
+        speech("", false, event.itemId, order = order)
+        if (order >= sequence) {
+            sequence = order
+            expiredTurn = event.itemId to turn
+            // The socket enforces the deadline. Release any retained screen reference
+            // here as well if the user remains silent.
+            scope.launch(routing) {
+                delay(LATE_FINAL_GRACE_MS)
+                if (expiredTurn?.second === turn) expiredTurn = null
+            }
+        }
+        acknowledge(turn, Outcome.Repeat, transcriptExpired = true)
+    }
+
+    private fun restoreExpiredTurn(event: SpeechEvent.Final): Boolean {
+        val (id, turn) = expiredTurn ?: return false
+        if (event.itemId != id || speechOrder(event.turnSeq) != turn.number || turn.number != sequence) return false
+        expiredTurn = null
+        if (turn.earlyGeneration != null && turn.executedPrefix == null) return false
+        unfinished[id] = turn
+        mutable.update {
+            if (it.feedback?.turn == turn.number && it.feedback.transcriptExpired) it.copy(feedback = null) else it
+        }
+        turn.span?.event("speech.recovered", "itemId" to id, "commitToEmitMs" to event.timing.commitToEmitMs)
+        return true
+    }
+
     /**
      * Drops Dudan's pending work. A physical takeover keeps the sentence the user is still
      * saying: it is new input, and clearing the audio would turn its tail into a cut-off request.
      */
     fun invalidatePending(keepSpeech: Boolean = false, physicalEventMs: Long = 0L) {
+        expiredTurn = null
         ruleEngine.invoked(null)
         heldGoal = null
         lastInstruction = ""
@@ -716,6 +756,7 @@ internal class LiveConversation(
         }
         val turn = unfinished.getOrPut(id) {
             val number = if (order > 0) order else sequence + 1
+            if (number > sequence) expiredTurn = null
             sequence = maxOf(sequence, number)
             trace("turn.$number.begin")
             Utterance(number, approvals.pending.value, nowMs(), debugTrace?.span(number))
@@ -766,12 +807,12 @@ internal class LiveConversation(
         LiveTrace.current()?.event("route.skipped", "reason" to reason)
     }
 
-    private fun acknowledge(turn: Utterance, outcome: Outcome) {
-        turn.span?.event("decision.ack", "outcome" to outcome.name)
+    private fun acknowledge(turn: Utterance, outcome: Outcome, transcriptExpired: Boolean = false) {
+        turn.span?.event("decision.ack", "outcome" to outcome.name, "transcriptExpired" to transcriptExpired)
         // A slow decision may finish after a later turn. Keep the latest receipt visible.
         mutable.update {
             if (!it.active || (it.feedback?.turn ?: 0L) > turn.number) it
-            else it.copy(feedback = ConversationState.Feedback(turn.number, outcome))
+            else it.copy(feedback = ConversationState.Feedback(turn.number, outcome, transcriptExpired))
         }
     }
 

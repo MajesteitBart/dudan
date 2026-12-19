@@ -133,6 +133,12 @@ class LiveControlsTest {
                     mainClock.advanceTimeBy(4600)
                     onNodeWithText(prompt, substring = true).assertDoesNotExist()
                     onNodeWithText(question).assertIsDisplayed()
+                    val missed = if (nl) "Dat verstond ik niet, zeg het nog eens." else "I didn't catch that, please say it again."
+                    runOnIdle { feedback = feedback.copy(transcriptExpired = true) }
+                    mainClock.advanceTimeBy(300)
+                    onNodeWithText(missed).assertIsDisplayed()
+                    onNodeWithText(question).assertIsDisplayed()
+                    shot("live-expired-" + Locale.getDefault().language)
                     runOnIdle {
                         val approval = LiveApproval(8, "Sam", null, sendMessage = true)
                         bar = AgentBarState(BarMode.Confirm, approval.detail, approval)
