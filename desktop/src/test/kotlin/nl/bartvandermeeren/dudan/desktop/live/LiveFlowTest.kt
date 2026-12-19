@@ -395,6 +395,44 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun jevSeesAnOpenQuestionThroughAnAsideButNeverAfterTheAnswer() {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val intents = listOf("instruction", "other_person", "refinement", "instruction")
+        val backend = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val body = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
+            val choice = intents[requests.size]
+            requests += body.getValue("state").jsonObject
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                .body(body.jevReply(choice).toResponseBody()).build()
+        }.build())
+        val gate = object : DecisionBackend {
+            override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) =
+                backend.evaluate(input, prefs.copy(typeSafeApiKey = "fixture-direct"))
+        }
+        journey(FakeLiveHelper(), gate = gate) { live, script, speech ->
+            val session = live.conversation
+            val question = "Which series should I compare?"
+            script.responses.add("ask \"$question\"")
+            speech.finish("Compare the measurements")
+            until { session.state.value.pendingQuestion == question }
+            speech.finish("Sam, did you bring the samples?")
+            until { requests.size == 2 && session.state.value.thinking == 0 }
+            assertEquals(question, session.state.value.pendingQuestion)
+            script.responses.add("say \"The first two match\"\ndone \"Checked\"")
+            speech.finish("The first two")
+            until { session.state.value.reply == "The first two match" }
+            assertEquals(question, requests[2].requiredText("pendingQuestion"))
+            assertEquals("", session.state.value.pendingQuestion)
+            script.responses.add("ask \"Which decade?\"")
+            speech.finish("Review the archives")
+            until { session.state.value.pendingQuestion == "Which decade?" }
+            assertFalse(question in requests.last().toString())
+            assertFalse("awaiting_answer" in requests.last().toString())
+            assertEquals("Review the archives", session.goals.current!!.instruction)
+        }
+    }
+
     @Test fun jevLeavesAnAsideAloneThenCancelsTheOldClickBeforeTheRedirectIsFinal() {
         val base = FakeLiveHelper().apply { clickDelayMs = 10_000 }
         val started = CompletableDeferred<Unit>()

@@ -169,6 +169,38 @@ class SteeringTest {
         live.stop()
     }
 
+    @Test fun replacingCompletingOrExpiringAQuestionRetiresItFromBothMemories() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fun assertCleared() {
+            assertEquals("", live.state.value.pendingQuestion)
+            assertEquals("", fixture.memory.task.openQuestion)
+            assertFalse("awaiting_answer" in fixture.memory.context())
+        }
+        live.reply("First?", ConversationState.ReplyKind.Question)
+        fixture.decide = { ConversationIntent.Replace }
+        live.speech("Review the invoices", true, "replace")
+        runCurrent()
+        assertCleared()
+        live.reply("Second?", ConversationState.ReplyKind.Question)
+        live.reply("Reviewed", ConversationState.ReplyKind.Completed)
+        assertCleared()
+        live.reply("Third?", ConversationState.ReplyKind.Question)
+        advanceTimeBy(QUESTION_TIMEOUT_MS / 2)
+        live.reply("Fourth?", ConversationState.ReplyKind.Question)
+        advanceTimeBy(QUESTION_TIMEOUT_MS / 2 + 1)
+        assertEquals("Fourth?", fixture.memory.task.openQuestion)
+        advanceTimeBy(QUESTION_TIMEOUT_MS / 2)
+        assertCleared()
+        assertEquals("", live.state.value.reply)
+        live.speech("Check the totals", true, "after-expiry")
+        runCurrent()
+        val ctx = fixture.inputs.last().conversation!!
+        assertEquals("", ctx.pendingQuestion)
+        assertFalse("Fourth?" in ctx.memory)
+        live.stop()
+    }
+
     @Test fun unavailableCorrectionsCannotLeaveWorkRunningBeyondOneSecond() = runTest {
         for (partial in listOf(false, true)) {
             val fixture = Fixture()
