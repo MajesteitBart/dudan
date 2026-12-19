@@ -20,7 +20,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Local, opt-in Windows visual context observer and bounded recall coordinator for Dudan Live.
@@ -112,6 +111,7 @@ class LiveVisualObserver internal constructor(
     private var sessionGen: Long = 0L
     private var currentConsentEpoch: Long = 0L
     private var actionEpoch: Long = 0L
+    private var recheckEpoch: Long? = null
     private var nextObservationId: Long = 0L
 
     private var highestSeenFrameId: Long = 0L
@@ -531,7 +531,8 @@ class LiveVisualObserver internal constructor(
         if (obs.sessionGen != sessionGen || obs.actionEpoch != actionEpoch) return null
         if (openGapSinceMs != null || gaps.any { it.endMs > obs.observedAtMs }) return null
         val now = nowMs()
-        if (obs.totalVisualAgeMs(now) > maxAgeMs.coerceAtLeast(0L)) return null
+        val age = if (frame.completedMs != null) obs.completionAgeMs(now) else obs.totalVisualAgeMs(now)
+        if (age > maxAgeMs.coerceAtLeast(0L)) return null
         if (targetMonitor != null && obs.monitorIndex != targetMonitor) return null
         if (requireWindows && frame.windows == null) return null
         frame
@@ -554,31 +555,62 @@ class LiveVisualObserver internal constructor(
     }
 
     /**
-     * Native stream frames omit window enumeration. Enrich only a planning candidate
-     * and discard it if the foreground, monitor or frame changes while the RPC runs.
-     * The caller still needs a fresh matching input lease.
+     * Ask about only the latest local stream JPEG. Neither read-only heartbeats
+     * nor the arrival time of an old JPEG can establish that it is still current.
      */
-    internal suspend fun planningFrame(
-        targetMonitor: Int?, maxAgeMs: Long = 120L, afterFrameId: Long = 0L, afterInputMs: Long? = null,
-    ): HelperFrame? {
-        val frame = freshFrameIfRecent(maxAgeMs, targetMonitor) ?: return null
-        // A newly delivered image may still predate the last input. Require evidence
-        // captured strictly after it, including on verification and inspection turns.
-        if (frame.frameId <= afterFrameId || (afterInputMs != null && frame.tsMs <= afterInputMs)) return null
-        if (frame.foregroundHwnd == 0L) return null
-        val windows = frame.windows ?: try {
-            withTimeoutOrNull(minOf(maxAgeMs, 50L)) { helper.listWindows() } ?: return null
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: Exception) {
-            return null
+    internal fun planningCandidate(
+        targetMonitor: Int?, afterFrameId: Long = 0L, afterInputMs: Long? = null,
+    ): PlanningCandidate? {
+        val candidate = synchronized(lock) {
+            val frame = streamForPlanningLocked() ?: return null
+            if (frame.frameId <= afterFrameId || (afterInputMs != null && frame.tsMs <= afterInputMs)) return null
+            if (targetMonitor != null && frame.monitorIndex != targetMonitor) return null
+            if (frame.foregroundHwnd == 0L || frame.maskedRegions < 0 || frame.wholeScreen) return null
+            val focused = frame.windows?.singleOrNull { it.focused } ?: return null
+            if (focused.hwnd != frame.foregroundHwnd || focused.title != frame.activeWindow ||
+                focused.process != frame.activeProcess || focused.monitorIndex != frame.monitorIndex ||
+                focused.minimized
+            ) return null
+            PlanningCandidate(frame, actionEpoch, nowMs())
         }
-        val focused = windows.singleOrNull { it.focused } ?: return null
-        if (focused.hwnd != frame.foregroundHwnd || focused.title != frame.activeWindow ||
-            focused.process != frame.activeProcess || focused.monitorIndex != frame.monitorIndex ||
-            focused.minimized || freshFrameIfRecent(maxAgeMs, targetMonitor) !== frame
+        return candidate.takeIf { FramePrivacy.hasSourceProof(it.frame.jpegB64) }
+    }
+
+    private fun streamForPlanningLocked(): HelperFrame? {
+        if (!isActivelyConsentedLocked() || !streamActive || !helper.isRunning ||
+            pendingFrame != null || cursorDrifted || openGapSinceMs != null
         ) return null
-        return frame.copy(windows = windows)
+        val obs = latestObservation ?: return null
+        if (!obs.actionable || obs.sessionGen != sessionGen || obs.source != ObservationSource.StreamEvent ||
+            obs.frameId <= sessionBaselineFrameId || gaps.any { it.endMs > obs.observedAtMs }
+        ) return null
+        if (obs.actionEpoch != actionEpoch &&
+            !(recheckEpoch == actionEpoch && obs.actionEpoch == actionEpoch - 1)
+        ) return null
+        return latestHelperFrame
+    }
+
+    /** Recheck after the RPC. A new generation needs its own single-use foreground lease. */
+    internal fun planningFrame(
+        candidate: PlanningCandidate, lease: TurnLease, gen: Long, maxAgeMs: Long = 120L,
+    ): HelperFrame? {
+        val frame = candidate.frame
+        val age = lease.streamAgeMs ?: return null
+        if (lease.gen != gen || lease.allowHwndChange || lease.maxSteps != 1 ||
+            lease.streamSource != frame.frameId || (lease.leaseId <= 0L && lease.frameId <= 0L) ||
+            lease.foregroundHwnd != frame.foregroundHwnd || lease.activeWindow != frame.activeWindow ||
+            !lease.activeProcess.equals(frame.activeProcess, true) ||
+            !FramePrivacy.hasSourceProof(frame.jpegB64)
+        ) return null
+        return synchronized(lock) {
+            // Include the entire round trip conservatively. Native age starts
+            // just before the screen copy or the last unchanged check.
+            val elapsed = nowMs() - candidate.requestedAtMs
+            if (elapsed !in 0L..maxAgeMs || age !in 0L..(maxAgeMs - elapsed) ||
+                candidate.epoch != actionEpoch || streamForPlanningLocked() !== frame
+            ) return null
+            frame.copy(cursorX = lease.streamCursorX ?: return null, cursorY = lease.streamCursorY ?: return null)
+        }
     }
 
     /**
@@ -1318,9 +1350,12 @@ class LiveVisualObserver internal constructor(
      * Invalidates prior observations for live desktop input (e.g., user steering, goal change, or
      * takeover) while preserving read-only visual recall for contextual questions.
      */
-    fun invalidateActions(reason: String = "control_change") {
+    fun invalidateActions(reason: String = "control_change", recheckIdleStream: Boolean = false) {
         synchronized(lock) {
             actionEpoch++
+            // Starting from idle still invalidates every earlier grant and candidate.
+            // Only a new lease can confirm the existing bytes for that instruction.
+            recheckEpoch = actionEpoch.takeIf { recheckIdleStream }
             publishStateLocked()
         }
     }
@@ -1968,7 +2003,9 @@ class LiveVisualObserver internal constructor(
         helperTsMs = frame.tsMs,
         captureMs = frame.captureMs.coerceAtLeast(0L),
         foregroundHwnd = frame.foregroundHwnd,
-        deliveryMs = if (frame.tsMs >= EPOCH_MS_THRESHOLD) {
+        deliveryMs = if (frame.completedMs != null) {
+            (System.currentTimeMillis() - frame.completedMs).coerceAtLeast(0L)
+        } else if (frame.tsMs >= EPOCH_MS_THRESHOLD) {
             // The helper now stamps cursor and pixels together, before JPEG encoding.
             (System.currentTimeMillis() - frame.tsMs - frame.captureMs).coerceAtLeast(0L)
         } else 0L,

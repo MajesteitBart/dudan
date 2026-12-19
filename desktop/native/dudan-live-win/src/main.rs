@@ -413,7 +413,10 @@ fn main() {
                     if ticket.as_ref().is_some_and(|t| guard.check_action_allowed(Some(t.gen)).is_err()) {
                         ticket = None;
                     }
-                    if changes_ui { uia::invalidate(); }
+                    if changes_ui {
+                        capture.input_completed();
+                        uia::invalidate();
+                    }
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
@@ -828,9 +831,16 @@ fn worker_command(
         if let Some(frame) = source_frame {
             capture.pin_source(&mut ticket, frame)?;
         }
+        let stream_age = capture.stream_age_ms(source_frame, fg_hwnd);
+        let cursor = stream_age.map(|_| cursor_pos());
+        guard.check_action_allowed(gen)?;
         *latest = Some(ticket);
         return Ok(json!({
             "lease_id": id,
+            "stream_source": source_frame,
+            "stream_age_ms": stream_age,
+            "stream_cursor_x": cursor.map(|p| p.0),
+            "stream_cursor_y": cursor.map(|p| p.1),
             "frame_id": id,
             "gen": g,
             "foreground_hwnd": fg_hwnd,
@@ -866,7 +876,7 @@ fn worker_command(
                 monitor,
                 max_width,
                 quality,
-                false, // Attach the same window inventory as list_windows below.
+                include_windows,
                 crop.as_ref(),
                 whole_screen,
                 gen,
@@ -879,7 +889,7 @@ fn worker_command(
             guard.check_action_allowed(gen)?;
             *latest = Some(ticket);
         }
-        return Ok(window_catalog::snapshot(frame, include_windows));
+        return Ok(json!(frame));
     }
 
     guard.check_action_allowed(gen)?;

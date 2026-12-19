@@ -1682,7 +1682,8 @@ internal class LiveConversation(
             else -> false
         }
         GoalAnchor.from(visuals.latestObservation())?.let(goals::observe)
-        visuals.invalidateActions("steering")
+        visuals.invalidateActions("steering", recheckIdleStream = !currentlyActing && !correction && !replaced &&
+            returning == null && turn.approval == null && decision.intent == ConversationIntent.Start)
         val goal = memory.steer(if (correction) "correct" else "start", text) ?: return
         goals.begin(text, correction, returning)
         if (currentlyActing || turn.approval != null || returning != null) controls?.clear()

@@ -106,6 +106,7 @@ data class HelperFrame(
     @SerialName("tile_hashes") val tileHashes: List<Long> = emptyList(),
     @SerialName("masked_regions") val maskedRegions: Int = -1,
     @SerialName("whole_screen") val wholeScreen: Boolean = false,
+    @Transient val completedMs: Long? = null,
 ) {
     /**
      * Translates screenshot-space (x, y) into physical virtual-desktop coordinates using
@@ -166,6 +167,10 @@ data class TurnLease(
     @SerialName("ttl_ms") val ttlMs: Long = 8_000L,
     @SerialName("allow_hwnd_change") val allowHwndChange: Boolean = false,
     @SerialName("ts_ms") val tsMs: Long = 0L,
+    @SerialName("stream_source") val streamSource: Long? = null,
+    @SerialName("stream_age_ms") val streamAgeMs: Long? = null,
+    @SerialName("stream_cursor_x") val streamCursorX: Int? = null,
+    @SerialName("stream_cursor_y") val streamCursorY: Int? = null,
 )
 
 @Serializable
@@ -800,7 +805,9 @@ class NativeHelperClient internal constructor(
             "frame_changed" -> {
                 val frameEl = obj["frame"] ?: return
                 runCatching { json.decodeNativeFrame(frameEl) }.getOrNull()?.let { frame ->
-                    if (connection === owner) _events.tryEmit(HelperEvent.FrameChanged(frame))
+                    val completed = obj["completed_ms"]?.jsonPrimitive?.longOrNull
+                        ?.takeIf { it in frame.tsMs..System.currentTimeMillis() }
+                    if (connection === owner) _events.tryEmit(HelperEvent.FrameChanged(frame.copy(completedMs = completed)))
                 }
             }
         }

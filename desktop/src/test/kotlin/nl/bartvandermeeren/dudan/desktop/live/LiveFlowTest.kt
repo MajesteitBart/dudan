@@ -64,6 +64,51 @@ class LiveFlowTest {
             }
         }
 
+    @Test fun firstIdleInstructionChecksTheStreamDuringAuthorization() = idleStream(true)
+
+    @Test fun missingNativeConfirmationFallsBackToAGuardedSnapshot() = idleStream(false)
+
+    private fun idleStream(confirmed: Boolean) {
+        val base = FakeLiveHelper(capabilities = setOf("authorize_turn"))
+        val sources = mutableListOf<Long?>()
+        var snapshots = 0
+        val helper = object : LiveHelper by base {
+            override suspend fun authorizeTurn(
+                gen: Long, maxSteps: Int, ttlMs: Long, allowHwndChange: Boolean, sourceFrame: Long?,
+            ): TurnLease {
+                sources.add(sourceFrame)
+                return base.authorizeTurn(gen, maxSteps, ttlMs, allowHwndChange, sourceFrame).copy(
+                    streamSource = sourceFrame, streamAgeMs = if (confirmed) 10 else null,
+                    streamCursorX = -1200, streamCursorY = 500,
+                )
+            }
+
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ): HelperFrame {
+                snapshots++
+                return base.snapshot(maxWidth, quality, includeWindows, monitor)
+            }
+        }
+        journey(helper) { live, script, speech ->
+            until { live.conversation.visuals.latestObservation() != null }
+            val initial = base.snapshot()
+            val frame = initial.copy(
+                frameId = 42, maskedRegions = 0, captureMs = 165,
+                windows = initial.windows!!.map { it.copy(hwnd = initial.foregroundHwnd) },
+            )
+            base._events.emit(HelperEvent.FrameChanged(FramePrivacy.acceptNative(frame, false)))
+            until { live.conversation.visuals.latestObservation()?.frameId == 42L }
+            script.responses.add("ask \"Which owner?\"")
+            speech.finish("Find the outstanding invoices from this morning")
+            until { live.conversation.state.value.pendingQuestion == "Which owner?" }
+            assertEquals(listOf(42L), sources)
+            assertEquals(if (confirmed) 0 else 1, snapshots)
+            assertEquals(1, script.plans.size)
+        }
+    }
+
     @Test fun systemPanelHasItsOwnNoticeAndKeepsListeningWithoutSendingAnImage() {
         val base = FakeLiveHelper()
         val helper = object : LiveHelper by base {

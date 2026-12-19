@@ -127,9 +127,19 @@ data class VisualObservation(
     /** Elapsed monotonic milliseconds since this observation was recorded locally. */
     fun ageMs(nowMs: Long): Long = (nowMs - observedAtMs).coerceAtLeast(0L)
 
+    /** Age at a planning read. Delivery still counts, encoding before completion does not. */
+    fun completionAgeMs(nowMs: Long): Long = ageMs(nowMs) + deliveryMs
+
     /** End-to-end visual age including helper capture time. */
     fun totalVisualAgeMs(nowMs: Long): Long = ageMs(nowMs) + captureMs.coerceAtLeast(0L) + deliveryMs
 }
+
+/** An image to ask the helper about. It conveys no input authority. */
+internal data class PlanningCandidate(
+    val frame: HelperFrame,
+    val epoch: Long,
+    val requestedAtMs: Long,
+)
 
 data class VisualChangeEvent(
     val tsMs: Long,
