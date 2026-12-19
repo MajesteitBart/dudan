@@ -90,8 +90,8 @@ class ChatEngine(
         var job: Job? = null
         var runId: String? = null
         var stopRequested = false
-        /** Runs keep going on the server when the client disconnects; image turns use the session stream, which doesn't. */
-        val usesRuns: Boolean get() = images.isEmpty()
+        /** Booper keeps Live image runs alive on disconnect, unlike ordinary Hermes photo streams. */
+        val usesRuns: Boolean get() = images.isEmpty() || live != null
     }
 
     /**
@@ -371,6 +371,7 @@ class ChatEngine(
         requestId: String,
         text: String,
         allowResume: Boolean = false,
+        screenshot: PreparedImage? = null,
         stillCurrent: () -> Boolean,
     ): LiveDelivery {
         val refused = LiveDelivery.Unavailable
@@ -381,7 +382,8 @@ class ChatEngine(
                 settings.server.placementAccount() == account && stillCurrent()
         }
         if (!create) {
-            val steered = trySteerLive(id, text, live)
+            // Steering accepts only text. Queue a visual follow-up intact behind the active run.
+            val steered = if (screenshot == null) trySteerLive(id, text, live) else null
             if (steered != null) return steered
             while (true) {
                 val activeTurn = turns[id]
@@ -413,8 +415,8 @@ class ChatEngine(
                 save(flow, chat.followUps.copy(stopped = false))
             }
         }
-        val origin = TurnOrigin(TurnOrigin.Surface.Live, device = device)
-        if (!startTurn(id, text, origin = origin, live = live)) return refused
+        val origin = TurnOrigin(TurnOrigin.Surface.Live, screenshot = screenshot != null, device = device)
+        if (!startTurn(id, text, images = listOfNotNull(screenshot), origin = origin, live = live)) return refused
         return live.receipt.await()
     }
 
@@ -908,7 +910,7 @@ class ChatEngine(
                 val model = turn.review?.model ?: settings.modelFor(profileOf(sessionId))
                 val rich = turn.review?.richReplies ?: settings.richReplies
                 val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage)
-                val events: Flow<AgentEvent> = if (turn.usesRuns) {
+                val events: Flow<AgentEvent> = if (turn.images.isEmpty()) {
                     val flow = conversations.getValue(sessionId)
                     val runId = turn.runId ?: when {
                         live != null -> {
@@ -926,26 +928,28 @@ class ChatEngine(
                         }
                         else -> turn.client.startRun(sessionId, turn.input, model, withSkills(instructions, turn.text))
                     }
-                    turn.runId = runId
-                    if (turns[sessionId] !== turn) return
-                    save(flow, flow.value.followUps.copy(runId = runId, admitting = null, stopped = turn.stopRequested))
-                    flow.update { it.copy(activeRunId = runId) }
-                    live?.receipt?.complete(LiveDelivery.Accepted)
-                    if (turn.stopRequested) {
-                        sendStop(turn)
-                        if (turn.live != null) {
-                            updateMessage(sessionId, turn.messageId) {
-                                TurnReducer.finish(it, RunOutcome.Cancelled, null, null, System.currentTimeMillis())
-                            }
-                            return
-                        }
-                    }
+                    if (!recordAdmission(turn, runId)) return
                     turn.client.runEvents(runId)
+                } else if (live != null) {
+                    val message = multimodalMessage(turn.input, turn.images)
+                    if (!live.current(currentSettings()) || turn.stopRequested || turns[sessionId] !== turn) return
+                    live.posting = true
+                    turn.client.sessionChatStream(sessionId, message, model, instructions, liveKey = live.key)
                 } else {
                     turn.client.sessionChatStream(sessionId, multimodalMessage(turn.input, turn.images), model, withSkills(instructions, turn.text))
                 }
                 var sawTerminal = false
                 events.takeWhile { event ->
+                    if (live != null && turn.runId == null) {
+                        // Booper admits a photo on the opening SSE frame, never on HTTP 200 alone.
+                        if (event !is AgentEvent.RunStarted || event.runId.isNullOrBlank() || event.sessionId != sessionId) {
+                            throw IOException("Unexpected Live image receipt")
+                        }
+                        if (!recordAdmission(turn, event.runId)) {
+                            sawTerminal = true
+                            return@takeWhile false
+                        }
+                    }
                     if (!turn.usesRuns && event is AgentEvent.RunStarted && event.runId != null) turn.runId = event.runId
                     if (event is AgentEvent.Finished || event is AgentEvent.Failed) sawTerminal = true
                     updateMessage(sessionId, turn.messageId) { TurnReducer.apply(it, event, System.currentTimeMillis()) }
@@ -1010,6 +1014,25 @@ class ChatEngine(
                 if (!cancelled && !queue.isEmpty && (completed || queue.unresolved)) scope.launch { settle(flow, turn.client) }
             }
         }
+    }
+
+    private fun recordAdmission(turn: Turn, runId: String): Boolean {
+        turn.runId = runId
+        if (turns[turn.sessionId] !== turn) return false
+        val flow = conversations.getValue(turn.sessionId)
+        save(flow, flow.value.followUps.copy(runId = runId, admitting = null, stopped = turn.stopRequested))
+        flow.update { it.copy(activeRunId = runId) }
+        turn.live?.receipt?.complete(LiveDelivery.Accepted)
+        if (turn.stopRequested) {
+            sendStop(turn)
+            if (turn.live != null) {
+                updateMessage(turn.sessionId, turn.messageId) {
+                    TurnReducer.finish(it, RunOutcome.Cancelled, null, null, System.currentTimeMillis())
+                }
+                return false
+            }
+        }
+        return true
     }
 
     /**

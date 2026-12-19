@@ -31,6 +31,16 @@ class LiveClarkRoutingTest {
         }
     }
 
+    @Test fun outagePreservesClearTextRequestsWithoutSendingScreenshotsOrStartingLocalWork() = runBlocking {
+        val offline = DecisionGate(OkHttpClient.Builder().addInterceptor { throw java.io.IOException() }.build())
+        val ctx = context.copy(screenSharing = true)
+        val question = offline.evaluate(DecisionInput("Clark, check the build", conversation = ctx), prefs)
+        assertEquals(ConversationIntent.Assign, question.intent)
+        assertFalse(question.attachScreenForAgent)
+        val mixed = offline.evaluate(DecisionInput("Clark, check the build. Meanwhile, open Mail.", conversation = ctx), prefs)
+        assertNull(mixed.intent)
+    }
+
     @Test fun thirdPersonReportsNeverOfferAnAssignment() {
         for (text in listOf(
             "Clark heeft een PR gemaakt, open die", "Klark said the build is green, open the logs",
@@ -110,7 +120,8 @@ class LiveClarkRoutingTest {
                     if (input.utterance == "Typ Clark in de titel") {
                         return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
                     }
-                    return gate.evaluate(input, prefs)
+                    // This fixture exercises splitting and assignment targeting with a deterministic route.
+                    return requireNotNull(directClarkDecision(input.utterance, input.conversation!!))
                 }
             },
             approvals = LiveApprovals(), acting = { working }, release = { releases++ },

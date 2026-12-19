@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 import nl.bartvandermeeren.dudan.chat.BackgroundStatus
 import nl.bartvandermeeren.dudan.chat.ChatEngine
+import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.desktop.ChatWork
 import nl.bartvandermeeren.dudan.desktop.WorkState
 import nl.bartvandermeeren.dudan.desktop.liveWork
@@ -34,13 +35,17 @@ data class LiveAssignment(
     val latestReply: String = "",
 )
 
-/** One confirmed clause and, optionally, a fact the user permitted Clark to see. Never pass session history. */
+/** A single reference-time image. Recheck the same sharing session after any queue or network wait. */
+class ClarkScreenshot(val image: PreparedImage, val stillShared: () -> Boolean)
+
+/** One confirmed clause and its permitted context. Never pass session history. */
 data class LiveAssignmentRequest(
     val requestId: String,
     val brief: String,
     val followUp: Boolean = false,
     val assignmentId: String? = null,
     val context: String? = null,
+    val screenshot: ClarkScreenshot? = null,
 )
 
 enum class LiveStatus { Queued, Accepted, Uncertain, Ambiguous, Unavailable }
@@ -494,7 +499,8 @@ internal class LiveHandoffBinding(
                     requestId = request.requestId,
                     text = text,
                     allowResume = resuming,
-                ) { current(target, myGeneration) }
+                    screenshot = request.screenshot?.image,
+                ) { current(target, myGeneration) && request.screenshot?.stillShared?.invoke() != false }
             }
             val status = when (delivery) {
                 ChatEngine.LiveDelivery.Accepted -> LiveStatus.Accepted
