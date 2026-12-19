@@ -3476,8 +3476,7 @@ class LiveSessionController(
         run.activeTurnLease = null
         run.unusedPlanningFrame = null
         run.history.add("Action observation: " + problem.reason)
-        // NativeHelperClient cancels `run.actionGen` whenever a guarded step fails (e.g. foreground_changed
-        // or stale lease). Allocate and re-arm a fresh native generation so the next planner iteration succeeds.
+        // A failed input can revoke the previous generation. Reobserve under a fresh one.
         run.actionGen = actionGeneration.incrementAndGet()
         helper.setActing(true, gen = run.actionGen)
     }

@@ -319,6 +319,7 @@ sealed interface HelperEvent {
 }
 
 class HelperCaptureBlockedException : IllegalStateException("Screen capture blocked")
+private class StaleNativeTarget : IllegalStateException("stale frame: input target changed")
 
 interface LiveHelper {
     val events: SharedFlow<HelperEvent>
@@ -580,7 +581,7 @@ internal fun typingFailure(error: Exception): Exception = when {
 
 /**
  * Process supervisor and JSONL RPC client for Dudan's native Windows helper (`dudan-live-helper.exe`).
- * Because the helper exits automatically on stdin EOF, closing or crashing Dudan never leaves orphans.
+ * The helper normally exits on stdin EOF. A stuck process loses its tickets and pipes on retirement.
  */
 class NativeHelperClient internal constructor(
     private val spawn: () -> Process?,
@@ -611,7 +612,7 @@ class NativeHelperClient internal constructor(
     private val supervisor = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycle = AtomicLong()
     @Volatile private var connection: HelperTransport? = null
-    private var stopped = CompletableDeferred(true)
+    private var stopped = CompletableDeferred(Unit)
     private var configuration: JsonObject? = null
     private var highestGeneration = 0L
     private var revokedThrough = 0L
@@ -648,8 +649,10 @@ class NativeHelperClient internal constructor(
             if (cycle != lifecycle.get()) return@withContext false
             if (isRunning) return@withContext true
             session?.let { retire(it, "exit") }
-            // Never install a second set of hooks while the old process can still inject.
-            if (!synchronized(stateLock) { stopped }.await() || cycle != lifecycle.get()) return@withContext false
+            // Wait for revocation and the bounded shutdown attempt. A failed
+            // termination must not permanently disable a later fresh start.
+            synchronized(stateLock) { stopped }.await()
+            if (cycle != lifecycle.get()) return@withContext false
             val post = openControl()
             val process = spawn() ?: return@withContext false
             val owner = HelperTransport(process, post, ::handleEvent, ::retire)
@@ -692,7 +695,7 @@ class NativeHelperClient internal constructor(
     }
 
     private fun retire(failed: HelperTransport?, reason: String) {
-        val done = CompletableDeferred<Boolean>()
+        val done = CompletableDeferred<Unit>()
         val owner: HelperTransport
         val cycle: Long
         val restart: Boolean
@@ -728,8 +731,14 @@ class NativeHelperClient internal constructor(
         }
         supervisor.launch {
             val exited = runCatching { owner.stop() }.getOrDefault(false)
-            done.complete(exited)
-            if (restart && exited && lifecycle.get() == cycle) {
+            done.complete(Unit)
+            if (!exited) {
+                frameTrace?.span()?.event("helper.abandoned", "through" to through)
+                System.getLogger("dudan.live").log(System.Logger.Level.WARNING,
+                    "Revoked helper did not exit after forced shutdown. Abandoning its pipes.")
+                owner.abandon()
+            }
+            if (restart && lifecycle.get() == cycle) {
                 if (backoff) delay(1_000L)
                 val running = runCatching { start(cycle) }.getOrDefault(false)
                 frameTrace?.span()?.event("helper.restarted", "running" to running)
@@ -746,13 +755,17 @@ class NativeHelperClient internal constructor(
             }
             "worker_restart" -> {
                 val gen = obj["gen"]?.jsonPrimitive?.longOrNull ?: return
+                val revoked = obj["revoked"]?.jsonPrimitive?.booleanOrNull != false
                 synchronized(stateLock) {
                     if (connection !== owner) return
-                    fence(gen)
+                    if (revoked) fence(gen)
                 }
                 frameTrace?.span()?.event("helper.worker_restart", "worker" to obj["worker"],
-                    "reason" to obj["reason"], "gen" to gen, "epoch" to obj["epoch"])
-                if (obj["recycle"]?.jsonPrimitive?.booleanOrNull == true) retire(owner, "worker_limit")
+                    "reason" to obj["reason"], "gen" to gen, "epoch" to obj["epoch"], "revoked" to revoked)
+                if (obj["recycle"]?.jsonPrimitive?.booleanOrNull == true) {
+                    val attached = obj["attached"]?.jsonPrimitive?.booleanOrNull == true
+                    retire(owner, if (attached) "focus_attached" else "worker_limit")
+                }
             }
             "annotation_visible", "annotation_dropped" -> annotationFrames.receive(obj)
             "hotkey_down" -> _events.tryEmit(HelperEvent.HotkeyDown(ts))
@@ -832,6 +845,7 @@ class NativeHelperClient internal constructor(
                 if (activeToken?.owner === owner && activeToken?.gen == generation) activeToken = null
             }
             val err = resp["error"]?.jsonPrimitive?.contentOrNull ?: "Unknown helper error"
+            if (err == "stale frame: input target changed") throw StaleNativeTarget()
             if (err == "capture_blocked") throw HelperCaptureBlockedException()
             if (err == "system_panel_hidden") throw SystemPanelHidden()
             error(err)
@@ -938,6 +952,17 @@ class NativeHelperClient internal constructor(
         return lease
     }
 
+    private suspend fun failedStep(owner: HelperTransport, gen: Long, failure: Throwable): Nothing {
+        if (failure is StaleNativeTarget) {
+            // The read-only check failed before delivery. Discard its evidence,
+            // but permit a new observation under the same instruction.
+            synchronized(stateLock) {
+                if (activeToken?.owner === owner && activeToken?.gen == gen) activeToken = null
+            }
+        } else withContext(NonCancellable) { if (owner === session) cancel(gen) }
+        throw failure
+    }
+
     override suspend fun <T> guardedInput(frame: HelperFrame?, gen: Long, block: suspend () -> T): T {
         val owner = checkNotNull(session)
         val permit = if (frame == null) {
@@ -977,8 +1002,7 @@ class NativeHelperClient internal constructor(
         return try {
             withContext(permit) { block() }
         } catch (failure: Throwable) {
-            withContext(NonCancellable) { if (owner === session) cancel(gen) }
-            throw failure
+            failedStep(owner, gen, failure)
         }
     }
 
@@ -1001,8 +1025,7 @@ class NativeHelperClient internal constructor(
         return try {
             withContext(permit) { block() }
         } catch (failure: Throwable) {
-            withContext(NonCancellable) { if (owner === session) cancel(gen) }
-            throw failure
+            failedStep(owner, gen, failure)
         }
     }
 
@@ -1027,8 +1050,7 @@ class NativeHelperClient internal constructor(
         return try {
             withContext(permit) { block() }
         } catch (failure: Throwable) {
-            withContext(NonCancellable) { if (owner === session) cancel(gen) }
-            throw failure
+            failedStep(owner, gen, failure)
         }
     }
 
@@ -1256,7 +1278,7 @@ class NativeHelperClient internal constructor(
             put("cmd", "reflex_el")
             put("gen", gen)
             put("rule", rule)
-        }, timeoutMs = 70_000L)
+        }, timeoutMs = (rule["seconds"]?.jsonPrimitive?.longOrNull ?: 65L).coerceIn(1L, 65L) * 1_000L + 5_000L)
         return ReflexResult(
             result.jsonObject.getValue("clicks").jsonPrimitive.content.toInt(),
             result.jsonObject.getValue("reason").jsonPrimitive.content,
@@ -1369,7 +1391,7 @@ class NativeHelperClient internal constructor(
             put("cmd", "launch_app")
             if (gen != null) put("gen", gen)
             put("target", target)
-        })
+        }, timeoutMs = 12_000L) // Leave time for the native ten-second launch verdict.
         return json.decodeFromJsonElement(data)
     }
 

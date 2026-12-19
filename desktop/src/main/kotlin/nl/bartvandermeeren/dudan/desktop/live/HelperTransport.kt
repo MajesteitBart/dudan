@@ -152,6 +152,15 @@ internal class HelperTransport(
         return process.waitFor(1, TimeUnit.SECONDS)
     }
 
+    fun abandon() {
+        // A pipe can still be inside a kernel read. Never gate a new connection
+        // on closing it, or flush the old writer's potentially partial input.
+        thread(name = "dudan-live-abandon", isDaemon = true) {
+            runCatching { process.inputStream.close() }
+            runCatching { process.errorStream.close() }
+        }
+    }
+
     companion object {
         // WM_APP + 0xd4 in control.rs. Initialize JNA on the startup IO thread.
         fun windowsControl(): (Int, Long, Long) -> Boolean {

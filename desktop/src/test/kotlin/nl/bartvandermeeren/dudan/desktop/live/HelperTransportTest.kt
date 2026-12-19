@@ -56,6 +56,8 @@ class HelperTransportTest {
         private val exit = CountDownLatch(1)
         @Volatile var block = false
         @Volatile var drop: String? = null
+        @Volatile var reject: Pair<String, String>? = null
+        @Volatile var surviveShutdown = false
 
         init {
             replies.line("""{"event":"ready","control_thread":$tid,"guard_version":1,"capabilities":["target_guard","frame_privacy","authorize_turn"]}""")
@@ -87,6 +89,11 @@ class HelperTransportTest {
                 commands.add(cmd)
                 if (drop == cmd) return
                 val id = request.getValue("id")
+                val error = reject?.takeIf { it.first == cmd }?.second
+                if (error != null) {
+                    replies.line("""{"id":$id,"ok":false,"error":"$error"}""")
+                    return
+                }
                 val gen = request["gen"]
                 val data = when (cmd) {
                     "authorize_turn" -> """{"lease_id":42,"gen":$gen}"""
@@ -103,9 +110,10 @@ class HelperTransportTest {
         override fun getInputStream() = stdout
         override fun getErrorStream() = control
         override fun waitFor(): Int { exit.await(); return 0 }
-        override fun waitFor(timeout: Long, unit: TimeUnit) = exit.await(timeout, unit)
+        override fun waitFor(timeout: Long, unit: TimeUnit) = !surviveShutdown && exit.await(timeout, unit)
         override fun exitValue(): Int = if (exit.count == 0L) 0 else throw IllegalThreadStateException()
         override fun destroy() {
+            if (surviveShutdown) return
             gate.countDown()
             replies.close()
             events.close()
@@ -119,6 +127,92 @@ class HelperTransportTest {
             spawn = { processes.getOrNull(next.getAndIncrement()) },
             openControl = { { thread, gen, id -> processes.single { it.tid == thread }.post(gen, id) } },
         )
+    }
+
+    @Test(timeout = 10_000) fun slowInspectionDropsTheTicketButAllowsFreshEvidenceForTheSameInstruction() = runBlocking {
+        val pipe = FakeProcess(22)
+        val client = client(pipe)
+        try {
+            assertTrue(client.start())
+            client.setActing(true, 9)
+            val lease = client.authorizeTurn(9)
+            val processed = async(start = CoroutineStart.UNDISPATCHED) { client.events.first { it is HelperEvent.HotkeyUp } }
+            pipe.emit("""{"event":"worker_restart","worker":"target","reason":"timeout","revoked":false,"gen":9}""")
+            pipe.emit("""{"event":"hotkey_up"}""")
+            withTimeout(2_000) { processed.await() }
+            pipe.reject = "inspect_target" to "stale frame: input target changed"
+            val failure = withContext(GoalExecution(1) { true }) {
+                runCatching {
+                    client.guardedLeaseStep(lease, 9) { client.click(12, 14, "left", 1, CursorSpeed.Normal, 9) }
+                }.exceptionOrNull()
+            }
+            assertEquals("stale frame: input target changed", failure?.message)
+            assertFalse("click" in pipe.commands)
+            assertTrue(pipe.revoked.isEmpty())
+            assertTrue(runCatching { client.guardedLeaseStep(lease, 9) { } }.isFailure)
+            val fresh = client.authorizeTurn(9)
+            pipe.reject = null
+            val target = LiveInputTarget(16, 9, 1, 1, "Cell", "Cell", "item", "", HelperRect(0, 0, 30, 30))
+            withContext(GoalExecution(1) { true }) {
+                withInputTarget(target) {
+                    client.guardedLeaseStep(fresh, 9) { client.click(12, 14, "left", 1, CursorSpeed.Normal, 9) }
+                }
+            }
+            assertEquals(1, pipe.commands.count { it == "click" })
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test(timeout = 10_000) fun launchTimeoutAfterActivationIsUncertainAndNeverRepeated() = runBlocking {
+        val pipe = FakeProcess(23)
+        val client = client(pipe)
+        try {
+            assertTrue(client.start())
+            client.setActing(true, 9)
+            val lease = client.authorizeTurn(9)
+            pipe.reject = "launch_app" to "launch_uncertain"
+            val failure = withContext(GoalExecution(1) { true }) {
+                runCatching { client.guardedLeaseStep(lease, 9) { client.launchApp("Fixture", 9) } }.exceptionOrNull()
+            }
+            val issue = ExecutionIssue.from(failure as Exception, "launch Fixture")
+            assertEquals("launch_uncertain", issue.reason)
+            assertTrue(issue.uncertain)
+            assertEquals(1, pipe.commands.count { it == "launch_app" })
+            assertTrue(pipe.revoked.contains(9L))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test(timeout = 10_000) fun oneAttachedTimeoutReplacesTheHelperEvenWhenItSurvivesShutdown() = runBlocking {
+        val pipe = FakeProcess(24).apply { surviveShutdown = true }
+        val fresh = FakeProcess(25)
+        val client = client(pipe, fresh)
+        val trace = LiveTrace(this, folder.root)
+        trace.start(LivePrefs())
+        client.frameTrace = trace
+        try {
+            assertTrue(client.start())
+            client.setActing(true, 5)
+            val ready = async(start = CoroutineStart.UNDISPATCHED) { client.events.first { it is HelperEvent.Ready } }
+            pipe.emit("""{"event":"worker_restart","worker":"window","reason":"timeout","attached":true,"recycle":true,"gen":5}""")
+            withTimeout(3_000) { ready.await() }
+            assertTrue(pipe.isAlive)
+            assertTrue(pipe.revoked.contains(Long.MAX_VALUE))
+            assertTrue(client.start())
+            assertTrue(runCatching { client.setActing(true, 5) }.isFailure)
+            client.setActing(true, 6)
+            assertEquals(listOf("set_acting"), fresh.commands.toList())
+        } finally {
+            client.close()
+            pipe.surviveShutdown = false
+            pipe.destroy()
+            trace.stop("done")?.join()
+        }
+        val events = trace.latest.value!!.resolve("events.jsonl").readText()
+        assertTrue(events.contains("helper.abandoned"))
+        assertTrue(events.contains("focus_attached"))
     }
 
     @Test(timeout = 10_000) fun replacementReturnsTheControllerToIdleWithoutReopeningCapture() = runBlocking {

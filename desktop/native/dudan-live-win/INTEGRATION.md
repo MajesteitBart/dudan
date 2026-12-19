@@ -18,6 +18,10 @@ Pass the planning frame once per command with a fresh generation after disarm, c
 
 The Windows client starts the helper with `--priority-control`. Ordinary requests and frames use stdin and stdout. The `ready` message includes a `control_thread` ID. Post `WM_APP + 0xd4` to that thread with the last revoked generation in `wParam` and the request ID in `lParam`. This channel can only revoke input. Read stderr concurrently for `revoked` acknowledgements, takeover events, control responses and `worker_restart` notices. Without this flag the helper keeps its single JSONL output.
 
-After a worker timeout or disconnect, discard the affected tickets and check the result before issuing a new command. A replacement process restores the configured hotkey and theme. It starts disarmed with no capture stream. The local debug trace records `helper.worker_restart` and `helper.restart`.
+Windows thread messages carry no sender identity. Another process running as the same user can post a revocation or `WM_QUIT` and interrupt service. Neither message can grant input or execute a command. Treat this as a local denial-of-service risk.
+
+A target inspection that misses its 200 ms deadline returns stale evidence. Take another observation. The helper revokes the instruction if that inspector remains stuck for another two seconds. A focus or arrangement has 1.5 seconds. If focus times out while the input queues are attached, replace the helper immediately. A launch has ten seconds. After `launch_uncertain`, inspect the screen and never repeat the launch automatically.
+
+After revocation, discard the affected tickets. A replacement process restores the configured hotkey and theme. It starts disarmed with no capture stream. The local debug trace records `helper.worker_restart` with a `revoked` flag, `helper.restart` for process recovery and `helper.abandoned` when the old process survived forced shutdown.
 
 Capture uses DXGI Desktop Duplication with GDI `BitBlt` fallback across monitors. Capture is blocked when Windows is locked, on a secure desktop, or when a dedicated password manager is focused. Poll `isDesktopUnlocked()` during audio sessions. Multi-clicks are delivered in a single `SendInput` batch, and partial deliveries release held keys/buttons without replaying input.
