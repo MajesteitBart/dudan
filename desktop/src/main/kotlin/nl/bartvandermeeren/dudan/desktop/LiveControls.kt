@@ -64,6 +64,10 @@ internal fun ConversationState.Notice.message() = when (this) {
         "Check your OpenAI API key in Dudan Live settings.",
         "Controleer je OpenAI API-sleutel in de Dudan Live-instellingen.",
     )
+    ConversationState.Notice.SttKey -> liveText(
+        "Check your Mistral API key in Dudan Live settings.",
+        "Controleer je Mistral API-sleutel in de Dudan Live-instellingen.",
+    )
     ConversationState.Notice.Quota -> liveText(
         "OpenAI usage limit reached. Check the API budget or enable local speech in Live settings.",
         "OpenAI-limiet bereikt. Controleer het API-budget of zet lokale spraak aan in de Live-instellingen.",

@@ -25,6 +25,8 @@ import nl.bartvandermeeren.dudan.desktop.live.ConversationState
 import nl.bartvandermeeren.dudan.desktop.live.LivePhase
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveUiState
+import nl.bartvandermeeren.dudan.desktop.live.SttProvider
+import nl.bartvandermeeren.dudan.desktop.liveText
 import nl.bartvandermeeren.dudan.desktop.message
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.desktop.sessionStatus
@@ -94,16 +96,24 @@ internal fun LiveSessionControls(
             else -> stringResource(Res.string.desktop_live_session_wait)
         }
 
-        val readinessHint = if (session.active) {
+        val readinessHintText = if (session.active) {
             null
         } else {
             when {
-                !prefs.enabled -> Res.string.desktop_live_session_enable
-                prefs.openAiApiKey.isBlank() || keyChanged -> Res.string.desktop_live_session_key
-                !liveState.helperRunning -> Res.string.desktop_live_session_wait
+                !prefs.enabled -> stringResource(Res.string.desktop_live_session_enable)
+                prefs.openAiApiKey.isBlank() -> stringResource(Res.string.desktop_live_session_key)
+                prefs.sttProvider == SttProvider.Mistral && prefs.sttApiKey.isBlank() -> liveText(
+                    "Save your Mistral API key below to start.",
+                    "Sla hieronder eerst je Mistral API-sleutel op om te starten.",
+                )
+                keyChanged -> liveText(
+                    "Save your settings below to start.",
+                    "Sla je instellingen hieronder eerst op om te starten.",
+                )
                 else -> null
             }
         }
+        val readinessWaiting = !session.active && readinessHintText == null && !liveState.helperRunning
 
         Row(
             Modifier.fillMaxWidth().padding(vertical = 2.dp),
@@ -122,9 +132,9 @@ internal fun LiveSessionControls(
                         color = Palette.TextPrimary,
                     )
                 }
-                if (readinessHint != null && readinessHint != Res.string.desktop_live_session_wait) {
+                if (readinessHintText != null) {
                     Text(
-                        stringResource(readinessHint),
+                        readinessHintText,
                         style = MaterialTheme.typography.bodySmall,
                         color = Palette.TextSecondary,
                     )
@@ -148,7 +158,7 @@ internal fun LiveSessionControls(
             }
         }
 
-        if (readinessHint == null) {
+        if (readinessHintText == null && !readinessWaiting) {
             session.notice?.let { notice ->
                 Notice(notice.message(), Palette.SparkAmber)
             }

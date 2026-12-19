@@ -277,6 +277,12 @@ class LiveSessionController(
         factory = speechFactory ?: { apiKey, event ->
             OpenAiRealtimeSpeech(apiKey = apiKey, onEvent = event, config = speechConfig())
         },
+        speechByProvider = if (speechFactory != null) null else { provider, apiKey, event ->
+            when (provider) {
+                SttProvider.Mistral -> MistralRealtimeSpeech(apiKey = apiKey, onEvent = event, config = speechConfig())
+                SttProvider.OpenAi -> OpenAiRealtimeSpeech(apiKey = apiKey, onEvent = event, config = speechConfig())
+            }
+        },
         trace = ::trace,
         debugTrace = debugTrace,
         research = research,
@@ -641,7 +647,9 @@ class LiveSessionController(
                 prev.activationMode == prefs.activationMode &&
                 prev.chatGpt.subject == prefs.chatGpt.subject &&
                 prev.chatGpt.hasDirectTokenSharing == prefs.chatGpt.hasDirectTokenSharing &&
-                prev.openAiApiKey == prefs.openAiApiKey
+                prev.openAiApiKey == prefs.openAiApiKey &&
+                prev.sttProvider == prefs.sttProvider &&
+                prev.sttApiKey == prefs.sttApiKey
             stopConversation()
             if (restartForMicOnly && prefs.enabled && helper.isRunning) {
                 startConversation(allowApiPlanning = prevAllowApi, shareImmediately = wasSharing)

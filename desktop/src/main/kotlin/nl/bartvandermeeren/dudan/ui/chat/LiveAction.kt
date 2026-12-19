@@ -43,8 +43,9 @@ internal fun LiveAction(
     onStop: () -> Unit,
     onStart: (Boolean) -> Unit,
 ) {
-    val setup = !prefs.enabled || prefs.openAiApiKey.isBlank()
-    val showSetup = !compact && !session.active && prefs.openAiApiKey.isBlank()
+    val missingKey = prefs.openAiApiKey.isBlank() || prefs.effectiveSttKey.isBlank()
+    val setup = !prefs.enabled || missingKey
+    val showSetup = !compact && !session.active && missingKey
     val label = stringResource(when {
         session.active -> Res.string.desktop_live_stop_live
         setup -> Res.string.desktop_setup_live

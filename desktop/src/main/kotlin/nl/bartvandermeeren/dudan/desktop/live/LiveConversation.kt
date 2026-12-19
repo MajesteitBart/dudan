@@ -28,7 +28,7 @@ data class ConversationState(
     val activeRules: List<LiveRule> = emptyList(),
 ) {
     enum class ReplyKind { Message, Question, Completed }
-    enum class Notice { Funding, Quota, Connection, Protected, ShareFirst, Routing, Handoff, Helper }
+    enum class Notice { Funding, SttKey, Quota, Connection, Protected, ShareFirst, Routing, Handoff, Helper }
 }
 
 private val focusPrefix = Regex(
@@ -128,6 +128,7 @@ internal class LiveConversation(
     private val stopCues: () -> Unit = {},
     private val localSpeech: (((SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
     private val debugTrace: LiveTrace? = null,
+    private val speechByProvider: ((SttProvider, String, (SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
 ) {
     private val codes = java.security.SecureRandom()
     private val mutable = MutableStateFlow(ConversationState())
@@ -195,6 +196,7 @@ internal class LiveConversation(
         it.enabled == value.enabled && it.activationMode == value.activationMode &&
             it.chatGpt.subject == value.chatGpt.subject && it.chatGpt.hasDirectTokenSharing == value.chatGpt.hasDirectTokenSharing &&
             it.openAiApiKey == value.openAiApiKey &&
+            it.sttProvider == value.sttProvider && it.sttApiKey == value.sttApiKey &&
             it.microphoneDevice == value.microphoneDevice
     } == true
 
@@ -225,6 +227,7 @@ internal class LiveConversation(
         onOverlaySync(state.value)
         watchdog = scope.launch {
             if (value.openAiApiKey.isBlank()) return@launch stop(ConversationState.Notice.Funding)
+            if (value.effectiveSttKey.isBlank()) return@launch stop(ConversationState.Notice.SttKey)
             var tick = 0
             var missedChecks = 0
             try {
@@ -265,8 +268,11 @@ internal class LiveConversation(
                                 }
                             }
                         }
-                        val speech = if (local) requireNotNull(localSpeech)(forward)
-                            else factory(value.openAiApiKey.trim(), forward)
+                        val speech = when {
+                            local -> requireNotNull(localSpeech)(forward)
+                            speechByProvider != null -> speechByProvider.invoke(value.sttProvider, value.effectiveSttKey.trim(), forward)
+                            else -> factory(value.effectiveSttKey.trim(), forward)
+                        }
                         speech.setAudioLevelListener { level ->
                             if (socket != connection) return@setAudioLevelListener
                             if (epoch == id && active && !state.value.paused) {

@@ -398,7 +398,7 @@ data class TranscriptResult(
 
 /**
  * Direct speech-to-text client supporting OpenAI (`gpt-4o-mini-transcribe` with `whisper-1` fallback)
- * and Mistral (`voxtral-mini-latest`) over HTTPS directly from Windows.
+ * and Mistral (`voxtral-mini-transcribe-3` with `voxtral-mini-latest` fallback) over HTTPS directly from Windows.
  *
  * Restricted to bilingual Dutch (nl) and English (en):
  * - `gpt-4o-mini-transcribe` receives an explicit Dutch/English-only instruction prompt + temperature 0.
@@ -429,7 +429,7 @@ class SpeechTranscriber(http: OkHttpClient) {
         }
 
         val (url, models) = when (prefs.sttProvider) {
-            SttProvider.Mistral -> "https://api.mistral.ai/v1/audio/transcriptions" to listOf("voxtral-mini-latest")
+            SttProvider.Mistral -> "https://api.mistral.ai/v1/audio/transcriptions" to listOf("voxtral-mini-transcribe-3", "voxtral-mini-latest")
             SttProvider.OpenAi -> {
                 val base = prefs.plannerBaseUrl.trimEnd('/')
                 "$base/audio/transcriptions" to listOf("gpt-4o-mini-transcribe", "whisper-1")

@@ -37,7 +37,7 @@ enum class DecisionProvider(val id: String) {
     }
 }
 
-/** Direct STT provider used for push-to-talk voice commands. */
+/** Direct STT provider used for Dudan Live speech transcription. */
 enum class SttProvider(val id: String) {
     OpenAi("openai"),
     Mistral("mistral");
@@ -69,8 +69,9 @@ data class UiElementSummary(
  * All Dudan Live preferences, Sign in with ChatGPT credentials, and DPAPI-protected API keys.
  * Default live screen planner: Terra (`gpt-6.1-terra`) with Fast (`service_tier: "priority"`)
  * over a persistent WebSocket (`wss://api.openai.com/v1/responses`), while Astra 6.3
- * (`gpt-6.3-astra`) remains supported when selected. Decisions API and voice transcription use
- * the OpenAI API key.
+ * (`gpt-6.3-astra`) remains supported when selected. Decisions API uses the OpenAI API key;
+ * Live voice transcription uses OpenAI (`gpt-live-transcribe`) or Mistral
+ * (`voxtral-mini-transcribe-realtime-3`, English-pinned) depending on [sttProvider].
  */
 data class LivePrefs(
     val enabled: Boolean = false,
