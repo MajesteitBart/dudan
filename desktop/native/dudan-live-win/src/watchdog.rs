@@ -91,9 +91,10 @@ impl<J: Send + 'static> Watchdog<J> {
 
     fn retire(&self, slot: &mut Slot<J>, gen: u64, reason: &str) -> String {
         self.guard.cancel_for_generation(Some(gen));
+        crate::target::invalidate_through(gen);
         uia::invalidate();
         slot.epoch += 1;
-        if let Some((_, handle)) = slot.active.take() {
+        if let Some((_, handle)) = slot.active.take().filter(|_| reason == "timeout") {
             slot.retired.push(handle);
         }
         // A provider can remain inside Windows forever. Bound abandoned

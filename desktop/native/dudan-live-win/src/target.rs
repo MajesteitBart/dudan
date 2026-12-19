@@ -245,6 +245,11 @@ struct Job {
 }
 
 static INSPECTOR: OnceLock<Watchdog<Job>> = OnceLock::new();
+static INVALID_THROUGH: AtomicU64 = AtomicU64::new(0);
+
+pub fn invalidate_through(gen: u64) {
+    INVALID_THROUGH.fetch_max(gen, Ordering::AcqRel);
+}
 
 pub fn initialize(guard: Arc<input::InputGuard>, emit: EventEmitter) {
     INSPECTOR.get_or_init(|| Watchdog::new("target", guard, emit, worker));
@@ -286,6 +291,11 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 let current = unsafe { inspector.observe(job.point, job.deadline) }?;
                 if let Some(prior) = job.prior {
                     let previous = saved.as_ref().ok_or(STALE)?;
+                    // Rebinding across a normal approval pause is allowed.
+                    // Evidence predating a failed window operation is not.
+                    if previous.gen <= INVALID_THROUGH.load(Ordering::Acquire) {
+                        return Err(STALE.into());
+                    }
                     if !previous.matches(prior, job.gen, !job.check, &current, |a, b| {
                         unsafe { inspector.auto.CompareElements(a, b) }
                             .is_ok_and(|same| same.as_bool())
