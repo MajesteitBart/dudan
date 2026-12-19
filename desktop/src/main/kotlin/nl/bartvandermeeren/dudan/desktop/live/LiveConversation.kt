@@ -28,7 +28,10 @@ data class ConversationState(
     val activeRules: List<LiveRule> = emptyList(),
 ) {
     enum class ReplyKind { Message, Question, Completed }
-    enum class Notice { Funding, Quota, Connection, Protected, SystemPanel, ShareFirst, Routing, Handoff, Helper }
+    enum class Notice {
+        Funding, Quota, Connection, Protected, DesktopUnavailable, SystemPanel, ShareFirst, Routing, Handoff,
+        Helper, HelperTimeout,
+    }
 }
 
 private val continuation = Regex("""(?i)^[,.;:\s]*(?:(?:and|en)\s+(?:then|dan|also|ook)\s+|(?:and|en|daarna|then)\s+)""")
@@ -246,24 +249,43 @@ internal class LiveConversation(
             val pulse = debugTrace?.let { SessionPulse(it) }
             if (pulse != null) launch(debugTrace.pulseDispatcher) { pulse.run(state) }
             var missedChecks = 0
+            var firstMissMs = 0L
             try {
                 superviseLiveLoop(debugTrace, "watchdog") {
+                    var previousCheck: Deferred<Boolean?>? = null
+                    // A failed check still counts if the watchdog itself has to restart.
+                    if (missedChecks >= 3) suspendForLock()
                     while (isActive && epoch == id) {
-                        if (!helper.isRunning || missedChecks >= 3) {
-                            return@superviseLiveLoop stop(ConversationState.Notice.Protected)
+                        val checkStartedMs = nowMs()
+                        if (!helper.isRunning || (missedChecks > 0 && checkStartedMs - firstMissMs >= 30_000L)) {
+                            return@superviseLiveLoop stop(ConversationState.Notice.HelperTimeout)
                         }
-                        // A failed check still counts if the watchdog itself has to restart.
+                        if (missedChecks == 0) firstMissMs = checkStartedMs
                         missedChecks++
                         val started = System.nanoTime()
-                        val unlocked = helper.isDesktopUnlocked()
+                        // The probe belongs to this supervised attempt, outside the response timeout.
+                        // Await a stalled write before probing again, but discard its late result.
+                        val unlocked = withTimeoutOrNull(1_500L) {
+                            previousCheck?.await()
+                            this@superviseLiveLoop.async { helper.isDesktopUnlocked() }
+                                .also { previousCheck = it }.await()
+                        }
                         ensureActive()
                         pulse?.checked(started, unlocked, acting(), unfinished.size)
                         when (unlocked) {
                             true -> missedChecks = 0
-                            false -> return@superviseLiveLoop stop(ConversationState.Notice.Protected)
+                            false -> {
+                                missedChecks = 0
+                                suspendForLock()
+                                delay(1000)
+                                continue
+                            }
                             null -> {
                                 trace("helper.check-timeout")
-                                if (missedChecks >= 3) return@superviseLiveLoop stop(ConversationState.Notice.Protected)
+                                if (nowMs() - firstMissMs >= 30_000L) {
+                                    return@superviseLiveLoop stop(ConversationState.Notice.HelperTimeout)
+                                }
+                                if (missedChecks >= 3) suspendForLock()
                                 delay(300)
                                 continue
                             }
@@ -374,9 +396,10 @@ internal class LiveConversation(
 
     private suspend fun refreshContextAndKeywords() {
         if (!helper.isRunning || !state.value.connected) return
+        val socket = connection
+        val consent = visuals.consentEpoch
         val goal = goals.current
         val observedAt = System.nanoTime() / 1_000_000L
-        val consent = visuals.consentEpoch
         val windows = if (!state.value.sharing) emptyList() else try {
             helper.listWindows()
         } catch (e: Exception) {
@@ -386,7 +409,7 @@ internal class LiveConversation(
             return
         }
         currentCoroutineContext().ensureActive()
-        if (consent != visuals.consentEpoch) return
+        if (socket != connection || consent != visuals.consentEpoch || !state.value.connected) return
         val titles = windows.filter { it.focused && state.value.sharing }.map { it.process.removeSuffix(".exe") }.filter { it.isNotBlank() }
         cachedOpenWindows = titles
         val ruleTriggers = ruleEngine.voiceTriggerRules().map { it.trigger }
@@ -481,7 +504,14 @@ internal class LiveConversation(
         when (event) {
             SpeechEvent.Ready -> {
                 trace("speech.ready")
-                mutable.update { it.copy(connected = true, shareCode = codes.nextInt(9000) + 1000) }
+                mutable.update {
+                    it.copy(
+                        connected = true, shareCode = codes.nextInt(9000) + 1000,
+                        notice = if (it.notice == ConversationState.Notice.DesktopUnavailable) {
+                            ConversationState.Notice.Protected
+                        } else it.notice,
+                    )
+                }
                 if (!localCommandsOnly) onPrewarm()
                 if (autoShareOnReady && !state.value.sharing) {
                     // Reconnecting speech must never re-grant revoked screen access.
@@ -639,7 +669,11 @@ internal class LiveConversation(
             LiveTrace.current()?.event("route.failed", "kind" to err.javaClass.simpleName)
             System.err.println("[LiveConversation.launchRoute] ${err::class.simpleName}: ${err.message}")
             ensureActive()
-            notice(if (err is SystemPanelHidden) ConversationState.Notice.SystemPanel else ConversationState.Notice.Routing)
+            when (err) {
+                is HelperCaptureBlockedException -> pauseCapture()
+                is SystemPanelHidden -> notice(ConversationState.Notice.SystemPanel)
+                else -> notice(ConversationState.Notice.Routing)
+            }
         } finally {
             if (thinking && generation == started) mutable.update { it.copy(thinking = it.thinking - 1) }
         }
@@ -1544,6 +1578,40 @@ internal class LiveConversation(
         mutable.update { it.copy(notice = null) }
     }
 
+    fun pauseCapture() {
+        if (state.value.notice != ConversationState.Notice.DesktopUnavailable) {
+            pauseCapture(ConversationState.Notice.Protected)
+        }
+    }
+
+    private fun pauseCapture(reason: ConversationState.Notice) {
+        if (!active) return
+        autoShareOnReady = false
+        if (!state.value.sharing && state.value.notice == reason) return
+        debugTrace?.span()?.event("capture.blocked")
+        stopSharing()
+        notice(reason)
+    }
+
+    // Keep the session, but do not record audio on a locked or unverified desktop.
+    // Only the watchdog can reopen speech after a positive unlock check.
+    private fun suspendForLock() {
+        val listening = client
+        val sharing = state.value.sharing
+        pauseCapture(ConversationState.Notice.DesktopUnavailable)
+        contextRefresh?.cancel()
+        if (listening == null) return
+        if (!sharing) invalidatePending()
+        connection++
+        orderOffset = sequence
+        completed.clear()
+        client = null
+        stopCues()
+        runCatching { listening.close() }
+        onAudioLevel(0f)
+        mutable.update { it.copy(connected = false, transcript = "") }
+    }
+
     fun share() {
         if (!state.value.connected || state.value.sharing) return
         debugTrace?.span()?.event("screen.sharing", "enabled" to true)
@@ -1556,8 +1624,7 @@ internal class LiveConversation(
         scope.launch {
             val started = visuals.start(consent = true, consentEpoch = consent) { state.value.sharing }
             if (!started && state.value.sharing && consent == visuals.consentEpoch) {
-                stopSharing()
-                notice(ConversationState.Notice.Protected)
+                pauseCapture()
             }
         }
     }

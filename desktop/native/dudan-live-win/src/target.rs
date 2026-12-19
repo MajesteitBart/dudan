@@ -155,9 +155,12 @@ impl Inspector {
             Some((x, y)) => GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT),
             None => foreground,
         };
-        if root.0.is_null()
-            || foreground.0.is_null()
-            || privacy::frame::notification(root)
+        // A parallel focus probe can land between deactivation and activation.
+        // It grants no input and must not stop the capture worker's fresh read.
+        if root.0.is_null() || foreground.0.is_null() {
+            return Err(STALE.into());
+        }
+        if privacy::frame::notification(root)
             || privacy::frame::notification(foreground)
             || !privacy::shareable(root)
             || privacy::is_protected_process(&input::process_name_for_hwnd(root))

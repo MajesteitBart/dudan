@@ -49,7 +49,7 @@ internal class LiveMemory {
             frame.jpegB64.isNotBlank() && it.jpegB64 != frame.jpegB64 &&
                 (it.foregroundHwnd != frame.foregroundHwnd || it.monitorIndex != frame.monitorIndex ||
                     it.activeWindow != frame.activeWindow)
-        }?.jpegB64
+        }?.jpegB64?.takeIf(FramePrivacy::hasSourceProof)
     }
 
     @Volatile var task = Task()

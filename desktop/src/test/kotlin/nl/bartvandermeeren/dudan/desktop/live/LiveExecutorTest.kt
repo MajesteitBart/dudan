@@ -718,9 +718,11 @@ class LiveExecutorTest {
                 return ValidateUiElementResult(valid = false, reason = "timeout")
             }
 
-            override suspend fun authorizeTurn(gen: Long, maxSteps: Int, ttlMs: Long, allowHwndChange: Boolean): TurnLease {
+            override suspend fun authorizeTurn(
+                gen: Long, maxSteps: Int, ttlMs: Long, allowHwndChange: Boolean, sourceFrame: Long?,
+            ): TurnLease {
                 validating.await()
-                val lease = base.authorizeTurn(gen, maxSteps, ttlMs, allowHwndChange)
+                val lease = base.authorizeTurn(gen, maxSteps, ttlMs, allowHwndChange, sourceFrame)
                 authorized.complete(Unit)
                 return lease
             }

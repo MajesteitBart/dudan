@@ -13,12 +13,27 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GA_ROOTOWNER, GWL_EXSTYLE, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GA_ROOTOWNER, GWL_EXSTYLE,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
-const UNAVAILABLE: &str = "frame_mask_unavailable";
+pub const UNAVAILABLE: &str = "frame_mask_unavailable";
+pub const TRANSIENT: &str = "capture_transient";
 pub const SYSTEM_PANEL: &str = "system_panel_hidden";
+
+pub fn protected(hwnd: u64, process: &str) -> bool {
+    is_protected_process(process) || (hwnd != 0 && !shareable(HWND(hwnd as usize as _)))
+}
+
+pub(crate) fn check_foreground(expected: u64, current: u64) -> Result<(), String> {
+    if current != expected {
+        Err(TRANSIENT.into())
+    } else if current == 0 {
+        Err(UNAVAILABLE.into())
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Bounds(i32, i32, i32, i32);
@@ -149,6 +164,7 @@ fn windows(whole: bool) -> Result<Vec<Window>, String> {
     struct State {
         whole: bool,
         rows: Vec<Window>,
+        destroyed: bool,
     }
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
         let state = &mut *(param.0 as *mut State);
@@ -157,6 +173,7 @@ fn windows(whole: bool) -> Result<Vec<Window>, String> {
         }
         let mut pid = 0;
         if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+            state.destroyed = !IsWindow(Some(hwnd)).as_bool();
             return BOOL(0);
         }
         // Our click-through annotation surface spans a monitor. Windows excludes
@@ -166,6 +183,7 @@ fn windows(whole: bool) -> Result<Vec<Window>, String> {
         }
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() {
+            state.destroyed = !IsWindow(Some(hwnd)).as_bool();
             return BOOL(0);
         }
         if rect.left >= rect.right || rect.top >= rect.bottom {
@@ -196,6 +214,10 @@ fn windows(whole: bool) -> Result<Vec<Window>, String> {
             bounds.inset(12)
         };
         let class = class_name(hwnd);
+        if class.is_none() && !IsWindow(Some(hwnd)).as_bool() {
+            state.destroyed = true;
+            return BOOL(0);
+        }
         let private = !known
             || class.as_deref().is_none_or(notification_surface)
             || !shareable(hwnd)
@@ -219,9 +241,10 @@ fn windows(whole: bool) -> Result<Vec<Window>, String> {
     let mut state = State {
         whole,
         rows: Vec::new(),
+        destroyed: false,
     };
     unsafe { EnumWindows(Some(visit), LPARAM(&mut state as *mut State as isize)) }
-        .map_err(|_| UNAVAILABLE.to_string())?;
+        .map_err(|_| if state.destroyed { TRANSIENT } else { UNAVAILABLE })?;
     Ok(state.rows)
 }
 
@@ -233,32 +256,36 @@ pub struct Mask {
 
 impl Mask {
     pub fn observe(area: RectDto, foreground: u64, whole: bool) -> Result<Self, String> {
-        let rows = windows(whole)?;
+        let rows = windows(whole);
         let focused = unsafe { GetForegroundWindow() };
-        if foreground == 0 || focused.0 as usize as u64 != foreground {
-            return Err(UNAVAILABLE.into());
-        }
+        check_foreground(foreground, focused.0 as usize as u64)?;
+        let rows = rows?;
         let bounds = Bounds(
             area.x,
             area.y,
             area.x.saturating_add(area.width),
             area.y.saturating_add(area.height),
         );
-        Self::plan(bounds, foreground, &rows, whole).ok_or_else(|| {
-            if class_name(focused).as_deref().is_some_and(system_panel) {
+        Self::plan(bounds, foreground, &rows, whole).map_err(|reason| {
+            if !unsafe { IsWindow(Some(focused)).as_bool() } {
+                TRANSIENT.to_string()
+            } else if !shareable(focused) {
+                super::BLOCKED.to_string()
+            } else if class_name(focused).as_deref().is_some_and(system_panel) {
                 SYSTEM_PANEL.to_string()
             } else {
-                UNAVAILABLE.to_string()
+                reason.to_string()
             }
         })
     }
 
     // EnumWindows returns topmost first. Only the focused ownership group can
     // expand the crop. A second unowned document in the same process cannot.
-    fn plan(area: Bounds, foreground: u64, rows: &[Window], whole: bool) -> Option<Self> {
+    fn plan(area: Bounds, foreground: u64, rows: &[Window], whole: bool) -> Result<Self, &'static str> {
         let target = rows
             .iter()
-            .find(|w| w.id == foreground && !w.private && !w.cloaked)?;
+            .find(|w| w.id == foreground && !w.private && !w.cloaked)
+            .ok_or(UNAVAILABLE)?;
         let task = |w: &Window| {
             w.pid == target.pid
                 && (w.id == foreground || (target.root != 0 && w.root == target.root))
@@ -295,7 +322,7 @@ impl Mask {
             }
         }
         if whole {
-            return Some(Self {
+            return Ok(Self {
                 crop: area,
                 hidden: covers,
             });
@@ -307,7 +334,7 @@ impl Mask {
         for rect in visible {
             hidden = subtract(hidden, rect);
         }
-        Some(Self { crop, hidden })
+        Ok(Self { crop, hidden })
     }
 
     pub fn crop(&self) -> RectDto {
@@ -316,7 +343,7 @@ impl Mask {
 
     pub fn apply(&self, after: &Self, bgra: &mut [u8], strict: bool) -> Result<usize, String> {
         if self.crop != after.crop || (strict && self != after) {
-            return Err(UNAVAILABLE.into());
+            return Err(TRANSIENT.into());
         }
         let area = self.crop();
         if bgra.len() != area.width as usize * area.height as usize * 4 {
@@ -348,4 +375,16 @@ fn subtract(parts: Vec<Bounds>, cover: Bounds) -> Vec<Bounds> {
         rect.subtract(cover, &mut out);
     }
     out
+}
+
+#[test]
+fn only_known_changes_are_transient() {
+    assert_eq!(check_foreground(7, 0).unwrap_err(), TRANSIENT);
+    assert_eq!(check_foreground(0, 0).unwrap_err(), UNAVAILABLE);
+    let before = Mask { crop: Bounds(0, 0, 4, 2), hidden: vec![] };
+    for crop in [Bounds(1, 0, 5, 2), Bounds(0, 0, 2, 2)] {
+        let after = Mask { crop, hidden: vec![] };
+        assert_eq!(before.apply(&after, &mut [1; 32], false).unwrap_err(), TRANSIENT);
+    }
+    assert_eq!(before.apply(&before, &mut [], false).unwrap_err(), UNAVAILABLE);
 }

@@ -185,6 +185,7 @@ internal class FakeLiveHelper(
         maxSteps: Int,
         ttlMs: Long,
         allowHwndChange: Boolean,
+        sourceFrame: Long?,
     ): TurnLease {
         checkHelperGen(gen)
         turnLeaseCount.incrementAndGet()

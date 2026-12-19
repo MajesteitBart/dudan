@@ -32,7 +32,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use crate::hooks::EventEmitter;
 use crate::input::{active_window_info, cursor_pos, list_windows};
-use crate::privacy::{self, BLOCKED};
+use crate::privacy::{self, frame::UNAVAILABLE, BLOCKED};
 use crate::protocol::{FramePayload, MonitorInfo, RectDto, RingMeta};
 
 const MAX_RING_BYTES: usize = 64 * 1024 * 1024; // 64 MB RAM cap for 5-min rolling ring
@@ -499,6 +499,7 @@ fn capture_gdi_monitor(mon: &MonitorInfo, out_bgra: &mut Vec<u8>) -> Result<(u32
 /// even a 12x12 indicator covers nine samples. Cap the grid on large displays.
 #[derive(Default)]
 struct StreamChanges {
+    failures: CaptureFailures,
     previous: Vec<[u8; 3]>,
     current: Vec<[u8; 3]>,
     last_window: String,
@@ -548,6 +549,7 @@ impl StreamChanges {
     }
 
     fn emitted(&mut self, monitor: &MonitorInfo, hwnd: u64, title: &str) {
+        self.failures.reset();
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_monitor = Some(monitor.clone());
         self.last_hwnd = hwnd;
@@ -752,8 +754,37 @@ impl DxgiSlot {
     }
 }
 
+// Each worker has its own grace period. A successful stream frame must not
+// hide a persistently failing planner read (or vice versa).
+#[derive(Default)]
+pub struct CaptureFailures {
+    since: Option<Instant>,
+}
+
+impl CaptureFailures {
+    pub fn reset(&mut self) {
+        self.since = None;
+    }
+
+    pub(crate) fn classify(&mut self, reason: &str, now: Instant) -> &'static str {
+        if reason == UNAVAILABLE {
+            let first = *self.since.get_or_insert(now);
+            if now.duration_since(first) < Duration::from_secs(1) {
+                return privacy::frame::TRANSIENT;
+            }
+        }
+        self.reset();
+        match reason {
+            privacy::frame::TRANSIENT => privacy::frame::TRANSIENT,
+            privacy::frame::SYSTEM_PANEL => privacy::frame::SYSTEM_PANEL,
+            _ => BLOCKED,
+        }
+    }
+}
+
 pub struct CaptureService {
     frame_seq: AtomicU64,
+    first_valid_ticket: AtomicU64,
     ring: Mutex<VecDeque<RingEntry>>,
     ring_bytes: Mutex<usize>,
     dxgi: Mutex<HashMap<usize, DxgiSlot>>,
@@ -767,6 +798,7 @@ impl CaptureService {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             frame_seq: AtomicU64::new(1),
+            first_valid_ticket: AtomicU64::new(1),
             ring: Mutex::new(VecDeque::new()),
             ring_bytes: Mutex::new(0),
             dxgi: Mutex::new(HashMap::new()),
@@ -779,6 +811,35 @@ impl CaptureService {
 
     pub fn next_frame_id(&self) -> u64 {
         self.frame_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn authorize_id(&self, source_frame: Option<u64>) -> Result<u64, String> {
+        // Allocate first so a concurrent discard also fences this new lease.
+        let id = self.next_frame_id();
+        if source_frame.is_some_and(|source| {
+            source < self.first_valid_ticket.load(Ordering::Acquire) || source >= id
+        }) {
+            return Err(privacy::frame::TRANSIENT.into());
+        }
+        Ok(id)
+    }
+
+    // The stream and read-only worker cannot clear the input worker's ticket.
+    // Fence older observations without cancelling the current instruction.
+    pub fn capture_error(&self, reason: &str, failures: &mut CaptureFailures) -> &'static str {
+        let error = failures.classify(reason, Instant::now());
+        if error == privacy::frame::TRANSIENT {
+            self.first_valid_ticket
+                .fetch_max(self.frame_seq.load(Ordering::Acquire), Ordering::Release);
+        }
+        error
+    }
+
+    pub fn check_ticket(&self, ticket: &Ticket) -> Result<(), String> {
+        if ticket.id < self.first_valid_ticket.load(Ordering::Acquire) {
+            return Err("stale frame".into());
+        }
+        Ok(())
     }
 
     fn push_ring(&self, payload: FramePayload, ring_seconds: u64) {
@@ -960,7 +1021,7 @@ impl CaptureService {
         capture_gdi_rect(
             crop.x, crop.y, crop.width, crop.height, pixels,
             !self.demo_mode.load(Ordering::Acquire),
-        )?;
+        ).map_err(|_| UNAVAILABLE)?;
         let after = privacy::frame::Mask::observe(area, hwnd, whole)?;
         let strict = std::env::var("DUDAN_LIVE_STRICT_MASK").as_deref() == Ok("1");
         let masked = mask.apply(&after, pixels, strict)?;
@@ -999,7 +1060,7 @@ impl CaptureService {
         }
         let started = Instant::now();
         let (active_hwnd, active_window, active_process) = active_window_info();
-        if privacy::is_protected_process(&active_process) {
+        if privacy::frame::protected(active_hwnd, &active_process) {
             return Err(BLOCKED.into());
         }
 
@@ -1023,7 +1084,7 @@ impl CaptureService {
         let area = RectDto { x, y, width: width as i32, height: height as i32 };
         let (region, rgb, out_w, out_h, masked_regions, frame_id, ts_ms, (cx, cy)) =
             self.private_frame(area, active_hwnd, whole_screen, max_width)?;
-        let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
+        let jpeg = encode_jpeg(&rgb, out_w, out_h, quality).map_err(|_| UNAVAILABLE)?;
         let windows = if include_windows {
             Some(list_windows())
         } else {
@@ -1089,8 +1150,8 @@ impl CaptureService {
         }
         let started = Instant::now();
         let (active_hwnd, active_window, active_process) = active_window_info();
-        if privacy::is_protected_process(&active_process) {
-            return Ok(None);
+        if privacy::frame::protected(active_hwnd, &active_process) {
+            return Err(BLOCKED.into());
         }
 
         let monitors = enumerate_monitors();
@@ -1104,14 +1165,14 @@ impl CaptureService {
         let changed = self.with_monitor_bgra(&monitors, idx, 0, None, false, |bgra, w, h, _, _| {
             changes.sample(bgra, w, h);
             Ok(changes.should_emit(mon, active_hwnd, &active_window))
-        })?;
+        }).map_err(|_| UNAVAILABLE)?;
         if !changed {
             return Ok(None);
         }
         let area = RectDto { x: mon.x, y: mon.y, width: mon.width, height: mon.height };
         let (region, rgb, out_w, out_h, masked_regions, frame_id, ts_ms, (cx, cy)) =
             self.private_frame(area, active_hwnd, false, max_width)?;
-        let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
+        let jpeg = encode_jpeg(&rgb, out_w, out_h, quality).map_err(|_| UNAVAILABLE)?;
         let payload = FramePayload {
             foreground_hwnd: active_hwnd,
             frame_id,
@@ -1139,6 +1200,20 @@ impl CaptureService {
         };
         changes.emitted(mon, active_hwnd, &payload.active_window);
         Ok(Some(payload))
+    }
+
+    fn stream_error(&self, reason: &str, changes: &mut StreamChanges, emit: &EventEmitter) {
+        // Even if the window snaps back to identical pixels, obtain a new masked frame.
+        changes.last_emit = None;
+        match self.capture_error(reason, &mut changes.failures) {
+            privacy::frame::TRANSIENT => emit(json!({"event": privacy::frame::TRANSIENT})),
+            privacy::frame::SYSTEM_PANEL => {}
+            _ => {
+                self.stream_running.store(false, Ordering::Release);
+                self.clear_ring();
+                emit(json!({"event": "user_takeover", "reason": BLOCKED}));
+            }
+        }
     }
 
     pub fn start_stream(
@@ -1171,15 +1246,12 @@ impl CaptureService {
                             emit(event);
                         }
                         Ok(None) => {}
-                        Err(err) if err == BLOCKED => {
-                            running.store(false, Ordering::Release);
-                            emit(json!({
-                                "event": "user_takeover",
-                                "reason": BLOCKED,
-                            }));
-                            break;
+                        Err(err) => {
+                            me.stream_error(&err, &mut changes, &emit);
+                            if !running.load(Ordering::Acquire) {
+                                break;
+                            }
                         }
-                        Err(_) => {}
                     }
                     let elapsed = loop_start.elapsed();
                     if elapsed < step {
@@ -1227,6 +1299,78 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
     };
+
+    #[test]
+    fn foreground_change_discards_the_ticket_and_streams_again_on_identical_pixels() {
+        let capture = CaptureService::new();
+        capture.stream_running.store(true, Ordering::Release);
+        let mon = stream_monitor();
+        let mut changes = StreamChanges::default();
+        changes.emitted(&mon, 7, "Document");
+        assert!(!changes.should_emit(&mon, 7, "Document"));
+        let old = Ticket::single_use(capture.next_frame_id(), 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let emit: EventEmitter = Arc::new(move |event| tx.send(event).unwrap());
+        let error = privacy::frame::check_foreground(7, 8).unwrap_err();
+        capture.stream_error(&error, &mut changes, &emit);
+        assert_eq!(rx.try_recv().unwrap(), json!({"event": "capture_transient"}));
+        assert!(rx.try_recv().is_err());
+        assert!(capture.stream_running.load(Ordering::Acquire));
+        assert!(changes.should_emit(&mon, 7, "Document"));
+        assert_eq!(capture.check_ticket(&old).unwrap_err(), "stale frame");
+        assert_eq!(capture.authorize_id(Some(old.id)).unwrap_err(), privacy::frame::TRANSIENT);
+        let fresh = Ticket::single_use(capture.next_frame_id(), 1);
+        capture.check_ticket(&fresh).unwrap();
+        assert!(capture.authorize_id(Some(fresh.id)).is_ok());
+        assert!(capture.authorize_id(Some(u64::MAX)).is_err());
+        assert!(capture.authorize_id(None).is_ok());
+    }
+
+    #[test]
+    fn null_foreground_during_activation_retries_in_stream_and_snapshot() {
+        let error = privacy::frame::check_foreground(0, 0).unwrap_err();
+        assert_eq!(error, UNAVAILABLE);
+        let capture = CaptureService::new();
+        capture.stream_running.store(true, Ordering::Release);
+        let mut changes = StreamChanges::default();
+        let mut planner = CaptureFailures::default();
+        let emit: EventEmitter = Arc::new(|event| {
+            assert_eq!(event, json!({"event": "capture_transient"}));
+        });
+        capture.stream_error(&error, &mut changes, &emit);
+        assert!(capture.stream_running.load(Ordering::Acquire));
+        assert_eq!(capture.capture_error(&error, &mut planner), privacy::frame::TRANSIENT);
+        changes.emitted(&stream_monitor(), 8, "Document");
+        assert!(changes.failures.since.is_none());
+        assert!(planner.since.is_some());
+    }
+
+    #[test]
+    fn unavailable_grace_is_bounded_and_never_delays_protection() {
+        let mut failures = CaptureFailures::default();
+        let start = Instant::now();
+        for ms in [0, 80, 320, 640, 999] {
+            assert_eq!(failures.classify(UNAVAILABLE, start + Duration::from_millis(ms)),
+                privacy::frame::TRANSIENT);
+        }
+        assert_eq!(failures.classify(UNAVAILABLE, start + Duration::from_secs(1)), BLOCKED);
+        assert_eq!(failures.classify(UNAVAILABLE, start), privacy::frame::TRANSIENT);
+        assert_eq!(failures.classify(BLOCKED, start), BLOCKED);
+    }
+
+    #[test]
+    fn protected_and_unknown_capture_failures_stop_visual_delivery() {
+        for error in [BLOCKED, "unexpected internal failure"] {
+            let capture = CaptureService::new();
+            capture.stream_running.store(true, Ordering::Release);
+            let emit: EventEmitter = Arc::new(|event| {
+                assert_eq!(event["reason"], BLOCKED);
+                assert!(event.get("frame").is_none());
+            });
+            capture.stream_error(error, &mut StreamChanges::default(), &emit);
+            assert!(!capture.stream_running.load(Ordering::Acquire));
+        }
+    }
 
     #[test]
     fn ticket_validates_id_generation_and_expiry() {

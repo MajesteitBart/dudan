@@ -77,6 +77,10 @@ Marks normally fade after 15 seconds. You can ask Dudan to leave them up until y
 
 Live normally shares a cropped view of the active window and its dialogs. It blacks out overlaps from other windows, including notification banners and floating tools. It does this before saving a view for recall or sending it to the planner or Clark. Text inside the active window can still be visible. Turn off screen control before opening sensitive material.
 
+If a window moves or changes focus during capture, Live skips that view and looks again. When a window is still opening or temporarily unavailable, Live retries for up to a second. If Windows blocks capture or Live still can’t verify the mask, screen sharing stops and the conversation stays open. Switch to a window you can share and say “Share screen” to resume screen control.
+
+Locking Windows also pauses the microphone until you unlock the PC. If the Windows helper misses three consecutive checks, Live pauses the microphone until the helper confirms that Windows is unlocked. After 30 seconds without a response, Live ends the session and asks you to restart it.
+
 Live keeps the Start menu, Search, Quick Settings, clipboard history (Win+V), task switcher (Alt+Tab), taskbar and system tray hidden, even when you share the whole monitor. These panels can show recent files or copied text. To open an app, say its name directly. If a system panel is in front, Live tells you it can’t see the panel and keeps listening.
 
 For a question about the entire current monitor, Live asks for approval with a four-digit code. Approval covers one picture. Other visible windows can appear in that picture, but Live still hides notification banners and the notification center. The wider view stays out of screen history.
@@ -89,7 +93,7 @@ Dudan Live can find minimized windows on other displays. It looks first in the o
 
 For “Click Downloads,” Live can look up controls while you speak. Before clicking, Live checks what’s under the pointer, including the button around an icon and any dialog it belongs to. Before typing, it checks which control has focus. If a target or page changes during planning, Live takes another look before acting. If it can’t tell what opened, it inspects the result and reports what it sees. For “Draw a banana,” Live can use the pen tool to draw a series of strokes on a canvas.
 
-For tasks like summarizing a page in a new note, Live can send a source screenshot alongside the current screen to the planner. Live keeps working notes as it scrolls. It retains the source and notes across corrections and clears them on a new goal, voice cancellation, or ending screen sharing. If typing is interrupted, check the last line before asking it to continue.
+For tasks like summarizing a page in a new note, Live can send a source screenshot alongside the current screen to the planner. Live keeps working notes as it scrolls. It retains the source and notes across corrections and clears them on a new goal, voice cancellation, or ending screen sharing. If the source image’s privacy check expires, Live continues with the notes and the current view. If typing is interrupted, check the last line before asking it to continue.
 
 With screen control on, try “Go to Wikipedia and find the Dom Tower” or “Ga naar YouTube en zoek drie video’s over een glazen vloer.” Live works in your browser and reads what appears on screen. When it opens a web address, Windows uses your default browser. The browser may already be signed in to your accounts.
 

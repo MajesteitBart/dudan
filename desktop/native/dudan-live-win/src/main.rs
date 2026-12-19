@@ -294,8 +294,11 @@ fn main() {
         let frames = stdout.frame_emitter();
         let queue = stdout.rpc_queue();
         Arc::new(move |event| {
-            if event["reason"] == privacy::BLOCKED {
-                guard.abort();
+            let blocked = event["reason"] == privacy::BLOCKED;
+            if blocked || event["event"] == privacy::frame::TRANSIENT {
+                if blocked {
+                    guard.abort();
+                }
                 queue.lock.lock().unwrap().latest_frame = None;
                 queue.push_control_event(event);
             } else {
@@ -324,6 +327,7 @@ fn main() {
             .name(name.into())
             .spawn(move || {
                 let mut ticket: Option<Ticket> = None;
+                let mut failures = capture::CaptureFailures::default();
                 while let Ok(env) = input_rx.recv() {
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
@@ -333,7 +337,7 @@ fn main() {
                     nudger.glance_for(&env.cmd);
                     let changes_ui = !matches!(env.cmd, Command::AuthorizeTurn { .. } | Command::Snapshot { .. } | Command::InspectTarget { .. });
                     let typing = matches!(&env.cmd, Command::TypeText { .. });
-                    let mut result = worker_command(env, &guard, &capture, &mut ticket);
+                    let mut result = worker_command(env, &guard, &capture, &mut ticket, &mut failures);
                     if changes_ui { uia::invalidate(); }
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
@@ -698,6 +702,7 @@ fn worker_command(
     guard: &InputGuard,
     capture: &CaptureService,
     latest: &mut Option<Ticket>,
+    failures: &mut capture::CaptureFailures,
 ) -> Result<serde_json::Value, String> {
     let Envelope {
         gen,
@@ -727,7 +732,7 @@ fn worker_command(
             return Err(privacy::BLOCKED.into());
         }
         let (fg_hwnd, active_window, active_process) = active_window_info();
-        if privacy::is_protected_process(&active_process) {
+        if privacy::frame::protected(fg_hwnd, &active_process) {
             return Err(privacy::BLOCKED.into());
         }
         guard.check_action_allowed(gen)?;
@@ -735,7 +740,7 @@ fn worker_command(
         let steps = max_steps.unwrap_or(16).clamp(1, 64);
         let ttl = Duration::from_millis(ttl_ms.unwrap_or(8_000).clamp(500, 15_000));
         let allow_change = allow_hwnd_change.unwrap_or(false);
-        let id = capture.next_frame_id();
+        let id = capture.authorize_id(source_frame)?;
         *latest = Some(Ticket::lease(id, g, steps, ttl, fg_hwnd, allow_change));
         return Ok(json!({
             "lease_id": id,
@@ -781,10 +786,8 @@ fn worker_command(
                 lease_steps,
                 allow_hwnd_change,
             )
-            .map_err(|reason| match reason.as_str() {
-                privacy::frame::SYSTEM_PANEL => privacy::frame::SYSTEM_PANEL,
-                _ => privacy::BLOCKED,
-            })?;
+            .map_err(|reason| capture.capture_error(&reason, failures))?;
+        failures.reset();
         if gen.is_some() {
             guard.check_action_allowed(gen)?;
             *latest = Some(ticket);
@@ -796,6 +799,7 @@ fn worker_command(
     let token_id = lease_id.or(source_frame);
     let ticket = latest.take().ok_or("planning frame required")?;
     ticket.validate(token_id, gen)?;
+    capture.check_ticket(&ticket)?;
 
     if !privacy::unlocked() {
         return Err(privacy::BLOCKED.into());
@@ -983,7 +987,7 @@ mod tests {
             json!({"cmd":"snapshot","gen":2}),
         ] {
             let env: Envelope = serde_json::from_value(cmd).unwrap();
-            assert!(worker_command(env, &guard, &capture, &mut None).is_err());
+            assert!(worker_command(env, &guard, &capture, &mut None, &mut Default::default()).is_err());
         }
         assert!(
             serde_json::from_value::<Envelope>(json!({"cmd":"mouse_down","x":0,"y":0})).is_err()
@@ -1016,7 +1020,7 @@ mod tests {
             "chord": "a"
         }))
         .unwrap();
-        let err = worker_command(press_env, &guard, &capture, &mut latest).unwrap_err();
+        let err = worker_command(press_env, &guard, &capture, &mut latest, &mut Default::default()).unwrap_err();
         assert!(
             err == "foreground_changed" || err == privacy::BLOCKED,
             "unexpected error: {err}"
@@ -1033,7 +1037,7 @@ mod tests {
             "chord": "a"
         }))
         .unwrap();
-        assert!(worker_command(press_env2, &guard, &capture, &mut latest2).is_err());
+        assert!(worker_command(press_env2, &guard, &capture, &mut latest2, &mut Default::default()).is_err());
     }
 
     struct BlockingWriter {

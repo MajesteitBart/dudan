@@ -7,6 +7,8 @@ import nl.bartvandermeeren.dudan.desktop.message
 
 internal class SystemPanelHidden : IllegalStateException(ConversationState.Notice.SystemPanel.message())
 
+internal class HelperCaptureTransientException : IllegalStateException("stale frame: window changed during capture")
+
 internal data class FrameMask(
     val frameId: Long,
     val width: Int,
@@ -44,6 +46,11 @@ internal object FramePrivacy {
         return frame
     }
 
+    fun hasSourceProof(jpeg: String): Boolean {
+        val key = digest(jpeg)
+        return synchronized(proofs) { proofs[key]?.wholeScreen == false }
+    }
+
     fun requireMasked(jpeg: String, allowWholeScreen: Boolean = false): FrameMask {
         val key = digest(jpeg)
         return synchronized(proofs) {
@@ -53,6 +60,22 @@ internal object FramePrivacy {
                 proofs.remove(key)
             }
             mask
+        }
+    }
+
+    // EgressGate checks the exact encoded payload before either transport sends it. A reference
+    // can age out even during payload construction. Rebuild only on that local refusal, before
+    // dispatch. The current view and native close-ups always require their own proofs.
+    fun <T> submitPlan(request: PlannerRequest, submit: (PlannerRequest) -> T): T {
+        try {
+            return submit(request)
+        } catch (blocked: HelperCaptureBlockedException) {
+            val source = request.sourceJpeg ?: throw blocked
+            if (request.readOnly || request.inspectedRegion != null) throw blocked
+            val key = digest(source)
+            if (synchronized(proofs) { key in proofs }) throw blocked
+            LiveTrace.current()?.event("privacy.source_dropped", "iteration" to request.iteration)
+            return submit(request.copy(sourceJpeg = null))
         }
     }
 

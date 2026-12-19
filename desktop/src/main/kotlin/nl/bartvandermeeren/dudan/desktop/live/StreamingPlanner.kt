@@ -80,6 +80,7 @@ sealed interface PlannerEvent {
         val inputTokens: Long? = null,
         val outputTokens: Long? = null,
         val cachedInputTokens: Long? = null,
+        val framesSent: Int = 1,
     ) : PlannerEvent
 }
 
@@ -244,18 +245,20 @@ class StreamingPlanner(
             activeWsKey = key
         }
 
-        val payload = buildJsonObject {
-            put("type", "response.create")
-            buildResponsesFields(request, prefs, includeStream = false).forEach { (k, v) -> put(k, v) }
-        }
-
         val turnChannel = sock.beginTurn()
         var currentResponseId: String? = null
         var turnCompleted = false
         var trace: TraceCall? = null
         var outcome = "cancelled"
         try {
-            if (!sock.plan(payload, request.readOnly)) {
+            val (payload, sent, frames) = FramePrivacy.submitPlan(request) { plan ->
+                val body = buildJsonObject {
+                    put("type", "response.create")
+                    buildResponsesFields(plan, prefs, includeStream = false).forEach { (k, v) -> put(k, v) }
+                }
+                Triple(body, sock.plan(body, plan.readOnly), plan.imageCount)
+            }
+            if (!sent) {
                 sock.close()
                 activeSocket = null
                 activeWsKey = null
@@ -338,6 +341,7 @@ class StreamingPlanner(
                                 totalMs = elapsedMs(started),
                                 commandCount = commandCount,
                                 transport = "ws",
+                                framesSent = frames,
                                 returnedTier = returnedTier,
                                 inputTokens = inTok,
                                 outputTokens = outTok,
@@ -448,12 +452,6 @@ class StreamingPlanner(
             else -> "$base/responses"
         }
 
-        val payload = if (useChatCompletions) {
-            buildChatCompletionsBody(request, prefs)
-        } else {
-            buildResponsesFields(request, prefs, includeStream = true)
-        }
-
         val httpReq = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $bearer")
@@ -469,7 +467,11 @@ class StreamingPlanner(
         var cachedTok: Long? = null
         val lineBuf = StringBuilder()
 
-        val call = egress.modelCall(streamClient, httpReq, EgressPurpose.Planner, payload, request.readOnly)
+        val (payload, call, frames) = FramePrivacy.submitPlan(request) { plan ->
+            val body = if (useChatCompletions) buildChatCompletionsBody(plan, prefs)
+                else buildResponsesFields(plan, prefs, includeStream = true)
+            Triple(body, egress.modelCall(streamClient, httpReq, EgressPurpose.Planner, body, plan.readOnly), plan.imageCount)
+        }
         // A blocked SSE read won't reach finally until data arrives. A child job is
         // cancelled immediately on a redirect and closes the socket from the caller.
         val readerJob = Job(currentCoroutineContext()[Job])
@@ -585,6 +587,7 @@ class StreamingPlanner(
                 totalMs = elapsedMs(started),
                 commandCount = commandCount,
                 transport = "sse",
+                framesSent = frames,
                 returnedTier = returnedTier,
                 inputTokens = inTok,
                 outputTokens = outTok,
@@ -592,6 +595,9 @@ class StreamingPlanner(
             ),
         )
     }
+
+    private val PlannerRequest.imageCount: Int
+        get() = if (frame.jpegB64.isBlank()) 0 else if (sourceJpeg == null) 1 else 2
 
     private suspend fun drainLines(
         delta: String,

@@ -22,6 +22,26 @@ fn pixels(before: &Mask, after: &Mask) -> impl Fn(i32, i32) -> u8 {
 }
 
 #[test]
+fn packaged_app_frame_host_can_uncloak_without_exposing_the_desktop() {
+    let display = Bounds(0, 0, 900, 600);
+    let mut rows = [window(7, 21, Bounds(30, 30, 600, 500)), window(8, 24, display)];
+    rows[0].cloaked = true;
+    let mut stream = crate::capture::CaptureFailures::default();
+    let mut planner = crate::capture::CaptureFailures::default();
+    let start = std::time::Instant::now();
+    for ms in [0, 80, 160, 240, 320, 400] {
+        let now = start + std::time::Duration::from_millis(ms);
+        let reason = Mask::plan(display, 7, &rows, false).unwrap_err();
+        assert_eq!(reason, UNAVAILABLE);
+        assert_eq!(stream.classify(reason, now), TRANSIENT);
+        assert_eq!(planner.classify(reason, now), TRANSIENT);
+    }
+    rows[0].cloaked = false;
+    let visible = Mask::plan(display, 7, &rows, false).unwrap();
+    assert_eq!(visible.crop, rows[0].visible_frame);
+}
+
+#[test]
 fn task_dialog_and_parent_survive_but_gaps_unowned_documents_and_overlays_do_not() {
     let area = Bounds(-1920, -180, 0, 900);
     let parent = window(1, 21, Bounds(-1200, -80, -400, 800));
@@ -71,7 +91,7 @@ fn shell_panels_are_distinct_from_tooltips_and_toasts_and_never_grant_a_frame() 
         let mut panel = window(1, 21, display);
         panel.private = notification_surface(class);
         for whole in [false, true] {
-            assert!(Mask::plan(display, 1, std::slice::from_ref(&panel), whole).is_none());
+            assert!(Mask::plan(display, 1, std::slice::from_ref(&panel), whole).is_err());
         }
     }
     for class in ["ToastWnd", "tooltips_class32"] {
@@ -97,7 +117,7 @@ fn full_monitor_still_hides_shell_and_other_process_tools() {
     assert_eq!(sample(330, 100), 231);
     assert_eq!(sample(500, 100), 0);
     assert_eq!(sample(160, 160), 0);
-    assert!(Mask::plan(area, 3, &rows, true).is_none());
+    assert!(Mask::plan(area, 3, &rows, true).is_err());
     assert!(notification_surface("ToastWnd"));
     assert!(notification_surface("NotificationCenterWindow"));
 }
@@ -186,8 +206,8 @@ fn negative_origins_and_cloaking_do_not_grant_another_display() {
     hidden.root = 1;
     hidden.cloaked = true;
     let rows = [hidden, task];
-    assert!(Mask::plan(left, 2, &rows, false).is_none());
-    assert!(Mask::plan(left, 99, &rows, false).is_none());
+    assert!(Mask::plan(left, 2, &rows, false).is_err());
+    assert!(Mask::plan(left, 99, &rows, false).is_err());
     assert_eq!(
         Mask::plan(left, 1, &rows, false).unwrap().crop,
         Bounds(-900, -20, 0, 700)

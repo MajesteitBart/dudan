@@ -1027,6 +1027,10 @@ class LiveSessionController(
             event is HelperEvent.Disconnected
         ) controls.invalidateScreen()
         when (event) {
+            is HelperEvent.CaptureTransient -> {
+                controls.invalidateScreen()
+                debugTrace?.span()?.event("capture.transient", "source" to event.source)
+            }
             is HelperEvent.FrameChanged -> {
                 FramePrivacy.trace(event.frame, debugTrace?.span())
                 event.frame.monitors?.takeIf { it.isNotEmpty() }?.let { knownMonitors = it }
@@ -1088,10 +1092,10 @@ class LiveSessionController(
                 }
             }
             is HelperEvent.UserTakeover -> if (conversation.active && event.reason == "capture_blocked") {
-                conversation.stop(ConversationState.Notice.Protected)
+                conversation.pauseCapture()
             } else cancelActive(event.reason, event.tsMs)
             is HelperEvent.Disconnected -> {
-                conversation.stop(ConversationState.Notice.Protected)
+                conversation.stop(ConversationState.Notice.HelperTimeout)
                 alwaysOn.stop()
                 _state.update { it.copy(helperRunning = false, phase = LivePhase.Error, statusText = "Helper disconnected") }
             }
@@ -1749,6 +1753,7 @@ class LiveSessionController(
                     currentCoroutineContext().ensureActive()
                     checkExecutionCurrent(execGen)
                     if (e is CancellationException && e !is TimeoutCancellationException) throw e
+                    if (e is HelperCaptureBlockedException && conversation.active) return conversation.pauseCapture()
                     val problem = ExecutionIssue.from(e, taskTitle)
                     if (e is HelperCaptureBlockedException || e is SystemPanelHidden || isHelperAbortError(e) && !isForegroundOrLeaseRevoked(e) ||
                         !prefs.hasPlannerCredentials || handsFree && conversation.state.value.localOnly ||
@@ -1912,6 +1917,7 @@ class LiveSessionController(
                 currentCoroutineContext().ensureActive()
                 checkExecutionCurrent(execGen)
                 if (e is CancellationException && e !is TimeoutCancellationException) throw e
+                if (e is HelperCaptureBlockedException && conversation.active) return conversation.pauseCapture()
                 if (e is HelperCaptureBlockedException || e is SystemPanelHidden || isHelperAbortError(e) && !isForegroundOrLeaseRevoked(e)) {
                     reportInputFailure(execGen, ExecutionIssue.from(e, taskTitle).message)
                     return
@@ -2669,6 +2675,7 @@ class LiveSessionController(
                     return
                 }
                 val panel = e is SystemPanelHidden
+                if (e is HelperCaptureBlockedException && conversation.active) return conversation.pauseCapture()
                 if (conversation.active) conversation.notice(if (panel) ConversationState.Notice.SystemPanel else ConversationState.Notice.Routing)
                 val msg = if (panel) e.message.orEmpty() else run.executor.failureMessage ?: liveText(
                     "I couldn't finish the task. Check the screen before continuing.",
@@ -2711,7 +2718,7 @@ class LiveSessionController(
 
     private suspend fun observePlannerScreen(
         run: PlannerRunState,
-        iteration: Int,
+        allowStream: Boolean,
     ): Pair<HelperFrame, UiElementListResult?> {
         checkExecutionCurrent(run.execGen)
         val frameGen = run.actionGen
@@ -2722,7 +2729,7 @@ class LiveSessionController(
             val focus = async { helper.planningFocus(frameGen) }
             run.controlReads.observe(controls) {
                 val visuals = conversation.visuals
-                val candidate = if (conversation.active && helper.supportsLease) {
+                val candidate = if (allowStream && conversation.active && helper.supportsLease) {
                     visuals.planningFrame(run.targetMonitor, afterFrameId = run.lastPlanningFrameId, afterInputMs = run.lastInputCompletedMs)
                 } else null
                 val reused = candidate?.takeIf { frame ->
@@ -2731,6 +2738,7 @@ class LiveSessionController(
                         maxSteps = 1,
                         ttlMs = 12_000L,
                         allowHwndChange = false,
+                        sourceFrame = frame.frameId,
                     )
                     val matches = lease.foregroundHwnd != 0L && lease.foregroundHwnd == frame.foregroundHwnd &&
                         lease.activeWindow == frame.activeWindow && lease.activeProcess.equals(frame.activeProcess, true) &&
@@ -2758,13 +2766,30 @@ class LiveSessionController(
         }
     }
 
+    // Retry the entire read (including focus and UIA), never the action. During a resize
+    // let the window settle without spending the executor's failure budget on each frame.
+    private suspend fun readStableScreen(run: PlannerRunState): Pair<HelperFrame, UiElementListResult?> {
+        val deadline = System.nanoTime() + 1_000_000_000L
+        var allowStream = true
+        while (true) {
+            try {
+                return observePlannerScreen(run, allowStream)
+            } catch (e: HelperCaptureTransientException) {
+                if (System.nanoTime() >= deadline) throw e
+                controls.invalidateScreen()
+                allowStream = false
+                delay(50)
+            }
+        }
+    }
+
     private suspend fun runSinglePlannerIteration(
         run: PlannerRunState,
         iteration: Int,
         prefs: LivePrefs,
     ) {
         val (frame, uiaResult) = try {
-            observePlannerScreen(run, iteration)
+            readStableScreen(run)
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             checkExecutionCurrent(run.execGen)
@@ -2856,7 +2881,7 @@ class LiveSessionController(
 
         trace("planner.request")
         var reflex: ReflexCommand? = null
-        val retry = run.executor.step(req, prefs, run.inputObservation?.focus, observe = { call, modelPrefs, event ->
+        val retry = run.executor.step(req, prefs, run.inputObservation?.focus, observe = { _, modelPrefs, event ->
             checkExecutionCurrent(run.execGen)
             when (event) {
                 is PlannerEvent.FirstToken -> {
@@ -2870,7 +2895,7 @@ class LiveSessionController(
                         distilledTask = if (iteration == 1) run.taskTitle else "",
                         actualInputTokens = event.inputTokens,
                         actualOutputTokens = event.outputTokens,
-                        framesSent = if (call.sourceJpeg == null) 1 else 2,
+                        framesSent = event.framesSent,
                         cachedInputTokens = event.cachedInputTokens ?: 0L,
                         model = modelPrefs.plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
                     )
