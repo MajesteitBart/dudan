@@ -100,6 +100,10 @@ internal class LiveExecutor(
 
     fun pause(goal: String, reason: String, canResume: Boolean) = progress.pause(goal, plan, reason, canResume)
 
+    private fun completion(elapsedMs: Long) = PlannerEvent.Command(LiveCommand.Done(
+        liveText("Task complete.", "Taak afgerond."),
+    ), "done", elapsedMs)
+
     private companion object {
         const val MAX_STALLED_ROUNDS = 8
     }
@@ -160,6 +164,7 @@ internal class LiveExecutor(
         if (!planner.reusePlan) {
             count(PlannerStage.Direct)
             if (proof != null || literalAppeared) pending = ""
+            var verifyWithoutReport = false
             supervisorScope {
                 val events = planner.streamPlan(request, prefs, progress).produceIn(this)
                 try {
@@ -172,6 +177,18 @@ internal class LiveExecutor(
                             }
                             continue
                         }
+                        if (event is PlannerEvent.Command && needsProof && !atCallLimit && issue == null &&
+                            pending.isNotEmpty() && progress.inputView != observation &&
+                            event.command !is LiveCommand.Done && event.command !is LiveCommand.AskUser &&
+                            event.command !is LiveCommand.TaskTitle && event.command !is LiveCommand.Say &&
+                            event.command != LiveCommand.Stop && event.command != LiveCommand.PauseAlwaysOn
+                        ) {
+                            // Some providers omit progress lines. Discard the speculative command
+                            // and spend one bounded call checking the changed view independently.
+                            verifyWithoutReport = true
+                            continue
+                        }
+                        if (verifyWithoutReport && event is PlannerEvent.Command) continue
                         if (event is PlannerEvent.Command) execute(event) else observe(request, prefs, event)
                         if (evidence != null) {
                             // The old frame can no longer authorize input. Collect only trailing hints
@@ -190,6 +207,23 @@ internal class LiveExecutor(
                     }
                 } finally {
                     events.cancel()
+                }
+            }
+            if (verifyWithoutReport && needsProof) {
+                val verify = request.copy(stage = PlannerStage.Verify)
+                count(verify.stage)
+                val events = planner.streamPlan(verify, prefs, progress).toList()
+                events.forEach { if (it !is PlannerEvent.Command) observe(verify, prefs, it) }
+                val result = events.filterIsInstance<PlannerEvent.Command>().singleOrNull()
+                when (val verdict = result?.command) {
+                    is LiveCommand.AskUser -> execute(result)
+                    is LiveCommand.Done -> if (verdict.summary == "verified" || verdict.summary == "complete") {
+                        verified(pending)
+                        pending = ""
+                        if (verdict.summary == "verified") return true
+                        execute(completion(result.elapsedMs))
+                    }
+                    else -> Unit
                 }
             }
             return false
@@ -261,9 +295,7 @@ internal class LiveExecutor(
                         if (checkLast && progress.inputView != observation) verified(last)
                         // Discard any speculative input once the verifier sees the whole goal.
                         if (issue?.uncertain != true) issue = null
-                        execute(finish ?: PlannerEvent.Command(LiveCommand.Done(
-                            liveText("Task complete.", "Taak afgerond."),
-                        ), "done", result.elapsedMs))
+                        execute(finish ?: completion(result.elapsedMs))
                         return false
                     }
                     "verified" -> {

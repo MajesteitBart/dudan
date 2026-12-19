@@ -2542,6 +2542,7 @@ class LiveSessionController(
         prefetchedUia: UiElementListResult? = null,
         initialIssue: ExecutionIssue? = null,
     ) {
+        checkExecutionCurrent(execGen)
         lastActiveGoal = effectiveGoal
         val task = if (conversation.active && decision.provider != "rule_engine") memory.task else LiveMemory.Task()
         val progress = task.plannerProgress

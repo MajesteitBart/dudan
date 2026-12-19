@@ -204,6 +204,23 @@ class PlannerProgressTest {
         }
     }
 
+    @Test fun anOmittedProgressLineTriggersVerificationBeforeAnotherInput() {
+        val surface = Surface()
+        journey(surface) { live, script, speech ->
+            repeat(8) { script.responses.add("press right") }
+            script.responses.add("press enter")
+            script.responses.add("done \"verified\"")
+            script.responses.add("press down")
+            script.responses.add("done \"Sequence complete\"")
+            speech.finish("Follow the sequence to the last item")
+            while (live.conversation.state.value.reply.isEmpty()) delay(5)
+            assertEquals("Sequence complete", live.conversation.state.value.reply)
+            assertEquals(List(8) { "press:right" } + "press:down", surface.base.actions.filter { it.startsWith("press:") })
+            assertTrue("Previous input to verify: \"press right\"" in script.plans[9])
+            assertTrue("Item 8 initial" in script.plans[10])
+        }
+    }
+
     @Test fun aProductiveInputAtTheStallBoundaryStillGetsChecked() {
         val surface = Surface()
         journey(surface) { live, script, speech ->
