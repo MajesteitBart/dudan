@@ -78,6 +78,26 @@ class LiveInputTargetTest {
         stale { inspect() }
     }
 
+    @Test fun navigationInANestedWindowRequiresTheSameDialogForBothClickForms() = runTest {
+        val row = chart.copy(controlType = "listitem", runtimeId = 92)
+        val focus = observed.copy(role = "edit", name = "Search", dialog = "", runtimeId = 93)
+        val plan = observation.copy(focus = focus)
+        val ordinary = observed.copy(role = row.controlType, runtimeId = row.runtimeId, dialog = "")
+        val modal = ordinary.copy(inDialog = true, dialog = "Choose chart", dialogId = 42)
+        for (command in listOf(click, LiveCommand.ClickElement(row.id))) {
+            suspend fun inspect(listed: HelperUiElement, before: InputObservation) =
+                helper.plannedInputTarget(command, frame, listOf(listed), 8 to 8, 31, before)
+
+            observed = ordinary
+            assertEquals(ordinary, inspect(row, plan))
+            // Same list item, pixel, ID and foreground. Only the enclosing window changed.
+            observed = modal
+            stale { inspect(row, plan) }
+            val inside = plan.copy(focus = focus.copy(inDialog = true, dialog = modal.dialog, dialogId = 42))
+            assertEquals(modal, inspect(row.copy(layer = 1, dialog = modal.dialog), inside))
+        }
+    }
+
     @Test fun clippedOrRepaintedControlsNeedTheSameNativeIdentityAndCheckedPixel() {
         val listed = chart.copy(runtimeId = 92, dialog = "Chart settings", layer = 1)
         val hit = observed.copy(runtimeId = 92, inDialog = true, rect = HelperRect(-5, 0, 40, 30))

@@ -563,6 +563,7 @@ pub(crate) unsafe fn build_cache_request(
     req.AddProperty(UIA_AriaRolePropertyId)?;
     req.AddProperty(UIA_IsPasswordPropertyId)?;
     req.AddProperty(UIA_IsDialogPropertyId)?;
+    req.AddProperty(UIA_WindowIsModalPropertyId)?;
     req.AddProperty(UIA_HeadingLevelPropertyId)?;
     req.SetTreeScope(TreeScope_Element)?;
     Ok(req)
@@ -632,9 +633,10 @@ unsafe fn focused_in_window(
             if GetAncestor(native, GA_ROOT) != hwnd || GetForegroundWindow() != hwnd {
                 return None;
             }
+            let layer = surface_layer(hwnd);
             let hwnd = hwnd.0 as i64;
             let (x, y, width, height) = virtual_desktop_bounds();
-            let elem = Node::read(&focus, hwnd).target(
+            let elem = Node::read(&focus, hwnd, layer).target(
                 hwnd,
                 &Scope {
                     viewport: RectDto {
@@ -651,6 +653,24 @@ unsafe fn focused_in_window(
         node = walker.GetParentElementBuildCache(&node, request).ok()?;
     }
     None
+}
+
+// Only an independently owned top-level surface gets an implicit layer.
+// UIA child windows within that surface must supply their own dialog evidence.
+pub(crate) unsafe fn surface_layer(root: HWND) -> u8 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowLongW, GWL_STYLE, GW_OWNER, WS_POPUP,
+    };
+    let Ok(owner) = GetWindow(root, GW_OWNER) else {
+        return 0;
+    };
+    if IsWindowEnabled(owner).as_bool() && GetWindowLongW(root, GWL_STYLE) as u32 & WS_POPUP.0 != 0
+    {
+        2
+    } else {
+        1
+    }
 }
 
 unsafe fn collect_window_elements(
@@ -718,12 +738,7 @@ unsafe fn collect_window_elements(
         },
     )
     .unwrap_or_default();
-    let layer = match crate::window_catalog::layer(surface) {
-        "menu" => 3,
-        "popup" => 2,
-        "dialog" => 1,
-        _ => 0,
-    };
+    let layer = surface_layer(surface);
     let scope = Scope {
         viewport,
         layer,
@@ -891,8 +906,8 @@ pub(crate) unsafe fn element_at(
 }
 
 impl Node {
-    pub(crate) unsafe fn read_hit(element: &IUIAutomationElement, hwnd: i64) -> Self {
-        let mut node = Self::read(element, hwnd);
+    pub(crate) unsafe fn read_hit(element: &IUIAutomationElement, hwnd: i64, layer: u8) -> Self {
+        let mut node = Self::read(element, hwnd, layer);
         if node.role.is_empty() && ACTION_PATTERNS.iter().any(|id| {
             element.GetCachedPropertyValue(*id)
                 .is_ok_and(|value| bool::try_from(&value) == Ok(true))
@@ -987,6 +1002,7 @@ unsafe fn point_target(
         y: point.1,
     };
     let surface = auto.front_surface(hwnd);
+    let layer = surface_layer(surface);
     let owns_pixel = || GetAncestor(WindowFromPoint(pos), GA_ROOT) == surface;
     if !owns_pixel() {
         return Err("window_changed");
@@ -1007,7 +1023,7 @@ unsafe fn point_target(
             wrong_window = true;
             return None;
         }
-        let node = Node::read_hit(&element, surface.0 as i64);
+        let node = Node::read_hit(&element, surface.0 as i64, layer);
         if native != surface && !node.actionable(role) {
             current = walker
                 .GetParentElementBuildCache(&element, &auto.single)

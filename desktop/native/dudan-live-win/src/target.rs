@@ -11,7 +11,7 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetForegroundWindow, GetWindow, WindowFromPoint, GA_ROOT, GW_OWNER,
+    GetAncestor, GetForegroundWindow, WindowFromPoint, GA_ROOT,
 };
 
 pub(crate) const STALE: &str = "stale frame: input target changed";
@@ -376,6 +376,7 @@ impl Inspector {
         };
         let mut path = vec![];
         let mut elements = vec![];
+        let surface_layer = uia::surface_layer(root);
         for _ in 0..uia::MAX_TREE_DEPTH {
             if Instant::now() >= deadline {
                 return Err(Reason::Deadline.into());
@@ -386,12 +387,10 @@ impl Inspector {
             if !hwnd.0.is_null() && GetAncestor(hwnd, GA_ROOT) != root {
                 return Err(Reason::Root.into());
             }
-            let mut node = Node::read_hit(&elem, root.0 as i64);
-            if elem.CachedControlType().map_err(|_| Reason::Provider)? == UIA_WindowControlTypeId
-                && (hwnd != root || GetWindow(root, GW_OWNER).is_ok())
-            {
-                node.layer = node.layer.max(1);
-            }
+            // A missing control type cannot establish a safe path. Layer
+            // classification itself must agree with the planner's inventory.
+            elem.CachedControlType().map_err(|_| Reason::Provider)?;
+            let node = Node::read_hit(&elem, root.0 as i64, surface_layer);
             if node.password
                 || node.disabled
                 || node.hidden && (path.is_empty() || node.actionable(None))
@@ -742,6 +741,47 @@ mod tests {
         assert_eq!(description["rect"]["width"], 130);
         target.path[1].rect.x = 0;
         assert!(target.describe(7, 42).is_err());
+    }
+
+    #[test]
+    fn a_nested_window_only_becomes_a_dialog_anchor_when_modal() {
+        let nested = |modal| {
+            let mut item = chart();
+            item.target.path[1].role = "listitem";
+            item.target.path[1].runtime = Some(22);
+            let window = &mut item.target.path[2];
+            window.layer = Node::control_layer(UIA_WindowControlTypeId, "", false, modal, 0);
+            window.runtime = Some(33);
+            item
+        };
+        let planned = Saved {
+            token: 7,
+            gen: 42,
+            observation: nested(false),
+        };
+        let current = nested(false);
+        let hit = current.target.describe(7, 42).unwrap();
+        assert_eq!(hit["role"], "listitem");
+        assert_eq!(hit["runtime_id"], 22);
+        assert_eq!(hit["in_dialog"], false);
+        assert!(planned
+            .compare(7, 42, Proof::Native, &current, PartialEq::eq)
+            .is_ok());
+
+        let modal = nested(true);
+        let hit = modal.target.describe(7, 42).unwrap();
+        assert_eq!(hit["in_dialog"], true);
+        assert_eq!(hit["dialog_id"], 33);
+        assert!(planned
+            .compare(7, 42, Proof::Native, &modal, PartialEq::eq)
+            .is_err());
+        let inside = Saved {
+            observation: modal,
+            ..planned
+        };
+        assert!(inside
+            .compare(7, 42, Proof::Native, &nested(true), PartialEq::eq)
+            .is_ok());
     }
 
     #[test]
