@@ -20,7 +20,9 @@ internal class PlannerCallLimit : IllegalStateException("Planner run call limit 
 
 /** One execution run. A correction starts another run without losing task evidence.
  * A late request from a superseded run can only draw on its own allowance. */
-internal class PlannerCallBudget(val limit: Int = 512) {
+internal class PlannerCallBudget(val limit: Int = DEFAULT_LIMIT) {
+    companion object { const val DEFAULT_LIMIT = 512 }
+
     @Volatile var calls = 0
         private set
 

@@ -788,7 +788,7 @@ class PlannerProgressTest {
         val http = OkHttpClient.Builder().addInterceptor(script).build()
         val planner = StreamingPlanner(http, preferWebSocket = false, reusePlan = false)
         val progress = PlannerProgress()
-        val executor = LiveExecutor(planner, progress, PlannerCallBudget(limit = 2))
+        val executor = LiveExecutor(planner, progress, callLimit = 2)
         val commands = mutableListOf<LiveCommand>()
         try {
             for (index in 1..2) {
@@ -835,31 +835,42 @@ class PlannerProgressTest {
         val memory = LiveMemory()
         memory.steer("start", "Extend the outline")
         val progress = memory.task.plannerProgress
-        progress.input("press right", LiveCommand.Press("right"), 1)
-        progress.verify("First segment visible", 2)
         val script = Script()
         val planner = StreamingPlanner(OkHttpClient.Builder().addInterceptor(script).build(),
             preferWebSocket = false, reusePlan = false)
         val frame = HelperFrame(jpegB64 = "AA==").asMaskedFixture()
+        var segments = 0
         try {
             repeat(3) { run ->
                 val goal = memory.steer("correct", "Refine section $run")!!.instruction
                 assertSame(progress, memory.task.plannerProgress)
-                val executor = LiveExecutor(planner, progress, PlannerCallBudget(limit = 100))
+                val executor = LiveExecutor(planner, progress, callLimit = 100)
                 progress.resume()
                 assertFalse(executor.atCallLimit)
-                repeat(100) { index ->
-                    script.responses.add("wait 50")
-                    val request = PlannerRequest(goal, frame, emptyList(), emptyList(), index + 1)
-                    executor.step(request, prefs, null, { _, _, _ -> }) { assertTrue(it.command is LiveCommand.Wait) }
+                // 50 actions, 49 parallel checks, then the reserved final check.
+                repeat(50) { script.responses.add("press right") }
+                script.verdicts.add("progress \"Section $run visible | Extend the outline\"")
+                repeat(51) { index ->
+                    val view = frame.copy(activeWindow = "Segments $segments")
+                    val request = PlannerRequest(goal, view, emptyList(), emptyList(), index + 1)
+                    var acted = false
+                    executor.step(request, prefs, null, { _, _, _ -> }) { event ->
+                        assertTrue(event.command is LiveCommand.Press)
+                        executor.recordInput(event, view, emptyList(), null, null)
+                        segments++
+                        acted = true
+                    }
+                    assertNull(executor.finishRound(acted))
+                    if (index == 0 && run > 0) assertTrue("Section ${run - 1} visible" in script.plans.last())
                 }
+                assertEquals(segments, progress.confirmed)
                 assertTrue(executor.atCallLimit)
                 assertThrows(PlannerCallLimit::class.java) { executor.budget.reserve() }
                 val message = executor.pause(goal, "call_limit", true)
                 assertTrue(message, "continue" in message || "ga door" in message)
-                assertTrue("First segment visible" in script.plans.last())
             }
-            assertEquals(300, script.plans.size)
+            assertEquals(150, segments)
+            assertEquals(300, script.plans.size + script.stepChecks.size + script.checks.size)
         } finally { planner.close() }
     }
 

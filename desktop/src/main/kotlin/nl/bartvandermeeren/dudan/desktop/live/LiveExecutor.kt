@@ -34,8 +34,9 @@ private class StepTimedOut(val deadline: StepDeadline, val elapsedMs: Long) : Ex
 internal class LiveExecutor(
     private val planner: StreamingPlanner,
     private val progress: PlannerProgress = PlannerProgress(),
-    val budget: PlannerCallBudget = PlannerCallBudget(),
+    callLimit: Int = PlannerCallBudget.DEFAULT_LIMIT,
 ) {
+    val budget = PlannerCallBudget(callLimit)
     private var plan = ""
     private val resumedPending = progress.needsResumeCheck || progress.guardAnsweredInput
     private val resuming = progress.paused || resumedPending
@@ -335,7 +336,7 @@ internal class LiveExecutor(
         val fast = prefs.copy(plannerModel = LivePrefs.DEFAULT_DECISION_MODEL, plannerReasoningEffort = "none")
         suspend fun auxiliary(req: PlannerRequest, model: LivePrefs, deadline: StepDeadline): List<PlannerEvent> {
             val started = System.nanoTime()
-            val events = planner.openStream(req, model, budget)
+            val events = planner.stepEvents(req, model, budget)
             try {
                 return deadline.await(started) { events.toList() }
             } finally {
@@ -413,7 +414,7 @@ internal class LiveExecutor(
                 // Both requests use this observation. Buffer proposals until the fast check
                 // returns. No controller callbacks run concurrently.
                 val started = System.nanoTime()
-                val events = planner.openStream(request, prefs, budget)
+                val events = planner.stepEvents(request, prefs, budget)
                 var socket = false
                 var backgroundDrain = false
                 // Never wait on a stale plan for the next observation. Only the controller

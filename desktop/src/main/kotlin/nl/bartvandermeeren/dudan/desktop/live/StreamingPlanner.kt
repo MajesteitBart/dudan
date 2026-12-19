@@ -244,7 +244,7 @@ class StreamingPlanner(
     // The consumer owns cancellation until it hands off a slow socket tail.
     // Keep generation and trace context. A blocked provider cannot hold the caller
     // past its step deadline while the transport unwinds on the IO dispatcher.
-    internal suspend fun openStream(
+    internal suspend fun stepEvents(
         request: PlannerRequest, prefs: LivePrefs, budget: PlannerCallBudget,
     ): ReceiveChannel<PlannerEvent> {
         val context = currentCoroutineContext()
