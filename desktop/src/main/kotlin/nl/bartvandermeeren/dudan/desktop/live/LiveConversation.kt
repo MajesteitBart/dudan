@@ -1058,10 +1058,10 @@ internal class LiveConversation(
             heldGoal?.order == turn.number || turn.focusing?.isActive == true ||
             unfinished.values.any { it.focusing?.isActive == true }
 
-    private suspend fun decide(
-        text: String, turn: Utterance, stableClause: String? = null, hadApproval: Boolean = false, working: Boolean = acting(),
-        protectWork: Boolean = working, allowRule: Boolean = true,
-    ): DecisionOutput {
+    private fun decisionInput(
+        text: String, turn: Utterance, stableClause: String?, hadApproval: Boolean, working: Boolean, allowRule: Boolean,
+        deadlineNanos: Long, onUncertain: ((DecisionOutput) -> Unit)?,
+    ): DecisionInput {
         if (questionExpiry != null && nowMs() >= questionDeadlineMs) expireQuestion()
         val obs = if (addressed.containsMatchIn(text)) turn.clark.focusedWindow(visuals) else visuals.latestObservation()
         val recentVisuals = visuals.taskChanges(obs, 5).map { it.detail }.filter { it.isNotBlank() }
@@ -1072,10 +1072,10 @@ internal class LiveConversation(
         if (stableClause == null) turn.dictationGoal = goal?.id.takeIf { previousWasDictation }
         val question = questionExpiry
         val deadline = questionDeadlineMs
-        var uncertain: DecisionOutput? = null
         val ctx = ConversationContext(
             questionCurrent = { question == null || (question.isActive && nowMs() < deadline) },
-            onUncertain = if (protectWork) { decision -> uncertain = decision } else null,
+            decisionDeadlineNanos = deadlineNanos,
+            onUncertain = onUncertain,
             onOpenAiAttempt = budget?.let { meter -> { tokens, latency -> meter.recordDecisionCall(tokens, latency) } },
             goal = goal?.instruction.orEmpty(),
             recentTask = recentTask,
@@ -1100,7 +1100,7 @@ internal class LiveConversation(
             pendingSendQuestion = memory.task.sendingMessage && state.value.pendingQuestion.isNotBlank(),
             pendingAuthority = working && (memory.task.sendingMessage || currentRisk == ActionRisk.Irreversible),
         )
-        val input = DecisionInput(
+        return DecisionInput(
             utterance = text,
             activeWindow = obs?.activeWindow.orEmpty(),
             activeProcess = obs?.activeProcess.orEmpty(),
@@ -1112,23 +1112,54 @@ internal class LiveConversation(
             openWindows = cachedOpenWindows.take(10),
             activeRules = activeRules,
         )
+    }
+
+    private suspend fun decide(
+        text: String, turn: Utterance, stableClause: String? = null, hadApproval: Boolean = false, working: Boolean = acting(),
+        protectWork: Boolean = working, allowRule: Boolean = true,
+    ): DecisionOutput {
+        val timeoutMs = if (protectWork) 1_000L else 5_000L
+        val started = System.nanoTime()
+        val deadline = started + timeoutMs * 1_000_000L
+        var uncertain: DecisionOutput? = null
+        fun snapshot(acting: Boolean) = decisionInput(text, turn, stableClause, hadApproval, acting, allowRule,
+            deadline, if (protectWork) { decision -> uncertain = decision } else null)
+        var input = snapshot(working)
         trace("decision.begin")
         val output = try {
-            if (protectWork) withTimeoutOrNull(1_000L) { gate.evaluate(input, checkNotNull(prefs)) }
-            else gate.evaluate(input, checkNotNull(prefs))
+            withTimeoutOrNull(timeoutMs) {
+                val ctx = checkNotNull(input.conversation)
+                val result = gate.evaluate(input, checkNotNull(prefs))
+                ensureActive()
+                if (ctx.questionCurrent()) return@withTimeoutOrNull result
+
+                // Two finals may overlap. Once the first answers the question, judge
+                // the later sentence once against the newly accepted goal and turns.
+                val retired = ctx.expiredQuestion()
+                uncertain = retired
+                if (ctx.partial || turn.number < accepted || turn.takenOver) return@withTimeoutOrNull retired
+                input = snapshot(acting())
+                if (checkNotNull(input.conversation).pendingQuestion.isNotBlank()) return@withTimeoutOrNull retired
+                LiveTrace.current()?.event("decision.refreshed", "reason" to "question_retired")
+                val fresh = gate.evaluate(input, checkNotNull(prefs))
+                // A late answer must never inherit authority from a retired send question.
+                fresh.takeIf { it.intent != null && it.risk == ActionRisk.Safe } ?: retired
+            }
         } catch (_: Exception) {
             // A cancellation from takeover or a newer turn belongs to that turn.
             currentCoroutineContext().ensureActive()
             null
         } ?: uncertain ?: DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, provider = "unavailable")
+        // Include time spent waiting for a timed-out second opinion or a refreshed decision.
+        val elapsed = (System.nanoTime() - started) / 1_000_000L
         LiveTrace.current()?.event(
             "route.decision", "intent" to output.intent?.name, "route" to output.route.name,
-            "risk" to output.risk.name, "provider" to output.provider, "latencyMs" to output.latencyMs,
+            "risk" to output.risk.name, "provider" to output.provider, "latencyMs" to elapsed,
             "confidence" to output.confidence, "aside" to output.isAside, "acting" to input.acting,
             "secondOpinionConfidence" to output.secondOpinionConfidence,
             "secondOpinionIntent" to output.secondOpinionIntent?.name,
         )
-        trace("decision." + (output.intent?.name ?: "unknown") + "." + output.latencyMs)
+        trace("decision." + (output.intent?.name ?: "unknown") + "." + elapsed)
         // A clarification that cannot open a question still needs visible feedback.
         return if (output.intent == ConversationIntent.Clarify && !output.clarifyClark &&
             (acting() || state.value.pendingQuestion.isNotBlank())

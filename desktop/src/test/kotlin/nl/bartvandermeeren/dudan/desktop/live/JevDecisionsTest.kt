@@ -244,6 +244,14 @@ class JevDecisionsTest {
         assertEquals(List(4) { direct }, sent)
     }
 
+    @Test fun aNearlySpentTurnDoesNotStartAnotherRequest() = runBlocking {
+        val backend = gate { 200 to jev("refinement", probability = 0.63) }
+        val ctx = input.conversation!!.copy(decisionDeadlineNanos = System.nanoTime() + 140_000_000L)
+        val result = backend.evaluate(input.copy(conversation = ctx), prefs)
+        assertTrue(result.needsRepeat)
+        assertEquals(listOf(direct), sent)
+    }
+
     @Test fun expiryDuringARequestCannotLeakTheQuestionToAnotherProviderOrReviveASend() = runBlocking {
         for (retry in listOf(false, true)) {
             var open = true
@@ -371,10 +379,13 @@ class JevDecisionsTest {
         val events = folder.root.walkTopDown().single { it.name == "events.jsonl" }.readLines()
             .map { Json.parseToJsonElement(it).jsonObject }
         assertEquals(3, events.count { it.requiredText("event") == "decision.escalated" })
-        assertEquals(3, events.count { it.requiredText("event") == "usage.decision" })
+        val calls = events.filter { it.requiredText("event") == "usage.decision" }
+        assertEquals(3, calls.size)
         val routes = events.filter { it.requiredText("event") == "route.decision" }.takeLast(3)
+        assertTrue(routes[1].getValue("latencyMs").jsonPrimitive.long >= calls[1].getValue("latencyMs").jsonPrimitive.long)
         assertEquals(List(3) { 0.63 }, routes.map { it.getValue("confidence").jsonPrimitive.double })
         assertEquals(listOf(0.55, null, 0.96), routes.map { it["secondOpinionConfidence"]?.jsonPrimitive?.doubleOrNull })
+        assertEquals(listOf("Cancel", null, "Correct"), routes.map { it["secondOpinionIntent"]?.jsonPrimitive?.contentOrNull })
         assertEquals(listOf("Acted", "Aside", "Repeat", "Repeat", "Acted"),
             events.filter { it.requiredText("event") == "decision.ack" }.map { it.requiredText("outcome") })
     }

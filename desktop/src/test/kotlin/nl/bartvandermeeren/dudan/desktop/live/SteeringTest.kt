@@ -208,6 +208,48 @@ class SteeringTest {
         live.stop()
     }
 
+    @Test fun overlappingFinalsRecheckOnlyTheLaterSentenceAfterTheAnswerWithinTheOriginalDeadline() = runTest {
+        for (stalled in listOf(false, true)) {
+            val fixture = Fixture()
+            val live = fixture.start(this)
+            live.reply("Which sections?", ConversationState.ReplyKind.Question)
+            val answer = "Use the opening paragraphs"
+            val next = "Highlight the dates too"
+            fixture.decide = { input ->
+                when {
+                    input.utterance == answer -> { delay(25); ConversationIntent.Correct }
+                    input.conversation!!.pendingQuestion.isNotBlank() -> { delay(300); ConversationIntent.Ignore }
+                    else -> { if (stalled) delay(900); ConversationIntent.Correct }
+                }
+            }
+            live.speech(answer, true, "answer")
+            runCurrent()
+            live.speech(next, true, "more")
+            runCurrent()
+            assertEquals(2, fixture.inputs.size)
+            assertTrue(fixture.inputs.all { it.conversation!!.pendingQuestion == "Which sections?" })
+            advanceTimeBy(1_001)
+            assertEquals(listOf(answer, next, next), fixture.inputs.map { it.utterance })
+            val retry = fixture.inputs.last()
+            val fresh = checkNotNull(retry.conversation)
+            assertEquals("", fresh.pendingQuestion)
+            assertFalse(fresh.pendingSendQuestion)
+            assertTrue(retry.recentActions.any { answer in it })
+            assertEquals(fixture.inputs[1].conversation!!.decisionDeadlineNanos, fresh.decisionDeadlineNanos)
+            assertEquals(2L, live.state.value.feedback?.turn)
+            if (stalled) {
+                assertEquals(ConversationState.Outcome.Repeat, live.state.value.feedback?.outcome)
+                assertEquals(1, fixture.dispatched.size)
+                assertEquals(0, fixture.releases)
+            } else {
+                assertEquals(ConversationState.Outcome.Acted, live.state.value.feedback?.outcome)
+                assertEquals(2, fixture.dispatched.size)
+                assertTrue(next in fixture.dispatched.last())
+            }
+            live.stop()
+        }
+    }
+
     @Test fun restartRetiresTheOldQuestionTimerAndRecentTaskWindow() = runTest {
         val fixture = Fixture()
         val live = fixture.start(this)

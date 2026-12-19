@@ -66,7 +66,13 @@ data class ConversationContext(
     /** Preserve a valid, uncertain Jev response if the active-work deadline cancels the second call. */
     val onUncertain: ((DecisionOutput) -> Unit)? = null,
     val onOpenAiAttempt: ((inputTokens: Long, latencyMs: Long) -> Unit)? = null,
+    /** A refreshed decision and any second opinion share the original turn's deadline. */
+    val decisionDeadlineNanos: Long? = null,
 )
+
+internal fun ConversationContext.expiredQuestion() =
+    DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, provider = "expired",
+        intent = ConversationIntent.Ignore, needsRepeat = !partial)
 
 private val EXTRA_CONSEQUENTIAL_UTTERANCE_REGEX = Regex(
     """(?i)(?<![\p{L}\d])(?:stuur|afrekenen|uninstall|restart|reboot|herstarten|afsluiten|machtig|machtigen|intrekken|submit|indienen|push|force[\s-]?push)(?![\p{L}\d])""",
