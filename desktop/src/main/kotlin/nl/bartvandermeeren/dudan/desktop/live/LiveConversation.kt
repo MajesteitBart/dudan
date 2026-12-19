@@ -136,6 +136,7 @@ internal class LiveConversation(
     @Volatile private var connection = 0L
     private var orderOffset = 0L
     private var retriedAt: Long? = null
+    private var lostTranscript = false
     private var sequence = 0L
     private val deciding = mutableMapOf<Long, Job>()
     private data class HeldGoal(val order: Long, val instruction: String, val goal: GoalStack.Goal, val replaced: Boolean)
@@ -223,6 +224,7 @@ internal class LiveConversation(
         orderOffset = 0L
         takeoverAtMonoMs = 0L
         retriedAt = null
+        lostTranscript = false
         trace("session.start")
         currentRisk = ActionRisk.Safe
         autoShareOnReady = shareImmediately
@@ -484,6 +486,13 @@ internal class LiveConversation(
                     "OpenAI limit reached. Listening for local commands.",
                     "OpenAI-limiet bereikt. Ik luister naar lokale opdrachten.",
                 ))
+                if (lostTranscript) {
+                    lostTranscript = false
+                    reply(liveText(
+                        "I’m listening again. Please repeat what I missed.",
+                        "Ik luister weer. Herhaal wat ik heb gemist.",
+                    ))
+                }
                 startContextRefresh()
             }
             is SpeechEvent.Partial -> {
@@ -537,6 +546,7 @@ internal class LiveConversation(
                 // or cancel an accepted task when only the recognizer went away.
                 contextRefresh?.cancel()
                 retriedAt = now
+                lostTranscript = event.failure == SpeechFailure.TranscriptTimeout
                 connection++
                 orderOffset = sequence
                 resetCues()

@@ -4,6 +4,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
 import kotlinx.serialization.json.*
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
+import nl.bartvandermeeren.dudan.desktop.agentBarState
+import nl.bartvandermeeren.dudan.desktop.liveText
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -22,6 +24,7 @@ class LiveLivenessTest {
         sharing: Boolean = false,
         unlocked: suspend () -> Boolean? = { true },
         windows: suspend () -> List<HelperWindow> = { emptyList() },
+        speech: (((SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
     ): LiveConversation {
         val native = FakeLiveHelper().apply { start() }
         val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture-secret")
@@ -35,7 +38,7 @@ class LiveLivenessTest {
             }, LiveMemory(),
             factory = { _, callback ->
                 callbacks.add(callback)
-                object : RealtimeSpeech {
+                speech?.invoke(callback) ?: object : RealtimeSpeech {
                     override fun start() = callback(SpeechEvent.Ready)
                     override fun close() { closes++ }
                 }
@@ -117,6 +120,77 @@ class LiveLivenessTest {
         assertFalse(session.state.value.sharing)
         session.stop()
         trace.stop("test")!!.join()
+    }
+
+    @Test fun threeAcknowledgedTurnsWithoutFinalsReplaceTheSocketOnceWithoutAudioReplay() = runTest {
+        val sockets = mutableListOf<RealtimeSpeechTest.Session>()
+        val session = begin(speech = { callback ->
+            RealtimeSpeechTest.Session().apply {
+                sockets += this
+                onReceive = callback
+                ready()
+            }.client
+        })
+        val first = sockets.single()
+        repeat(3) { index ->
+            first.sound.phrase()
+            first.receive("""{"type":"input_audio_buffer.committed","item_id":"turn$index"}""")
+            repeat(3) {
+                first.time += 1_000
+                first.sound.capture(ByteArray(FRAME_BYTES))
+                first.client.checkTimeout()
+            }
+            runCurrent()
+            assertEquals(index == 2, first.cancelled)
+        }
+        assertTrue(first.sound.closed)
+        assertFalse(session.state.value.connected)
+        first.client.checkTimeout()
+        first.listener.onClosed(first, 1000, "late")
+        advanceTimeBy(5_000)
+        assertEquals(2, sockets.size)
+        assertEquals(1, stages.count { it == "speech.error.TranscriptTimeout" })
+        assertEquals(1, stages.count { it == "speech.reconnect" })
+        assertTrue(session.state.value.connected)
+        assertEquals(liveText(
+            "I’m listening again. Please repeat what I missed.",
+            "Ik luister weer. Herhaal wat ik heb gemist.",
+        ), agentBarState(session.state.value, null, null)?.text)
+        assertTrue(sockets.last().sent.none { it.requiredText("type").startsWith("input_audio_buffer.") })
+        session.stop()
+        assertEquals(1, events().count { it == "speech.socket.restart" })
+    }
+
+    @Test fun deliveredFinalsBreakTheStreakEvenWhenAnEmptyFinalArrivesOutOfOrder() {
+        val turns = RealtimeTranscripts()
+        var now = 0L
+        fun receive(json: String) = turns.receive(Json.parseToJsonElement(json).jsonObject, false, now)
+        fun commit(id: String) {
+            turns.committedLocally(now)
+            receive("""{"type":"input_audio_buffer.committed","item_id":"$id"}""")
+        }
+        fun complete(id: String, text: String) {
+            receive("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"$id","content_index":0,"transcript":"$text"}""")
+        }
+        fun expire() {
+            now += 3_000
+            turns.expire(now)
+            assertFalse(turns.finalsStalled)
+        }
+        commit("a")
+        commit("b")
+        expire()
+        commit("c")
+        complete("c", "received")
+        commit("d")
+        expire()
+        commit("e")
+        commit("f")
+        complete("f", "")
+        expire()
+        commit("g")
+        commit("h")
+        expire()
     }
 
     @Test fun parentCancellationStopsCaptureAndAllLoopsWithoutRestart() = runTest {
