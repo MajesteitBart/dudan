@@ -1780,6 +1780,11 @@ mod tests {
         assert_eq!(sent.payload.jpeg_b64, original);
         let mut ticket = Ticket::single_use(capture.authorize_id(Some(id)).unwrap(), 4);
         capture.pin_source(&mut ticket, id).unwrap();
+        let pinned = ticket.planning_view().unwrap().unwrap();
+        assert_ne!(ticket.id, id);
+        assert!(pinned.check_source(Some(id)).is_ok());
+        assert!(pinned.check_source(Some(ticket.id)).is_err());
+        assert!(pinned.check_source(Some(capture.next_frame_id())).is_err());
         assert!(ticket
             .planning_view()
             .unwrap()

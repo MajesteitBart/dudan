@@ -84,6 +84,13 @@ impl View {
         self.foreground == hwnd && self.title == title && self.process == process
     }
 
+    pub fn check_source(&self, source: Option<u64>) -> Result<(), String> {
+        if source != Some(self.id) {
+            return Err(Reason::View.into());
+        }
+        Ok(())
+    }
+
     pub fn check(&self, point: Option<(i32, i32)>, control: Option<&Node>) -> Result<(), String> {
         let center = match point {
             Some(p) => p,

@@ -97,7 +97,7 @@ class HelperTransportTest {
                 }
                 val gen = request["gen"]
                 val data = when (cmd) {
-                    "authorize_turn" -> """{"lease_id":42,"gen":$gen}"""
+                    "authorize_turn" -> """{"lease_id":42,"gen":$gen,"stream_source":${request["source_frame"]}}"""
                     "inspect_target" -> """{"token":16,"gen":$gen,"hwnd":12,"foreground":12,"leaf":"Icon","name":"Depth","role":"button","dialog":"","runtime_id":7,"rect":{"x":4,"y":2,"width":20,"height":20}}"""
                     "desktop_unlocked" -> """{"unlocked":true}"""
                     else -> "{}"
@@ -283,6 +283,8 @@ class HelperTransportTest {
         assertEquals(count, clicks.size)
         val gaps = proposed.zip(clicks) { start, end ->
             assertEquals(JsonPrimitive(16), end.getValue("payload").jsonObject["target_token"])
+            assertEquals(JsonPrimitive(frame.frameId), end.getValue("payload").jsonObject["source_frame"])
+            assertEquals(JsonPrimitive(42), end.getValue("payload").jsonObject["lease_id"])
             end.getValue("offsetMs").jsonPrimitive.long - start.getValue("offsetMs").jsonPrimitive.long
         }.sorted()
         println("Synthetic proposal to click request ms n=$count mean=${gaps.average()} " +

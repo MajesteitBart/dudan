@@ -521,6 +521,7 @@ internal class InputPermit(
     private val tokenId: Long,
     maxSteps: Int = 1,
     val isLease: Boolean = false,
+    val streamSource: Long? = null,
 ) : AbstractCoroutineContextElement(Key) {
     constructor(session: Any, generation: Long, frame: HelperFrame, maxSteps: Int = 1) : this(
         session = session,
@@ -536,6 +537,7 @@ internal class InputPermit(
         tokenId = lease.leaseId.takeIf { it > 0L } ?: lease.frameId,
         maxSteps = lease.maxSteps.coerceAtLeast(1),
         isLease = true,
+        streamSource = lease.streamSource,
     )
 
     companion object Key : CoroutineContext.Key<InputPermit>
@@ -826,11 +828,12 @@ class NativeHelperClient internal constructor(
         val context = currentCoroutineContext()
         val cmdName = payload["cmd"]?.jsonPrimitive?.contentOrNull
         val isGuardedInput = cmdName in GUARDED_INPUT_COMMANDS
-        var useLeaseField = false
+        var leaseId: Long? = null
         val source = if (isGuardedInput) {
             val permit = checkNotNull(context[InputPermit]) { "Input requires a guarded frame" }
-            useLeaseField = permit.isLease
-            permit.claim(owner, payload["gen"]?.jsonPrimitive?.longOrNull)
+            val id = permit.claim(owner, payload["gen"]?.jsonPrimitive?.longOrNull)
+            if (permit.isLease) leaseId = id
+            permit.streamSource ?: id
         } else {
             null
         }
@@ -843,7 +846,7 @@ class NativeHelperClient internal constructor(
             if (source != null) {
                 put("source_frame", source)
                 if (targetToken != null) put("target_token", targetToken)
-                if (useLeaseField) put("lease_id", source)
+                leaseId?.let { put("lease_id", it) }
             }
             payload.forEach { (k, v) -> put(k, v) }
         }
@@ -1060,7 +1063,7 @@ class NativeHelperClient internal constructor(
             ) { "Stale turn lease" }
             val steps = tok.remainingSteps
             activeToken = null
-            InputPermit(owner, gen, tok.tokenId, maxSteps = steps, isLease = true)
+            InputPermit(owner, gen, tok.tokenId, maxSteps = steps, isLease = true, streamSource = lease.streamSource)
         }
         return try {
             withContext(permit) { block() }
@@ -1085,7 +1088,7 @@ class NativeHelperClient internal constructor(
             if (tok.remainingSteps <= 0) {
                 activeToken = null
             }
-            InputPermit(owner, gen, tok.tokenId, maxSteps = 1, isLease = true)
+            InputPermit(owner, gen, tok.tokenId, maxSteps = 1, isLease = true, streamSource = lease.streamSource)
         }
         return try {
             withContext(permit) { block() }

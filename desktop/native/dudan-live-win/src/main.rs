@@ -923,6 +923,7 @@ fn worker_command(
     }
 
     if let Some(view) = ticket.planning_view()? {
+        view.check_source(source_frame)?;
         if target_token.is_some() && !view.same_window(fg_hwnd, &fg_title, &fg_process) {
             return Err(target::Reason::Window.into());
         }
