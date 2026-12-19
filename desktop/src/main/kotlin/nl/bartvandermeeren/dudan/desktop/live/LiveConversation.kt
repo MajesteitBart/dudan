@@ -1030,7 +1030,9 @@ internal class LiveConversation(
         val recentVisuals = visuals.taskChanges(obs, 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.allRules().map { it.summary() }
         val goal = goals.current ?: heldGoal?.takeIf { it.order == turn.number }?.goal
+        var uncertain: DecisionOutput? = null
         val ctx = ConversationContext(
+            onUncertain = if (protectWork) { decision -> uncertain = decision } else null,
             goal = goal?.instruction.orEmpty(),
             correction = goal?.correction.orEmpty(),
             confirmedResults = goal?.confirmed.orEmpty(),
@@ -1072,7 +1074,7 @@ internal class LiveConversation(
             // A cancellation from takeover or a newer turn belongs to that turn.
             currentCoroutineContext().ensureActive()
             null
-        } ?: DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, provider = "unavailable")
+        } ?: uncertain ?: DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, provider = "unavailable")
         LiveTrace.current()?.event(
             "route.decision", "intent" to output.intent?.name, "route" to output.route.name,
             "risk" to output.risk.name, "provider" to output.provider, "latencyMs" to output.latencyMs,

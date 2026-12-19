@@ -136,6 +136,8 @@ data class DecisionOutput(
     val resumeFromObservation: Boolean = false,
     /** A clarification about the addressee carries no assignment or desktop instruction. */
     val clarifyClark: Boolean = false,
+    /** A repeat prompt is feedback only, never a new task, pending question or approval. */
+    val needsRepeat: Boolean = false,
 )
 
 interface DecisionBackend {

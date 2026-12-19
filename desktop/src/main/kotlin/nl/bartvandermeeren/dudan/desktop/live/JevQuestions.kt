@@ -7,6 +7,7 @@ import kotlin.math.abs
  * the wire as choices. A reply can neither invent a thread ID nor change the user's words. */
 internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) {
     private val ctx = requireNotNull(input.conversation)
+    private val hasTask = input.acting || ctx.pending || ctx.pendingQuestion.isNotBlank() || ctx.goal.isNotBlank()
     private val assignments = ctx.assignments.takeIf { !ctx.partial }.orEmpty()
     private val places = ctx.previousGoals.takeIf { !ctx.partial && !addressed.containsMatchIn(input.utterance) }.orEmpty()
     private val state = buildJsonObject {
@@ -78,8 +79,8 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         put("questions", questions)
     }
 
-    /** Validate the entire reply before applying policy. A valid negative or uncertain
-     * judgment is final. Never ask a different provider for a more permissive answer. */
+    /** Validate every answer before considering a second opinion. Only an uncertain
+     * aside or unmatched final can qualify. Never reconsider a denial of authority. */
     fun read(answers: JsonObject, allowed: Set<String>): JsonObject {
         require(answers.keys == questions.keys)
         val intent = selection(answers, "intent")
@@ -149,6 +150,9 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         }
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
+            if (!ctx.partial && intent.name in setOf("aside", "no_match") && intent.probability < MIN_INTENT &&
+                (addressed >= MIN_ADDRESSED || hasTask)
+            ) put("needsRepeat", true)
             if (clarkIntent && route == "Clarify") put("clarifyClark", true)
             put("probability", intent.probability)
         }
@@ -184,7 +188,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         return value.double
     }
 
-    private companion object {
+    companion object {
         // Threshold the selected option's probability, not distribution confidence.
         const val MIN_INTENT = 0.70
         const val MIN_ADDRESSED = 0.70

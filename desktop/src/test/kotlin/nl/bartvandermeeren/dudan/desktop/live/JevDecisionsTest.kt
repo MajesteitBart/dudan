@@ -54,6 +54,9 @@ class JevDecisionsTest {
     private val payloads = mutableListOf<JsonObject>()
     private val luna = """{"answers":[{"name":"route","type":"choice","choice":"Correct"}]}"""
 
+    private fun judgment(choice: String, p: Double) =
+        """{"answers":[{"name":"route","type":"choice","choice":"$choice","probability":$p}]}"""
+
     private fun jev(
         intent: String = "refinement", addressed: Double = 0.99, authorized: Double = 0.0,
         assignment: String = "none", place: String = "none", probability: Double = 0.97,
@@ -187,6 +190,58 @@ class JevDecisionsTest {
         assertFalse(result.forMe)
         assertNull(result.intent)
         assertEquals(listOf(direct, router, openAi, direct, router), sent)
+    }
+
+    @Test fun uncertainFinalAsksAnIndependentModelForAddressedActiveAndJustFinishedWork() = runBlocking {
+        val ctx = input.conversation!!
+        for ((turn, addressed) in listOf(
+            input to 0.99,
+            input to 0.1,
+            input.copy(acting = false) to 0.99,
+            input.copy(acting = false, conversation = ctx.copy(goal = "Make an index")) to 0.2,
+        )) {
+            val backend = gate {
+                if (it == openAi) 200 to judgment("Correct", 0.97)
+                else 200 to jev("aside", addressed = addressed, probability = 0.63)
+            }
+            val result = backend.evaluate(turn, prefs)
+            assertEquals(ConversationIntent.Correct, result.intent)
+            assertEquals("openai-decisions", result.provider)
+            assertFalse(result.needsRepeat)
+            assertEquals(listOf(direct, openAi), sent.takeLast(2))
+        }
+        assertEquals(8, sent.size)
+    }
+
+    @Test fun aClearAsideUnaddressedIdleSpeechAndPartialSpeechDoNotEscalate() = runBlocking {
+        val partial = input.copy(conversation = input.conversation!!.copy(partial = true))
+        for ((turn, p) in listOf(input to 0.98, input to 0.70, input.copy(acting = false) to 0.63, partial to 0.63)) {
+            val result = gate { 200 to jev("aside", addressed = 0.01, probability = p) }.evaluate(turn, prefs)
+            assertTrue(result.isAside)
+            assertFalse(result.needsRepeat)
+        }
+        assertEquals(List(4) { direct }, sent)
+    }
+
+    @Test fun weakInvalidMissingAndAuthorityGrantingSecondOpinionsCanOnlyAskForRepetition() = runBlocking {
+        val turn = input.copy(conversation = input.conversation!!.copy(extendedIntents = true))
+        for (reply in listOf(200 to judgment("Cancel", 0.49), 200 to judgment("Correct", 0.63),
+            200 to judgment("SendMessage", 1.0), 200 to judgment("Consequential", 1.0),
+            200 to judgment("Rule", 1.0), 200 to luna, 200 to "{}", 503 to "{}")) {
+            val result = gate {
+                if (it == openAi) reply else 200 to jev("no_match", probability = 0.50)
+            }.evaluate(turn, prefs)
+            assertEquals(ConversationIntent.Ignore, result.intent)
+            assertFalse(result.forMe)
+            assertTrue(result.needsRepeat)
+            assertNull(result.assignmentId)
+            assertEquals(ActionRisk.Safe, result.risk)
+            assertEquals(listOf(direct, openAi), sent.takeLast(2))
+        }
+        val missing = gate { 200 to jev("no_match", probability = 0.59) }
+            .evaluate(turn, prefs.copy(openAiApiKey = ""))
+        assertTrue(missing.needsRepeat)
+        assertEquals(direct, sent.last())
     }
 
     @Test fun missingKeysAndInventedChoicesNeverDispatchAnything() = runBlocking {

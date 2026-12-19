@@ -59,6 +59,8 @@ data class ConversationContext(
     val correction: String = "",
     val confirmedResults: List<String> = emptyList(),
     val pendingSteps: List<String> = emptyList(),
+    /** Preserve a valid, uncertain Jev response if the active-work deadline cancels the second call. */
+    val onUncertain: ((DecisionOutput) -> Unit)? = null,
 )
 
 private val EXTRA_CONSEQUENTIAL_UTTERANCE_REGEX = Regex(
@@ -257,6 +259,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     pauseAssignment = intent == ConversationIntent.PauseAssignment,
                     ruleUtterance = input.utterance.trim().takeIf { intent == ConversationIntent.Rule },
                     isAside = ignore,
+                    needsRepeat = provider != "openai-decisions" && answer["needsRepeat"] == JsonPrimitive(true),
                     confidence = confidence,
                     returnGoalId = returning,
                     clarifyClark = provider != "openai-decisions" && intent == ConversationIntent.Clarify &&
