@@ -270,7 +270,15 @@ internal class LiveConversation(
                         }
                         state.value.preview?.let { if (!recall.contains(it)) dismissPreview() }
                         if (client == null) {
-                            connectSpeech(id, value)
+                            try {
+                                connectSpeech(id, value)
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (_: Exception) {
+                                // Only retryable socket events authorize another connection.
+                                // A broken factory must not spin up a new client every 300 ms.
+                                return@superviseLiveLoop stop(ConversationState.Notice.Connection)
+                            }
                         } else if (state.value.connected && !state.value.paused && !state.value.localOnly) {
                             budget?.recordRealtimeAudioSeconds(1.0)
                         }
@@ -324,7 +332,7 @@ internal class LiveConversation(
         try {
             speech.start()
             if (!local && retriedAt != null) debugTrace?.span()?.event("speech.socket.restart", "connection" to socket)
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
             connection++
             client = null
             runCatching { speech.close() }

@@ -122,6 +122,25 @@ class LiveLivenessTest {
         trace.stop("test")!!.join()
     }
 
+    @Test fun failedReplacementSetupCannotBypassTheRetryLimit() = runTest {
+        val session = begin(speech = { callback ->
+            object : RealtimeSpeech {
+                override fun start() {
+                    if (callbacks.size > 1) error("setup failed")
+                    callback(SpeechEvent.Ready)
+                }
+                override fun close() { closes++ }
+            }
+        })
+        callbacks.single()(SpeechEvent.Error("lost", SpeechFailure.Connection))
+        advanceTimeBy(5_000)
+        assertEquals(2, callbacks.size)
+        assertEquals(2, closes)
+        assertFalse(session.active)
+        assertEquals(ConversationState.Notice.Connection, session.state.value.notice)
+        assertFalse("watchdog.restart" in events())
+    }
+
     @Test fun threeAcknowledgedTurnsWithoutFinalsReplaceTheSocketOnceWithoutAudioReplay() = runTest {
         val sockets = mutableListOf<RealtimeSpeechTest.Session>()
         val session = begin(speech = { callback ->
