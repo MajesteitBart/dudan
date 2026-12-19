@@ -56,7 +56,7 @@ class PlannerProgressTest {
     // Use the real conversation, controller, frame guards and streaming parser. Fake only
     // the desktop and provider replies. The same semantic correction handles any language.
     private fun journey(
-        surface: Surface,
+        surface: LiveHelper,
         block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit,
     ) = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
@@ -540,6 +540,109 @@ class PlannerProgressTest {
         }
     }
 
+    @Test fun aDragCorrectionReplansFromFreshEvidenceWithoutRepeatingTheFailedDrag() {
+        val surface = Surface()
+        val views = listOf(120, 280).map { x ->
+            val canvas = java.awt.image.BufferedImage(1280, 720, java.awt.image.BufferedImage.TYPE_INT_RGB)
+            val brush = canvas.createGraphics()
+            try { brush.fillRect(x, 140, 50, 20) } finally { brush.dispose() }
+            val bytes = java.io.ByteArrayOutputStream()
+            javax.imageio.ImageIO.write(canvas, "jpg", bytes)
+            java.util.Base64.getEncoder().encodeToString(bytes.toByteArray())
+        }
+        val helper = object : LiveHelper by surface {
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ): HelperFrame {
+                val frame = surface.guardedSnapshot(gen, maxWidth, quality, includeWindows, monitor, crop, leaseSteps, allowHwndChange)
+                val moved = surface.base.actions.count { it.startsWith("drag:") } >= 2
+                return frame.copy(jpegB64 = views[if (moved) 1 else 0]).asMaskedFixture()
+            }
+        }
+        journey(helper) { live, script, speech ->
+            val failedDrag = "drag 120 150 280 150"
+            script.responses.add(failedDrag)
+            speech.finish("Move the selected shape to the right of the label")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            assertEquals(1, script.plans.size)
+            surface.context = "handle now visible"
+            surface.redraw()
+            script.responses.add(failedDrag)
+            script.responses.add("drag 150 150 310 150")
+            script.responses.add("done \"Shape moved\"")
+            script.verdicts.add("outcomes [[\"verified\",\"Shape to the right of the label\"]]")
+            speech.finish("It didn't move. Drag it from the handle")
+            while (live.conversation.state.value.reply != "Shape moved") delay(5)
+            val fresh = script.plans[1]
+            assertTrue(fresh, "handle now visible" in fresh)
+            assertTrue(fresh, "$failedDrag (unverified, user replied: It didn't move. Drag it from the handle)" in fresh)
+            assertTrue(fresh, "\"confirmedCount\":0" in fresh && "\"recentResults\":\"\"" in fresh)
+            assertFalse("Image 1 is before the gesture" in fresh)
+            assertTrue("Skipped a repeat" in script.plans[2])
+            val drags = surface.base.actions.filter { it.startsWith("drag:") }
+            assertEquals(2, drags.size)
+            assertNotEquals(drags.first(), drags.last())
+            assertEquals(1, script.stepChecks.size)
+            assertTrue("Image 1 is before the gesture" in script.checks.single())
+        }
+    }
+
+    @Test fun aPausedStrokeKeepsItsCheckUntilTheUserAnswersTheMissingViewQuestion() {
+        val memory = LiveMemory()
+        memory.steer("start", "Extend the line")
+        val progress = memory.task.plannerProgress
+        val stroke = LiveCommand.Stroke(listOf(10 to 20, 30 to 40))
+        progress.input("stroke 10 20 30 40", stroke, 1)
+        progress.pause("Extend the line", "", "deadline", true)
+        progress.askedAboutInput()
+        memory.steer("correct", "Go on")
+        assertTrue(progress.needsResumeCheck && progress.needsGestureView)
+        progress.resume()
+        progress.askedAboutInput()
+        memory.steer("correct", "The line is still short")
+        assertFalse(progress.needsResumeCheck)
+        assertFalse(progress.needsGestureView)
+        assertTrue(progress.wouldRepeat(stroke, 2, false))
+        assertTrue("unverified, user replied: The line is still short" in progress.checkpoint())
+        assertEquals(0, progress.confirmed)
+    }
+
+    @Test fun anAnswerToDidItTakeEffectGetsAFreshReviewWithoutAnotherPress() {
+        val surface = Surface().apply { frozen = true }
+        journey(surface) { live, script, speech ->
+            script.responses.add("press right")
+            repeat(15) { script.responses.add("wait 50") }
+            speech.finish("Advance to the next item")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            val pause = live.conversation.state.value.pendingQuestion
+            val pausedAt = script.plans.size
+            script.responses.clear()
+            script.stepVerdicts.add("say \"failed\"")
+            speech.finish("Continue")
+            while (live.conversation.state.value.pendingQuestion.let { it.isBlank() || it == pause }) delay(5)
+            val question = live.conversation.state.value.pendingQuestion
+            assertTrue(question, "Did it take effect?" in question || "Had die het gewenste effect?" in question)
+            assertEquals(pausedAt, script.plans.size)
+            val checks = script.stepChecks.size
+            surface.index = 1
+            surface.context = "selection visible"
+            surface.redraw()
+            script.responses.add("done \"Next item selected\"")
+            script.verdicts.add("outcomes [[\"verified\",\"Item 1 visibly selected\"]]")
+            speech.finish("Yes, it worked")
+            while (live.conversation.state.value.reply != "Next item selected") delay(5)
+            assertEquals(checks, script.stepChecks.size)
+            for (prompt in listOf(script.plans[pausedAt], script.checks.single())) {
+                assertTrue(prompt, "Item 1 selection visible" in prompt)
+                assertTrue(prompt, "press right (unverified, user replied: Yes, it worked)" in prompt)
+                assertTrue(prompt, "\"confirmedCount\":0" in prompt && "\"recentResults\":\"\"" in prompt)
+            }
+            assertEquals(1, surface.base.actions.count { it == "press:right" })
+            assertEquals(ConversationState.ReplyKind.Completed, live.conversation.state.value.replyKind)
+        }
+    }
+
     @Test fun resumingCannotReplayAConfirmedKeystrokeOnTheSameView() {
         val surface = Surface()
         journey(surface) { live, script, speech ->
@@ -584,12 +687,13 @@ class PlannerProgressTest {
             assertEquals("Which item is selected?", live.conversation.state.value.pendingQuestion)
             assertEquals(2, script.stepChecks.size)
             assertEquals(listOf("press:right"), surface.base.actions.filter { it.startsWith("press:") })
-            script.stepVerdicts.add("ask \"Can you show the selected item?\"")
-            speech.finish("Continue")
+            script.responses.add("ask \"Can you show the selected item?\"")
+            speech.finish("The second item")
             while (live.conversation.state.value.pendingQuestion != "Can you show the selected item?") delay(5)
-            assertEquals(3, script.stepChecks.size)
-            assertEquals(3, script.plans.size)
-            assertTrue("\"confirmedCount\":0" in script.stepChecks.last())
+            assertEquals(2, script.stepChecks.size)
+            assertEquals(4, script.plans.size)
+            assertTrue("\"confirmedCount\":0" in script.plans.last())
+            assertTrue("unverified, user replied: The second item" in script.plans.last())
         }
     }
 

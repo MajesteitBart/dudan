@@ -41,6 +41,10 @@ internal class PlannerProgress(val limit: Int = 512) {
         private set
     @Volatile var needsGestureView = false
         private set
+    private var awaitingInputReply = false
+    private var unverifiedReply = ""
+    @Volatile var guardAnsweredInput = false
+        private set
     private var lastInputKey: Int? = null
     private var resultView: Int? = null
 
@@ -52,11 +56,13 @@ internal class PlannerProgress(val limit: Int = 512) {
 
     // Fingerprints can veto a replay on resume. They never identify a target or authorize input.
     @Synchronized fun wouldRepeat(key: LiveCommand, view: Int, resumedPending: Boolean) =
-        key.hashCode() == lastInputKey && (view == inputView || view == resultView ||
+        key.hashCode() == lastInputKey && (guardAnsweredInput || view == inputView || view == resultView ||
             (resumedPending && (key is LiveCommand.Press || key is LiveCommand.TypeText)))
 
     @Synchronized fun input(description: String, key: LiveCommand, view: Int) {
         lastInputKey = key.hashCode()
+        guardAnsweredInput = false
+        awaitingInputReply = false
         needsGestureView = key is LiveCommand.Drag || key is LiveCommand.Stroke
         inputView = view
         resultView = null
@@ -88,19 +94,36 @@ internal class PlannerProgress(val limit: Int = 512) {
 
     @Synchronized fun checkpoint(): String {
         val parts = outcomes.snapshot()
-        if (confirmed == 0 && goal.isBlank() && parts.isEmpty()) return ""
+        if (confirmed == 0 && goal.isBlank() && parts.isEmpty() && unverifiedReply.isEmpty()) return ""
         return buildJsonObject {
             if (goal.isNotBlank()) put("goal", goal)
             put("requestedParts", parts)
             put("confirmedCount", confirmed)
             put("recentResults", results.joinToString(" → "))
             if (unverified.isNotEmpty()) put("deliveredButUnverified", unverified)
+            if (unverifiedReply.isNotEmpty()) put("unverifiedReply", unverifiedReply)
             put("remaining", remaining.ifEmpty { "Unfinished parts of the current goal" })
         }.toString()
     }
 
-    @Synchronized fun requirePendingCheck() {
-        needsResumeCheck = unverified.isNotEmpty()
+    // A checkpoint invites continuation. A verification question asks for new
+    // information, even if it arose during the first check after a continuation.
+    @Synchronized fun askedAboutInput() {
+        awaitingInputReply = !paused && unverified.isNotEmpty()
+    }
+
+    @Synchronized fun answerInputQuestion(reply: String) {
+        if (!awaitingInputReply || unverified.isEmpty()) return
+        awaitingInputReply = false
+        unverifiedReply = "$unverified (unverified, user replied: " + reply.take(600) + ")"
+        unverified = ""
+        needsResumeCheck = false
+        needsGestureView = false
+        guardAnsweredInput = true
+        // Discard cached controls and obtain a fresh observation. The answer is
+        // context only. It neither confirms an effect nor permits replay.
+        paused = true
+        LiveTrace.current()?.event("executor.input_reply", "confirmed" to confirmed, "delivered" to delivered)
     }
 
     @Synchronized fun resume() {
@@ -115,7 +138,8 @@ internal class PlannerProgress(val limit: Int = 512) {
             ?: outcomes.missing().takeIf { it.isNotBlank() }
         if (remaining.isBlank()) remaining = plan.take(600)
         paused = true
-        requirePendingCheck()
+        awaitingInputReply = false
+        needsResumeCheck = unverified.isNotEmpty()
         LiveTrace.current()?.event("executor.checkpoint", "reason" to reason, "confirmed" to confirmed,
             "delivered" to delivered, "calls" to calls, "limit" to limit)
         val count = when (delivered) {

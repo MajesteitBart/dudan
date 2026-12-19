@@ -388,6 +388,7 @@ internal class LiveMemory {
         val instruction = when (kind) {
             "start", "handoff" -> text
             "correct" -> {
+                task.plannerProgress.answerInputQuestion(text)
                 task.openQuestion = ""
                 // Corrections change how the original outcomes are checked. The verifier
                 // sees them in the effective goal, never as separate physical results.

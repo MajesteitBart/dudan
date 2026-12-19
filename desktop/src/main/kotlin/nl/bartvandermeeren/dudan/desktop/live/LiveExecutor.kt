@@ -18,7 +18,7 @@ internal class LiveExecutor(
     private val progress: PlannerProgress = PlannerProgress(),
 ) {
     private var plan = ""
-    private val resumedPending = progress.needsResumeCheck
+    private val resumedPending = progress.needsResumeCheck || progress.guardAnsweredInput
     private val resuming = progress.paused || resumedPending
     private var pending = if (resuming) progress.unverified else ""
     private var evidence: LiveActionEvidence? = null

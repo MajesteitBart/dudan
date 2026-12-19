@@ -3092,6 +3092,13 @@ class LiveSessionController(
                 previous.second.sameTargetOffMain(frame)
             if (repeatedInput) {
                 LiveTrace.current()?.event("command.skipped", "reason" to "repeated_input")
+                if (previous == null && run.task.plannerProgress.guardAnsweredInput) {
+                    run.discardRemainingInTurn = true
+                    run.lastMessageText = null
+                    run.history.add("Skipped a repeat of the unverified input. Use the user's reply and " +
+                        "the current view to choose a different action or ask for help.")
+                    return
+                }
                 run.finished = true
                 run.discardRemainingInTurn = true
                 run.askedQuestion = if (cmd is LiveCommand.TypeText) liveText(
@@ -3608,7 +3615,7 @@ class LiveSessionController(
                 memory.operator(result)
             } else {
                 // A verifier can ask a question before the stall budget is exhausted.
-                run.task.plannerProgress.requirePendingCheck()
+                run.task.plannerProgress.askedAboutInput()
             }
             memory.add("Dudan", result, question = run.askedQuestion != null)
         }
