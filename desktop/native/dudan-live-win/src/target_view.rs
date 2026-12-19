@@ -63,6 +63,7 @@ pub(crate) struct Approach {
 #[derive(Clone, Copy)]
 enum Region {
     Focus,
+    Row(RectDto),
     Target(RectDto),
     Border(RectDto),
 }
@@ -129,19 +130,12 @@ impl View {
         Ok(pixels)
     }
 
-    pub fn before_move(&self, point: (i32, i32)) -> Result<Approach, String> {
+    pub fn before_move(&self, point: (i32, i32), original: RectDto) -> Result<Approach, String> {
         let patch = self.patch(point).ok_or(Reason::Rect)?;
         let pixels = self.read(patch.area)?;
-        // The original control lives on the UIA apartment. Check the
-        // destination now, then validate this same crop against the original
-        // bounds on that apartment before button-down.
-        let hit = RectDto {
-            x: point.0,
-            y: point.1,
-            width: 1,
-            height: 1,
-        };
-        if !self.matches(&patch, &pixels, Region::Target(hit)) {
+        // A virtualized list can reuse the same checkbox for a different
+        // item. Pin its row before the pointer can reveal a nearby card.
+        if !self.matches(&patch, &pixels, Region::Row(original)) {
             return Err(Reason::Region.into());
         }
         Ok(Approach {
@@ -180,9 +174,6 @@ impl View {
         settle: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
         let patch = &approach.patch;
-        if !self.matches(patch, &approach.pixels, Region::Target(original)) {
-            return Err(Reason::Region.into());
-        }
         if first == approach.pixels && original == control.rect {
             return Ok(());
         }
@@ -255,6 +246,13 @@ impl View {
         let mut checked = false;
         let mut caret = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
         for row in &patch.rows {
+            if let Region::Row(r) = region {
+                if self.screen.y + row.last.max(row.second) < r.y
+                    || self.screen.y + row.first >= r.y.saturating_add(r.height)
+                {
+                    continue;
+                }
+            }
             for col in &patch.columns {
                 // Include every overview cell that intersects the control.
                 // At fractional scales the last sample can precede the
@@ -303,8 +301,11 @@ impl View {
                     self.rgb[planned + c].abs_diff(actual as u8) > 8
                 });
                 if changed {
-                    if !matches!(region, Region::Focus) {
-                        return false;
+                    match region {
+                        Region::Focus => {}
+                        // Allow a caret beside the control, never on it.
+                        Region::Row(r) if !overlaps(r) => {}
+                        _ => return false,
                     }
                     // A blinking insertion caret can only change a narrow strip.
                     caret.0 = caret.0.min(col.image);
@@ -459,6 +460,8 @@ mod tests {
                     height: 1,
                 };
                 assert!(view.matches(&patch, &pixels, Region::Target(hit)));
+                assert!(view.matches(&patch, &pixels, Region::Row(hit)));
+                assert!(!view.matches(&patch, &vec![0; pixels.len()], Region::Row(hit)));
                 assert!(!view.matches(&patch, &pixels[1..], Region::Target(view.screen)));
                 assert!(!view.matches(&patch, &vec![0; pixels.len()], Region::Target(view.screen)));
             }
@@ -620,6 +623,67 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_checkbox_cannot_move_to_another_row_before_pointer_approach() {
+        let (view, bgra) = fixture(1, 200, 200, 200);
+        let point = (-100, 91);
+        let checkbox = Node {
+            role: "checkbox",
+            runtime: Some(12),
+            rect: RectDto {
+                x: -110,
+                y: 81,
+                width: 20,
+                height: 20,
+            },
+            ..Default::default()
+        };
+        let observe = |y: usize| {
+            let patch = view.patch(point).unwrap();
+            let mut pixels = crop(&view, &patch, &bgra);
+            // Only the label at the far end of the row changed.
+            let offset = (patch.area.width as usize * y + 4) * 4;
+            pixels[offset..offset + 24 * 4].fill(0);
+            assert!(view.matches(&patch, &pixels, Region::Target(checkbox.rect)));
+            view.matches(&patch, &pixels, Region::Row(checkbox.rect))
+        };
+        assert!(observe(40));
+        assert!(observe(104));
+        assert!(!observe(65));
+    }
+
+    #[test]
+    fn activation_on_a_reused_focused_checkbox_rejects_a_changed_row() {
+        use crate::target::Input;
+        let (view, bgra) = fixture(1, 200, 200, 200);
+        let checkbox = Node {
+            role: "checkbox",
+            runtime: Some(12),
+            focused: true,
+            rect: RectDto {
+                x: -110,
+                y: 81,
+                width: 20,
+                height: 20,
+            },
+            ..Default::default()
+        };
+        let patch = view
+            .patch(view.visible_center(checkbox.rect).unwrap())
+            .unwrap();
+        let mut pixels = crop(&view, &patch, &bgra);
+        let offset = (patch.area.width as usize * 72 + 4) * 4;
+        pixels[offset..offset + 24 * 4].fill(0);
+        assert!(view.matches(&patch, &pixels, Region::Target(checkbox.rect)));
+        let accepts = |input: Input| {
+            !input.needs_region(&checkbox, &checkbox)
+                || view.matches(&patch, &pixels, Region::Focus)
+        };
+        assert!(!accepts(Input::press(&[(0x20, false)])));
+        assert!(!accepts(Input::press(&[(0x0D, false)])));
+        assert!(accepts(Input::press(&[(0xA2, false), (0xBB, false)])));
+    }
+
+    #[test]
     fn a_caret_that_blinks_beside_a_button_before_movement_does_not_invalidate_it() {
         let (view, bgra) = fixture(1, 200, 200, 200);
         let point = (-100, 91);
@@ -640,6 +704,12 @@ mod tests {
             let i = (patch.area.width as usize * y + 34) * 4;
             pixels[i..i + 3].fill(0);
         }
+        assert!(view.matches(&patch, &pixels, Region::Row(button.rect)));
+        let mut covered = crop(&view, &patch, &bgra);
+        let hit = (patch.area.width as usize * 72 + 72) * 4;
+        covered[hit] ^= 0xff;
+        assert!(view.matches(&patch, &covered, Region::Focus));
+        assert!(!view.matches(&patch, &covered, Region::Row(button.rect)));
         let approach = Approach {
             moved: true,
             point,

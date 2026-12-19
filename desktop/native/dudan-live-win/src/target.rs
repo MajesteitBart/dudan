@@ -1,11 +1,12 @@
 //! Short-lived UI Automation evidence, owned by a single MTA thread. Never
 //! retain a COM pointer on the input thread or wait for UIA in the hooks.
+use crate::protocol::RectDto;
 use crate::target_view::{Approach, View};
 use crate::uia::Node;
 use crate::{hooks::EventEmitter, input, privacy, uia, watchdog::Watchdog};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -275,6 +276,9 @@ impl<E> Saved<E> {
                 return Err(Reason::PathLen.at(anchor));
             };
             if surface && i == 0 {
+                if !old.name.is_empty() && !new.name.is_empty() && old.name != new.name {
+                    return Err(Reason::AnchorName.at(anchor));
+                }
                 if old.rect != new.rect || !before.point.is_some_and(|p| old.contains(p)) {
                     return Err(Reason::Rect.at(anchor));
                 }
@@ -427,16 +431,26 @@ impl Inspector {
 }
 
 pub(crate) enum Input {
-    Press,
+    Press { activates: bool },
     Typing,
     Down((i32, i32), Option<Approach>),
 }
 
 impl Input {
-    fn needs_region(&self, control: &Node) -> bool {
-        // A key goes to the verified focus even if a reflow changed every
-        // pixel around it. Preserve the crop for weak IDs and text entry.
-        !matches!(self, Self::Press) || control.runtime.is_none()
+    pub(crate) fn press(keys: &[(u16, bool)]) -> Self {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE};
+        let activates = keys
+            .last()
+            .is_some_and(|&(vk, _)| vk == VK_RETURN.0 || vk == VK_SPACE.0);
+        Self::Press { activates }
+    }
+
+    pub(crate) fn needs_region(&self, control: &Node, leaf: &Node) -> bool {
+        // A shortcut can follow verified focus through reflow. Activation
+        // can act on a recycled row even when both native IDs still match.
+        !matches!(self, Self::Press { activates: false })
+            || control.runtime.is_none()
+            || leaf.runtime.is_none()
     }
 }
 
@@ -453,6 +467,37 @@ struct Job {
 
 static INSPECTOR: OnceLock<Watchdog<Job>> = OnceLock::new();
 static INVALID_THROUGH: AtomicU64 = AtomicU64::new(0);
+
+// Mirror only the saved point's geometry so the input thread can check the
+// row before moving, without another provider call. The apartment still
+// owns the elements and must redeem this exact token before button-down.
+struct PointerBounds {
+    token: u64,
+    gen: u64,
+    point: (i32, i32),
+    rect: RectDto,
+}
+
+static POINTER: Mutex<Option<PointerBounds>> = Mutex::new(None);
+
+pub(crate) fn pointer_bounds(
+    token: Option<u64>,
+    gen: u64,
+    point: (i32, i32),
+) -> Result<RectDto, String> {
+    let saved = POINTER.lock().map_err(|_| Reason::Inspector)?;
+    let hit = saved
+        .as_ref()
+        .filter(|hit| Some(hit.token) == token)
+        .ok_or(Reason::Token)?;
+    if hit.gen != gen {
+        return Err(Reason::Gen.into());
+    }
+    if hit.point != point {
+        return Err(Reason::Point.into());
+    }
+    Ok(hit.rect)
+}
 
 pub fn invalidate_through(gen: u64) {
     INVALID_THROUGH.fetch_max(gen, Ordering::AcqRel);
@@ -536,7 +581,10 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 let current = observe()?;
                 if let Some(input) = job.input {
                     let control = current.target.region_control();
-                    if let Some(view) = job.view.filter(|_| input.needs_region(control)) {
+                    if let Some(view) = job
+                        .view
+                        .filter(|_| input.needs_region(control, &current.target.path[0]))
+                    {
                         if let Input::Down(_, approach) = input {
                             let original = saved
                                 .as_ref()
@@ -577,6 +625,27 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 }
                 let token = next_token();
                 let response = current.target.describe(token, job.gen)?;
+                let bounds = if let Some(point) = job.point {
+                    let hit = current.target.region_control();
+                    if !hit.contains(point) {
+                        return Err(Reason::Rect.into());
+                    }
+                    Some(PointerBounds {
+                        token,
+                        gen: job.gen,
+                        point,
+                        rect: hit.rect,
+                    })
+                } else {
+                    None
+                };
+                {
+                    let mut pointer = POINTER.lock().map_err(|_| Reason::Inspector)?;
+                    if Instant::now() >= job.deadline {
+                        return Err(Reason::Deadline.into());
+                    }
+                    *pointer = bounds;
+                }
                 saved = Some(Saved {
                     token,
                     gen: job.gen,
@@ -635,7 +704,7 @@ pub fn verify(
 ) -> Result<(), String> {
     let point = match &input {
         Input::Down(p, _) => Some(*p),
-        Input::Press | Input::Typing => None,
+        Input::Press { .. } | Input::Typing => None,
     };
     request(
         gen,
@@ -727,6 +796,29 @@ mod tests {
             },
             elements: vec![1, 2, 3, 4, 5],
         }
+    }
+
+    #[test]
+    fn a_pointer_cannot_borrow_the_row_from_another_token_generation_or_point() {
+        let point = (-40, 12);
+        let rect = chart().target.region_control().rect;
+        *POINTER.lock().unwrap() = Some(PointerBounds {
+            token: 7,
+            gen: 42,
+            point,
+            rect,
+        });
+        assert_eq!(pointer_bounds(Some(7), 42, point), Ok(rect));
+        assert_eq!(
+            pointer_bounds(Some(8), 42, point),
+            Err(Reason::Token.into())
+        );
+        assert_eq!(pointer_bounds(Some(7), 43, point), Err(Reason::Gen.into()));
+        assert_eq!(
+            pointer_bounds(Some(7), 42, (-41, 12)),
+            Err(Reason::Point.into())
+        );
+        *POINTER.lock().unwrap() = None;
     }
 
     #[test]
@@ -1021,6 +1113,31 @@ mod tests {
     }
 
     #[test]
+    fn a_named_opaque_hit_cannot_change_its_action_under_the_pointer() {
+        let surface = |name: &str| {
+            let mut item = chart();
+            item.target.path.remove(0);
+            item.elements.remove(0);
+            item.target.path[0].role = "custom";
+            item.target.path[0].name = name.into();
+            item.target.path[1].layer = 0;
+            item
+        };
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: surface("Follow"),
+        };
+        let compare = |name| saved.compare(7, 42, Proof::Pinned, &surface(name), PartialEq::eq);
+        assert_eq!(compare("Follow"), Ok(()));
+        assert_eq!(compare(""), Ok(()));
+        assert_eq!(
+            compare("Unfollow"),
+            Err(Reason::AnchorName.at(Anchor::Control))
+        );
+    }
+
+    #[test]
     fn focused_button_can_reflow_without_retargeting_a_key() {
         let saved = Saved {
             token: 7,
@@ -1036,11 +1153,28 @@ mod tests {
             saved.compare(7, 42, Proof::Native, &next, PartialEq::eq),
             Ok(())
         );
-        assert!(!Input::Press.needs_region(&next.target.path[0]));
-        assert!(Input::Typing.needs_region(&next.target.path[0]));
-        assert!(Input::Down((-40, 12), None).needs_region(&next.target.path[0]));
+        let zoom = Input::press(&[(0xA2, false), (0xBB, false)]);
+        let button = &next.target.path[0];
+        assert!(!zoom.needs_region(button, button));
+        assert!(Input::Typing.needs_region(button, button));
+        assert!(Input::Down((-40, 12), None).needs_region(button, button));
         next.target.path[0].runtime = None;
-        assert!(Input::Press.needs_region(&next.target.path[0]));
+        assert!(zoom.needs_region(next.target.region_control(), &next.target.path[0]));
+    }
+
+    #[test]
+    fn a_control_id_cannot_stand_in_for_a_missing_focused_child_id() {
+        let mut focus = chart().target;
+        focus.point = None;
+        focus.path[0].focused = true;
+        focus.path[1].runtime = Some(2);
+        assert_eq!(focus.control(), 1);
+        let zoom = Input::press(&[(0xA2, false), (0xBB, false)]);
+        assert!(zoom.needs_region(focus.region_control(), &focus.path[0]));
+        focus.path[0].runtime = Some(1);
+        assert!(!zoom.needs_region(focus.region_control(), &focus.path[0]));
+        focus.path[1].runtime = None;
+        assert!(zoom.needs_region(focus.region_control(), &focus.path[0]));
     }
 
     fn focused_button() -> Observation<u32> {
