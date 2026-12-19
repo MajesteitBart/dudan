@@ -396,13 +396,13 @@ class LiveFlowTest {
         }
     }
 
-    @Test fun partialRowsKeepNormalImageDetailWhileAnEmptyTimeoutNeedsHighDetail() {
-        for (partial in listOf(true, false)) {
+    @Test fun uiaTimeoutUsesHighDetailEvenWhenSomeControlsAreAvailable() {
+        for ((partial, timedOut) in listOf(true to true, false to true, true to false)) {
             val base = FakeLiveHelper(capabilities = setOf("uia"))
             if (partial) base.uiElements.add(HelperUiElement(17, "Current transects", "link"))
             val helper = object : LiveHelper by base {
                 override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long) =
-                    base.listUiElements(hwnd, maxElements, timeoutMs).copy(truncated = true, timedOut = true)
+                    base.listUiElements(hwnd, maxElements, timeoutMs).copy(truncated = true, timedOut = timedOut)
             }
             val detail = CompletableDeferred<String>()
             journey(helper, inspectPlan = { body ->
@@ -413,7 +413,7 @@ class LiveFlowTest {
                 script.responses.add("ask \"Where next?\"")
                 speech.finish("Bring up the depth profiles")
                 until { script.plans.isNotEmpty() }
-                assertEquals(if (partial) "low" else "high", detail.await())
+                assertEquals(if (timedOut) "high" else "low", detail.await())
                 assertEquals(partial, script.plans.single().contains("Current transects"))
             }
         }

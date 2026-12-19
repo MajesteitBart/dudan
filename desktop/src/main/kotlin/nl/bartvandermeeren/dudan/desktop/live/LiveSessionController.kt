@@ -2898,7 +2898,8 @@ class LiveSessionController(
             sourceJpeg = detail?.frame?.jpegB64 ?: if (run.task.notes.isNotBlank()) run.task.sourceFor(frame) else null,
             inspectedRegion = detail?.box,
             stalled = run.stalled,
-            imageDetail = if (run.currentUiElements.isEmpty() || run.executor.lastWasCoordinateClick ||
+            imageDetail = if (run.currentUiElements.isEmpty() || uiaResult?.timedOut == true ||
+                run.executor.lastWasCoordinateClick ||
                 run.stalled || run.executor.issue != null || run.sendingMessage ||
                 run.decisionRisk == ActionRisk.Irreversible) "high" else "low",
             taskNotes = run.task.notes,
