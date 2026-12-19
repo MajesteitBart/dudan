@@ -801,8 +801,24 @@ class JevDecisionsTest {
         for (kind in listOf("other", "instruction", "aside", "content")) {
             val result = gate { 200 to payloads.last().jevReply("refinement", probability = 0.46,
                 dictationTurn = kind, dictationProbability = 0.48) }.evaluate(turn, prefs.copy(openAiApiKey = ""))
-            assertEquals(kind, if (kind == "content") ConversationIntent.Dictate else ConversationIntent.Ignore, result.intent)
-            assertEquals(kind, kind != "content", result.needsRepeat)
+            assertEquals(kind, ConversationIntent.Ignore, result.intent)
+            assertTrue(kind, result.needsRepeat)
+        }
+    }
+
+    @Test fun anUncertainAnswerToARequestForTextNeedsIndependentConfirmation() = runBlocking {
+        val turn = input.copy(acting = false, utterance = "The gate is green.",
+            conversation = input.conversation!!.copy(pendingQuestion = "What text?", pendingDetail = MissingDetail.Content))
+        for ((intent, probability) in listOf("refinement" to 0.96, "dictation" to 0.48)) {
+            val result = gate { url ->
+                if (url == openAi) 200 to judgment("Dictate", 0.97)
+                else 200 to payloads.last().jevReply(intent, probability = probability,
+                    dictationTurn = "content", dictationProbability = 0.51)
+            }.evaluate(turn, prefs)
+            assertEquals(listOf(direct, openAi), sent.takeLast(2))
+            assertEquals(RouteReason.SecondOpinion, result.reason)
+            assertEquals(ConversationIntent.Dictate, result.intent)
+            assertEquals(DictationMode.RequestedText, result.dictationMode)
         }
     }
 

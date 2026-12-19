@@ -22,7 +22,7 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
         prefs: LivePrefs,
         input: DecisionInput,
         split: Pair<String, String>?,
-        openAiPayload: () -> JsonObject,
+        openAiPayload: (DictationMode?) -> JsonObject,
         choices: Set<String>,
         read: (JsonObject, String) -> DecisionOutput,
     ): DecisionOutput {
@@ -85,7 +85,7 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
         suspend fun askOpenAi(): DecisionOutput {
             check(openAi.isNotEmpty()) { "No available conversation decision service" }
             val base = prefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }.trimEnd('/')
-            val payload = openAiPayload()
+            val payload = openAiPayload(first?.dictationMode)
             return lastAttempt.decisionResponse(egress, "decision.conversation", request("$base/decisions", openAi),
                 payload, "openai-decisions", ctx.onOpenAiAttempt) { raw ->
                 val answer = Json.parseToJsonElement(raw).jsonObject.getValue("answers").jsonArray.single().jsonObject
@@ -130,6 +130,8 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
         val result = when {
             // A Return maps to Replace, but only Jev checked a separate place probability.
             !confident || second.returnGoalId != null -> first
+            second.intent == ConversationIntent.Dictate && second.risk == ActionRisk.Safe && first.dictationMode != null ->
+                second.copy(dictationMode = first.dictationMode)
             second.intent == ConversationIntent.Retarget ->
                 second.copy(intent = ConversationIntent.Cancel, risk = ActionRisk.Safe)
             second.risk == ActionRisk.Safe && second.intent in routineIntents -> second

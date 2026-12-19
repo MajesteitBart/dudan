@@ -88,8 +88,8 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         ) {
             put("content", "The pending question asks what to type and this supplies it, or this is more text for the current dictation. Include quoted orders, names and ordinary prose.")
             if (ctx.previousWasDictation) {
-                put("paragraph", "Start a new paragraph in the current text.")
-                put("line", "Start a new line in the current text.")
+                put("paragraph", "Start a new paragraph in the current text, optionally followed by more dictated words.")
+                put("line", "Start a new line in the current text, optionally followed by more dictated words.")
             }
             put("withdraw", "Stop or abandon the task.")
             put("aside", "An aside or reflection outside the text.")
@@ -269,18 +269,11 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val route = when {
             intent.name == "withdraw" || kind == "withdraw" -> "Cancel"
             kind == "other" || kind == "instruction" -> return null
-            ctx.awaitingText && kind == null -> when (clear) {
-                null -> if (relation.name in setOf("content", "paragraph", "line")) "Dictate" else "Ignore"
-                "dictation", "refinement" -> "Dictate"
-                else -> "Ignore"
-            }
+            kind == null -> "Ignore"
             kind == "other_person" || clear == "other_person" -> "SideTalk"
             kind == "aside" -> "Ignore"
             clear in setOf("redirection", "hide", "end") -> return null
             kind in setOf("content", "paragraph", "line") -> "Dictate"
-            // A weak vote for more text conflicts with an apparent aside or command.
-            // Let the independent provider hear it before typing, delegating or ignoring.
-            kind == null && relation.name in setOf("content", "paragraph", "line") -> "Ignore"
             else -> return null
         }
         return buildJsonObject {
@@ -288,12 +281,17 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             put("probability", intent.probability)
             if (authorization >= MIN_AUTHORIZATION) put("authorizationDetected", true)
             if (route == "Ignore" && kind == null) put("needsRepeat", true)
-            if (route == "Dictate") put("dictationMode", when {
-                kind == "paragraph" -> DictationMode.Paragraph
-                kind == "line" -> DictationMode.Line
-                ctx.pendingQuestion.isNotBlank() -> DictationMode.RequestedText
-                else -> DictationMode.Continuation
-            }.name)
+            // On an uncertain turn this is a formatting candidate only. Ignore cannot type.
+            if (route == "Dictate" || kind == null) {
+                val mode = when {
+                    relation.name == "paragraph" -> DictationMode.Paragraph
+                    relation.name == "line" -> DictationMode.Line
+                    route != "Dictate" -> null
+                    ctx.pendingQuestion.isNotBlank() -> DictationMode.RequestedText
+                    else -> DictationMode.Continuation
+                }
+                if (mode != null) put("dictationMode", mode.name)
+            }
         }
     }
 
