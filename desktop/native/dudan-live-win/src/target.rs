@@ -16,6 +16,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub(crate) const STALE: &str = "stale frame: input target changed";
 type Point = Option<(i32, i32)>;
+
+impl Node {
+    // A row can reveal a different action under the pointer on hover.
+    // Only compact named controls can replace their decorative children.
+    pub(crate) fn allows_hover_repaint(&self) -> bool {
+        !self.name.is_empty()
+            && matches!(
+                self.role,
+                "button" | "link" | "checkbox" | "radio" | "menuitem"
+            )
+    }
+}
+
 struct Target {
     point: Point,
     foreground: u64,
@@ -37,12 +50,13 @@ impl Target {
 
     fn anchors(&self) -> impl Iterator<Item = (usize, &Node)> {
         let control = self.control();
+        let keep_leaf = self.point.is_none() || !self.path[control].allows_hover_repaint();
         self.path.iter().enumerate().filter(move |(i, node)| {
-            *i == control || *i + 1 == self.path.len() || node.layer != 0 || node.role == "document"
-                // The actual focused field must never change. An unnamed or
-                // canvas hit also lacks a named action to vouch for its leaf.
-                || *i == 0 && (self.point.is_none() || self.path[control].name.is_empty()
-                    || self.path[control].role == "document")
+            *i == control
+                || *i + 1 == self.path.len()
+                || node.layer != 0
+                || node.role == "document"
+                || *i == 0 && keep_leaf
         })
     }
 
@@ -551,6 +565,34 @@ mod tests {
         hover.target.path[1].role = "";
         hover.target.path[3].layer = 1;
         assert!(!saved.matches(7, 42, false, &hover, PartialEq::eq));
+    }
+
+    #[test]
+    fn hovering_a_named_row_cannot_redirect_the_click_to_a_new_small_icon() {
+        for role in ["listitem", "treeitem"] {
+            let mut row = chart();
+            row.target.path.remove(0);
+            row.elements.remove(0);
+            row.target.path[0].role = role;
+            let saved = Saved {
+                token: 7,
+                gen: 42,
+                observation: row,
+            };
+            assert!(saved.matches(7, 42, false, &saved.observation, PartialEq::eq));
+            let mut hover = chart();
+            hover.target.path[1].role = role;
+            let icon = &mut hover.target.path[0];
+            icon.rect = crate::protocol::RectDto {
+                x: -48,
+                y: 4,
+                width: 16,
+                height: 16,
+            };
+            assert!(icon.contains((-40, 12)));
+            assert_eq!(hover.target.control(), 1);
+            assert!(!saved.matches(7, 42, false, &hover, PartialEq::eq));
+        }
     }
 
     #[test]

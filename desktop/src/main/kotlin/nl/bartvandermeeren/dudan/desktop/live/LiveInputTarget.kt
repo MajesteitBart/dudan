@@ -116,8 +116,9 @@ private fun LiveCommand.canRecoverFocus(): Boolean = when (this) {
     else -> false
 }
 
-private val focusNavigation = setOf(
-    "tab", "shift+tab", "up", "down", "left", "right", "pageup", "pagedown", "home", "end",
+private val focusTraversal = setOf("tab", "shift+tab")
+private val focusNavigation = focusTraversal + setOf(
+    "up", "down", "left", "right", "pageup", "pagedown", "home", "end",
     "ctrl+a", "ctrl+l", "ctrl+f",
 )
 
@@ -148,6 +149,10 @@ internal suspend fun LiveHelper.plannedInputTarget(
             val fresh = inspectTarget(generation, null)
             check(fresh.hwnd == frame.foregroundHwnd && !fresh.inDialog && fresh.dialog.isBlank()) { STALE_TARGET }
             check(command !is LiveCommand.TypeText || fresh.acceptsPlainText()) { STALE_TARGET }
+            // Arrows and paging can change the value of a selector or slider.
+            if (command is LiveCommand.Press && LiveKeys.normalize(command.chord) !in focusTraversal) {
+                check(fresh.role == "edit" || fresh.role == "document") { STALE_TARGET }
+            }
             fresh
         }
     }

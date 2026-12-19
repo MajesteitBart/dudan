@@ -20,7 +20,9 @@ When reusing a streamed frame, pass its ID as `source_frame` to `authorize_turn`
 
 The `target_region` capability binds a guarded snapshot or the exact `source_frame` to the input ticket. The helper keeps two recent masked overviews and pins the one used by the current ticket. If the requested source has expired, take a fresh guarded snapshot. For a known control pass its `control_type` to `inspect_target` so that a composite can be resolved through its native editor or arrow. Match the returned `runtime_id` against the inventory when available. Send the resulting `target_token` with the input.
 
-Before moving the pointer, the helper checks a small crop against the original overview. At dispatch it rechecks the native control, document, dialog and window, allowing the same named control to repaint on hover. Keyboard input checks the focused element and its neighborhood. The client also checks the full frame for approvals and irreversible actions.
+Before moving the pointer, the helper checks a small crop against the original overview. At dispatch it rechecks the native control, document, dialog and window. Named buttons, links, checkboxes, radio buttons and menu items can repaint on hover. Rows must retain the original child under the pointer and pass the full crop comparison.
+
+Keyboard input checks the focused element and its neighborhood. If focus was missing at planning time, the client can recover Tab and Shift+Tab on a non-dialog control. Other recoverable navigation keys require an edit or document control. The client also checks the full frame for approvals and irreversible actions.
 
 The Windows client starts the helper with `--priority-control`. Ordinary requests and frames use stdin and stdout. The `ready` message includes a `control_thread` ID. Post `WM_APP + 0xd4` to that thread with the last revoked generation in `wParam` and the request ID in `lParam`. This channel can only revoke input. Read stderr concurrently for `revoked` acknowledgements, takeover events, control responses and `worker_restart` notices. Without this flag the helper keeps its single JSONL output.
 

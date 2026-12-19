@@ -78,7 +78,7 @@ impl View {
 
     // Before moving, compare the whole neighborhood. After moving, UIA must
     // prove the same named control and all modal/document boundaries. Only
-    // that control can change color on hover. Canvas hits get no exemption.
+    // compact controls can change color. Rows can reveal new actions.
     pub fn check(&self, point: Option<(i32, i32)>, control: Option<&Node>) -> Result<(), String> {
         let center = match point {
             Some(p) => p,
@@ -102,11 +102,7 @@ impl View {
         .map_err(|_| STALE)?;
         privacy::frame::mask_region(area, &self.hidden, &mut pixels);
         let hover = control
-            .filter(|n| {
-                point.is_some()
-                    && !n.name.is_empty()
-                    && !matches!(n.role, "" | "document" | "heading")
-            })
+            .filter(|n| point.is_some() && n.allows_hover_repaint())
             .map(|n| n.rect);
         if !self.matches(&patch, &pixels, hover, point.is_none())
             || unsafe { GetForegroundWindow() }.0 as usize as u64 != self.foreground

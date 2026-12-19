@@ -261,6 +261,22 @@ class LiveInputTargetTest {
         stale { helper.plannedInputTarget(LiveCommand.TypeText("x"), frame, emptyList(), null, 31, observation) }
     }
 
+    @Test fun recoveredNavigationCannotChangeAnUnobservedSelectionOrValue() = runTest {
+        suspend fun recover(key: String) =
+            helper.plannedInputTarget(LiveCommand.Press(key), frame, emptyList(), null, 31, observation)
+        val navigation = listOf("up", "arrowdown", "left", "right", "pgup", "pagedown", "home", "end", "ctrl+a", "ctrl+l", "ctrl+f")
+        for (role in listOf("combobox", "listitem", "radio", "slider", "unknown")) {
+            observed = observed.copy(role = role, dialog = "")
+            for (key in navigation) stale { recover(key) }
+            assertEquals(observed, recover("tab"))
+            assertEquals(observed, recover("shift+tab"))
+        }
+        for (role in listOf("edit", "document")) {
+            observed = observed.copy(role = role, dialog = "")
+            for (key in navigation) assertEquals(observed, recover(key))
+        }
+    }
+
     @Test fun aGenericDocumentNeedsPositiveEvidenceThatItCanAcceptText() = runTest {
         observed = observed.copy(role = "document", dialog = "")
         suspend fun type() = helper.plannedInputTarget(LiveCommand.TypeText("north"), frame, emptyList(), null, 31, observation)
