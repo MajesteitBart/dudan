@@ -54,7 +54,7 @@ class LocalCommandGrammar {
         // Check existing LiveCommand matches first (macros, typing, chords, tabs, tiling, focus, etc.).
         match(trimmed)?.let { return LocalActionResult.Commands(it) }
 
-        val stripped = stripTrailingPoliteFillers(stripLeadingFillers(trimmed))
+        val stripped = cleanCommand(stripLeadingFillers(trimmed))
         if (stripped.isEmpty()) return null
 
         // Avoid hijacking multi-clause utterances into a single-target URL or app launch.
@@ -104,21 +104,28 @@ class LocalCommandGrammar {
             }
         }
 
+        if (stripped.contains("excel", ignoreCase = true)) {
+            spokenExcelTable(stripped)?.let { return listOf(it) }
+            spokenExcelChart(stripped)?.let { return listOf(it) }
+        }
+
         // Literal typing: "type hello world" / "typ hallo wereld" (preserves original casing)
         TYPE_PREFIX.matchEntire(stripped)?.let { m ->
             val text = m.groupValues[2].trim()
-            if (text.isNotEmpty()) return listOf(LiveCommand.TypeText(text))
+            if (text.isEmpty() || !isDirectDictation(stripped)) return null
+            return listOf(LiveCommand.TypeText(text))
         }
 
         // Strip trailing polite fillers ("please", "alsjeblieft") for non-typing commands.
-        val cleanCommand = stripTrailingPoliteFillers(stripped)
+        val cleanCommand = cleanCommand(stripped)
         if (cleanCommand.isEmpty()) return null
         val norm = normalize(cleanCommand)
 
         // Direct key chord: "press ctrl+shift+t" / "druk op alt+tab"
         PRESS_PREFIX.matchEntire(cleanCommand)?.let { m ->
             val chord = m.groupValues[2].trim().replace(' ', '+')
-            if (chord.isNotEmpty()) return listOf(LiveCommand.Press(chord))
+            // "Press Downloads" and "druk op de knop" refer to controls, not keys.
+            if (chord.split('+').all { KEY_NAME.matches(it) }) return listOf(LiveCommand.Press(chord))
         }
 
         // Check fixed EN/NL command phrases (including filler-cleaned variant such as "scroll even naar beneden").
@@ -219,7 +226,7 @@ class LocalCommandGrammar {
         "close tab", "close this tab", "sluit tab", "sluit tabblad", "sluit dit tabblad", "tabblad sluiten", "dit tabblad sluiten" ->
             listOf(LiveCommand.Press("ctrl+w"))
         "reopen tab", "reopen closed tab", "heropen tab", "heropen tabblad" -> listOf(LiveCommand.Press("ctrl+shift+t"))
-        "go back", "back", "ga terug", "terug", "teruggaan", "terug gaan" -> listOf(LiveCommand.Press("alt+left"))
+        "go back", "ga terug", "teruggaan", "terug gaan" -> listOf(LiveCommand.Press("alt+left"))
         "go forward", "forward", "ga vooruit", "vooruit" -> listOf(LiveCommand.Press("alt+right"))
         "refresh", "reload", "reload page", "ververs", "vernieuwen", "herlaad", "herladen" -> listOf(LiveCommand.Press("ctrl+r"))
         "address bar", "url bar", "focus url", "adresbalk" -> listOf(LiveCommand.Press("ctrl+l"))
@@ -233,9 +240,9 @@ class LocalCommandGrammar {
         "put on the right", "put it on the right", "put this on the right", "tile right", "snap right",
         "move window right", "snap window right", "tile to the right",
         -> listOf(LiveCommand.Press("win+right"))
-        "zoom in", "zoom in a little", "zoom in a bit", "zoom een beetje in", "iets inzoomen", "inzoomen", "groter" ->
+        "zoom in", "zoom in a little", "zoom in a bit", "zoom een beetje in", "iets inzoomen", "inzoomen" ->
             listOf(LiveCommand.Press("ctrl+plus"))
-        "zoom out", "zoom uit", "zoom out a little", "zoom out a bit", "zoom een beetje uit", "iets uitzoomen", "uitzoomen", "kleiner" ->
+        "zoom out", "zoom uit", "zoom out a little", "zoom out a bit", "zoom een beetje uit", "iets uitzoomen", "uitzoomen" ->
             listOf(LiveCommand.Press("ctrl+minus"))
         "reset zoom", "zoom reset", "standaard zoom" -> listOf(LiveCommand.Press("ctrl+0"))
         "fullscreen", "full screen", "toggle fullscreen", "volledig scherm" -> listOf(LiveCommand.Press("f11"))
@@ -254,9 +261,9 @@ class LocalCommandGrammar {
         "paste", "plak", "plakken" -> listOf(LiveCommand.Press("ctrl+v"))
         "cut", "knip", "knippen" -> listOf(LiveCommand.Press("ctrl+x"))
         "undo", "ongedaan maken" -> listOf(LiveCommand.Press("ctrl+z"))
-        "redo", "opnieuw" -> listOf(LiveCommand.Press("ctrl+y"))
-        "select all", "alles selecteren" -> listOf(LiveCommand.Press("ctrl+a"))
-        "save", "opslaan" -> listOf(LiveCommand.Press("ctrl+s"))
+        "redo", "opnieuw uitvoeren" -> listOf(LiveCommand.Press("ctrl+y"))
+        "select all", "selecteer alles", "alles selecteren" -> listOf(LiveCommand.Press("ctrl+a"))
+        "save", "sla op", "opslaan" -> listOf(LiveCommand.Press("ctrl+s"))
         "find", "find on page", "zoek op pagina" -> listOf(LiveCommand.Press("ctrl+f"))
         "enter", "press enter", "hit enter", "druk op enter" -> listOf(LiveCommand.Press("enter"))
         "escape", "press escape", "esc", "druk op escape" -> listOf(LiveCommand.Press("esc"))
@@ -322,7 +329,24 @@ class LocalCommandGrammar {
         private val LEARN_EN = Regex("""(?i)^when i say ["']?(.+?)["']?\s+(?:do|run|press)\s+(.+)$""")
         private val LEARN_NL = Regex("""(?i)^als ik zeg ["']?(.+?)["']?\s+(?:doe|voer uit)\s+(.+)$""")
         private val TYPE_PREFIX = Regex("""(?i)^(type|typ)\s+(.+)$""")
+        // Dictation into an app or field requires the planner to locate the destination first.
+        // When “in” might be part of the text itself, leave that distinction to the planner.
+        private val TYPE_DESTINATION = Regex("""(?i)\b(?:into|in|on|op)\b""")
+        private val TYPE_CONTINUATION = Regex(
+            """(?i)(?:\b(?:and|en|then|dan|daarna|vervolgens)|[,;.!?])\s+(?:(?:then|dan)\s+)?""" +
+                """(?:press|hit|click|open|go to|switch|send|save|druk|klik|ga naar|verstuur|stuur|sla)\b""",
+        )
+
+        internal fun isDirectDictation(text: String): Boolean =
+            !TYPE_DESTINATION.containsMatchIn(text) && !TYPE_CONTINUATION.containsMatchIn(text)
+
         private val PRESS_PREFIX = Regex("""(?i)^(press|hit|druk op)\s+([a-z0-9_+ -]{1,32})$""")
+        private val KEY_NAME = Regex(
+            """(?i)[a-z0-9-]|f(?:[1-9]|1\d|2[0-4])|(?:right_?|r|l)?(?:ctrl|alt|shift|win)|control|option|altgr|meta|super|cmd|command|""" +
+                """enter|ret(?:urn)?|esc(?:ape)?|tab|space(?:bar)?|backspace|bksp|bs|del(?:ete)?|ins(?:ert)?|home|end|page_?(?:up|down)|""" +
+                """pgup|pgdn|(?:arrow_?)?(?:up|down|left|right)|plus|equals?|minus|dash|comma|period|dot|slash|backslash|semicolon|""" +
+                """quote|apostrophe|[lr]bracket|(?:open|close)bracket|grave|backquote|tilde|caps_?lock|printscreen|prtsc|snapshot|pause|break""",
+        )
         private val FOCUS_PREFIX = Regex("""(?i)^(switch to|focus|go to window|ga naar|wissel naar)\s+(.+)$""")
         private val URL_NAV_PREFIX = Regex("""(?i)^(ga naar|naar|go to|navigate to|open|browse to)\s+(.+)$""")
         private val OPEN_APP_PREFIX = Regex("""(?i)^(open|start|launch|openen)\s+(.+)$""")
@@ -335,12 +359,16 @@ class LocalCommandGrammar {
         private val LEADING_TARGET_ARTICLE = Regex("""(?i)^(?:de|het|the|my|mijn|een|a|an)\s+""")
 
         private val LEADING_FILLER_STEP = Regex(
-            """(?i)^(?:hey\s+dudan|dudan|ja|oké|oke|okay|ok|nou|eh|uh|um|well|so|dus|kun\s+je|kan\s+je|wil\s+je|zou\s+je|can\s+you|could\s+you|would\s+you|please|alsjeblieft|alstublieft|even|nu|just)(?:[,:\s]+|$)""",
+            """(?i)^(?:hey\s+dudan|dudan|ja|oké|oke|okay|ok|nou|eh|uh|um|well|so|dus|""" +
+                """(?:kun|kan|wil|zou)\s+(?:je|jij)|(?:kunt|wilt|zou)\s+u|(?:can|could|would|will)\s+you|""" +
+                """please|alsjeblieft|alstublieft|even|effe|graag|nu|just|voor\s+(?:mij|me))(?:[,:\s]+|$)""",
         )
         private val TRAILING_POLITE_FILLER = Regex(
-            """(?i)[,\s]+(?:please|alsjeblieft|alstublieft|even|eens|maar|voor\s+mij|for\s+me)[.?!]*$""",
+            """(?i)[,\s]+(?:please|alsjeblieft|alstublieft|even|eens|maar|nu|now|voor\s+(?:mij|me)|for\s+me)[.?!]*$""",
         )
         private val INNER_SOFT_FILLER = Regex("""(?i)\b(?:even|eens|please|alsjeblieft|alstublieft|maar)\b""")
+        private val DUTCH_LAUNCH = Regex("""(?i)^(.+?)\s+(?:(?:willen|kunnen)\s+)?(openen|starten|opstarten)$""")
+        private val LAUNCH_FILLER = Regex("""(?i)^(open|start|launch)\s+(?:even|effe|eens|please|alsjeblieft|alstublieft)\s+""")
         private val CONTAINS_MULTI_CLAUSE = Regex("""(?i)\b(?:and|en|meanwhile|ondertussen|intussen|then|daarna)\b""")
 
         private val SPOKEN_DOT_WORD = Regex("""(?i)[,\s]+(?:punt|dot)[,\s.]*""")
@@ -354,42 +382,63 @@ class LocalCommandGrammar {
             "marktplaats" to ("https://marktplaats.nl" to "Marktplaats"),
             "gmail" to ("https://mail.google.com" to "Gmail"),
             "youtube" to ("https://youtube.com" to "YouTube"),
+            "wikipedia" to ("https://www.wikipedia.org" to "Wikipedia"),
             "google" to ("https://google.com" to "Google"),
             "linear" to ("https://linear.app" to "Linear"),
             "notion" to ("https://notion.so" to "Notion"),
             "chatgpt" to ("https://chatgpt.com" to "ChatGPT"),
         )
 
-        private val KNOWN_APPS: Map<String, LocalActionResult.LaunchApp> = mapOf(
-            "browser" to LocalActionResult.LaunchApp(
-                appId = "browser",
-                executableOrUri = "https://",
-                windowHints = listOf("zen", "chrome", "msedge", "edge", "firefox", "brave", "arc"),
-                displayLabel = "Browser",
-            ),
-            "zen" to LocalActionResult.LaunchApp("browser", "https://", listOf("zen", "zen browser"), "Zen Browser"),
-            "zen browser" to LocalActionResult.LaunchApp("browser", "https://", listOf("zen", "zen browser"), "Zen Browser"),
-            "chrome" to LocalActionResult.LaunchApp("chrome", "chrome", listOf("chrome", "google chrome"), "Chrome"),
-            "google chrome" to LocalActionResult.LaunchApp("chrome", "chrome", listOf("chrome", "google chrome"), "Chrome"),
-            "edge" to LocalActionResult.LaunchApp("edge", "msedge", listOf("msedge", "edge", "microsoft edge"), "Edge"),
-            "microsoft edge" to LocalActionResult.LaunchApp("edge", "msedge", listOf("msedge", "edge", "microsoft edge"), "Edge"),
-            "kladblok" to LocalActionResult.LaunchApp("notepad", "notepad.exe", listOf("notepad", "kladblok"), "Notepad"),
-            "notepad" to LocalActionResult.LaunchApp("notepad", "notepad.exe", listOf("notepad", "kladblok"), "Notepad"),
-            "obsidian" to LocalActionResult.LaunchApp("obsidian", "obsidian://", listOf("obsidian"), "Obsidian"),
-            "excalidraw" to LocalActionResult.LaunchApp("excalidraw", "https://excalidraw.com", listOf("excalidraw"), "Excalidraw"),
-            "vs code" to LocalActionResult.LaunchApp("vscode", "code", listOf("visual studio code", "code"), "VS Code"),
-            "vscode" to LocalActionResult.LaunchApp("vscode", "code", listOf("visual studio code", "code"), "VS Code"),
-            "visual studio code" to LocalActionResult.LaunchApp("vscode", "code", listOf("visual studio code", "code"), "VS Code"),
-            "powershell" to LocalActionResult.LaunchApp("terminal", "wt", listOf("windows terminal", "powershell", "terminal"), "PowerShell"),
-            "terminal" to LocalActionResult.LaunchApp("terminal", "wt", listOf("windows terminal", "powershell", "terminal"), "Terminal"),
-            "instellingen" to LocalActionResult.LaunchApp("settings", "ms-settings:", listOf("settings", "instellingen"), "Settings"),
-            "settings" to LocalActionResult.LaunchApp("settings", "ms-settings:", listOf("settings", "instellingen"), "Settings"),
-            "verkenner" to LocalActionResult.LaunchApp("explorer", "explorer.exe", listOf("explorer", "file explorer", "verkenner"), "Explorer"),
-            "explorer" to LocalActionResult.LaunchApp("explorer", "explorer.exe", listOf("explorer", "file explorer", "verkenner"), "Explorer"),
-            "file explorer" to LocalActionResult.LaunchApp("explorer", "explorer.exe", listOf("explorer", "file explorer", "verkenner"), "Explorer"),
-            "rekenmachine" to LocalActionResult.LaunchApp("calculator", "calc.exe", listOf("calculator", "rekenmachine"), "Calculator"),
-            "calculator" to LocalActionResult.LaunchApp("calculator", "calc.exe", listOf("calculator", "rekenmachine"), "Calculator"),
-        )
+        // Keep canonical IDs aligned with validate_launch_target in dudan-live-win/src/input.rs.
+        // Match spoken aliases separately from process and window hints ("olk", "winword", ...).
+        private val KNOWN_APPS = buildMap<String, LocalActionResult.LaunchApp> {
+            fun app(
+                id: String,
+                executable: String,
+                label: String,
+                hints: List<String> = listOf(id),
+                vararg aliases: String,
+            ) {
+                val launch = LocalActionResult.LaunchApp(id, executable, hints, label)
+                put(label.lowercase(), launch)
+                aliases.forEach { put(it, launch) }
+            }
+            app("tldraw", "tldraw", "tldraw", listOf("tldraw office", "tldraw offline", "tldraw"), "tldraw office", "tldraw offline")
+            app("browser", "https://", "Browser", listOf("zen", "chrome", "msedge", "edge", "firefox", "brave", "arc"))
+            app("browser", "https://", "Zen Browser", listOf("zen", "zen browser"), "zen")
+            app("chrome", "chrome.exe", "Chrome", listOf("chrome", "google chrome"), "google chrome")
+            app("edge", "msedge.exe", "Edge", listOf("msedge", "edge", "microsoft edge"), "msedge", "microsoft edge")
+            app("firefox", "firefox.exe", "Firefox", listOf("firefox"), "mozilla firefox")
+            app("brave", "brave.exe", "Brave", listOf("brave"), "brave browser")
+            app("notepad", "notepad.exe", "Notepad", listOf("notepad", "kladblok"), "kladblok")
+            app("obsidian", "obsidian://", "Obsidian")
+            app("excalidraw", "https://excalidraw.com", "Excalidraw")
+            app("vscode", "code", "VS Code", listOf("visual studio code", "code"), "vscode", "visual studio code")
+            val terminal = listOf("windows terminal", "powershell", "terminal")
+            app("terminal", "wt.exe", "PowerShell", terminal)
+            app("terminal", "wt.exe", "Terminal", terminal, "windows terminal", "wt")
+            // Bare "settings" usually refers to the current app.
+            app("settings", "ms-settings:", "Windows Settings", listOf("systemsettings", "windows settings", "windows-instellingen"),
+                "windows instellingen", "windows-instellingen", "windows-settings")
+            app("explorer", "explorer.exe", "Explorer", listOf("explorer", "file explorer", "verkenner"), "file explorer", "verkenner")
+            app("calculator", "calc.exe", "Calculator", listOf("calculator", "rekenmachine"), "rekenmachine", "calc")
+            app("outlook", "outlook.exe", "Outlook", listOf("outlook", "olk"), "microsoft outlook")
+            app("word", "winword.exe", "Word", listOf("winword", "microsoft word"), "microsoft word")
+            app("excel", "excel.exe", "Excel", listOf("excel"), "microsoft excel")
+            app("powerpoint", "powerpnt.exe", "PowerPoint", listOf("powerpnt", "powerpoint"), "power point", "microsoft powerpoint")
+            app("teams", "msteams:", "Teams", listOf("teams", "ms-teams"), "microsoft teams")
+            app("slack", "slack:", "Slack")
+            app("spotify", "spotify:", "Spotify")
+            app("whatsapp", "whatsapp:", "WhatsApp")
+            app("discord", "discord:", "Discord")
+            app("figma", "figma:", "Figma")
+            app("linear", "linear:", "Linear")
+            app("notion", "notion:", "Notion")
+            app("paint", "mspaint.exe", "Paint", listOf("mspaint", "paint"), "mspaint", "microsoft paint")
+            app("taskmgr", "taskmgr.exe", "Task Manager", listOf("taskmgr", "task manager", "taakbeheer"), "taakbeheer", "taskmgr")
+            app("snip", "ms-screenclip:", "Snipping Tool", listOf("snippingtool", "snipping tool", "knipprogramma"),
+                "knipprogramma", "snippingtool", "snip")
+        }
 
         private val CANVAS_MOVE_VERBS = setOf("move", "sleep", "schuif")
         private val PRONOUN_TILING_TARGETS = setOf(
@@ -404,6 +453,19 @@ class LocalCommandGrammar {
         private val NON_TILING_TARGETS = setOf(
             "mouse", "muis", "cursor", "pointer",
         )
+
+        internal val launchAliases: String by lazy { KNOWN_APPS.values.map { it.appId }.distinct().joinToString() }
+
+        private val nextClause = Regex("""(?i)[.,;!]\s+|\s+(?:and|en|then|daarna)\s+""")
+
+        internal fun leadingClause(text: String): String? =
+            nextClause.find(text)?.let { text.take(it.range.first) }
+
+        /** A local pause may move focus to an existing app, never launch it or type ahead. */
+        internal fun localFocusTarget(text: String): LocalActionResult.LaunchApp? {
+            val target = FOCUS_PREFIX.matchEntire(text.trimEnd('.', '!'))?.groupValues?.get(2) ?: return null
+            return lookupKnownApp(target)?.takeIf { it.executableOrUri.endsWith(".exe") }
+        }
 
         internal fun lookupKnownApp(rawTarget: String): LocalActionResult.LaunchApp? {
             val rawNorm = normalize(rawTarget)
@@ -456,6 +518,17 @@ class LocalCommandGrammar {
                 current = next
             }
             return current
+        }
+
+        private fun cleanCommand(stripped: String): String {
+            val command = stripTrailingPoliteFillers(stripped).trimEnd('.', '?', '!')
+            // “Kun je Kladblok even openen?” and “Open even Kladblok” name the same target.
+            DUTCH_LAUNCH.matchEntire(command)?.let { m ->
+                val target = stripTrailingPoliteFillers(m.groupValues[1])
+                val verb = if (m.groupValues[2].equals("openen", ignoreCase = true)) "open" else "start"
+                return "$verb $target"
+            }
+            return LAUNCH_FILLER.replaceFirst(command, "$1 ")
         }
 
         private fun removeInnerSoftFillers(norm: String): String =

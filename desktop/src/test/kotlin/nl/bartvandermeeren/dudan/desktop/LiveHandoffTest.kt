@@ -30,6 +30,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import nl.bartvandermeeren.dudan.chat.ChatEngine
+import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.chat.FollowUpQueue
 import nl.bartvandermeeren.dudan.chat.FollowUpStore
 import nl.bartvandermeeren.dudan.chat.TurnOrigin
@@ -38,6 +39,7 @@ import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.placementAccount
 import nl.bartvandermeeren.dudan.desktop.live.AssignmentMatch
+import nl.bartvandermeeren.dudan.desktop.live.ClarkScreenshot
 import nl.bartvandermeeren.dudan.desktop.live.LIVE_CONTEXT_HEADER
 import nl.bartvandermeeren.dudan.desktop.live.LiveAssignment
 import nl.bartvandermeeren.dudan.desktop.live.LiveAssignmentRequest
@@ -70,6 +72,8 @@ class LiveHandoffTest {
     internal class Booper : Dispatcher() {
         val created = CopyOnWriteArrayList<String>()
         val runs = CopyOnWriteArrayList<JsonObject>()
+        val photos = CopyOnWriteArrayList<Pair<String, JsonObject>>()
+        var photoReply: ((String) -> String)? = null
         val keys = CopyOnWriteArrayList<String>()
         val steers = CopyOnWriteArrayList<Triple<String, String, String>>()
         val stoppedRuns = CopyOnWriteArrayList<String>()
@@ -109,6 +113,17 @@ class LiveHandoffTest {
                         }.toString()
                     }
                     json("""{"data":[$chats]}""")
+                }
+                path.endsWith("/chat/stream") -> {
+                    val id = path.split('/')[3]
+                    keys += request.getHeader("Idempotency-Key").orEmpty()
+                    photos += id to body()
+                    MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+                        photoReply?.invoke(id) ?: (
+                            "event: run.started\ndata: {\"session_id\":\"$id\",\"run_id\":\"photo1\"}\n\n" +
+                                "event: run.completed\ndata: {\"output\":\"Diagram reviewed\"}\n\n"
+                            ),
+                    )
                 }
                 path == "/v1/runs" -> {
                     keys += request.getHeader("Idempotency-Key").orEmpty()
@@ -343,6 +358,95 @@ class LiveHandoffTest {
                 withTimeout(8_000) { Fixture(url, scope).test() }
             } finally {
                 scope.cancel()
+            }
+        }
+    }
+
+    @Test fun followUpSpokenDuringChatCreationUsesTheFirstRunExactlyOnce() {
+        val mock = Booper().apply {
+            holdCreation = true
+            supportsSteer = true
+            firstRunDrops = true
+        }
+        exercise(mock) {
+            try {
+                val first = CompletableDeferred<LiveReceipt>()
+                val next = CompletableDeferred<LiveReceipt>()
+                val queued = binding.submit(deployment) { first.complete(it) }
+                while (mock.created.isEmpty()) delay(5)
+                assertEquals(queued, binding.submit(migration) { next.complete(it) })
+                assertEquals(queued, binding.submit(migration))
+                mock.allowCreation.countDown()
+                val accepted = LiveReceipt(LiveStatus.Accepted, queued.assignmentId)
+                assertEquals(accepted, first.await())
+                assertEquals(accepted, next.await())
+                assertEquals(accepted, binding.submit(migration))
+                assertEquals(listOf(queued.assignmentId), mock.created.toList())
+                assertEquals(1, mock.runs.size)
+                assertEquals(listOf("job1" to migration.brief), mock.steers.map { it.first to it.second })
+            } finally {
+                mock.allowCreation.countDown()
+                mock.release.countDown()
+            }
+        }
+    }
+
+    private fun photo(shared: () -> Boolean = { true }) = ClarkScreenshot(
+        PreparedImage(byteArrayOf(1, 2, 3), "data:image/jpeg;base64,AQID"), shared,
+    )
+
+    @Test fun photoFollowUpWaitsForActiveRunAndRecoversByIdWithoutResending() {
+        val mock = Booper().apply {
+            supportsSteer = true
+            firstRunDrops = true
+            photoReply = { id -> "event: run.started\ndata: {\"session_id\":\"$id\",\"run_id\":\"photo1\"}\n\n" }
+            runStatusOverrides["photo1"] = {
+                MockResponse().setBody("""{"status":"completed","output":"Recovered review"}""")
+            }
+        }
+        exercise(mock) {
+            val id = deliver(deployment).assignmentId!!
+            val receipt = CompletableDeferred<LiveReceipt>()
+            val follow = migration.copy(assignmentId = id, screenshot = photo())
+            binding.submit(follow) { receipt.complete(it) }
+            delay(60)
+            assertTrue(mock.steers.isEmpty() && mock.photos.isEmpty())
+            mock.release.countDown()
+            assertEquals(LiveReceipt(LiveStatus.Accepted, id), receipt.await())
+            assertEquals(id, mock.photos.single().first)
+            assertEquals(2, mock.keys.filter { it.startsWith("live-") }.distinct().size)
+            assertTrue(mock.steers.isEmpty())
+            engine.conversation(id).first { it.messages.lastOrNull()?.text == "Recovered review" }
+            assertEquals(1, mock.photos.size)
+            assertEquals(1, mock.runs.size)
+        }
+    }
+
+    @Test fun revokedScreenshotCannotLeaveWhileCreatingSession() {
+        val mock = Booper().apply { holdCreation = true }
+        exercise(mock) {
+            var shared = true
+            val receipt = CompletableDeferred<LiveReceipt>()
+            binding.submit(bug.copy(screenshot = photo { shared })) { receipt.complete(it) }
+            while (mock.created.isEmpty()) delay(5)
+            shared = false
+            mock.allowCreation.countDown()
+            assertEquals(LiveStatus.Unavailable, receipt.await().status)
+            assertTrue(mock.photos.isEmpty() && mock.runs.isEmpty())
+        }
+    }
+
+    @Test fun photoRequiresMatchingRunReceiptAndNeverReplays() {
+        for (opening in listOf("", "event: run.started\ndata: {\"session_id\":\"wrong\",\"run_id\":\"other\"}\n\n")) {
+            val mock = Booper().apply { photoReply = { opening } }
+            exercise(mock) {
+                val request = bug.copy(screenshot = photo())
+                val receipt = deliver(request)
+                assertEquals(LiveStatus.Uncertain, receipt.status)
+                assertEquals(receipt, binding.submit(request))
+                assertEquals(LiveStatus.Unavailable, binding.submit(migration.copy(assignmentId = receipt.assignmentId)).status)
+                assertEquals(1, mock.photos.size)
+                assertTrue(mock.runs.isEmpty())
             }
         }
     }

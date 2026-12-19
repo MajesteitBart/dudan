@@ -2,10 +2,15 @@ package nl.bartvandermeeren.dudan.desktop.live
 
 import java.security.MessageDigest
 import java.util.Base64
+import kotlin.coroutines.ContinuationInterceptor
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainCoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,6 +19,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Local, opt-in Windows visual context observer and bounded recall coordinator for Dudan Live.
@@ -36,11 +43,8 @@ import kotlinx.coroutines.sync.withLock
  * - [stop] / [stopNow] stops and clears a session while allowing a subsequent [start] on the same
  *   instance (pass `consentEpoch = grantConsent()` or `isConsentStillGranted` to also fence late
  *   starts across rapid stop/start toggles).
- * - Native helper ring note: [LiveHelper.stopStream] stops the Rust capture thread, but the current
- *   native `CaptureService` does not expose a `ring_clear` RPC and only frees its in-process ring
- *   when [LiveHelper.close] exits the helper process. This observer fences [recallFrameById] to
- *   frame IDs strictly newer than the pre-session high-water mark so pre-close / pre-revocation
- *   native ring frames cannot be recalled through it.
+ * - Native stream stop clears the helper ring. The session high-water mark also fences
+ *   earlier frames returned by a helper that retained its ring.
  */
 class LiveVisualObserver internal constructor(
     private val helper: LiveHelper,
@@ -78,6 +82,14 @@ class LiveVisualObserver internal constructor(
         }
     }
 
+    // Compose supplies Main.immediate. Keep its event loop free of base64 decoding,
+    // pixel comparisons and recall copies. Non-UI scopes retain their own dispatcher.
+    private val captureContext =
+        if (scope.coroutineContext[ContinuationInterceptor] is MainCoroutineDispatcher) Dispatchers.Default
+        else EmptyCoroutineContext
+
+    private class PendingFrame(val frame: HelperFrame, val epoch: Long)
+    private var pendingFrame: PendingFrame? = null
     private val lock = Any()
     private val streamMutex = Mutex()
     private var recall: ScreenRecall = recall
@@ -114,6 +126,7 @@ class LiveVisualObserver internal constructor(
     private var lastConfirmedAtMs: Long? = null
     private var lastRecallSampleMs: Long = Long.MIN_VALUE
 
+    private var cursorDrifted = false
     private var latestCursorActiveWindow: String? = null
     private var latestCursorActiveMonitor: Int? = null
     private var latestCursorAtMs: Long = Long.MIN_VALUE
@@ -224,6 +237,7 @@ class LiveVisualObserver internal constructor(
             heartbeatJob = null
             sessionGen++
             myGen = sessionGen
+            pendingFrame = null
             myConsentEpoch = currentConsentEpoch
             actionEpoch++
             consented = true
@@ -251,9 +265,41 @@ class LiveVisualObserver internal constructor(
         }
 
         // Subscribe synchronously with UNDISPATCHED so the initial FrameChanged event is never missed.
-        val collector = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            helper.events.collect { event ->
-                onHelperEvent(event, myGen)
+        val collector = scope.launch(captureContext, start = CoroutineStart.UNDISPATCHED) {
+            // Only images can be superseded. Never conflate takeover or disconnect events.
+            val frames = Channel<PendingFrame>(Channel.CONFLATED)
+            launch {
+                for (pending in frames) {
+                    ingestFrameInternal(
+                        frame = pending.frame,
+                        source = ObservationSource.StreamEvent,
+                        expectedSessionGen = myGen,
+                        countAsTargeted = false,
+                        expectedActionEpoch = pending.epoch,
+                        pending = pending,
+                    )
+                }
+            }
+            try {
+                helper.events.collect { event ->
+                    if (event is HelperEvent.FrameChanged) {
+                        synchronized(lock) {
+                            if (sessionGen != myGen || !isActivelyConsentedLocked()) return@synchronized
+                            val id = event.frame.frameId
+                            val lastId = latestObservation?.takeIf { it.sessionGen == myGen }?.frameId ?: 0L
+                            if (id > 0L && id <= maxOf(lastId, pendingFrame?.frame?.frameId ?: 0L)) {
+                                return@synchronized
+                            }
+                            val next = PendingFrame(event.frame, actionEpoch)
+                            pendingFrame = next
+                            frames.trySend(next)
+                        }
+                    } else {
+                        onHelperEvent(event, myGen)
+                    }
+                }
+            } finally {
+                frames.cancel()
             }
         }
         val registered = synchronized(lock) {
@@ -356,7 +402,7 @@ class LiveVisualObserver internal constructor(
         }
 
         if (config.heartbeatIntervalMs > 0L) {
-            val hb = scope.launch { runHeartbeatLoop(myGen, myConsentEpoch, isConsentStillGranted) }
+            val hb = scope.launch(captureContext) { runHeartbeatLoop(myGen, myConsentEpoch, isConsentStillGranted) }
             synchronized(lock) {
                 if (isStartStillCurrentLocked(myGen, myConsentEpoch, isConsentStillGranted)) {
                     heartbeatJob = hb
@@ -465,7 +511,7 @@ class LiveVisualObserver internal constructor(
         targetMonitor: Int? = null,
         requireWindows: Boolean = false,
     ): HelperFrame? = synchronized(lock) {
-        if (!isActivelyConsentedLocked()) return null
+        if (!isActivelyConsentedLocked() || !helper.isRunning || pendingFrame != null || cursorDrifted) return null
         val obs = latestObservation ?: return null
         val frame = latestHelperFrame ?: return null
         if (frame.jpegB64.isBlank()) return null
@@ -478,15 +524,33 @@ class LiveVisualObserver internal constructor(
         if (obs.sessionGen != sessionGen || obs.actionEpoch != actionEpoch) return null
         if (openGapSinceMs != null || gaps.any { it.endMs > obs.observedAtMs }) return null
         val now = nowMs()
-        if (obs.ageMs(now) > maxAgeMs.coerceAtLeast(0L)) return null
+        if (obs.totalVisualAgeMs(now) > maxAgeMs.coerceAtLeast(0L)) return null
         if (targetMonitor != null && obs.monitorIndex != targetMonitor) return null
         if (requireWindows && frame.windows == null) return null
-        val cursorIsNewer = latestCursorAtMs > obs.observedAtMs
-        if (cursorIsNewer) {
-            if (latestCursorActiveMonitor != null && latestCursorActiveMonitor != obs.monitorIndex) return null
-            if (latestCursorActiveWindow != null && latestCursorActiveWindow != obs.activeWindow) return null
-        }
         frame
+    }
+
+    /**
+     * Native stream frames omit window enumeration. Enrich only a planning candidate
+     * and discard it if the foreground, monitor or frame changes while the RPC runs.
+     * The caller still needs a fresh matching input lease.
+     */
+    internal suspend fun planningFrame(targetMonitor: Int?, maxAgeMs: Long = 120L): HelperFrame? {
+        val frame = freshFrameIfRecent(maxAgeMs, targetMonitor) ?: return null
+        if (frame.foregroundHwnd == 0L) return null
+        val windows = frame.windows ?: try {
+            withTimeoutOrNull(minOf(maxAgeMs, 50L)) { helper.listWindows() } ?: return null
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            return null
+        }
+        val focused = windows.singleOrNull { it.focused } ?: return null
+        if (focused.hwnd != frame.foregroundHwnd || focused.title != frame.activeWindow ||
+            focused.process != frame.activeProcess || focused.monitorIndex != frame.monitorIndex ||
+            focused.minimized || freshFrameIfRecent(maxAgeMs, targetMonitor) !== frame
+        ) return null
+        return frame.copy(windows = windows)
     }
 
     /**
@@ -518,7 +582,7 @@ class LiveVisualObserver internal constructor(
                 sessionGen = sessionGen,
                 observation = latestObservation,
                 lastConfirmedAtMs = lastConfirmedAtMs,
-                openGap = openGapSinceMs != null,
+                needsRefresh = openGapSinceMs != null || cursorDrifted || pendingFrame != null,
                 streamHealthy = streamActive && helper.isRunning && openGapSinceMs == null,
             )
         }
@@ -526,18 +590,22 @@ class LiveVisualObserver internal constructor(
         val current = pre.observation
         val monitorMatches = targetMonitor == null || current?.monitorIndex == targetMonitor
         val windowsSatisfied = !includeWindows || current?.windows != null
-        val currentAge = current?.ageMs(fetchStart) ?: Long.MAX_VALUE
+        val currentAge = current?.totalVisualAgeMs(fetchStart) ?: Long.MAX_VALUE
         val confirmedAge = pre.lastConfirmedAtMs?.let { (fetchStart - it).coerceAtLeast(0L) } ?: Long.MAX_VALUE
 
+        // A frame arriving late cannot confirm itself. Only a later heartbeat may
+        // extend read-only context for a quiet screen. Input always uses the real age.
+        val heartbeatConfirmed = current != null && pre.streamHealthy && !pre.needsRefresh &&
+            (pre.lastConfirmedAtMs ?: Long.MIN_VALUE) > current.observedAtMs && confirmedAge <= config.gapThresholdMs
         val (canReuse, confirmedUnchanged) = when (freshness) {
-            VisualFreshnessPolicy.CachedOnly -> true to (current != null && pre.streamHealthy && currentAge > config.decisionMaxAgeMs)
+            VisualFreshnessPolicy.CachedOnly -> true to (heartbeatConfirmed && currentAge > config.decisionMaxAgeMs)
             VisualFreshnessPolicy.RequireSnapshot -> false to false
             is VisualFreshnessPolicy.PreferFreshStream -> {
-                if (current == null || !monitorMatches || !windowsSatisfied || pre.openGap) {
+                if (current == null || !monitorMatches || !windowsSatisfied || pre.needsRefresh) {
                     false to false
                 } else if (currentAge <= freshness.maxAgeMs.coerceAtLeast(0L)) {
                     true to false
-                } else if (freshness.allowConfirmedUnchanged && pre.streamHealthy && confirmedAge <= config.gapThresholdMs) {
+                } else if (freshness.allowConfirmedUnchanged && heartbeatConfirmed) {
                     true to true
                 } else {
                     false to false
@@ -624,9 +692,9 @@ class LiveVisualObserver internal constructor(
         maxWidth: Int = config.snapshotMaxWidth,
         quality: Int = config.snapshotQuality,
     ): HelperFrame? {
-        val myGen = synchronized(lock) {
+        val (myGen, epoch) = synchronized(lock) {
             if (!isActivelyConsentedLocked() || !helper.isRunning) return null
-            sessionGen
+            sessionGen to actionEpoch
         }
         val result = runCatching {
             helper.snapshot(
@@ -648,16 +716,19 @@ class LiveVisualObserver internal constructor(
             return null
         }
         val frame = result.getOrThrow()
-        val obs = ingestFrameInternal(
-            frame = frame,
-            source = ObservationSource.TargetedSnapshot,
-            expectedSessionGen = myGen,
-            countAsTargeted = true,
-        )
-        return if (obs != null) synchronized(lock) {
-            if (sessionGen == myGen && isActivelyConsentedLocked()) latestHelperFrame else null
-        } else {
-            null
+        val obs = withContext(captureContext) {
+            ingestFrameInternal(
+                frame = frame,
+                source = ObservationSource.TargetedSnapshot,
+                expectedSessionGen = myGen,
+                countAsTargeted = true,
+                expectedActionEpoch = epoch,
+            )
+        }
+        return synchronized(lock) {
+            latestHelperFrame.takeIf {
+                obs != null && latestObservation === obs && sessionGen == myGen && isActivelyConsentedLocked()
+            }
         }
     }
 
@@ -1056,15 +1127,15 @@ class LiveVisualObserver internal constructor(
         val age = observation.ageMs(now)
         val totalAge = observation.totalVisualAgeMs(now)
         val clampedMaxAge = maxAgeMs.coerceAtLeast(0L)
-        if (age > clampedMaxAge) {
+        if (totalAge > clampedMaxAge) {
             return ActionVisualValidation.Stale(
                 StaleVisualReason.TooOld,
-                "Observation is ${age}ms old (limit ${clampedMaxAge}ms).",
+                "Observation is ${totalAge}ms old (limit ${clampedMaxAge}ms).",
             )
         }
 
         val latest = latestObservation
-        val cursorIsNewer = latestCursorAtMs > (latest?.observedAtMs ?: Long.MIN_VALUE)
+        val cursorIsNewer = latestCursorAtMs >= (latest?.observedAtMs ?: Long.MIN_VALUE)
         val currentMonitor = when {
             cursorIsNewer && latestCursorActiveMonitor != null -> latestCursorActiveMonitor!!
             latest != null -> latest.monitorIndex
@@ -1091,6 +1162,12 @@ class LiveVisualObserver internal constructor(
             }
         }
 
+        if (cursorDrifted || (observation.foregroundHwnd != 0L && latest?.foregroundHwnd != observation.foregroundHwnd)) {
+            return ActionVisualValidation.Stale(StaleVisualReason.WindowChanged, "Foreground window changed.")
+        }
+        if (pendingFrame != null) {
+            return ActionVisualValidation.Stale(StaleVisualReason.ScreenChanged, "Newer frame pending.")
+        }
         if (rejectIfScreenChanged &&
             latest != null &&
             latest.observationId != observation.observationId &&
@@ -1160,11 +1237,11 @@ class LiveVisualObserver internal constructor(
         latestCursorActiveMonitor = cursor.activeWindowMonitor
         latestCursorAtMs = now
         val latest = latestObservation ?: return true
-        val windowChanged = cursor.activeWindow != latest.activeWindow ||
-            cursor.activeProcess != latest.activeProcess
+        val windowChanged = cursor.windowChangedSince(latest)
         val movedMonitor = cursor.activeWindow.isNotBlank() &&
             cursor.activeWindow == latest.activeWindow &&
             cursor.activeWindowMonitor != latest.monitorIndex
+        cursorDrifted = windowChanged || movedMonitor
         if (movedMonitor) {
             addChangeEventLocked(
                 VisualChangeEvent(
@@ -1192,6 +1269,10 @@ class LiveVisualObserver internal constructor(
         }
         windowChanged || movedMonitor
     }
+
+    private fun HelperCursorInfo.windowChangedSince(frame: VisualObservation): Boolean =
+        activeWindow != frame.activeWindow || activeProcess != frame.activeProcess ||
+            (foregroundHwnd != 0L && frame.foregroundHwnd != 0L && foregroundHwnd != frame.foregroundHwnd)
 
     /** Explicitly records an observation gap (e.g., DXGI ACCESS_LOST or secure desktop). */
     fun recordGap(reason: String) {
@@ -1243,6 +1324,7 @@ class LiveVisualObserver internal constructor(
             clearLocked(clearRecall = true)
         } else {
             latestHelperFrame = null
+            pendingFrame = null
             openGapSinceMs = null
             openGapReason = null
         }
@@ -1285,14 +1367,7 @@ class LiveVisualObserver internal constructor(
 
     private fun onHelperEvent(event: HelperEvent, expectedGen: Long) {
         when (event) {
-            is HelperEvent.FrameChanged -> {
-                ingestFrameInternal(
-                    frame = event.frame,
-                    source = ObservationSource.StreamEvent,
-                    expectedSessionGen = expectedGen,
-                    countAsTargeted = false,
-                )
-            }
+            is HelperEvent.FrameChanged -> Unit // Handled by the conflated image collector.
             is HelperEvent.Ready -> {
                 synchronized(lock) {
                     if (sessionGen == expectedGen && event.monitors.isNotEmpty()) {
@@ -1317,6 +1392,7 @@ class LiveVisualObserver internal constructor(
                     if (sessionGen == expectedGen && isActivelyConsentedLocked()) {
                         streamActive = false
                         actionEpoch++
+                        pendingFrame = null
                         recordGapLocked(nowMs(), "helper_disconnected")
                         publishStateLocked()
                     }
@@ -1398,10 +1474,10 @@ class LiveVisualObserver internal constructor(
 
                 val latest = latestObservation
                 val drifted = latest != null && (
-                    cursor.activeWindow != latest.activeWindow ||
-                        cursor.activeProcess != latest.activeProcess ||
+                    cursor.windowChangedSince(latest) ||
                         (cursor.activeWindow.isNotBlank() && cursor.activeWindowMonitor != latest.monitorIndex)
                     )
+                cursorDrifted = drifted
                 if (drifted) {
                     cursor.activeWindowMonitor
                 } else if (latest != null && streamActive && openGapSinceMs == null && latestImage != null) {
@@ -1430,6 +1506,8 @@ class LiveVisualObserver internal constructor(
         source: ObservationSource,
         expectedSessionGen: Long?,
         countAsTargeted: Boolean,
+        expectedActionEpoch: Long? = null,
+        pending: PendingFrame? = null,
     ): VisualObservation? {
         val jpeg = decodeValidJpeg(frame.jpegB64, config.maxFrameBytes)
         val computedHash = if (jpeg != null) {
@@ -1441,6 +1519,15 @@ class LiveVisualObserver internal constructor(
         return synchronized(lock) {
             if (!isActivelyConsentedLocked()) return null
             if (expectedSessionGen != null && expectedSessionGen != sessionGen) return null
+            if (pending != null) {
+                if (pendingFrame !== pending) return null
+                pendingFrame = null
+            }
+            // Native IDs are allocated in capture order. A delayed stream JPEG must
+            // never displace a newer targeted snapshot, or vice versa.
+            if (latestObservation?.sessionGen == sessionGen &&
+                frame.frameId > 0L && frame.frameId < (latestHelperFrame?.frameId ?: 0L)
+            ) return null
 
             val now = nowMs()
             pruneLocked(now)
@@ -1487,7 +1574,8 @@ class LiveVisualObserver internal constructor(
             val sameContent = previous != null && computedHash == previous.hash && samePixels
             val monitorChanged = previous != null && frame.monitorIndex != previous.monitorIndex
             val windowChanged = previous != null && (
-                frame.activeWindow != previous.activeWindow ||
+                frame.foregroundHwnd != previous.foregroundHwnd ||
+                    frame.activeWindow != previous.activeWindow ||
                     frame.activeProcess != previous.activeProcess
                 )
 
@@ -1503,7 +1591,8 @@ class LiveVisualObserver internal constructor(
             val obsId = ++nextObservationId
             val effectiveFrameId = if (frame.frameId > 0L) frame.frameId else obsId
             highestSeenFrameId = maxOf(highestSeenFrameId, effectiveFrameId)
-            val actionable = source != ObservationSource.Recall && source != ObservationSource.NativeRing
+            val actionable = source != ObservationSource.Recall && source != ObservationSource.NativeRing &&
+                (expectedActionEpoch == null || expectedActionEpoch == actionEpoch)
             val obs = buildObservation(
                 frame = frame,
                 observationId = obsId,
@@ -1570,6 +1659,7 @@ class LiveVisualObserver internal constructor(
             latestHelperFrame = frame.copy(frameId = effectiveFrameId, hash = computedHash)
             latestImage = sharedImg
             lastConfirmedAtMs = now
+            cursorDrifted = false
             latestCursorActiveWindow = obs.activeWindow
             latestCursorActiveMonitor = obs.monitorIndex
             latestCursorAtMs = now
@@ -1704,10 +1794,12 @@ class LiveVisualObserver internal constructor(
             recall.clear()
         }
         latestObservation = null
+        pendingFrame = null
         latestHelperFrame = null
         latestImage = null
         lastConfirmedAtMs = null
         lastRecallSampleMs = Long.MIN_VALUE
+        cursorDrifted = false
         latestCursorActiveWindow = null
         latestCursorActiveMonitor = null
         latestCursorAtMs = Long.MIN_VALUE
@@ -1835,6 +1927,10 @@ class LiveVisualObserver internal constructor(
         observedAtMs = observedAtMs,
         helperTsMs = frame.tsMs,
         captureMs = frame.captureMs.coerceAtLeast(0L),
+        foregroundHwnd = frame.foregroundHwnd,
+        deliveryMs = if (frame.tsMs >= EPOCH_MS_THRESHOLD) {
+            (System.currentTimeMillis() - frame.tsMs).coerceAtLeast(0L)
+        } else 0L,
         monitorIndex = frame.monitorIndex,
         originX = frame.originX,
         originY = frame.originY,
@@ -1878,7 +1974,7 @@ class LiveVisualObserver internal constructor(
         val sessionGen: Long,
         val observation: VisualObservation?,
         val lastConfirmedAtMs: Long?,
-        val openGap: Boolean,
+        val needsRefresh: Boolean,
         val streamHealthy: Boolean,
     )
 

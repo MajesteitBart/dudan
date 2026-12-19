@@ -9,6 +9,8 @@ import org.junit.Test
 class LiveConversationTest {
     @Test fun directAddressCannotLeakToDesktopWhenPunctuationChanges() {
         val ctx = ConversationContext("", false, false, listOf("job" to "Investigate the deployment"))
+        assertEquals(setOf("Ignore", "Assign"),
+            conversationChoices("Clark, kan jij mij vertellen of dit schema klopt?", ctx.copy(assignments = emptyList())).keys)
         val two = "Clark, investigate that deployment; meanwhile, open the second pull request."
         assertEquals(setOf("Ignore", "Both"), conversationChoices(two, ctx).keys)
         assertEquals("open the second pull request.", splitAssignment(two)?.second)
@@ -194,7 +196,10 @@ class LiveConversationTest {
             execute = { goal, _ -> working = true; desktopGoals.add(goal) },
             focus = { _, _ -> },
             answer = { _, _ -> "" },
-            executeLocal = { action, clause -> localExecuted.add(action to clause) },
+            executeLocal = { action, clause ->
+                localExecuted.add(action to clause)
+                LocalActionOutcome.Ready
+            },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
@@ -311,7 +316,10 @@ class LiveConversationTest {
             focus = { _, _ -> },
             answer = { _, _ -> "" },
             handoff = fakeHandoff,
-            executeLocal = { _, clause -> localExecuted.add(clause) },
+            executeLocal = { _, clause ->
+                localExecuted.add(clause)
+                LocalActionOutcome.Ready
+            },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
@@ -371,13 +379,14 @@ class LiveConversationTest {
             assertTrue(conversation.state.value.reply.isNotBlank())
 
             // 6. stopSharing calls ringClear() & clears screen recall while preserving conversation turns!
-            val turnsBefore = memory.recent().size
-            assertTrue(turnsBefore > 0)
+            val turnsBefore = memory.recent()
+            assertTrue(turnsBefore.isNotEmpty())
             conversation.stopSharing()
             yield()
             assertFalse(conversation.state.value.sharing)
             assertTrue("stopSharing must clear native helper ring", helper.ringClearCount.get() >= 1)
-            assertEquals("Conversation turns must survive stopSharing()", turnsBefore, memory.recent().size)
+            // Stopping mid-task adds a stop line. Every earlier turn must survive unchanged.
+            assertEquals("Conversation turns must survive stopSharing()", turnsBefore, memory.recent().take(turnsBefore.size))
         } finally {
             conversation.stop()
             scope.cancel()
@@ -459,6 +468,7 @@ class LiveConversationTest {
         val scope2 = CoroutineScope(coroutineContext + SupervisorJob())
         val helper2 = FakeLiveHelper().apply { start() }
         val desktopGoals = mutableListOf<String>()
+        var attempts = 0
         val conversation = LiveConversation(
             scope = scope2,
             helper = helper2,
@@ -479,7 +489,10 @@ class LiveConversationTest {
             execute = { goal, _ -> desktopGoals.add(goal) },
             focus = { _, _ -> },
             answer = { _, _ -> "" },
-            executeLocal = { _, _ -> throw IllegalStateException("transient early failure") },
+            executeLocal = { _, _ ->
+                attempts++
+                throw IllegalStateException("transient early failure")
+            },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
@@ -494,6 +507,9 @@ class LiveConversationTest {
                 earlyActionableClause = "Open GitHub",
             )
             yield()
+            conversation.speech("Open GitHub and check PRs.", false, "recover1", revision = 2, earlyActionableClause = "Open GitHub")
+            yield()
+            assertEquals(1, attempts)
             conversation.speech(raw = "Open GitHub and check PRs", final = true, id = "recover1")
             yield()
             assertEquals(listOf("Open GitHub and check PRs"), desktopGoals)
@@ -532,7 +548,10 @@ class LiveConversationTest {
             execute = { goal, _ -> desktopGoals.add(goal) },
             focus = { _, _ -> },
             answer = { _, _ -> "" },
-            executeLocal = { action, clause -> localExecuted.add(action to clause) },
+            executeLocal = { action, clause ->
+                localExecuted.add(action to clause)
+                LocalActionOutcome.Ready
+            },
             nowMs = { clockMs },
         )
         try {
@@ -815,7 +834,10 @@ class LiveConversationTest {
             focus = { _, _ -> },
             answer = { _, _ -> "" },
             handoff = fakeHandoff,
-            executeLocal = { action, clause -> localExecuted.add(action to clause) },
+            executeLocal = { action, clause ->
+                localExecuted.add(action to clause)
+                LocalActionOutcome.Ready
+            },
             nowMs = { clockMs },
         )
         try {
@@ -861,7 +883,8 @@ class LiveConversationTest {
             clockMs += 5_000L
             conversation.speech("Open Kladblok", final = true, id = "vc4")
             yield()
-            assertEquals("Open Kladblok", decisionCalls.last())
+            assertEquals("Open Kladblok", desktopGoals.last())
+            assertEquals(1, decisionCalls.size)
             assertEquals(1, submittedRequests.size)
         } finally {
             conversation.stop()
@@ -919,7 +942,10 @@ class LiveConversationTest {
             execute = { goal, _ -> working = true; desktopGoals.add(goal) },
             focus = { _, _ -> },
             answer = { _, _ -> "" },
-            executeLocal = { action, clause -> localExecuted.add(action to clause) },
+            executeLocal = { action, clause ->
+                localExecuted.add(action to clause)
+                LocalActionOutcome.Ready
+            },
         )
         try {
             conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
@@ -1122,7 +1148,10 @@ class LiveConversationTest {
             focus = { _, _ -> },
             answer = { _, _ -> "" },
             handoff = fakeHandoff,
-            executeLocal = { action, clause -> localExecuted.add(action to clause) },
+            executeLocal = { action, clause ->
+                localExecuted.add(action to clause)
+                LocalActionOutcome.Ready
+            },
             nowMs = { clockMs },
         )
         try {
@@ -1202,7 +1231,8 @@ class LiveConversationTest {
             clockMs += 400L
             conversation.speech("Open Kladblok", final = true, id = "idle2")
             yield()
-            assertEquals("Open Kladblok", decisionCalls.last())
+            assertEquals("Open Kladblok", desktopGoals.last())
+            assertEquals(2, decisionCalls.size)
             assertEquals(2, submittedRequests.size)
 
             // 4. Long rule body started 1s after rule lead and finishing 6s later (7s total <= 15s) stitches cleanly!
@@ -1581,6 +1611,193 @@ class LiveConversationTest {
             assertNotEquals("Must not abort into Error phase after foreground_changed", LivePhase.Error, controller.state.value.phase)
         } finally {
             controller.stopService()
+            scope.cancel()
+        }
+    }
+
+    // Regression for the 18 December one-shot run. A takeover while the user was mid-sentence
+    // cleared the audio, and the router then filed each new task under the stopped goal.
+    @Test fun physicalTakeoverKeepsTheSentenceAndNewTasksStandAlone() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val helper = FakeLiveHelper().apply { start() }
+        var working = false
+        var discards = 0
+        val executedGoals = mutableListOf<String>()
+        val memory = LiveMemory()
+        val conversation = LiveConversation(
+            scope = scope,
+            helper = helper,
+            memory = memory,
+            factory = { _, callback ->
+                object : RealtimeSpeech {
+                    override fun start() = callback(SpeechEvent.Ready)
+                    override fun discardPending() { discards++ }
+                    override fun close() {}
+                }
+            },
+            gate = object : DecisionBackend {
+                // The decision model in the run labelled every new idle task a correction.
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    val intent = if (executedGoals.isEmpty()) ConversationIntent.Start else ConversationIntent.Correct
+                    return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = intent)
+                }
+            },
+            approvals = LiveApprovals(),
+            acting = { working },
+            release = { working = false },
+            execute = { goal, _ ->
+                working = true
+                executedGoals.add(goal)
+            },
+            focus = { _, _ -> },
+            answer = { _, _ -> "" },
+        )
+        try {
+            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
+            withTimeout(2000) { while (!conversation.state.value.sharing) yield() }
+            conversation.speech("On English Wikipedia, open the Dom Tower article.", final = true, id = "t1")
+            yield()
+            assertEquals(1, executedGoals.size)
+
+            conversation.speech("Open the tutorial", final = false, id = "t2", revision = 1)
+            yield()
+            val before = discards
+            // What cancelActive("mouse") does when the user grabs the mouse.
+            working = false
+            conversation.invalidatePending(keepSpeech = true)
+            assertEquals("The sentence being spoken must survive the takeover", before, discards)
+            assertEquals("Open the tutorial", conversation.state.value.transcript.trim())
+
+            conversation.speech("Open the tutorial, find the chapter on data structures", final = false, id = "t2", revision = 2)
+            conversation.speech("Open the tutorial, find the chapter on data structures.", final = true, id = "t2")
+            yield()
+            assertEquals(2, executedGoals.size)
+            assertEquals("Open the tutorial, find the chapter on data structures.", executedGoals[1])
+            assertTrue(memory.context().contains("paused_goal"))
+            assertTrue(memory.context().contains("Dom Tower"))
+
+            // An explicit stop still drops pending speech.
+            conversation.invalidatePending()
+            assertEquals(before + 1, discards)
+            assertEquals("", conversation.state.value.transcript)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test fun takeoverNeverRepeatsAnEarlyStepOrLetsEarlierSpeechActEarly() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val helper = FakeLiveHelper().apply { start() }
+        val desktopGoals = mutableListOf<String>()
+        var attempts = 0
+        val conversation = LiveConversation(
+            scope = scope,
+            helper = helper,
+            memory = LiveMemory(),
+            factory = { _, cb ->
+                object : RealtimeSpeech {
+                    override fun start() = cb(SpeechEvent.Ready)
+                    override fun close() {}
+                }
+            },
+            gate = object : DecisionBackend {
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput =
+                    DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
+            },
+            approvals = LiveApprovals(),
+            acting = { false },
+            release = {},
+            execute = { goal, _ -> desktopGoals.add(goal) },
+            focus = { _, _ -> },
+            answer = { _, _ -> "" },
+            // Windows already has the input when the takeover cancels the step.
+            executeLocal = { _, _ ->
+                attempts++
+                awaitCancellation()
+            },
+        )
+        try {
+            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
+            withTimeout(2000) { while (!conversation.state.value.sharing) yield() }
+            conversation.speech("Open GitHub and check PRs", false, "early", clause = "Open GitHub", revision = 1,
+                stable = "Open GitHub and", earlyActionableClause = "Open GitHub")
+            yield()
+            assertEquals(1, attempts)
+            conversation.invalidatePending(keepSpeech = true)
+            yield()
+            conversation.speech("Open GitHub and check PRs.", final = true, id = "early")
+            yield()
+            yield()
+            assertEquals("A step cut off by takeover is never retried", 1, attempts)
+            assertTrue(desktopGoals.isEmpty())
+            assertTrue(conversation.state.value.reply.isNotBlank())
+
+            // Speech that began before the takeover cannot act early when its first words arrive later.
+            val startedBefore = System.nanoTime() / 1_000_000 - 500
+            conversation.invalidatePending(keepSpeech = true)
+            conversation.speech("Open GitHub and check PRs", false, "late", clause = "Open GitHub", revision = 1,
+                stable = "Open GitHub and", earlyActionableClause = "Open GitHub",
+                timing = SpeechTiming(speechStartMs = startedBefore))
+            yield()
+            assertEquals(1, attempts)
+            conversation.speech("Open GitHub and check PRs.", final = true, id = "late")
+            yield()
+            assertEquals(listOf("Open GitHub and check PRs."), desktopGoals)
+        } finally {
+            conversation.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test fun takeoverNeverRepeatsAnEarlyWindowReturn() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val helper = FakeLiveHelper().apply { start() }
+        val desktopGoals = mutableListOf<String>()
+        var returns = 0
+        val conversation = LiveConversation(
+            scope = scope,
+            helper = helper,
+            memory = LiveMemory(),
+            factory = { _, cb ->
+                object : RealtimeSpeech {
+                    override fun start() = cb(SpeechEvent.Ready)
+                    override fun close() {}
+                }
+            },
+            gate = object : DecisionBackend {
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput =
+                    DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
+            },
+            approvals = LiveApprovals(),
+            acting = { false },
+            release = {},
+            execute = { goal, _ -> desktopGoals.add(goal) },
+            focus = { _, _ -> },
+            answer = { _, _ -> "" },
+            // Windows has already switched when the takeover cancels the step.
+            returnToWindow = { _ ->
+                returns++
+                awaitCancellation()
+            },
+        )
+        try {
+            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true)
+            withTimeout(2000) { while (!conversation.state.value.sharing) yield() }
+            conversation.speech("Go back to the previous window and zoom in", false, "back",
+                clause = "Go back to the previous window", revision = 1, stable = "Go back to the previous window and",
+                earlyActionableClause = "Go back to the previous window")
+            yield()
+            assertEquals(1, returns)
+            conversation.invalidatePending(keepSpeech = true)
+            yield()
+            conversation.speech("Go back to the previous window and zoom in.", final = true, id = "back")
+            yield()
+            yield()
+            assertEquals("A window switch cut off by takeover is never repeated", 1, returns)
+            assertTrue(desktopGoals.isEmpty())
+            assertTrue(conversation.state.value.reply.isNotBlank())
+        } finally {
+            conversation.stop()
             scope.cancel()
         }
     }

@@ -326,7 +326,9 @@ class HermesApi(
         val query = mapOf("order" to "latest", "limit" to limit.toString(), "offset" to offset.toString())
         val root = getJson("api", "sessions", id, "messages", query = query)
         if (root.asObject()?.get("pagination").asObject()?.str("order") != "latest") return null
-        return messagePage(root).messages
+        val page = messagePage(root)
+        if (page.sessionId != null && page.sessionId != id) throw HermesException(0, "Unexpected chat")
+        return page.messages
     }
 
     /** Only consume pages belonging to the requested chat. Older servers return a single default transcript. */
@@ -471,7 +473,10 @@ class HermesApi(
     }
 
     /** Session chat stream, used for turns with images (the Runs endpoint only takes text input). */
-    fun sessionChatStream(sessionId: String, message: JsonElement, model: ModelChoice, instructions: String? = null): Flow<AgentEvent> = sse {
+    fun sessionChatStream(
+        sessionId: String, message: JsonElement, model: ModelChoice, instructions: String? = null,
+        liveKey: String? = null,
+    ): Flow<AgentEvent> = sse {
         val body = buildJsonObject {
             put("message", message)
             putModel(model)
@@ -479,7 +484,8 @@ class HermesApi(
         }
         request("api", "sessions", sessionId, "chat", "stream")
             .header("Accept", "text/event-stream")
-            .post(body.toBody())
+            .apply { if (liveKey != null) header("Idempotency-Key", liveKey) }
+            .post(body.toBody(oneShot = liveKey != null))
             .build()
     }
 

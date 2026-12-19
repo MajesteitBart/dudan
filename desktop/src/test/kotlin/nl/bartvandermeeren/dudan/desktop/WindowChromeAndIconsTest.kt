@@ -193,14 +193,9 @@ class WindowChromeAndIconsTest {
                                     attachments = emptyList(),
                                     onRemoveAttachment = {},
                                     busy = false,
-                                    listening = false,
-                                    voiceLevel = 0f,
                                     onSend = {},
                                     onStop = {},
                                     onAddClick = {},
-                                    onMicClick = null,
-                                    onStopListening = {},
-                                    onLiveClick = null,
                                 )
                                 Composer(
                                     text = "And send me the meeting notes right after",
@@ -209,15 +204,10 @@ class WindowChromeAndIconsTest {
                                     attachments = emptyList(),
                                     onRemoveAttachment = {},
                                     busy = true,
-                                    listening = false,
-                                    voiceLevel = 0f,
                                     queueEnabled = true,
                                     onSend = {},
                                     onStop = {},
                                     onAddClick = {},
-                                    onMicClick = null,
-                                    onStopListening = {},
-                                    onLiveClick = null,
                                 )
                             }
                         }

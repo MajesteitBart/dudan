@@ -334,7 +334,7 @@ class LiveRuleEngineTest {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
                     capturedInput.add(body["input"]!!.jsonPrimitive.content)
-                    val choices = body["questions"]!!.jsonArray.single().jsonObject["choices"]!!.jsonArray
+                    val choices = body["questions"]!!.jsonArray.first().jsonObject["choices"]!!.jsonArray
                         .map { it.jsonObject["value"]!!.jsonPrimitive.content }
                     val pick = when {
                         "PauseAssignment0" in choices -> "PauseAssignment0"

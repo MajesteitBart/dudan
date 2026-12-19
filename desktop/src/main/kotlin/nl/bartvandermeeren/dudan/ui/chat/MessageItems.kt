@@ -87,6 +87,7 @@ import nl.bartvandermeeren.dudan.openui.OpenUiText
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
 import nl.bartvandermeeren.dudan.ui.components.FileBadge
 import nl.bartvandermeeren.dudan.ui.components.GlassDialog
+import nl.bartvandermeeren.dudan.ui.components.LinkText
 import nl.bartvandermeeren.dudan.ui.components.LocalThreadTitles
 import nl.bartvandermeeren.dudan.ui.components.Markdown
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
@@ -156,7 +157,7 @@ fun UserMessageItem(
             Box(Modifier.pane(UserBubbleShape, bubble)) {
                 Box(Modifier.animateContentSize()) {
                     QuoteSelection(sourceId, styled.text, markdown = false) {
-                        Text(
+                        LinkText(
                             styled,
                             style = MaterialTheme.typography.bodyLarge,
                             color = Palette.TextPrimary,

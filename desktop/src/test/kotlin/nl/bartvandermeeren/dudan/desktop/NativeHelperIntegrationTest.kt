@@ -6,7 +6,9 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
 import javax.imageio.stream.MemoryCacheImageInputStream
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import nl.bartvandermeeren.dudan.desktop.live.HelperFrame
 import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
@@ -148,6 +150,28 @@ class NativeHelperIntegrationTest {
             client.close()
             assertFalse(client.isRunning)
         }
+    }
+
+    /** Observe the helper overlay without moving the mouse, clicking or capturing the desktop. */
+    @Test
+    fun avatarLeavesTheBarOnlyWhileTheNativeCompanionIsVisible() = runBlocking {
+        assumeTrue(System.getenv("DUDAN_REAL_DESKTOP_TEST") == "1")
+        val client = NativeHelperClient(exeResolver = { releaseExe() })
+        try {
+            assertTrue(client.start())
+            assertFalse(client.pointerVisible.value)
+            client.setActing(true, gen = 1L)
+            withTimeout(3_000) { client.pointerVisible.first { it } }
+            client.setActing(false, gen = 1L)
+            withTimeout(3_000) { client.pointerVisible.first { !it } }
+            client.setActing(true, gen = 2L)
+            withTimeout(3_000) { client.pointerVisible.first { it } }
+            client.cancel(gen = 2L)
+            withTimeout(3_000) { client.pointerVisible.first { !it } }
+        } finally {
+            client.close()
+        }
+        assertFalse(client.pointerVisible.value)
     }
 
     /** Requires an isolated Windows session. Verifies turn leases, UIA, ring_clear, and overlay annotations. */

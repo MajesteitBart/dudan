@@ -1,6 +1,8 @@
 mod capture;
+mod excel;
 mod hooks;
 mod input;
+mod motion;
 mod overlay;
 mod privacy;
 mod protocol;
@@ -24,7 +26,7 @@ use crate::capture::{enumerate_monitors, monitor_for_point, CaptureService, Tick
 use crate::hooks::{EventEmitter, HookHandle};
 use crate::input::{
     active_window_info, active_window_monitor, arrange_window, click, cursor_pos, drag,
-    focus_window, launch_app, list_windows, move_cursor, press_chord, scroll, type_text,
+    focus_window, launch_app, list_windows, move_cursor, press_chord, scroll, stroke, type_text,
     virtual_desktop_bounds, Action, CursorSpeed, InputGuard,
 };
 use crate::overlay::{OverlayHandle, OverlaySpec, OverlayTheme};
@@ -301,7 +303,7 @@ fn main() {
     let capture = CaptureService::new();
     let uia = Arc::new(UiaService::new());
     let hooks = HookHandle::start(Arc::clone(&guard), hook_emit, "rctrl");
-    let overlay = OverlayHandle::start(Arc::clone(&guard));
+    let overlay = OverlayHandle::start(Arc::clone(&guard), stdout.hook_emitter());
     let mut theme = OverlayTheme::default();
 
     // Slow PrintWindow, UI Automation and OCR calls must never delay a cancel
@@ -365,8 +367,9 @@ fn main() {
                             hwnd,
                             max_elements,
                             timeout_ms,
+                            focused_only,
                         } => uia
-                            .list_elements(hwnd, max_elements, timeout_ms)
+                            .list_elements(hwnd, max_elements, timeout_ms, focused_only)
                             .map(|r| json!(r)),
                         Command::FindUiElement {
                             hwnd,
@@ -413,13 +416,18 @@ fn main() {
         "version": env!("CARGO_PKG_VERSION"),
         "capabilities": [
             "high_res_timer",
+            "input_activity",
             "dxgi_multi_monitor_cache",
             "snapshot_crop",
             "ring_clear",
             "authorize_turn",
             "uia",
+            "uia_focus",
+            "excel_table",
+            "excel_bar_chart",
             "arrange_window",
             "launch_app",
+            "stroke",
             "overlay_annotations",
             "multi_monitor_overlay"
         ],
@@ -446,6 +454,7 @@ fn main() {
         let id = env.id;
         let gen = env.gen;
         let response = match env.cmd {
+            Command::InputActivity { session } => Response::ok(id, hooks.activity(session)),
             Command::DesktopUnlocked => {
                 let unlocked = privacy::unlocked();
                 if !unlocked {
@@ -507,7 +516,10 @@ fn main() {
             | Command::Move { .. }
             | Command::Click { .. }
             | Command::Drag { .. }
+            | Command::Stroke { .. }
             | Command::Scroll { .. }
+            | Command::ExcelTable { .. }
+            | Command::ExcelBarChart { .. }
             | Command::TypeText { .. }
             | Command::Press { .. }
             | Command::FocusWindow { .. }
@@ -745,7 +757,7 @@ fn worker_command(
             guard.check_action_allowed(gen)?;
             *latest = None;
         }
-        let (frame, _, ticket) = capture
+        let (frame, ticket) = capture
             .snapshot(
                 monitor,
                 max_width,
@@ -836,14 +848,33 @@ fn worker_command(
             )?;
             json!({})
         }
+        Command::Stroke { points, speed } => {
+            stroke(&points, CursorSpeed::parse(speed.as_deref()), &action)?;
+            json!({})
+        }
         Command::Scroll { x, y, dx, dy } => {
             scroll(x, y, dx, dy, &action)?;
             json!({})
         }
-        Command::TypeText { text } => {
+        Command::ExcelTable {
+            headers,
+            rows,
+            bar_title,
+        } => {
+            excel::insert_table(&action, fg_hwnd, &headers, &rows, bar_title.as_deref())?;
+            json!({})
+        }
+        Command::ExcelBarChart { title } => {
+            excel::chart_selected_table(&action, fg_hwnd, title.as_deref())?;
+            json!({})
+        }
+        Command::TypeText {
+            text,
+            browser_address,
+        } => {
             // After typing starts, a failure may mean partial delivery. Never classify it as a
             // stale planning frame that the caller can retry from the beginning.
-            type_text(&text, &action, fg_hwnd).map_err(|err| {
+            type_text(&text, &action, fg_hwnd, browser_address).map_err(|err| {
                 if err == privacy::BLOCKED {
                     err
                 } else {
@@ -912,6 +943,7 @@ mod tests {
             json!({"cmd":"type_text","text":"demo","source_frame":1}),
             json!({"cmd":"click","x":1,"y":1,"gen":4,"source_frame":1}),
             json!({"cmd":"drag","x1":0,"x2":1,"y1":0,"y2":1,"gen":3,"source_frame":1}),
+            json!({"cmd":"stroke","points":[[0,0],[1,1],[2,0]],"speed":"fast","gen":3,"source_frame":1}),
             json!({"cmd":"focus_window","gen":3,"source_frame":1,"query":"demo"}),
             json!({"cmd":"arrange_window","gen":3,"source_frame":1,"layout":"left"}),
             json!({"cmd":"launch_app","gen":3,"source_frame":1,"target":"notepad"}),

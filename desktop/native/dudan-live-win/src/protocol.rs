@@ -63,6 +63,7 @@ pub struct UiElementDto {
 pub enum Command {
     Ping,
     DesktopUnlocked,
+    InputActivity { session: u64 },
     Configure {
         #[serde(default)]
         hotkey: Option<String>,
@@ -129,6 +130,8 @@ pub enum Command {
         #[serde(default)]
         hwnd: Option<i64>,
         #[serde(default)]
+        focused_only: bool,
+        #[serde(default)]
         max_elements: Option<usize>,
         #[serde(default)]
         timeout_ms: Option<u64>,
@@ -184,6 +187,11 @@ pub enum Command {
         #[serde(default)]
         speed: Option<String>,
     },
+    Stroke {
+        points: Vec<(i32, i32)>,
+        #[serde(default)]
+        speed: Option<String>,
+    },
     Scroll {
         #[serde(default)]
         x: Option<i32>,
@@ -194,8 +202,20 @@ pub enum Command {
         #[serde(default)]
         dy: i32,
     },
+    ExcelTable {
+        headers: Vec<String>,
+        rows: Vec<Vec<serde_json::Value>>,
+        #[serde(default)]
+        bar_title: Option<String>,
+    },
+    ExcelBarChart {
+        #[serde(default)]
+        title: Option<String>,
+    },
     TypeText {
         text: String,
+        #[serde(default)]
+        browser_address: bool,
     },
     Press {
         chord: String,
@@ -357,6 +377,22 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_read_is_opt_in() {
+        for expected in [false, true] {
+            let mut request = serde_json::json!({ "cmd": "list_ui_elements", "hwnd": 123 });
+            if expected {
+                request["focused_only"] = true.into();
+            }
+            let Command::ListUiElements { focused_only, .. } =
+                serde_json::from_value(request).unwrap()
+            else {
+                panic!("unexpected command");
+            };
+            assert_eq!(focused_only, expected);
+        }
+    }
 
     #[test]
     fn window_info_serializes_title_and_process_without_pid() {

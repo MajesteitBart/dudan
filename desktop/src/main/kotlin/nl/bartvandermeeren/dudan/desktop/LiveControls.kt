@@ -37,7 +37,9 @@ import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.win32.StdCallLibrary
 import java.util.Locale
+import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.desktop.live.ConversationState
+import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
 import nl.bartvandermeeren.dudan.desktop.live.LiveConversation
 import nl.bartvandermeeren.dudan.desktop.live.LivePhase
 import nl.bartvandermeeren.dudan.desktop.live.RecalledFrame
@@ -49,14 +51,26 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 import nl.bartvandermeeren.dudan.ui.theme.Sky
 import org.jetbrains.skia.Image as SkiaImage
 
-private val FloatingMargin = 14.dp
+internal val FloatingMargin = 14.dp
 private val FloatingCardShape = RoundedCornerShape(16.dp)
 internal fun liveText(en: String, nl: String) = if (Locale.getDefault().language == "nl") nl else en
 
 internal fun ConversationState.Notice.message() = when (this) {
+    ConversationState.Notice.Helper -> liveText(
+        "Live couldn’t start. Try again.",
+        "Live kon niet starten. Probeer het opnieuw.",
+    )
     ConversationState.Notice.Funding -> liveText(
         "Check your OpenAI API key in Dudan Live settings.",
         "Controleer je OpenAI API-sleutel in de Dudan Live-instellingen.",
+    )
+    ConversationState.Notice.SttKey -> liveText(
+        "Check your Mistral API key in Dudan Live settings.",
+        "Controleer je Mistral API-sleutel in de Dudan Live-instellingen.",
+    )
+    ConversationState.Notice.Quota -> liveText(
+        "OpenAI usage limit reached. Check the API budget or enable local speech in Live settings.",
+        "OpenAI-limiet bereikt. Controleer het API-budget of zet lokale spraak aan in de Live-instellingen.",
     )
     ConversationState.Notice.Connection -> liveText(
         "Check your microphone, OpenAI key, and internet connection, then try again.",
@@ -81,6 +95,7 @@ internal fun ConversationState.Notice.message() = when (this) {
 }
 
 internal fun ConversationState.sessionStatus(phase: LivePhase) = when {
+    !connected && localOnly -> liveText("Starting local speech…", "Lokale spraak starten…")
     !connected -> liveText("Connecting…", "Verbinden…")
     paused -> liveText("Microphone paused", "Microfoon gepauzeerd")
     else -> {
@@ -89,6 +104,7 @@ internal fun ConversationState.sessionStatus(phase: LivePhase) = when {
             phase == LivePhase.Acting -> liveText("Working", "Bezig")
             thinking > 0 || phase == LivePhase.Thinking -> liveText("Thinking", "Denkt na")
             pendingQuestion.isNotEmpty() -> liveText("Waiting for your answer", "Wacht op je antwoord")
+            localOnly -> liveText("Listening locally", "Luistert lokaal")
             else -> liveText("Listening", "Luistert")
         }
         val screen = if (sharing) liveText("screen control on", "schermbediening aan") else liveText("screen private", "scherm privé")
@@ -98,16 +114,26 @@ internal fun ConversationState.sessionStatus(phase: LivePhase) = when {
 
 @Composable
 internal fun ApplicationScope.LiveControlWindows(vm: MainViewModel) {
-    val live = vm.live
     val settings by vm.settings.collectAsState()
     val prefs by vm.prefs.collectAsState()
-    val scale = prefs.textScale.coerceAtLeast(1f)
+    LiveControlWindows(vm.live, settings, prefs.textScale)
+}
+
+@Composable
+internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController, settings: AppSettings, textScale: Float) {
+    val scale = textScale.coerceAtLeast(1f)
     val session by live.conversation.state.collectAsState()
     val pending by live.approval.collectAsState()
     val signal by live.overlay.collectAsState()
-    val bar = agentBarState(session, pending, signal)
+    val pointing by live.pointerVisible.collectAsState()
+    val demoMode by live.demoMode.collectAsState()
+    val research by live.researchPanel.collectAsState()
+    val search = research?.takeIf { it.busy && !session.paused && session.connected }
+    val bar = agentBarState(session, pending, signal, pointing)?.let { current ->
+        if (search == null || current.mode != BarMode.Listening) current
+        else AgentBarState(BarMode.Thinking, liveText("Searching ${search.source}…", "Zoeken op ${search.source}…"))
+    }
     if (bar != null) {
-        val demoMode by live.demoMode.collectAsState()
         AgentBarWindow(bar, signal?.monitor, scale, live.audioLevel, demoMode, live::sendNow, live::armSendKey) {
             when {
                 bar.notification != null -> live.conversation.dismissClarkNotification(bar.notification)
@@ -123,24 +149,30 @@ internal fun ApplicationScope.LiveControlWindows(vm: MainViewModel) {
         size: DpSize,
         position: WindowPosition,
         onCloseRequest: () -> Unit,
+        recordable: Boolean = false,
         content: @Composable () -> Unit,
     ) {
+        val state = rememberWindowState(position = position, size = size)
+        LaunchedEffect(position, size) {
+            state.position = position
+            state.size = size
+        }
         Window(
             onCloseRequest = onCloseRequest,
             title = title,
-            state = rememberWindowState(position = position, size = size),
+            state = state,
             undecorated = true,
             transparent = true,
             resizable = false,
             alwaysOnTop = true,
             focusable = false,
         ) {
-            ExcludeLiveWindow(window)
+            ExcludeLiveWindow(window, recordable)
             DudanTheme(
                 settings.reduceTransparency,
                 Accent.from(settings.accent),
                 Sky.from(settings.sky),
-                prefs.textScale,
+                textScale,
                 settings.harness,
                 settings.themeMode,
             ) {
@@ -148,6 +180,20 @@ internal fun ApplicationScope.LiveControlWindows(vm: MainViewModel) {
                     content()
                 }
             }
+        }
+    }
+
+    research?.let { panel ->
+        // Keep the window in place across partial results, corrections and pointer movement.
+        val bounds = remember(scale) { researchWindowBounds(scale, signal?.monitor) }
+        FloatingWindow(
+            title = liveText("Dudan Live results", "Dudan Live-resultaten"),
+            size = DpSize(bounds.width.dp, bounds.height.dp),
+            position = WindowPosition(bounds.x.dp, bounds.y.dp),
+            onCloseRequest = live::dismissResearch,
+            recordable = demoMode,
+        ) {
+            LiveResearchPanel(panel, live::researchImage, live::dismissResearch)
         }
     }
 
@@ -251,11 +297,15 @@ internal interface CaptureAffinity : StdCallLibrary {
 }
 
 @Composable
-private fun ExcludeLiveWindow(window: java.awt.Window) {
-    LaunchedEffect(window) {
+private fun ExcludeLiveWindow(window: java.awt.Window, recordable: Boolean) {
+    LaunchedEffect(window, recordable) {
         runCatching {
-            Native.load("user32", CaptureAffinity::class.java)
-                .SetWindowDisplayAffinity(Native.getWindowPointer(window), 0x11)
+            val api = Native.load("user32", CaptureAffinity::class.java)
+            val hwnd = Native.getWindowPointer(window)
+            api.SetWindowDisplayAffinity(hwnd, if (recordable) 0 else 0x11)
+            // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW. Keep mouse input for scrolling and links.
+            val style = api.GetWindowLongW(hwnd, -20)
+            api.SetWindowLongW(hwnd, -20, style or 0x08000000 or 0x80)
         }
     }
 }

@@ -1102,6 +1102,118 @@ class LiveVisualObserverTest {
     }
 
     @Test
+    fun planningEnrichesOnlyFreshFramesAndRejectsChangesDuringTheWindowRead() = runTest {
+        val base = SyntheticLiveHelper()
+        val editor = HelperWindow(7L, "Editor", "code.exe", monitorIndex = 0, focused = true)
+        var window = editor
+        var reads = 0
+        var duringRead: suspend () -> Unit = {}
+        val helper = object : LiveHelper by base {
+            override suspend fun listWindows(): List<HelperWindow> {
+                reads++
+                duringRead()
+                return listOf(window)
+            }
+        }
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L)) {
+            testScheduler.currentTime
+        }
+        assertTrue(observer.start(consent = true))
+        val first = syntheticFrame(10L).copy(foregroundHwnd = 7L)
+        base.emit(HelperEvent.FrameChanged(first))
+        runCurrent()
+        assertNull(observer.planningFrame(targetMonitor = 1))
+        assertEquals(0, reads)
+        val frame = checkNotNull(observer.planningFrame(targetMonitor = 0))
+        assertEquals(first.frameId, frame.frameId)
+        assertEquals(listOf(editor), frame.windows)
+        assertEquals(1, reads)
+        assertTrue(base.snapshotCalls.isEmpty() && base.inputCalls.isEmpty())
+
+        window = editor.copy(hwnd = 8L)
+        assertNull(observer.planningFrame(0))
+        window = editor.copy(monitorIndex = 1)
+        assertNull(observer.planningFrame(0))
+        window = editor
+        duringRead = { observer.ingestFrame(first.copy(frameId = 11L)) }
+        assertNull(observer.planningFrame(0))
+        duringRead = { kotlinx.coroutines.delay(500L) }
+        assertNull(observer.planningFrame(0))
+        assertTrue(testScheduler.currentTime <= 50L)
+
+        observer.ingestCursorInfo(HelperCursorInfo(activeWindow = "Editor", activeProcess = "code.exe", foregroundHwnd = 8L))
+        assertNull(observer.freshFrameIfRecent())
+        observer.close()
+    }
+
+    @Test
+    fun queuedFramesCoalesceWithoutHidingTakeoverAndDelayedImagesCannotBecomeFresh() = runTest {
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L))
+        assertTrue(observer.start(consent = true))
+        for (id in 1L..40L) helper.emit(HelperEvent.FrameChanged(syntheticFrame(id)))
+        runCurrent()
+        assertEquals(40L, observer.latestObservation()?.frameId)
+        assertEquals(1L, observer.state.value.framesObserved)
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(39L)))
+        runCurrent()
+        assertEquals(40L, observer.latestObservation()?.frameId)
+
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(41L)))
+        helper.emit(HelperEvent.UserTakeover("keyboard", 0L))
+        runCurrent()
+        assertNull(observer.freshFrameIfRecent())
+
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(42L, tsMs = System.currentTimeMillis() - 1_000L)))
+        runCurrent()
+        assertNull(observer.freshFrameIfRecent())
+        val stale = observer.validateForAction(checkNotNull(observer.latestObservation()))
+        assertEquals(StaleVisualReason.TooOld, (stale as ActionVisualValidation.Stale).reason)
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(43L, captureMs = 130L)))
+        runCurrent()
+        assertNull(observer.freshFrameIfRecent(maxAgeMs = 120L))
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(44L, captureMs = 180L)))
+        runCurrent()
+        val decision = observer.decisionContext()
+        assertFalse(decision.timing.usedCachedStreamFrame)
+        assertEquals(1, helper.snapshotCalls.size)
+        observer.close()
+    }
+
+    @Test
+    fun controlsReadDuringSpeechExpiresOnTheSameWindowWhenTheScreenChanges() = runTest {
+        val base = SyntheticLiveHelper()
+        var reads = 0
+        val gate = CompletableDeferred<Unit>()
+        val helper = object : LiveHelper by base {
+            override val capabilities = setOf("uia")
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                val n = ++reads
+                gate.await()
+                return UiElementListResult(hwnd = 7L, elements = listOf(HelperUiElement(n, "Reports")))
+            }
+        }
+        val lookup = LiveControlsLookup(helper) { testScheduler.currentTime }
+        lookup.prepare(this, "Click Reports")
+        lookup.prepare(this, "Click Reports")
+        runCurrent()
+        assertEquals(1, reads)
+        val pending = async { lookup.take(7L) }
+        runCurrent()
+        lookup.invalidateScreen()
+        gate.complete(Unit)
+        val result = checkNotNull(pending.await())
+        assertEquals(2, result.elements.single().id)
+        assertTrue(lookup.isCurrent(result))
+        lookup.invalidateScreen()
+        assertFalse(lookup.isCurrent(result))
+        val next = lookup.take(7L)
+        assertTrue(lookup.isCurrent(next))
+        advanceTimeBy(451L)
+        assertFalse(lookup.isCurrent(next))
+    }
+
+    @Test
     fun describeWhatChangedReportsObservedChangesAndHonestMissingIntervals() = runTest {
         var time = 20_000L
         val helper = SyntheticLiveHelper()

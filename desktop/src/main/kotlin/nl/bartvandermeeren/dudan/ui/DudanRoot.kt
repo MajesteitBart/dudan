@@ -40,28 +40,29 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import nl.bartvandermeeren.dudan.desktop.chatTitle
+import nl.bartvandermeeren.dudan.desktop.res.Res
+import nl.bartvandermeeren.dudan.desktop.res.desktop_link_failed
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
+import nl.bartvandermeeren.dudan.chat.SidebarPreviews
 import nl.bartvandermeeren.dudan.ui.chat.Sidebar
 import nl.bartvandermeeren.dudan.ui.components.GlassBackdrop
 import nl.bartvandermeeren.dudan.ui.components.LocalHazeState
 import nl.bartvandermeeren.dudan.ui.components.LocalOverlayHost
 import nl.bartvandermeeren.dudan.ui.components.LocalThreadTitles
 import nl.bartvandermeeren.dudan.ui.components.OverlayHost
-import nl.bartvandermeeren.dudan.ui.components.ThreadLinks
 import nl.bartvandermeeren.dudan.ui.components.WindowControls
+import nl.bartvandermeeren.dudan.ui.components.chatLinks
 import nl.bartvandermeeren.dudan.ui.extras.ActivityScreen
 import nl.bartvandermeeren.dudan.ui.extras.JobsScreen
 import nl.bartvandermeeren.dudan.ui.extras.LibraryScreen
 import nl.bartvandermeeren.dudan.ui.extras.OlderFileMessage
 import nl.bartvandermeeren.dudan.ui.extras.SearchScreen
 import nl.bartvandermeeren.dudan.ui.extras.SkillsScreen
-import nl.bartvandermeeren.dudan.ui.openui.openExternalUrl
 import nl.bartvandermeeren.dudan.ui.settings.SettingsScreen
 import nl.bartvandermeeren.dudan.ui.settings.SetupScreen
 import nl.bartvandermeeren.dudan.ui.theme.Accent
@@ -87,7 +88,10 @@ fun DudanSurface(vm: MainViewModel, overlay: OverlayHost, content: @Composable (
         val haze = rememberHazeState()
         Box(Modifier.fillMaxSize().background(Palette.Background)) {
             GlassBackdrop(Modifier.hazeSource(haze))
-            CompositionLocalProvider(LocalHazeState provides haze, LocalOverlayHost provides overlay) {
+            val links = remember(vm) {
+                chatLinks(vm::followThreadLink) { vm.notify(Res.string.desktop_link_failed) }
+            }
+            CompositionLocalProvider(LocalHazeState provides haze, LocalOverlayHost provides overlay, LocalUriHandler provides links) {
                 content()
                 overlay.Layers()
                 WindowControls(
@@ -156,14 +160,6 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
     val titles = remember(sessions.items) {
         sessions.items.associate { it.id to it.chatTitle }
     }
-    val links = remember(vm) {
-        object : UriHandler {
-            override fun openUri(uri: String) {
-                val target = ThreadLinks.target(uri)
-                if (target != null) vm.followThreadLink(target) else openExternalUrl(uri)
-            }
-        }
-    }
 
     fun openChat(id: String) {
         listOpen = false
@@ -204,13 +200,14 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
         }
 
         Column(Modifier.fillMaxSize()) {
+            val previews = remember(settings.server) { SidebarPreviews(vm.api.forServer(settings.server)) }
             val chatList: @Composable () -> Unit = {
                 pages.SaveableStateProvider("inbox") {
                     Sidebar(
+                        previews = previews,
                         docked = wide,
                         vm = vm,
                         onNewChat = ::today,
-                        onChats = ::inbox,
                         onActivity = { vm.screen = Screen.Activity },
                         onSearch = { vm.screen = Screen.Search },
                         navigate = { vm.screen = it },
@@ -241,7 +238,6 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
                 CompositionLocalProvider(
                     LocalChatPanel provides navigation,
                     LocalThreadTitles provides titles,
-                    LocalUriHandler provides links,
                 ) {
                     Box(Modifier.weight(1f).fillMaxHeight()) {
                         if (!cover || !panel.isIdle) {

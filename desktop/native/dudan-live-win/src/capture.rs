@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -485,28 +486,66 @@ fn capture_gdi_monitor(mon: &MonitorInfo, out_bgra: &mut Vec<u8>) -> Result<(u32
     capture_gdi_rect(mon.x, mon.y, mon.width, mon.height, out_bgra, true)
 }
 
-/// Computes a 32x18 luma fingerprint directly from a raw BGRA buffer (576 pixel samples, ~2us),
-/// letting `start_stream` skip full RGB downscale, JPEG encoding, and Base64 when unchanged.
-pub fn compute_luma_thumb_from_bgra(bgra: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
-    let mut thumb = Vec::with_capacity(32 * 18);
-    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize) * (src_h as usize) * 4 {
-        return thumb;
-    }
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    for gy in 0..18usize {
-        let py = ((gy * sh) / 18).min(sh - 1);
-        let row = py * sw * 4;
-        for gx in 0..32usize {
-            let px = ((gx * sw) / 32).min(sw - 1);
-            let idx = row + px * 4;
-            let b = bgra[idx] as u16;
-            let g = bgra[idx + 1] as u16;
-            let r = bgra[idx + 2] as u16;
-            thumb.push(((r * 77 + g * 150 + b * 29) >> 8) as u8);
+/// Compare a sparse color grid against the last emitted frame. At 1080p a 92x46
+/// button covers at least 55 samples. Even on an 8K display both grids together
+/// hold at most 2 x 512 x 512 BGR triples. Ignore alpha and isolated caret flicker.
+#[derive(Default)]
+struct StreamChanges {
+    previous: Vec<[u8; 3]>,
+    current: Vec<[u8; 3]>,
+    last_window: String,
+    last_hwnd: u64,
+    last_monitor: Option<MonitorInfo>,
+    last_emit: Option<Instant>,
+}
+
+impl StreamChanges {
+    fn sample(&mut self, bgra: &[u8], width: u32, height: u32) {
+        let w = width as usize;
+        let h = height as usize;
+        let dx = w.div_ceil(512).max(8);
+        let dy = h.div_ceil(512).max(8);
+        self.current.clear();
+        self.current.reserve(w.div_ceil(dx) * h.div_ceil(dy));
+        for y in (0..h).step_by(dy) {
+            for x in (0..w).step_by(dx) {
+                let i = (y * w + x) * 4;
+                self.current.push([bgra[i], bgra[i + 1], bgra[i + 2]]);
+            }
         }
     }
-    thumb
+
+    fn should_emit(&self, monitor: &MonitorInfo, hwnd: u64, title: &str) -> bool {
+        if self.last_monitor.as_ref() != Some(monitor)
+            || self.last_hwnd != hwnd
+            || self.last_window != title
+            || self
+                .last_emit
+                .is_none_or(|t| t.elapsed() >= STREAM_HEARTBEAT_INTERVAL)
+            || self.current.len() != self.previous.len()
+        {
+            return true;
+        }
+
+        let mut changed = 0;
+        for (a, b) in self.previous.iter().zip(&self.current) {
+            if a[0].abs_diff(b[0]) >= 10 || a[1].abs_diff(b[1]) >= 10 || a[2].abs_diff(b[2]) >= 10 {
+                changed += 1;
+                if changed >= 8 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn emitted(&mut self, monitor: &MonitorInfo, hwnd: u64, title: &str) {
+        std::mem::swap(&mut self.previous, &mut self.current);
+        self.last_monitor = Some(monitor.clone());
+        self.last_hwnd = hwnd;
+        title.clone_into(&mut self.last_window);
+        self.last_emit = Some(Instant::now());
+    }
 }
 
 /// Clamps a virtual-desktop crop rect into a monitor's bounds, returning
@@ -532,8 +571,8 @@ pub fn clamp_crop_to_monitor(mon: &MonitorInfo, crop: &RectDto) -> (i32, i32, u3
 }
 
 /// Downscales a sub-region `(reg_x, reg_y, reg_w, reg_h)` of a BGRA top-down image to RGB
-/// (longest edge <= max_dim) and computes a 64-bit dHash plus 32x18 luma thumb.
-fn downscale_bgra_region_to_rgb_and_fingerprints(
+/// (longest edge <= max_dim).
+fn downscale_bgra_region_to_rgb(
     bgra: &[u8],
     src_w: u32,
     src_h: u32,
@@ -542,7 +581,7 @@ fn downscale_bgra_region_to_rgb_and_fingerprints(
     reg_w: u32,
     reg_h: u32,
     max_dim: u32,
-) -> (Vec<u8>, u32, u32, u64, Vec<u8>) {
+) -> (Vec<u8>, u32, u32) {
     let rx = reg_x.min(src_w.saturating_sub(1));
     let ry = reg_y.min(src_h.saturating_sub(1));
     let rw = reg_w.max(1).min(src_w.saturating_sub(rx).max(1));
@@ -615,54 +654,14 @@ fn downscale_bgra_region_to_rgb_and_fingerprints(
         }
     }
 
-    let mut dhash_luma = [0u8; 72];
-    for gy in 0..8usize {
-        let py = ((gy * target_h as usize) / 8).min(target_h as usize - 1);
-        for gx in 0..9usize {
-            let px = ((gx * target_w as usize) / 9).min(target_w as usize - 1);
-            let idx = (py * target_w as usize + px) * 3;
-            dhash_luma[gy * 9 + gx] = ((rgb[idx] as u16 * 77
-                + rgb[idx + 1] as u16 * 150
-                + rgb[idx + 2] as u16 * 29)
-                >> 8) as u8;
-        }
-    }
-    let mut hash: u64 = 0;
-    let mut bit = 0u32;
-    for gy in 0..8usize {
-        for gx in 0..8usize {
-            if dhash_luma[gy * 9 + gx] > dhash_luma[gy * 9 + gx + 1] {
-                hash |= 1u64 << bit;
-            }
-            bit += 1;
-        }
-    }
-
-    let mut thumb = Vec::with_capacity(32 * 18);
-    for gy in 0..18usize {
-        let py = ((gy * target_h as usize) / 18).min(target_h as usize - 1);
-        for gx in 0..32usize {
-            let px = ((gx * target_w as usize) / 32).min(target_w as usize - 1);
-            let idx = (py * target_w as usize + px) * 3;
-            let y_val = ((rgb[idx] as u16 * 77
-                + rgb[idx + 1] as u16 * 150
-                + rgb[idx + 2] as u16 * 29)
-                >> 8) as u8;
-            thumb.push(y_val);
-        }
-    }
-
-    (rgb, target_w, target_h, hash, thumb)
+    (rgb, target_w, target_h)
 }
 
-#[cfg(test)]
-fn downscale_bgra_to_rgb_and_fingerprints(
-    bgra: &[u8],
-    src_w: u32,
-    src_h: u32,
-    max_dim: u32,
-) -> (Vec<u8>, u32, u32, u64, Vec<u8>) {
-    downscale_bgra_region_to_rgb_and_fingerprints(bgra, src_w, src_h, 0, 0, src_w, src_h, max_dim)
+// Local deduplication needs to distinguish small control changes invisible to a coarse dHash.
+fn jpeg_fingerprint(jpeg: &[u8]) -> String {
+    let mut hash = DefaultHasher::new();
+    hash.write(jpeg);
+    format!("{:016x}", hash.finish())
 }
 
 fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
@@ -672,44 +671,6 @@ fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u
         .encode(rgb, width as u16, height as u16, ColorType::Rgb)
         .map_err(|e| format!("jpeg encode failed: {e}"))?;
     Ok(out)
-}
-
-pub fn thumb_changed(prev: &[u8], next: &[u8]) -> bool {
-    if prev.len() != next.len() || prev.is_empty() {
-        return true;
-    }
-    let mut changed_cells = 0usize;
-    let mut total_diff = 0u64;
-    for (&a, &b) in prev.iter().zip(next.iter()) {
-        let d = a.abs_diff(b);
-        total_diff += d as u64;
-        if d >= 10 {
-            changed_cells += 1;
-        }
-    }
-    changed_cells >= 3 || (total_diff as f64 / prev.len() as f64) >= 1.5
-}
-
-pub fn should_encode_stream_frame(
-    last_monitor: usize,
-    monitor_index: usize,
-    last_window: &str,
-    active_window: &str,
-    last_thumb: &[u8],
-    next_thumb: &[u8],
-    since_last_emit: Option<Duration>,
-    heartbeat: Duration,
-) -> bool {
-    if last_monitor != monitor_index
-        || last_window != active_window
-        || thumb_changed(last_thumb, next_thumb)
-    {
-        return true;
-    }
-    match since_last_emit {
-        None => true,
-        Some(elapsed) => elapsed >= heartbeat,
-    }
 }
 
 pub fn now_ms() -> u64 {
@@ -947,7 +908,7 @@ impl CaptureService {
         gen: Option<u64>,
         lease_steps: Option<u32>,
         allow_hwnd_change: Option<bool>,
-    ) -> Result<(FramePayload, Vec<u8>, Ticket), String> {
+    ) -> Result<(FramePayload, Ticket), String> {
         if !privacy::unlocked() {
             return Err(BLOCKED.into());
         }
@@ -974,7 +935,7 @@ impl CaptureService {
         };
 
         let gdi_crop = crop.map(|_| (origin_x, origin_y, reg_w, reg_h));
-        let (rgb, out_w, out_h, hash, thumb, backend) = self.with_monitor_bgra(
+        let (rgb, out_w, out_h, frame_id, backend) = self.with_monitor_bgra(
             &monitors,
             idx,
             4,
@@ -985,10 +946,9 @@ impl CaptureService {
                 } else {
                     (reg_x, reg_y, reg_w, reg_h)
                 };
-                let (rgb, ow, oh, hash, thumb) = downscale_bgra_region_to_rgb_and_fingerprints(
-                    bgra, w, h, rx, ry, rw, rh, max_width,
-                );
-                Ok((rgb, ow, oh, hash, thumb, backend))
+                let (rgb, ow, oh) =
+                    downscale_bgra_region_to_rgb(bgra, w, h, rx, ry, rw, rh, max_width);
+                Ok((rgb, ow, oh, self.next_frame_id(), backend))
             },
         )?;
 
@@ -998,7 +958,6 @@ impl CaptureService {
         } else {
             None
         };
-        let frame_id = self.next_frame_id();
         let payload = FramePayload {
             foreground_hwnd: active_hwnd,
             frame_id,
@@ -1014,7 +973,7 @@ impl CaptureService {
             active_process,
             cursor_x: cx,
             cursor_y: cy,
-            hash: format!("{hash:016x}"),
+            hash: jpeg_fingerprint(&jpeg),
             capture_ms: started.elapsed().as_millis() as u64,
             backend: backend.to_string(),
             jpeg_b64: BASE64.encode(&jpeg),
@@ -1036,21 +995,17 @@ impl CaptureService {
             ),
             _ => Ticket::single_use(frame_id, gen.unwrap_or(0)),
         };
-        Ok((payload, thumb, ticket))
+        Ok((payload, ticket))
     }
 
-    /// Acquires raw BGRA for streaming, computes the 32x18 luma thumb FIRST, and completely skips
-    /// RGB downscaling, JPEG encoding, and Base64 encoding when the frame is unchanged and no
-    /// heartbeat is due.
+    /// Skip downscaling, JPEG and Base64 on quiet screens. Assign IDs while holding
+    /// the capture lock so slow compression cannot reorder stream and snapshot frames.
     fn poll_stream_frame(
         &self,
         max_width: u32,
         quality: u8,
-        last_monitor: usize,
-        last_window: &str,
-        last_thumb: &[u8],
-        since_last_emit: Option<Duration>,
-    ) -> Result<Option<(FramePayload, Vec<u8>)>, String> {
+        changes: &mut StreamChanges,
+    ) -> Result<Option<FramePayload>, String> {
         if !privacy::unlocked() {
             return Err(BLOCKED.into());
         }
@@ -1066,31 +1021,23 @@ impl CaptureService {
             .unwrap_or_else(|| monitor_for_point(&monitors, cx, cy));
         let mon = &monitors[idx];
 
-        let encoded = self.with_monitor_bgra(&monitors, idx, 0, None, |bgra, w, h, _, backend| {
-            let thumb = compute_luma_thumb_from_bgra(bgra, w, h);
-            if !should_encode_stream_frame(
-                last_monitor,
-                idx,
-                last_window,
-                &active_window,
-                last_thumb,
-                &thumb,
-                since_last_emit,
-                STREAM_HEARTBEAT_INTERVAL,
-            ) {
-                return Ok(None);
-            }
-            let (rgb, out_w, out_h, hash, _) =
-                downscale_bgra_region_to_rgb_and_fingerprints(bgra, w, h, 0, 0, w, h, max_width);
-            let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
-            Ok(Some((jpeg, out_w, out_h, hash, thumb, backend)))
-        })?;
+        let changed =
+            self.with_monitor_bgra(&monitors, idx, 0, None, |bgra, w, h, _, backend| {
+                changes.sample(bgra, w, h);
+                if !changes.should_emit(mon, active_hwnd, &active_window) {
+                    return Ok(None);
+                }
+                let (rgb, out_w, out_h) =
+                    downscale_bgra_region_to_rgb(bgra, w, h, 0, 0, w, h, max_width);
+                Ok(Some((rgb, out_w, out_h, self.next_frame_id(), backend)))
+            })?;
 
-        let Some((jpeg, out_w, out_h, hash, thumb, backend)) = encoded else {
+        let Some((rgb, out_w, out_h, frame_id, backend)) = changed else {
             return Ok(None);
         };
 
-        let frame_id = self.next_frame_id();
+        // Release the duplication surface before compressing so the next action can capture.
+        let jpeg = encode_jpeg(&rgb, out_w, out_h, quality)?;
         let payload = FramePayload {
             foreground_hwnd: active_hwnd,
             frame_id,
@@ -1106,14 +1053,15 @@ impl CaptureService {
             active_process,
             cursor_x: cx,
             cursor_y: cy,
-            hash: format!("{hash:016x}"),
+            hash: jpeg_fingerprint(&jpeg),
             capture_ms: started.elapsed().as_millis() as u64,
             backend: backend.to_string(),
             jpeg_b64: BASE64.encode(&jpeg),
             windows: None,
-            monitors: None,
+            monitors: Some(monitors.clone()),
         };
-        Ok(Some((payload, thumb)))
+        changes.emitted(mon, active_hwnd, &payload.active_window);
+        Ok(Some(payload))
     }
 
     pub fn start_stream(
@@ -1133,26 +1081,11 @@ impl CaptureService {
         let handle = thread::Builder::new()
             .name("dudan-live-stream".to_string())
             .spawn(move || {
-                let mut last_thumb: Vec<u8> = Vec::new();
-                let mut last_window = String::new();
-                let mut last_monitor = usize::MAX;
-                let mut last_emit: Option<Instant> = None;
+                let mut changes = StreamChanges::default();
                 while running.load(Ordering::Acquire) {
                     let loop_start = Instant::now();
-                    let since = last_emit.map(|t| t.elapsed());
-                    match me.poll_stream_frame(
-                        max_width,
-                        quality,
-                        last_monitor,
-                        &last_window,
-                        &last_thumb,
-                        since,
-                    ) {
-                        Ok(Some((payload, thumb))) => {
-                            last_monitor = payload.monitor_index;
-                            last_window = payload.active_window.clone();
-                            last_thumb = thumb;
-                            last_emit = Some(Instant::now());
+                    match me.poll_stream_frame(max_width, quality, &mut changes) {
+                        Ok(Some(payload)) => {
                             me.push_ring(payload.clone(), ring_seconds);
                             emit(json!({
                                 "event": "frame_changed",
@@ -1243,87 +1176,80 @@ mod tests {
     }
 
     #[test]
-    fn stream_skips_encode_when_thumb_window_and_monitor_unchanged_until_heartbeat() {
-        let w = 320u32;
-        let h = 180u32;
-        let bgra = vec![120u8; (w * h * 4) as usize];
-        let thumb_a = compute_luma_thumb_from_bgra(&bgra, w, h);
-        let thumb_b = compute_luma_thumb_from_bgra(&bgra, w, h);
-        assert_eq!(thumb_a.len(), 32 * 18);
+    fn stream_detects_small_controls_even_between_old_samples_and_at_screen_edges() {
+        let (w, h) = (1920usize, 1080usize);
+        let mon = stream_monitor();
+        let mut changes = StreamChanges::default();
+        let mut bgra = vec![120u8; w * h * 4];
+        changes.sample(&bgra, w as u32, h as u32);
+        assert!(changes.should_emit(&mon, 7, "Editor"));
+        changes.emitted(&mon, 7, "Editor");
 
-        // First frame (no prior emit) must encode
-        assert!(should_encode_stream_frame(
-            0,
-            0,
-            "Code",
-            "Code",
-            &thumb_a,
-            &thumb_b,
-            None,
-            Duration::from_secs(5)
-        ));
-        // Unchanged within heartbeat window -> SKIP JPEG/Base64 encode!
-        assert!(!should_encode_stream_frame(
-            0,
-            0,
-            "Code",
-            "Code",
-            &thumb_a,
-            &thumb_b,
-            Some(Duration::from_millis(500)),
-            Duration::from_secs(5)
-        ));
-        // Heartbeat elapsed -> encode
-        assert!(should_encode_stream_frame(
-            0,
-            0,
-            "Code",
-            "Code",
-            &thumb_a,
-            &thumb_b,
-            Some(Duration::from_secs(5)),
-            Duration::from_secs(5)
-        ));
-        // Window title changed -> encode immediately
-        assert!(should_encode_stream_frame(
-            0,
-            0,
-            "Code",
-            "Chrome",
-            &thumb_a,
-            &thumb_b,
-            Some(Duration::from_millis(100)),
-            Duration::from_secs(5)
-        ));
-        // Monitor changed -> encode immediately
-        assert!(should_encode_stream_frame(
-            0,
-            1,
-            "Code",
-            "Code",
-            &thumb_a,
-            &thumb_b,
-            Some(Duration::from_millis(100)),
-            Duration::from_secs(5)
-        ));
-        // Pixels changed -> encode immediately
-        let mut changed_bgra = bgra.clone();
-        for px in changed_bgra.chunks_exact_mut(4).take(4000) {
-            px[0] = 250;
-            px[1] = 250;
-            px[2] = 250;
+        // All grid phases, plus a corner touching the final row/column.
+        for (x, y) in (0..64)
+            .map(|i| (120 + i % 8, 121 + i / 8))
+            .chain([(w - 92, h - 46)])
+        {
+            for row in y..y + 46 {
+                for col in x..x + 92 {
+                    let i = (row * w + col) * 4;
+                    // Nearly identical luma, different hue.
+                    bgra[i..i + 3].copy_from_slice(&[200, 104, 120]);
+                }
+            }
+            changes.sample(&bgra, w as u32, h as u32);
+            assert!(changes.should_emit(&mon, 7, "Editor"), "missed {x},{y}");
+            for row in y..y + 46 {
+                bgra[(row * w + x) * 4..(row * w + x + 92) * 4].fill(120);
+            }
         }
-        let thumb_c = compute_luma_thumb_from_bgra(&changed_bgra, w, h);
-        assert!(should_encode_stream_frame(
-            0,
-            0,
-            "Code",
-            "Code",
-            &thumb_a,
-            &thumb_c,
-            Some(Duration::from_millis(100)),
-            Duration::from_secs(5)
+    }
+
+    fn stream_monitor() -> MonitorInfo {
+        MonitorInfo {
+            index: 0,
+            primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            name: "DISPLAY1".into(),
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_percent: 100,
+        }
+    }
+
+    #[test]
+    fn stream_skips_jpeg_for_static_frames_noise_and_caret_but_refreshes_context() {
+        let mon = stream_monitor();
+        let mut changes = StreamChanges::default();
+        let mut bgra = vec![120u8; 320 * 180 * 4];
+        changes.sample(&bgra, 320, 180);
+        changes.emitted(&mon, 7, "Editor");
+        changes.sample(&bgra, 320, 180);
+        assert!(!changes.should_emit(&mon, 7, "Editor"));
+        for y in 0..32 {
+            bgra[y * 320 * 4..y * 320 * 4 + 8].fill(255);
+        }
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel[1] = 121;
+            pixel[3] = 0;
+        }
+        changes.sample(&bgra, 320, 180);
+        assert!(!changes.should_emit(&mon, 7, "Editor"));
+        assert!(changes.should_emit(&mon, 8, "Editor"));
+        assert!(changes.should_emit(&mon, 7, "Inbox"));
+        assert!(changes.should_emit(
+            &MonitorInfo {
+                x: -1920,
+                ..mon.clone()
+            },
+            7,
+            "Editor"
         ));
+        changes.last_emit = Some(Instant::now() - STREAM_HEARTBEAT_INTERVAL);
+        assert!(changes.should_emit(&mon, 7, "Editor"));
     }
 
     #[test]
@@ -1350,8 +1276,7 @@ mod tests {
         assert_eq!((ox, oy, rx, ry, rw, rh), (-1920, 100, 0, 100, 420, 400));
 
         let bgra = vec![200u8; 320 * 180 * 4];
-        let (rgb, ow, oh, _, _) =
-            downscale_bgra_region_to_rgb_and_fingerprints(&bgra, 320, 180, 40, 20, 160, 80, 80);
+        let (rgb, ow, oh) = downscale_bgra_region_to_rgb(&bgra, 320, 180, 40, 20, 160, 80, 80);
         assert_eq!((ow, oh), (80, 40));
         assert_eq!(rgb.len(), (80 * 40 * 3) as usize);
     }
@@ -1406,19 +1331,18 @@ mod tests {
                 bgra[i + 3] = 255;
             }
         }
-        let (rgb, ow, oh, hash, thumb) = downscale_bgra_to_rgb_and_fingerprints(&bgra, w, h, 160);
+        let (rgb, ow, oh) = downscale_bgra_region_to_rgb(&bgra, w, h, 0, 0, w, h, 160);
         assert_eq!((ow, oh), (160, 90));
         assert_eq!(rgb.len(), (160 * 90 * 3) as usize);
-        assert_eq!(thumb.len(), 32 * 18);
-        assert!(!thumb_changed(&thumb, &thumb));
-        let mut mutated = thumb.clone();
-        for b in mutated.iter_mut().take(12) {
-            *b = b.saturating_add(40);
-        }
-        assert!(thumb_changed(&thumb, &mutated));
         let jpg = encode_jpeg(&rgb, ow, oh, 80).unwrap();
         assert!(jpg.starts_with(&[0xFF, 0xD8]));
-        assert_ne!(hash, 0);
+        let hash = jpeg_fingerprint(&jpg);
+        bgra[..w as usize * 4 * 16].fill(0);
+        let (changed, _, _) = downscale_bgra_region_to_rgb(&bgra, w, h, 0, 0, w, h, 160);
+        assert_ne!(
+            hash,
+            jpeg_fingerprint(&encode_jpeg(&changed, ow, oh, 80).unwrap())
+        );
     }
 
     #[test]
@@ -1467,7 +1391,7 @@ mod tests {
         assert_eq!(monitor_for_rect(&monitors, 2600, 100, 1600, 900), 2);
 
         let bgra = vec![128u8; 1440 * 2560 * 4];
-        let (_, tw, th, _, _) = downscale_bgra_to_rgb_and_fingerprints(&bgra, 1440, 2560, 1280);
+        let (_, tw, th) = downscale_bgra_region_to_rgb(&bgra, 1440, 2560, 0, 0, 1440, 2560, 1280);
         assert_eq!((tw, th), (720, 1280));
     }
 }

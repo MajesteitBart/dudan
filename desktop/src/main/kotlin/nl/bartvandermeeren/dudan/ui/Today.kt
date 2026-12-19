@@ -68,6 +68,7 @@ import nl.bartvandermeeren.dudan.desktop.chatPreview
 import nl.bartvandermeeren.dudan.desktop.chatTitle
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.components.DudanIcons
+import nl.bartvandermeeren.dudan.ui.chat.LiveAction
 import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
 import nl.bartvandermeeren.dudan.ui.components.LocalWindowChrome
 import nl.bartvandermeeren.dudan.ui.components.windowDragRegion
@@ -91,7 +92,7 @@ internal data class TodayItem(
 internal data class TodayFeed(val active: List<TodayItem>, val resume: TodayItem?)
 
 internal fun todayFeed(groups: ChatGroups, work: Map<String, ChatWork>): TodayFeed {
-    val activeRows = groups.active
+    val activeRows = groups.working + groups.active
     val live = activeRows.filter { it.session.id in work }.map { row ->
         TodayItem(
             id = row.session.id,
@@ -202,6 +203,7 @@ internal fun Today(
                         color = Palette.TextPrimary,
                     )
                 }
+                if (!wide || !panel) LiveAction(vm, compact = true)
                 IconButton(onClick = { vm.screen = Screen.Search }) {
                     Icon(Icons.Outlined.Search, stringResource(Res.string.today_search), tint = Palette.Icon)
                 }

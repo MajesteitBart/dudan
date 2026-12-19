@@ -110,6 +110,9 @@
     <string name="desktop_settings_group_desktop">Voice and shortcuts</string>
     <string name="desktop_video_open">Open video</string>
     <string name="desktop_back_to_chat">Back to previous chat</string>
+    <string name="desktop_link_failed">Could not open this link. Right-click it to copy the address.</string>
+    <string name="desktop_open_link">Open link</string>
+    <string name="desktop_copy_link">Copy link address</string>
     <string name="desktop_select_all">Select all</string>
     <string name="desktop_zoom_in">Zoom in</string>
     <string name="desktop_zoom_out">Zoom out</string>
@@ -119,11 +122,11 @@
     <string name="desktop_window_close">Close</string>
     <string name="desktop_section_live">Dudan Live</string>
     <string name="desktop_live_summary">Voice and screen control</string>
-    <string name="desktop_live_intro">Talk to Dudan to operate Windows and hand tasks to Clark. Press Esc twice or move your mouse to stop.</string>
+    <string name="desktop_live_intro">Talk to Dudan to operate Windows and hand tasks to Clark. Press Esc twice or shake your mouse to stop.</string>
     <string name="desktop_live_enable">Enable Dudan Live</string>
     <string name="desktop_live_enable_detail">Turns on the Live hotkey and voice control.</string>
     <string name="desktop_live_allow_screen">Allow screen control</string>
-    <string name="desktop_live_allow_screen_detail">Lets Dudan see and control Windows and keep up to 5 minutes of local screen history while active. Turn off anytime to keep your screen private.</string>
+    <string name="desktop_live_allow_screen_detail">Dudan can control Windows and keeps up to 5 minutes of screen history on this PC. If you ask Clark about what you see, Dudan can send Clark a screenshot of the active window in the chat.</string>
     <string name="desktop_live_start">Start Live</string>
     <string name="desktop_live_stop_live">Stop Live</string>
     <string name="desktop_live_pause_mic">Pause mic</string>
@@ -209,7 +212,7 @@
     <string name="desktop_live_planner_tier">Speed tier</string>
     <string name="desktop_live_planner_url">OpenAI base URL</string>
     <string name="desktop_live_telemetry_title">Recent command timings</string>
-    <string name="desktop_live_telemetry_detail">No screenshots are saved.</string>
+    <string name="desktop_live_telemetry_detail">Screenshots are saved only with debug logging on.</string>
     <string name="desktop_live_state_off">Off</string>
     <string name="desktop_live_state_ready">Ready</string>
     <string name="desktop_live_state_listening">Listening…</string>
@@ -227,4 +230,18 @@
     <string name="desktop_live_session_stop">Stop Live</string>
     <string name="desktop_live_session_metered">Use my API key for desktop control</string>
     <string name="desktop_live_session_metered_detail">Uses your OpenAI API key for fastest priority speed.</string>
+    <string name="desktop_chat_list_options">Chat list options</string>
+    <string name="desktop_setup_live">Set up Live</string>
+    <string name="draft_format">Formatting</string>
+    <string name="draft_bold">Bold</string>
+    <string name="draft_italic">Italic</string>
+    <string name="draft_code">Code</string>
+    <string name="draft_strike">Strikethrough</string>
+    <string name="draft_list">Bulleted list</string>
+    <string name="draft_heading">Heading</string>
+    <string name="draft_quote">Quote</string>
+    <string name="draft_expand">Expand editor</string>
+    <string name="draft_collapse">Collapse editor</string>
+    <string name="draft_preview">Preview message</string>
+    <string name="draft_edit">Edit message</string>
 </resources>

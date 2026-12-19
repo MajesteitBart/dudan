@@ -53,7 +53,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.desktop.live.BudgetAlertLevel
 import nl.bartvandermeeren.dudan.desktop.live.CursorSpeed
 import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
@@ -125,7 +127,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
         }
     }
 
-    // Card 1: Dudan Live (unified switch + inline screen access + Start/Stop + status + try command)
+    // Card 1: Dudan Live (unified switch + inline screen access + session controls + status + try command)
     Section {
         Text(
             stringResource(Res.string.desktop_live_intro),
@@ -144,11 +146,52 @@ fun LiveSettingsSection(vm: MainViewModel) {
         Toggle(
             liveText("Demo mode for OBS", "Demomodus voor OBS"),
             liveText(
-                "Show the Live bar, speech and cursor in screen recordings. Applies to all recording apps until Dudan closes.",
-                "Toon de Live-balk, spraaktekst en cursor in schermopnames. Geldt voor alle opname-apps tot je Dudan afsluit.",
+                "Show the Live bar, cursor and annotations in screen recordings. Applies to all recording apps until Dudan closes.",
+                "Toon de Live-balk, cursor en markeringen in schermopnames. Geldt voor alle opname-apps tot je Dudan afsluit.",
             ),
             demoMode,
         ) { vm.live.setDemoMode(it) }
+
+        vm.live.debugTrace?.let { trace ->
+            val recording by vm.live.debugEnabled.collectAsState()
+            val failed by trace.failed.collectAsState()
+            val latest by trace.latest.collectAsState()
+            var openFailed by remember { mutableStateOf(false) }
+            Toggle(
+                liveText("Debug logging", "Debuglogboek"),
+                liveText(
+                    "Save speech transcripts, prompts, replies, screenshots and actions locally. While sharing, also log mouse input and key counts. Logs stay after you quit.",
+                    "Bewaar transcripties, prompts, antwoorden, screenshots en acties lokaal. Bij schermdelen ook muisinvoer en het aantal toetsaanslagen. De logs blijven na afsluiten staan.",
+                ),
+                recording,
+            ) { vm.live.setDebugEnabled(it) }
+            if (failed || openFailed) {
+                Text(
+                    if (openFailed) liveText("Could not open the log folder.", "Kon de logmap niet openen.")
+                    else liveText("The log is incomplete. Check free disk space.", "Het logboek is onvolledig. Controleer de vrije schijfruimte."),
+                    color = Palette.SparkAmber, style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = {
+                    scope.launch {
+                        openFailed = withContext(Dispatchers.IO) {
+                            runCatching {
+                                trace.directory.mkdirs()
+                                java.awt.Desktop.getDesktop().open(trace.directory)
+                            }.isFailure
+                        }
+                    }
+                }) { Text(liveText("Open log folder", "Logmap openen"), color = LocalAccent.current.soft) }
+                if (recording && latest != null && session.active) {
+                    val markers by trace.markers.collectAsState()
+                    TextButton(onClick = trace::mark) {
+                        Text(liveText("Mark moment", "Markeer moment") + if (markers == 0) "" else " ($markers)",
+                            color = LocalAccent.current.soft)
+                    }
+                }
+            }
+        }
 
         LiveSessionControls(
             session = session,
@@ -159,7 +202,6 @@ fun LiveSettingsSection(vm: MainViewModel) {
             onShareImmediatelyChange = { allow ->
                 vm.update { setLivePrefs { it.copy(shareScreenOnStart = allow) } }
             },
-            onStart = { allowApi, share -> vm.live.startConversation(allowApi, share) },
             onStop = vm.live::stopConversation,
             onTogglePause = vm.live::toggleAlwaysOnPaused,
             onShareScreen = vm.live.conversation::share,
@@ -478,6 +520,27 @@ fun LiveSettingsSection(vm: MainViewModel) {
                             }
                         }
                     }
+                }
+
+                if (plannerModel.trim().equals("gpt-6.3-astra", true)) {
+                    Toggle(
+                        liveText("Start with Terra", "Begin met Terra"),
+                        liveText(
+                            "Use Astra when Terra can’t find the next step.",
+                            "Gebruik Astra als Terra geen volgende stap vindt.",
+                        ),
+                        live.fastFirst,
+                    ) { on -> vm.update { setLivePrefs { it.copy(fastFirst = on) } } }
+                }
+                if (vm.live.hasLocalSpeechModel) {
+                    Toggle(
+                        liveText("Recognize speech on this PC", "Spraak herkennen op deze pc"),
+                        liveText(
+                            "Catch interruptions and keep local commands working if OpenAI reaches its spending limit. Applies from the next session.",
+                            "Herken onderbrekingen en blijf lokale opdrachten uitvoeren als de uitgavenlimiet bij OpenAI is bereikt. Geldt vanaf de volgende sessie.",
+                        ),
+                        live.localSpeechCues,
+                    ) { on -> vm.update { setLivePrefs { it.copy(localSpeechCues = on) } } }
                 }
 
                 // Reasoning effort

@@ -253,6 +253,8 @@ internal class FakeLiveHelper(
         activeWindowMonitor = frame.monitorIndex,
         activeWindow = frame.activeWindow,
         activeProcess = frame.activeProcess,
+        foregroundHwnd = frame.foregroundHwnd.takeIf { it != 0L }
+            ?: (0x10000L + ((frame.monitorIndex.toString() + "|" + frame.activeWindow).hashCode().toLong() and 0xFFFFL)),
         monitors = monitors,
     )
 
@@ -282,6 +284,12 @@ internal class FakeLiveHelper(
     override suspend fun drag(x1: Int, y1: Int, x2: Int, y2: Int, button: String, speed: CursorSpeed, gen: Long?) {
         checkHelperGen(gen)
         actions.add("drag:$x1,$y1->$x2,$y2")
+    }
+
+    override suspend fun stroke(points: List<Pair<Int, Int>>, speed: CursorSpeed, gen: Long?) {
+        checkHelperGen(gen)
+        check("stroke" in capabilities)
+        actions.add("stroke:" + points.joinToString(" ") { (x, y) -> "$x,$y" })
     }
 
     override suspend fun scroll(dx: Int, dy: Int, x: Int?, y: Int?, gen: Long?) {

@@ -50,6 +50,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import java.awt.image.BufferedImage
 import kotlinx.coroutines.CoroutineScope
@@ -81,6 +82,7 @@ import nl.bartvandermeeren.dudan.ui.chat.UserMessageItem
 import nl.bartvandermeeren.dudan.ui.components.Attachment
 import nl.bartvandermeeren.dudan.ui.components.Composer
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
+import nl.bartvandermeeren.dudan.ui.components.chatLinks
 import nl.bartvandermeeren.dudan.ui.components.outlined
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
@@ -206,8 +208,17 @@ class QuickAsk(
 fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpenInApp: () -> Unit) {
     val settings by vm.settings.collectAsState()
     val prefs by vm.prefs.collectAsState()
+    val links = remember(vm, onOpenInApp) {
+        chatLinks(
+            follow = { id ->
+                onOpenInApp()
+                vm.followThreadLink(id)
+            },
+            onFailure = { vm.quickNotice.value = Notice(Res.string.desktop_link_failed) },
+        )
+    }
     DudanTheme(settings.reduceTransparency, Accent.from(settings.accent), Sky.from(settings.sky), prefs.textScale, settings.harness, settings.themeMode) {
-        CompositionLocalProvider(LocalOverlayHost provides overlay) {
+        CompositionLocalProvider(LocalOverlayHost provides overlay, LocalUriHandler provides links) {
             val shape = RoundedCornerShape(28.dp)
             Box(Modifier.fillMaxWidth().clip(shape).background(Palette.SheetSolid).border(GlassDefaults.Border, shape)) {
                 QuickAskPanel(quick, vm, onOpenInApp)
@@ -277,21 +288,17 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit) {
             }
         }
         Composer(
+            compact = true,
             text = quick.text,
             onTextChange = { quick.text = it },
             placeholder = stringResource(Res.string.desktop_quick_hint, settings.assistantName),
             attachments = if (quick.attachScreen && shot != null) listOf(Attachment(0, image = shot, preview = shotPreview)) else emptyList(),
             onRemoveAttachment = { quick.attachScreen = false },
-            listening = false,
-            voiceLevel = 0f,
             busy = conversation.isBusy,
             // The screen is the one thing to add here, and its chip does that.
             onAddClick = null,
-            onMicClick = null,
-            onStopListening = {},
             onSend = quick::send,
             onStop = quick::stop,
-            onLiveClick = null,
             focusRequester = focus,
             modelPicker = {
                 if (shot != null) ScreenChip(attached = quick.attachScreen, onClick = { quick.attachScreen = !quick.attachScreen })

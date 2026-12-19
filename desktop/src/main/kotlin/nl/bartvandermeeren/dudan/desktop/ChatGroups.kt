@@ -11,8 +11,8 @@ import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.matchesWords
 import nl.bartvandermeeren.dudan.data.SessionSummary
 
-/** A running turn stays in Active, even if the chat was previously put away. */
-enum class ChatGroup { Active, Snoozed, Settled }
+/** A running turn stays in Working, even if the chat was previously put away. */
+enum class ChatGroup { Active, Working, Snoozed, Settled }
 
 // Some older generated names included the language instruction. Only strip a leading
 // label for display, never rename the server chat or replace a meaningful custom title.
@@ -51,11 +51,13 @@ data class ChatRow(
 
 data class ChatGroups(
     val active: List<ChatRow> = emptyList(),
+    val working: List<ChatRow> = emptyList(),
     val snoozed: List<ChatRow> = emptyList(),
     val settled: List<ChatRow> = emptyList(),
 ) {
     fun rows(group: ChatGroup): List<ChatRow> = when (group) {
         ChatGroup.Active -> active
+        ChatGroup.Working -> working
         ChatGroup.Snoozed -> snoozed
         ChatGroup.Settled -> settled
     }
@@ -68,7 +70,7 @@ data class ChatGroups(
         val needle = query.trim()
         if (needle.isEmpty()) return this
         fun List<ChatRow>.keep() = filter { matchesWords(needle, it.session.chatTitle, it.session.chatPreview) }
-        return ChatGroups(active.keep(), snoozed.keep(), settled.keep())
+        return ChatGroups(active.keep(), working.keep(), snoozed.keep(), settled.keep())
     }
 
     /** The rows in the order the list shows them, including only [shown] groups; Alt+Up and Alt+Down walk it. */
@@ -89,7 +91,7 @@ data class ChatGroups(
                     val running = activity[session.id]
                     val snoozed = mark.snoozedUntil?.takeIf { running == null && it > nowMs }
                     val group = when {
-                        running != null -> ChatGroup.Active
+                        running != null -> ChatGroup.Working
                         snoozed != null -> ChatGroup.Snoozed
                         isSettled(session, mark) -> ChatGroup.Settled
                         else -> ChatGroup.Active
@@ -99,6 +101,7 @@ data class ChatGroups(
                 .sortedWith(comparator(sort))
             return ChatGroups(
                 active = rows.filter { it.group == ChatGroup.Active },
+                working = rows.filter { it.group == ChatGroup.Working },
                 // Soonest back first, as a list of reminders reads.
                 snoozed = rows.filter { it.group == ChatGroup.Snoozed }.sortedBy { it.snoozedUntil },
                 settled = rows.filter { it.group == ChatGroup.Settled },

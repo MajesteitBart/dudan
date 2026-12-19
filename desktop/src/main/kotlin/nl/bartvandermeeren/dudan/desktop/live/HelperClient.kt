@@ -25,6 +25,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.withContext
@@ -33,6 +35,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -297,7 +300,7 @@ sealed interface HelperEvent {
     data class HotkeyCancel(val reason: String, val tsMs: Long) : HelperEvent
     data class SendNow(val request: Long) : HelperEvent
     data class KillEscTwice(val tsMs: Long) : HelperEvent
-    data class UserTakeover(val reason: String, val tsMs: Long) : HelperEvent
+    data class UserTakeover(val reason: String, val tsMs: Long, val detail: JsonObject? = null) : HelperEvent
     data class OverlayStopClick(val tsMs: Long) : HelperEvent
     data class FrameChanged(val frame: HelperFrame) : HelperEvent
     data class Disconnected(val exitCode: Int?) : HelperEvent
@@ -307,6 +310,7 @@ class HelperCaptureBlockedException : IllegalStateException("Screen capture bloc
 
 interface LiveHelper {
     val events: SharedFlow<HelperEvent>
+    val pointerVisible: StateFlow<Boolean> get() = MutableStateFlow(false)
     val isRunning: Boolean
     val capabilities: Set<String> get() = emptySet()
     val supportsLease: Boolean get() = "authorize_turn" in capabilities
@@ -330,7 +334,8 @@ interface LiveHelper {
         includeWindows: Boolean = false,
         monitor: Int? = null,
     ): HelperFrame = snapshot(maxWidth, quality, includeWindows, monitor)
-    suspend fun isDesktopUnlocked(): Boolean = true
+    suspend fun inputActivity(session: Long): JsonObject? = null
+    suspend fun isDesktopUnlocked(): Boolean? = true
 
     /** Fast lightweight turn lease (~1 ms) authorizing a bounded multi-step batch on `(gen, foreground_hwnd)`. */
     suspend fun authorizeTurn(
@@ -373,6 +378,7 @@ interface LiveHelper {
     suspend fun ringClear(): Boolean = false
     suspend fun cursorInfo(): HelperCursorInfo
     suspend fun listWindows(): List<HelperWindow>
+    suspend fun focusedUiElement(hwnd: Long): HelperUiElement? = null
     suspend fun listUiElements(
         hwnd: Long? = null,
         maxElements: Int = 60,
@@ -396,8 +402,13 @@ interface LiveHelper {
     suspend fun move(x: Int, y: Int, speed: CursorSpeed, gen: Long? = null)
     suspend fun click(x: Int, y: Int, button: String = "left", count: Int = 1, speed: CursorSpeed, gen: Long? = null)
     suspend fun drag(x1: Int, y1: Int, x2: Int, y2: Int, button: String = "left", speed: CursorSpeed, gen: Long? = null)
+    suspend fun stroke(points: List<Pair<Int, Int>>, speed: CursorSpeed, gen: Long? = null) {
+        throw UnsupportedOperationException("Helper does not support strokes")
+    }
     suspend fun scroll(dx: Int, dy: Int, x: Int? = null, y: Int? = null, gen: Long? = null)
+    suspend fun editExcel(edit: LiveCommand.ExcelEdit, gen: Long): Unit = error("Excel is unavailable")
     suspend fun typeText(text: String, gen: Long? = null)
+    suspend fun typeBrowserAddress(url: String, gen: Long) = typeText(url, gen)
     suspend fun press(chord: String, gen: Long? = null)
     suspend fun focusWindow(query: String, gen: Long? = null): HelperWindow
     suspend fun focusWindowByHwnd(hwnd: Long, gen: Long? = null): HelperWindow = focusWindow(hwnd.toString(), gen)
@@ -568,6 +579,14 @@ class NativeHelperClient(
     @Volatile private var session: Any? = null
     private val lifecycle = AtomicLong()
     @Volatile private var activeToken: ActiveInputToken? = null
+
+    // Match the native input worker. Teardown from an interrupted command can finish
+    // after its replacement has already claimed a fresh frame or turn lease.
+    private fun releaseTokenThrough(gen: Long?, owner: Any? = session) = synchronized(writeLock) {
+        val token = activeToken ?: return@synchronized
+        if (token.owner === owner && (gen == null || token.gen <= gen)) activeToken = null
+    }
+
     @Volatile private var _capabilities: Set<String> = emptySet()
 
     private val _events = MutableSharedFlow<HelperEvent>(
@@ -576,6 +595,7 @@ class NativeHelperClient(
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
     override val events: SharedFlow<HelperEvent> = _events.asSharedFlow()
+    override val pointerVisible = MutableStateFlow(false)
 
     @Volatile private var process: Process? = null
     @Volatile private var writer: BufferedWriter? = null
@@ -606,6 +626,7 @@ class NativeHelperClient(
                 return@withContext false
             }
             session = null
+            pointerVisible.value = false
             activeToken = null
             _capabilities = emptySet()
             process = proc
@@ -622,7 +643,11 @@ class NativeHelperClient(
                     val obj = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull() ?: continue
                     if (process !== proc) break
                     val eventName = obj["event"]?.jsonPrimitive?.contentOrNull
-                    if (eventName != null) {
+                    if (eventName == "pointer_visible") {
+                        synchronized(writeLock) {
+                            if (process === proc) pointerVisible.value = obj["visible"]?.jsonPrimitive?.booleanOrNull == true
+                        }
+                    } else if (eventName != null) {
                         handleEvent(eventName, obj, ready)
                     } else {
                         val id = obj["id"]?.jsonPrimitive?.longOrNull
@@ -637,6 +662,7 @@ class NativeHelperClient(
                 synchronized(writeLock) {
                     if (process === proc) {
                         session = null
+                        pointerVisible.value = false
                         activeToken = null
                         _capabilities = emptySet()
                         failAllPending("Helper process exited ($code)")
@@ -685,7 +711,7 @@ class NativeHelperClient(
             "kill_esc_twice" -> _events.tryEmit(HelperEvent.KillEscTwice(ts))
             "user_takeover" -> {
                 val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "input"
-                _events.tryEmit(HelperEvent.UserTakeover(reason, ts))
+                _events.tryEmit(HelperEvent.UserTakeover(reason, ts, obj["detail"] as? JsonObject))
             }
             "overlay_stop_click" -> _events.tryEmit(HelperEvent.OverlayStopClick(ts))
             "frame_changed" -> {
@@ -730,6 +756,8 @@ class NativeHelperClient(
             payload.forEach { (k, v) -> put(k, v) }
         }
 
+        val trace = if (isGuardedInput || cmdName in TRACE_OBSERVATIONS) LiveTrace.current() else null
+        trace?.event("helper.request", "requestId" to id, "payload" to full)
         val resp = try {
             withContext(Dispatchers.IO) {
                 synchronized(writeLock) {
@@ -745,16 +773,16 @@ class NativeHelperClient(
                 withTimeoutOrNull(timeoutMs) { deferred.await() }
                     ?: throw java.io.IOException("Typing timed out")
             } else withTimeout(timeoutMs) { deferred.await() }
+        } catch (e: Exception) {
+            trace?.event("helper.interrupted", "requestId" to id, "cause" to e.javaClass.simpleName)
+            throw e
         } finally {
             pending.remove(id)
         }
         val ok = resp["ok"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
+        trace?.event("helper.response", "requestId" to id, "ok" to ok, "data" to resp["data"], "error" to resp["error"])
         if (!ok) {
-            if (isGuardedInput) {
-                synchronized(writeLock) {
-                    if (activeToken?.owner === owner) activeToken = null
-                }
-            }
+            if (isGuardedInput) releaseTokenThrough(payload["gen"]?.jsonPrimitive?.longOrNull, owner)
             val err = resp["error"]?.jsonPrimitive?.contentOrNull ?: "Unknown helper error"
             if (err == "capture_blocked") throw HelperCaptureBlockedException()
             error(err)
@@ -774,7 +802,7 @@ class NativeHelperClient(
 
     override suspend fun setActing(acting: Boolean, gen: Long?) {
         if (!acting) {
-            synchronized(writeLock) { activeToken = null }
+            releaseTokenThrough(gen)
             if (!isRunning) return
         }
         call(buildJsonObject {
@@ -785,7 +813,7 @@ class NativeHelperClient(
     }
 
     override suspend fun cancel(gen: Long?) {
-        synchronized(writeLock) { activeToken = null }
+        releaseTokenThrough(gen)
         if (!isRunning) return
         runCatching {
             call(
@@ -813,10 +841,15 @@ class NativeHelperClient(
         runCatching { call(buildJsonObject { put("cmd", "stop_stream") }, timeoutMs = 2_000L) }
     }
 
-    override suspend fun isDesktopUnlocked(): Boolean = runCatching {
+    override suspend fun inputActivity(session: Long): JsonObject? = call(buildJsonObject {
+        put("cmd", "input_activity")
+        put("session", session)
+    }, timeoutMs = 500L) as? JsonObject
+
+    override suspend fun isDesktopUnlocked(): Boolean? = runCatching {
         call(buildJsonObject { put("cmd", "desktop_unlocked") }, timeoutMs = 1_000L)
-            .jsonObject["unlocked"]?.jsonPrimitive?.contentOrNull == "true"
-    }.getOrDefault(false)
+            .jsonObject["unlocked"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+    }.getOrNull()
 
     override suspend fun authorizeTurn(
         gen: Long,
@@ -837,6 +870,7 @@ class NativeHelperClient(
         check(tokenId > 0L) { "Invalid turn lease" }
         synchronized(writeLock) {
             check(owner === session) { "Helper session changed" }
+            check((activeToken?.gen ?: gen) <= gen) { "Stale turn lease" }
             activeToken = ActiveInputToken(
                 owner = owner,
                 gen = gen,
@@ -888,7 +922,6 @@ class NativeHelperClient(
         return try {
             withContext(permit) { block() }
         } catch (failure: Throwable) {
-            synchronized(writeLock) { if (activeToken?.owner === owner) activeToken = null }
             withContext(NonCancellable) { if (owner === session) cancel(gen) }
             throw failure
         }
@@ -913,7 +946,6 @@ class NativeHelperClient(
         return try {
             withContext(permit) { block() }
         } catch (failure: Throwable) {
-            synchronized(writeLock) { if (activeToken?.owner === owner) activeToken = null }
             withContext(NonCancellable) { if (owner === session) cancel(gen) }
             throw failure
         }
@@ -940,7 +972,6 @@ class NativeHelperClient(
         return try {
             withContext(permit) { block() }
         } catch (failure: Throwable) {
-            synchronized(writeLock) { if (activeToken?.owner === owner) activeToken = null }
             withContext(NonCancellable) { if (owner === session) cancel(gen) }
             throw failure
         }
@@ -1009,6 +1040,7 @@ class NativeHelperClient(
         synchronized(writeLock) {
             check(owner === session) { "Helper session changed" }
             if (gen != null) {
+                check((activeToken?.gen ?: gen) <= gen) { "Stale planning frame" }
                 val effectiveSteps = if (supportsLease && leaseSteps != null) leaseSteps.coerceIn(1, 64) else 1
                 activeToken = ActiveInputToken(
                     owner = owner,
@@ -1059,15 +1091,30 @@ class NativeHelperClient(
         return json.decodeFromJsonElement(arr)
     }
 
+    override suspend fun focusedUiElement(hwnd: Long): HelperUiElement? {
+        if ("uia_focus" !in capabilities || hwnd <= 0L) return null
+        val focused = readUiElements(hwnd, 1, 120L, focusedOnly = true)
+        if (focused.hwnd != hwnd || focused.timedOut) return null
+        return focused.elements.singleOrNull()?.takeIf { it.hwnd == hwnd && it.focused }
+    }
+
     override suspend fun listUiElements(
         hwnd: Long?,
         maxElements: Int,
         timeoutMs: Long,
+    ) = readUiElements(hwnd, maxElements, timeoutMs, focusedOnly = false)
+
+    private suspend fun readUiElements(
+        hwnd: Long?,
+        maxElements: Int,
+        timeoutMs: Long,
+        focusedOnly: Boolean,
     ): UiElementListResult {
         if (!isRunning) return UiElementListResult()
         val data = call(
             buildJsonObject {
                 put("cmd", "list_ui_elements")
+                if (focusedOnly) put("focused_only", true)
                 if (hwnd != null && hwnd > 0L) put("hwnd", hwnd)
                 put("max_elements", maxElements.coerceIn(1, 200))
                 put("timeout_ms", timeoutMs.coerceIn(20L, 250L))
@@ -1158,6 +1205,17 @@ class NativeHelperClient(
         })
     }
 
+    override suspend fun stroke(points: List<Pair<Int, Int>>, speed: CursorSpeed, gen: Long?) {
+        check("stroke" in capabilities) { "Helper does not support strokes" }
+        require(points.size in 2..64)
+        call(buildJsonObject {
+            put("cmd", "stroke")
+            if (gen != null) put("gen", gen)
+            put("points", json.encodeToJsonElement(points.map { (x, y) -> listOf(x, y) }))
+            put("speed", speed.id)
+        })
+    }
+
     override suspend fun scroll(dx: Int, dy: Int, x: Int?, y: Int?, gen: Long?) {
         call(buildJsonObject {
             put("cmd", "scroll")
@@ -1169,10 +1227,34 @@ class NativeHelperClient(
         })
     }
 
-    override suspend fun typeText(text: String, gen: Long?) {
+    override suspend fun editExcel(edit: LiveCommand.ExcelEdit, gen: Long) {
+        call(buildJsonObject {
+            put("gen", gen)
+            when (edit) {
+                is LiveCommand.ExcelTable -> {
+                    check("excel_table" in capabilities)
+                    put("cmd", "excel_table")
+                    put("headers", JsonArray(edit.headers.map { JsonPrimitive(it) }))
+                    put("rows", JsonArray(edit.rows.map { JsonArray(it) }))
+                    edit.barTitle?.let { put("bar_title", it) }
+                }
+                is LiveCommand.ExcelBarChart -> {
+                    check("excel_bar_chart" in capabilities)
+                    put("cmd", "excel_bar_chart")
+                    edit.title?.let { put("title", it) }
+                }
+            }
+        })
+    }
+
+    override suspend fun typeText(text: String, gen: Long?) = sendText(text, gen, false)
+    override suspend fun typeBrowserAddress(url: String, gen: Long) = sendText(url, gen, true)
+
+    private suspend fun sendText(text: String, gen: Long?, browserAddress: Boolean) {
         try {
             call(buildJsonObject {
                 put("cmd", "type_text")
+                if (browserAddress) put("browser_address", true)
                 if (gen != null) put("gen", gen)
                 put("text", text)
             }, timeoutMs = typingTimeoutMs(text))
@@ -1365,6 +1447,7 @@ class NativeHelperClient(
             val previous = process
             process = null
             session = null
+            pointerVisible.value = false
             activeToken = null
             _capabilities = emptySet()
             runCatching {
@@ -1388,8 +1471,9 @@ class NativeHelperClient(
 
     companion object {
         private const val EXE_NAME = "dudan-live-helper.exe"
+        private val TRACE_OBSERVATIONS = setOf("list_ui_elements", "find_ui_element", "validate_ui_element", "list_windows")
         private val GUARDED_INPUT_COMMANDS = setOf(
-            "click", "move", "drag", "scroll", "type_text", "press",
+            "click", "move", "drag", "stroke", "scroll", "type_text", "excel_table", "excel_bar_chart", "press",
             "focus_window", "arrange_window", "launch_app",
         )
 

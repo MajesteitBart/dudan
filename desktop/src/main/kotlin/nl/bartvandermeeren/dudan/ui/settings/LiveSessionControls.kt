@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -26,6 +25,8 @@ import nl.bartvandermeeren.dudan.desktop.live.ConversationState
 import nl.bartvandermeeren.dudan.desktop.live.LivePhase
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveUiState
+import nl.bartvandermeeren.dudan.desktop.live.SttProvider
+import nl.bartvandermeeren.dudan.desktop.liveText
 import nl.bartvandermeeren.dudan.desktop.message
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.desktop.sessionStatus
@@ -35,11 +36,7 @@ import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import org.jetbrains.compose.resources.stringResource
 
-/**
- * Unified Dudan Live session controls: inline screen-control toggle, live status indicator right
- * next to the single Start/Stop Live CTA, optional Pause/Resume mic while active, and live
- * telemetry / cost summary.
- */
+/** Settings configure the session. Start Live is in the chat workspace. */
 @Composable
 internal fun LiveSessionControls(
     session: ConversationState,
@@ -48,7 +45,6 @@ internal fun LiveSessionControls(
     keyChanged: Boolean,
     shareImmediately: Boolean,
     onShareImmediatelyChange: (Boolean) -> Unit,
-    onStart: (allowApiPlanning: Boolean, shareImmediately: Boolean) -> Unit,
     onStop: () -> Unit,
     onTogglePause: () -> Unit,
     onShareScreen: () -> Unit,
@@ -100,18 +96,25 @@ internal fun LiveSessionControls(
             else -> stringResource(Res.string.desktop_live_session_wait)
         }
 
-        val readinessHint = if (session.active) {
+        val readinessHintText = if (session.active) {
             null
         } else {
             when {
-                !prefs.enabled -> Res.string.desktop_live_session_enable
-                prefs.openAiApiKey.isBlank() || keyChanged -> Res.string.desktop_live_session_key
-                !liveState.helperRunning -> Res.string.desktop_live_session_wait
+                !prefs.enabled -> stringResource(Res.string.desktop_live_session_enable)
+                prefs.openAiApiKey.isBlank() -> stringResource(Res.string.desktop_live_session_key)
+                prefs.sttProvider == SttProvider.Mistral && prefs.sttApiKey.isBlank() -> liveText(
+                    "Save your Mistral API key below to start.",
+                    "Sla hieronder eerst je Mistral API-sleutel op om te starten.",
+                )
+                keyChanged -> liveText(
+                    "Save your settings below to start.",
+                    "Sla je instellingen hieronder eerst op om te starten.",
+                )
                 else -> null
             }
         }
+        val readinessWaiting = !session.active && readinessHintText == null && !liveState.helperRunning
 
-        // State and control together in one row (single primary CTA).
         Row(
             Modifier.fillMaxWidth().padding(vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -129,9 +132,9 @@ internal fun LiveSessionControls(
                         color = Palette.TextPrimary,
                     )
                 }
-                if (readinessHint != null && readinessHint != Res.string.desktop_live_session_wait) {
+                if (readinessHintText != null) {
                     Text(
-                        stringResource(readinessHint),
+                        readinessHintText,
                         style = MaterialTheme.typography.bodySmall,
                         color = Palette.TextSecondary,
                     )
@@ -152,17 +155,10 @@ internal fun LiveSessionControls(
                     onClick = onStop,
                     icon = Icons.Outlined.Stop,
                 )
-            } else {
-                CtaButton(
-                    stringResource(Res.string.desktop_live_start),
-                    enabled = readinessHint == null,
-                    icon = Icons.Outlined.Mic,
-                    onClick = { onStart(true, shareImmediately) },
-                )
             }
         }
 
-        if (readinessHint == null) {
+        if (readinessHintText == null && !readinessWaiting) {
             session.notice?.let { notice ->
                 Notice(notice.message(), Palette.SparkAmber)
             }

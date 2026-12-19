@@ -127,6 +127,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val rollingContextDir: String = "",
         val microphoneDevice: String = "",
         val shareScreenOnStart: Boolean = true,
+        val fastFirst: Boolean = true,
+        val localSpeechCues: Boolean = true,
     )
 
     @Serializable
@@ -333,6 +335,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         rollingContextDir = rollingContextDir,
         microphoneDevice = microphoneDevice.trim(),
         shareScreenOnStart = shareScreenOnStart,
+        fastFirst = fastFirst,
+        localSpeechCues = localSpeechCues,
     )
 
     private fun LivePrefs.toStored() = StoredLive(
@@ -369,6 +373,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         rollingContextDir = rollingContextDir.trim(),
         microphoneDevice = microphoneDevice.trim(),
         shareScreenOnStart = shareScreenOnStart,
+        fastFirst = fastFirst,
+        localSpeechCues = localSpeechCues,
     )
 
     private fun StoredModel.toChoice(defaultEffort: ReasoningEffort?) = ModelChoice(

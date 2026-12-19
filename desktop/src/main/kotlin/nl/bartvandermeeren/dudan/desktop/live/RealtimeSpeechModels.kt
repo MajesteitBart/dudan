@@ -120,6 +120,24 @@ data class EndpointingConfig(
     }
 }
 
+/** Local milestones only. No audio, provider messages or transcript content. */
+enum class SpeechStage {
+    Connecting, Configuring, OpeningMicrophone, Listening, FirstFrame, Committed, TranscriptExpired,
+}
+
+enum class SpeechFailure(val retryable: Boolean) {
+    Unknown(false),
+    Connection(true),
+    SetupTimeout(true),
+    CaptureTimeout(true),
+    Microphone(false),
+    Backpressure(true),
+    TranscriptTimeout(true),
+    Provider(false),
+    Quota(false),
+    Protocol(false),
+}
+
 /** Configuration for [OpenAiRealtimeSpeech]. All fields have fast bilingual English/Dutch defaults. */
 data class RealtimeSpeechConfig(
     val delay: TranscriptionDelay = TranscriptionDelay.Low,
@@ -136,6 +154,13 @@ data class RealtimeSpeechConfig(
     val onAudioLevel: ((Float) -> Unit)? = null,
     /** Preferred Windows audio input device name (blank = system default; overridden by `DUDAN_LIVE_MIC`). */
     val microphoneDevice: String = "",
+    /** Synchronous, non-blocking local diagnostics. */
+    val onStage: ((SpeechStage) -> Unit)? = null,
+    /** Borrowed 20 ms frames, 24 kHz mono PCM16 LE. Copy before returning if queuing locally. */
+    val onPcmFrame: ((ByteArray) -> Unit)? = null,
+    /** Session configuration only. Audio buffer messages never enter this callback. */
+    val onSessionUpdate: ((String) -> Unit)? = null,
+    val onServerStatus: ((type: String, item: String?, code: String?) -> Unit)? = null,
 ) {
     init {
         require(languages.isNotEmpty() && languages.all { it.isNotBlank() })
@@ -198,6 +223,47 @@ internal data class PartialAnalysis(
  */
 internal object BilingualClauseAnalyzer {
     private val WHITESPACE = Regex("""\s+""")
+    private val CONTROL_SEPARATOR = Regex("""[,\s]+""")
+    private val HARD_STOPS = setOf(
+        "stop", "cancel", "abort", "halt", "annuleer", "stoppen",
+        "nee stop", "no stop", "ho stop", "wacht stop", "stop maar", "stop nu", "stop daarmee",
+        "stop please", "stop now", "cancel that", "abort that", "annuleer dat", "hou op", "kappen",
+        "never mind", "nevermind", "laat maar",
+    )
+    private val HOLD_CUES = setOf(
+        "wait", "no wait", "hold on", "no hold on", "hang on",
+        "wacht", "wacht even", "nee wacht", "nee wacht even",
+    )
+    private val DUTCH_MODAL_REQUEST = Regex(
+        """(?i)^(?:(?:hey|hé|hoi|dudan|clark|oké|nou)[,\s]+)*(?:kun|kan|wil|zou|kunt|wilt)\s+(?:je|jij|u)\b""",
+    )
+    private val DUTCH_NON_VERB_ENDINGS = setOf(
+        "even", "misschien", "meteen", "alleen", "binnen", "beneden", "boven", "tussen",
+        "documenten", "bestanden", "vensters", "instellingen", "berichten", "tabbladen",
+    )
+
+    // In "Kun je de tweede pull request ... openen?" the infinitive often arrives after a pause.
+    // This only extends the endpoint, so an unusual ending can still complete on acoustic silence.
+    private fun incompleteDutchRequest(text: String): Boolean {
+        val lead = DUTCH_MODAL_REQUEST.find(text) ?: return false
+        val tail = text.substring(lead.range.last + 1).trim()
+        val last = normalizeWord(tail.substringAfterLast(' '))
+        if (last == "gaan" || last == "zijn") return false
+        return last.length < 4 || !last.endsWith("en") || last in DUTCH_NON_VERB_ENDINGS
+    }
+
+    private fun controlPhrase(text: String): String =
+        text.lowercase().trim().trimEnd('.', '!', ',').replace(CONTROL_SEPARATOR, " ").trim()
+            .removePrefix("hey dudan ").removePrefix("dudan ")
+
+    /** Only an entire, affirmative final can supersede an older committed turn. */
+    fun isHardStop(text: String): Boolean = controlPhrase(text) in HARD_STOPS
+
+    /** May temporarily hold work on a partial. A mention inside dictation is never a cue. */
+    fun isInterruptionCue(text: String): Boolean {
+        val phrase = controlPhrase(text)
+        return phrase in HARD_STOPS || phrase in HOLD_CUES
+    }
 
     // Abbreviations ending in '.' that do not end a sentence.
     private val NON_TERMINAL_ABBREVIATIONS = setOf(
@@ -341,7 +407,7 @@ internal object BilingualClauseAnalyzer {
         ) {
             return EndpointHint.Hesitation
         }
-        if (isIncompleteRuleOpener(trimmed)) {
+        if (isIncompleteRuleOpener(trimmed) || incompleteDutchRequest(trimmed)) {
             return EndpointHint.Hesitation
         }
         val lastChar = trimmed.last()
@@ -448,7 +514,7 @@ internal object BilingualClauseAnalyzer {
 
     private fun isValidStandaloneClause(candidate: String, allowSingleWord: Boolean): Boolean {
         val trimmed = candidate.trim()
-        if (BARE_VOCATIVE_OPENER.matches(trimmed)) return false
+        if (BARE_VOCATIVE_OPENER.matches(trimmed) || incompleteDutchRequest(trimmed)) return false
         val hasTerminalPunct = trimmed.endsWith('.') && !trimmed.endsWith("...") ||
             trimmed.endsWith('?') || trimmed.endsWith('!')
         val cleaned = trimmed.trimEnd('.', '?', '!', ';', ',', ':').trim()

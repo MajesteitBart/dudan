@@ -181,6 +181,56 @@ class LiveMemoryTest {
         assertFalse(memory.context().contains("prepare report"))
     }
 
+    // Regression for the 18 December one-shot run: after a takeover, every new task was
+    // merged into the stopped Dom Tower goal as "Keep unfinished parts of".
+    @Test fun stoppedGoalBecomesContextAndNewInstructionsNeverMergeIntoIt() {
+        val memory = LiveMemory()
+        memory.steer("start", "Open the Dom Tower article")
+        memory.add("user", "\nOpen the Dom Tower article")
+        memory.steer("correct", "Then highlight how tall the tower is")
+        memory.add("user", "\nThen highlight how tall the tower is")
+        memory.task.recordInput("press ctrl+l")
+        memory.task.beginInput("click 586 345 \"Dom Tower link\"")
+
+        memory.pause()
+
+        assertFalse(memory.hasGoal())
+        val context = Json.parseToJsonElement(memory.context()).jsonObject
+        assertEquals("", context.getValue("goal").jsonPrimitive.content)
+        assertEquals("", context.getValue("correction").jsonPrimitive.content)
+        assertEquals("Idle", context.getValue("operator").jsonPrimitive.content)
+        val paused = context.getValue("paused_goal").jsonPrimitive.content
+        for (part in listOf("Dom Tower article", "highlight", "press ctrl+l", "interrupted, outcome unknown")) {
+            assertTrue("$part missing from $paused", paused.contains(part))
+        }
+        assertTrue(memory.plannerContext("").contains("not the current goal"))
+        assertEquals("", memory.task.progress())
+        assertTrue(memory.recent().last().startsWith("Dudan: \nStopped by the user before finishing"))
+
+        // The next instruction stands alone and the planner sees only what was said for it.
+        val next = checkNotNull(memory.steer("start", "Open the Python tutorial"))
+        memory.add("user", "\nOpen the Python tutorial")
+        assertEquals("Open the Python tutorial", next.instruction)
+        assertEquals(listOf("user: \nOpen the Python tutorial"), memory.recentForGoal())
+        assertTrue(memory.recent().any { it.contains("Dom Tower") })
+        memory.add("user", "\nand zoom in")
+        assertEquals(listOf("user: \nOpen the Python tutorial\nand zoom in"), memory.recentForGoal())
+
+        // A correction after a normal finish still refines the finished goal.
+        memory.operator("Opened the tutorial")
+        val refined = checkNotNull(memory.steer("correct", "No, the other window"))
+        assertTrue(refined.instruction.startsWith("Keep unfinished parts of: Open the Python tutorial"))
+
+        // Confirmed input replaces its uncertain marker.
+        memory.task.beginInput("press enter")
+        memory.task.finishInput("press enter")
+        assertEquals("press enter", memory.task.progress())
+
+        memory.steer("cancel", "")
+        assertFalse(memory.context().contains("Dom Tower"))
+        assertFalse(memory.plannerContext("").contains("not the current goal"))
+    }
+
     @Test fun successiveRefinementsSurviveAnIndependentHandoff() {
         val memory = LiveMemory()
         memory.accept(directive(0, "start", "prepare report"))
@@ -299,6 +349,42 @@ class LiveMemoryTest {
         // Non-OpenAI origin -> never leak ChatGPT OAuth token.
         val customOrigin = priorityBoth.copy(plannerBaseUrl = "https://openrouter.ai/api/v1", plannerServiceTier = "default")
         assertEquals("sk-priority-key", StreamingPlanner.resolveDefaultBearerToken(customOrigin))
+    }
+
+    @Test fun firstPlanDoesNotQueueBehindTheWebSocketHandshake() = runBlocking {
+        val server = MockWebServer()
+        val warming = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.getHeader("Upgrade") != null) {
+                    warming.complete(Unit)
+                    release.await(5, TimeUnit.SECONDS)
+                    return MockResponse().setResponseCode(503)
+                }
+                return MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done \\\"Ready\\\"\\n\"}\n\n" +
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                )
+            }
+        }
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val planner = StreamingPlanner(http = OkHttpClient(), preferWebSocket = true)
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "test", plannerBaseUrl = server.url("/v1").toString())
+        val handshake = async { planner.prewarm(prefs) }
+        try {
+            withTimeout(3_000) { warming.await() }
+            val request = PlannerRequest("look", HelperFrame(jpegB64 = "AA=="), emptyList(), emptyList(), 1)
+            val events = withTimeout(1_500) { planner.streamPlan(request, prefs).toList() }
+            assertFalse(handshake.isCompleted)
+            assertEquals("sse", events.filterIsInstance<PlannerEvent.Complete>().single().transport)
+            assertEquals(2, server.requestCount)
+        } finally {
+            release.countDown()
+            handshake.join()
+            planner.close()
+            server.shutdown()
+        }
     }
 
     @Test fun prewarmedWebSocketSurvivesCancellationWithResponseCancelAndSendsUiaAndVisualContext() = runBlocking {

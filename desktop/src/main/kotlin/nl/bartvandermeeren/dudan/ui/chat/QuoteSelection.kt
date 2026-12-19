@@ -21,13 +21,25 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalUriHandler
 import java.awt.datatransfer.DataFlavor
+import java.awt.datatransfer.StringSelection
+import kotlinx.coroutines.launch
 import nl.bartvandermeeren.dudan.desktop.res.*
+import nl.bartvandermeeren.dudan.ui.components.LinkTarget
+import nl.bartvandermeeren.dudan.ui.components.LocalLinkTarget
+import nl.bartvandermeeren.dudan.ui.components.ThreadLinks
+import nl.bartvandermeeren.dudan.ui.openui.externalUri
 import nl.bartvandermeeren.dudan.voice.SpeechText
 import org.jetbrains.compose.resources.stringResource
 
@@ -95,10 +107,11 @@ internal class QuoteSelectionMenu {
 @Composable
 internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean = true, content: @Composable () -> Unit) {
     val cite = LocalCite.current
-    if (cite == null) {
-        SelectionContainer(content = content)
-        return
-    }
+    val target = remember(messageId) { LinkTarget() }
+    val handler = LocalUriHandler.current
+    val scope = rememberCoroutineScope()
+    val openLabel = stringResource(Res.string.desktop_open_link)
+    val addressLabel = stringResource(Res.string.desktop_copy_link)
     val citeLabel = stringResource(Res.string.cite)
     val copyLabel = stringResource(Res.string.action_copy)
     val selectAllLabel = stringResource(Res.string.desktop_select_all)
@@ -117,8 +130,28 @@ internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean =
             }
         }
     }
+    val linkItems = remember(target, handler, system, openLabel, addressLabel) {
+        {
+            buildList {
+                target.url?.let { url ->
+                    if (ThreadLinks.target(url) != null || externalUri(url) != null) {
+                        add(ContextMenuItem(openLabel) { handler.openUri(url) })
+                    }
+                    add(ContextMenuItem(addressLabel) {
+                        scope.launch {
+                            try {
+                                system.setClipEntry(ClipEntry(StringSelection(url)))
+                            } catch (_: IllegalStateException) {
+                                // Another Windows app may have the clipboard open.
+                            }
+                        }
+                    })
+                }
+            }
+        }
+    }
     // Supports both legacy LocalTextContextMenu (Compose Desktop default) and Compose 1.10 dropdown provider.
-    val legacyMenu = remember(messageId, text, markdown, cite, citeLabel, copyLabel) {
+    val legacyMenu = remember(messageId, text, markdown, cite, citeLabel, copyLabel, selectAllLabel, linkItems) {
         object : TextContextMenu {
             @Composable
             override fun Area(
@@ -129,16 +162,17 @@ internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean =
                 ContextMenuArea(
                     items = {
                         buildList {
-                            textManager.copy?.let { copy ->
+                            val selected = textManager.selectedText.text
+                            if (target.url == null || selected.isNotEmpty()) textManager.copy?.let { copy ->
                                 add(ContextMenuItem(copyLabel, copy))
                             }
-                            val selected = textManager.selectedText.text
-                            if (selected.isNotBlank()) {
+                            if (cite != null && selected.isNotBlank()) {
                                 add(ContextMenuItem(citeLabel) {
                                     val visible = if (markdown) SpeechText.fromMarkdown(text) else text
                                     cite(DraftQuote.from(messageId, selected, visible))
                                 })
                             }
+                            addAll(linkItems())
                             textManager.selectAll?.let { selectAll ->
                                 add(ContextMenuItem(selectAllLabel, selectAll))
                             }
@@ -152,13 +186,23 @@ internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean =
     }
 
     CompositionLocalProvider(
+        LocalLinkTarget provides target,
         LocalClipboard provides clipboard,
         LocalTextContextMenu provides legacyMenu,
     ) {
         QuoteDropdownHost {
             SelectionContainer(
-                Modifier.filterTextContextMenuComponents(menu::keep).appendTextContextMenuComponents {
-                    item(key = CiteKey, label = citeLabel) {
+                // Clear first, then let the text under this press supply the destination before the menu opens.
+                Modifier.onPointerEvent(PointerEventType.Press, PointerEventPass.Initial) {
+                    if (it.buttons.isSecondaryPressed) target.url = null
+                }.filterTextContextMenuComponents(menu::keep).appendTextContextMenuComponents {
+                    linkItems().forEach { action ->
+                        item(key = action.label, label = action.label) {
+                            close()
+                            action.onClick()
+                        }
+                    }
+                    if (cite != null) item(key = CiteKey, label = citeLabel) {
                         menu.cite(this) { excerpt ->
                             val visible = if (markdown) SpeechText.fromMarkdown(text) else text
                             cite(DraftQuote.from(messageId, excerpt, visible))

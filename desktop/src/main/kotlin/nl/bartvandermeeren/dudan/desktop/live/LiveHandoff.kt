@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 import nl.bartvandermeeren.dudan.chat.BackgroundStatus
 import nl.bartvandermeeren.dudan.chat.ChatEngine
+import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.desktop.ChatWork
 import nl.bartvandermeeren.dudan.desktop.WorkState
 import nl.bartvandermeeren.dudan.desktop.liveWork
@@ -34,13 +35,17 @@ data class LiveAssignment(
     val latestReply: String = "",
 )
 
-/** One confirmed clause and, optionally, a fact the user permitted Clark to see. Never pass session history. */
+/** A single reference-time image. Recheck the same sharing session after any queue or network wait. */
+class ClarkScreenshot(val image: PreparedImage, val stillShared: () -> Boolean)
+
+/** One confirmed clause and its permitted context. Never pass session history. */
 data class LiveAssignmentRequest(
     val requestId: String,
     val brief: String,
     val followUp: Boolean = false,
     val assignmentId: String? = null,
     val context: String? = null,
+    val screenshot: ClarkScreenshot? = null,
 )
 
 enum class LiveStatus { Queued, Accepted, Uncertain, Ambiguous, Unavailable }
@@ -135,7 +140,11 @@ private fun concisePreview(text: String, maxChars: Int = MAX_PREVIEW_CHARS): Str
  * Supports explicit assignment IDs, pause/keep contrast clauses, ordinals/recency,
  * bilingual English/Dutch keyword/stem/synonym scoring, reply context, and status cues.
  */
-fun matchAssignment(query: String, assignments: List<LiveAssignment>): AssignmentMatch {
+fun matchAssignment(
+    query: String,
+    assignments: List<LiveAssignment>,
+    allowSingleFallback: Boolean = true,
+): AssignmentMatch {
     val raw = query.trim()
     if (raw.isEmpty() || assignments.isEmpty()) return AssignmentMatch.None
 
@@ -204,11 +213,8 @@ fun matchAssignment(query: String, assignments: List<LiveAssignment>): Assignmen
         return assignments.getOrNull(ordinalIndex)?.let { AssignmentMatch.Single(it) } ?: AssignmentMatch.None
     }
 
-    return if (assignments.size == 1) {
-        AssignmentMatch.Single(assignments.single())
-    } else {
-        AssignmentMatch.Ambiguous(assignments)
-    }
+    if (assignments.size > 1) return AssignmentMatch.Ambiguous(assignments)
+    return if (allowSingleFallback) AssignmentMatch.Single(assignments.single()) else AssignmentMatch.None
 }
 
 private val EXPLICIT_SESSION_ID = Regex("""^dudan_[A-Za-z0-9_]+$""")
@@ -471,7 +477,6 @@ internal class LiveHandoffBinding(
         if (!current(target)) return refused
         val id = target.thread.id
         val resuming = request.followUp && target.paused
-        val createSession = !request.followUp || !target.sessionCreated
         target.paused = false
         target.status = LiveAssignmentState.Active
         val myGeneration = target.generation
@@ -482,6 +487,9 @@ internal class LiveHandoffBinding(
         target.tail = scope.launch {
             yield() // Even an immediate dispatcher must return the local id before starting I/O.
             previous?.join()
+            // A second utterance can be queued before Booper admits the first. Only the
+            // preceding receipt tells us whether this thread already exists.
+            val createSession = synchronized(this@LiveHandoffBinding) { !target.sessionCreated }
             val text = formatLiveAssignmentInput(request.brief, request.context)
             val delivery = if (!current(target, myGeneration)) ChatEngine.LiveDelivery.Unavailable else {
                 engine.handoffLive(
@@ -491,7 +499,8 @@ internal class LiveHandoffBinding(
                     requestId = request.requestId,
                     text = text,
                     allowResume = resuming,
-                ) { current(target, myGeneration) }
+                    screenshot = request.screenshot?.image,
+                ) { current(target, myGeneration) && request.screenshot?.stillShared?.invoke() != false }
             }
             val status = when (delivery) {
                 ChatEngine.LiveDelivery.Accepted -> LiveStatus.Accepted

@@ -22,6 +22,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextInputSelection
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.rightClick
@@ -112,7 +114,9 @@ class WindowsChatJourneyTest {
         composer().performTextInput(followUp)
         composer().performKeyInput { pressKey(Key.Enter) }
         waitUntil(timeoutMillis = 5_000) { vm.allChats.value.row(id)?.activity != null }
-        assertEquals(ChatGroup.Active, vm.allChats.value.row(id)?.group)
+        assertEquals(ChatGroup.Working, vm.allChats.value.row(id)?.group)
+        waitForText("Working", substring = false)
+        shot("windows-working")
         waitUntil(timeoutMillis = 20_000) { vm.engine.completedTurns.value?.sessionId == id && !vm.sessions.value.loading }
         runOnIdle { mobile.load(id) }
         waitUntil(timeoutMillis = 10_000) { mobile.conversation(id).value.messages.any { it.text == followUp } }
@@ -124,7 +128,8 @@ class WindowsChatJourneyTest {
         onNodeWithText("Save").performClick()
         waitForText(renamed)
         waitUntil(timeoutMillis = 5_000) { runBlocking { phoneApi.listSessions(null).single { it.id == id }.title == renamed } }
-        onNodeWithContentDescription("Refresh chats").performClick()
+        onNodeWithContentDescription("Chat list options").performClick()
+        onNodeWithText("Refresh chats").performClick()
         waitUntil(timeoutMillis = 10_000) { !vm.sessions.value.loading && vm.allChats.value.row(id)?.session?.chatTitle == renamed }
 
         // Put it away, then receive a turn from the second client and reload the open transcript.
@@ -191,12 +196,12 @@ class WindowsChatJourneyTest {
             waitForText("Reopen", substring = false)
             onNodeWithText("Reopen").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.allChats.value.settled.isEmpty() }
-            onNodeWithContentDescription("Filter chats").performClick()
+            onNodeWithContentDescription("Chat list options").performClick()
             onAllNodesWithText("Snoozed").let { it[it.fetchSemanticsNodes().lastIndex].performClick() }
             waitUntil(timeoutMillis = 5_000) { vm.chatFilter == ChatGroup.Snoozed }
             menu(snoozed, "Unsnooze")
             waitUntil(timeoutMillis = 5_000) { vm.allChats.value.snoozed.isEmpty() }
-            onNodeWithContentDescription("Filter chats").performClick()
+            onNodeWithContentDescription("Chat list options").performClick()
             onNodeWithText("All chats").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.chatFilter == null }
             assertEquals(null, vm.chatFilter)
@@ -259,8 +264,11 @@ class WindowsChatJourneyTest {
         setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
         waitForText("Gesnoozed", substring = false)
         waitForText("Afgerond", substring = false)
-        onNodeWithContentDescription("Gesprekken filteren").performClick()
+        onNodeWithContentDescription("Opties voor chatlijst").performClick()
         onNodeWithText("Alle gesprekken").performClick()
+        onNodeWithText("Live instellen").performClick()
+        waitForText("Dudan Live aanzetten")
+        onNodeWithText("Start Live").assertDoesNotExist()
     }
 
     @Test
@@ -273,12 +281,22 @@ class WindowsChatJourneyTest {
             }
         }
         waitForText("Autumn school break")
+        waitForText("The autumn break for region Central runs from Saturday 17 October to Sunday 25 October 2026.", substring = false)
         onNodeWithText("Autumn school break").performClick()
         waitForText("Shall I put it in your calendar?")
         composer().performTextInput("Which days should I take off?")
+        composer().performTextInputSelection(TextRange(0, 5))
+        composer().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.B) } }
+        assertEquals("**Which** days should I take off?", vm.composerText)
+        composer().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.B) } }
+        composer().performTextInputSelection(TextRange(vm.composerText.length))
+        val other = vm.sessions.value.items.first { it.id != vm.currentId.value }
+        runOnIdle { vm.markUnread(other.id) }
+        waitUntil(timeoutMillis = 5_000) { vm.allChats.value.row(other.id)?.unread == true }
         shot("windows-compact")
         onNodeWithContentDescription("Hide chats").performClick()
         waitUntil(timeoutMillis = 5_000) { !vm.sidebarOpen }
+        shot("windows-compact-unread")
         composer().performClick().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.B) } }
         waitUntil(timeoutMillis = 5_000) { vm.sidebarOpen }
         assertEquals("Which days should I take off?", vm.composerText)

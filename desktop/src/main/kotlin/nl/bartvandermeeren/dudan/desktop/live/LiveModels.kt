@@ -1,6 +1,8 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonPrimitive
 
 /** How Dudan Live listens for voice commands. */
 enum class LiveActivationMode(val id: String) {
@@ -35,7 +37,7 @@ enum class DecisionProvider(val id: String) {
     }
 }
 
-/** Direct STT provider used for push-to-talk voice commands. */
+/** Direct STT provider used for Dudan Live speech transcription. */
 enum class SttProvider(val id: String) {
     OpenAi("openai"),
     Mistral("mistral");
@@ -67,8 +69,9 @@ data class UiElementSummary(
  * All Dudan Live preferences, Sign in with ChatGPT credentials, and DPAPI-protected API keys.
  * Default live screen planner: Terra (`gpt-6.1-terra`) with Fast (`service_tier: "priority"`)
  * over a persistent WebSocket (`wss://api.openai.com/v1/responses`), while Astra 6.3
- * (`gpt-6.3-astra`) remains supported when selected. Decisions API and voice transcription use
- * the OpenAI API key.
+ * (`gpt-6.3-astra`) remains supported when selected. Decisions API uses the OpenAI API key;
+ * Live voice transcription uses OpenAI (`gpt-live-transcribe`) or Mistral
+ * (`voxtral-mini-transcribe-realtime-3`, English-pinned) depending on [sttProvider].
  */
 data class LivePrefs(
     val enabled: Boolean = false,
@@ -96,7 +99,15 @@ data class LivePrefs(
     val plannerReasoningEffort: String = DEFAULT_PLANNER_REASONING_EFFORT,
     val microphoneDevice: String = "",
     val shareScreenOnStart: Boolean = true,
+    val fastFirst: Boolean = true,
+    val localSpeechCues: Boolean = true,
 ) {
+    /** Preserve the chosen exception model. Never opt a Terra user into Astra charges. */
+    internal fun forLiveStep(stalled: Boolean): LivePrefs =
+        if (fastFirst && !stalled && plannerModel.trim().equals("gpt-6.3-astra", true) &&
+            StreamingPlanner.isOfficialOpenAiOrigin(plannerBaseUrl)
+        ) copy(plannerModel = DEFAULT_PLANNER_MODEL, plannerReasoningEffort = "none") else this
+
     val hasPlannerCredentials: Boolean
         get() = (chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(plannerBaseUrl)) ||
             openAiApiKey.isNotBlank()
@@ -155,12 +166,25 @@ sealed interface LiveCommand {
         val button: String = "left",
     ) : LiveCommand
 
+    data class Stroke(val points: List<Pair<Int, Int>>) : LiveCommand
+
     data class Scroll(
         val dx: Int = 0,
         val dy: Int = 0,
         val x: Int? = null,
         val y: Int? = null,
     ) : LiveCommand
+
+    sealed interface ExcelEdit : LiveCommand
+
+    data class ExcelBarChart(val title: String? = null) : ExcelEdit
+
+    @Serializable
+    data class ExcelTable(
+        val headers: List<String>,
+        val rows: List<List<JsonPrimitive>>,
+        @SerialName("bar_title") val barTitle: String? = null,
+    ) : ExcelEdit
 
     data class TypeText(val text: String) : LiveCommand
     data class Remember(val notes: String) : LiveCommand

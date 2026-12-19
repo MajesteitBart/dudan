@@ -19,6 +19,23 @@ internal class LiveMemory {
         @Volatile var sendingMessage = false
         @Volatile var source: HelperFrame? = null
         @Volatile var notes: String = ""
+        private val inputs = ArrayDeque<String>()
+
+        @Synchronized fun recordInput(step: String) {
+            inputs.addLast(step.take(220))
+            if (inputs.size > 8) inputs.removeFirst()
+        }
+
+        // A takeover can cancel input after Windows already delivered it. Until the helper
+        // confirms the step, later plans must treat it as uncertain and never repeat it blindly.
+        @Synchronized fun beginInput(step: String) = recordInput("${step.take(180)} (interrupted, outcome unknown)")
+
+        @Synchronized fun finishInput(step: String) {
+            if (inputs.isNotEmpty()) inputs.removeLast()
+            recordInput(step)
+        }
+
+        @Synchronized fun progress(): String = inputs.joinToString(" → ")
 
         fun remember(update: String) {
             val next = update.trim()
@@ -39,6 +56,12 @@ internal class LiveMemory {
     private val turns = ArrayDeque<Pair<String, String>>()
     private var goal = ""
     private val corrections = ArrayDeque<String>()
+    // The goal the user withdrew by taking control or stopping. Context for a later
+    // "continue with that", never a goal that new instructions are merged into.
+    private var paused = ""
+    // Index of the first turn spoken for the current goal. Older turns stay available to
+    // decisions, but the planner only works on what was said since the last new goal.
+    private var goalStart = 0
     private var operator = "Idle"
     private var revision = 0L
 
@@ -56,15 +79,35 @@ internal class LiveMemory {
     @Synchronized fun add(role: String, text: String) {
         if (text.isEmpty()) return
         val last = turns.lastOrNull()
-        val previous = if (last?.first == role) turns.removeLast().second else ""
+        val previous = if (last?.first == role && turns.size > goalStart) turns.removeLast().second else ""
         turns.addLast(role to (previous + text.takeLast(420)).takeLast(420))
-        while (turns.size > MAX_TURNS) turns.removeFirst()
+        while (turns.size > MAX_TURNS) {
+            turns.removeFirst()
+            if (goalStart > 0) goalStart--
+        }
     }
 
     @Synchronized fun recent() = turns.map { (role, text) -> "$role: $text" }
+    @Synchronized fun recentForGoal() = turns.drop(goalStart).map { (role, text) -> "$role: $text" }
     @Synchronized fun operator(status: String) { operator = status.take(240) }
     @Synchronized fun goal(value: String) { goal = value.take(800) }
     @Synchronized fun invalidate() { revision++ }
+    @Synchronized fun hasGoal() = goal.isNotBlank() || corrections.isNotEmpty()
+
+    /** The user took control or stopped Dudan. The goal stops being current but stays available as context. */
+    @Synchronized fun pause() {
+        val current = (listOf(goal) + corrections).filter { it.isNotBlank() }.joinToString("\nCorrection: ")
+        if (current.isNotEmpty()) {
+            val done = task.progress()
+            paused = (if (done.isBlank()) current else "$current\nAlready done: $done").take(800)
+            add("Dudan", "\nStopped by the user before finishing: ${current.take(200)}")
+            task = Task()
+            goal = ""
+            corrections.clear()
+            operator = "Idle"
+        }
+        revision++
+    }
 
     /** Records a visited window/page onto the bounded navigation stack, deduplicating top repeats. */
     @Synchronized fun recordLocation(location: VisitedLocation) {
@@ -193,6 +236,7 @@ internal class LiveMemory {
         boundRecall?.clear()
         goal = ""
         corrections.clear()
+        paused = ""
         operator = "Idle"
         locations.clear()
         revision++
@@ -204,6 +248,7 @@ internal class LiveMemory {
      */
     @Synchronized fun clearConversation() {
         turns.clear()
+        goalStart = 0
         decisions.clear()
         openTasks.clear()
         references.clear()
@@ -214,8 +259,10 @@ internal class LiveMemory {
     @Synchronized fun clear() {
         task = Task()
         turns.clear()
+        goalStart = 0
         goal = ""
         corrections.clear()
+        paused = ""
         operator = "Idle"
         locations.clear()
         decisions.clear()
@@ -231,6 +278,7 @@ internal class LiveMemory {
         put("goal", goal)
         put("correction", corrections.joinToString("\n"))
         put("operator", operator)
+        if (paused.isNotEmpty()) put("paused_goal", paused)
         if (decisions.isNotEmpty()) {
             put("decisions", buildJsonArray { decisions.forEach { add(JsonPrimitive(it)) } })
         }
@@ -257,7 +305,9 @@ internal class LiveMemory {
     @Synchronized fun plannerContext(summary: String): String {
         val base = "Prior steps (context only): ${operator.take(140)} | ${summary.takeLast(120)}"
         val working = workingSummary()
-        return if (working.isBlank()) base else "$base | $working"
+        val stopped = if (paused.isEmpty()) "" else
+            " | Stopped by the user before finishing (not the current goal, resume only if asked): ${paused.take(300)}"
+        return (if (working.isBlank()) base else "$base | $working") + stopped
     }
 
     /** Consume a revision only for a task change. Replayed calls cannot act twice. */
@@ -283,7 +333,8 @@ internal class LiveMemory {
                 corrections.addLast(text)
                 while (corrections.size > 8) corrections.removeFirst()
                 val changes = corrections.joinToString("\nCorrection: ")
-                if (goal.isEmpty()) changes else "Keep unfinished parts of: $goal\nCorrection: $changes\nAlready done: $operator"
+                val progress = task.progress().ifBlank { operator }
+                if (goal.isEmpty()) changes else "Keep unfinished parts of: $goal\nCorrection: $changes\nAlready done: $progress"
             }
             "cancel" -> ""
             else -> return null
@@ -293,6 +344,8 @@ internal class LiveMemory {
             operator = "Idle"
             corrections.clear()
             goal(instruction)
+            goalStart = turns.size
+            if (kind == "cancel") paused = ""
         }
         revision++
         return Steering(kind, instruction)

@@ -1,17 +1,22 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+// Live compares streamed frames with planning and post-confirmation captures.
+// Different sampling grids and JPEG quantization can make unchanged text look edited.
+internal const val LIVE_FRAME_WIDTH = 1280
+internal const val LIVE_FRAME_QUALITY = 78
+
 /**
  * Tuning and safety caps for [LiveVisualObserver].
- * Defaults keep capture local, opt-in, low-overhead (~10 Hz local DXGI change check instead of
+ * Defaults keep capture local, opt-in, low-overhead (up to 12.5 Hz local DXGI change check instead of
  * 1 Hz polling), and strictly memory-bounded.
  */
 data class VisualObserverConfig(
     val streamMaxWidth: Int = 960,
     val streamQuality: Int = 68,
-    val streamIntervalMs: Long = 100L,
+    val streamIntervalMs: Long = 80L,
     val ringSeconds: Long = 300L,
-    val snapshotMaxWidth: Int = 1280,
-    val snapshotQuality: Int = 78,
+    val snapshotMaxWidth: Int = LIVE_FRAME_WIDTH,
+    val snapshotQuality: Int = LIVE_FRAME_QUALITY,
     val decisionMaxAgeMs: Long = 150L,
     val actionMaxAgeMs: Long = 250L,
     val gapThresholdMs: Long = 1_600L,
@@ -115,12 +120,14 @@ data class VisualObservation(
     val actionable: Boolean,
     val windows: List<HelperWindow>? = null,
     val monitors: List<HelperMonitor>? = null,
+    val foregroundHwnd: Long = 0L,
+    val deliveryMs: Long = 0L,
 ) {
     /** Elapsed monotonic milliseconds since this observation was recorded locally. */
     fun ageMs(nowMs: Long): Long = (nowMs - observedAtMs).coerceAtLeast(0L)
 
     /** End-to-end visual age including helper capture time. */
-    fun totalVisualAgeMs(nowMs: Long): Long = ageMs(nowMs) + captureMs.coerceAtLeast(0L)
+    fun totalVisualAgeMs(nowMs: Long): Long = ageMs(nowMs) + captureMs.coerceAtLeast(0L) + deliveryMs
 }
 
 data class VisualChangeEvent(

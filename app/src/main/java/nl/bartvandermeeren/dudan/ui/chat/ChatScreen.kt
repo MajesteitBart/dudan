@@ -75,7 +75,6 @@ import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.data.DesktopState
 import nl.bartvandermeeren.dudan.data.SkillInfo
-import nl.bartvandermeeren.dudan.data.WorkState
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.components.LiveCallButton
 import nl.bartvandermeeren.dudan.ui.components.Composer
@@ -123,7 +122,6 @@ fun ChatPane(
     var preview by remember(settings.server, conversation.sessionId) { mutableStateOf<Media?>(null) }
     preview?.let { MediaViewer(it, onClose = { preview = null }, onUse = vm::usePhoto) }
     val sessions by vm.sessions.collectAsStateWithLifecycle()
-    val work by vm.work.collectAsStateWithLifecycle()
     val speakingId by vm.speaker.speakingId.collectAsStateWithLifecycle()
     val catalog by vm.modelCatalog.collectAsStateWithLifecycle()
     val skillState by vm.skillCatalog.state.collectAsStateWithLifecycle()
@@ -179,8 +177,9 @@ fun ChatPane(
         } else {
             TopBar(
                 dockedPanel = dockedPanel,
-                hasUpdates = vm.marks.values.any { it.unread != null } ||
-                    work.any { (id, task) -> id != conversation.sessionId && task.state == WorkState.Approval },
+                hasUpdates = dockedPanel != true && vm.marks.any { (id, mark) ->
+                    id != conversation.sessionId && mark.unread != null && mark.inInbox()
+                },
                 onMenu = onMenu,
                 title = session?.displayTitle?.takeIf { it.isNotBlank() } ?: settings.assistantName,
             ) {

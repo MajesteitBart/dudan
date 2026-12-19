@@ -155,7 +155,7 @@ private fun InlineText(node: Node, style: TextStyle, modifier: Modifier = Modifi
     val inlineCode = Palette.InlineCode
     val titles = LocalThreadTitles.current
     val annotated = remember(node, link, inlineCode, titles) { inlineString(node, link, inlineCode, titles) }
-    Text(annotated, style = style, color = style.color.takeIf { it != Color.Unspecified } ?: Palette.TextPrimary, modifier = modifier)
+    LinkText(annotated, style = style, color = style.color.takeIf { it != Color.Unspecified } ?: Palette.TextPrimary, modifier = modifier)
 }
 
 @Composable
@@ -291,7 +291,7 @@ private fun TableView(node: TableBlock, style: TextStyle) {
     val cellStyle = style.copy(fontSize = 15.sp, lineHeight = 22.sp)
     TableGrid(rows.size, columns, headerRows = rows.takeWhile { it.header }.size) { r, col ->
         val row = rows[r]
-        Text(
+        LinkText(
             row.cells.getOrElse(col) { AnnotatedString("") },
             style = if (row.header) cellStyle.copy(fontWeight = FontWeight.SemiBold) else cellStyle,
             color = Palette.TextPrimary,

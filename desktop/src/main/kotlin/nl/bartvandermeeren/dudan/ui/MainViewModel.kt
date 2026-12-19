@@ -81,6 +81,7 @@ import nl.bartvandermeeren.dudan.desktop.live.DecisionGate
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
+import nl.bartvandermeeren.dudan.desktop.live.LunaTargetSelector
 import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
 import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
@@ -337,7 +338,9 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     val live: LiveSessionController = LiveSessionController(
         scope = scope,
         helper = NativeHelperClient(),
+        diagnosticsDir = store.dir,
         decisionGate = DecisionGate(http),
+        targetSelector = LunaTargetSelector(http),
         planner = StreamingPlanner(
             http = http,
             tokenResolver = { livePrefs ->
@@ -420,6 +423,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     /** Set to move the keyboard focus to the prompt bar, for instance after New chat or Cite. */
     var focusComposer by mutableStateOf(false)
+    internal var composerSelection = false
 
     /** True while pictures are being encoded or uploads are being finalized for send. */
     val preparingSend: Boolean get() = encoding > 0 || sendingPending
@@ -442,7 +446,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     fun visibleGroups(query: String): Set<ChatGroup> = when {
         chatFilter != null -> setOfNotNull(chatFilter)
         query.isNotBlank() -> ChatGroup.entries.toSet()
-        else -> setOfNotNull(ChatGroup.Active, expandedFolder)
+        else -> setOfNotNull(ChatGroup.Active, ChatGroup.Working, expandedFolder)
     }
 
     fun closeSearch(): Boolean {

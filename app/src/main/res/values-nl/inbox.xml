@@ -2,7 +2,7 @@
     <string name="inbox_title">Gesprekken</string>
     <string name="sidebar_hide">Zijbalk verbergen</string>
     <string name="sidebar_show">Zijbalk tonen</string>
-    <string name="inbox_active">Actief</string>
+    <string name="inbox_working">Bezig</string>
     <string name="inbox_name">Inbox</string>
     <string name="inbox_snoozed">Gesnoozed</string>
     <string name="inbox_settled">Afgerond</string>
