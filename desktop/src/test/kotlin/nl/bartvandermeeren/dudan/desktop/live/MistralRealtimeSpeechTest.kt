@@ -49,6 +49,7 @@ class MistralRealtimeSpeechTest {
         config: RealtimeSpeechConfig = RealtimeSpeechConfig(),
         language: String? = MistralRealtimeSpeech.DEFAULT_LANGUAGE,
         delayMs: Int = MistralRealtimeSpeech.DEFAULT_STREAMING_DELAY_MS,
+        contextBiasTerms: List<String> = emptyList(),
         initialTime: Long = 1_000L,
     ) : WebSocket, WebSocket.Factory, AutoCloseable {
         val sound = Sound()
@@ -68,6 +69,7 @@ class MistralRealtimeSpeechTest {
             config = config,
             language = language,
             targetStreamingDelayMs = delayMs,
+            contextBiasTerms = contextBiasTerms,
         )
         init {
             client.start()
@@ -124,8 +126,7 @@ class MistralRealtimeSpeechTest {
         assertEquals(240, session.getValue("target_streaming_delay_ms").jsonPrimitive.int)
         assertEquals("en", session.requiredText("language"))
         assertFalse("Must never send unsupported multi-language array", "languages" in session)
-        val bias = session.getValue("context_bias").jsonArray.map { it.jsonPrimitive.content }
-        assertTrue(bias.contains("Dudan"))
+        assertFalse("Omits context_bias by default to preserve 240 ms onset accuracy", "context_bias" in session)
 
         s.receive(UPDATED)
         assertTrue(s.sound.opened)
@@ -223,7 +224,7 @@ class MistralRealtimeSpeechTest {
         assertEquals(itemId, reset.itemId)
     }
 
-    @Test fun setupRetriesWithoutRejectedOptionalParamAndReportsTimeout() = Session().use { s ->
+    @Test fun setupRetriesWithoutRejectedOptionalParamAndReportsTimeout() = Session(contextBiasTerms = listOf("Dudan")).use { s ->
         s.receive(CREATED)
         assertEquals(1, s.sent.size)
         s.receive("""{"type":"error","error":{"code":3051,"message":"Invalid context_bias length"}}""")

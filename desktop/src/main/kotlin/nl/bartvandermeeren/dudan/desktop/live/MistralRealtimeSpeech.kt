@@ -276,7 +276,9 @@ internal class MistralRealtimeTranscripts {
  *
  * Uses client-side VAD (`RealtimeVoiceDetector`) over 24 kHz PCM16-LE audio, commits utterances
  * via `input_audio.flush` on one persistent WebSocket, and pins `language` to English (`"en"`)
- * by default because Mistral Realtime 3 rejects multi-language lists (`languages`).
+ * by default because Mistral Realtime 3 rejects multi-language lists (`languages`). Omits
+ * `context_bias` by default because large mixed-language bias lists degrade low-delay (240 ms)
+ * utterance onset on Mistral Realtime 3.
  */
 class MistralRealtimeSpeech internal constructor(
     private val apiKey: String,
@@ -287,6 +289,7 @@ class MistralRealtimeSpeech internal constructor(
     private val config: RealtimeSpeechConfig = RealtimeSpeechConfig(),
     private val language: String? = DEFAULT_LANGUAGE,
     private val targetStreamingDelayMs: Int = DEFAULT_STREAMING_DELAY_MS,
+    private val contextBiasTerms: List<String> = emptyList(),
     private val releaseExecutor: Executor = Executor { it.run() },
 ) : RealtimeSpeech {
     constructor(apiKey: String, onEvent: (SpeechEvent) -> Unit) : this(
@@ -356,7 +359,7 @@ class MistralRealtimeSpeech internal constructor(
         OptionalSessionParam.Delay,
         OptionalSessionParam.ContextBias,
     )
-    private val contextBias: List<String> = sanitizeContextBias(config.keywords)
+    private val contextBias: List<String> = sanitizeContextBias(contextBiasTerms)
     @Volatile private var audioLevelListener: ((Float) -> Unit)? = config.onAudioLevel
 
     private val detector = RealtimeVoiceDetector(
