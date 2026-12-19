@@ -31,6 +31,9 @@ data class LiveInputTarget(
     val rect: HelperRect,
     @SerialName("runtime_id") val runtimeId: Int? = null,
     @SerialName("in_dialog") val inDialog: Boolean = false,
+    @SerialName("dialog_id") val dialogId: Int? = null,
+    val documents: List<Int> = emptyList(),
+    @SerialName("read_only") val readOnly: Boolean? = null,
 ) {
     internal fun matches(element: HelperUiElement, point: Pair<Int, Int>? = null): Boolean {
         if (element.hwnd != 0L && hwnd != element.hwnd) return false
@@ -42,6 +45,12 @@ data class LiveInputTarget(
         // returns the full rectangle. Only a native ID can vouch for a shift.
         return rect == element.rect || rect.encloses(element.rect) ||
             point != null && element.runtimeId != null
+    }
+
+    internal fun acceptsPlainText(): Boolean = when (role) {
+        "edit" -> readOnly != true
+        "document", "combobox" -> readOnly == false
+        else -> false
     }
 
     internal fun activationRisk(chord: String? = null): Boolean {
@@ -138,8 +147,7 @@ internal suspend fun LiveHelper.plannedInputTarget(
             check(command.canRecoverFocus() && frame.foregroundHwnd != 0L) { STALE_TARGET }
             val fresh = inspectTarget(generation, null)
             check(fresh.hwnd == frame.foregroundHwnd && !fresh.inDialog && fresh.dialog.isBlank()) { STALE_TARGET }
-            check(command !is LiveCommand.TypeText || fresh.role == "edit") { STALE_TARGET }
-            LiveTrace.current()?.event("target.focus_recovered", "frame" to frame.frameId)
+            check(command !is LiveCommand.TypeText || fresh.acceptsPlainText()) { STALE_TARGET }
             fresh
         }
     }
@@ -160,6 +168,25 @@ internal suspend fun LiveHelper.plannedInputTarget(
             .minByOrNull { it.rect.width.toLong() * it.rect.height }
     }
     if (expected != null) check(target.matches(expected, point)) { STALE_TARGET }
+    if (point != null) {
+        // A visually identical replacement document can reuse the same
+        // window and labels. Compare its ancestry with the planner inventory.
+        val documents = elements.filter {
+            it.controlType == "document" && it.hwnd == target.hwnd && it.rect.contains(point)
+        }.mapNotNull { it.runtimeId }
+        if (documents.isNotEmpty() && target.documents.isNotEmpty()) {
+            check(documents.any { it in target.documents }) { STALE_TARGET }
+        }
+        // A coordinate-only hit inside a dialog needs evidence that the
+        // same dialog was already open when planning began.
+        if (target.inDialog && expected == null) {
+            val focus = observation.focus
+            check(focus != null && focus.inDialog && focus.hwnd == target.hwnd &&
+                focus.dialogId != null && focus.dialogId == target.dialogId && focus.dialog == target.dialog) { STALE_TARGET }
+        }
+    } else if (observation.focus == null) {
+        LiveTrace.current()?.event("target.focus_recovered", "frame" to frame.frameId)
+    }
     // Older helpers have no ticket-bound visual evidence. Keep their full
     // comparison until both ends of the protocol have been upgraded.
     if (!supportsTargetRegion) checkFullTarget(frame)

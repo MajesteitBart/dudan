@@ -90,6 +90,22 @@ class LiveInputTargetTest {
         assertFalse(hit.matches(listed.copy(layer = 0, dialog = ""), 8 to 8))
     }
 
+    @Test fun aLookalikePageOrNewDialogCannotRedeemAPlannedCoordinate() = runTest {
+        val page = chart.copy(id = 100, controlType = "document", runtimeId = 100)
+        observed = observed.copy(dialog = "", documents = listOf(100))
+        val before = observed
+        suspend fun inspect() = helper.plannedInputTarget(click, frame, listOf(page, chart), null, 31, observation)
+        assertEquals(before, inspect())
+        observed = before.copy(documents = listOf(101))
+        stale { inspect() }
+        observed = before.copy(dialog = "Range", inDialog = true, dialogId = 42)
+        stale { helper.plannedInputTarget(click, frame, emptyList(), null, 31, observation) }
+        val inDialog = observation.copy(focus = observed)
+        assertEquals(observed, helper.plannedInputTarget(click, frame, emptyList(), null, 31, inDialog))
+        observed = observed.copy(dialogId = 43)
+        stale { helper.plannedInputTarget(click, frame, emptyList(), null, 31, inDialog) }
+    }
+
     @Test fun allowingWaitsForEveryQueuedFrameButTakeoverNeverWaitsForDecoding() = runTest {
         val approvals = LiveApprovals(StandardTestDispatcher(testScheduler))
         fun ask() = async(start = UNDISPATCHED) { approvals.ask("Delete chart", frame, 60_000) }
@@ -237,12 +253,20 @@ class LiveInputTargetTest {
         val valid = observed
         for (invalid in listOf(
             valid.copy(foreground = 23), valid.copy(hwnd = 23), valid.copy(inDialog = true),
-            valid.copy(dialog = "New chart"), valid.copy(runtimeId = 91), valid.copy(role = "button"),
+            valid.copy(dialog = "New chart"), valid.copy(runtimeId = 91), valid.copy(readOnly = true), valid.copy(role = "button"),
         )) {
             observed = invalid
             stale { recover() }
         }
         stale { helper.plannedInputTarget(LiveCommand.TypeText("x"), frame, emptyList(), null, 31, observation) }
+    }
+
+    @Test fun aGenericDocumentNeedsPositiveEvidenceThatItCanAcceptText() = runTest {
+        observed = observed.copy(role = "document", dialog = "")
+        suspend fun type() = helper.plannedInputTarget(LiveCommand.TypeText("north"), frame, emptyList(), null, 31, observation)
+        stale { type() }
+        observed = observed.copy(readOnly = false)
+        assertEquals(observed, type())
     }
 
     @Test fun aMissedPlanningProbeNeverAuthorizesASubmitOrDestructiveKey() = runTest {

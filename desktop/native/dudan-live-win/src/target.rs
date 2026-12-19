@@ -23,6 +23,7 @@ struct Target {
     // Leaf first. For composite widgets only, the planner can identify the
     // enclosing control instead of its native arrow/editor.
     expected_role: Option<String>,
+    read_only: Option<bool>,
     path: Vec<Node>,
 }
 
@@ -58,7 +59,10 @@ impl Target {
             "role": if control.role.is_empty() { "unknown" } else { control.role },
             "rect": control.rect, "runtime_id": control.runtime,
             "dialog": dialog.map(|n| n.name.as_str()).unwrap_or_default(),
-            "in_dialog": dialog.is_some(),
+            "in_dialog": dialog.is_some(), "dialog_id": dialog.and_then(|n| n.runtime),
+            "documents": self.path.iter().filter(|n| n.role == "document")
+                .filter_map(|n| n.runtime).collect::<Vec<_>>(),
+            "read_only": self.read_only,
         }))
     }
 }
@@ -91,6 +95,7 @@ impl<E> Saved<E> {
             || before.foreground != after.foreground
             || before.root != after.root
             || before.expected_role != after.expected_role
+            || before.read_only != after.read_only
             || before.path.is_empty()
             || after.path.is_empty()
         {
@@ -136,6 +141,7 @@ impl Inspector {
     unsafe fn new() -> windows::core::Result<Self> {
         let auto = uia::create_automation().ok_or_else(windows::core::Error::empty)?;
         let request = uia::point_cache_request(&auto)?;
+        request.AddProperty(UIA_ValueIsReadOnlyPropertyId)?;
         let walker = auto.RawViewWalker()?;
         Ok(Self {
             auto,
@@ -178,6 +184,15 @@ impl Inspector {
         if point.is_none() && !elem.CachedHasKeyboardFocus().is_ok_and(|v| v.as_bool()) {
             return Err(STALE.into());
         }
+        // Ignore UIA's default false for providers without a value pattern.
+        // Query only the read-only flag, never the contents of the field.
+        let read_only = if point.is_none() {
+            elem.GetCachedPropertyValueEx(UIA_ValueIsReadOnlyPropertyId, true)
+                .ok()
+                .and_then(|v| bool::try_from(&v).ok())
+        } else {
+            None
+        };
         let mut path = vec![];
         let mut elements = vec![];
         for _ in 0..uia::MAX_TREE_DEPTH {
@@ -215,6 +230,7 @@ impl Inspector {
                     foreground: foreground.0 as usize as u64,
                     root: root.0 as usize as u64,
                     expected_role,
+                    read_only,
                     path,
                 };
                 return Ok(Observation { target, elements });
@@ -457,6 +473,7 @@ mod tests {
                 foreground: 66,
                 root: 66,
                 expected_role: None,
+                read_only: None,
                 path: vec![
                     node(UIA_ImageControlTypeId, "Wave", false),
                     node(UIA_ButtonControlTypeId, "Tides", false),
@@ -575,6 +592,9 @@ mod tests {
         assert!(!saved.matches(8, 42, false, &next, PartialEq::eq));
         assert!(!saved.matches(7, 43, false, &next, PartialEq::eq));
         assert!(saved.matches(7, 43, true, &next, PartialEq::eq));
+        next.target.read_only = Some(true);
+        assert!(!saved.matches(7, 42, false, &next, PartialEq::eq));
+        next.target.read_only = None;
         next.elements[0] = 900;
         assert!(!saved.matches(7, 43, true, &next, PartialEq::eq));
         assert!(!saved.matches(7, 42, false, &next, PartialEq::eq));

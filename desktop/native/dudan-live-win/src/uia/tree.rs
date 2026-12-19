@@ -150,7 +150,7 @@ impl Node {
                 width: r.right.saturating_sub(r.left),
                 height: r.bottom.saturating_sub(r.top),
             },
-            runtime: if role.is_empty() {
+            runtime: if role.is_empty() && layer == 0 {
                 None
             } else {
                 runtime_id(el, hwnd)
