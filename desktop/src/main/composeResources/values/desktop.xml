@@ -110,6 +110,9 @@
     <string name="desktop_settings_group_desktop">Voice and shortcuts</string>
     <string name="desktop_video_open">Open video</string>
     <string name="desktop_back_to_chat">Back to previous chat</string>
+    <string name="desktop_link_failed">Could not open this link. Right-click it to copy the address.</string>
+    <string name="desktop_open_link">Open link</string>
+    <string name="desktop_copy_link">Copy link address</string>
     <string name="desktop_select_all">Select all</string>
     <string name="desktop_zoom_in">Zoom in</string>
     <string name="desktop_zoom_out">Zoom out</string>

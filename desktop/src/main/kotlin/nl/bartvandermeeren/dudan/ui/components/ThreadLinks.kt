@@ -2,12 +2,14 @@ package nl.bartvandermeeren.dudan.ui.components
 
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextDecoration
+import nl.bartvandermeeren.dudan.ui.openui.openExternalUrl
 import androidx.compose.ui.text.withLink
 
 // Links are references within the current connection. Never put the server, title or credentials on the clipboard.
@@ -20,6 +22,13 @@ internal object ThreadLinks {
     fun url(session: String): String? = if (id.matches(session)) PREFIX + session else null
     fun target(url: String): String? = url.removePrefix(PREFIX).takeIf { url.startsWith(PREFIX) && id.matches(it) }
     fun matches(text: String) = inline.findAll(text)
+}
+
+internal fun chatLinks(follow: (String) -> Unit, onFailure: () -> Unit) = object : UriHandler {
+    override fun openUri(uri: String) {
+        val target = ThreadLinks.target(uri)
+        if (target != null) follow(target) else if (!openExternalUrl(uri)) onFailure()
+    }
 }
 
 internal val LocalThreadTitles = compositionLocalOf<Map<String, String>> { emptyMap() }

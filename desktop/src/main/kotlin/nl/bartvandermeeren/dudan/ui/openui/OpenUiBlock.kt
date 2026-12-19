@@ -71,8 +71,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import java.awt.Desktop
-import java.net.URI
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -233,18 +231,6 @@ private fun fromJson(element: JsonElement): Any? = when (element) {
     is JsonPrimitive -> if (element.isString) element.content else element.booleanOrNull ?: element.doubleOrNull
     is JsonArray -> element.map(::fromJson)
     is JsonObject -> LinkedHashMap<String, Any?>().apply { element.forEach { (k, v) -> put(k, fromJson(v)) } }
-}
-
-/** Opens [url] in the app Windows has for it. Only web, mail, phone, map and message links; never files. */
-fun openExternalUrl(url: String) {
-    val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return
-    val scheme = uri.scheme?.lowercase() ?: return
-    if (scheme !in setOf("http", "https", "mailto", "tel", "geo", "sms")) return
-    runCatching {
-        val desktop = Desktop.getDesktop()
-        if (scheme == "mailto") desktop.mail(uri) else desktop.browse(uri)
-    }
-    // When nothing handles it, the reply stays as it is.
 }
 
 // ---- Dispatch -------------------------------------------------------------------------------------

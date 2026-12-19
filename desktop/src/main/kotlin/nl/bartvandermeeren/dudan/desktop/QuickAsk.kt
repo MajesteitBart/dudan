@@ -50,6 +50,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import java.awt.image.BufferedImage
 import kotlinx.coroutines.CoroutineScope
@@ -81,6 +82,7 @@ import nl.bartvandermeeren.dudan.ui.chat.UserMessageItem
 import nl.bartvandermeeren.dudan.ui.components.Attachment
 import nl.bartvandermeeren.dudan.ui.components.Composer
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
+import nl.bartvandermeeren.dudan.ui.components.chatLinks
 import nl.bartvandermeeren.dudan.ui.components.outlined
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
@@ -206,8 +208,17 @@ class QuickAsk(
 fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpenInApp: () -> Unit) {
     val settings by vm.settings.collectAsState()
     val prefs by vm.prefs.collectAsState()
+    val links = remember(vm, onOpenInApp) {
+        chatLinks(
+            follow = { id ->
+                onOpenInApp()
+                vm.followThreadLink(id)
+            },
+            onFailure = { vm.quickNotice.value = Notice(Res.string.desktop_link_failed) },
+        )
+    }
     DudanTheme(settings.reduceTransparency, Accent.from(settings.accent), Sky.from(settings.sky), prefs.textScale, settings.harness, settings.themeMode) {
-        CompositionLocalProvider(LocalOverlayHost provides overlay) {
+        CompositionLocalProvider(LocalOverlayHost provides overlay, LocalUriHandler provides links) {
             val shape = RoundedCornerShape(28.dp)
             Box(Modifier.fillMaxWidth().clip(shape).background(Palette.SheetSolid).border(GlassDefaults.Border, shape)) {
                 QuickAskPanel(quick, vm, onOpenInApp)

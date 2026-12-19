@@ -109,6 +109,9 @@
     <string name="desktop_settings_group_desktop">Stem en sneltoetsen</string>
     <string name="desktop_video_open">Video openen</string>
     <string name="desktop_back_to_chat">Terug naar vorige chat</string>
+    <string name="desktop_link_failed">Kan deze link niet openen. Klik met de rechtermuisknop om het adres te kopiëren.</string>
+    <string name="desktop_open_link">Link openen</string>
+    <string name="desktop_copy_link">Linkadres kopiëren</string>
     <string name="desktop_select_all">Alles selecteren</string>
     <string name="desktop_zoom_in">Inzoomen</string>
     <string name="desktop_zoom_out">Uitzoomen</string>
