@@ -80,7 +80,7 @@ class LiveMorningJourneyTest {
                     }
                     val choices = body["questions"]!!.jsonArray.single().jsonObject["choices"]!!.jsonArray
                     check(choices.any { it.jsonObject["value"] == JsonPrimitive(choice) }) { context }
-                    """{"answers":[{"name":"route","type":"choice","choice":"$choice"}]}"""
+                    """{"answers":[{"name":"route","type":"choice","choice":"$choice","probability":0.97}]}"""
                 }
                 "/v1/responses" -> {
                     val prompt = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray

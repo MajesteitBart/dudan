@@ -45,7 +45,6 @@ class SteeringTest {
             "I was talking to my colleague" to ConversationIntent.SideTalk,
             "Mila, could you open the door voor me?" to ConversationIntent.SideTalk,
             "Dat mag wel wat korter" to ConversationIntent.Correct,
-            "That is enough for today" to ConversationIntent.Cancel,
             "Actually, open Excalidraw and draw the architecture." to ConversationIntent.Replace,
             "Ik wil liever die kaart uit het archief, pull it up." to ConversationIntent.Replace,
             "Typ: Clark stuurt morgen de offerte." to ConversationIntent.Dictate,
@@ -77,7 +76,8 @@ class SteeringTest {
         )
         for (words in asides) assertTrue(words, route(words, "Ignore").isAside)
         assertEquals(ConversationIntent.Correct, route("No problem, maar pak die eronder", "Correct").intent)
-        assertEquals(ConversationIntent.Cancel, route("Oh man, stop hiermee", "Cancel").intent)
+        // The OpenAI fixture omits a probability. It may pause but cannot discard work.
+        assertEquals(ConversationIntent.Hold, route("Oh man, stop hiermee", "Cancel").intent)
         assertEquals(72L, route("Go back to the issue we were looking at.", "Return0").returnGoalId)
         assertNull(route("Take me back", "Return1").intent)
         assertNull(route("Send this to Alex", "SendMessage", context.copy(partial = true)).intent)
@@ -93,6 +93,7 @@ class SteeringTest {
         val inputs = mutableListOf<DecisionInput>()
         var decide: suspend (DecisionInput) -> ConversationIntent = { ConversationIntent.Ignore }
         var clarifyClark = false
+        var returnGoalId: Long? = null
         var active: Job? = null
         var releases = 0
 
@@ -108,7 +109,7 @@ class SteeringTest {
                     override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
                         inputs += input
                         return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = decide(input),
-                            clarifyClark = clarifyClark)
+                            clarifyClark = clarifyClark, returnGoalId = returnGoalId)
                     }
                 },
                 approvals = approvals,
@@ -374,6 +375,69 @@ class SteeringTest {
         assertNotSame(task, fixture.memory.task)
         assertNull(live.goals.current)
         assertTrue(live.state.value.pendingQuestion.isEmpty())
+        live.stop()
+    }
+
+    @Test fun idleWaitDoesNotAskWhetherToStopANonexistentTask() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        live.speech("Wait", true, "local")
+        fixture.decide = { ConversationIntent.Hold }
+        live.speech("That might be enough", true, "semantic")
+        runCurrent()
+        assertTrue(live.state.value.pendingQuestion.isEmpty())
+        assertEquals(1, fixture.releases)
+        live.stop()
+    }
+
+    @Test fun localAudioHoldsResumeSafeWorkOnIndependentFinalsAndAskBeforeReturningElsewhere() = runTest {
+        for (intent in listOf(ConversationIntent.Question, ConversationIntent.Assign, ConversationIntent.FollowUp,
+                ConversationIntent.SideTalk, ConversationIntent.Replace)) {
+            val fixture = Fixture()
+            val live = fixture.start(this)
+            fixture.decide = { ConversationIntent.Start }
+            val original = "Find the training schedule"
+            live.speech(original, true, "request")
+            runCurrent()
+            val task = fixture.memory.task
+            fixture.active = backgroundScope.launch { awaitCancellation() }
+            assertTrue(live.interrupt("Wait"))
+            assertFalse(fixture.active!!.isActive)
+            assertTrue(live.state.value.reply.isNotBlank())
+            fixture.decide = { intent }
+            if (intent == ConversationIntent.Replace) fixture.returnGoalId = 29
+            live.speech("Clark, check the notes", true, "next")
+            runCurrent()
+            assertSame(task, fixture.memory.task)
+            if (intent == ConversationIntent.Replace) {
+                assertEquals(listOf(original), fixture.dispatched)
+                assertTrue(live.state.value.pendingQuestion.isNotBlank())
+            } else assertEquals(intent.name, listOf(original, original), fixture.dispatched)
+            live.stop()
+        }
+    }
+
+    @Test fun resumingAHoldDoesNotFeedTheAnswerBackAsAnInstruction() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        val original = "Compare the two manifests"
+        fixture.decide = { ConversationIntent.Start }
+        live.speech(original, true, "start")
+        runCurrent()
+        fixture.active = backgroundScope.launch { awaitCancellation() }
+        live.speech("Wait", true, "pause")
+        runCurrent()
+        assertTrue(live.state.value.pendingQuestion.isNotBlank())
+        fixture.decide = { ConversationIntent.Correct }
+        live.speech("Ga maar verder", true, "answer")
+        runCurrent()
+        assertTrue(fixture.inputs.last().conversation!!.awaitingResume)
+        assertEquals(listOf(original, original), fixture.dispatched)
+        assertTrue(live.state.value.pendingQuestion.isBlank())
+        fixture.decide = { ConversationIntent.Ignore }
+        live.speech("Interesting", true, "aside")
+        runCurrent()
+        assertFalse(fixture.inputs.last().conversation!!.awaitingResume)
         live.stop()
     }
 

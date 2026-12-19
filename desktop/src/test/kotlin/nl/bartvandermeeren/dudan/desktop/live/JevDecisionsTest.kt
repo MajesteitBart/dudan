@@ -20,7 +20,7 @@ internal fun JsonObject.jevReply(
     assignmentProbability: Double = 0.96, distribution: Map<String, Double>? = null,
     detail: String = "none", restatement: Double = 0.0,
     dictationTurn: String = "other", dictationProbability: Double = 0.97,
-    continuation: Double = 0.0,
+    continuation: Double = 0.0, resume: Double = 0.0,
 ): String {
     val questions = getValue("questions").jsonObject
     fun choice(key: String, value: String, top: Double) = buildJsonObject {
@@ -46,6 +46,7 @@ internal fun JsonObject.jevReply(
             put("authorize", noul(authorized))
             if ("restatement" in questions) put("restatement", noul(restatement))
             if ("continuation" in questions) put("continuation", noul(continuation))
+            if ("resume" in questions) put("resume", noul(resume))
             if ("dictationTurn" in questions) put("dictationTurn", choice("dictationTurn", dictationTurn, dictationProbability))
             if ("detail" in questions) put("detail", choice("detail", detail, 0.97))
             if ("assignment" in questions) put("assignment", choice("assignment", assignment, assignmentProbability))
@@ -293,7 +294,7 @@ class JevDecisionsTest {
         }
     }
 
-    @Test fun aSplitRedirectionKeepsActiveAndRecentWorkButAClearRedirectionReplacesIt() = runBlocking {
+    @Test fun aSplitRedirectionKeepsOnlyActiveWorkButAClearRedirectionReplacesIt() = runBlocking {
         val backend = gate {
             200 to payloads.last().jevReply("redirection", addressed = 0.8,
                 distribution = mapOf("redirection" to 0.45, "refinement" to 0.35, "aside" to 0.20))
@@ -304,7 +305,7 @@ class JevDecisionsTest {
         assertFalse(interim.needsRepeat)
         assertEquals(ConversationIntent.Correct, backend.evaluate(input, prefs).intent)
         val recent = input.copy(acting = false, conversation = input.conversation.copy(recentTask = true))
-        assertEquals(ConversationIntent.Correct, backend.evaluate(recent, prefs).intent)
+        assertEquals(ConversationIntent.Start, backend.evaluate(recent, prefs).intent)
         val clear = gate { 200 to jev("redirection", probability = 0.70) }
         assertEquals(ConversationIntent.Replace, clear.evaluate(input, prefs).intent)
         assertEquals(List(4) { direct }, sent)
@@ -677,6 +678,41 @@ class JevDecisionsTest {
         }
     }
 
+    @Test fun confirmedContinuationCannotSwallowAClearAsideOrNewInstruction() = runBlocking {
+        val ctx = input.conversation!!.copy(previousRequest = "Sort these drawings")
+        for (intent in listOf("aside", "instruction", "redirection")) {
+            val result = gate { 200 to payloads.last().jevReply(intent, continuation = 0.72) }
+                .evaluate(input.copy(utterance = "That seems fine.", conversation = ctx), prefs.copy(openAiApiKey = ""))
+            assertEquals(ConversationIntent.Ignore, result.intent)
+            assertTrue(result.needsRepeat)
+            assertFalse(result.continuesRequest)
+        }
+    }
+
+    @Test fun onlyAnAffirmativeResumeJudgmentCanContinueAPausedTask() = runBlocking {
+        val ctx = input.conversation!!.copy(awaitingResume = true, previousWasDictation = true)
+        for ((question, replies) in listOf(
+            "Should I stop this task?" to listOf("Yes.", "No.", "Please continue."),
+            "Zal ik deze taak stoppen?" to listOf("Ja, graag.", "Nee.", "Ga verder."),
+        )) {
+            for ((words, p) in replies.zip(listOf(0.03, 0.70, 0.98))) {
+                val turn = input.copy(acting = false, utterance = words, conversation = ctx.copy(pendingQuestion = question))
+                val answer = gate { 200 to payloads.last().jevReply("refinement", resume = p) }.evaluate(turn, prefs)
+                assertEquals(if (p >= 0.70) ConversationIntent.Correct else ConversationIntent.Cancel, answer.intent)
+                val questions = payloads.last().getValue("questions").jsonObject
+                assertEquals("noul", questions.getValue("resume").jsonObject.requiredText("type"))
+                assertFalse("dictationTurn" in questions)
+            }
+        }
+    }
+
+    @Test fun anOpenAiWithdrawalNeedsAChoiceProbabilityToDiscardWork() = runBlocking {
+        val onlyOpenAi = prefs.copy(conversationProvider = ConversationProvider.OpenAi)
+        val missing = """{"answers":[{"name":"route","type":"choice","choice":"Cancel","confidence":0.99}]}"""
+        assertEquals(ConversationIntent.Hold, gate { 200 to missing }.evaluate(input, onlyOpenAi).intent)
+        assertEquals(ConversationIntent.Cancel, gate { 200 to judgment("Cancel", 0.87) }.evaluate(input, onlyOpenAi).intent)
+    }
+
     @Test fun anUncertainWithdrawalOnlyHoldsInputWhileAClearStopCancels() = runBlocking {
         for (partial in listOf(false, true)) {
             val turn = input.copy(utterance = "Keep that position.", conversation = input.conversation!!.copy(partial = partial))
@@ -694,7 +730,7 @@ class JevDecisionsTest {
         val ctx = input.conversation!!.copy(pendingQuestion = "What text?", pendingDetail = MissingDetail.Content,
             goal = "Write a note", extendedIntents = true)
         val words = input.copy(acting = false, utterance = "Clark, send the samples to the lab.", conversation = ctx)
-        val result = gate { 200 to payloads.last().jevReply("aside", addressed = 0.09, probability = 0.55) }
+        val result = gate { 200 to payloads.last().jevReply("aside", addressed = 0.09, probability = 0.55, dictationTurn = "content") }
             .evaluate(words, prefs)
         assertEquals(ConversationIntent.Dictate, result.intent)
         assertEquals(DictationMode.RequestedText, result.dictationMode)
@@ -710,6 +746,24 @@ class JevDecisionsTest {
             assertTrue(options.any { it.jsonObject.requiredText("value") == "Dictate" })
             assertTrue(payload.requiredText("input").contains(if (context.awaitingText) "asked for text" else "editable document"))
         }
+    }
+
+    @Test fun unrelatedAnswersToAContentQuestionAreNeverTyped() = runBlocking {
+        val ctx = input.conversation!!.copy(pendingQuestion = "What text?", pendingDetail = MissingDetail.Content,
+            goal = "Write a note", extendedIntents = true)
+        val question = input.copy(acting = false, utterance = "What was that number again?", conversation = ctx)
+        val request = question.copy(utterance = "Clark, check the sample log first.")
+        val backend = gate { 200 to payloads.last().jevReply(if (sent.size == 1) "question" else "clark", dictationTurn = "other") }
+        assertEquals(ConversationIntent.Question, backend.evaluate(question, prefs).intent)
+        assertEquals(ConversationIntent.Assign, backend.evaluate(request, prefs).intent)
+        val weak = gate { 200 to payloads.last().jevReply("question", dictationTurn = "content", dictationProbability = 0.56) }
+            .evaluate(question, prefs.copy(openAiApiKey = ""))
+        assertEquals(ConversationIntent.Ignore, weak.intent)
+        assertTrue(weak.needsRepeat)
+        val recovered = gate { 200 to payloads.last().jevReply("dictation", authorized = 0.99, dictationTurn = "content") }
+            .evaluate(question.copy(conversation = ctx.copy(recovered = true)), prefs)
+        assertTrue(recovered.authorizationDetected)
+        assertEquals(ConversationIntent.Ignore, recovered.intent)
     }
 
     @Test fun dictationDistinguishesARealAssignmentAndOtherSpeechFromTheWordsBeingComposed() = runBlocking {
