@@ -166,7 +166,40 @@ fn translucent_task_cannot_reveal_a_private_window_below_it() {
 }
 
 #[test]
-fn layered_task_and_dialog_need_opaque_task_backing_in_task_only_mode() {
+fn layered_task_over_only_the_desktop_keeps_its_interior_visible() {
+    let display = Bounds(0, 0, 600, 400);
+    let mut task = window(1, 21, Bounds(20, 20, 500, 380));
+    task.ex_style = WS_EX_LAYERED.0;
+    let mut desktop = window(2, 73, display);
+    desktop.desktop = true;
+    let rows = [task, desktop];
+    let mask = Mask::plan(display, 1, &rows, false).unwrap();
+    assert_eq!(mask.crop, rows[0].visible_frame);
+    let sample = pixels(&mask, &mask);
+    assert_eq!(sample(180, 160), 231);
+    assert_eq!(sample(20, 20), 0); // rounded corner
+}
+
+#[test]
+fn translucent_task_masks_unrelated_and_private_owned_windows_below_it() {
+    let display = Bounds(0, 0, 600, 400);
+    let mut task = window(1, 21, display);
+    task.ex_style = WS_EX_TRANSPARENT.0;
+    let unrelated = window(2, 21, Bounds(100, 100, 200, 200));
+    let mut private = window(3, 21, Bounds(400, 100, 500, 200));
+    private.root = task.id;
+    private.private = true;
+    let mask = Mask::plan(display, 1, &[task, unrelated, private], false).unwrap();
+    let sample = pixels(&mask, &mask);
+    assert_eq!(sample(91, 150), 231);
+    assert_eq!(sample(92, 150), 0); // same eight-pixel margin as an overlay
+    assert_eq!(sample(150, 150), 0);
+    assert_eq!(sample(300, 150), 231);
+    assert_eq!(sample(450, 150), 0);
+}
+
+#[test]
+fn layered_task_and_owned_dialog_remain_visible_but_foreign_overlays_do_not() {
     let display = Bounds(0, 0, 600, 400);
     for style in [WS_EX_LAYERED.0, WS_EX_TRANSPARENT.0] {
         let mut task = window(1, 21, Bounds(20, 20, 380, 380));
@@ -181,9 +214,8 @@ fn layered_task_and_dialog_need_opaque_task_backing_in_task_only_mode() {
             for whole in [false, true] {
                 let mask = Mask::plan(display, focus, &rows, whole).unwrap();
                 let sample = pixels(&mask, &mask);
-                let expected = if whole { 231 } else { 0 };
-                assert_eq!(sample(70, 90), expected);
-                assert_eq!(sample(420, 160), expected);
+                assert_eq!(sample(70, 90), 231);
+                assert_eq!(sample(420, 160), 231);
                 assert_eq!(sample(200, 190), 0);
                 assert_eq!(sample(310, 190), 0);
             }
