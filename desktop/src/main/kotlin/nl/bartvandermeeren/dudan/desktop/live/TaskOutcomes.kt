@@ -42,10 +42,6 @@ internal class TaskOutcomes {
         if (parts.isEmpty()) parts = listOf(goal)
     }
 
-    @Synchronized fun refine(instruction: String) {
-        if (parts.isNotEmpty()) parts = parts + instruction
-    }
-
     @Synchronized fun split(proposal: RequestedParts): Boolean {
         fun List<String>.text() = joinToString("").filterNot(Char::isWhitespace)
         fun List<String>.boundaries() = runningFold(0) { n, part -> n + part.count { !it.isWhitespace() } }

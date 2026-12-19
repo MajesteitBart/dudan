@@ -93,6 +93,7 @@ internal class LiveExecutor(
     }
 
     fun repeatsCheckpoint(key: LiveCommand) = resuming && progress.wouldRepeat(key, observation)
+    val hasPendingCheck get() = pending.isNotEmpty()
     val atCallLimit get() = progress.calls >= progress.limit
     val needsProof get() = noProgress >= MAX_STALLED_ROUNDS
 
@@ -186,7 +187,7 @@ internal class LiveExecutor(
         }
         if (complete) {
             if (issue?.uncertain != true) issue = null
-            completionVerified = progress.delivered > 0 && issue == null
+            completionVerified = issue == null
             execute(finish?.takeIf { it.command is LiveCommand.Done || !completionVerified }
                 ?: completion(requireNotNull(result).elapsedMs))
             return Check.Handled
@@ -214,7 +215,7 @@ internal class LiveExecutor(
         val proof = evidence?.confirmedFocus(screen)
         literalAppeared = evidence?.literalAppeared(screen) == true
         if (proof != null) verified(proof)
-        else if (literalAppeared && !planner.reusePlan) verified("Typed ${lastKey?.second}")
+        else if (literalAppeared && !planner.reusePlan) verified("One typed character appeared in the target")
         val before = gesture?.takeUnless { it.command is LiveCommand.Move }?.before
         if (gesture?.gestureVisible(screen.frame) == false) {
             LiveTrace.current()?.event("executor.verification", "verdict" to "gesture_unobserved")

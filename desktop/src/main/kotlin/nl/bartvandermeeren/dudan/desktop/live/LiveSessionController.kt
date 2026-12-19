@@ -2608,6 +2608,7 @@ class LiveSessionController(
             while (scope.isActive && isExecutionCurrent(execGen)) {
                 iteration++
                 val previousNotes = run.task.notes
+                val previousEmpty = run.retryEmpty
                 val plannerPrefs = prefs.forLiveStep(run.stalled)
                 trace("planner.step.$iteration." + when (plannerPrefs.plannerModel) {
                     LivePrefs.DEFAULT_PLANNER_MODEL -> "terra"
@@ -2642,11 +2643,13 @@ class LiveSessionController(
                 else if ((run.inspection.hasPending || run.task.notes != previousNotes) && ++run.consecutiveNoteUpdates <= 2) {
                     run.sawAnyActionInTurn = true
                 }
-                if (!run.sawAnyActionInTurn && run.retryEmpty && run.inspection.hasInspected) {
-                    run.askedQuestion = liveText(
-                        "I couldn't read that. Can you show me the detail you mean?",
-                        "Ik kon dat niet lezen. Kun je laten zien welk detail je bedoelt?",
-                    )
+                if (!run.sawAnyActionInTurn && previousEmpty && !run.executor.hasPendingCheck) {
+                    if (run.inspection.hasInspected) {
+                        run.askedQuestion = liveText(
+                            "I couldn't read that. Can you show me the detail you mean?",
+                            "Ik kon dat niet lezen. Kun je laten zien welk detail je bedoelt?",
+                        )
+                    } else checkpoint("no_command")
                     break
                 }
                 run.retryEmpty = !run.sawAnyActionInTurn
@@ -3496,17 +3499,22 @@ class LiveSessionController(
             run.history.add(rawLine)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight) {
-                LiveTrace.current()?.event("annotation.failed",
-                    "reason" to if (t is MissingAnnotationTarget) "not_visible" else "overlay_unavailable")
+            if (isForegroundOrLeaseRevoked(t)) {
+                replanAfterTargetChange(run, rawLine)
+                return
             }
-            if ((cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight) && t !is MissingAnnotationTarget) {
+            if (isHelperAbortError(t)) throw t
+            if ((cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight) &&
+                t is IllegalStateException && t.message == "Annotation frames unavailable"
+            ) {
+                LiveTrace.current()?.event("annotation.failed", "reason" to "overlay_unavailable")
                 run.askedQuestion = liveText("I couldn't show the mark because the overlay didn't confirm it. Which item should I try?",
                     "De overlay bevestigde de markering niet. Welk onderdeel moet ik proberen?")
                 run.finished = true
                 run.discardRemainingInTurn = true
                 return
             }
+            if (t is MissingAnnotationTarget) LiveTrace.current()?.event("annotation.failed", "reason" to "not_visible")
             if (t is MissingAnnotationTarget && run.executor.missedAnnotation) {
                 run.askedQuestion = liveText("I lost the target. Which item should I mark?", "Ik zie het doel niet meer. Welk onderdeel zal ik markeren?")
                 run.finished = true
@@ -3518,10 +3526,6 @@ class LiveSessionController(
                 run.executor.missedAnnotation = true
                 run.history.add("Annotation target missing. Check the latest controls before marking.")
                 run.discardRemainingInTurn = true
-                return
-            }
-            if (isForegroundOrLeaseRevoked(t)) {
-                replanAfterTargetChange(run, rawLine)
                 return
             }
             throw t

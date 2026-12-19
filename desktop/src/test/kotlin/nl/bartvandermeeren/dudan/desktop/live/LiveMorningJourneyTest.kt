@@ -440,8 +440,8 @@ class LiveMorningJourneyTest {
             assertFalse(script.plans.last().contains("April opening"))
             assertEquals(1, script.images.last().size)
 
-            script.responses.add("done \"Already finished\"")
-            script.responses.add("stop")
+            script.responses.add("unusable line")
+            script.responses.add("still unusable")
             speech.finish("Find a different proposal")
             until { script.plans.size == 8 && live.conversation.state.value.pendingQuestion.isNotBlank() }
             assertTrue("No usable command" in script.plans.last())

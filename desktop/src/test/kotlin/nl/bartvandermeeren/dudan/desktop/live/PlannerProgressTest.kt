@@ -23,10 +23,12 @@ class PlannerProgressTest {
         var context = "initial"
         var frozen = false
         var dropMarks = false
+        var annotationFailure: String? = null
         var attempts = 0
 
         override suspend fun presentAnnotation(mark: LiveOverlayAnnotation): Long? {
             attempts++
+            annotationFailure?.let { error(it) }
             return if (dropMarks) null else base.presentAnnotation(mark)
         }
 
@@ -83,6 +85,33 @@ class PlannerProgressTest {
             live.stopService()
             scope.cancel()
             planner.close()
+        }
+    }
+
+    @Test fun aVerifiedExistingResultFinishesWithoutInputOrAnotherRound() {
+        val surface = Surface { "Ledger is already visible" }
+        journey(surface) { live, script, speech ->
+            script.responses.add("done \"Ledger is already visible\"")
+            script.verdicts.add("outcomes [[\"verified\",\"Ledger visible in the selected window\"]]")
+            speech.finish("Show me the ledger")
+            while (live.conversation.state.value.reply.isEmpty()) delay(5)
+            assertEquals("Ledger is already visible", live.conversation.state.value.reply)
+            assertEquals(ConversationState.ReplyKind.Completed, live.conversation.state.value.replyKind)
+            assertEquals(1, script.plans.size)
+            assertEquals(1, script.checks.size)
+            assertEquals(0, surface.index)
+        }
+    }
+
+    @Test fun twoEmptyPlansAskForDirectionWithoutEightSilentCalls() {
+        val surface = Surface()
+        journey(surface) { live, script, speech ->
+            repeat(8) { script.responses.add("unusable") }
+            speech.finish("Move to the next item")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            assertEquals(2, script.plans.size)
+            assertTrue(live.conversation.state.value.pendingQuestion.endsWith("?"))
+            assertTrue(script.checks.isEmpty())
         }
     }
 
@@ -189,6 +218,39 @@ class PlannerProgressTest {
         }
     }
 
+    @Test fun aStrictVerifierChecksTheCorrectedTargetWithoutRequiringPhysicalResultsForSteering() = runBlocking {
+        val memory = LiveMemory()
+        memory.steer("start", "Show the index")
+        val progress = memory.task.plannerProgress
+        progress.outcomes.begin("Show the index")
+        memory.steer("correct", "No, the other window")
+        memory.steer("correct", "Faster")
+        progress.pause("Show the index", "", "no_progress", true)
+        val goal = memory.steer("correct", "Continue")!!.instruction
+        val script = Script()
+        script.responses.add("done \"Index visible there\"")
+        // Deliberately return exactly one row. Adding any steering utterance as
+        // another requirement must fail this check, even for an already open window.
+        script.verdicts.add("outcomes [[\"verified\",\"Index visible in the other window\"]]")
+        val planner = StreamingPlanner(OkHttpClient.Builder().addInterceptor(script).build(),
+            preferWebSocket = false, reusePlan = false)
+        val executor = LiveExecutor(planner, progress)
+        progress.resume()
+        try {
+            val request = PlannerRequest(goal, HelperFrame(jpegB64 = "shown").asMaskedFixture(), emptyList(), emptyList(), 1)
+            val sent = mutableListOf<LiveCommand>()
+            executor.step(request, prefs, null, { _, _, _ -> }) { sent += it.command }
+            assertTrue(executor.completionVerified)
+            assertTrue(sent.single() is LiveCommand.Done)
+            val prompt = script.checks.single()
+            assertTrue("No, the other window" in prompt && "Faster" in prompt && "Continue" in prompt)
+            assertEquals(1, progress.outcomes.snapshot().size)
+            assertEquals("", progress.outcomes.missing())
+        } finally {
+            planner.close()
+        }
+    }
+
     @Test fun omittedOrMergedClausesCannotBecomeVerified() {
         val parts = TaskOutcomes()
         parts.begin("Put A here and B there")
@@ -202,7 +264,6 @@ class PlannerProgressTest {
         assertEquals("A here", parts.newEvidence)
         assertTrue(parts.accept(partial))
         assertNull(parts.newEvidence)
-        parts.refine("Continue")
         assertTrue("B there" in parts.missing() && "A here" !in parts.missing())
     }
 
@@ -237,6 +298,19 @@ class PlannerProgressTest {
             assertEquals(1, progress.confirmed)
         } finally {
             planner.close()
+        }
+    }
+
+    @Test fun revokedLeaseDuringAnnotationReobservesInsteadOfAskingWhichItem() {
+        val surface = Surface().apply { annotationFailure = "stale turn lease" }
+        journey(surface) { live, script, speech ->
+            script.responses.add("annotate box 100 100 100 100")
+            script.responses.add("ask \"Which window is current?\"")
+            speech.finish("Mark the active row")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            assertEquals("Which window is current?", live.conversation.state.value.pendingQuestion)
+            assertTrue("stale_target" in script.plans.last())
+            assertEquals(1, surface.attempts)
         }
     }
 

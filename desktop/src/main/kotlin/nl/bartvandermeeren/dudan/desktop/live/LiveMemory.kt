@@ -389,7 +389,9 @@ internal class LiveMemory {
             "start", "handoff" -> text
             "correct" -> {
                 task.openQuestion = ""
-                task.plannerProgress.outcomes.refine(text)
+                // Corrections change how the original outcomes are checked. The verifier
+                // sees them in the effective goal, never as separate physical results.
+                if (goal.isNotBlank()) task.plannerProgress.outcomes.begin(goal)
                 // Keep whole refinements in order. Never truncate the middle of a constraint.
                 corrections.addLast(text)
                 while (corrections.size > 8) corrections.removeFirst()

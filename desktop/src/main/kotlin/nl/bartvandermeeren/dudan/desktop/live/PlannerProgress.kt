@@ -113,9 +113,11 @@ internal class PlannerProgress(val limit: Int = 512) {
         }
         val why = when (reason) {
             "call_limit" -> liveText("I reached the limit of $limit planner calls.", "Ik heb de limiet van $limit planneraanvragen bereikt.")
+            "no_command" -> liveText("I couldn't find the next step.", "Ik kon de volgende stap niet bepalen.")
             "deadline" -> liveText("The planner timed out.", "De planner reageerde te laat.")
             else -> liveText("I couldn't verify further progress.", "Ik kon geen verdere voortgang vaststellen.")
         }
+        if (reason == "no_command") return "$why " + liveText("What should I do next?", "Wat moet ik nu doen?")
         val next = if (canResume && reason != "call_limit") liveText("Say “continue” to keep going.", "Zeg “ga door” om verder te gaan.")
             else liveText("Start a new task for the remaining work.", "Start een nieuwe taak voor het resterende werk.")
         return listOfNotNull("$count $why", missing, next).joinToString(" ")
