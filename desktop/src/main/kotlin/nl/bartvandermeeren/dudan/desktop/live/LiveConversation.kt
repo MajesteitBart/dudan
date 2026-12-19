@@ -859,9 +859,6 @@ internal class LiveConversation(
                     earlyActionableClause != null)
                 return
             }
-            if (state.value.sharing && !acting() && !isLikelySensitive && !turn.omitSpeech) {
-                controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), stable.trim())
-            }
             return
         }
         trace("turn.${turn.number}.final")
@@ -983,10 +980,8 @@ internal class LiveConversation(
             }
 
             val semantic = if (localCommandsOnly) null else {
-                if (state.value.sharing && !addressed.containsMatchIn(remaining) && !turn.omitSpeech) {
-                    controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), remaining)
-                }
                 val job = coroutineContext.job
+                prepareControls(turn, remaining, job)
                 deciding[turn.number] = job
                 val protected = protectWork || acting() || approvals.pending.value != null
                 val decision = try {
@@ -1326,6 +1321,18 @@ internal class LiveConversation(
             (nowMs() - leadAtMs) <= PENDING_RULE_LEAD_MAX_MS
     }
 
+    private fun prepareControls(turn: Utterance, text: String, route: Job) {
+        // The helper shares an RPC queue with pre-click validation. Cancelling
+        // a coroutine cannot withdraw a native scan already sent to that queue.
+        if (controls == null || acting() || approvals.pending.value != null || turn.approval != null ||
+            !state.value.sharing || turn.omitSpeech || hasActiveClarkLead(turn) || addressed.containsMatchIn(text)
+        ) return
+        controls.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), text, turn.number)
+        // A desktop route transfers its probe before completing. Other exits,
+        // including a cancelled decision, drop just this turn.
+        route.invokeOnCompletion { controls.discard(turn.number) }
+    }
+
     private fun routeStable(
         turn: Utterance, text: String, stable: String, prefix: String, sensitive: Boolean,
         actionable: Boolean,
@@ -1335,9 +1342,6 @@ internal class LiveConversation(
             turn.focusUncertain || turn.executedPrefix != null || turn.focusedHwnd != null ||
             matchesStableTrigger(prefix)
         ) return
-        if (!sensitive && !addressed.containsMatchIn(text)) {
-            controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), prefix)
-        }
         provisional.offer(turn.number, prefix) {
             scope.launch(routing + LiveTrace.context(), start = CoroutineStart.UNDISPATCHED) {
                 val working = workInProgress(turn)
@@ -1682,6 +1686,7 @@ internal class LiveConversation(
         val goal = memory.steer(if (correction) "correct" else "start", text) ?: return
         goals.begin(text, correction, returning)
         if (currentlyActing || turn.approval != null || returning != null) controls?.clear()
+        else controls?.handoff(turn.number)
         // An ordinary correction can withdraw the request. Only the semantic send decision
         // can keep the countdown on a clarification, never the previous risk level alone.
         memory.task.sendingMessage = decision.intent == ConversationIntent.SendMessage && turn.approval == null

@@ -3,7 +3,8 @@ mod tree;
 
 pub use cache::invalidate;
 use std::collections::HashSet;
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 pub(crate) use tree::Node;
@@ -71,21 +72,46 @@ pub struct ValidateUiElementResult {
     pub capture_ms: u64,
 }
 
+// Only plain data crosses the worker boundary. Never hold the table lock
+// during a provider call: a timeout must be able to take the rows immediately.
+#[derive(Default)]
+struct ScanProgress {
+    window: OnceLock<(String, String, RectDto)>,
+    table: Mutex<tree::Table>,
+}
+
+impl ScanProgress {
+    fn timeout(&self, hwnd: i64, limit: usize, elapsed: Duration) -> UiElementsResult {
+        let (active_window, active_process, window_rect) =
+            self.window.get().cloned().unwrap_or_default();
+        let mut elements = self.table.lock().unwrap().snapshot().finish();
+        let total = elements.len();
+        elements.truncate(limit);
+        let ms = elapsed.as_millis() as u64;
+        UiElementsResult {
+            hwnd,
+            active_window,
+            active_process,
+            window_rect,
+            elements,
+            total,
+            truncated: true,
+            timed_out: true,
+            uia_ms: ms,
+            capture_ms: ms,
+        }
+    }
+}
+
 enum UiaJob {
     List {
         hwnd: usize,
         max_elements: usize,
         focused_only: bool,
         deadline: Instant,
+        progress: Arc<ScanProgress>,
+        use_cache: bool,
         reply: mpsc::Sender<Result<UiElementsResult, String>>,
-    },
-    Find {
-        hwnd: usize,
-        query: String,
-        control_type: Option<String>,
-        max_elements: usize,
-        deadline: Instant,
-        reply: mpsc::Sender<Result<FindUiElementResult, String>>,
     },
     Validate {
         hwnd: usize,
@@ -98,43 +124,75 @@ enum UiaJob {
     Shutdown,
 }
 
-/// Dedicated COM MTA UI Automation service. Isolates cross-process COM calls onto a worker
-/// thread and enforces strict wall-clock budgets so hung apps never stall stdin or input cancel.
+type WorkItem = (UiaJob, Option<Reservation>);
+
+struct Worker {
+    tx: mpsc::SyncSender<WorkItem>,
+    busy_on: Arc<AtomicUsize>,
+}
+
+// Release the slot on all exits, including an expired job or disconnected worker.
+struct Reservation(Arc<AtomicUsize>);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+/// Keep the primary worker's short-lived cache hot. A second MTA accepts scans
+/// while the first is unwinding a timed-out call. Focus and validation stay separate.
 pub struct UiaService {
-    scans: Option<mpsc::SyncSender<UiaJob>>,
-    checks: Option<mpsc::SyncSender<UiaJob>>,
+    scans: [Option<Worker>; 2],
+    checks: Option<Worker>,
     stalled: Mutex<cache::Backoff>,
 }
 
 impl UiaService {
     pub fn new() -> Self {
         Self {
-            scans: spawn_uia_worker(),
+            scans: [spawn_uia_worker(), spawn_uia_worker()],
             checks: spawn_uia_worker(),
             stalled: Mutex::default(),
         }
     }
 
-    fn send(&self, job: UiaJob) -> Result<(), String> {
-        // A provider can outlive the caller's budget. Never spawn an unbounded
-        // succession of detached COM workers or queue obsolete snapshots.
-        let worker = match &job {
-            UiaJob::Validate { .. }
+    fn send(&self, mut job: UiaJob) -> Result<(), String> {
+        let (workers, hwnd) = match &job {
+            UiaJob::Validate { hwnd, .. }
             | UiaJob::List {
-                focused_only: true, ..
-            } => &self.checks,
-            _ => &self.scans,
+                hwnd,
+                focused_only: true,
+                ..
+            } => (std::slice::from_ref(&self.checks), *hwnd),
+            UiaJob::List { hwnd, .. } => (self.scans.as_slice(), *hwnd),
+            UiaJob::Shutdown => unreachable!(),
         };
-        worker
-            .as_ref()
-            .ok_or("uia worker unavailable")?
-            .try_send(job)
-            .map_err(|_| "uia worker busy".into())
+        for worker in workers.iter().flatten() {
+            if worker
+                .busy_on
+                .compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            match worker
+                .tx
+                .try_send((job, Some(Reservation(worker.busy_on.clone()))))
+            {
+                Ok(()) => return Ok(()),
+                Err(
+                    mpsc::TrySendError::Full((request, _))
+                    | mpsc::TrySendError::Disconnected((request, _)),
+                ) => job = request,
+            }
+        }
+        Err("uia worker busy".into())
     }
 
     pub fn shutdown(&self) {
-        for tx in [&self.scans, &self.checks].into_iter().flatten() {
-            let _ = tx.try_send(UiaJob::Shutdown);
+        for worker in self.scans.iter().chain([&self.checks]).flatten() {
+            let _ = worker.tx.try_send((UiaJob::Shutdown, None));
         }
     }
 
@@ -145,56 +203,69 @@ impl UiaService {
         timeout_ms: Option<u64>,
         focused_only: bool,
     ) -> Result<UiElementsResult, String> {
-        let started = Instant::now();
-        let hwnd = target_handle(hwnd_opt)?;
         let limit = max_elements
             .unwrap_or(DEFAULT_MAX_ELEMENTS)
             .clamp(1, MAX_ELEMENTS_CAP);
+        self.scan(
+            target_handle(hwnd_opt)?,
+            limit,
+            timeout_ms,
+            focused_only,
+            true,
+        )
+    }
+
+    fn scan(
+        &self,
+        hwnd: HWND,
+        limit: usize,
+        timeout_ms: Option<u64>,
+        focused_only: bool,
+        use_cache: bool,
+    ) -> Result<UiElementsResult, String> {
+        let started = Instant::now();
+        let progress = Arc::new(ScanProgress::default());
         let budget = Duration::from_millis(
             timeout_ms
                 .unwrap_or(DEFAULT_BUDGET_MS)
                 .clamp(MIN_BUDGET_MS, MAX_BUDGET_MS),
         );
         let (reply_tx, reply_rx) = mpsc::channel();
-        let blocked = !focused_only
-            && self
-                .stalled
-                .lock()
-                .unwrap()
-                .blocked(hwnd.0 as usize, started);
-        if !blocked {
+        let target = hwnd.0 as usize;
+        {
+            // Reserve under the same lock as the check. A hung provider must
+            // never occupy the spare, even after its timed backoff expires.
+            let mut stalled = self.stalled.lock().unwrap();
+            if !focused_only
+                && (stalled.blocked(target, started)
+                    || self
+                        .scans
+                        .iter()
+                        .flatten()
+                        .any(|worker| worker.busy_on.load(Ordering::Acquire) == target))
+            {
+                return Ok(progress.timeout(hwnd.0 as i64, limit, started.elapsed()));
+            }
             self.send(UiaJob::List {
-                hwnd: hwnd.0 as usize,
+                hwnd: target,
                 max_elements: limit,
                 focused_only,
+                use_cache,
+                progress: progress.clone(),
                 deadline: started + budget,
                 reply: reply_tx,
             })?;
-        } else {
-            drop(reply_tx);
         }
         match reply_rx.recv_timeout(budget.saturating_sub(started.elapsed())) {
             Ok(res) => res,
             Err(_) => {
-                if !blocked && !focused_only {
+                if !focused_only {
                     self.stalled
                         .lock()
                         .unwrap()
                         .record(hwnd.0 as usize, Instant::now());
                 }
-                let ms = started.elapsed().as_millis() as u64;
-                Ok(UiElementsResult {
-                    hwnd: hwnd.0 as usize as i64,
-                    active_window: String::new(),
-                    active_process: String::new(),
-                    window_rect: RectDto::default(),
-                    elements: Vec::new(),
-                    total: 0,
-                    truncated: true,
-                    timed_out: true,
-                    uia_ms: ms,
-                    capture_ms: ms,
-                })
+                Ok(progress.timeout(hwnd.0 as i64, limit, started.elapsed()))
             }
         }
     }
@@ -207,58 +278,19 @@ impl UiaService {
         max_elements: Option<usize>,
         timeout_ms: Option<u64>,
     ) -> Result<FindUiElementResult, String> {
-        let started = Instant::now();
-        let trimmed = query.trim().to_string();
+        let trimmed = query.trim();
         if trimmed.is_empty() {
             return Err("empty ui query".into());
         }
-        let hwnd = target_handle(hwnd_opt)?;
         let limit = max_elements.unwrap_or(10).clamp(1, MAX_ELEMENTS_CAP);
-        let budget = Duration::from_millis(
-            timeout_ms
-                .unwrap_or(DEFAULT_BUDGET_MS)
-                .clamp(MIN_BUDGET_MS, MAX_BUDGET_MS),
-        );
-        let (reply_tx, reply_rx) = mpsc::channel();
-        let blocked = self
-            .stalled
-            .lock()
-            .unwrap()
-            .blocked(hwnd.0 as usize, started);
-        if !blocked {
-            self.send(UiaJob::Find {
-                hwnd: hwnd.0 as usize,
-                query: trimmed.clone(),
-                control_type,
-                max_elements: limit,
-                deadline: started + budget,
-                reply: reply_tx,
-            })?;
-        } else {
-            drop(reply_tx);
-        }
-        match reply_rx.recv_timeout(budget.saturating_sub(started.elapsed())) {
-            Ok(res) => res,
-            Err(_) => {
-                if !blocked {
-                    self.stalled
-                        .lock()
-                        .unwrap()
-                        .record(hwnd.0 as usize, Instant::now());
-                }
-                let ms = started.elapsed().as_millis() as u64;
-                Ok(FindUiElementResult {
-                    hwnd: hwnd.0 as usize as i64,
-                    query: trimmed,
-                    elements: Vec::new(),
-                    matched: None,
-                    ambiguous: false,
-                    timed_out: true,
-                    uia_ms: ms,
-                    capture_ms: ms,
-                })
-            }
-        }
+        let scan = self.scan(
+            target_handle(hwnd_opt)?,
+            MAX_VISITED_NODES,
+            timeout_ms,
+            false,
+            false,
+        )?;
+        Ok(find_matches(scan, trimmed, control_type.as_deref(), limit))
     }
 
     pub fn validate_element(
@@ -359,8 +391,9 @@ fn resolve_and_guard_target_hwnd(
     Ok((hwnd, title, process, win_rect))
 }
 
-fn spawn_uia_worker() -> Option<mpsc::SyncSender<UiaJob>> {
-    let (tx, rx) = mpsc::sync_channel::<UiaJob>(1);
+fn spawn_uia_worker() -> Option<Worker> {
+    let busy_on = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = mpsc::sync_channel::<WorkItem>(1);
     let spawned = thread::Builder::new()
         .name("dudan-live-uia".to_string())
         .spawn(move || unsafe {
@@ -372,7 +405,7 @@ fn spawn_uia_worker() -> Option<mpsc::SyncSender<UiaJob>> {
             loop {
                 let received = rx.recv_timeout(cache::IDLE);
                 snapshots.expire();
-                let job = match received {
+                let (job, reservation) = match received {
                     Ok(job) => job,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -386,6 +419,8 @@ fn spawn_uia_worker() -> Option<mpsc::SyncSender<UiaJob>> {
                         hwnd,
                         max_elements,
                         focused_only,
+                        progress,
+                        use_cache,
                         deadline,
                         reply,
                     } => {
@@ -400,35 +435,12 @@ fn spawn_uia_worker() -> Option<mpsc::SyncSender<UiaJob>> {
                                 max_elements,
                                 budget,
                                 focused_only,
-                                Some(&mut snapshots),
+                                use_cache.then_some(&mut snapshots),
+                                &progress,
                             ),
                             None => Err("ui automation unavailable".into()),
                         };
-                        let _ = reply.send(res);
-                    }
-                    UiaJob::Find {
-                        hwnd,
-                        query,
-                        control_type,
-                        max_elements,
-                        deadline,
-                        reply,
-                    } => {
-                        if Instant::now() >= deadline {
-                            continue;
-                        }
-                        let budget = deadline.saturating_duration_since(Instant::now());
-                        let res = match automation.as_ref() {
-                            Some(auto) => run_find_element(
-                                auto,
-                                HWND(hwnd as *mut std::ffi::c_void),
-                                &query,
-                                control_type.as_deref(),
-                                max_elements,
-                                budget,
-                            ),
-                            None => Err("ui automation unavailable".into()),
-                        };
+                        drop(reservation);
                         let _ = reply.send(res);
                     }
                     UiaJob::Validate {
@@ -454,6 +466,7 @@ fn spawn_uia_worker() -> Option<mpsc::SyncSender<UiaJob>> {
                             ),
                             None => Err("ui automation unavailable".into()),
                         };
+                        drop(reservation);
                         let _ = reply.send(res);
                     }
                 }
@@ -463,7 +476,7 @@ fn spawn_uia_worker() -> Option<mpsc::SyncSender<UiaJob>> {
             CoUninitialize();
         });
     if spawned.is_ok() {
-        Some(tx)
+        Some(Worker { tx, busy_on })
     } else {
         None
     }
@@ -647,6 +660,7 @@ unsafe fn collect_window_elements(
     budget: Duration,
     focused_only: bool,
     cache: Option<&mut cache::Cache>,
+    progress: &ScanProgress,
 ) -> Result<UiElementsResult, String> {
     let started = Instant::now();
     let deadline = started + budget;
@@ -720,22 +734,22 @@ unsafe fn collect_window_elements(
         },
         ..Default::default()
     };
+    let _ = progress
+        .window
+        .set((title.clone(), process.clone(), win_rect));
     // Leave room to sort and return partial rows before the RPC deadline.
     let scan_deadline = deadline - Duration::from_millis(8).min(budget / 3);
     let batch = if let Some(cache) = cache {
-        cache.read(auto, surface, scope, scan_deadline)
+        cache.read(auto, surface, scope, scan_deadline, progress)
     } else {
-        tree::batch(auto, surface, scope, scan_deadline).map(|t| {
+        tree::batch(auto, surface, scope, scan_deadline, progress).map(|t| {
             let partial = t.truncated;
             (t.finish(), partial)
         })
     };
-    let timed_out = Instant::now() >= deadline
-        || batch.is_err()
-        || batch
-            .as_ref()
-            .is_ok_and(|(rows, partial)| *partial && rows.is_empty());
-    let (mut elements, partial) = batch.unwrap_or_default();
+    let (mut elements, partial) = batch.unwrap_or_else(|_| (Vec::new(), true));
+    let now = Instant::now();
+    let timed_out = now >= deadline || partial && (now >= scan_deadline || elements.is_empty());
     let total = elements.len();
     let truncated = timed_out || partial || total > max_elements;
     elements.truncate(max_elements);
@@ -801,16 +815,12 @@ fn unique_match(matches: &[UiElementDto], query: &str) -> Option<UiElementDto> {
     Some(first.clone())
 }
 
-unsafe fn run_find_element(
-    auto: &Automation,
-    hwnd: HWND,
+fn find_matches(
+    scan: UiElementsResult,
     query: &str,
     control_type: Option<&str>,
     max_elements: usize,
-    budget: Duration,
-) -> Result<FindUiElementResult, String> {
-    let started = Instant::now();
-    let scan = collect_window_elements(auto, hwnd, MAX_VISITED_NODES, budget, false, None)?;
+) -> FindUiElementResult {
     let mut matches = rank_ui_matches(scan.elements, query, control_type, max_elements.max(2));
     let ambiguous = matches.len() > 1 && unique_match(&matches, query).is_none();
     let matched = if scan.truncated || scan.timed_out {
@@ -819,17 +829,16 @@ unsafe fn run_find_element(
         unique_match(&matches, query)
     };
     matches.truncate(max_elements);
-    let ms = started.elapsed().as_millis() as u64;
-    Ok(FindUiElementResult {
-        hwnd: hwnd.0 as usize as i64,
+    FindUiElementResult {
+        hwnd: scan.hwnd,
         query: query.to_string(),
         elements: matches,
         matched,
         ambiguous,
         timed_out: scan.timed_out,
-        uia_ms: ms,
-        capture_ms: ms,
-    })
+        uia_ms: scan.uia_ms,
+        capture_ms: scan.capture_ms,
+    }
 }
 
 fn matches_enclosing_control(
@@ -1030,7 +1039,15 @@ unsafe fn run_validate_element(
         point_target(auto, hwnd, point, name, control_type, started + budget)
     } else {
         let q = name.unwrap_or("").trim();
-        let scan = collect_window_elements(auto, hwnd, MAX_VISITED_NODES, budget, false, None)?;
+        let scan = collect_window_elements(
+            auto,
+            hwnd,
+            MAX_VISITED_NODES,
+            budget,
+            false,
+            None,
+            &ScanProgress::default(),
+        )?;
         let matches = rank_ui_matches(scan.elements, q, control_type, 2);
         if scan.timed_out {
             Err("timed_out")

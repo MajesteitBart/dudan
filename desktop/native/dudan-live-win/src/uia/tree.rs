@@ -246,6 +246,14 @@ impl Table {
         scope.descend(node)
     }
 
+    pub fn snapshot(&self) -> Self {
+        Self {
+            rows: self.rows.clone(),
+            truncated: self.truncated,
+            ..Default::default()
+        }
+    }
+
     pub fn finish(mut self) -> Vec<UiElementDto> {
         self.rows.sort_by_key(|(doc, el)| {
             (
@@ -264,6 +272,7 @@ pub(super) unsafe fn batch(
     hwnd: HWND,
     scope: Scope,
     deadline: Instant,
+    progress: &ScanProgress,
 ) -> windows::core::Result<Table> {
     if Instant::now() >= deadline {
         return Ok(Table {
@@ -274,37 +283,85 @@ pub(super) unsafe fn batch(
     let root = auto
         .client
         .ElementFromHandleBuildCache(hwnd, &auto.subtree)?;
-    let mut table = Table::default();
-    let mut stack = vec![(root, scope, 0usize)];
+    let id = hwnd.0 as i64;
+    let table = walk(
+        root,
+        id,
+        scope,
+        deadline,
+        progress,
+        |el| Node::read(el, id),
+        |element| {
+            // A successful null array is an empty leaf. A failed cache read
+            // must leave the result incomplete, never an apparent unique hit.
+            let children = match element.GetCachedChildren() {
+                Ok(array) => Some(array),
+                Err(error) if error.code().is_ok() => None,
+                Err(error) => return Err(error),
+            };
+            let count = match &children {
+                Some(array) => array.Length()?.max(0),
+                None => 0,
+            };
+            Ok((0..count).map(move |i| children.as_ref().unwrap().GetElement(i)))
+        },
+    );
+    Ok(table)
+}
+
+fn walk<E, I>(
+    root: E,
+    hwnd: i64,
+    scope: Scope,
+    deadline: Instant,
+    progress: &ScanProgress,
+    read: impl Fn(&E) -> Node,
+    mut children: impl FnMut(E) -> windows::core::Result<I>,
+) -> Table
+where
+    I: Iterator<Item = windows::core::Result<E>>,
+{
+    let mut stack = vec![(root, scope, 0u8)];
     let mut visited = 0;
+    let mut truncated = false;
     while let Some((element, scope, depth)) = stack.pop() {
         if Instant::now() >= deadline || visited >= MAX_VISITED_NODES {
-            table.truncated = true;
+            truncated = true;
             break;
         }
         visited += 1;
-        let node = Node::read(&element, hwnd.0 as i64);
-        let Some(next) = table.visit(&node, hwnd.0 as i64, &scope) else {
+        let node = read(&element);
+        // Static text may provide context but never contributes a target row.
+        let next = if node.role.is_empty() {
+            scope.descend(&node)
+        } else {
+            progress.table.lock().unwrap().visit(&node, hwnd, &scope)
+        };
+        let Some(next) = next else { continue };
+        let Ok(children) = children(element) else {
+            truncated = true;
             continue;
         };
-        if let Ok(children) = element.GetCachedChildren() {
-            let count = children.Length()?.max(0) as usize;
-            if depth >= MAX_TREE_DEPTH as usize {
-                table.truncated |= count > 0;
-                continue;
+        let offset = stack.len();
+        for child in children {
+            if Instant::now() >= deadline
+                || visited + stack.len() >= MAX_VISITED_NODES
+                || depth >= MAX_TREE_DEPTH
+            {
+                truncated = true;
+                break;
             }
-            let take = count.min(MAX_VISITED_NODES.saturating_sub(visited + stack.len()));
-            table.truncated |= take < count;
-            for i in (0..take).rev() {
-                if Instant::now() >= deadline {
-                    table.truncated = true;
-                    break;
-                }
-                stack.push((children.GetElement(i as i32)?, next.clone(), depth + 1));
+            match child {
+                Ok(child) => stack.push((child, next.clone(), depth + 1)),
+                Err(_) => truncated = true,
             }
         }
+        // Keep provider order when popping siblings from the stack.
+        stack[offset..].reverse();
     }
-    Ok(table)
+    let mut table = progress.table.lock().unwrap().snapshot();
+    table.truncated = truncated;
+    table
 }
 
 #[cfg(test)]
@@ -330,6 +387,203 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn deep_cached_document_keeps_interactive_controls_with_thousands_of_text_nodes() {
+        let start = Instant::now();
+        let mut text_nodes = 0;
+        let table = walk(
+            (UIA_DocumentControlTypeId, 0),
+            42,
+            Scope {
+                viewport: WINDOW,
+                ..Default::default()
+            },
+            start + Duration::from_millis(DEFAULT_BUDGET_MS),
+            &ScanProgress::default(),
+            |(kind, _)| {
+                let role = control_type_label(*kind).unwrap_or("");
+                node(role, role, 205)
+            },
+            |(kind, level)| {
+                let mut children = Vec::new();
+                if kind == UIA_DocumentControlTypeId || kind == UIA_GroupControlTypeId {
+                    children.resize(200, UIA_TextControlTypeId);
+                    text_nodes += children.len();
+                    if level < 39 {
+                        children.push(UIA_GroupControlTypeId);
+                    } else {
+                        children.extend([
+                            UIA_ButtonControlTypeId,
+                            UIA_HyperlinkControlTypeId,
+                            UIA_EditControlTypeId,
+                        ]);
+                    }
+                }
+                Ok(children.into_iter().map(move |kind| Ok((kind, level + 1))))
+            },
+        );
+        assert!(!table.truncated);
+        assert_eq!(text_nodes, 8_000);
+        let rows = table.finish();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.control_type.as_str())
+                .collect::<Vec<_>>(),
+            ["button", "link", "edit", "document"]
+        );
+    }
+
+    #[test]
+    fn failed_branch_cannot_make_a_sibling_look_unique() {
+        let table = walk(
+            0,
+            42,
+            Scope {
+                viewport: WINDOW,
+                ..Default::default()
+            },
+            Instant::now() + Duration::from_secs(1),
+            &ScanProgress::default(),
+            |id| {
+                if *id == 3 {
+                    node("button", "Mark", 205)
+                } else {
+                    Node::default()
+                }
+            },
+            |id| {
+                let children = match id {
+                    0 => vec![1, 2],
+                    1 => {
+                        return Err(windows::core::Error::from_hresult(
+                            windows::Win32::Foundation::E_FAIL,
+                        ))
+                    }
+                    2 => vec![3],
+                    _ => vec![],
+                };
+                Ok(children.into_iter().map(Ok))
+            },
+        );
+        assert!(table.truncated);
+        assert_eq!(table.finish()[0].name, "Mark");
+    }
+
+    #[test]
+    fn timeout_keeps_progress_and_a_stall_cannot_consume_both_workers() {
+        fn worker() -> (Worker, mpsc::Receiver<WorkItem>) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            (
+                Worker {
+                    tx,
+                    busy_on: Arc::default(),
+                },
+                rx,
+            )
+        }
+        let (primary, jobs) = worker();
+        let (spare, others) = worker();
+        let service = UiaService {
+            scans: [Some(primary), Some(spare)],
+            checks: None,
+            stalled: Mutex::default(),
+        };
+        let (resume, wait) = mpsc::channel();
+        let (ready, released) = mpsc::channel();
+        let provider = thread::spawn(move || {
+            let (
+                UiaJob::List {
+                    progress, reply, ..
+                },
+                reservation,
+            ) = jobs.recv().unwrap()
+            else {
+                panic!()
+            };
+            progress
+                .window
+                .set(("Survey".into(), "fixture".into(), WINDOW))
+                .unwrap();
+            walk(
+                0,
+                42,
+                Scope {
+                    viewport: WINDOW,
+                    ..Default::default()
+                },
+                Instant::now() + Duration::from_secs(2),
+                &progress,
+                |id| match id {
+                    3 => node("link", "View chart", 205),
+                    _ => Node::default(),
+                },
+                |id| {
+                    let children = match id {
+                        0 => vec![1, 2],
+                        1 => vec![3],
+                        2 => {
+                            wait.recv().unwrap();
+                            vec![]
+                        }
+                        _ => vec![],
+                    };
+                    Ok(children.into_iter().map(Ok))
+                },
+            );
+            drop(reservation);
+            assert!(reply.send(Err("late".into())).is_err());
+            ready.send(()).unwrap();
+            jobs
+        });
+        let result = service
+            .scan(HWND(42 as _), 8, Some(100), false, true)
+            .unwrap();
+        assert!(result.timed_out && result.truncated);
+        assert_eq!(result.elements.len(), 1);
+        assert_eq!(result.active_window, "Survey");
+        assert_eq!(result.active_process, "fixture");
+        assert_eq!(result.window_rect, WINDOW);
+        let found = find_matches(result, "View chart", None, 1);
+        assert_eq!(found.elements[0].name, "View chart");
+        assert!(found.matched.is_none());
+
+        // Expire the timed backoff while the first worker is still blocked.
+        // A second scan on that HWND cannot consume the spare.
+        assert!(!service
+            .stalled
+            .lock()
+            .unwrap()
+            .blocked(42, Instant::now() + Duration::from_secs(1)));
+        assert!(service
+            .scan(HWND(42 as _), 8, Some(100), false, true)
+            .unwrap()
+            .elements
+            .is_empty());
+        let next = |rx: mpsc::Receiver<WorkItem>, target: usize| {
+            let worker = thread::spawn(move || {
+                let (UiaJob::List { hwnd, reply, .. }, _reservation) =
+                    rx.recv_timeout(Duration::from_secs(1)).unwrap()
+                else {
+                    panic!()
+                };
+                let mut result = ScanProgress::default().timeout(hwnd as i64, 8, Duration::ZERO);
+                result.timed_out = false;
+                result.truncated = false;
+                reply.send(Ok(result)).unwrap();
+            });
+            let fresh = service
+                .scan(HWND(target as _), 8, Some(200), false, true)
+                .unwrap();
+            assert!(!fresh.timed_out);
+            assert_eq!(fresh.hwnd, target as i64);
+            worker.join().unwrap();
+        };
+        next(others, 77);
+        resume.send(()).unwrap();
+        released.recv().unwrap();
+        next(provider.join().unwrap(), 42);
     }
 
     #[test]

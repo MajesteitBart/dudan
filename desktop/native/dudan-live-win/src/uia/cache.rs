@@ -59,6 +59,7 @@ impl Cache {
         hwnd: HWND,
         scope: Scope,
         deadline: Instant,
+        progress: &ScanProgress,
     ) -> windows::core::Result<(Vec<UiElementDto>, bool)> {
         let mut pid = 0;
         let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -99,7 +100,7 @@ impl Cache {
         }
         entry.rows = None;
         entry.observed = Instant::now();
-        let table = tree::batch(auto, hwnd, scope, deadline)?;
+        let table = tree::batch(auto, hwnd, scope, deadline, progress)?;
         let partial = table.truncated;
         let rows = table.finish();
         if !partial && revision == REVISION.load(Ordering::Acquire) {

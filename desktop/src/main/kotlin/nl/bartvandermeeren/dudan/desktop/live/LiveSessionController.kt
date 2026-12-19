@@ -1796,7 +1796,7 @@ class LiveSessionController(
                 helper, controls, effectiveGoal,
                 needWindows = step.forcedStartMonitor == null && knownMonitors.size >= 2,
                 inventory = inventory,
-                needControls = !needsPlanner && !waitingForWindow && riskIsSafe && initialIssue == null,
+                needControls = !handsFree && !needsPlanner && !waitingForWindow && riskIsSafe && initialIssue == null,
             )
         } else null
         val cursor = step.prefetchedCursor ?: conversation.visuals.freshCursorIfRecent()
@@ -1900,7 +1900,11 @@ class LiveSessionController(
         ) {
             controls.take(cursor.foregroundHwnd)
         } else {
-            controls.clear()
+            // The first planner capture can overlap an unfinished speech probe.
+            // Never reuse it across navigation, recovery or a monitor switch.
+            if (waitingForWindow || initialIssue != null ||
+                targetMonitor != null && targetMonitor != cursor.activeWindowMonitor
+            ) controls.clear()
             null
         }
         checkExecutionCurrent(execGen)
@@ -2819,7 +2823,7 @@ class LiveSessionController(
         }
         safeOverlayIfCurrent(run.execGen, "acting", run.taskTitle, monitor = frame.monitorIndex)
 
-        if (uiaResult?.timedOut == true) {
+        if (uiaResult?.timedOut == true && uiaResult.elements.isEmpty()) {
             run.history.add("Observation: " + ExecutionIssue.rejected("timeout", "list_controls").observation())
             appendLog(liveText("UI Automation timed out. Continuing with the screenshot.", "UI Automation reageerde te laat. Ik ga verder met de schermafbeelding."))
         }
@@ -2864,7 +2868,7 @@ class LiveSessionController(
             inspectedRegion = detail?.box,
             stalled = run.stalled,
             imageDetail = if (run.currentUiElements.isEmpty() || run.executor.lastWasCoordinateClick ||
-                run.stalled || uiaResult?.timedOut == true || run.sendingMessage ||
+                run.stalled || run.sendingMessage ||
                 run.decisionRisk == ActionRisk.Irreversible) "high" else "low",
             taskNotes = run.task.notes,
             retryEmpty = run.retryEmpty,
