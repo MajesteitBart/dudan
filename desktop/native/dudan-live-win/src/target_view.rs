@@ -460,6 +460,8 @@ mod tests {
                     height: 1,
                 };
                 assert!(view.matches(&patch, &pixels, Region::Target(hit)));
+                assert!(view.matches(&patch, &pixels, Region::Row(hit)));
+                assert!(!view.matches(&patch, &vec![0; pixels.len()], Region::Row(hit)));
                 assert!(!view.matches(&patch, &pixels[1..], Region::Target(view.screen)));
                 assert!(!view.matches(&patch, &vec![0; pixels.len()], Region::Target(view.screen)));
             }
@@ -650,6 +652,38 @@ mod tests {
     }
 
     #[test]
+    fn activation_on_a_reused_focused_checkbox_rejects_a_changed_row() {
+        use crate::target::Input;
+        let (view, bgra) = fixture(1, 200, 200, 200);
+        let checkbox = Node {
+            role: "checkbox",
+            runtime: Some(12),
+            focused: true,
+            rect: RectDto {
+                x: -110,
+                y: 81,
+                width: 20,
+                height: 20,
+            },
+            ..Default::default()
+        };
+        let patch = view
+            .patch(view.visible_center(checkbox.rect).unwrap())
+            .unwrap();
+        let mut pixels = crop(&view, &patch, &bgra);
+        let offset = (patch.area.width as usize * 72 + 4) * 4;
+        pixels[offset..offset + 24 * 4].fill(0);
+        assert!(view.matches(&patch, &pixels, Region::Target(checkbox.rect)));
+        let accepts = |input: Input| {
+            !input.needs_region(&checkbox, &checkbox)
+                || view.matches(&patch, &pixels, Region::Focus)
+        };
+        assert!(!accepts(Input::press(&[(0x20, false)])));
+        assert!(!accepts(Input::press(&[(0x0D, false)])));
+        assert!(accepts(Input::press(&[(0xA2, false), (0xBB, false)])));
+    }
+
+    #[test]
     fn a_caret_that_blinks_beside_a_button_before_movement_does_not_invalidate_it() {
         let (view, bgra) = fixture(1, 200, 200, 200);
         let point = (-100, 91);
@@ -671,9 +705,10 @@ mod tests {
             pixels[i..i + 3].fill(0);
         }
         assert!(view.matches(&patch, &pixels, Region::Row(button.rect)));
-        let mut covered = pixels.clone();
+        let mut covered = crop(&view, &patch, &bgra);
         let hit = (patch.area.width as usize * 72 + 72) * 4;
         covered[hit] ^= 0xff;
+        assert!(view.matches(&patch, &covered, Region::Focus));
         assert!(!view.matches(&patch, &covered, Region::Row(button.rect)));
         let approach = Approach {
             moved: true,

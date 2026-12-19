@@ -431,16 +431,26 @@ impl Inspector {
 }
 
 pub(crate) enum Input {
-    Press,
+    Press { activates: bool },
     Typing,
     Down((i32, i32), Option<Approach>),
 }
 
 impl Input {
-    fn needs_region(&self, control: &Node) -> bool {
-        // A key goes to the verified focus even if a reflow changed every
-        // pixel around it. Preserve the crop for weak IDs and text entry.
-        !matches!(self, Self::Press) || control.runtime.is_none()
+    pub(crate) fn press(keys: &[(u16, bool)]) -> Self {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE};
+        let activates = keys
+            .last()
+            .is_some_and(|&(vk, _)| vk == VK_RETURN.0 || vk == VK_SPACE.0);
+        Self::Press { activates }
+    }
+
+    pub(crate) fn needs_region(&self, control: &Node, leaf: &Node) -> bool {
+        // A shortcut can follow verified focus through reflow. Activation
+        // can act on a recycled row even when both native IDs still match.
+        !matches!(self, Self::Press { activates: false })
+            || control.runtime.is_none()
+            || leaf.runtime.is_none()
     }
 }
 
@@ -571,7 +581,10 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 let current = observe()?;
                 if let Some(input) = job.input {
                     let control = current.target.region_control();
-                    if let Some(view) = job.view.filter(|_| input.needs_region(control)) {
+                    if let Some(view) = job
+                        .view
+                        .filter(|_| input.needs_region(control, &current.target.path[0]))
+                    {
                         if let Input::Down(_, approach) = input {
                             let original = saved
                                 .as_ref()
@@ -691,7 +704,7 @@ pub fn verify(
 ) -> Result<(), String> {
     let point = match &input {
         Input::Down(p, _) => Some(*p),
-        Input::Press | Input::Typing => None,
+        Input::Press { .. } | Input::Typing => None,
     };
     request(
         gen,
@@ -1140,11 +1153,28 @@ mod tests {
             saved.compare(7, 42, Proof::Native, &next, PartialEq::eq),
             Ok(())
         );
-        assert!(!Input::Press.needs_region(&next.target.path[0]));
-        assert!(Input::Typing.needs_region(&next.target.path[0]));
-        assert!(Input::Down((-40, 12), None).needs_region(&next.target.path[0]));
+        let zoom = Input::press(&[(0xA2, false), (0xBB, false)]);
+        let button = &next.target.path[0];
+        assert!(!zoom.needs_region(button, button));
+        assert!(Input::Typing.needs_region(button, button));
+        assert!(Input::Down((-40, 12), None).needs_region(button, button));
         next.target.path[0].runtime = None;
-        assert!(Input::Press.needs_region(&next.target.path[0]));
+        assert!(zoom.needs_region(next.target.region_control(), &next.target.path[0]));
+    }
+
+    #[test]
+    fn a_control_id_cannot_stand_in_for_a_missing_focused_child_id() {
+        let mut focus = chart().target;
+        focus.point = None;
+        focus.path[0].focused = true;
+        focus.path[1].runtime = Some(2);
+        assert_eq!(focus.control(), 1);
+        let zoom = Input::press(&[(0xA2, false), (0xBB, false)]);
+        assert!(zoom.needs_region(focus.region_control(), &focus.path[0]));
+        focus.path[0].runtime = Some(1);
+        assert!(!zoom.needs_region(focus.region_control(), &focus.path[0]));
+        focus.path[1].runtime = None;
+        assert!(zoom.needs_region(focus.region_control(), &focus.path[0]));
     }
 
     fn focused_button() -> Observation<u32> {

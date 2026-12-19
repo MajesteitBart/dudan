@@ -1200,7 +1200,7 @@ pub fn press_chord(chord: &str, guard: &Action<'_>) -> Result<(), String> {
         };
         events.push(key_input(vk, 0, flags));
     }
-    guard.send(&events, Some(Input::Press))
+    guard.send(&events, Some(Input::press(&keys)))
 }
 
 pub fn process_name_for_hwnd(hwnd: HWND) -> String {
@@ -1932,6 +1932,27 @@ fn launch_shell_target(spec: ValidatedLaunch, guard: &Action<'_>, progress: &Win
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_aliases_and_modified_activation_keys_require_a_fresh_region() {
+        let button = crate::uia::Node {
+            role: "button",
+            runtime: Some(12),
+            focused: true,
+            ..Default::default()
+        };
+        let checks_region = |chord| {
+            let keys =
+                parse_chord_with_layout(chord, |_| panic!("unexpected layout lookup")).unwrap();
+            Input::press(&keys).needs_region(&button, &button)
+        };
+        for chord in [
+            "enter", "return", "ret", "space", "spacebar", "ctrl+enter", "shift+space",
+        ] {
+            assert!(checks_region(chord), "{chord}");
+        }
+        assert!(!checks_region("ctrl+plus"));
+    }
 
     #[test]
     fn approved_multi_click_is_one_batch_and_partial_delivery_only_releases() {
