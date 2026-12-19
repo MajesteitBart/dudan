@@ -130,7 +130,8 @@ class StreamingPlanner(
     private val streamClient = http.newBuilder()
         .socketFactory(TcpNoDelaySocketFactory(http.socketFactory))
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        // The request clock covers queueing, generation and blocked reads on both transports.
+        .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
         .build()
@@ -189,14 +190,21 @@ class StreamingPlanner(
     // scope interrupts both channel receives and blocked HTTP reads via the reader job.
     private inner class RequestClock(val progress: PlannerProgress?) {
         private val started = System.nanoTime()
+        private val firstToken = CompletableDeferred<Unit>()
         @Volatile private var lastToken = started
 
-        fun token() { lastToken = System.nanoTime() }
+        fun token() {
+            lastToken = System.nanoTime()
+            firstToken.complete(Unit)
+        }
 
         suspend fun watch(iteration: Int) {
+            // Queueing and reasoning produce no text. Start the shorter stall timer only
+            // once output begins, waking immediately even after a long initial wait.
+            withTimeoutOrNull(requestTimeoutMs - elapsedMs(started)) { firstToken.await() }
             while (true) {
                 val remaining = requestTimeoutMs - elapsedMs(started)
-                val idle = progressTimeoutMs - elapsedMs(lastToken)
+                val idle = if (firstToken.isCompleted) progressTimeoutMs - elapsedMs(lastToken) else remaining
                 if (minOf(remaining, idle) <= 0) {
                     val reason = if (remaining <= 0) "absolute" else "no_tokens"
                     LiveTrace.current()?.event("planner.deadline", "reason" to reason,

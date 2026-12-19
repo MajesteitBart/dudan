@@ -59,9 +59,31 @@ class PlannerDeadlineTest {
     @Test fun heartbeatsCannotExtendTokenDeadline() {
         val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false, progressTimeoutMs = 300)
         exercise(planner) { server, prefs ->
-            server.stream(streaming("data: {\"type\":\"response.created\"}\n\n"))
+            server.stream(streaming("data: $delta\n\n"))
             val failure = runCatching { planner.streamPlan(request, prefs).toList() }.exceptionOrNull()
             assertEquals("no_tokens", (failure as PlannerDeadline).reason)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun queueingBeforeTheFirstTokenUsesTheAbsoluteBudget() {
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false,
+            progressTimeoutMs = 150, requestTimeoutMs = 2_500)
+        exercise(planner) { server, prefs ->
+            server.stream(MockResponse().setBody("data: $delta\n\ndata: $completed\n\n")
+                .setBodyDelay(400, TimeUnit.MILLISECONDS))
+            val events = planner.streamPlan(request, prefs).toList()
+            assertEquals("press right", events.filterIsInstance<PlannerEvent.Command>().single().rawLine)
+        }
+    }
+
+    @Test fun heartbeatsWithoutAnyTextStillHitTheAbsoluteDeadline() {
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false,
+            progressTimeoutMs = 100, requestTimeoutMs = 450)
+        exercise(planner) { server, prefs ->
+            server.stream(streaming("data: {\"type\":\"response.created\"}\n\n"))
+            val failure = runCatching { planner.streamPlan(request, prefs).toList() }.exceptionOrNull()
+            assertEquals("absolute", (failure as PlannerDeadline).reason)
             assertEquals(1, server.requestCount)
         }
     }
