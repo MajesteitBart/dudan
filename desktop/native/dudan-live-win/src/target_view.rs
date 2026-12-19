@@ -2,7 +2,7 @@
 //! active input ticket. No JPEG, IPC or full-screen read on the dispatch path.
 use crate::capture::capture_gdi_rect;
 use crate::protocol::{FramePayload, RectDto};
-use crate::{privacy, target::STALE, uia::Node};
+use crate::{privacy, target::Reason, uia::Node};
 use std::sync::{Arc, Weak};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -88,16 +88,16 @@ impl View {
         let center = match point {
             Some(p) => p,
             None => self
-                .visible_center(control.ok_or(STALE)?.rect)
-                .ok_or(STALE)?,
+                .visible_center(control.ok_or(Reason::Rect)?.rect)
+                .ok_or(Reason::Rect)?,
         };
-        let patch = self.patch(center).ok_or(STALE)?;
+        let patch = self.patch(center).ok_or(Reason::Rect)?;
         let pixels = self.read(patch.area)?;
         let hover = control
             .filter(|n| point.is_some() && n.allows_hover_repaint())
             .map(|n| n.rect);
         if !self.matches(&patch, &pixels, hover, point.is_none()) {
-            return Err(STALE.into());
+            return Err(Reason::Region.into());
         }
         Ok(())
     }
@@ -114,19 +114,19 @@ impl View {
             &mut pixels,
             self.layered,
         )
-        .map_err(|_| STALE)?;
+        .map_err(|_| Reason::Capture)?;
         privacy::frame::mask_region(area, &self.hidden, &mut pixels);
         if unsafe { GetForegroundWindow() }.0 as usize as u64 != self.foreground {
-            return Err(STALE.into());
+            return Err(Reason::Foreground.into());
         }
         Ok(pixels)
     }
 
     pub fn before_click(&self, point: (i32, i32)) -> Result<Approach, String> {
-        let patch = self.patch(point).ok_or(STALE)?;
+        let patch = self.patch(point).ok_or(Reason::Rect)?;
         let pixels = self.read(patch.area)?;
         if !self.matches(&patch, &pixels, None, false) {
-            return Err(STALE.into());
+            return Err(Reason::Region.into());
         }
         Ok(Approach {
             point,
@@ -146,8 +146,8 @@ impl View {
         self.verify_approach(&approach, control, &first, || {
             std::thread::sleep(std::time::Duration::from_millis(16));
             recheck()?;
-            if crate::input::checked_cursor()? != approach.point {
-                return Err(STALE.into());
+            if crate::input::checked_cursor().map_err(|_| Reason::Point)? != approach.point {
+                return Err(Reason::Hover.into());
             }
             self.read(area)
         })
@@ -167,7 +167,7 @@ impl View {
         // Never rebase a lease on a new scene. A side card or thin outline
         // must be stable across a second hit test and a second physical read.
         if !approach.peripheral_change(control, first) || first != settle()? {
-            return Err(STALE.into());
+            return Err(Reason::Hover.into());
         }
         Ok(())
     }
@@ -519,7 +519,7 @@ mod tests {
             .verify_approach(&approach, &control, &beside, || Ok(covering))
             .is_err());
         assert!(view
-            .verify_approach(&approach, &control, &beside, || Err(STALE.into()))
+            .verify_approach(&approach, &control, &beside, || Err(Reason::Hover.into()))
             .is_err());
     }
 

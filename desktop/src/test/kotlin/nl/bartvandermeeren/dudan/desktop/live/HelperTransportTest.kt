@@ -57,6 +57,7 @@ class HelperTransportTest {
         @Volatile var block = false
         @Volatile var drop: String? = null
         @Volatile var reject: Pair<String, String>? = null
+        @Volatile var rejectionDetails = ""
         @Volatile var surviveShutdown = false
 
         init {
@@ -91,7 +92,7 @@ class HelperTransportTest {
                 val id = request.getValue("id")
                 val error = reject?.takeIf { it.first == cmd }?.second
                 if (error != null) {
-                    replies.line("""{"id":$id,"ok":false,"error":"$error"}""")
+                    replies.line("""{"id":$id,"ok":false,"error":"$error"$rejectionDetails}""")
                     return
                 }
                 val gen = request["gen"]
@@ -208,6 +209,36 @@ class HelperTransportTest {
         } finally {
             client.close()
         }
+    }
+
+    @Test(timeout = 10_000) fun nativeRejectionTracesOnlyKnownReasonsAndAnchors() = runBlocking {
+        val pipe = FakeProcess(38)
+        val client = client(pipe)
+        val trace = LiveTrace(this, folder.root)
+        try {
+            assertTrue(client.start())
+            client.setActing(true, 9)
+            trace.start(LivePrefs())
+            withContext(checkNotNull(trace.span(1)).context() + GoalExecution(1) { true }) {
+                pipe.reject = "press" to "stale frame: input target changed"
+                for ((reason, anchor) in listOf("anchor_runtime" to "document", "private-reason" to "private-anchor")) {
+                    pipe.rejectionDetails = ""","target_reason":"$reason","target_anchor":"$anchor""""
+                    val lease = client.authorizeTurn(9)
+                    val failure = runCatching {
+                        client.guardedLeaseStep(lease, 9) { client.press("home", 9) }
+                    }.exceptionOrNull()
+                    assertEquals("stale frame: input target changed", failure?.message)
+                }
+            }
+        } finally {
+            client.close()
+            trace.stop("done")?.join()
+        }
+        val events = trace.latest.value!!.resolve("events.jsonl").readText()
+        assertTrue(events.contains("\"targetReason\":\"anchor_runtime\""))
+        assertTrue(events.contains("\"targetAnchor\":\"document\""))
+        assertFalse(events.contains("private-reason"))
+        assertFalse(events.contains("private-anchor"))
     }
 
     @Test(timeout = 15_000) fun proposalToClickRequestUsesOnePointProbeAndNoSnapshot() = runBlocking {

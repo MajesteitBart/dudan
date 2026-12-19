@@ -924,7 +924,7 @@ fn worker_command(
 
     if let Some(view) = ticket.planning_view()? {
         if target_token.is_some() && !view.same_window(fg_hwnd, &fg_title, &fg_process) {
-            return Err(target::STALE.into());
+            return Err(target::Reason::Window.into());
         }
         let point = match &cmd {
             // Click keeps this crop for the duration of its pointer approach.
@@ -1000,7 +1000,7 @@ fn worker_command(
             // After typing starts, a failure may mean partial delivery. Never classify it as a
             // stale planning frame that the caller can retry from the beginning.
             type_text(&text, &action, fg_hwnd).map_err(|err| {
-                if err == privacy::BLOCKED || err == input::TYPING_UNVERIFIED || err == target::STALE {
+                if err == privacy::BLOCKED || err == input::TYPING_UNVERIFIED || target::Rejection::decode(&err).is_some() {
                     err
                 } else {
                     "typing_interrupted".to_string()

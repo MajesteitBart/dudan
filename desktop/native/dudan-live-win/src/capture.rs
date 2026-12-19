@@ -251,7 +251,7 @@ impl Ticket {
             .as_ref()
             .map(|view| {
                 view.upgrade()
-                    .ok_or_else(|| crate::target::STALE.to_string())
+                    .ok_or_else(|| String::from(crate::target::Reason::View))
             })
             .transpose()
     }

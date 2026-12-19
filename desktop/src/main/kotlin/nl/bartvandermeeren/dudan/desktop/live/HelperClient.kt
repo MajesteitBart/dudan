@@ -327,6 +327,14 @@ sealed interface HelperEvent {
 class HelperCaptureBlockedException : IllegalStateException("Screen capture blocked")
 private class StaleNativeTarget : IllegalStateException("stale frame: input target changed")
 
+// Keep native diagnostics finite even when working with a different helper version.
+private val targetReasons = setOf(
+    "token", "gen", "foreground", "root", "role", "read_only", "path_len", "anchor_role",
+    "anchor_name", "anchor_runtime", "same_element", "rect", "focus", "point", "provider",
+    "deadline", "unavailable", "window", "region", "capture", "hover", "inspector", "view",
+)
+private val targetAnchors = setOf("leaf", "control", "dialog", "document", "root")
+
 interface LiveHelper {
     val events: SharedFlow<HelperEvent>
     val pointerVisible: StateFlow<Boolean> get() = MutableStateFlow(false)
@@ -858,7 +866,11 @@ class NativeHelperClient internal constructor(
             throw e
         }
         val ok = resp["ok"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
-        trace?.event("helper.response", "requestId" to id, "ok" to ok, "data" to resp["data"], "error" to resp["error"])
+        trace?.event(
+            "helper.response", "requestId" to id, "ok" to ok, "data" to resp["data"], "error" to resp["error"],
+            "targetReason" to (resp["target_reason"] as? JsonPrimitive)?.contentOrNull?.takeIf { it in targetReasons },
+            "targetAnchor" to (resp["target_anchor"] as? JsonPrimitive)?.contentOrNull?.takeIf { it in targetAnchors },
+        )
         if (!ok) {
             if (isGuardedInput || (generation != null && (cmdName == "snapshot" || cmdName == "authorize_turn"))) {
                 synchronized(stateLock) {
