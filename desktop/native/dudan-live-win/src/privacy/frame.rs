@@ -17,9 +17,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
-const UNAVAILABLE: &str = "frame_mask_unavailable";
+pub const UNAVAILABLE: &str = "frame_mask_unavailable";
 pub const TRANSIENT: &str = "capture_transient";
 pub const SYSTEM_PANEL: &str = "system_panel_hidden";
+
+pub fn protected(hwnd: u64, process: &str) -> bool {
+    is_protected_process(process) || (hwnd != 0 && !shareable(HWND(hwnd as usize as _)))
+}
 
 pub(crate) fn check_foreground(expected: u64, current: u64) -> Result<(), String> {
     if current != expected {
@@ -262,23 +266,26 @@ impl Mask {
             area.x.saturating_add(area.width),
             area.y.saturating_add(area.height),
         );
-        Self::plan(bounds, foreground, &rows, whole).ok_or_else(|| {
+        Self::plan(bounds, foreground, &rows, whole).map_err(|reason| {
             if !unsafe { IsWindow(Some(focused)).as_bool() } {
                 TRANSIENT.to_string()
+            } else if !shareable(focused) {
+                super::BLOCKED.to_string()
             } else if class_name(focused).as_deref().is_some_and(system_panel) {
                 SYSTEM_PANEL.to_string()
             } else {
-                UNAVAILABLE.to_string()
+                reason.to_string()
             }
         })
     }
 
     // EnumWindows returns topmost first. Only the focused ownership group can
     // expand the crop. A second unowned document in the same process cannot.
-    fn plan(area: Bounds, foreground: u64, rows: &[Window], whole: bool) -> Option<Self> {
+    fn plan(area: Bounds, foreground: u64, rows: &[Window], whole: bool) -> Result<Self, &'static str> {
         let target = rows
             .iter()
-            .find(|w| w.id == foreground && !w.private && !w.cloaked)?;
+            .find(|w| w.id == foreground && !w.private && !w.cloaked)
+            .ok_or(UNAVAILABLE)?;
         let task = |w: &Window| {
             w.pid == target.pid
                 && (w.id == foreground || (target.root != 0 && w.root == target.root))
@@ -315,7 +322,7 @@ impl Mask {
             }
         }
         if whole {
-            return Some(Self {
+            return Ok(Self {
                 crop: area,
                 hidden: covers,
             });
@@ -327,7 +334,7 @@ impl Mask {
         for rect in visible {
             hidden = subtract(hidden, rect);
         }
-        Some(Self { crop, hidden })
+        Ok(Self { crop, hidden })
     }
 
     pub fn crop(&self) -> RectDto {

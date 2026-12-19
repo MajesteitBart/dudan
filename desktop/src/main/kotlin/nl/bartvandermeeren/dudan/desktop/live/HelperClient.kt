@@ -362,6 +362,7 @@ interface LiveHelper {
         maxSteps: Int = 16,
         ttlMs: Long = 8_000L,
         allowHwndChange: Boolean = false,
+        sourceFrame: Long? = null,
     ): TurnLease = TurnLease(
         leaseId = 0L,
         frameId = 0L,
@@ -824,10 +825,12 @@ class NativeHelperClient(
         trace?.event("helper.response", "requestId" to id, "ok" to ok, "data" to resp["data"], "error" to resp["error"])
         if (!ok) {
             val gen = payload["gen"]?.jsonPrimitive?.longOrNull
-            if (isGuardedInput || (cmdName == "snapshot" && gen != null)) releaseTokenThrough(gen, owner)
+            if (isGuardedInput || (gen != null && (cmdName == "snapshot" || cmdName == "authorize_turn"))) {
+                releaseTokenThrough(gen, owner)
+            }
             val err = resp["error"]?.jsonPrimitive?.contentOrNull ?: "Unknown helper error"
             if (err == "capture_transient") {
-                _events.tryEmit(HelperEvent.CaptureTransient("snapshot"))
+                _events.tryEmit(HelperEvent.CaptureTransient(cmdName ?: "snapshot"))
                 throw HelperCaptureTransientException()
             }
             if (err == "capture_blocked") throw HelperCaptureBlockedException()
@@ -903,11 +906,13 @@ class NativeHelperClient(
         maxSteps: Int,
         ttlMs: Long,
         allowHwndChange: Boolean,
+        sourceFrame: Long?,
     ): TurnLease {
         val owner = checkNotNull(session) { "Guarded helper unavailable" }
         val data = call(buildJsonObject {
             put("cmd", "authorize_turn")
             put("gen", gen)
+            if (sourceFrame != null) put("source_frame", sourceFrame)
             put("max_steps", maxSteps.coerceIn(1, 64))
             put("ttl_ms", ttlMs.coerceIn(500L, 15_000L))
             put("allow_hwnd_change", allowHwndChange)

@@ -2731,6 +2731,7 @@ class LiveSessionController(
                         maxSteps = 1,
                         ttlMs = 12_000L,
                         allowHwndChange = false,
+                        sourceFrame = frame.frameId,
                     )
                     val matches = lease.foregroundHwnd != 0L && lease.foregroundHwnd == frame.foregroundHwnd &&
                         lease.activeWindow == frame.activeWindow && lease.activeProcess.equals(frame.activeProcess, true) &&
