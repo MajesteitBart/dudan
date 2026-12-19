@@ -140,6 +140,24 @@ class LiveInputTargetTest {
         stale { inspect(canvas) }
     }
 
+    @Test fun aPaintedActionCannotChangeItsLabelBetweenInventoryAndClick() = runTest {
+        val guarded = object : LiveHelper by helper {
+            override val capabilities = setOf("target_guard", "target_region")
+        }
+        val action = chart.copy(controlType = "custom", name = "Follow")
+        suspend fun inspect() = guarded.plannedInputTarget(
+            LiveCommand.ClickElement(action.id), frame, listOf(action), 8 to 8, 31, observation,
+        )
+        observed = observed.copy(role = "unknown", name = "Unfollow", dialog = "")
+        stale { inspect() }
+        observed = observed.copy(name = "Delete")
+        stale { inspect() }
+        observed = observed.copy(name = "follow")
+        assertEquals(observed, inspect())
+        observed = observed.copy(name = "")
+        assertEquals(observed, inspect())
+    }
+
     @Test fun aLookalikePageOrNewDialogCannotRedeemAPlannedCoordinate() = runTest {
         val page = chart.copy(id = 100, controlType = "document", runtimeId = 100)
         observed = observed.copy(dialog = "", documents = listOf(100))

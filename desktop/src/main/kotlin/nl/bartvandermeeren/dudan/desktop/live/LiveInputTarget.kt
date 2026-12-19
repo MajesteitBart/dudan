@@ -56,11 +56,11 @@ data class LiveInputTarget(
     // surface cannot justify clicking a smaller control inside it.
     internal fun matchesSurface(element: HelperUiElement, point: Pair<Int, Int>): Boolean =
         opaqueSurface && element.runtimeId == null &&
-            (element.controlType in surfaceRoles ||
-                element.controlType == "button" && name.isNotBlank() && name.equals(element.name, true)) &&
+            (element.controlType in surfaceRoles || element.controlType == "button" && name.isNotBlank()) &&
+            (name.isBlank() || name.equals(element.name, true)) &&
             hwnd != 0L && hwnd == element.hwnd && rect == element.rect && rect.contains(point) &&
             !inDialog && dialog.isBlank() && element.dialog.isBlank() && element.layer == 0 &&
-            !CommandDslParser.isRiskyLabel(element.name)
+            !CommandDslParser.isRiskyLabel(name) && !CommandDslParser.isRiskyLabel(element.name)
 
     internal fun acceptsPlainText(): Boolean = when (role) {
         "edit" -> readOnly != true

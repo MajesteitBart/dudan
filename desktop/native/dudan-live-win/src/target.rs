@@ -275,6 +275,9 @@ impl<E> Saved<E> {
                 return Err(Reason::PathLen.at(anchor));
             };
             if surface && i == 0 {
+                if !old.name.is_empty() && !new.name.is_empty() && old.name != new.name {
+                    return Err(Reason::AnchorName.at(anchor));
+                }
                 if old.rect != new.rect || !before.point.is_some_and(|p| old.contains(p)) {
                     return Err(Reason::Rect.at(anchor));
                 }
@@ -1018,6 +1021,31 @@ mod tests {
         next.target.root -= 1;
         next.target.foreground += 1;
         assert!(!matches(&next));
+    }
+
+    #[test]
+    fn a_named_opaque_hit_cannot_change_its_action_under_the_pointer() {
+        let surface = |name: &str| {
+            let mut item = chart();
+            item.target.path.remove(0);
+            item.elements.remove(0);
+            item.target.path[0].role = "custom";
+            item.target.path[0].name = name.into();
+            item.target.path[1].layer = 0;
+            item
+        };
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: surface("Follow"),
+        };
+        let compare = |name| saved.compare(7, 42, Proof::Pinned, &surface(name), PartialEq::eq);
+        assert_eq!(compare("Follow"), Ok(()));
+        assert_eq!(compare(""), Ok(()));
+        assert_eq!(
+            compare("Unfollow"),
+            Err(Reason::AnchorName.at(Anchor::Control))
+        );
     }
 
     #[test]
