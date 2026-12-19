@@ -119,7 +119,7 @@ private fun LiveCommand.canRecoverFocus(): Boolean = when (this) {
 private val focusTraversal = setOf("tab", "shift+tab")
 private val focusNavigation = focusTraversal + setOf(
     "up", "down", "left", "right", "pageup", "pagedown", "home", "end",
-    "ctrl+a", "ctrl+l", "ctrl+f",
+    "ctrl+a",
 )
 
 /** Compare against both observations that went to the planner. A page may
