@@ -1,5 +1,6 @@
 //! Short-lived UI Automation evidence, owned by a single MTA thread. Never
 //! retain a COM pointer on the input thread or wait for UIA in the hooks.
+use crate::target_view::View;
 use crate::uia::Node;
 use crate::{hooks::EventEmitter, input, privacy, uia, watchdog::Watchdog};
 use serde_json::{json, Value};
@@ -95,12 +96,14 @@ impl<E> Saved<E> {
         {
             return false;
         }
+        let old_control = before.control();
+        let new_control = after.control();
         let mut next = after.anchors();
         for (i, old) in before.anchors() {
             let Some((j, new)) = next.next() else {
                 return false;
             };
-            if (i == before.control()) != (j == after.control())
+            if (i == old_control) != (j == new_control)
                 || old.role != new.role
                 || old.name != new.name
                 || old.layer != new.layer
@@ -111,7 +114,7 @@ impl<E> Saved<E> {
             }
             // A hover may resize a button. It must still own the exact
             // pixel, and keyboard focus must stay on the original field.
-            if i == before.control()
+            if i == old_control
                 && !before
                     .point
                     .map_or(old.rect == new.rect, |p| old.contains(p) && new.contains(p))
@@ -168,9 +171,7 @@ impl Inspector {
             return Err(privacy::BLOCKED.into());
         }
         let mut elem = match point {
-            Some((x, y)) => self
-                .auto
-                .ElementFromPointBuildCache(POINT { x, y }, &self.request),
+            Some((x, y)) => uia::element_at(&self.auto, POINT { x, y }, &self.request, deadline),
             None => self.auto.GetFocusedElementBuildCache(&self.request),
         }
         .map_err(|_| STALE)?;
@@ -180,7 +181,7 @@ impl Inspector {
         let mut path = vec![];
         let mut elements = vec![];
         for _ in 0..uia::MAX_TREE_DEPTH {
-            if Instant::now() >= deadline || !elem.CachedIsEnabled().is_ok_and(|v| v.as_bool()) {
+            if Instant::now() >= deadline {
                 return Err(STALE.into());
             }
             let hwnd = elem.CachedNativeWindowHandle().map_err(|_| STALE)?;
@@ -233,6 +234,7 @@ struct Job {
     prior: Option<u64>,
     expected_role: Option<String>,
     check: bool,
+    view: Option<Arc<View>>,
     deadline: Instant,
     reply: mpsc::Sender<Result<Value, String>>,
 }
@@ -310,6 +312,21 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                     }
                 }
                 if job.check {
+                    if let Some(view) = job.view {
+                        let control = &current.target.path[current.target.control()];
+                        view.check(job.point, Some(control))?;
+                    }
+                    // A provider call or screen read may have yielded to a
+                    // popup. Recheck the native owner after the last wait.
+                    let root = unsafe { GetForegroundWindow() };
+                    if root.0 as usize as u64 != current.target.foreground
+                        || job.point.is_some_and(|(x, y)| unsafe {
+                            GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT).0 as usize as u64
+                                != current.target.root
+                        })
+                    {
+                        return Err(STALE.into());
+                    }
                     return Ok(Value::Null);
                 }
                 let token = next_token();
@@ -333,6 +350,7 @@ fn request(
     prior: Option<u64>,
     expected_role: Option<String>,
     check: bool,
+    view: Option<Arc<View>>,
 ) -> Result<Value, String> {
     INSPECTOR
         .get()
@@ -343,6 +361,7 @@ fn request(
             prior,
             expected_role,
             check,
+            view,
             deadline,
             reply,
         })
@@ -358,11 +377,16 @@ pub fn inspect_as(
     prior: Option<u64>,
     role: Option<String>,
 ) -> Result<Value, String> {
-    request(gen, point, prior, role, false)
+    request(gen, point, prior, role, false, None)
 }
 
-pub fn verify(gen: u64, point: Point, token: Option<u64>) -> Result<(), String> {
-    request(gen, point, Some(token.ok_or(STALE)?), None, true).map(|_| ())
+pub fn verify(
+    gen: u64,
+    point: Point,
+    token: Option<u64>,
+    view: Option<Arc<View>>,
+) -> Result<(), String> {
+    request(gen, point, Some(token.ok_or(STALE)?), None, true, view).map(|_| ())
 }
 
 #[cfg(test)]
@@ -400,6 +424,7 @@ mod tests {
                 prior: None,
                 expected_role: None,
                 check: false,
+                view: None,
                 deadline,
                 reply,
             })
@@ -456,6 +481,26 @@ mod tests {
         assert_eq!(description["rect"]["width"], 130);
         target.path[1].rect.x = 0;
         assert!(target.describe(7, 42).is_err());
+    }
+
+    #[test]
+    fn deep_composite_hits_resolve_the_same_control_as_the_inventory() {
+        let mut target = chart().target;
+        target.path[0].role = "edit";
+        target.path[1].role = "combobox";
+        target.path[1].runtime = Some(43);
+        for _ in 0..48 {
+            target.path.insert(1, Node::default());
+        }
+        assert_eq!(target.describe(7, 42).unwrap()["role"], "edit");
+        target.expected_role = Some("combobox".into());
+        let hit = target.describe(7, 42).unwrap();
+        assert_eq!(hit["role"], "combobox");
+        assert_eq!(hit["runtime_id"], 43);
+        target.path[20].role = "link";
+        assert!(target.describe(7, 42).is_err());
+        target.path[20].rect = target.path[0].rect;
+        assert_eq!(target.describe(7, 42).unwrap()["role"], "link");
     }
 
     #[test]

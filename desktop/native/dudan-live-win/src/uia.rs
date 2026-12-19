@@ -866,6 +866,21 @@ pub(crate) unsafe fn point_cache_request(
     Ok(request)
 }
 
+// Some providers lose the hit while building the cache. Retry the read
+// once, separating lookup from population. The caller still checks ownership,
+// identity, visibility and the deadline before accepting either result.
+pub(crate) unsafe fn element_at(
+    client: &IUIAutomation,
+    pos: POINT,
+    request: &IUIAutomationCacheRequest,
+    deadline: Instant,
+) -> windows::core::Result<IUIAutomationElement> {
+    match client.ElementFromPointBuildCache(pos, request) {
+        Err(_) if Instant::now() < deadline => client.ElementFromPoint(pos)?.BuildUpdatedCache(request),
+        result => result,
+    }
+}
+
 impl Node {
     pub(crate) unsafe fn read_hit(element: &IUIAutomationElement, hwnd: i64) -> Self {
         let mut node = Self::read(element, hwnd);
@@ -969,10 +984,7 @@ unsafe fn point_target(
     }
     let (_, _, _, viewport) =
         resolve_and_guard_target_hwnd(Some(surface.0 as i64)).map_err(|_| "window_changed")?;
-    let hit = auto
-        .client
-        .ElementFromPointBuildCache(pos, &auto.single)
-        .map_err(|_| "not_found")?;
+    let hit = element_at(&auto.client, pos, &auto.single, deadline).map_err(|_| "not_found")?;
     let walker = auto.client.RawViewWalker().map_err(|_| "uia_unavailable")?;
     let mut current = Some(hit);
     let mut wrong_window = false;

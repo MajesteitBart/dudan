@@ -1,0 +1,375 @@
+//! Keep the last two masked source overviews and the one pinned by the
+//! active input ticket. No JPEG, IPC or full-screen read on the dispatch path.
+use crate::capture::capture_gdi_rect;
+use crate::protocol::{FramePayload, RectDto};
+use crate::{privacy, target::STALE, uia::Node};
+use std::sync::{Arc, Weak};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+#[derive(Default)]
+pub(crate) struct Views {
+    recent: [Option<Arc<View>>; 2],
+    planned: Option<Arc<View>>,
+}
+
+impl Views {
+    pub fn remember(&mut self, view: View) {
+        // A stream emission can race a targeted snapshot. Both can seed
+        // a turn, but neither can replace the ticket already in use.
+        self.recent.rotate_right(1);
+        self.recent[0] = Some(Arc::new(view));
+    }
+
+    pub fn pin_source(&mut self, id: u64) -> Result<Weak<View>, String> {
+        let view = self
+            .recent
+            .iter()
+            .flatten()
+            .find(|v| v.id == id)
+            .ok_or(privacy::frame::TRANSIENT)?;
+        self.planned = Some(view.clone());
+        Ok(Arc::downgrade(view))
+    }
+
+    pub fn pin_snapshot(&mut self, view: View) -> Weak<View> {
+        let view = Arc::new(view);
+        self.planned = Some(view.clone());
+        Arc::downgrade(&view)
+    }
+}
+
+pub(crate) struct View {
+    id: u64,
+    foreground: u64,
+    title: String,
+    process: String,
+    screen: RectDto,
+    width: i32,
+    height: i32,
+    rgb: Vec<u8>,
+    hidden: Vec<RectDto>,
+    layered: bool,
+}
+
+impl View {
+    pub fn new(frame: &FramePayload, rgb: Vec<u8>, hidden: Vec<RectDto>, layered: bool) -> Self {
+        Self {
+            id: frame.frame_id,
+            foreground: frame.foreground_hwnd,
+            title: frame.active_window.clone(),
+            process: frame.active_process.clone(),
+            screen: RectDto {
+                x: frame.origin_x,
+                y: frame.origin_y,
+                width: frame.screen_width,
+                height: frame.screen_height,
+            },
+            width: frame.image_width as i32,
+            height: frame.image_height as i32,
+            rgb,
+            hidden,
+            layered,
+        }
+    }
+
+    pub fn same_window(&self, hwnd: u64, title: &str, process: &str) -> bool {
+        self.foreground == hwnd && self.title == title && self.process == process
+    }
+
+    // Before moving, compare the whole neighborhood. After moving, UIA must
+    // prove the same named control and all modal/document boundaries. Only
+    // that control can change color on hover. Canvas hits get no exemption.
+    pub fn check(&self, point: Option<(i32, i32)>, control: Option<&Node>) -> Result<(), String> {
+        let center = match point {
+            Some(p) => p,
+            None => self
+                .visible_center(control.ok_or(STALE)?.rect)
+                .ok_or(STALE)?,
+        };
+        let patch = self.patch(center).ok_or(STALE)?;
+        let area = patch.area;
+        let mut pixels = Vec::new();
+        // These pixels stay in this local comparison. Never retain, trace or
+        // transmit the unmasked GDI scratch buffer.
+        capture_gdi_rect(
+            area.x,
+            area.y,
+            area.width,
+            area.height,
+            &mut pixels,
+            self.layered,
+        )
+        .map_err(|_| STALE)?;
+        privacy::frame::mask_region(area, &self.hidden, &mut pixels);
+        let hover = control
+            .filter(|n| {
+                point.is_some()
+                    && !n.name.is_empty()
+                    && !matches!(n.role, "" | "document" | "heading")
+            })
+            .map(|n| n.rect);
+        if !self.matches(&patch, &pixels, hover, point.is_none())
+            || unsafe { GetForegroundWindow() }.0 as usize as u64 != self.foreground
+        {
+            return Err(STALE.into());
+        }
+        Ok(())
+    }
+
+    fn visible_center(&self, rect: RectDto) -> Option<(i32, i32)> {
+        let axis = |a: i32, size: i32, b: i32, span: i32| {
+            let start = a.max(b);
+            let end = a.saturating_add(size).min(b.saturating_add(span));
+            (start < end).then(|| start + (end - start) / 2)
+        };
+        let s = self.screen;
+        Some((
+            axis(rect.x, rect.width, s.x, s.width)?,
+            axis(rect.y, rect.height, s.y, s.height)?,
+        ))
+    }
+
+    fn patch(&self, (x, y): (i32, i32)) -> Option<Patch> {
+        let s = self.screen;
+        if self.hidden.iter().any(|r| {
+            (r.x..r.x.saturating_add(r.width)).contains(&x)
+                && (r.y..r.y.saturating_add(r.height)).contains(&y)
+        }) {
+            return None;
+        }
+        let columns = samples(x, s.x, s.width, self.width)?;
+        let rows = samples(y, s.y, s.height, self.height)?;
+        let area = RectDto {
+            x: s.x + columns[0].first,
+            y: s.y + rows[0].first,
+            width: columns.last()?.second - columns[0].first + 1,
+            height: rows.last()?.second - rows[0].first + 1,
+        };
+        Some(Patch {
+            columns,
+            rows,
+            area,
+        })
+    }
+
+    fn matches(
+        &self,
+        patch: &Patch,
+        pixels: &[u8],
+        hover: Option<RectDto>,
+        keyboard: bool,
+    ) -> bool {
+        let area = patch.area;
+        if pixels.len() != area.width as usize * area.height as usize * 4 {
+            return false;
+        }
+        // A very large control may surround the entire patch. In that case
+        // compare it normally instead of granting a vacuous hover exception.
+        let hover = hover.filter(|r| {
+            r.x > area.x
+                || r.y > area.y
+                || r.x.saturating_add(r.width) < area.x.saturating_add(area.width)
+                || r.y.saturating_add(r.height) < area.y.saturating_add(area.height)
+        });
+        let mut caret = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        for row in &patch.rows {
+            for col in &patch.columns {
+                let physical = (self.screen.x + col.first, self.screen.y + row.first);
+                if hover.is_some_and(|r| {
+                    (r.x..r.x.saturating_add(r.width)).contains(&physical.0)
+                        && (r.y..r.y.saturating_add(r.height)).contains(&physical.1)
+                }) {
+                    continue;
+                }
+
+                let x = col.first - patch.columns[0].first;
+                let y = row.first - patch.rows[0].first;
+                let start = ((y * area.width + x) * 4) as usize;
+                let dx = ((col.second - col.first) * 4) as usize;
+                let dy = ((row.second - row.first) * area.width * 4) as usize;
+                let planned = ((row.image * self.width + col.image) * 3) as usize;
+                let changed = (0..3).any(|c| {
+                    let i = start + 2 - c;
+                    let actual = (pixels[i] as u16
+                        + pixels[i + dx] as u16
+                        + pixels[i + dy] as u16
+                        + pixels[i + dx + dy] as u16)
+                        / 4;
+                    self.rgb[planned + c].abs_diff(actual as u8) > 8
+                });
+                if changed {
+                    if !keyboard {
+                        return false;
+                    }
+                    // A blinking insertion caret can only change a narrow strip.
+                    caret.0 = caret.0.min(col.image);
+                    caret.1 = caret.1.max(col.image);
+                    caret.2 = caret.2.min(row.image);
+                    caret.3 = caret.3.max(row.image);
+                    if caret.1 - caret.0 > 2 || caret.3 - caret.2 > 40 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+struct Sample {
+    image: i32,
+    first: i32,
+    second: i32,
+}
+
+struct Patch {
+    columns: Vec<Sample>,
+    rows: Vec<Sample>,
+    area: RectDto,
+}
+
+// Use the original overview's sample grid, including fractional scale and
+// clipped edge tiles. Resizing a separately cropped image shifts that grid.
+fn samples(point: i32, origin: i32, span: i32, image: i32) -> Option<Vec<Sample>> {
+    let relative = point.checked_sub(origin)?;
+    if !(0..span).contains(&relative) || image <= 0 {
+        return None;
+    }
+    let scale = span as f32 / image as f32;
+    let center = (i64::from(relative) * i64::from(image) / i64::from(span)) as i32;
+    let radius = 72.min((256.0 / scale) as i32).max(1);
+    Some(
+        ((center - radius).max(0)..(center + radius + 1).min(image))
+            .map(|image| Sample {
+                image,
+                first: ((image as f32 * scale) as i32).min(span - 1),
+                second: (((image as f32 + 0.5) * scale) as i32).min(span - 1),
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::downscale_bgra_region_to_rgb;
+
+    fn fixture(id: u64, w: i32, h: i32, max_dim: u32) -> (View, Vec<u8>) {
+        let bgra: Vec<u8> = (0..w * h * 4).map(|i| (i * 37 + i / 7) as u8).collect();
+        let (rgb, width, height) = downscale_bgra_region_to_rgb(
+            &bgra, w as u32, h as u32, 0, 0, w as u32, h as u32, max_dim,
+        );
+        (
+            View {
+                id,
+                foreground: 66,
+                title: "Currents".into(),
+                process: "atlas".into(),
+                screen: RectDto {
+                    x: -w,
+                    y: -7,
+                    width: w,
+                    height: h,
+                },
+                width: width as i32,
+                height: height as i32,
+                rgb,
+                hidden: vec![],
+                layered: true,
+            },
+            bgra,
+        )
+    }
+
+    fn crop(view: &View, patch: &Patch, bgra: &[u8]) -> Vec<u8> {
+        let a = patch.area;
+        let mut output = Vec::new();
+        for row in 0..a.height {
+            let from = (((a.y - view.screen.y + row) * view.screen.width + a.x - view.screen.x) * 4)
+                as usize;
+            output.extend_from_slice(&bgra[from..from + a.width as usize * 4]);
+        }
+        output
+    }
+
+    #[test]
+    fn clipped_and_fractionally_scaled_patches_use_the_actual_planner_grid() {
+        for (w, h, limit) in [(380, 197, 197), (235, 395, 274), (81, 57, 1280)] {
+            let (view, bgra) = fixture(1, w, h, limit);
+            for p in [(-w, -7), (-1, h - 8), (-w / 2, h / 2)] {
+                let patch = view.patch(p).unwrap();
+                let pixels = crop(&view, &patch, &bgra);
+                assert!(view.matches(&patch, &pixels, None, false));
+                assert!(!view.matches(&patch, &pixels[1..], None, false));
+                assert!(!view.matches(&patch, &vec![0; pixels.len()], None, false));
+            }
+            assert!(view.patch((0, 0)).is_none());
+        }
+    }
+
+    #[test]
+    fn masked_corners_are_never_targets_or_false_page_changes() {
+        let (mut view, bgra) = fixture(1, 200, 200, 133);
+        view.hidden.push(RectDto {
+            x: -200,
+            y: -7,
+            width: 16,
+            height: 16,
+        });
+        let mut masked = bgra.clone();
+        privacy::frame::mask_region(view.screen, &view.hidden, &mut masked);
+        view.rgb = downscale_bgra_region_to_rgb(&masked, 200, 200, 0, 0, 200, 200, 133).0;
+        assert!(view.patch((-195, -4)).is_none());
+        let patch = view.patch((-168, 0)).unwrap();
+        let mut pixels = crop(&view, &patch, &bgra);
+        assert!(!view.matches(&patch, &pixels, None, false));
+        privacy::frame::mask_region(patch.area, &view.hidden, &mut pixels);
+        assert!(view.matches(&patch, &pixels, None, false));
+    }
+
+    #[test]
+    fn only_a_proven_hover_or_a_blinking_caret_can_change() {
+        let (view, bgra) = fixture(1, 200, 200, 256);
+        let patch = view.patch((-100, 90)).unwrap();
+        let mut pixels = crop(&view, &patch, &bgra);
+        let mark = |pixels: &mut Vec<u8>, x: usize, y: usize| {
+            let i = (patch.area.width as usize * y + x) * 4;
+            pixels[i..i + 3].fill(0);
+        };
+        let button = RectDto {
+            x: -110,
+            y: 80,
+            width: 20,
+            height: 20,
+        };
+        for y in 65..78 {
+            mark(&mut pixels, 72, y);
+        }
+        assert!(view.matches(&patch, &pixels, None, true));
+        assert!(!view.matches(&patch, &pixels, None, false));
+        mark(&mut pixels, 67, 72);
+        assert!(view.matches(&patch, &pixels, Some(button), false));
+        assert!(!view.matches(&patch, &pixels, None, true));
+        mark(&mut pixels, 100, 72);
+        assert!(!view.matches(&patch, &pixels, Some(button), false));
+        assert!(!view.matches(&patch, &pixels, Some(patch.area), false));
+        assert!(!view.same_window(66, "New page", "atlas"));
+        assert!(!view.same_window(67, "Currents", "atlas"));
+    }
+
+    #[test]
+    fn the_ticket_pins_its_exact_stream_view_until_replaced_or_cleared() {
+        let mut views = Views::default();
+        views.remember(fixture(1, 8, 8, 10).0);
+        assert!(views.pin_source(2).is_err());
+        let pinned = views.pin_source(1).unwrap();
+        views.remember(fixture(2, 8, 8, 10).0);
+        views.remember(fixture(4, 8, 8, 10).0);
+        assert!(views.pin_source(1).is_err());
+        assert_eq!(pinned.upgrade().unwrap().id, 1);
+        let snapshot = views.pin_snapshot(fixture(3, 8, 8, 10).0);
+        assert!(pinned.upgrade().is_none());
+        drop(views);
+        assert!(snapshot.upgrade().is_none());
+    }
+}

@@ -53,10 +53,15 @@ fn read_back(before: &str, text: &str, after: &str) -> bool {
 }
 
 pub(super) fn try_type(text: &str, action: &Action<'_>, foreground: u64) -> Result<bool, String> {
-    if foreground == 0 || !plain(text) {
-        return Ok(false);
-    }
-    let Some(probe) = Probe::start(foreground, text.to_owned()) else {
+    let probe = if foreground != 0 && plain(text) {
+        Probe::start(foreground, text.to_owned())
+    } else {
+        None
+    };
+    // The value probe can spend 120 ms in another process. Verify the
+    // original focus after that wait, before either path can send a key.
+    action.verify_target(None)?;
+    let Some(probe) = probe else {
         // No verified value pattern. No input has been issued, so paced typing is still safe.
         return Ok(false);
     };
