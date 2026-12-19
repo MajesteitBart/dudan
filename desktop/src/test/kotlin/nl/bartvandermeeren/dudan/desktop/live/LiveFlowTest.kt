@@ -512,6 +512,59 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun aRepeatedClarificationConsultsTheScreenInsteadOfAskingTheSameQuestionAgain() {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val gate = scriptedJev { body ->
+            requests += body
+            body.jevReply("instruction", probability = 0.56, detail = "Destination")
+        }
+        val helper = FakeLiveHelper()
+        journey(helper, gate = gate) { live, script, speech ->
+            val session = live.conversation
+            val words = "Move the selected entries"
+            speech.finish(words)
+            until { session.state.value.pendingQuestion.isNotBlank() }
+            val first = session.state.value.pendingQuestion
+            assertTrue(first in listOf("Where should I put it?", "Waar moet ik het plaatsen?"))
+            assertEquals(ConversationState.Outcome.Asked, session.state.value.feedback?.outcome)
+            assertTrue(script.plans.isEmpty())
+            script.responses.add("ask \"Should I move them to Review or Archive?\"")
+            speech.finish(words)
+            until { session.state.value.pendingQuestion == "Should I move them to Review or Archive?" }
+            assertEquals(2, requests.size)
+            assertEquals(first, requests.last().getValue("state").jsonObject.requiredText("pendingQuestion"))
+            assertEquals(ConversationState.Outcome.Acted, session.state.value.feedback?.outcome)
+            assertTrue(words in script.plans.single())
+            assertTrue("visible alternatives" in script.plans.single())
+            assertTrue(script.images.single().isNotEmpty())
+            assertFalse(helper.actions.any { it.startsWith("press:") || it.startsWith("click:") })
+        }
+    }
+
+    @Test fun repeatingASplitSendRequestCannotStartThePlannerOrAnAutomaticSend() {
+        val gate = scriptedJev { body ->
+            if (body["questions"] is JsonArray) {
+                """{"answers":[{"name":"route","type":"choice","choice":"SendMessage","probability":1.0}]}"""
+            } else body.jevReply("send", authorized = 1.0,
+                distribution = mapOf("send" to 0.50, "instruction" to 0.40, "aside" to 0.10))
+        }
+        val helper = FakeLiveHelper()
+        journey(helper, gate = gate) { live, script, speech ->
+            val session = live.conversation
+            val request = "Get this message to Sam"
+            speech.finish(request)
+            until { session.state.value.pendingQuestion.isNotBlank() }
+            val question = session.state.value.pendingQuestion
+            assertTrue(question in listOf(MissingDetail.Delivery.en, MissingDetail.Delivery.nl))
+            speech.finish(request)
+            until { session.state.value.feedback?.turn == 2L && session.state.value.thinking == 0 }
+            assertEquals(ConversationState.Outcome.Repeat, session.state.value.feedback?.outcome)
+            assertEquals(question, session.state.value.pendingQuestion)
+            assertTrue(script.plans.isEmpty())
+            assertFalse(helper.actions.any { it.startsWith("press:") || it.startsWith("click:") || it.startsWith("type:") })
+        }
+    }
+
     @Test fun jevLeavesAnAsideAloneThenCancelsTheOldClickBeforeTheRedirectIsFinal() {
         val base = FakeLiveHelper().apply { clickDelayMs = 10_000 }
         val started = CompletableDeferred<Unit>()

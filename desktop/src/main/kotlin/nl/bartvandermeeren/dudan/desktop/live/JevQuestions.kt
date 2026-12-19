@@ -64,6 +64,12 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         })
         put("addressed", noul("Is any part of the latest utterance directed to Dudan, the desktop assistant, even without naming Dudan? Include a clear continuation of dictation."))
         put("authorize", noul("Does the speaker explicitly authorize a specific external, destructive, financial or access-changing action on the intended target now, beyond drafting, quoting or discussing it?"))
+        if (!ctx.partial && !input.acting && !ctx.pending && ctx.pendingQuestion.isBlank() &&
+            !addressed.containsMatchIn(input.utterance)
+        ) put("detail", choice("Which essential detail, if any, must the speaker supply before work can begin? Do not ask for details that can be resolved by looking at the screen.") {
+            put("none", "No specific missing detail. This includes a complete request or an aside.")
+            MissingDetail.entries.forEach { put(it.name, it.description) }
+        })
         if (assignments.isNotEmpty()) put("assignment", choice("Which Clark assignment does the latest utterance uniquely refer to?") {
             put("new", "A separate new assignment.")
             put("none", "No unique reference to an assignment.")
@@ -89,6 +95,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val authorization = answers.noul("authorize")
         val assignment = if (assignments.isEmpty()) null else selection(answers, "assignment")
         val place = if (places.isEmpty()) null else selection(answers, "place")
+        val detail = if ("detail" in questions) selection(answers, "detail") else null
         val active = "Replace" in allowed || ctx.pending
         val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
         val background = intent.name == "aside" || intent.name == "no_match"
@@ -102,10 +109,20 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             DESKTOP_INTENTS.maxBy { intent.probabilities.getValue(it) }
         } else intent.name
         val pendingAuthority = ctx.pending || ctx.pendingSendQuestion || ctx.pendingAuthority
+        val missing = when {
+            intent.name == "send" -> MissingDetail.Delivery
+            intent.name == "consequential" || authorization >= MIN_AUTHORIZATION -> MissingDetail.Permission
+            detail != null && detail.probability >= MIN_INTENT -> MissingDetail.entries.find { it.name == detail.name }
+            else -> null
+        }
         val uncertain = when {
             pendingAuthority -> "Cancel"
+            ctx.repeatingClarification && intent.name in DESKTOP_INTENTS && authorization < MIN_AUTHORIZATION -> "Clarify"
             ctx.partial || active -> "Ignore"
-            else -> "Clarify"
+            // Without a concrete gap, let the independent decision settle a weak
+            // desktop vote rather than manufacturing a question for the speaker.
+            missing == null -> "Ignore"
+            else -> missing.choice.takeIf { it in allowed } ?: "Clarify"
         }
         val route = when {
             // A withdrawal can only remove authority. It does not need a confident addressee.
@@ -160,7 +177,9 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             }
         }
         if (combinedDesktop) LiveTrace.current()?.event("decision.aggregated", "intent" to desktopIntent,
-            "probability" to desktopProbability, "selected" to intent.name, "confidence" to intent.probability)
+            "desktopProbability" to desktopProbability, "selected" to intent.name, "confidence" to intent.probability,
+            "refinement" to intent.probabilities["refinement"], "instruction" to intent.probabilities["instruction"],
+            "redirection" to intent.probabilities["redirection"])
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
             // A low addressee score agrees with a clear aside. For a command it
