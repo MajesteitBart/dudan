@@ -17,6 +17,7 @@ internal class LiveMemory {
     // a late result cannot put old screen contents into the next task.
     class Task {
         val plannerProgress = PlannerProgress()
+        @Volatile var monitor: PlannerMonitor? = null
         @Volatile var sendingMessage = false
         @Volatile var dictating = false
         @Volatile var source: HelperFrame? = null

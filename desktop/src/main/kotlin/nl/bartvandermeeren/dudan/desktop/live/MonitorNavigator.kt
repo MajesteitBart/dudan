@@ -28,7 +28,12 @@ object MonitorNavigator {
     }
 
     sealed interface InitialMonitorResolution {
-        data class Selected(val monitorIndex: Int, val reason: String) : InitialMonitorResolution
+        data class Selected(
+            val monitorIndex: Int,
+            val reason: String,
+            val hwnd: Long? = null,
+            val explicit: Boolean = false,
+        ) : InitialMonitorResolution
         data class Ambiguous(val candidates: List<HelperMonitor>, val question: String) : InitialMonitorResolution
     }
 
@@ -268,7 +273,7 @@ object MonitorNavigator {
         val validIndices = monitors.map { it.index }.toSet()
 
         if (preferredMonitor != null && preferredMonitor in validIndices) {
-            return InitialMonitorResolution.Selected(preferredMonitor, "preferred")
+            return InitialMonitorResolution.Selected(preferredMonitor, "preferred", explicit = true)
         }
 
         val norm = normalize(utterance)
@@ -280,7 +285,7 @@ object MonitorNavigator {
             lastMonitor = null,
         )
         if (explicit != null && explicit.index !in rejectedMonitors) {
-            return InitialMonitorResolution.Selected(explicit.index, "utterance_monitor_hint")
+            return InitialMonitorResolution.Selected(explicit.index, "utterance_monitor_hint", explicit = true)
         }
 
         val scored = windows.filter {
@@ -301,6 +306,7 @@ object MonitorNavigator {
                 val win = bestPerMonitor[monIdx]!!.first
                 return InitialMonitorResolution.Selected(
                     monitorIndex = monIdx,
+                    hwnd = win.hwnd,
                     reason = "window '${win.process.ifBlank { win.title }}' is on Monitor $monIdx",
                 )
             }

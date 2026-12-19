@@ -123,6 +123,10 @@ class LiveVisualObserver internal constructor(
     private var heartbeatJob: Job? = null
 
     private var latestObservation: VisualObservation? = null
+    // Keep pre-input observations for explicit recall and pixel comparisons only.
+    private var lastInputEpoch = 0L
+    private var lastInputAtMs = Long.MIN_VALUE
+    private val currentObservation get() = latestObservation?.takeIf { it.actionEpoch >= lastInputEpoch }
     private var latestHelperFrame: HelperFrame? = null
     private var latestImage: SharedImage? = null
     private var lastConfirmedAtMs: Long? = null
@@ -499,7 +503,7 @@ class LiveVisualObserver internal constructor(
 
     /** Returns the newest local observation in O(1) without calling [LiveHelper]. */
     fun latestObservation(): VisualObservation? = synchronized(lock) {
-        if (!isActivelyConsentedLocked()) null else latestObservation
+        if (!isActivelyConsentedLocked()) null else currentObservation
     }
 
     /** Match a planned observationId immediately before acting. A pending frame invalidates the old one. */
@@ -519,7 +523,7 @@ class LiveVisualObserver internal constructor(
         requireWindows: Boolean = false,
     ): HelperFrame? = synchronized(lock) {
         if (!isActivelyConsentedLocked() || !helper.isRunning || pendingFrame != null || cursorDrifted) return null
-        val obs = latestObservation ?: return null
+        val obs = currentObservation ?: return null
         val frame = latestHelperFrame ?: return null
         if (frame.jpegB64.isBlank()) return null
         if (!obs.actionable ||
@@ -580,7 +584,7 @@ class LiveVisualObserver internal constructor(
         if (!isActivelyConsentedLocked() || !streamActive || !helper.isRunning ||
             pendingFrame != null || cursorDrifted || openGapSinceMs != null
         ) return null
-        val obs = latestObservation ?: return null
+        val obs = currentObservation ?: return null
         if (!obs.actionable || obs.sessionGen != sessionGen || obs.source != ObservationSource.StreamEvent ||
             obs.frameId <= sessionBaselineFrameId || gaps.any { it.endMs > obs.observedAtMs }
         ) return null
@@ -640,7 +644,7 @@ class LiveVisualObserver internal constructor(
             pruneLocked(fetchStart)
             PreDecisionState(
                 sessionGen = sessionGen,
-                observation = latestObservation,
+                observation = currentObservation,
                 lastConfirmedAtMs = lastConfirmedAtMs,
                 needsRefresh = openGapSinceMs != null || cursorDrifted || pendingFrame != null,
                 streamHealthy = streamActive && helper.isRunning && openGapSinceMs == null,
@@ -698,7 +702,7 @@ class LiveVisualObserver internal constructor(
                 )
             }
             pruneLocked(doneAt)
-            val candidate = latestObservation
+            val candidate = currentObservation
             val candidateMatchesRequest = candidate != null &&
                 (targetMonitor == null || candidate.monitorIndex == targetMonitor) &&
                 (!includeWindows || candidate.windows != null) &&
@@ -790,7 +794,7 @@ class LiveVisualObserver internal constructor(
         }
         return synchronized(lock) {
             latestHelperFrame.takeIf {
-                obs != null && latestObservation === obs && sessionGen == myGen && isActivelyConsentedLocked()
+                obs != null && currentObservation === obs && sessionGen == myGen && isActivelyConsentedLocked()
             }
         }
     }
@@ -849,7 +853,7 @@ class LiveVisualObserver internal constructor(
         if (!isActivelyConsentedLocked()) return VisualComparison.Missing(MissingRecallReason.NoConsent)
         val now = nowMs()
         pruneLocked(now)
-        val current = latestObservation ?: return VisualComparison.Missing(MissingRecallReason.NotObserving)
+        val current = currentObservation ?: return VisualComparison.Missing(MissingRecallReason.NotObserving)
         if (openGapSinceMs != null || pendingFrame != null || cursorDrifted ||
             now - (lastConfirmedAtMs ?: current.observedAtMs) > config.gapThresholdMs
         ) return VisualComparison.Missing(MissingRecallReason.CaptureGap)
@@ -1108,7 +1112,7 @@ class LiveVisualObserver internal constructor(
             missingNotes += "last ${formatDurationShort(silentMs)} unobserved (stream_gap, ongoing)"
         }
 
-        val latest = latestObservation
+        val latest = currentObservation
         buildString {
             when {
                 notableChanges.isNotEmpty() -> {
@@ -1299,7 +1303,7 @@ class LiveVisualObserver internal constructor(
         latestCursorActiveWindow = cursor.activeWindow
         latestCursorActiveMonitor = cursor.activeWindowMonitor
         latestCursorAtMs = now
-        val latest = latestObservation ?: return true
+        val latest = currentObservation ?: return true
         val windowChanged = cursor.windowChangedSince(latest)
         val movedMonitor = cursor.activeWindow.isNotBlank() &&
             cursor.activeWindow == latest.activeWindow &&
@@ -1344,6 +1348,19 @@ class LiveVisualObserver internal constructor(
             recordGapLocked(nowMs(), reason.ifBlank { "capture_gap" })
             publishStateLocked()
         }
+    }
+
+    /** Fence every live reader, including questions that never request an input lease.
+     * A stream event may still be in the helper's encoder or IPC queue at this point. */
+    internal fun inputCompleted(atMs: Long = System.currentTimeMillis()) = synchronized(lock) {
+        actionEpoch++
+        lastInputEpoch = actionEpoch
+        lastInputAtMs = atMs
+        recheckEpoch = null
+        pendingFrame = null
+        lastProbe = null
+        lastConfirmedAtMs = null
+        publishStateLocked()
     }
 
     /**
@@ -1542,7 +1559,7 @@ class LiveVisualObserver internal constructor(
                 latestCursorActiveMonitor = cursor.activeWindowMonitor
                 latestCursorAtMs = now
 
-                val latest = latestObservation
+                val latest = currentObservation
                 val drifted = latest != null && (
                     cursor.windowChangedSince(latest) ||
                         (cursor.activeWindow.isNotBlank() && cursor.activeWindowMonitor != latest.monitorIndex)
@@ -1593,6 +1610,11 @@ class LiveVisualObserver internal constructor(
                 if (pendingFrame !== pending) return null
                 pendingFrame = null
             }
+            // Snapshot requests carry the epoch in which they started. A delayed
+            // stream packet can arrive in a new epoch, so check native copy time too.
+            if (expectedActionEpoch != null && expectedActionEpoch < lastInputEpoch) return null
+            val requestedHere = source == ObservationSource.TargetedSnapshot && expectedActionEpoch != null
+            if (!requestedHere && frame.tsMs <= lastInputAtMs) return null
             // Native IDs are allocated in capture order. A delayed stream JPEG must
             // never displace a newer targeted snapshot, or vice versa.
             if (latestObservation?.sessionGen == sessionGen &&
@@ -2037,7 +2059,7 @@ class LiveVisualObserver internal constructor(
             streamActive = streamActive && activeConsent,
             sessionGen = sessionGen,
             actionEpoch = actionEpoch,
-            latestObservation = latestObservation,
+            latestObservation = currentObservation,
             lastConfirmedAtMs = lastConfirmedAtMs,
             openGapSinceMs = openGapSinceMs,
             knownMonitors = knownMonitors,
