@@ -221,7 +221,9 @@ class HelperTransportTest {
             trace.start(LivePrefs())
             withContext(checkNotNull(trace.span(1)).context() + GoalExecution(1) { true }) {
                 pipe.reject = "press" to "stale frame: input target changed"
-                for ((reason, anchor) in listOf("anchor_runtime" to "document", "private-reason" to "private-anchor")) {
+                for ((reason, anchor) in listOf(
+                    "anchor_runtime" to "document", "anchor_name" to "row", "private-reason" to "private-anchor",
+                )) {
                     pipe.rejectionDetails = ""","target_reason":"$reason","target_anchor":"$anchor""""
                     val lease = client.authorizeTurn(9)
                     val failure = runCatching {
@@ -237,6 +239,7 @@ class HelperTransportTest {
         val events = trace.latest.value!!.resolve("events.jsonl").readText()
         assertTrue(events.contains("\"targetReason\":\"anchor_runtime\""))
         assertTrue(events.contains("\"targetAnchor\":\"document\""))
+        assertTrue(events.contains("\"targetAnchor\":\"row\""))
         assertFalse(events.contains("private-reason"))
         assertFalse(events.contains("private-anchor"))
     }

@@ -652,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn activation_on_a_reused_focused_checkbox_rejects_a_changed_row() {
+    fn delete_and_activation_on_a_reused_focused_checkbox_reject_a_changed_row() {
         use crate::target::Input;
         let (view, bgra) = fixture(1, 200, 200, 200);
         let checkbox = Node {
@@ -678,8 +678,10 @@ mod tests {
             !input.needs_region(&checkbox, &checkbox)
                 || view.matches(&patch, &pixels, Region::Focus)
         };
+        assert!(!accepts(Input::press(&[(0x2E, true)]))); // Delete
         assert!(!accepts(Input::press(&[(0x20, false)])));
         assert!(!accepts(Input::press(&[(0x0D, false)])));
+        assert!(accepts(Input::press(&[(0x24, true)]))); // Home
         assert!(accepts(Input::press(&[(0xA2, false), (0xBB, false)])));
     }
 

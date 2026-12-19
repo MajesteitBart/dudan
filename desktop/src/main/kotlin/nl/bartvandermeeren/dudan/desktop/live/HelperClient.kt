@@ -333,7 +333,7 @@ private val targetReasons = setOf(
     "anchor_name", "anchor_runtime", "same_element", "rect", "focus", "point", "provider",
     "deadline", "unavailable", "window", "region", "capture", "hover", "inspector", "view",
 )
-private val targetAnchors = setOf("leaf", "control", "dialog", "document", "root")
+private val targetAnchors = setOf("leaf", "control", "row", "dialog", "document", "root")
 
 interface LiveHelper {
     val events: SharedFlow<HelperEvent>
