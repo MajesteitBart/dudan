@@ -33,6 +33,29 @@ class TakeoverSpeechTest {
         ).apply { start(LivePrefs(enabled = true, openAiApiKey = "fake"), shareImmediately = true) }
     }
 
+    @Test fun aRecoveredFinalCannotRepeatAnExecutedOrUnconfirmedEarlyStep() = runTest {
+        for (pending in listOf(false, true)) {
+            val helper = FakeLiveHelper(allWindows = listOf(HelperWindow(7, "Atlas", "atlas.exe")))
+            val session = Session(backgroundScope, helper, suspendFocus = pending)
+            runCurrent()
+            val clause = SpeechClause("map", 1, 1, "Open Atlas", 0, 100, 190)
+            session.emit(SpeechEvent.Partial("Open Atlas", "map", stableText = "Open Atlas",
+                revision = 1, turnSeq = 1, clauseUpdate = clause))
+            runCurrent()
+            assertEquals(listOf("Atlas"), session.actions)
+            session.emit(SpeechEvent.Partial("", "map", turnSeq = 1, expired = true,
+                clauseUpdate = clause.copy(state = SpeechClause.State.Retracted)))
+            runCurrent()
+            assertEquals(ConversationState.Outcome.Repeat, session.live.state.value.feedback?.outcome)
+            session.emit(SpeechEvent.Final("Open Atlas", "map", 1, recovered = true))
+            runCurrent()
+            assertEquals(listOf("Atlas"), session.actions)
+            assertEquals(if (pending) ConversationState.Outcome.Repeat else ConversationState.Outcome.Acted,
+                session.live.state.value.feedback?.outcome)
+            session.live.stop()
+        }
+    }
+
     @Test fun aRetractionDoesNotEraseTheGenerationOfAnInterruptedStep() = runTest {
         val helper = FakeLiveHelper(allWindows = listOf(HelperWindow(7, "Atlas", "atlas.exe")))
         val session = Session(backgroundScope, helper)
