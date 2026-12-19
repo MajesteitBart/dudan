@@ -3534,8 +3534,11 @@ class LiveSessionController(
         if (!isExecutionCurrent(run.execGen)) return
         val result = run.askedQuestion ?: run.lastMessageText ?: run.finalCaption
         if (conversation.active) {
-            if (run.askedQuestion == null) memory.operator(result)
-            memory.add("Dudan", result)
+            if (run.askedQuestion == null) {
+                conversation.taskFinished()
+                memory.operator(result)
+            }
+            memory.add("Dudan", result, question = run.askedQuestion != null)
         }
         val kind = when {
             run.askedQuestion != null -> ConversationState.ReplyKind.Question

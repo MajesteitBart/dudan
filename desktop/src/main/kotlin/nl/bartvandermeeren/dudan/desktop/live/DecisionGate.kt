@@ -56,6 +56,7 @@ internal suspend inline fun <T> OkHttpClient.decisionResponse(
     request: Request,
     payload: JsonObject,
     provider: String? = null,
+    noinline onAttempt: ((inputTokens: Long, latencyMs: Long) -> Unit)? = null,
     parse: (String) -> T,
 ): T = tracedModelRequest(kind, payload) { trace ->
     val started = System.nanoTime()
@@ -82,8 +83,10 @@ internal suspend inline fun <T> OkHttpClient.decisionResponse(
         }
     } finally {
         reader.complete()
+        val elapsed = (System.nanoTime() - started) / 1_000_000L
+        onAttempt?.invoke((payload.toString().length / 4L).coerceAtLeast(64L), elapsed)
         if (provider != null) trace?.event(
-            "decision.attempt", "provider" to provider, "latencyMs" to (System.nanoTime() - started) / 1_000_000L,
+            "decision.attempt", "provider" to provider, "latencyMs" to elapsed,
         )
     }
 }
@@ -132,10 +135,15 @@ data class DecisionOutput(
     val pendingLaunch: String? = null,
     /** A local session reference selected from an offered list, never a model-supplied target. */
     val returnGoalId: Long? = null,
-    /** Re-observe after a provisional interruption. Never repeat a local command on faith. */
+    /** Re-observe after an interruption or a dictation boundary. Never replay a local command on faith. */
     val resumeFromObservation: Boolean = false,
     /** A clarification about the addressee carries no assignment or desktop instruction. */
     val clarifyClark: Boolean = false,
+    /** A repeat prompt is feedback only, never a new task, pending question or approval. */
+    val needsRepeat: Boolean = false,
+    /** Keep the original confidence even when an independent judgment changes the route. */
+    val secondOpinionConfidence: Double? = null,
+    val secondOpinionIntent: ConversationIntent? = null,
 )
 
 interface DecisionBackend {

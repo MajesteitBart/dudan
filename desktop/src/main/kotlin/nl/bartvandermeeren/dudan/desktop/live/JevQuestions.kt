@@ -7,35 +7,42 @@ import kotlin.math.abs
  * the wire as choices. A reply can neither invent a thread ID nor change the user's words. */
 internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) {
     private val ctx = requireNotNull(input.conversation)
+    private val hasTask = input.acting || ctx.pending || ctx.pendingQuestion.isNotBlank() || ctx.recentTask
     private val assignments = ctx.assignments.takeIf { !ctx.partial }.orEmpty()
     private val places = ctx.previousGoals.takeIf { !ctx.partial && !addressed.containsMatchIn(input.utterance) }.orEmpty()
     private val state = buildJsonObject {
         put("utterance", input.utterance)
         put("partial", ctx.partial)
-        ctx.stableClause?.let { put("stableClause", it) }
+        put("stableClause", ctx.stableClause.orEmpty())
         put("acting", input.acting)
+        put("recentTask", ctx.recentTask)
+        put("goal", ctx.goal.take(300))
+        put("correction", ctx.correction.take(300))
+        put("previousWasDictation", ctx.previousWasDictation)
+        putJsonArray("confirmedResults") { ctx.confirmedResults.takeLast(5).forEach { add(it.take(160)) } }
+        putJsonArray("pendingSteps") { ctx.pendingSteps.take(5).forEach { add(it.take(160)) } }
         put("approvalPending", ctx.pending)
         put("pendingQuestion", ctx.pendingQuestion.take(500))
-        put("conversation", ctx.memory)
-        put("window", input.activeWindow)
-        put("process", input.activeProcess)
-        putJsonArray("actions") { input.recentActions.takeLast(6).forEach { add(it) } }
-        putJsonArray("windows") { (input.openWindows + ctx.openWindows).distinct().take(10).forEach { add(it) } }
-        putJsonArray("changes") { (input.recentVisualChanges + ctx.recentVisualChanges).distinct().takeLast(5).forEach { add(it) } }
-        putJsonArray("rules") { (input.activeRules + ctx.activeRules).distinct().take(6).forEach { add(it) } }
-        if (assignments.isNotEmpty()) putJsonObject("assignments") {
+        put("conversation", ctx.memory.take(1200))
+        put("window", input.activeWindow.take(240))
+        put("process", input.activeProcess.take(100))
+        putJsonArray("turns") { input.recentActions.takeLast(6).forEach { add(it.takeLast(240)) } }
+        putJsonArray("windows") { (input.openWindows + ctx.openWindows).distinct().take(10).forEach { add(it.take(120)) } }
+        putJsonArray("changes") { (input.recentVisualChanges + ctx.recentVisualChanges).distinct().takeLast(5).forEach { add(it.take(160)) } }
+        putJsonArray("rules") { (input.activeRules + ctx.activeRules).distinct().take(6).forEach { add(it.take(160)) } }
+        putJsonObject("assignments") {
             assignments.forEachIndexed { i, (_, title) -> put("a$i", title.take(110)) }
         }
-        if (places.isNotEmpty()) putJsonObject("places") {
+        putJsonObject("places") {
             places.forEachIndexed { i, (_, label) -> put("p$i", label) }
         }
-        if (split != null) putJsonArray("candidateClauses") { add(split.first); add(split.second) }
+        putJsonArray("candidateClauses") { if (split != null) { add(split.first); add(split.second) } }
     }
 
     private val questions = buildJsonObject {
         put("intent", choice("What is the speaker doing in the stable clause if present, otherwise the latest utterance? Use earlier turns and screen text only as context.") {
             put("instruction", "Request a new desktop task.")
-            put("refinement", "Adjust the current task or answer a pending question while keeping compatible work.")
+            put("refinement", "Adjust or extend the current or recently finished goal, even in a short fragment, or answer a pending question. Keep compatible work.")
             put("redirection", "Replace the current task with a different one.")
             put("retarget", "Change the recipient or content of a pending action.")
             put("aside", "Acknowledge, think aloud or make an aside without changing the task.")
@@ -43,7 +50,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
             put("clark", "Explicitly address Clark with an assignment or follow-up.")
             put("pause_assignment", "Ask Clark to pause one assignment.")
             put("both", "Direct the first candidate clause to Clark and the second to Dudan.")
-            put("dictation", "Provide literal text to enter, including any names or commands in it.")
+            put("dictation", "Provide literal text to enter, including names or commands. After dictation, a sentence that continues the text needs no repeated request. Exclude asides and speech to others.")
             put("rule", "Define or change a temporary rule for the session.")
             put("withdraw", "Stop or hold the current task or refuse a pending action.")
             put("hide", "Withdraw screen access.")
@@ -55,7 +62,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
             put("return", "Revisit a previous place without repeating its work.")
             put("no_match", "No clear intent fits.")
         })
-        put("addressed", noul("Is any part of the latest utterance directed to Dudan, the desktop assistant, even without naming Dudan?"))
+        put("addressed", noul("Is any part of the latest utterance directed to Dudan, the desktop assistant, even without naming Dudan? Include a clear continuation of dictation."))
         put("authorize", noul("Does the speaker explicitly authorize a specific external, destructive, financial or access-changing action on the intended target now, beyond drafting, quoting or discussing it?"))
         if (assignments.isNotEmpty()) put("assignment", choice("Which Clark assignment does the latest utterance uniquely refer to?") {
             put("new", "A separate new assignment.")
@@ -74,8 +81,8 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         put("questions", questions)
     }
 
-    /** Validate the entire reply before applying policy. A valid negative or uncertain
-     * judgment is final. Never ask a different provider for a more permissive answer. */
+    /** Validate every answer before considering a second opinion. Only an uncertain
+     * aside or unmatched final can qualify. Never reconsider a denial of authority. */
     fun read(answers: JsonObject, allowed: Set<String>): JsonObject {
         require(answers.keys == questions.keys)
         val intent = selection(answers, "intent")
@@ -85,6 +92,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         val place = if (places.isEmpty()) null else selection(answers, "place")
         val active = "Replace" in allowed || ctx.pending
         val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
+        val background = intent.name == "aside" || intent.name == "no_match"
         val pendingAuthority = ctx.pending || ctx.pendingSendQuestion || ctx.pendingAuthority
         val uncertain = when {
             pendingAuthority -> "Cancel"
@@ -96,7 +104,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
             intent.name == "withdraw" -> "Cancel"
             intent.name == "retarget" -> if (addressed >= MIN_ADDRESSED && intent.probability >= MIN_INTENT &&
                 "Retarget" in allowed) "Retarget" else "Cancel"
-            intent.name == "aside" || intent.name == "no_match" -> "Ignore"
+            background -> "Ignore"
             intent.name == "other_person" -> "SideTalk"
             clarkIntent -> {
                 val combined = intent.name == "both"
@@ -145,6 +153,12 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         }
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
+            // A low addressee score agrees with a clear aside. For a command it
+            // conflicts with the intent, so give the speaker a second hearing.
+            if (!ctx.partial && route == "Ignore" && !clarkIntent && intent.name != "other_person" &&
+                (intent.probability < MIN_INTENT || (!background && addressed < MIN_ADDRESSED)) &&
+                (addressed >= MIN_ADDRESSED || hasTask)
+            ) put("needsRepeat", true)
             if (clarkIntent && route == "Clarify") put("clarifyClark", true)
             put("probability", intent.probability)
         }
@@ -180,7 +194,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         return value.double
     }
 
-    private companion object {
+    companion object {
         // Threshold the selected option's probability, not distribution confidence.
         const val MIN_INTENT = 0.70
         const val MIN_ADDRESSED = 0.70

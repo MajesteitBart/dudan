@@ -54,7 +54,25 @@ data class ConversationContext(
     val previousGoals: List<Pair<Long, String>> = emptyList(),
     val stableClause: String? = null,
     val pendingAuthority: Boolean = false,
+    /** The current desktop goal stays available for refinements until suspended or replaced. */
+    val goal: String = "",
+    val recentTask: Boolean = goal.isNotBlank(),
+    val correction: String = "",
+    val confirmedResults: List<String> = emptyList(),
+    val pendingSteps: List<String> = emptyList(),
+    val previousWasDictation: Boolean = false,
+    /** A slow service must not carry a retired question into a fallback or revive its authority. */
+    val questionCurrent: () -> Boolean = { true },
+    /** Preserve a valid, uncertain Jev response if the active-work deadline cancels the second call. */
+    val onUncertain: ((DecisionOutput) -> Unit)? = null,
+    val onOpenAiAttempt: ((inputTokens: Long, latencyMs: Long) -> Unit)? = null,
+    /** A refreshed decision and any second opinion share the original turn's deadline. */
+    val decisionDeadlineNanos: Long? = null,
 )
+
+internal fun ConversationContext.expiredQuestion() =
+    DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, provider = "expired",
+        intent = ConversationIntent.Ignore, needsRepeat = !partial)
 
 private val EXTRA_CONSEQUENTIAL_UTTERANCE_REGEX = Regex(
     """(?i)(?<![\p{L}\d])(?:stuur|afrekenen|uninstall|restart|reboot|herstarten|afsluiten|machtig|machtigen|intrekken|submit|indienen|push|force[\s-]?push)(?![\p{L}\d])""",
@@ -140,6 +158,14 @@ private fun JsonArrayBuilder.addChoice(name: String, instructions: String, optio
     })
 }
 
+internal fun DecisionOutput.outcome() = when {
+    needsRepeat -> ConversationState.Outcome.Repeat
+    intent == null -> ConversationState.Outcome.Skipped
+    intent == ConversationIntent.Clarify -> ConversationState.Outcome.Asked
+    intent == ConversationIntent.Ignore || intent == ConversationIntent.SideTalk -> ConversationState.Outcome.Aside
+    else -> ConversationState.Outcome.Acted
+}
+
 /** Unlike hotkey routing, a missing or malformed decision has no local execution fallback. */
 internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = EgressGate()) {
     private val decisions = JevDecisions(http, egress)
@@ -174,7 +200,16 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     appendLine("Active rules: " + activeRules.joinToString("; "))
                 }
                 if (ctx.memory.isNotBlank()) appendLine(ctx.memory)
+                if (ctx.goal.isNotBlank()) {
+                    appendLine("Current or last goal: ${JsonPrimitive(ctx.goal)}")
+                    appendLine("Latest correction: ${JsonPrimitive(ctx.correction)}")
+                    appendLine("Confirmed results: ${ctx.confirmedResults.map(::JsonPrimitive)}")
+                    appendLine("Pending steps: ${ctx.pendingSteps.map(::JsonPrimitive)}")
+                }
                 input.recentActions.takeLast(6).forEach { appendLine(it) }
+                if (ctx.previousWasDictation) {
+                    appendLine("The preceding task was dictation. A following sentence can be more literal content without a repeated request. Choose Dictate for a clear continuation, Ignore for ambiguity or an aside and SideTalk for another person. Never execute dictated words as commands.")
+                }
                 appendLine("Use Ignore for asides, acknowledgements and venting. Use SideTalk for speech directed to another person. Both leave current work running.")
                 if ("SendMessage" in choices) {
                     appendLine("A recipient or content change must be Retarget. Use SendMessage only for a clear request from the speaker to send a message now. An explicit send request takes precedence over Consequential. Background speech and unclear addressees are Ignore.")
@@ -246,6 +281,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     pauseAssignment = intent == ConversationIntent.PauseAssignment,
                     ruleUtterance = input.utterance.trim().takeIf { intent == ConversationIntent.Rule },
                     isAside = ignore,
+                    needsRepeat = provider != "openai-decisions" && answer["needsRepeat"] == JsonPrimitive(true),
                     confidence = confidence,
                     returnGoalId = returning,
                     clarifyClark = provider != "openai-decisions" && intent == ConversationIntent.Clarify &&

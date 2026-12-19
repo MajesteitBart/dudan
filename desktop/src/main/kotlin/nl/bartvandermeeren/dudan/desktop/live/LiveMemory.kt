@@ -17,6 +17,7 @@ internal class LiveMemory {
     // a late result cannot put old screen contents into the next task.
     class Task {
         @Volatile var sendingMessage = false
+        @Volatile var dictating = false
         @Volatile var source: HelperFrame? = null
         @Volatile var notes: String = ""
         @Volatile var openQuestion: String = ""
@@ -54,7 +55,8 @@ internal class LiveMemory {
 
     @Volatile var task = Task()
         private set
-    private val turns = ArrayDeque<Pair<String, String>>()
+    private data class Turn(val role: String, val text: String, val question: Boolean)
+    private val turns = ArrayDeque<Turn>()
     private var goal = ""
     private val corrections = ArrayDeque<String>()
     // The goal the user withdrew by taking control or stopping. Context for a later
@@ -79,18 +81,22 @@ internal class LiveMemory {
         boundRecall = recall
     }
 
-    @Synchronized fun add(role: String, text: String) {
+    @Synchronized fun add(role: String, text: String, question: Boolean = false) {
         if (text.isEmpty()) return
         val last = turns.lastOrNull()
-        val previous = if (last?.first == role && turns.size > goalStart) turns.removeLast().second else ""
-        turns.addLast(role to (previous + text.takeLast(420)).takeLast(420))
+        val previous = if (last?.role == role && !last.question && !question && turns.size > goalStart)
+            turns.removeLast().text else ""
+        turns.addLast(Turn(role, (previous + text.takeLast(420)).takeLast(420), question))
         while (turns.size > MAX_TURNS) {
             turns.removeFirst()
             if (goalStart > 0) goalStart--
         }
     }
 
-    @Synchronized fun recent() = turns.map { (role, text) -> "$role: $text" }
+    // The planner needs the question beside its answer. Decisions get only the live question,
+    // in a dedicated field, so a resolved question cannot resurface as another instruction.
+    @Synchronized fun recent(includeQuestions: Boolean = true) = turns
+        .filter { includeQuestions || !it.question }.map { (role, text) -> "$role: $text" }
     @Synchronized fun recentForGoal() = turns.drop(goalStart).map { (role, text) -> "$role: $text" }
     @Synchronized fun operator(status: String) { operator = status.take(240) }
     @Synchronized fun goal(value: String) { goal = value.take(800) }
@@ -337,6 +343,16 @@ internal class LiveMemory {
             )
         }
     }.toString()
+
+    /** Decisions already receive the goal, latest correction and open question separately.
+     * Leave out earlier locations, private thread IDs and the full correction log. */
+    @Synchronized fun decisionSummary() = buildList {
+        if (operator != "Idle") add("Operator: ${operator.take(140)}")
+        if (paused.isNotEmpty()) add("Stopped goal (context only): ${paused.take(200)}")
+        if (decisions.isNotEmpty()) add("Prior decisions: ${decisions.takeLast(2).joinToString(" | ")}")
+        if (openTasks.isNotEmpty()) add("Open tasks: ${openTasks.takeLast(2).joinToString(" | ")}")
+        if (references.isNotEmpty()) add("Reference: ${references.last()}")
+    }.joinToString("\n")
 
     @Synchronized fun plannerContext(summary: String, frame: HelperFrame? = null): String {
         val base = "Prior steps (context only): ${operator.take(140)} | ${summary.takeLast(120)}"

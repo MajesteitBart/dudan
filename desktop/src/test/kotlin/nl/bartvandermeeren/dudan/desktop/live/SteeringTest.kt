@@ -169,6 +169,163 @@ class SteeringTest {
         live.stop()
     }
 
+    @Test fun clarificationThatCannotOpenAQuestionPromptsForRepetitionWithoutInterrupting() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.decide = { ConversationIntent.Clarify }
+        fixture.active = backgroundScope.launch { awaitCancellation() }
+        live.speech("Make that a bit more", true, "working")
+        runCurrent()
+        assertEquals(ConversationState.Outcome.Repeat, live.state.value.feedback?.outcome)
+        assertTrue(fixture.active!!.isActive)
+        assertTrue(live.state.value.pendingQuestion.isBlank())
+        fixture.active!!.cancel()
+        live.reply("Which row?", ConversationState.ReplyKind.Question)
+        live.speech("Somewhere towards the", true, "pending")
+        runCurrent()
+        assertEquals(2L, live.state.value.feedback?.turn)
+        assertEquals(ConversationState.Outcome.Repeat, live.state.value.feedback?.outcome)
+        assertEquals("Which row?", live.state.value.pendingQuestion)
+        assertEquals("Which row?", fixture.memory.task.openQuestion)
+        assertTrue(fixture.dispatched.isEmpty())
+        live.stop()
+    }
+
+    @Test fun aNewDictationTargetTakesPrecedenceOverAppendingToThePreviousField() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.decide = { ConversationIntent.Dictate }
+        live.speech("In the subject type: Survey", true, "subject")
+        runCurrent()
+        live.taskFinished()
+        live.speech("In the body type: Thank you for taking part.", true, "body")
+        runCurrent()
+        assertEquals(2, fixture.dispatched.size)
+        val instruction = fixture.dispatched.last()
+        assertTrue("different target, enter only the new text there" in instruction)
+        assertTrue("only if the new sentence extends the previous text" in instruction)
+        assertTrue("In the body type: Thank you for taking part." in instruction)
+        live.stop()
+    }
+
+    @Test fun overlappingFinalsRecheckOnlyTheLaterSentenceAfterTheAnswerWithinTheOriginalDeadline() = runTest {
+        for (stalled in listOf(false, true)) {
+            val fixture = Fixture()
+            val live = fixture.start(this)
+            live.reply("Which sections?", ConversationState.ReplyKind.Question)
+            val answer = "Use the opening paragraphs"
+            val next = "Highlight the dates too"
+            fixture.decide = { input ->
+                when {
+                    input.utterance == answer -> { delay(25); ConversationIntent.Correct }
+                    input.conversation!!.pendingQuestion.isNotBlank() -> { delay(300); ConversationIntent.Ignore }
+                    else -> { if (stalled) delay(900); ConversationIntent.Correct }
+                }
+            }
+            live.speech(answer, true, "answer")
+            runCurrent()
+            live.speech(next, true, "more")
+            runCurrent()
+            assertEquals(2, fixture.inputs.size)
+            assertTrue(fixture.inputs.all { it.conversation!!.pendingQuestion == "Which sections?" })
+            advanceTimeBy(1_001)
+            assertEquals(listOf(answer, next, next), fixture.inputs.map { it.utterance })
+            val retry = fixture.inputs.last()
+            val fresh = checkNotNull(retry.conversation)
+            assertEquals("", fresh.pendingQuestion)
+            assertFalse(fresh.pendingSendQuestion)
+            assertTrue(retry.recentActions.any { answer in it })
+            assertEquals(fixture.inputs[1].conversation!!.decisionDeadlineNanos, fresh.decisionDeadlineNanos)
+            assertEquals(2L, live.state.value.feedback?.turn)
+            if (stalled) {
+                assertEquals(ConversationState.Outcome.Repeat, live.state.value.feedback?.outcome)
+                assertEquals(1, fixture.dispatched.size)
+                assertEquals(0, fixture.releases)
+            } else {
+                assertEquals(ConversationState.Outcome.Acted, live.state.value.feedback?.outcome)
+                assertEquals(2, fixture.dispatched.size)
+                assertTrue(next in fixture.dispatched.last())
+            }
+            live.stop()
+        }
+    }
+
+    @Test fun restartRetiresTheOldQuestionTimerAndRecentTaskWindow() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        live.taskFinished()
+        live.reply("Previous question?", ConversationState.ReplyKind.Question)
+        live.stop()
+        live.start(LivePrefs(enabled = true, openAiApiKey = "fixture"), shareImmediately = true)
+        runCurrent()
+        live.speech("New session", true, "restart")
+        runCurrent()
+        val ctx = fixture.inputs.single().conversation!!
+        assertFalse(ctx.recentTask)
+        assertTrue(ctx.pendingQuestion.isEmpty())
+        // The old expiry job would revoke an unrelated request in this session.
+        fixture.memory.task.sendingMessage = true
+        advanceTimeBy(FOLLOW_UP_TIMEOUT_MS + 1)
+        assertTrue(fixture.memory.task.sendingMessage)
+        live.stop()
+    }
+
+    @Test fun replacingCompletingOrExpiringAQuestionRetiresItFromBothMemories() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fun assertCleared() {
+            assertEquals("", live.state.value.pendingQuestion)
+            assertEquals("", fixture.memory.task.openQuestion)
+            assertFalse("awaiting_answer" in fixture.memory.context())
+        }
+        live.reply("First?", ConversationState.ReplyKind.Question)
+        fixture.decide = { ConversationIntent.Replace }
+        live.speech("Review the invoices", true, "replace")
+        runCurrent()
+        assertCleared()
+        live.reply("Second?", ConversationState.ReplyKind.Question)
+        live.reply("Reviewed", ConversationState.ReplyKind.Completed)
+        assertCleared()
+        live.reply("Third?", ConversationState.ReplyKind.Question)
+        advanceTimeBy(FOLLOW_UP_TIMEOUT_MS / 2)
+        live.reply("Fourth?", ConversationState.ReplyKind.Question)
+        fixture.memory.task.sendingMessage = true
+        advanceTimeBy(FOLLOW_UP_TIMEOUT_MS / 2 + 1)
+        assertEquals("Fourth?", fixture.memory.task.openQuestion)
+        advanceTimeBy(FOLLOW_UP_TIMEOUT_MS / 2)
+        assertCleared()
+        assertFalse(fixture.memory.task.sendingMessage)
+        assertEquals("", live.state.value.reply)
+        live.speech("Check the totals", true, "after-expiry")
+        runCurrent()
+        val ctx = fixture.inputs.last().conversation!!
+        assertEquals("", ctx.pendingQuestion)
+        assertFalse("Fourth?" in ctx.memory)
+        live.stop()
+    }
+
+    @Test fun cancellingClearsTheGoalButKeepsABoundedOpportunityToHearTheNextRequest() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.decide = { ConversationIntent.Dictate }
+        live.speech("Enter a note about the forecast", true, "dictate")
+        runCurrent()
+        live.speech("Stop", true, "stop")
+        runCurrent()
+        fixture.decide = { ConversationIntent.Ignore }
+        live.speech("The other one", true, "immediate")
+        runCurrent()
+        val afterStop = fixture.inputs.last().conversation!!
+        assertTrue(afterStop.recentTask)
+        assertEquals("", afterStop.goal)
+        assertFalse(afterStop.previousWasDictation)
+        advanceTimeBy(FOLLOW_UP_TIMEOUT_MS + 1)
+        live.speech("A side conversation", true, "later")
+        runCurrent()
+        assertFalse(fixture.inputs.last().conversation!!.recentTask)
+        live.stop()
+    }
+
     @Test fun unavailableCorrectionsCannotLeaveWorkRunningBeyondOneSecond() = runTest {
         for (partial in listOf(false, true)) {
             val fixture = Fixture()

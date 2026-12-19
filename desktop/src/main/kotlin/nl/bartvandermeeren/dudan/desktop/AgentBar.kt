@@ -115,6 +115,7 @@ internal fun ApplicationScope.AgentBarWindow(
     sendNow: (Long) -> Unit,
     armSendKey: suspend (Long, Boolean) -> Unit,
     openThread: (() -> Unit)? = null,
+    feedback: ConversationState.Feedback? = null,
     onRead: () -> Unit,
 ) {
     // Animate within one transparent peer. Resizing the HWND per frame causes Windows to flicker.
@@ -153,7 +154,7 @@ internal fun ApplicationScope.AgentBarWindow(
         val density = LocalDensity.current
         CompositionLocalProvider(LocalDensity provides Density(density.density * scale, 1f)) {
             Box(Modifier.fillMaxSize().padding(top = 16.dp), contentAlignment = Alignment.TopCenter) {
-                AgentBar(bar, audioLevel, sendNow, armSendKey, openThread, onRead)
+                AgentBar(bar, audioLevel, sendNow, armSendKey, openThread, feedback, onRead)
             }
         }
     }
@@ -170,6 +171,46 @@ internal fun AgentBar(
     sendNow: (Long) -> Unit = {},
     armSendKey: suspend (Long, Boolean) -> Unit = { _, _ -> },
     openThread: (() -> Unit)? = null,
+    feedback: ConversationState.Feedback? = null,
+    onRead: () -> Unit,
+) {
+    // Keep the receipt outside the bar's identity. It must not restart a send countdown,
+    // dismiss a question, pause a message or replace the current task title.
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        AgentBarBody(bar, audioLevel, sendNow, armSendKey, openThread, onRead)
+        if (feedback != null) key(feedback) {
+            var visible by remember { mutableStateOf(true) }
+            val repeat = feedback.outcome == ConversationState.Outcome.Repeat
+            LaunchedEffect(Unit) {
+                delay(if (repeat) 5_000L else 2_000L)
+                visible = false
+            }
+            if (visible) BasicText(
+                when (feedback.outcome) {
+                    ConversationState.Outcome.Acted -> liveText("Got it", "Begrepen")
+                    ConversationState.Outcome.Asked -> liveText("Listening for details", "Ik luister verder")
+                    ConversationState.Outcome.Aside -> liveText("Heard as an aside", "Geen opdracht gehoord")
+                    ConversationState.Outcome.Skipped -> liveText("Request skipped", "Opdracht overgeslagen")
+                    ConversationState.Outcome.Repeat -> liveText(
+                        "Not sure that was for me. Say it again if it was.",
+                        "Ik weet niet zeker of dat voor mij was. Zeg het dan nog eens.",
+                    )
+                },
+                Modifier.padding(top = 5.dp).background(surface, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                style = label.copy(fontWeight = FontWeight.Normal),
+            )
+        }
+    }
+}
+
+@Composable
+private fun AgentBarBody(
+    bar: AgentBarState,
+    audioLevel: StateFlow<Float>,
+    sendNow: (Long) -> Unit,
+    armSendKey: suspend (Long, Boolean) -> Unit,
+    openThread: (() -> Unit)?,
     onRead: () -> Unit,
 ) {
     val mode = bar.mode

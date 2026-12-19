@@ -395,6 +395,90 @@ class LiveFlowTest {
         }
     }
 
+    private fun scriptedJev(reply: (JsonObject) -> String): DecisionBackend {
+        val backend = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val body = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                .body(reply(body).toResponseBody()).build()
+        }.build())
+        return object : DecisionBackend {
+            override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) =
+                backend.evaluate(input, prefs.copy(typeSafeApiKey = "fixture-direct"))
+        }
+    }
+
+    @Test fun aNewSentenceCanContinueFinishedDictationWithoutBecomingACommand() {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val gate = scriptedJev { body ->
+            requests += body
+            when (requests.size) {
+                1 -> body.jevReply("dictation")
+                2 -> body.jevReply("no_match", probability = 0.59)
+                3 -> """{"answers":[{"name":"route","type":"choice","choice":"Dictate","probability":0.95}]}"""
+                4 -> body.jevReply("instruction")
+                else -> body.jevReply("other_person", addressed = 0.01)
+            }
+        }
+        val helper = FakeLiveHelper()
+        journey(helper, gate = gate) { live, script, speech ->
+            val session = live.conversation
+            script.responses.add("type \"The survey begins tomorrow.\"")
+            script.responses.add("done \"First sentence entered\"")
+            speech.finish("Enter this sentence here: The survey begins tomorrow.")
+            until { session.state.value.reply == "First sentence entered" }
+            script.responses.add("type \" Open the second envelope.\"")
+            script.responses.add("done \"Second sentence entered\"")
+            speech.finish("Open the second envelope.")
+            until { session.state.value.reply == "Second sentence entered" }
+            assertEquals(JsonPrimitive(true), requests[1].getValue("state").jsonObject["previousWasDictation"])
+            assertTrue("preceding task was dictation" in requests[2].requiredText("input"))
+            assertTrue("Continue dictation" in script.plans.last())
+            assertTrue("The survey begins tomorrow." in script.plans.last())
+            assertTrue("Open the second envelope." in script.plans.last())
+            assertEquals(listOf("type:The survey begins tomorrow.", "type: Open the second envelope."),
+                helper.actions.filter { it.startsWith("type:") })
+            assertFalse(helper.actions.any { it.startsWith("launch:") })
+            script.responses.add("ask \"Which batch?\"")
+            speech.finish("Compare the measurements")
+            until { session.state.value.pendingQuestion == "Which batch?" }
+            speech.finish("Sam, see you later.")
+            until { requests.size == 5 && session.state.value.thinking == 0 }
+            assertEquals(JsonPrimitive(false), requests.last().getValue("state").jsonObject["previousWasDictation"])
+        }
+    }
+
+    @Test fun jevSeesAnOpenQuestionThroughAnAsideButNeverAfterTheAnswer() {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val intents = listOf("instruction", "other_person", "refinement", "instruction")
+        val gate = scriptedJev { body ->
+            val choice = intents[requests.size]
+            requests += body.getValue("state").jsonObject
+            body.jevReply(choice)
+        }
+        journey(FakeLiveHelper(), gate = gate) { live, script, speech ->
+            val session = live.conversation
+            val question = "Which series should I compare?"
+            script.responses.add("ask \"$question\"")
+            speech.finish("Compare the measurements")
+            until { session.state.value.pendingQuestion == question }
+            speech.finish("Sam, did you bring the samples?")
+            until { requests.size == 2 && session.state.value.thinking == 0 }
+            assertEquals(question, session.state.value.pendingQuestion)
+            script.responses.add("say \"The first two match\"\ndone \"Checked\"")
+            speech.finish("The first two")
+            until { session.state.value.reply == "The first two match" }
+            assertEquals(question, requests[2].requiredText("pendingQuestion"))
+            assertEquals("", session.state.value.pendingQuestion)
+            script.responses.add("ask \"Which decade?\"")
+            speech.finish("Review the archives")
+            until { session.state.value.pendingQuestion == "Which decade?" }
+            assertFalse(question in requests.last().toString())
+            assertFalse("awaiting_answer" in requests.last().toString())
+            assertEquals("Review the archives", session.goals.current!!.instruction)
+        }
+    }
+
     @Test fun jevLeavesAnAsideAloneThenCancelsTheOldClickBeforeTheRedirectIsFinal() {
         val base = FakeLiveHelper().apply { clickDelayMs = 10_000 }
         val started = CompletableDeferred<Unit>()
@@ -404,13 +488,18 @@ class LiveFlowTest {
         val decisions = java.util.concurrent.CopyOnWriteArrayList<ConversationIntent?>()
         val backend = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
-            assertEquals("api.typesafe.ai", request.url.host)
             val body = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
-            val choice = answers[turns.size]
-            turns += body.getValue("state").jsonObject.getValue("partial").jsonPrimitive.boolean
+            val reply = if (body["questions"] is JsonArray) {
+                """{"answers":[{"name":"route","type":"choice","choice":"Correct","probability":0.55}]}"""
+            } else {
+                assertEquals("api.typesafe.ai", request.url.host)
+                val choice = answers[turns.size]
+                turns += body.getValue("state").jsonObject.getValue("partial").jsonPrimitive.boolean
+                body.jevReply(choice, addressed = if (choice == "other_person") 0.02 else 0.98,
+                    probability = if (choice == "refinement") 0.6 else 0.97)
+            }
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
-                .body(body.jevReply(choice, addressed = if (choice == "other_person") 0.02 else 0.98,
-                    probability = if (choice == "refinement") 0.6 else 0.97).toResponseBody()).build()
+                .body(reply.toResponseBody()).build()
         }.build())
         val gate = object : DecisionBackend {
             override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) =
@@ -432,6 +521,7 @@ class LiveFlowTest {
             session.speech(refinement, true, "refine")
             until { decisions.size == 4 && session.state.value.thinking == 0 }
             assertEquals(ConversationIntent.Ignore, decisions.last())
+            assertEquals(ConversationState.Outcome.Repeat, session.state.value.feedback?.outcome)
             assertTrue(base.isHelperActing)
             val change = "Set that aside and compare the two curves."
             val start = System.nanoTime()
