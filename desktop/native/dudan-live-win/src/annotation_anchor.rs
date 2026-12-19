@@ -243,9 +243,6 @@ unsafe fn hit_control(
     rect: RectDto,
     bound: Option<&IUIAutomationElement>,
 ) -> Option<IUIAutomationElement> {
-    if !uncovered(target.hwnd, rect) {
-        return None;
-    }
     let mut hit = auto
         .ElementFromPointBuildCache(center(rect), request)
         .ok()?;
@@ -270,6 +267,24 @@ unsafe fn hit_control(
     None
 }
 
+// Only the UIA identity check can be reused. A different window can cover
+// the same control without changing its bounds or its UIA offscreen flag.
+fn bound_position(
+    previous: Option<Sample>,
+    rect: RectDto,
+    uncovered: impl FnOnce() -> bool,
+    same_control: impl FnOnce() -> bool,
+) -> Position {
+    if rect.width <= 0 || rect.height <= 0 || !uncovered() {
+        return Position::Hidden;
+    }
+    if previous.is_some_and(|sample| sample.verified(rect)) || same_control() {
+        Position::Visible(rect)
+    } else {
+        Position::Hidden
+    }
+}
+
 unsafe fn observe(
     auto: &IUIAutomation,
     request: &IUIAutomationCacheRequest,
@@ -283,7 +298,7 @@ unsafe fn observe(
     if !window.visible || window.minimized {
         return Position::Hidden;
     }
-    let current = if let Some(old) = bound.as_ref() {
+    if let Some(old) = bound.as_ref() {
         let updated = match old.BuildUpdatedCache(request) {
             Ok(element) => element,
             Err(e) if e.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE => return Position::Gone,
@@ -298,28 +313,24 @@ unsafe fn observe(
         let Some(rect) = bounds(&updated) else {
             return Position::Hidden;
         };
-        if rect.width <= 0
-            || rect.height <= 0
-            || (!target.previous.is_some_and(|sample| sample.verified(rect))
-                && hit_control(auto, request, target, rect, Some(old)).is_none())
-        {
-            return Position::Hidden;
-        }
-        rect
-    } else {
-        if !uncovered(target.hwnd, target.initial) {
-            return Position::Hidden;
-        }
-        let Some(hit) = hit_control(auto, request, target, target.initial, None) else {
-            return Position::Gone;
-        };
-        if !hit.CachedIsOffscreen().is_ok_and(|value| !value.as_bool()) {
-            return Position::Hidden;
-        }
-        *bound = Some(hit);
-        target.initial
+        return bound_position(
+            target.previous,
+            rect,
+            || uncovered(target.hwnd, rect),
+            || hit_control(auto, request, target, rect, Some(old)).is_some(),
+        );
+    }
+    if !uncovered(target.hwnd, target.initial) {
+        return Position::Hidden;
+    }
+    let Some(hit) = hit_control(auto, request, target, target.initial, None) else {
+        return Position::Gone;
     };
-    Position::Visible(current)
+    if !hit.CachedIsOffscreen().is_ok_and(|value| !value.as_bool()) {
+        return Position::Hidden;
+    }
+    *bound = Some(hit);
+    Position::Visible(target.initial)
 }
 
 pub(super) fn window_bounds(dto: &AnnotationDto, window: WindowAnchorState) -> Option<RectDto> {
@@ -374,10 +385,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn stable_controls_back_off_independently_until_the_control_or_window_moves() {
-        let start = Instant::now();
-        let window = WindowAnchorState {
+    fn window() -> WindowAnchorState {
+        WindowAnchorState {
             owner: 1,
             exists: true,
             visible: true,
@@ -386,7 +395,42 @@ mod tests {
             top: 20,
             right: 900,
             bottom: 700,
+        }
+    }
+
+    #[test]
+    fn stationary_control_is_hidden_when_another_window_covers_it() {
+        let rect = RectDto {
+            x: 45,
+            y: 80,
+            width: 120,
+            height: 32,
         };
+        let visible = Position::Visible(rect);
+        let previous = Sample::updated(None, Instant::now(), window(), visible);
+        let stable = Sample::updated(Some(previous), previous.next, window(), visible);
+        let no_hit_test = || panic!("a stable control should not require a UIA hit test");
+        assert_eq!(
+            bound_position(Some(stable), rect, || true, no_hit_test),
+            visible
+        );
+        let covered = bound_position(Some(stable), rect, || false, no_hit_test);
+        assert_eq!(covered, Position::Hidden);
+        let hidden = Sample::updated(Some(stable), stable.next, window(), covered);
+        assert_eq!(
+            bound_position(Some(hidden), rect, || true, || false),
+            Position::Hidden
+        );
+        assert_eq!(
+            bound_position(Some(hidden), rect, || true, || true),
+            visible
+        );
+    }
+
+    #[test]
+    fn stable_controls_back_off_independently_until_the_control_or_window_moves() {
+        let start = Instant::now();
+        let window = window();
         let rect = RectDto {
             x: 45,
             y: 80,
