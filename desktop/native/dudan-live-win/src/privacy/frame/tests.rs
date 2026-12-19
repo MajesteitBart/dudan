@@ -9,7 +9,7 @@ fn window(id: u64, pid: u32, bounds: Bounds) -> Window {
         visible_frame: bounds,
         private: false,
         desktop: false,
-        floating: false,
+        ex_style: 0,
         cloaked: false,
     }
 }
@@ -51,7 +51,7 @@ fn task_dialog_and_parent_survive_but_gaps_unowned_documents_and_overlays_do_not
     let mut toast = window(4, 91, Bounds(-500, 300, -20, 485));
     toast.private = notification_surface("Windows.UI.Core.CoreWindow");
     let mut tool = window(5, 65, Bounds(-890, 650, -760, 720));
-    tool.floating = true;
+    tool.ex_style = WS_EX_TOOLWINDOW.0;
     tool.root = 1; // a foreign owner link must not convey permission
     let behind = window(6, 90, area);
     let mask = Mask::plan(
@@ -109,7 +109,7 @@ fn full_monitor_still_hides_shell_and_other_process_tools() {
     center.private = notification_surface("ActionCenterWindow");
     center.root = task.id;
     let mut tool = window(4, 42, Bounds(120, 110, 180, 180));
-    tool.floating = true;
+    tool.ex_style = WS_EX_TOOLWINDOW.0;
     let rows = [center, tool, task, unrelated];
     let mask = Mask::plan(area, 1, &rows, true).unwrap();
     let sample = pixels(&mask, &mask);
@@ -129,7 +129,7 @@ fn nonactivating_completion_popup_over_fullscreen_backdrop_is_never_shared() {
     // A custom surface on every virtual desktop has no Windows toast class
     // and no focus. Only a portion of the popup overlaps this monitor.
     let mut popup = window(2, 45, Bounds(-400, 900, 20, 1070));
-    popup.floating = floating(WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0);
+    popup.ex_style = WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0;
     let rows = [popup, backdrop];
     for whole in [false, true] {
         let mask = Mask::plan(display, 1, &rows, whole).unwrap();
@@ -141,23 +141,49 @@ fn nonactivating_completion_popup_over_fullscreen_backdrop_is_never_shared() {
 }
 
 #[test]
-fn layered_task_and_owned_dialog_remain_visible_but_foreign_overlays_do_not() {
+fn translucent_task_cannot_reveal_a_private_window_below_it() {
+    let display = Bounds(0, 0, 600, 400);
+    let mut task = window(1, 21, Bounds(20, 20, 500, 380));
+    let mut private = window(2, 73, Bounds(100, 100, 300, 240));
+    private.private = true;
+    let mut backing = window(3, 21, task.bounds);
+    backing.root = task.id;
+    for (style, expected) in [
+        (0, 231),
+        (WS_EX_TOPMOST.0, 231),
+        (WS_EX_TOOLWINDOW.0, 231),
+        (WS_EX_LAYERED.0, 0),
+        (WS_EX_TRANSPARENT.0, 0),
+        (WS_EX_LAYERED.0 | WS_EX_TOPMOST.0, 0),
+    ] {
+        task.ex_style = style;
+        let rows = [task.clone(), private.clone(), backing.clone()];
+        let mask = Mask::plan(display, task.id, &rows, false).unwrap();
+        let sample = pixels(&mask, &mask);
+        assert_eq!(sample(410, 160), 231); // opaque task backing
+        assert_eq!(sample(180, 160), expected, "style {style:#x}");
+    }
+}
+
+#[test]
+fn layered_task_and_dialog_need_opaque_task_backing_in_task_only_mode() {
     let display = Bounds(0, 0, 600, 400);
     for style in [WS_EX_LAYERED.0, WS_EX_TRANSPARENT.0] {
         let mut task = window(1, 21, Bounds(20, 20, 380, 380));
-        task.floating = floating(style);
+        task.ex_style = style;
         let mut dialog = window(2, 21, Bounds(280, 80, 510, 230));
         dialog.root = task.id;
-        dialog.floating = floating(style);
+        dialog.ex_style = style;
         let mut foreign = window(3, 73, Bounds(100, 160, 340, 310));
-        foreign.floating = floating(style);
+        foreign.ex_style = style;
         let rows = [foreign, dialog, task];
         for focus in [1, 2] {
             for whole in [false, true] {
                 let mask = Mask::plan(display, focus, &rows, whole).unwrap();
                 let sample = pixels(&mask, &mask);
-                assert_eq!(sample(70, 90), 231);
-                assert_eq!(sample(420, 160), 231);
+                let expected = if whole { 231 } else { 0 };
+                assert_eq!(sample(70, 90), expected);
+                assert_eq!(sample(420, 160), expected);
                 assert_eq!(sample(200, 190), 0);
                 assert_eq!(sample(310, 190), 0);
             }

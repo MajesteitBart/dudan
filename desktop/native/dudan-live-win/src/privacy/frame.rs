@@ -8,7 +8,7 @@ use crate::protocol::RectDto;
 use crate::window_catalog::Candidate;
 use std::mem::size_of;
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{GetLastError, SetLastError, ERROR_SUCCESS, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -111,7 +111,7 @@ struct Window {
     visible_frame: Bounds,
     private: bool,
     desktop: bool,
-    floating: bool,
+    ex_style: u32,
     cloaked: bool,
 }
 
@@ -150,15 +150,13 @@ pub fn notification(hwnd: HWND) -> bool {
     class_name(hwnd).is_none_or(|name| notification_surface(&name))
 }
 
+fn potentially_translucent(style: u32) -> bool {
+    style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0
+}
+
 fn floating(style: u32) -> bool {
-    // Layering can also be the task's own window or a dialog fading in.
-    style
-        & (WS_EX_TOPMOST.0
-            | WS_EX_NOACTIVATE.0
-            | WS_EX_TOOLWINDOW.0
-            | WS_EX_LAYERED.0
-            | WS_EX_TRANSPARENT.0)
-        != 0
+    potentially_translucent(style)
+        || style & (WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) != 0
 }
 
 fn windows(whole: bool, candidates: Option<&mut Vec<Candidate>>) -> Result<Vec<Window>, String> {
@@ -220,7 +218,10 @@ fn windows(whole: bool, candidates: Option<&mut Vec<Candidate>>) -> Result<Vec<W
             size_of::<RECT>() as u32,
         )
         .is_ok();
-        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        // Zero is also a valid style. Never treat a failed query as proof of opacity.
+        SetLastError(ERROR_SUCCESS);
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let style_known = ex_style != 0 || GetLastError() == ERROR_SUCCESS;
         let root = GetAncestor(hwnd, GA_ROOTOWNER).0 as usize as u64;
         let bounds = Bounds::from(rect);
         let visible_frame = if framed {
@@ -234,6 +235,7 @@ fn windows(whole: bool, candidates: Option<&mut Vec<Candidate>>) -> Result<Vec<W
             return BOOL(0);
         }
         let private = !known
+            || !style_known
             || class.as_deref().is_none_or(notification_surface)
             || !shareable(hwnd)
             || (state.whole && {
@@ -258,7 +260,7 @@ fn windows(whole: bool, candidates: Option<&mut Vec<Candidate>>) -> Result<Vec<W
             private,
             desktop: matches!(class.as_deref(), Some("Progman" | "WorkerW")),
             cloaked: cloaked != 0,
-            floating: floating(style),
+            ex_style,
         });
         BOOL(1)
     }
@@ -343,6 +345,12 @@ impl Mask {
             if !w.private && !w.desktop && task(w) && !whole {
                 if let Some(inner) = w.visible_frame.intersect(area) {
                     crop = Some(crop.map_or(inner, |b: Bounds| b.union(inner)));
+                    // A translucent task surface cannot authorize the pixels behind it.
+                    // Keep its crop, but only a lower opaque task window can grant those
+                    // pixels after intervening private and unrelated covers are removed.
+                    if potentially_translucent(w.ex_style) {
+                        continue;
+                    }
                     let mut parts = vec![inner];
                     // Rounded DWM corners can show the desktop behind a window.
                     let Bounds(l, t, r, b) = w.visible_frame;
@@ -358,7 +366,7 @@ impl Mask {
                     }
                     visible.extend(parts);
                 }
-            } else if w.private || !whole || (w.floating && !task(w)) {
+            } else if w.private || !whole || (floating(w.ex_style) && !task(w)) {
                 // Expand before clipping so shadows and antialiasing cannot
                 // bleed into the task during downsampling or JPEG compression.
                 covers.push(rect.inset(-8));
