@@ -1,5 +1,8 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.StateFlow
 
@@ -7,9 +10,13 @@ import kotlinx.coroutines.flow.StateFlow
 internal suspend fun superviseLiveLoop(
     trace: LiveTrace?,
     name: String,
+    clock: TimeSource = TimeSource.Monotonic,
     loop: suspend CoroutineScope.() -> Unit,
 ) {
+    val initialDelay = 300.milliseconds
+    var backoff = initialDelay
     while (currentCoroutineContext().isActive) {
+        val started = clock.markNow()
         val cause = try {
             coroutineScope(loop)
             "returned"
@@ -17,8 +24,10 @@ internal suspend fun superviseLiveLoop(
             currentCoroutineContext().ensureActive()
             e.javaClass.simpleName
         }
-        delay(300)
-        trace?.span()?.event("$name.restart", "cause" to cause)
+        if (started.elapsedNow() >= 5.seconds) backoff = initialDelay
+        delay(backoff)
+        trace?.span()?.event("$name.restart", "cause" to cause, "backoffMs" to backoff.inWholeMilliseconds)
+        backoff = (backoff * 2).coerceAtMost(5.seconds)
     }
 }
 

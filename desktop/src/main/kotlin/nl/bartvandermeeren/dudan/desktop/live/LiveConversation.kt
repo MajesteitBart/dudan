@@ -276,7 +276,7 @@ internal class LiveConversation(
                                 throw cancel
                             } catch (_: Exception) {
                                 // Only retryable socket events authorize another connection.
-                                // A broken factory must not spin up a new client every 300 ms.
+                                // A broken factory must not spin up a new client on every restart.
                                 return@superviseLiveLoop stop(ConversationState.Notice.Connection)
                             }
                         } else if (state.value.connected && !state.value.paused && !state.value.localOnly) {
@@ -554,7 +554,7 @@ internal class LiveConversation(
                 // or cancel an accepted task when only the recognizer went away.
                 contextRefresh?.cancel()
                 retriedAt = now
-                lostTranscript = event.failure == SpeechFailure.TranscriptTimeout
+                lostTranscript = event.failure == SpeechFailure.TranscriptTimeout || unfinished.isNotEmpty()
                 connection++
                 orderOffset = sequence
                 resetCues()

@@ -64,6 +64,24 @@ class LiveLivenessTest {
         }
     }
 
+    @Test fun repeatedFailuresBackOffToFiveSecondsAndResetAfterASustainedRun() = runTest {
+        val starts = mutableListOf<Long>()
+        val job = backgroundScope.launch {
+            superviseLiveLoop(null, "watchdog", testScheduler.timeSource) {
+                starts += testScheduler.currentTime
+                if (starts.size == 8) delay(6_000)
+                if (starts.size == 10) awaitCancellation()
+                error("failed attempt")
+            }
+        }
+        advanceTimeBy(30_000)
+        job.cancelAndJoin()
+        assertEquals(
+            listOf(300L, 600L, 1_200L, 2_400L, 4_800L, 5_000L, 5_000L, 6_300L, 600L),
+            starts.zipWithNext { a, b -> b - a },
+        )
+    }
+
     @Test fun windowTimeoutAndAnotherStalledLookupCannotDelayReconnection() = runTest {
         var checks = 0
         var lookups = 0
@@ -141,6 +159,31 @@ class LiveLivenessTest {
         assertFalse("watchdog.restart" in events())
     }
 
+    private fun assertRepeatPrompt(session: LiveConversation) {
+        assertEquals(liveText(
+            "I’m listening again. Please repeat what I missed.",
+            "Ik luister weer. Herhaal wat ik heb gemist.",
+        ), agentBarState(session.state.value, null, null)?.text)
+    }
+
+    @Test fun connectionDropMidSentenceAsksForARepeatOnceListeningAgain() = runTest {
+        val session = begin()
+        val send = callbacks.single()
+        send(SpeechEvent.Partial("While we", "unfinished", turnSeq = 1))
+        runCurrent()
+        assertEquals("While we", session.state.value.transcript)
+        send(SpeechEvent.Error("lost", SpeechFailure.Connection))
+        runCurrent()
+        assertFalse(session.state.value.connected)
+        assertTrue(session.state.value.transcript.isEmpty())
+        assertTrue(session.state.value.reply.isEmpty())
+        advanceTimeBy(1_100)
+        assertTrue(session.state.value.connected)
+        assertRepeatPrompt(session)
+        session.stop()
+        trace.stop("test")!!.join()
+    }
+
     @Test fun threeAcknowledgedTurnsWithoutFinalsReplaceTheSocketOnceWithoutAudioReplay() = runTest {
         val sockets = mutableListOf<RealtimeSpeechTest.Session>()
         val session = begin(speech = { callback ->
@@ -171,10 +214,7 @@ class LiveLivenessTest {
         assertEquals(1, stages.count { it == "speech.error.TranscriptTimeout" })
         assertEquals(1, stages.count { it == "speech.reconnect" })
         assertTrue(session.state.value.connected)
-        assertEquals(liveText(
-            "I’m listening again. Please repeat what I missed.",
-            "Ik luister weer. Herhaal wat ik heb gemist.",
-        ), agentBarState(session.state.value, null, null)?.text)
+        assertRepeatPrompt(session)
         assertTrue(sockets.last().sent.none { it.requiredText("type").startsWith("input_audio_buffer.") })
         session.stop()
         assertEquals(1, events().count { it == "speech.socket.restart" })
