@@ -159,6 +159,45 @@ class LiveInputTargetTest {
         }
     }
 
+    @Test fun plannerElementUsesOneInspectionWithoutASecondFrameOrValidationRpc() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val native = FakeLiveHelper(frame, capabilities = setOf("target_guard", "target_region", "uia")).apply {
+            uiElements += chart.copy(centerX = 14, centerY = 12, runtimeId = 92)
+            validateUiHandler = { _, _, _, _, _ -> error("Duplicate point validation") }
+            start()
+        }
+        val points = mutableListOf<Pair<Int, Int>>()
+        val desktop = object : LiveHelper by native {
+            override suspend fun inspectTarget(
+                gen: Long, point: Pair<Int, Int>?, prior: Long?, controlType: String?,
+            ): LiveInputTarget {
+                if (point != null) {
+                    points += point
+                    assertEquals("button", controlType)
+                }
+                return observed.copy(gen = gen, runtimeId = 92, dialog = "")
+            }
+
+            override suspend fun snapshot(maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?) =
+                error("Unexpected full-frame check")
+        }
+        val script = LiveMorningJourneyTest.Script()
+        script.responses.add("click_el 4\ndone \"Opened\"")
+        val http = OkHttpClient.Builder().addInterceptor(script).build()
+        val controller = LiveSessionController(
+            scope, desktop, LocalHeuristicDecisionBackend(), StreamingPlanner(http, preferWebSocket = false),
+            SpeechTranscriber(http), prefsProvider = { LivePrefs(enabled = true, openAiApiKey = "fixture") },
+        )
+        try {
+            controller.runCommandPipeline("Bring the tide chart in Pelagic Atlas into view.", sttMs = 0L)
+            assertEquals(listOf(14 to 12), points)
+            assertEquals(listOf("click:14,12:left:1"), native.actions.filter { it.startsWith("click:") })
+        } finally {
+            controller.stopService()
+            scope.cancel()
+        }
+    }
+
     @Test fun keyboardUsesFocusAndTheContainerCanChangeTheRisk() = runTest {
         val key = LiveCommand.Press("enter", label = "Tides")
         val focus = chart.copy(focused = true)
@@ -243,6 +282,19 @@ class LiveInputTargetTest {
         assertNotEquals(original.activeWindow, screen.activeWindow)
         // A separate command still needs a fresh plan.
         stale { editor.plannedInputTarget(command, original, listOf(field), null, 31, plan) }
+    }
+
+    @Test fun directSelectionAlsoUsesTheSameSingleNativeHit() = runTest {
+        val direct = object : LiveHelper by helper {
+            override val capabilities = setOf("target_guard", "target_region")
+            override suspend fun validateUiElement(
+                hwnd: Long?, x: Int?, y: Int?, name: String?, controlType: String?, timeoutMs: Long,
+            ): ValidateUiElementResult = error("Redundant validation")
+        }
+        val selection = chart.copy(centerX = 8, centerY = 8)
+        val checked = direct.checkControl(UiElementListResult(hwnd = 12, elements = listOf(selection)), selection, 31)
+        assertEquals(observed, checked.inspected)
+        assertEquals(Triple(31L, 8 to 8, null), requests.single())
     }
 
     @Test fun directClickMustStillMatchTheOriginallySelectedControl() = runTest {

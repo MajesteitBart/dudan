@@ -11,6 +11,9 @@ import kotlinx.serialization.json.*
 
 private const val STALE_TARGET = "stale frame: input target changed"
 
+internal val LiveHelper.supportsTargetRegion: Boolean
+    get() = "target_guard" in capabilities && "target_region" in capabilities
+
 internal suspend fun HelperFrame.sameTargetOffMain(other: HelperFrame): Boolean =
     withContext(Dispatchers.Default) { sameApprovalTarget(other) }
 
@@ -157,9 +160,15 @@ internal suspend fun LiveHelper.plannedInputTarget(
             .minByOrNull { it.rect.width.toLong() * it.rect.height }
     }
     if (expected != null) check(target.matches(expected, point)) { STALE_TARGET }
+    // Older helpers have no ticket-bound visual evidence. Keep their full
+    // comparison until both ends of the protocol have been upgraded.
+    if (!supportsTargetRegion) checkFullTarget(frame)
+    return target
+}
+
+internal suspend fun LiveHelper.checkFullTarget(frame: HelperFrame) {
     val fresh = snapshot(LIVE_FRAME_WIDTH, LIVE_FRAME_QUALITY, includeWindows = false, monitor = frame.monitorIndex)
     check(frame.sameTargetOffMain(fresh)) { STALE_TARGET }
-    return target
 }
 
 internal suspend fun LiveHelper.validatedClickTarget(

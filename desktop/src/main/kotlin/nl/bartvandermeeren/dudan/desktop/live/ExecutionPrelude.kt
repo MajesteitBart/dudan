@@ -31,7 +31,9 @@ internal fun CoroutineScope.prepareExecution(
     }
 }
 
-internal data class CheckedControl(val x: Int, val y: Int, val lease: TurnLease?, val uiaMs: Long)
+internal data class CheckedControl(
+    val x: Int, val y: Int, val lease: TurnLease?, val uiaMs: Long, val inspected: LiveInputTarget?,
+)
 
 /** UIA and foreground checks are independent. Neither one alone permits a click. */
 internal suspend fun LiveHelper.checkControl(
@@ -39,7 +41,7 @@ internal suspend fun LiveHelper.checkControl(
     target: HelperUiElement,
     generation: Long,
 ): CheckedControl = coroutineScope {
-    val result = async {
+    val result = if (supportsTargetRegion) null else async {
         try {
             validateUiElement(
                 hwnd = before.hwnd.takeIf { it != 0L },
@@ -55,8 +57,15 @@ internal suspend fun LiveHelper.checkControl(
         }
     }
     val lease = if (supportsLease) authorizeTurn(generation, maxSteps = 1, ttlMs = 8_000L, allowHwndChange = false) else null
-    val check = result.await()
-    if (!check.matchesTarget(target)) error(if (check.reason?.contains("timeout", true) == true) "validation_timeout" else "stale_target")
     if (before.hwnd != 0L && lease != null && lease.foregroundHwnd != before.hwnd) error("stale_target")
-    CheckedControl(check.element?.centerX ?: target.centerX, check.element?.centerY ?: target.centerY, lease, check.uiaMs)
+    val check = result?.await()
+    if (check != null && !check.matchesTarget(target)) {
+        error(if (check.reason?.contains("timeout", true) == true) "validation_timeout" else "stale_target")
+    }
+    val x = check?.element?.centerX ?: target.centerX
+    val y = check?.element?.centerY ?: target.centerY
+    val started = System.nanoTime()
+    val inspected = validatedClickTarget(generation, x, y, target.name, before)
+    if (check == null && inspected == null) error("stale_target")
+    CheckedControl(x, y, lease, (check?.uiaMs ?: 0L) + (System.nanoTime() - started) / 1_000_000, inspected)
 }

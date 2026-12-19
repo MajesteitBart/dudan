@@ -1548,7 +1548,7 @@ class NativeHelperClient internal constructor(
 
     companion object {
         private const val EXE_NAME = "dudan-live-helper.exe"
-        private val TRACE_OBSERVATIONS = setOf("list_ui_elements", "find_ui_element", "validate_ui_element", "list_windows")
+        private val TRACE_OBSERVATIONS = setOf("list_ui_elements", "find_ui_element", "validate_ui_element", "inspect_target", "list_windows")
         private val GUARDED_INPUT_COMMANDS = setOf(
             "reflex_el",
             "click", "move", "drag", "stroke", "scroll", "type_text", "press",

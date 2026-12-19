@@ -60,7 +60,7 @@ class HelperTransportTest {
         @Volatile var surviveShutdown = false
 
         init {
-            replies.line("""{"event":"ready","control_thread":$tid,"guard_version":1,"capabilities":["target_guard","frame_privacy","authorize_turn"]}""")
+            replies.line("""{"event":"ready","control_thread":$tid,"guard_version":1,"capabilities":["target_guard","target_region","frame_privacy","authorize_turn"]}""")
         }
 
         private fun PipedOutputStream.line(text: String) {
@@ -97,6 +97,7 @@ class HelperTransportTest {
                 val gen = request["gen"]
                 val data = when (cmd) {
                     "authorize_turn" -> """{"lease_id":42,"gen":$gen}"""
+                    "inspect_target" -> """{"token":16,"gen":$gen,"hwnd":12,"foreground":12,"leaf":"Icon","name":"Depth","role":"button","dialog":"","runtime_id":7,"rect":{"x":4,"y":2,"width":20,"height":20}}"""
                     "desktop_unlocked" -> """{"unlocked":true}"""
                     else -> "{}"
                 }
@@ -207,6 +208,55 @@ class HelperTransportTest {
         } finally {
             client.close()
         }
+    }
+
+    @Test(timeout = 15_000) fun proposalToClickRequestUsesOnePointProbeAndNoSnapshot() = runBlocking {
+        // Real JSONL transport and trace timestamps. The in-memory peer adds
+        // no UIA latency and cannot construct a native desktop service.
+        val pipe = FakeProcess(35)
+        val client = client(pipe)
+        val trace = LiveTrace(this, folder.root)
+        val frame = HelperFrame(frameId = 21, foregroundHwnd = 12)
+        val element = HelperUiElement(7, "Depth", "button", HelperRect(4, 2, 20, 20),
+            centerX = 14, centerY = 12, hwnd = 12, runtimeId = 7)
+        val command = LiveCommand.ClickElement(element.id)
+        val count = 100
+        try {
+            assertTrue(client.start())
+            client.setActing(true, 9)
+            trace.start(LivePrefs())
+            val span = checkNotNull(trace.span(1))
+            withContext(span.context() + GoalExecution(1) { true }) {
+                repeat(count) {
+                    val lease = client.authorizeTurn(9, maxSteps = 1, sourceFrame = frame.frameId)
+                    span.event("command.proposed", "line" to "click_el 7")
+                    val target = client.plannedInputTarget(command, frame, listOf(element), 14 to 12, 9,
+                        InputObservation(frame.frameId, 9, null))
+                    client.guardedLeaseStep(lease, 9) {
+                        withInputTarget(target) { client.click(14, 12, "left", 1, CursorSpeed.Normal, 9) }
+                    }
+                }
+            }
+        } finally {
+            client.close()
+            trace.stop("done")?.join()
+        }
+        assertEquals(count, pipe.commands.count { it == "inspect_target" })
+        assertEquals(count, pipe.commands.count { it == "click" })
+        assertFalse(pipe.commands.any { it == "snapshot" || it == "validate_ui_element" })
+        val events = trace.latest.value!!.resolve("events.jsonl").readLines().map { Json.parseToJsonElement(it).jsonObject }
+        val proposed = events.filter { it["event"] == JsonPrimitive("command.proposed") }
+        val clicks = events.filter { it["event"] == JsonPrimitive("helper.request") &&
+            it.getValue("payload").jsonObject["cmd"] == JsonPrimitive("click") }
+        assertEquals(count, proposed.size)
+        assertEquals(count, clicks.size)
+        val gaps = proposed.zip(clicks) { start, end ->
+            assertEquals(JsonPrimitive(16), end.getValue("payload").jsonObject["target_token"])
+            end.getValue("offsetMs").jsonPrimitive.long - start.getValue("offsetMs").jsonPrimitive.long
+        }.sorted()
+        println("Synthetic proposal to click request ms n=$count mean=${gaps.average()} " +
+            "median=${gaps[49]} p95=${gaps[94]} max=${gaps.last()}")
+        assertTrue(gaps.toString(), gaps.first() >= 0 && gaps[94] < 15)
     }
 
     @Test(timeout = 10_000) fun launchTimeoutAfterActivationIsUncertainAndNeverRepeated() = runBlocking {

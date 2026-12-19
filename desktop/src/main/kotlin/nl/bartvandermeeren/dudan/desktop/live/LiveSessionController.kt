@@ -2059,10 +2059,9 @@ class LiveSessionController(
             checkExecutionCurrent(execGen)
             helper.setActing(true, gen = myActionGen)
             safeOverlayIfCurrent(execGen, "acting", taskTitle, monitor = lastCapturedMonitor)
-            val (x, y, lease, validationMs) = helper.checkControl(before, target, myActionGen)
+            val (x, y, lease, validationMs, checkedTarget) = helper.checkControl(before, target, myActionGen)
             captureMs = before.uiaMs + validationMs
             checkExecutionCurrent(execGen)
-            val checkedTarget = helper.validatedClickTarget(myActionGen, x, y, label, before)
             suspend fun clickIfCurrent() {
                 if (checkedTarget != null && !controls.isCurrent(before)) error("stale frame: controls changed")
                 withInputTarget(checkedTarget) { helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen) }
@@ -3310,26 +3309,32 @@ class LiveSessionController(
                 reobserve(run, ExecutionIssue.rejected("missing_target", rawLine))
                 return
             }
-            val check = try {
-                helper.validateUiElement(
-                    hwnd = el.hwnd.takeIf { it != 0L } ?: frame.foregroundHwnd.takeIf { it != 0L },
-                    x = el.centerX,
-                    y = el.centerY,
-                    name = el.name,
-                    controlType = el.controlType,
-                    timeoutMs = 50L,
-                )
-            } catch (e: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                reobserve(run, ExecutionIssue.rejected("timeout", rawLine))
-                return
+            // The point inspection returns the native ID, role and unclipped
+            // bounds. Use that single hit for both validation and risk checks.
+            if (helper.supportsTargetRegion) {
+                resolvedElementPoint = el.centerX to el.centerY
+            } else {
+                val check = try {
+                    helper.validateUiElement(
+                        hwnd = el.hwnd.takeIf { it != 0L } ?: frame.foregroundHwnd.takeIf { it != 0L },
+                        x = el.centerX,
+                        y = el.centerY,
+                        name = el.name,
+                        controlType = el.controlType,
+                        timeoutMs = 50L,
+                    )
+                } catch (e: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    reobserve(run, ExecutionIssue.rejected("timeout", rawLine))
+                    return
+                }
+                if (!check.matchesTarget(el)) {
+                    val reason = if (check.reason?.contains("timeout", true) == true) "timeout" else "stale_target"
+                    reobserve(run, ExecutionIssue.rejected(reason, rawLine))
+                    return
+                }
+                resolvedElementPoint = check.element?.let { it.centerX to it.centerY } ?: (el.centerX to el.centerY)
             }
-            if (!check.matchesTarget(el)) {
-                val reason = if (check.reason?.contains("timeout", true) == true) "timeout" else "stale_target"
-                reobserve(run, ExecutionIssue.rejected(reason, rawLine))
-                return
-            }
-            resolvedElementPoint = check.element?.let { it.centerX to it.centerY } ?: (el.centerX to el.centerY)
             resolvedElementLabel = el.name
         }
 
@@ -3357,6 +3362,11 @@ class LiveSessionController(
             val risky = timedSend || target?.riskyFor(cmd) == true ||
                 (!preparing && (run.sendingMessage || run.decisionRisk == ActionRisk.Irreversible)) ||
                 (resolvedElementLabel != null && CommandDslParser.isRiskyLabel(resolvedElementLabel))
+            if (target != null && helper.supportsTargetRegion &&
+                cmd.requiresLiveApproval(risky, frame.activeWindow)
+            ) {
+                helper.checkFullTarget(frame)
+            }
             var usedApproval = false
             val (inputFrame, lease) = when {
                 !isNativeInput(cmd) -> null to null
