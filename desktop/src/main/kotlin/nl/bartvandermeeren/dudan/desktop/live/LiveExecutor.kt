@@ -12,10 +12,11 @@ import nl.bartvandermeeren.dudan.desktop.liveText
 enum class PlannerStage { Direct, Plan, Select, Verify }
 internal data object RequestReplan : LiveCommand
 
-/** Per goal. A plan describes outcomes, never reusable ids, coordinates or permission to act. */
+/** Per execution run. A plan describes outcomes, never reusable ids, coordinates or permission to act. */
 internal class LiveExecutor(
     private val planner: StreamingPlanner,
     private val progress: PlannerProgress = PlannerProgress(),
+    val budget: PlannerCallBudget = PlannerCallBudget(),
 ) {
     private var plan = ""
     private val resumedPending = progress.needsResumeCheck || progress.guardAnsweredInput
@@ -101,7 +102,7 @@ internal class LiveExecutor(
     fun repeatsCheckpoint(key: LiveCommand, navigation: Boolean) =
         resuming && (!navigation || resumedPending) && progress.wouldRepeat(key, observation, resumedPending)
     val hasPendingCheck get() = pending.isNotEmpty()
-    val atCallLimit get() = progress.calls >= progress.limit
+    val atCallLimit get() = budget.calls >= budget.limit
     val needsProof get() = noProgress >= MAX_STALLED_ROUNDS
 
     // A round at the boundary may still dispatch an input. Give it a fresh observation
@@ -117,7 +118,7 @@ internal class LiveExecutor(
         noProgress = 0
     }
 
-    fun pause(goal: String, reason: String, canResume: Boolean) = progress.pause(goal, plan, reason, canResume)
+    fun pause(goal: String, reason: String, canResume: Boolean) = progress.pause(goal, plan, reason, canResume, budget)
 
     private fun completion(elapsedMs: Long) = PlannerEvent.Command(LiveCommand.Done(
         liveText("Task complete.", "Taak afgerond."),
@@ -129,7 +130,7 @@ internal class LiveExecutor(
 
     fun traceCalls() {
         LiveTrace.current()?.event("executor.calls",
-            "taskCalls" to progress.calls, "limit" to progress.limit, "confirmed" to progress.confirmed,
+            "runCalls" to budget.calls, "limit" to budget.limit, "confirmed" to progress.confirmed,
             "planner" to (calls.getOrDefault(PlannerStage.Direct, 0) + calls.getOrDefault(PlannerStage.Plan, 0)),
             "selector" to calls.getOrDefault(PlannerStage.Select, 0),
             "verifier" to calls.getOrDefault(PlannerStage.Verify, 0))
@@ -270,7 +271,7 @@ internal class LiveExecutor(
         val fast = prefs.copy(plannerModel = LivePrefs.DEFAULT_DECISION_MODEL, plannerReasoningEffort = "none")
         suspend fun check(check: PlannerRequest, model: LivePrefs): List<PlannerEvent> {
             count(check.stage)
-            val events = planner.streamPlan(check, model, progress).toList()
+            val events = planner.streamPlan(check, model, budget).toList()
             events.forEach { if (it !is PlannerEvent.Command) observe(check, model, it) }
             return events
         }
@@ -306,7 +307,7 @@ internal class LiveExecutor(
         val stepCheck = if (pending.isNotEmpty() && issue?.uncertain != true)
             verificationRequest(request).copy(stepCheck = true, plan = plan) else null
         // Spend the last call on the result, never on a speculative selection.
-        if (stepCheck != null && progress.calls == progress.limit - 1) return verify(null) != Check.Handled
+        if (stepCheck != null && budget.calls == budget.limit - 1) return verify(null) != Check.Handled
 
         // A fast check can veto the next input or request a full review. It can never
         // approve completion. Defer credit until we know if a full review is needed.
@@ -336,7 +337,7 @@ internal class LiveExecutor(
             supervisorScope {
                 // Both requests use this observation. Buffer proposals until the fast check
                 // returns. No controller callbacks run concurrently.
-                val events = planner.streamPlan(request, prefs, progress).produceIn(this)
+                val events = planner.streamPlan(request, prefs, budget).produceIn(this)
                 // Never wait on a stale plan for the next observation. Only the controller
                 // can consume trailing hints, with input disabled for the rest of the turn.
                 suspend fun drain() {
@@ -402,7 +403,7 @@ internal class LiveExecutor(
         if (plan.isEmpty()) {
             val planning = request.copy(stage = PlannerStage.Plan)
             count(planning.stage)
-            val events = planner.streamPlan(planning, prefs, progress).toList()
+            val events = planner.streamPlan(planning, prefs, budget).toList()
             events.forEach { if (it !is PlannerEvent.Command) observe(planning, prefs, it) }
             val result = events.filterIsInstance<PlannerEvent.Command>().singleOrNull()
             when (val command = result?.command) {
@@ -421,7 +422,7 @@ internal class LiveExecutor(
             sourceJpeg = request.sourceJpeg.takeIf { request.inspectedRegion != null })
         count(select.stage)
         val (choices, checks) = coroutineScope {
-            val proposal = async { planner.streamPlan(select, fast, progress).toList() }
+            val proposal = async { planner.streamPlan(select, fast, budget).toList() }
             val checks = stepCheck?.let { check(it, fast) }
             proposal.await() to checks
         }

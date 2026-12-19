@@ -199,7 +199,7 @@ class StreamingPlanner(
 
     // One clock spans the handshake, transport fallback and compact retry. Cancelling this
     // scope interrupts both channel receives and blocked HTTP reads via the reader job.
-    private inner class RequestClock(val progress: PlannerProgress?, private val queuedAt: Long) {
+    private inner class RequestClock(val budget: PlannerCallBudget?, private val queuedAt: Long) {
         private val started = System.nanoTime()
         private val firstToken = CompletableDeferred<Unit>()
         @Volatile private var lastToken = started
@@ -236,10 +236,10 @@ class StreamingPlanner(
 
     fun streamPlan(request: PlannerRequest, prefs: LivePrefs): Flow<PlannerEvent> = streamPlan(request, prefs, null)
 
-    internal fun streamPlan(request: PlannerRequest, prefs: LivePrefs, progress: PlannerProgress?): Flow<PlannerEvent> = channelFlow {
+    internal fun streamPlan(request: PlannerRequest, prefs: LivePrefs, budget: PlannerCallBudget?): Flow<PlannerEvent> = channelFlow {
         val queuedAt = System.nanoTime()
         withContext(Dispatchers.IO) {
-            val clock = RequestClock(progress, queuedAt)
+            val clock = RequestClock(budget, queuedAt)
             val watchdog = launch(Dispatchers.Default) { clock.watch(request.iteration) }
             try {
                 streamWithRetry(request, prefs, clock).collect {
@@ -356,7 +356,7 @@ class StreamingPlanner(
         var trace: TraceCall? = null
         var outcome = "cancelled"
         try {
-            clock.progress?.reserve()
+            clock.budget?.reserve()
             val (payload, sent, frames) = FramePrivacy.submitPlan(request) { plan ->
                 plan.requireGestureViews()
                 val body = buildJsonObject {
@@ -567,7 +567,7 @@ class StreamingPlanner(
         var cachedTok: Long? = null
         val lineBuf = StringBuilder()
 
-        clock.progress?.reserve()
+        clock.budget?.reserve()
         val client = clock.timing?.let { streamClient.newBuilder().eventListener(it).build() } ?: streamClient
         val (payload, call, frames) = FramePrivacy.submitPlan(request) { plan ->
             plan.requireGestureViews()

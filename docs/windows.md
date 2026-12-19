@@ -117,7 +117,7 @@ After acting, Live checks each requested outcome before reporting completion. It
 
 If Live stops seeing progress or the planner times out, it tells you how many actions it could verify. In a hands-free conversation, say “continue” to have Live check the current screen and pick up the unfinished work. A new task or ending screen sharing clears the checkpoint.
 
-Live stops a desktop task after 512 planner calls, including checks and retries. At that limit, start a new task for the remaining work. There is no session spending limit. Live settings show the session's planner calls, screenshots sent and estimated cost. The estimate uses local rates and can differ from your provider's bill. Stop Live when you're finished.
+Live pauses after 512 planner calls in one run, including checks and retries. A correction or a request to continue starts a new run and keeps the task checkpoint. There is no session spending limit. Live settings show the session's planner calls, screenshots sent and estimated cost. The estimate uses local rates and can differ from your provider's bill. Stop Live when you're finished.
 
 In **Settings > Dudan Live > Advanced**, **Outgoing data this session** groups text, audio and images by destination. The number in parentheses counts items. Audio goes out in small chunks. The byte counts cover the data Live submits, including encoded images and repeated attempts. They exclude network headers. Clark counts cover the assignment passed to chat. A count does not confirm delivery.
 
