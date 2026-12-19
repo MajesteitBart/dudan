@@ -150,8 +150,8 @@ data class RealtimeSpeechConfig(
     val keywords: List<String> = DEFAULT_KEYWORDS,
     val noiseReduction: NoiseReductionMode? = NoiseReductionMode.NearField,
     val endpointing: EndpointingConfig = EndpointingConfig(),
-    /** Java Sound ring buffer size in 20 ms frames (5 = 100 ms; lower than 200 ms reduces capture lag). */
-    val audioBufferFrames: Int = 5,
+    /** Request room for one 20 ms read and one spare frame. The driver may allocate more. */
+    val audioBufferFrames: Int = DEFAULT_CAPTURE_FRAMES,
     /** Coalesce pre-roll + onset audio into a single WebSocket append message on utterance start. */
     val coalescePreRoll: Boolean = true,
     /** Optional normalized audio level callback (`0f..1f`) for visual feedback (e.g. Live overlay orb). */

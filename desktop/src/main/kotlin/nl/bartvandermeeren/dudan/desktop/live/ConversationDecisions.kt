@@ -88,6 +88,8 @@ data class ConversationContext(
     val decisionDeadlineNanos: Long? = null,
     /** Original request behind the preceding turn's still-open, routine clarification. */
     val clarifiedRequest: String = "",
+    /** A complete local reading still has only partial authority until cloud reconciliation. */
+    val provisionalFinal: Boolean = false,
 )
 
 internal fun ConversationContext.expiredQuestion() =
@@ -314,6 +316,9 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     missingDetail = detail,
                     resumeFromObservation = provider != "openai-decisions" && intent == ConversationIntent.Replace &&
                         answer["checkRestatement"] == JsonPrimitive(true),
+                    provisionalStep = if (ctx.provisionalFinal && provider != "openai-decisions") {
+                        answer["step"]?.jsonPrimitive?.content?.let(ProvisionalStep::valueOf)
+                    } else null,
                     clarifyClark = provider != "openai-decisions" && intent == ConversationIntent.Clarify &&
                         answer["clarifyClark"] == JsonPrimitive(true),
                 )

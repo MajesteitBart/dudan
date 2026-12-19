@@ -12,6 +12,7 @@ import kotlin.math.sqrt
 
 internal const val REALTIME_RATE = 24_000
 internal const val REALTIME_FRAME_MS = 20
+internal const val DEFAULT_CAPTURE_FRAMES = 2
 internal const val FRAME_BYTES = REALTIME_RATE * 2 / (1_000 / REALTIME_FRAME_MS) // 20 ms of mono PCM16-LE (960 bytes)
 
 /** Unnormalized PCM16 RMS, shared by the independent cloud and local voice detectors. */
@@ -176,7 +177,7 @@ internal class RealtimeJavaSound private constructor(
 ) : RealtimeMicrophone {
     constructor(
         preferredDevice: String = "",
-        bufferFrames: Int = 5,
+        bufferFrames: Int = DEFAULT_CAPTURE_FRAMES,
     ) : this(
         lineOpener = { format, bufferBytes ->
             val line = LiveAudioDevices.resolveTargetDataLine(preferredDevice, format)
@@ -197,7 +198,7 @@ internal class RealtimeJavaSound private constructor(
 
     constructor(
         input: TargetDataLine,
-        bufferFrames: Int = 5,
+        bufferFrames: Int = DEFAULT_CAPTURE_FRAMES,
     ) : this(
         lineOpener = { format, bufferBytes ->
             input.open(format, bufferBytes)
@@ -389,7 +390,7 @@ internal class RealtimeVoiceDetector(
         }
     }
 
-    fun capture(frame: ByteArray, rms: Double = frameRms(frame)) {
+    fun capture(frame: ByteArray, rms: Double = frameRms(frame), capturedMs: Long = now()) {
         require(frame.size == FRAME_BYTES)
         recentRms += (rms - recentRms) * 0.05
         onLevel?.let { cb ->
@@ -418,9 +419,8 @@ internal class RealtimeVoiceDetector(
                 pushLead(frame, maxSize = config.preRollFrames + voiced)
                 return
             }
-            val currentNow = now()
             val onsetLeadMs = (voiced - 1).toLong() * REALTIME_FRAME_MS
-            speechStartMs = if (currentNow > onsetLeadMs) currentNow - onsetLeadMs else currentNow
+            speechStartMs = if (capturedMs > onsetLeadMs) capturedMs - onsetLeadMs else capturedMs
             speechEndMs = 0L
             voicedFrames = voiced
             frames = 1
@@ -457,7 +457,7 @@ internal class RealtimeVoiceDetector(
         }
 
         if (quiet == 0) {
-            speechEndMs = now()
+            speechEndMs = capturedMs
         }
         quiet++
 

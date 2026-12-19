@@ -584,8 +584,8 @@ fun LiveSettingsSection(vm: MainViewModel) {
                     Toggle(
                         liveText("Recognize speech on this PC", "Spraak herkennen op deze pc"),
                         liveText(
-                            "Catch interruptions and keep local commands working if OpenAI reaches its spending limit. Applies from the next session.",
-                            "Herken onderbrekingen en blijf lokale opdrachten uitvoeren als de uitgavenlimiet bij OpenAI is bereikt. Geldt vanaf de volgende sessie.",
+                            "Catch interruptions and keep local commands working at the OpenAI spending limit. If you use Jev, Live can send it a preliminary transcript to scroll or switch windows sooner. Applies from the next session.",
+                            "Herken onderbrekingen en blijf lokale opdrachten gebruiken bij de uitgavenlimiet van OpenAI. Gebruik je Jev? Dan kan Live alvast een transcript naar Jev sturen om sneller te scrollen of van venster te wisselen. Geldt vanaf de volgende sessie.",
                         ),
                         live.localSpeechCues,
                     ) { on -> vm.update { setLivePrefs { it.copy(localSpeechCues = on) } } }

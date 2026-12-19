@@ -156,6 +156,8 @@ internal class LiveConversation(
     private var lastInstruction = ""
     private var accepted = 0L
         set(value) {
+            if (value > field) unfinished.values.filter { it.number < value && it.localText != null }
+                .forEach { revokeLocal(it) }
             field = value
             if ((heldGoal?.order ?: value) < value) heldGoal = null
             // Acknowledgements never advance this boundary. A real correction can retire a
@@ -169,7 +171,9 @@ internal class LiveConversation(
         speech(transcript, false, id, clause, order, revision, stable = transcript,
             earlyActionableClause = clause, isLikelySensitive = sensitive)
     }
-    private val unfinished = mutableMapOf<String, Utterance>()
+    // At most one local reading can precede its server ID. Bind it by the socket's
+    // commit sequence, never by arrival order or similarity between two requests.
+    private val unfinished = mutableMapOf<String?, Utterance>()
     private var expiredTurn: Pair<String, Utterance>? = null
     private val completed = mutableSetOf<String>()
     @Volatile private var cachedOpenWindows: List<String> = emptyList()
@@ -195,6 +199,7 @@ internal class LiveConversation(
         var omitSpeech = approval?.sendMessage == false
         var revision = 0
         var latest = ""
+        var localText: String? = null
         var dictationGoal: Long? = null
         var focusUncertain = false
         var focusedHwnd: Long? = null
@@ -548,8 +553,14 @@ internal class LiveConversation(
                 }
                 startContextRefresh()
             }
+            is SpeechEvent.ProvisionalFinal -> LiveTrace.withSpan(debugTrace?.span(speechOrder(event.turnSeq))) {
+                proposeLocal(event)
+            }
+            is SpeechEvent.ProvisionalRetraction -> unfinished.values
+                .firstOrNull { it.number == speechOrder(event.turnSeq) }?.let(::revokeLocal)
             is SpeechEvent.Partial -> {
                 if (state.value.paused) return
+                bindLocal(event.itemId, event.turnSeq)
                 if (event.expired) return expireSpeech(event)
                 reconcileClause(event.clauseUpdate)
                 val provisional = event.clauseUpdate?.takeIf { it.state == SpeechClause.State.Provisional }?.text
@@ -573,6 +584,7 @@ internal class LiveConversation(
             }
             is SpeechEvent.Final -> {
                 if (state.value.paused) return
+                bindLocal(event.itemId, event.turnSeq)
                 if (event.recovered && !restoreExpiredTurn(event)) return
                 reconcileClause(event.clauseUpdate)
                 with(event.timing) {
@@ -606,6 +618,8 @@ internal class LiveConversation(
                 connection++
                 orderOffset = sequence
                 resetCues()
+                provisional.discard()
+                unfinished.values.forEach { revokeLocal(it) }
                 unfinished.values.forEach { it.focusing?.cancel() }
                 unfinished.clear()
                 completed.clear()
@@ -623,6 +637,100 @@ internal class LiveConversation(
     }
 
     private fun speechOrder(order: Long) = if (order > 0) order + orderOffset else 0L
+
+    private fun bindLocal(id: String, seq: Long) {
+        val turn = unfinished[null] ?: return
+        if (turn.number == speechOrder(seq) && id.isNotBlank()) {
+            unfinished.remove(null)
+            unfinished[id] = turn
+        }
+    }
+
+    private fun proposeLocal(event: SpeechEvent.ProvisionalFinal) {
+        val number = speechOrder(event.turnSeq)
+        val text = event.text.trim()
+        val settings = prefs ?: return
+        if (!settings.localSpeechCues || localCommandsOnly || !state.value.connected ||
+            settings.conversationProvider == ConversationProvider.OpenAi ||
+            (settings.openRouterApiKey.isBlank() &&
+                (settings.conversationProvider != ConversationProvider.Automatic || settings.typeSafeApiKey.isBlank())) ||
+            number <= accepted || number < sequence || event.timing.speechStartMs <= takeoverAtMonoMs ||
+            text.isEmpty() || text.length > 2000 || codeResponsePrefix.containsMatchIn(text) ||
+            addressed.containsMatchIn(text) || BilingualClauseAnalyzer.requiresFinal(text)
+        ) return
+        val existing = unfinished.values.singleOrNull { it.number == number }
+        if (existing == null && (number <= sequence || unfinished.isNotEmpty())) return
+        val turn = existing ?: Utterance(number, approvals.pending.value, nowMs(), debugTrace?.span(number))
+        fun eligible() = state.value.connected && state.value.sharing && !state.value.paused && !acting() &&
+            state.value.thinking == 0 && state.value.pendingQuestion.isBlank() &&
+            turn.approval == null && approvals.pending.value == null && !turn.omitSpeech &&
+            !turn.takenOver && turn.earlyGeneration == null &&
+            !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) && parsingRule == null &&
+            ruleEngine.allRules().isEmpty() && !memory.task.dictating && !memory.task.sendingMessage &&
+            number >= sequence && number > accepted
+        if (!eligible() || turn.localText != null || turn.focusing != null ||
+            !transcriptKey(text).startsWith(transcriptKey(turn.latest))
+        ) return
+        if (existing == null) {
+            sequence = number
+            expiredTurn = null
+            unfinished[null] = turn
+        }
+        turn.localText = text
+        if (event.timing.committedMs > 0) turn.committedEndMs = event.timing.speechEndMs
+        turn.span?.event("speech.provisional", "fromSpeechEndMs" to event.timing.fromSpeechEndMs)
+        provisional.discard(number)
+        provisional.offer(number, text) {
+            launchRoute outer@{
+                if (!eligible()) return@outer
+                val decision = decide(text, turn, stableClause = text, provisionalFinal = true)
+                ensureActive()
+                val step = decision.provisionalStep ?: return@outer
+                if (decision.intent != ConversationIntent.Start || decision.risk != ActionRisk.Safe ||
+                    !decision.forMe || decision.route != LiveRoute.ScreenAction || !eligible()
+                ) return@outer
+                // A matching final joins an input already underway, but never waits
+                // for this speculative decision. A mismatch revokes the operator.
+                turn.focusing = launchRoute {
+                    if (!eligible()) return@launchRoute
+                    runProvisionalStep(turn, text, step, ::eligible)
+                }
+            }
+        }
+    }
+
+    private suspend fun runProvisionalStep(
+        turn: Utterance, text: String, step: ProvisionalStep, eligible: () -> Boolean,
+    ) {
+        fun begin() {
+            accepted = turn.number
+            turn.beginStep(generation)
+            turn.span?.event("route.early", "kind" to step.name)
+        }
+        when (step) {
+            ProvisionalStep.Focus -> {
+                val focusWindow = focus ?: return
+                val target = uniqueSpokenWindow(text, helper.listWindows()) ?: return
+                currentCoroutineContext().ensureActive()
+                if (!eligible()) return
+                GoalAnchor.from(visuals.latestObservation())?.let(goals::observe)
+                goals.suspendCurrent()
+                begin()
+                focusWindow(target, target.title)
+                currentCoroutineContext().ensureActive()
+                turn.focusedHwnd = target.hwnd
+            }
+            ProvisionalStep.ScrollUp, ProvisionalStep.ScrollDown -> {
+                val executeStep = executeLocal ?: return
+                val scroll = LiveCommand.Scroll(dy = if (step == ProvisionalStep.ScrollUp) 5 else -5)
+                begin()
+                if (executeStep(LocalActionResult.Commands(listOf(scroll)), text) != LocalActionOutcome.Ready) return
+                currentCoroutineContext().ensureActive()
+            }
+        }
+        turn.executedPrefix = text
+        turn.focusUncertain = false
+    }
 
     private fun expireSpeech(event: SpeechEvent.Partial) {
         val order = speechOrder(event.turnSeq)
@@ -701,6 +809,7 @@ internal class LiveConversation(
     private fun reconcileClause(update: SpeechClause?) {
         if (update?.state != SpeechClause.State.Retracted) return
         val turn = unfinished[update.itemId] ?: return
+        if (turn.localText != null) return // Cloud prefix revisions do not own a local final.
         provisional.discard(turn.number)
         turn.focusing?.cancel()
         turn.executedPrefix = null
@@ -749,9 +858,10 @@ internal class LiveConversation(
             if (order == 0L || order >= sequence) mutable.update { it.copy(transcript = "") }
             // A capture reset has no item id. Its probes must never affect later work.
             if (id.isEmpty()) {
+                unfinished.values.forEach { revokeLocal(it) }
                 unfinished.values.forEach { it.focusing?.cancel() }
                 unfinished.clear()
-            } else unfinished.remove(id)?.let { it.focusing?.cancel() }
+            } else unfinished.remove(id)?.let { revokeLocal(it); it.focusing?.cancel() }
             onOverlaySync(state.value)
             return
         }
@@ -841,13 +951,17 @@ internal class LiveConversation(
             if (turn.number < accepted) return skipped("superseded")
             if (turn.takenOver || timing.speechEndMs in 1..takeoverAtMonoMs ||
                 turn.committedEndMs in 1..takeoverAtMonoMs) return
-            provisional.reconcile(turn.number, text)
+            if (turn.localText == null) provisional.reconcile(turn.number, text)
             // Only complete withdrawal phrases may bypass the model. Reuse the speech
             // controls for stop/wait/hold on/never mind and their Dutch equivalents.
             // They can remove authority or stop sharing, never start an action.
             if ((earlyActionableClause != null || text.endsWith('.')) &&
                 BilingualClauseAnalyzer.isInterruptionCue(text) && interrupt(text, turn.number)
             ) return
+            turn.localText?.let { local ->
+                if (!transcriptKey(local).startsWith(transcriptKey(text))) revokeLocal(turn)
+                return
+            }
             if (localCommandsOnly || parsingRule != null || matchesStableTrigger(clause) ||
                 earlyActionableClause?.let(matchesStableTrigger) == true
             ) return
@@ -867,12 +981,20 @@ internal class LiveConversation(
         provisional.discard(turn.number)
         unfinished.remove(id)
         if (id.isNotBlank()) completed.add(id)
+        val matchesLocal = turn.localText?.let { transcriptKey(it) == transcriptKey(text) } == true
+        if (!matchesLocal && turn.localText != null) {
+            revokeLocal(turn)
+            // A different instruction gets its own decision. Never clear a physical
+            // takeover fence or retry uncertain input on a matching transcript.
+            if (turn.earlyGeneration == generation) turn.focusUncertain = false
+        }
         // Taking over must never suppress a request to withdraw screen access.
         // Consent, approvals and any new work still require a current utterance.
         if (stopSharingPhrase.matches(text)) {
             acknowledge(turn, Outcome.Acted)
             return stopSharing()
         }
+        if (turn.localText != null && turn.number < accepted) return skipFinal("superseded")
         if (text.length <= 2000 && stopOrHold(turn, text)) return acknowledge(turn, Outcome.Acted)
         // Reconcile before any branch can consume the final, including navigation,
         // approvals and rules. A late commit cannot move the last voiced frame.
@@ -941,6 +1063,7 @@ internal class LiveConversation(
             turn.focusing?.join()
             if (turn.number < accepted) return@launchRoute skipFinal("superseded")
             if (turn.focusUncertain) return@launchRoute skipFinal("focus_uncertain")
+            if (matchesLocal && turn.executedPrefix != null) return@launchRoute skipFinal("already_executed")
             val remaining = stripExecutedPrefix(effectiveFinalText, turn)
             if (remaining.isBlank()) return@launchRoute skipFinal("already_executed")
             if (withdrawnStep(effectiveFinalText, remaining)) {
@@ -1021,6 +1144,18 @@ internal class LiveConversation(
             }
             apply(turn, remaining, checkNotNull(semantic))
         }
+    }
+
+    private fun revokeLocal(turn: Utterance) {
+        if (turn.localText == null) return
+        provisional.discard(turn.number)
+        val job = turn.focusing ?: return
+        if (job.isActive && turn.earlyGeneration == generation && turn.number >= accepted) {
+            release()
+            visuals.invalidateActions("steering")
+        }
+        job.cancel()
+        turn.focusing = null
     }
 
     private fun stopOrHold(turn: Utterance, text: String): Boolean {
@@ -1107,6 +1242,14 @@ internal class LiveConversation(
 
     private fun stripExecutedPrefix(text: String, turn: Utterance): String {
         turn.executedPrefix?.let { executed ->
+            if (turn.localText != null) {
+                // A longer window title can begin with the complete local reading.
+                // Only omit the step if the cloud retained it as a separate clause.
+                val clause = BilingualClauseAnalyzer.analyze("$text ", isSettling = false).stableClause
+                return if (clause.isNotBlank() && transcriptKey(clause) == transcriptKey(executed)) {
+                    afterPrefix(text.drop(clause.length))
+                } else text
+            }
             if (turn.executedAction != null && grammar.matchAction(text) == turn.executedAction) return ""
             // Realtime can revise the punctuation at the clause boundary in its final text.
             val prefix = executed.trimEnd(' ', '.', ',', '!', '?', ';', ':')
@@ -1187,7 +1330,7 @@ internal class LiveConversation(
 
     private fun decisionInput(
         text: String, turn: Utterance, stableClause: String?, hadApproval: Boolean, working: Boolean, allowRule: Boolean,
-        deadlineNanos: Long, onUncertain: ((DecisionOutput) -> Unit)?,
+        deadlineNanos: Long, onUncertain: ((DecisionOutput) -> Unit)?, provisionalFinal: Boolean,
     ): DecisionInput {
         if (questionExpiry != null && nowMs() >= questionDeadlineMs) expireQuestion()
         val obs = if (addressed.containsMatchIn(text)) turn.clark.focusedWindow(visuals) else visuals.latestObservation()
@@ -1217,6 +1360,7 @@ internal class LiveConversation(
             previousWasDictation = previousWasDictation,
             memory = memory.decisionSummary(),
             partial = stableClause != null,
+            provisionalFinal = provisionalFinal,
             stableClause = stableClause,
             previousGoals = if (state.value.sharing) goals.choices() else emptyList(),
             pending = hadApproval || approvals.pending.value != null,
@@ -1248,14 +1392,14 @@ internal class LiveConversation(
 
     private suspend fun decide(
         text: String, turn: Utterance, stableClause: String? = null, hadApproval: Boolean = false, working: Boolean = acting(),
-        protectWork: Boolean = working, allowRule: Boolean = true,
+        protectWork: Boolean = working, allowRule: Boolean = true, provisionalFinal: Boolean = false,
     ): DecisionOutput {
         val timeoutMs = if (protectWork) 1_000L else 5_000L
         val started = System.nanoTime()
         val deadline = started + timeoutMs * 1_000_000L
         var uncertain: DecisionOutput? = null
         fun snapshot(acting: Boolean) = decisionInput(text, turn, stableClause, hadApproval, acting, allowRule,
-            deadline, if (protectWork) { decision -> uncertain = decision } else null)
+            deadline, if (protectWork) { decision -> uncertain = decision } else null, provisionalFinal)
         var input = snapshot(working)
         trace("decision.begin")
         val output = try {

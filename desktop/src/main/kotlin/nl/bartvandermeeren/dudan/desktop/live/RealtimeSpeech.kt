@@ -44,6 +44,10 @@ interface RealtimeSpeech : AutoCloseable {
 sealed interface SpeechEvent {
     data object Ready : SpeechEvent
 
+    /** Offline reading of a paused turn. Its server item ID may not exist yet. */
+    data class ProvisionalFinal(val text: String, val turnSeq: Long, val timing: SpeechTiming) : SpeechEvent
+    data class ProvisionalRetraction(val turnSeq: Long) : SpeechEvent
+
     data class Partial(
         val text: String,
         /** Stable server `item_id` matching later [Final.itemId] (`""` only on buffer-clear reset). */
@@ -181,6 +185,7 @@ class OpenAiRealtimeSpeech internal constructor(
     private var closed = false
     private var lastActivity = 0L
     private val transcripts = RealtimeTranscripts()
+    internal var localCues: LocalSpeechCues? = null
     private var generation = 0L
     private var setupRetries = 0
     private val enabledOptionalParams = linkedSetOf(
@@ -206,6 +211,7 @@ class OpenAiRealtimeSpeech internal constructor(
             transcripts.committedLocally(now(), timing)
             send("""{"type":"input_audio_buffer.commit"}""")
             stage(SpeechStage.Committed)
+            publishLocalFinal()
         },
         clear = { notifyReset ->
             send("""{"type":"input_audio_buffer.clear"}""")
@@ -238,6 +244,7 @@ class OpenAiRealtimeSpeech internal constructor(
 
     override fun discardPending() = guarded {
         generation++
+        localCues?.reset()
         val hadUncommitted = detector.hasUncommittedAudio
         if (hadUncommitted && socket != null && microphone != null) {
             // Continuing after a failed clear would join abandoned audio to the next command.
@@ -494,7 +501,14 @@ class OpenAiRealtimeSpeech internal constructor(
                         }
                         config.onPcmFrame?.let { runCatching { it(frame) } }
                         config.onMeasuredFrame?.let { runCatching { it(frame, rms) } }
-                        detector.capture(frame, rms)
+                        localCues?.let { cues ->
+                            // Optional local recognition must never take down the cloud socket.
+                            runCatching { cues.feed(frame, rms, lastActivity) }.onFailure { cues.close() }
+                        }
+                        detector.capture(frame, rms, lastActivity)
+                        if (!closed && localCues != null) {
+                            publishLocalFinal(if (detector.speaking) detector.currentTiming() else null)
+                        }
                         if (!closed && (detector.speaking || transcripts.hasPendingCommits())) {
                             transcripts.onAudioFrame(
                                 lastActivity, detector.currentTiming(), idle = !detector.speaking,
@@ -619,6 +633,11 @@ class OpenAiRealtimeSpeech internal constructor(
             1008, in 4000..4999 -> SpeechFailure.Provider
             else -> SpeechFailure.Connection
         }
+    }
+
+    private fun publishLocalFinal(active: TurnAudioTiming? = null) {
+        val cues = localCues ?: return
+        transcripts.localUpdate(now(), cues, active)?.let(onEvent)
     }
 
     private fun fail(reason: SpeechFailure) = guarded { throw SpeechFault(reason) }

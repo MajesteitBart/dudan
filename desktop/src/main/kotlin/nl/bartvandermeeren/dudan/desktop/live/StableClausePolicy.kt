@@ -2,6 +2,38 @@ package nl.bartvandermeeren.dudan.desktop.live
 
 import kotlinx.coroutines.Job
 
+/** Ignore casing, punctuation and repeated whitespace, but preserve word boundaries and symbols. */
+internal fun transcriptKey(text: String): String = buildString {
+    var gap = false
+    for (char in text.lowercase()) {
+        if (char.isWhitespace()) {
+            gap = isNotEmpty()
+            continue
+        }
+        when (char.category) {
+            CharCategory.CONNECTOR_PUNCTUATION, CharCategory.DASH_PUNCTUATION,
+            CharCategory.START_PUNCTUATION, CharCategory.END_PUNCTUATION,
+            CharCategory.INITIAL_QUOTE_PUNCTUATION, CharCategory.FINAL_QUOTE_PUNCTUATION,
+            CharCategory.OTHER_PUNCTUATION -> continue
+            else -> {
+                if (gap) append(' ')
+                gap = false
+                append(char)
+            }
+        }
+    }
+}
+
+/** The model identifies the operation. Only a unique, verbatim window title can supply its HWND. */
+internal fun uniqueSpokenWindow(text: String, windows: List<HelperWindow>): HelperWindow? {
+    val spoken = text.trimEnd('.', '!', '?')
+    return windows.singleOrNull { window ->
+        val title = window.title
+        title.isNotBlank() && spoken.endsWith(title, ignoreCase = true) &&
+            (spoken.length == title.length || spoken[spoken.length - title.length - 1].isWhitespace())
+    }?.takeIf { it.hwnd != 0L && !it.focused }
+}
+
 /** The speech producer owns stability and revisions. The router owns intent and permission. */
 internal fun interface StableClauseSink {
     fun offer(itemId: String, order: Long, revision: Int, transcript: String, clause: String, sensitive: Boolean)

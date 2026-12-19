@@ -179,7 +179,6 @@ class LiveSessionController(
                 trace("speech." + it.name)
             },
             onPcmFrame = snap,
-            onMeasuredFrame = local?.let { it::feed },
         )
     }
 
@@ -274,6 +273,7 @@ class LiveSessionController(
         memory = memory,
         factory = speechFactory ?: { apiKey, event ->
             OpenAiRealtimeSpeech(apiKey = apiKey, onEvent = event, config = speechConfig(), egress = budget.egress)
+                .also { it.localCues = cues }
         },
         trace = ::trace,
         debugTrace = debugTrace,

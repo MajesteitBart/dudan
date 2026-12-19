@@ -15,6 +15,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
     private val state = buildJsonObject {
         put("utterance", input.utterance)
         put("partial", ctx.partial)
+        if (ctx.provisionalFinal) put("provisionalFinal", true)
         put("stableClause", ctx.stableClause.orEmpty())
         put("acting", input.acting)
         put("recentTask", ctx.recentTask)
@@ -77,6 +78,14 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             put("none", "No specific missing detail. This includes a complete request or an aside.")
             MissingDetail.entries.forEach { put(it.name, it.description) }
         })
+        if (ctx.provisionalFinal) put("step", choice(
+            "Which single operation fulfils the entire utterance? Choose wait for multiple steps, a particular distance or destination, quotations, uncertainty or any other request."
+        ) {
+            put("wait", "Wait for the confirmed transcript.")
+            put("Focus", "Only bring an existing window to the foreground by its full spoken title.")
+            put("ScrollUp", "Only scroll the current view upward once.")
+            put("ScrollDown", "Only scroll the current view downward once.")
+        })
         if (assignments.isNotEmpty()) put("assignment", choice("Which Clark assignment does the latest utterance uniquely refer to?") {
             put("new", "A separate new assignment.")
             put("none", "No unique reference to an assignment.")
@@ -104,6 +113,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val assignment = if (assignments.isEmpty()) null else selection(answers, "assignment")
         val place = if (places.isEmpty()) null else selection(answers, "place")
         val detail = if ("detail" in questions) selection(answers, "detail") else null
+        val step = if (ctx.provisionalFinal) selection(answers, "step") else null
         val active = "Replace" in allowed || ctx.pending
         val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
         val background = intent.name == "aside" || intent.name == "no_match"
@@ -199,6 +209,10 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
             if (inspectScreen) put("checkRestatement", true)
+            if (step != null && step.name != "wait" && step.probability >= MIN_TARGET &&
+                intent.name == "instruction" && intent.probability >= MIN_TARGET &&
+                addressed >= MIN_TARGET && authorization <= MAX_ROUTINE && route == "Start" && route in allowed
+            ) put("step", step.name)
             // A low addressee score agrees with a clear aside. For a command it
             // conflicts with the intent, so give the speaker a second hearing.
             if (!ctx.partial && route == "Ignore" && !clarkIntent && intent.name != "other_person" &&

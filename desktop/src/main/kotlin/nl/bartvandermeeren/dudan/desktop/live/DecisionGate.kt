@@ -116,6 +116,9 @@ data class DecisionInput(
     val activeRules: List<String> = emptyList(),
 )
 
+/** A closed set of reversible operations. No text, keys, coordinates or launch arguments. */
+enum class ProvisionalStep { Focus, ScrollUp, ScrollDown }
+
 data class DecisionOutput(
     val forMe: Boolean,
     val route: LiveRoute,
@@ -145,6 +148,7 @@ data class DecisionOutput(
     val secondOpinionConfidence: Double? = null,
     val secondOpinionIntent: ConversationIntent? = null,
     val missingDetail: MissingDetail? = null,
+    val provisionalStep: ProvisionalStep? = null,
 )
 
 interface DecisionBackend {

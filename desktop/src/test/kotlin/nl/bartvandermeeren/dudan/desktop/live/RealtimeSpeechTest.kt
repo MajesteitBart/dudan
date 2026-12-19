@@ -240,6 +240,99 @@ class RealtimeSpeechTest {
         }
     }
 
+    @Test fun aLocalReadingUsesTheCommittedAudioSequenceBeforeTheServerAssignsAnId() {
+        val decoded = LinkedBlockingQueue<String>()
+        val decoder = object : LocalCueDecoder {
+            override fun decode(samples: FloatArray) = "Verder naar boven."
+            override fun close() {}
+        }
+        LocalSpeechCues({ decoder }, { decoded.add(it) }).use { cues ->
+            Session().use { s ->
+                s.client.localCues = cues
+                cues.start()
+                s.ready()
+                s.feed(speech, 12)
+                s.feed(silence, 4)
+                assertNotNull(decoded.poll(5, TimeUnit.SECONDS))
+                assertEquals(listOf(SpeechEvent.Ready), s.events)
+                s.feed(silence, 10)
+                val local = s.events.filterIsInstance<SpeechEvent.ProvisionalFinal>().single()
+                assertEquals("Verder naar boven.", local.text)
+                assertEquals(1L, local.turnSeq)
+                assertNull(local.timing.commitToEmitMs)
+                assertEquals(260L, local.timing.fromSpeechEndMs)
+                s.feed(silence, 14)
+                s.receive(ack("first"))
+                s.receive(final("first", "verder naar boven"))
+                val cloud = s.events.filterIsInstance<SpeechEvent.Final>().single()
+                assertEquals(local.turnSeq, cloud.turnSeq)
+                assertEquals(local.timing.speechEndMs, cloud.timing.speechEndMs)
+                // This pause splits the local listener, but the cloud still owns one utterance.
+                s.feed(speech, 12)
+                s.feed(silence, 16)
+                assertNotNull(decoded.poll(5, TimeUnit.SECONDS))
+                s.feed(speech, 12)
+                s.feed(silence, 4)
+                assertNotNull(decoded.poll(5, TimeUnit.SECONDS))
+                s.feed(silence, 23)
+                assertEquals(2, s.events.filterIsInstance<SpeechEvent.ProvisionalFinal>().size)
+                assertEquals(2L, s.events.filterIsInstance<SpeechEvent.ProvisionalRetraction>().single().turnSeq)
+            }
+        }
+    }
+
+    @Test fun delayedDecoderCanJoinThePendingCommitButCannotReviveACompletedOne() {
+        for (cloudFirst in listOf(false, true)) {
+            val release = CountDownLatch(1)
+            val decoded = CountDownLatch(1)
+            val decoder = object : LocalCueDecoder {
+                override fun decode(samples: FloatArray): String {
+                    if (samples.any { it != 0f }) check(release.await(5, TimeUnit.SECONDS))
+                    return "A little lower."
+                }
+                override fun close() {}
+            }
+            LocalSpeechCues({ decoder }, { decoded.countDown() }).use { cues ->
+                Session().use { s ->
+                    s.client.localCues = cues
+                    cues.start()
+                    s.ready()
+                    s.feed(speech, 12)
+                    s.feed(silence, 22)
+                    s.receive(ack("first"))
+                    if (cloudFirst) s.receive(final("first", "A little lower."))
+                    release.countDown()
+                    assertTrue(decoded.await(5, TimeUnit.SECONDS))
+                    s.feed(silence, 3)
+                    val local = s.events.filterIsInstance<SpeechEvent.ProvisionalFinal>()
+                    if (cloudFirst) assertTrue(local.isEmpty()) else {
+                        assertEquals(20L, local.single().timing.commitToEmitMs)
+                        s.receive(final("first", "A little lower."))
+                    }
+                    assertEquals(1, s.events.filterIsInstance<SpeechEvent.Final>().size)
+                }
+            }
+        }
+    }
+
+    @Test fun missingLocalModelLeavesCloudCaptureAndDeliveryUnchanged() {
+        val status = LinkedBlockingQueue<String>()
+        LocalSpeechCues(java.io.File("missing-local-model"), { fail(it) }, { status.add(it) }).use { cues ->
+            Session().use { s ->
+                s.client.localCues = cues
+                cues.start()
+                assertEquals("unavailable", status.poll(5, TimeUnit.SECONDS))
+                s.ready()
+                s.feed(speech, 12)
+                s.feed(silence, 24)
+                s.receive(ack("one"))
+                s.receive(final("one", "Bring up the timetable."))
+                assertEquals(2, s.events.size)
+                assertEquals("Bring up the timetable.", (s.events.last() as SpeechEvent.Final).text)
+            }
+        }
+    }
+
     @Test fun bilingualLanguageOrderMatchesLocaleAndAlwaysIncludesBothLanguages() {
         assertEquals(listOf("nl", "en"), RealtimeSpeechConfig.defaultBilingualLanguages(Locale.forLanguageTag("nl-NL")))
         assertEquals(listOf("nl", "en"), RealtimeSpeechConfig.defaultBilingualLanguages(Locale.forLanguageTag("nl-BE")))
@@ -1334,7 +1427,12 @@ class RealtimeSpeechTest {
         var reads = 0
         val line = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(TargetDataLine::class.java)) { _, method, args ->
             when (method.name) {
-                "open" -> { format = args[0] as AudioFormat; null }
+                "open" -> {
+                    format = args[0] as AudioFormat
+                    assertEquals(2, RealtimeSpeechConfig().audioBufferFrames)
+                    assertEquals(2 * FRAME_BYTES, args[1])
+                    null
+                }
                 "start" -> null
                 "read" -> if (reads++ == 0) {
                     speech.copyInto(args[0] as ByteArray)

@@ -71,6 +71,8 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
             ?: jev("https://openrouter.ai/api/v1/decisions", router, "typesafe/jev-1.16", "openrouter",
                 openAi.isNotEmpty())
         if (!ctx.questionCurrent()) return ctx.expiredQuestion()
+        // Only Jev can select a bounded step. The authoritative turn retains normal fallback.
+        if (ctx.provisionalFinal) return first ?: ctx.expiredQuestion()
         if (first != null && !first.needsRepeat) return first
 
         currentCoroutineContext().ensureActive()

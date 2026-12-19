@@ -152,6 +152,7 @@ class LiveAudioDevicesTest {
                     if (fmt.sampleRate != 48_000f || fmt.channels != 2) {
                         throw LineUnavailableException("Only 48 kHz stereo supported")
                     }
+                    assertEquals(2 * rawFrame.size, args[1])
                     openedFormat = fmt
                     null
                 }

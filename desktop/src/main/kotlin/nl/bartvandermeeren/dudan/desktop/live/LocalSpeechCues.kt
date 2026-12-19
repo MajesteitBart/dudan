@@ -32,7 +32,13 @@ internal class LocalSpeechCues(
     constructor(modelDir: File, onCue: (String) -> Unit, onStatus: (String) -> Unit = {}) :
         this({ ParakeetDecoder(modelDir) }, onCue, onStatus)
 
-    private data class Prefix(val turn: Long, val revision: Long, val samples: FloatArray, val at: Long = System.nanoTime())
+    private data class Prefix(
+        val turn: Long, val revision: Long, val timing: TurnAudioTiming,
+        val samples: FloatArray, val at: Long = System.nanoTime(),
+    )
+    private data class Decoded(val timing: TurnAudioTiming, val text: String)
+    @Volatile private var decoded: Decoded? = null
+    @Volatile private var settled: TurnAudioTiming? = null
 
     private val pending = Channel<Prefix>(Channel.CONFLATED)
     private val audio = FloatArray(REALTIME_RATE * 5)
@@ -45,18 +51,17 @@ internal class LocalSpeechCues(
 
     private val detector = RealtimeVoiceDetector(
         append = ::append,
-        commit = { used = 0 },
+        commit = { timing -> settled = timing; used = 0 },
         clear = { used = 0 },
         onSettling = { timing ->
             // Reject clicks. Keep the start of the phrase, so "type ... stop" stays dictation.
             if (timing.speechEndMs - timing.speechStartMs >= 120 && used <= audio.size) {
-                pending.trySend(Prefix(turn, revision, audio.copyOf(used)))
+                pending.trySend(Prefix(turn, revision, timing, audio.copyOf(used)))
             }
         },
         // The local decoder needs the settling callback before a cloud partial exists.
         hasPartialText = { true },
-        // This recognizer never sends a transcript. Do not join the next instruction to
-        // five seconds of discarded dictation just because it starts within 720 ms.
+        // Do not join a new instruction to five seconds of discarded dictation.
         config = EndpointingConfig(preRollFrames = 5, settlingSilenceFrames = 4),
         endpointHint = { EndpointHint.CompletePhrase },
         now = { audioMs },
@@ -78,7 +83,11 @@ internal class LocalSpeechCues(
                     for (prefix in pending) {
                         if (stale(prefix)) continue
                         val text = decoder.decode(prefix.samples).trim()
-                        if (text.isEmpty() || stale(prefix) || last == (prefix.turn to text)) continue
+                        if (text.isEmpty() || stale(prefix)) continue
+                        synchronized(this@LocalSpeechCues) {
+                            if (!stale(prefix)) decoded = Decoded(prefix.timing, text)
+                        }
+                        if (stale(prefix) || last == (prefix.turn to text)) continue
                         // Forward the whole prefix, including any quotation, negation or aside.
                         // Only the conversation can decide whether it changes the current task.
                         last = prefix.turn to text
@@ -99,13 +108,22 @@ internal class LocalSpeechCues(
         System.nanoTime() - prefix.at > 1_000_000_000L
 
     @Synchronized
-    fun feed(pcm: ByteArray, rms: Double? = null) {
+    fun feed(pcm: ByteArray, rms: Double? = null, capturedMs: Long = audioMs + REALTIME_FRAME_MS) {
         if (!started || closed) return
         if (pcm.size != FRAME_BYTES) return reset()
-        audioMs += REALTIME_FRAME_MS
+        audioMs = capturedMs
         detector.capture(pcm, rms ?: frameRms(pcm))
-        if (detector.speaking && detector.currentTiming().speechEndMs == 0L) revision++
+        if (detector.speaking && detector.currentTiming().speechEndMs == 0L) {
+            revision++
+            settled = null
+            decoded = null
+        }
     }
+
+    // Both detectors timestamp the same borrowed frames. A pause can split a local
+    // cue while the cloud turn continues. Never promote just that prefix or suffix.
+    fun transcript(timing: TurnAudioTiming, committed: Boolean): String? =
+        decoded?.takeIf { !closed && it.timing == timing && (committed || settled == timing) }?.text
 
     private fun append(pcm: ByteArray) {
         if (used == 0) turn++
@@ -124,6 +142,8 @@ internal class LocalSpeechCues(
     @Synchronized
     fun reset() {
         turn++
+        settled = null
+        decoded = null
         detector.resetForDiscard()
         used = 0
         pending.tryReceive()

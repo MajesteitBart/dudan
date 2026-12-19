@@ -35,6 +35,7 @@ internal class RealtimeTranscripts {
         var knownId: String?,
         var discarded: Boolean = false,
         var acknowledgedId: String? = null,
+        var proposed: Boolean = false,
     )
 
     private class Turn(
@@ -58,6 +59,7 @@ internal class RealtimeTranscripts {
     private var previous: String? = null
     private var activeUncommittedId: String? = null
     private var activeTurnSeq: Long = 0L
+    private var activeProposal: SpeechClause.State? = null
     private var nextTurnSeq: Long = 0L
     private var consecutiveMissingFinals = 0
     private var missingAck = false
@@ -72,6 +74,32 @@ internal class RealtimeTranscripts {
         activeUncommittedId?.let { turns[it]?.partial?.isNotEmpty() == true } == true
 
     fun hasPendingCommits(): Boolean = pending.isNotEmpty()
+
+    /** Never guess the owner of overlapping commits or revive a turn after new speech. */
+    fun localUpdate(now: Long, cues: LocalSpeechCues, active: TurnAudioTiming?): SpeechEvent? {
+        if (active != null) {
+            if (activeProposal == SpeechClause.State.Provisional && active.speechEndMs == 0L) {
+                activeProposal = SpeechClause.State.Retracted
+                return SpeechEvent.ProvisionalRetraction(activeTurnSeq)
+            }
+            if (activeProposal != null || active.speechEndMs == 0L || pending.isNotEmpty() ||
+                activeEndpointHint() == EndpointHint.Hesitation
+            ) return null
+            val text = cues.transcript(active, committed = false) ?: return null
+            // Reserve exactly the sequence activate() or committedLocally() would use.
+            if (activeTurnSeq == 0L) activeTurnSeq = ++nextTurnSeq
+            activeProposal = SpeechClause.State.Provisional
+            return SpeechEvent.ProvisionalFinal(text, activeTurnSeq,
+                SpeechTiming(active.speechStartMs, active.speechEndMs, emittedMs = now))
+        }
+        val slot = pending.singleOrNull() ?: return null
+        if (slot.proposed || slot.discarded || speechSinceCommit || slot.turnSeq != nextTurnSeq ||
+            now - slot.committedAtMs >= RESULT_DEADLINE_MS || turns[slot.knownId]?.final != null
+        ) return null
+        val text = cues.transcript(slot.timing, committed = true) ?: return null
+        slot.proposed = true
+        return SpeechEvent.ProvisionalFinal(text, slot.turnSeq, slot.timingAt(now))
+    }
 
     fun activeEndpointHint(): EndpointHint {
         val id = activeUncommittedId ?: return EndpointHint.None
@@ -129,6 +157,7 @@ internal class RealtimeTranscripts {
         }
         activeUncommittedId = null
         activeTurnSeq = 0L
+        activeProposal = null
         if (pending.isEmpty()) {
             val stale = turns.keys.toList()
             for (id in stale) {
@@ -150,10 +179,12 @@ internal class RealtimeTranscripts {
                 timing = timing,
                 turnSeq = seq,
                 knownId = activeUncommittedId,
+                proposed = activeProposal != null,
             ),
         )
         activeUncommittedId = null
         activeTurnSeq = 0L
+        activeProposal = null
     }
 
     /** A missing ack breaks the chain. An isolated missing final only expires that turn. */
@@ -409,7 +440,7 @@ internal class RealtimeTranscripts {
             while (pending.first() !== stop) {
                 val old = pending.removeFirst()
                 val reset = reset(old, now)
-                if (reset.clauseUpdate != null) add(reset)
+                if (reset.clauseUpdate != null || old.proposed) add(reset)
                 retire(old)
             }
         }

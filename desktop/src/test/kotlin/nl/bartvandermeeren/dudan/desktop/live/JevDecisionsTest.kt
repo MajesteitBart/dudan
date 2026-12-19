@@ -19,6 +19,7 @@ internal fun JsonObject.jevReply(
     assignment: String = "none", place: String = "none", probability: Double = 0.97,
     assignmentProbability: Double = 0.96, distribution: Map<String, Double>? = null,
     detail: String = "none", restatement: Double = 0.0,
+    step: String = "wait", stepProbability: Double = 0.97,
 ): String {
     val questions = getValue("questions").jsonObject
     fun choice(key: String, value: String, top: Double) = buildJsonObject {
@@ -46,6 +47,7 @@ internal fun JsonObject.jevReply(
             if ("detail" in questions) put("detail", choice("detail", detail, 0.97))
             if ("assignment" in questions) put("assignment", choice("assignment", assignment, assignmentProbability))
             if ("place" in questions) put("place", choice("place", place, 0.99))
+            if ("step" in questions) put("step", choice("step", step, stepProbability))
         }
     }.toString()
 }
@@ -126,6 +128,24 @@ class JevDecisionsTest {
         val body = payloads.single()
         assertEquals(input.utterance, body.getValue("state").jsonObject.requiredText("utterance"))
         assertEquals(setOf("intent", "addressed", "authorize", "place"), body.getValue("questions").jsonObject.keys)
+    }
+
+    @Test fun provisionalStepRequiresAnIndependentConfidentRoutineInstruction() = runBlocking {
+        val local = input.copy(acting = false, utterance = "Verder naar boven graag.",
+            conversation = input.conversation!!.copy(partial = true, provisionalFinal = true, sharingScreen = true))
+        suspend fun step(intent: String = "instruction", p: Double = .98, authorized: Double = .01) =
+            gate {
+                200 to payloads.last().jevReply(intent, authorized = authorized, step = "ScrollUp", stepProbability = p)
+            }.evaluate(local, prefs).provisionalStep
+        assertEquals(ProvisionalStep.ScrollUp, step())
+        assertTrue(payloads.single().getValue("state").jsonObject.getValue("provisionalFinal").jsonPrimitive.boolean)
+        assertNull(step(p = .75))
+        assertNull(step(authorized = .6))
+        for (intent in listOf("dictation", "send", "consequential", "aside", "clark", "rule", "read_only")) {
+            assertNull(intent, step(intent))
+        }
+        assertNull(gate { 503 to "{}" }.evaluate(local, prefs).provisionalStep)
+        assertFalse(openAi in sent)
     }
 
     @Test fun routerWorksAloneAndAfterRateLimiting() = runBlocking {
