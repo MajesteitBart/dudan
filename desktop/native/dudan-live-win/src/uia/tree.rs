@@ -70,7 +70,7 @@ unsafe fn runtime_id(element: &IUIAutomationElement, hwnd: i64) -> Option<u32> {
 }
 
 #[derive(Default)]
-pub(super) struct Node {
+pub(crate) struct Node {
     pub role: &'static str,
     pub name: String,
     pub rect: RectDto,
@@ -161,7 +161,7 @@ impl Node {
         }
     }
 
-    pub fn target(&self, hwnd: i64, scope: &Scope) -> Option<UiElementDto> {
+    pub(super) fn target(&self, hwnd: i64, scope: &Scope) -> Option<UiElementDto> {
         if self.hidden
             || self.disabled
             || self.password

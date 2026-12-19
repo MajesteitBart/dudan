@@ -43,7 +43,7 @@ class LiveInputTargetTest {
     private var screen = frame
     private val requests = mutableListOf<Triple<Long, Pair<Int, Int>?, Long?>>()
     private val helper = object : LiveHelper by FakeLiveHelper(capabilities = setOf("target_guard")) {
-        override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?): LiveInputTarget {
+        override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?, controlType: String?): LiveInputTarget {
             requests += Triple(gen, point, prior)
             return observed
         }
@@ -76,6 +76,18 @@ class LiveInputTargetTest {
         stale { helper.plannedInputTarget(click, frame, listOf(chart), null, 31, observation.copy(generation = 30)) }
         screen = frame.copy(frameId = 18, jpegB64 = page(0xffffff))
         stale { inspect() }
+    }
+
+    @Test fun clippedOrRepaintedControlsNeedTheSameNativeIdentityAndCheckedPixel() {
+        val listed = chart.copy(runtimeId = 92, dialog = "Chart settings", layer = 1)
+        val hit = observed.copy(runtimeId = 92, inDialog = true, rect = HelperRect(-5, 0, 40, 30))
+        assertTrue(hit.matches(listed, 8 to 8))
+        assertTrue(hit.copy(rect = chart.rect.copy(x = 6)).matches(listed, 8 to 8))
+        assertFalse(hit.matches(listed, 2 to 8))
+        assertFalse(hit.copy(runtimeId = 91).matches(listed, 8 to 8))
+        assertFalse(hit.copy(runtimeId = null).matches(listed, 8 to 8))
+        assertFalse(hit.copy(dialog = "New chart").matches(listed, 8 to 8))
+        assertFalse(hit.matches(listed.copy(layer = 0, dialog = ""), 8 to 8))
     }
 
     @Test fun allowingWaitsForEveryQueuedFrameButTakeoverNeverWaitsForDecoding() = runTest {
@@ -116,7 +128,7 @@ class LiveInputTargetTest {
         val next = frame.copy(frameId = 18, jpegB64 = page(0xffffff))
         val generations = mutableListOf<Long>()
         val desktop = object : LiveHelper by native {
-            override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?): LiveInputTarget {
+            override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?, controlType: String?): LiveInputTarget {
                 if (point != null) generations.add(gen)
                 return observed.copy(gen = gen)
             }

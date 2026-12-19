@@ -774,7 +774,7 @@ fn main() {
 
 fn independent_observation(cmd: &Command, gen: Option<u64>) -> bool {
     (gen.is_none() && matches!(cmd, Command::Snapshot { .. }))
-        || matches!(cmd, Command::InspectTarget { point: None, prior: None })
+        || matches!(cmd, Command::InspectTarget { point: None, prior: None, .. })
 }
 
 fn worker_command(
@@ -794,9 +794,9 @@ fn worker_command(
         ..
     } = env;
 
-    if let Command::InspectTarget { point, prior } = cmd {
+    if let Command::InspectTarget { point, prior, control_type } = cmd {
         guard.check_action_allowed(gen)?;
-        let result = target::inspect(gen.ok_or("missing instruction")?, point, prior)?;
+        let result = target::inspect_as(gen.ok_or("missing instruction")?, point, prior, control_type)?;
         guard.check_action_allowed(gen)?;
         return Ok(result);
     }

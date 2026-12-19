@@ -5,6 +5,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
@@ -25,10 +26,20 @@ data class LiveInputTarget(
     val role: String,
     val dialog: String,
     val rect: HelperRect,
+    @SerialName("runtime_id") val runtimeId: Int? = null,
+    @SerialName("in_dialog") val inDialog: Boolean = false,
 ) {
-    internal fun matches(element: HelperUiElement): Boolean =
-        (element.hwnd == 0L || hwnd == element.hwnd) &&
-            name.equals(element.name, true) && role.equals(element.controlType, true) && rect == element.rect
+    internal fun matches(element: HelperUiElement, point: Pair<Int, Int>? = null): Boolean {
+        if (element.hwnd != 0L && hwnd != element.hwnd) return false
+        if (element.runtimeId != null && element.runtimeId != runtimeId) return false
+        if (element.dialog.isNotBlank() && element.dialog != dialog || inDialog && element.layer == 0) return false
+        if (!name.equals(element.name, true) || !role.equals(element.controlType, true)) return false
+        if (point != null && (!rect.contains(point) || !element.rect.contains(point))) return false
+        // The inventory clips to the window and document. A point probe
+        // returns the full rectangle. Only a native ID can vouch for a shift.
+        return rect == element.rect || rect.encloses(element.rect) ||
+            point != null && element.runtimeId != null
+    }
 
     internal fun activationRisk(chord: String? = null): Boolean {
         if (chord != null && chord.substringAfterLast('+').lowercase() !in
@@ -65,6 +76,11 @@ internal suspend fun <T> withInputTarget(target: LiveInputTarget?, approved: Boo
 private fun HelperRect.contains(point: Pair<Int, Int>) =
     point.first.toLong() - x in 0L until width && point.second.toLong() - y in 0L until height
 
+private fun HelperRect.encloses(other: HelperRect) =
+    other.width > 0 && other.height > 0 && x <= other.x && y <= other.y &&
+        x.toLong() + width >= other.x.toLong() + other.width &&
+        y.toLong() + height >= other.y.toLong() + other.height
+
 internal data class InputObservation(val frameId: Long, val generation: Long, val focus: LiveInputTarget?)
 
 /** Observe focus alongside the planner frame. A missing focus need not prevent
@@ -95,7 +111,11 @@ internal suspend fun LiveHelper.plannedInputTarget(
         else -> return null
     }
     check(observation != null && observation.frameId == frame.frameId && observation.generation == generation) { STALE_TARGET }
-    val target = if (point == null) checkNotNull(observation.focus) { STALE_TARGET } else inspectTarget(generation, point)
+    val selected = if (command is LiveCommand.ClickElement) {
+        checkNotNull(elements.singleOrNull { it.id == command.elementId }) { STALE_TARGET }
+    } else null
+    val target = if (point == null) checkNotNull(observation.focus) { STALE_TARGET }
+        else inspectTarget(generation, point, controlType = selected?.controlType)
     check(target.gen == generation && target.foreground == frame.foregroundHwnd && target.hwnd != 0L) { STALE_TARGET }
     if (target.hwnd != frame.foregroundHwnd) {
         check(point != null && frame.windows.orEmpty().any { window ->
@@ -104,12 +124,15 @@ internal suspend fun LiveHelper.plannedInputTarget(
         }) { STALE_TARGET }
     }
     val expected = when {
-        command is LiveCommand.ClickElement -> checkNotNull(elements.singleOrNull { it.id == command.elementId }) { STALE_TARGET }
+        selected != null -> selected
         point == null -> elements.filter { it.focused }.also { check(it.size <= 1) { STALE_TARGET } }.singleOrNull()
-        else -> elements.filter { it.rect.contains(point) && (it.controlType != "document" || target.role == "document") }
+        else -> elements.filter {
+            it.controlType != "heading" && it.rect.contains(point) &&
+                (it.controlType != "document" || target.role == "document")
+        }
             .minByOrNull { it.rect.width.toLong() * it.rect.height }
     }
-    if (expected != null) check(target.matches(expected)) { STALE_TARGET }
+    if (expected != null) check(target.matches(expected, point)) { STALE_TARGET }
     val fresh = snapshot(LIVE_FRAME_WIDTH, LIVE_FRAME_QUALITY, includeWindows = false, monitor = frame.monitorIndex)
     check(frame.sameTargetOffMain(fresh)) { STALE_TARGET }
     return target
@@ -120,9 +143,9 @@ internal suspend fun LiveHelper.validatedClickTarget(
 ): LiveInputTarget? {
     if ("target_guard" !in capabilities) return null
     val expected = checkNotNull(before.elements.singleOrNull { it.name.equals(label, true) }) { STALE_TARGET }
-    return inspectTarget(gen, x to y).also {
+    return inspectTarget(gen, x to y, controlType = expected.controlType).also {
         check(it.gen == gen && it.hwnd == before.hwnd && it.foreground == before.hwnd &&
-            it.matches(expected) && !it.activationRisk()) { STALE_TARGET }
+            it.matches(expected, x to y) && !it.activationRisk()) { STALE_TARGET }
     }
 }
 
