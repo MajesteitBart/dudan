@@ -571,43 +571,24 @@ class SpeechTranscriber(http: OkHttpClient, private val egress: EgressGate = Egr
             raw.trim().replace(BIAS_SANITIZE, "").replace(MULTI_SPACE, " ").take(32).trim()
 
         internal fun bilingualPrompt(assistantName: String = ""): String {
-            val name = sanitizeAssistantName(assistantName)
-            val extra = if (name.isNotEmpty() && !name.equals("Dudan", ignoreCase = true)) ", $name" else ""
             return "The speaker only speaks Dutch (Nederlands) or English, often mixing both in short Windows desktop commands " +
-                "(for example Dudan$extra, Clark, Chrome, GitHub, Excalidraw, Marktplaats, Slack, Outlook, Calendar, Notes). " +
+                "(${whisperVocab(assistantName)}). " +
                 "Transcribe strictly in Dutch (Netherlands) or English only, keeping whichever language is spoken without translating. " +
                 "Never output Afrikaans, West Frisian (Frysk), German, French, Spanish, Welsh, or any other language or non-Latin script."
         }
 
-        internal fun whisperVocab(assistantName: String = ""): String {
-            val name = sanitizeAssistantName(assistantName)
-            val extra = if (name.isNotEmpty() && !name.equals("Dudan", ignoreCase = true)) ", $name" else ""
-            val askTarget = name.ifEmpty { "assistent" }
-            return "Dudan$extra, Chrome, Slack, Calendar, Notes. Scroll naar beneden, klik op verstuur, open settings, vraag $askTarget."
-        }
+        internal fun whisperVocab(assistantName: String = ""): String =
+            speechKeywords(assistantName).joinToString(", ")
 
-        internal fun mistralBias(assistantName: String = ""): List<String> {
-            val name = sanitizeAssistantName(assistantName)
-            return buildList {
-                add("Dudan")
-                if (name.isNotEmpty() && !name.equals("Dudan", ignoreCase = true) && !name.contains(' ')) {
-                    add(name)
-                }
-                addAll(MISTRAL_NL_EN_BIAS)
-            }
-        }
+        internal fun mistralBias(assistantName: String = ""): List<String> =
+            speechKeywords(assistantName).filterNot { it.contains(' ') }
 
-        internal val MISTRAL_NL_EN_BIAS = listOf(
-            "Nederlands",
-            "English",
-            "Chrome",
-            "Slack",
-            "klik",
-            "scroll",
-            "open",
-            "sluit",
-            "verstuur",
-        )
+        private fun speechKeywords(assistantName: String): List<String> {
+            val name = sanitizeAssistantName(assistantName)
+            val defaults = RealtimeSpeechConfig.DEFAULT_KEYWORDS
+            if (name.isEmpty() || defaults.any { it.equals(name, ignoreCase = true) }) return defaults
+            return defaults.toMutableList().apply { add(1, name) }
+        }
 
         private val ALLOWED_LANGUAGES = setOf("en", "eng", "english", "nl", "nld", "dut", "dutch")
 

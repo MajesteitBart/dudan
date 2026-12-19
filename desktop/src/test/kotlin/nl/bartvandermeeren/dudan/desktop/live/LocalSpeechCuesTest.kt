@@ -8,21 +8,6 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LocalSpeechCuesTest {
-    @Test fun onlyExplicitFirstCountsAreLimits() {
-        assertEquals(2, liveCountChange("Actually, just the first two."))
-        assertEquals(2, liveCountChange("Nee, wacht even. Alleen de eerste twee."))
-        assertEquals(1, liveCountChange("Wacht even, de eerste één!"))
-        assertEquals(3, liveCountChange("Only the first 3."))
-        assertEquals(4, liveCountChange(" De eerste vier "))
-        assertEquals(5, liveCountChange("Alleen de eerste vijf."))
-        for (text in listOf(
-            "two", "first", "the first -2", "first 0", "first .2", "first 2.5", "first 2 or 3",
-            "the last two", "latest 3", "de laatste twee", "niet de eerste twee",
-            "the first two?", "Type: just the first two.", "I liked the first two.",
-            "Only the first two. Send it.", "Actually", "Nee, wacht even.", "No, that's fine.",
-        )) assertNull(text, liveCountChange(text))
-    }
-
     private val speech = ByteArray(FRAME_BYTES) { if (it % 2 == 0) 0 else -8 }
     private val silence = ByteArray(FRAME_BYTES)
     private fun LocalSpeechCues.phrase(frames: Int = 10) {
@@ -134,7 +119,6 @@ class LocalSpeechCuesTest {
                 p.answer.add(text)
                 assertEquals(text, p.nextCue())
                 assertFalse(BilingualClauseAnalyzer.isInterruptionCue(text))
-                assertNull(liveCountChange(text))
                 repeat(40) { _ -> it.feed(silence) }
             }
             it.phrase()

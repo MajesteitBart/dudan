@@ -179,11 +179,7 @@ data class RealtimeSpeechConfig(
 
         const val DEFAULT_BILINGUAL_PROMPT =
             "Strictly bilingual English and Dutch (Netherlands / Nederlands) Windows desktop commands and dictation ONLY. Keep whichever of English or Dutch is spoken without translating. Never output Afrikaans, West Frisian (Frysk), German, or any other language."
-        val DEFAULT_KEYWORDS = listOf(
-            "Dudan", "Clark", "Notepad", "Kladblok", "Excel", "Word", "GitHub", "Marktplaats",
-            "favorieten", "Chrome", "Zen", "Obsidian", "Excalidraw", "tldraw", "Windows",
-            "Documents", "Documenten", "instellingen", "tabblad", "pull request",
-        )
+        val DEFAULT_KEYWORDS = listOf("Dudan", "Clark", "Windows")
 
         /** Orders bilingual languages with the user's locale first while always keeping both EN and NL. */
         fun defaultBilingualLanguages(locale: Locale = Locale.getDefault()): List<String> =
@@ -257,8 +253,6 @@ internal object BilingualClauseAnalyzer {
 
     /** Only an entire, affirmative final can supersede an older committed turn. */
     fun isHardStop(text: String): Boolean = controlPhrase(text) in HARD_STOPS
-
-    fun isHold(text: String): Boolean = controlPhrase(text) in HOLD_CUES
 
     /** May temporarily hold work on a partial. A mention inside dictation is never a cue. */
     fun isInterruptionCue(text: String): Boolean {

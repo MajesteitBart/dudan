@@ -935,8 +935,9 @@ class DudanLiveTest {
         assertEquals(LiveRoute.ChatAgent, parsed.route)
         assertTrue(parsed.attachScreenForAgent)
 
-        assertTrue(SpeechTranscriber.whisperVocab("Nova").contains("vraag Nova"))
-        assertTrue(SpeechTranscriber.whisperVocab("").contains("vraag assistent"))
+        assertEquals("Dudan, Nova, Clark, Windows", SpeechTranscriber.whisperVocab("Nova"))
+        assertEquals("Dudan, Clark, Windows", SpeechTranscriber.whisperVocab(""))
+        assertEquals(listOf("Dudan", "Clark", "Windows"), SpeechTranscriber.mistralBias("Clark"))
         assertTrue(SpeechTranscriber.mistralBias("Nova").contains("Nova"))
     }
 

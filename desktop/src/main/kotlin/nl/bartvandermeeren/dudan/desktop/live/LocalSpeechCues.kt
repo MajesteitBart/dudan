@@ -16,29 +16,6 @@ internal val countWords = listOf(
     "een twee drie vier vijf zes zeven acht negen tien elf twaalf",
 ).flatMap { words -> words.split(" ").mapIndexed { i, word -> word to i + 1 } }.toMap() + ("één" to 1)
 
-/**
- * Parse a standalone ordinal quantity for an existing result set. A sentence containing a
- * quantity needs the full decision path. This parser never runs on the capture worker.
- */
-internal fun liveCountChange(text: String): Int? {
-    val value = text.trim().trimEnd('.', '!').lowercase()
-    val boundary = value.indexOfLast { it == '.' || it == ',' || it == '!' }
-    if (boundary >= 0) {
-        val preface = value.take(boundary).trim()
-        if (preface != "actually" && !BilingualClauseAnalyzer.isHold(preface)) return null
-    }
-    val words = value.substring(boundary + 1).split(' ', '\t').filter(String::isNotEmpty)
-    if (words.size !in 2..4) return null
-    val number = words.last()
-    val amount = countWords[number] ?: number.toIntOrNull()?.takeIf { it in 1..12 && it.toString() == number }
-        ?: return null
-    var i = words.lastIndex - 1
-    if (words[i--] !in setOf("first", "eerste")) return null
-    if (words.getOrNull(i) in setOf("the", "de")) i--
-    if (words.getOrNull(i) in setOf("only", "just", "alleen")) i--
-    return amount.takeIf { i < 0 }
-}
-
 internal interface LocalCueDecoder : AutoCloseable {
     fun decode(samples: FloatArray): String
 }

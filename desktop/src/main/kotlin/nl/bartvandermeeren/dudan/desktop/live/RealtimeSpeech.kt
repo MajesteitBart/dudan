@@ -301,7 +301,7 @@ class OpenAiRealtimeSpeech internal constructor(
     private fun mergeSessionKeywords(windowTitles: List<String>, extraKeywords: List<String>): List<String> {
         val dynamic = buildList {
             for (extra in extraKeywords) add(extra)
-            // Keep core app & command keywords first so open browser tabs never evict Notepad/Excel/Word/Clark!
+            // Keep product and OS terms ahead of window titles.
             addAll(baseKeywords)
             for (title in windowTitles) {
                 for (segment in title.split(TITLE_SEPARATORS)) {

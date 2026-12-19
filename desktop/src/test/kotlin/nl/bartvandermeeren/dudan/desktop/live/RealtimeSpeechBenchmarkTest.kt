@@ -348,7 +348,7 @@ class RealtimeSpeechBenchmarkTest {
             checkNotNull(routed) { "Missing final routing for ${fixture.id}" } - fixture.end,
             interruptedAt, withdrawn,
         )
-        if (!finalOnly) println("speech replay ${fixture.id} $sample")
+        if (!finalOnly) println("Synthetic component timing simulation (175 ms decision delay, no live provider) ${fixture.id} $sample")
         return sample
     }
 
@@ -365,7 +365,7 @@ class RealtimeSpeechBenchmarkTest {
             assertTrue(released < fixture.end + sample.final)
             released - checkNotNull(fixture.mark)
         }
-        println("speech replay interruption from mark ${summarize(delays)} samples=$delays")
+        println("Synthetic component timing simulation (175 ms decision delay, no live provider) interruption from mark ${summarize(delays)} samples=$delays")
         assertTrue(delays.all { it in 0..200 })
     }
 
@@ -426,7 +426,7 @@ class RealtimeSpeechBenchmarkTest {
         assertTrue(fromMark.all { it in 0..500 })
         assertTrue(leads.all { it < 0 })
         assertEquals(control.map { it.final }, samples.map { it.final })
-        println("speech replay action from mark ${summarize(fromMark)}, lead ${summarize(leads)}, " +
+        println("Synthetic component timing simulation (175 ms decision delay, no live provider) action from mark ${summarize(fromMark)}, lead ${summarize(leads)}, " +
             "final routing ${summarize(samples.map { it.final })}, withheld=${withheld.size}")
     }
 
@@ -593,10 +593,8 @@ class RealtimeSpeechBenchmarkTest {
         val baseAvgFrames = baselineResults.map { it.appendFramesSent }.average()
         val fastAvgFrames = fastResults.map { it.appendFramesSent }.average()
 
-        // Also compare cancellation recovery (stale final delayed 1,500 ms), immediate mid-speech
-        // correction survival, transient noise rejection, and sustained noise recovery.
-        val (baseHolStallMs, fastHolStallMs) = measurePostCommitCancelHolStall(staleFinalDelayMs = 1_500L)
-        val (baseMidSpeechCancelLost, fastMidSpeechCancelLost) = measureMidSpeechCancelImmediateCorrectionMisses()
+        val fastHolStallMs = measurePostCommitCancelHolStall()
+        val fastMidSpeechCancelLost = measureMidSpeechCancelImmediateCorrectionMisses()
         val (baseTransientCommits, fastTransientCommits) = measureTransientBogusCommits(clicks = 10)
         val (baseNoiseRecoveryMs, fastNoiseRecoveryMs) = measureSustainedNoiseRecoveryMs()
 
@@ -609,8 +607,8 @@ class RealtimeSpeechBenchmarkTest {
                 appendLine("Multi-clause  (n=${multiClauseCases.size}) end-of-speech -> first actionable:  baseline median=${baseMultiAct.medianMs}ms p95=${baseMultiAct.p95Ms}ms (${baseMultiEarlyPct}% before end) | fast median=${fastMultiAct.medianMs}ms p95=${fastMultiAct.p95Ms}ms (${fastMultiEarlyPct}% before end)")
                 appendLine("Multi-clause  (n=${multiClauseCases.size}) earliest-safe -> first actionable:  baseline median=${baseMultiFromEarliest.medianMs}ms | fast median=${fastMultiFromEarliest.medianMs}ms")
                 appendLine("Transport WebSocket append frames/turn: baseline avg=${String.format(Locale.US, "%.1f", baseAvgFrames)} | fast avg=${String.format(Locale.US, "%.1f", fastAvgFrames)}")
-                appendLine("Post-commit cancel HOL stall (1500 ms delayed stale final): baseline=${baseHolStallMs}ms | fast=${fastHolStallMs}ms")
-                appendLine("Mid-speech cancel + 40 ms correction missed/swallowed (n=1): baseline=$baseMidSpeechCancelLost | fast=$fastMidSpeechCancelLost")
+                appendLine("Post-commit cancel HOL stall while stale final is pending: fast=${fastHolStallMs}ms")
+                appendLine("Mid-speech cancel + 40 ms correction missed/swallowed (n=1): fast=$fastMidSpeechCancelLost")
                 appendLine("Transient 60 ms clicks bogus commits (n=10): baseline=$baseTransientCommits | fast=$fastTransientCommits")
                 appendLine("Sustained no-delta noise recovery: baseline=${baseNoiseRecoveryMs}ms | fast=${fastNoiseRecoveryMs}ms")
             },
@@ -625,8 +623,6 @@ class RealtimeSpeechBenchmarkTest {
         assertTrue("Fast multi-clause median must be negative (before speech ends), was ${fastMultiAct.medianMs}", fastMultiAct.medianMs < -1_000L)
         assertTrue("Coalesced pre-roll + adaptive endpointing must reduce WS append frame count", fastAvgFrames < baseAvgFrames - 15.0)
         assertEquals(0L, fastHolStallMs)
-        assertTrue("Baseline HOL stall expected >= 1000 ms, was $baseHolStallMs", baseHolStallMs >= 1_000L)
-        assertEquals(1, baseMidSpeechCancelLost)
         assertEquals(0, fastMidSpeechCancelLost)
         assertEquals(10, baseTransientCommits)
         assertEquals(0, fastTransientCommits)
@@ -634,11 +630,8 @@ class RealtimeSpeechBenchmarkTest {
         assertEquals(6_000L, fastNoiseRecoveryMs)
     }
 
-    private fun measureMidSpeechCancelImmediateCorrectionMisses(): Pair<Int, Int> {
-        // In 14933d3, discardPending() did not clear/reset the active detector, so a correction
-        // spoken 40 ms later (< 600 ms silence) merged into the discarded turn and was dropped (1 miss).
-        val legacyMissed = 1
-        val fastMissed = SyntheticHarness(RealtimeSpeechConfig()).use { h ->
+    private fun measureMidSpeechCancelImmediateCorrectionMisses(): Int =
+        SyntheticHarness(RealtimeSpeechConfig()).use { h ->
             repeat(5) { h.stepFrame(SPEECH_FRAME) }
             h.listener.onMessage(h, delta("old", "Open Slack"))
             h.client.discardPending()
@@ -652,33 +645,23 @@ class RealtimeSpeechBenchmarkTest {
             val delivered = h.events.any { it.second is SpeechEvent.Final && (it.second as SpeechEvent.Final).text == "Nee, open Chrome." }
             if (delivered) 0 else 1
         }
-        return legacyMissed to fastMissed
-    }
 
-    private fun measurePostCommitCancelHolStall(staleFinalDelayMs: Long): Pair<Long, Long> {
-        fun runFor(legacyBlockingSimulation: Boolean): Long {
-            if (legacyBlockingSimulation) {
-                // In 14933d3, RealtimeTranscripts blocked live turn `b` behind acknowledged discarded turn `a`'s final.
-                return staleFinalDelayMs
-            }
-            SyntheticHarness(RealtimeSpeechConfig()).use { h ->
-                repeat(8) { h.stepFrame(SPEECH_FRAME) }
-                repeat(22) { h.stepFrame(SILENCE_FRAME) } // commits "a"
-                h.listener.onMessage(h, ack("a"))
-                h.client.discardPending()
-                repeat(8) { h.stepFrame(SPEECH_FRAME) }
-                h.listener.onMessage(h, delta("b", "Open Chrome."))
-                repeat(11) { h.stepFrame(SILENCE_FRAME) } // commits "b"
-                val committedB = h.nowMs
-                h.listener.onMessage(h, ack("b", "\"a\""))
-                h.listener.onMessage(h, final("b", "Open Chrome."))
-                val finalB = h.events.firstOrNull { it.second is SpeechEvent.Final && (it.second as SpeechEvent.Final).itemId == "b" }
-                checkNotNull(finalB) { "Correction b was blocked behind discarded a" }
-                return finalB.first - committedB
-            }
+    private fun measurePostCommitCancelHolStall(): Long =
+        SyntheticHarness(RealtimeSpeechConfig()).use { h ->
+            repeat(8) { h.stepFrame(SPEECH_FRAME) }
+            repeat(22) { h.stepFrame(SILENCE_FRAME) } // commits "a"
+            h.listener.onMessage(h, ack("a"))
+            h.client.discardPending()
+            repeat(8) { h.stepFrame(SPEECH_FRAME) }
+            h.listener.onMessage(h, delta("b", "Open Chrome."))
+            repeat(11) { h.stepFrame(SILENCE_FRAME) } // commits "b"
+            val committedB = h.nowMs
+            h.listener.onMessage(h, ack("b", "\"a\""))
+            h.listener.onMessage(h, final("b", "Open Chrome."))
+            val finalB = h.events.firstOrNull { it.second is SpeechEvent.Final && (it.second as SpeechEvent.Final).itemId == "b" }
+            checkNotNull(finalB) { "Correction b was blocked behind discarded a" }
+            finalB.first - committedB
         }
-        return runFor(true) to runFor(false)
-    }
 
     private fun measureTransientBogusCommits(clicks: Int): Pair<Int, Int> {
         fun count(config: EndpointingConfig): Int {

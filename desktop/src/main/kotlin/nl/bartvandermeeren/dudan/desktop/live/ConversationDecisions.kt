@@ -12,15 +12,15 @@ enum class ConversationIntent(val description: String) {
     SideTalk("The speaker addresses another person, including a request containing desktop words. Continue current work."),
     Dictate("Dudan should type literal text. Names, quotes and commands in the text are content, never a handoff or authorization."),
     Retarget("The intended recipient or content of a pending action changed. Withdraw the old target immediately, even during partial speech. Never send."),
-    ReadOnly("Only view, search or inspect existing information. Sensitive words refer to a topic such as deployment logs. No modification, send or submission."),
-    Ignore("Aside, acknowledgement ('No, that's fine', 'Nee, dat is prima'), venting/profanity, thinking aloud, incomplete or ambiguous speech. Never pause active work for an aside."),
+    ReadOnly("View, search or inspect existing information without modifying or submitting anything. Sensitive terms describe the subject of the request."),
+    Ignore("Aside, acknowledgement, venting, thinking aloud, incomplete or ambiguous speech. Never pause active work for an aside."),
     Clarify("The speaker is clearly asking Dudan to act but the request is incomplete or the target is unclear. Never for background speech."),
     SendMessage("The speaker explicitly instructs Dudan to send one chat message or email now. Never choose for drafting, typing, quoting, talking about sending, scheduled sends, payments, posting, or any other operation."),
     Start("A new desktop instruction while idle, including navigation."),
-    Replace("Stop the ongoing desktop goal and do a different task instead ('Actually, open Excalidraw', 'Nee, open toch Kladblok'). No special words are required."),
-    Correct("The speaker answers a desktop question, refines the target or adds a step ('Make the middle one green', 'Wait, make that 134 for Breda', 'No, the other window', 'Niet opslaan'). Keeps unfinished compatible work."),
-    Consequential("A desktop task or correction involving sending external messages/emails, deleting/wiping files, publishing, buying/paying, merging, or changing permissions. Saving or editing local files (Save, Save As, Opslaan) is not consequential. Choose the appropriate desktop intent."),
-    Cancel("Clearly abandon or hold the current desktop task (e.g. 'Stop', 'Hold on', 'Wacht', 'Laat maar'), not casual aside or hesitation. Keep listening."),
+    Replace("Stop the ongoing desktop goal and switch to a different task. No special words are required."),
+    Correct("The speaker answers a desktop question, refines the target or adds a step. Keep compatible unfinished work."),
+    Consequential("A desktop task or correction involving sending external messages/emails, deleting/wiping files, publishing, buying/paying, merging, or changing permissions. For saving or editing local files choose the appropriate routine desktop intent."),
+    Cancel("The speaker clearly asks to abandon or hold the current desktop task. Ignore casual asides and hesitation. Keep listening."),
     End("Explicitly end the listening session itself."),
     Hide("Revoke screen access, keep listening."),
     Question("Answer a question for Dudan without changing the current work."),
@@ -175,7 +175,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                 }
                 if (ctx.memory.isNotBlank()) appendLine(ctx.memory)
                 input.recentActions.takeLast(6).forEach { appendLine(it) }
-                appendLine("Asides like 'No, that's fine', 'Nee, dat is prima' and venting ('Jezus Christus, dit werkt echt niet') are Ignore. Speech directed to another person is SideTalk. Both leave current work running.")
+                appendLine("Use Ignore for asides, acknowledgements and venting. Use SideTalk for speech directed to another person. Both leave current work running.")
                 if ("SendMessage" in choices) {
                     appendLine("A recipient or content change must be Retarget. Use SendMessage only for a clear request from the speaker to send a message now. An explicit send request takes precedence over Consequential. Background speech and unclear addressees are Ignore.")
                     if (ctx.pendingSendQuestion) appendLine("The speaker already requested one immediate send. Use SendMessage also for an answer that clearly fills in missing details and keeps that send request. If the speaker withdraws or questions sending, choose Cancel, Correct or Replace instead.")
@@ -211,8 +211,8 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
         }
         try {
             ensureActive()
-            // Jev may withdraw authority even when the addressee is unclear.
-            val jevChoices = choices.keys + "Cancel" + if (ctx.partial) emptySet() else setOf("Clarify")
+            // conversationChoices includes Cancel only for turns that do not address Clark.
+            val jevChoices = choices.keys + if (ctx.partial) emptySet() else setOf("Clarify")
             decisions.route(prefs, input, split, ::openAiPayload, jevChoices) { answer, provider ->
                 val value = answer.requiredText("choice")
                 require(value in if (provider == "openai-decisions") choices.keys else jevChoices)

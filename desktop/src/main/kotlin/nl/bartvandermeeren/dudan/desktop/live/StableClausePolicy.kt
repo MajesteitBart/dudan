@@ -1,6 +1,5 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
-import java.net.URI
 import kotlinx.coroutines.Job
 
 /** The speech producer owns stability and revisions. The router owns intent and permission. */
@@ -31,12 +30,6 @@ internal object StableClausePolicy {
         is LiveCommand.FocusWindow, is LiveCommand.Scroll, is LiveCommand.ArrangeWindow -> true
         else -> false
     }
-
-    fun allowsOrigin(url: String): Boolean = runCatching {
-        val uri = URI(url)
-        uri.scheme == "https" && uri.host != null && uri.rawUserInfo == null &&
-            uri.rawPath in setOf("", "/") && uri.rawQuery == null && uri.rawFragment == null && uri.port == -1
-    }.getOrDefault(false)
 }
 
 /** At most one speculative model call. A final never waits for a decision on its prefix. */

@@ -121,7 +121,7 @@ class RealtimeSpeechTest {
         assertTrue(transcription.requiredText("prompt").contains("Afrikaans"))
         assertTrue(transcription.requiredText("prompt").contains("West Frisian"))
         val sentKeywords = transcription.getValue("keywords").jsonArray.map { it.jsonPrimitive.content }
-        assertTrue(sentKeywords.containsAll(listOf("Dudan", "Clark", "Marktplaats", "favorieten", "pull request")))
+        assertEquals(listOf("Dudan", "Clark", "Windows"), sentKeywords)
         assertEquals(Json.parseToJsonElement("""{"type":"near_field"}"""), input["noise_reduction"])
 
         s.receive("""{"type":"session.created"}""")

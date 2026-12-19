@@ -14,7 +14,7 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SteeringTest {
-    @Test fun modelSelectsFromContextInEnglishDutchAndMixedSpeech() = runBlocking {
+    @Test fun encodesConversationContextAndDecodesScriptedDecisionsForEnglishDutchAndMixedSpeech() = runBlocking {
         val prompts = mutableListOf<String>()
         var answer = ""
         val model = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
@@ -402,11 +402,10 @@ class SteeringTest {
         live.stop()
     }
 
-    @Test fun aStableClauseNeverAuthorizesTypingClicksKeysOrAnActionUrl() {
+    @Test fun aStableClauseNeverAuthorizesTypingClicksOrKeys() {
         for (command in listOf(LiveCommand.Click(2, 3), LiveCommand.TypeText("Clark"), LiveCommand.Press("enter"))) {
             assertFalse(StableClausePolicy.allows(LocalActionResult.Commands(listOf(command))))
         }
-        assertFalse(StableClausePolicy.allowsOrigin("https://example.org/confirm?id=5"))
         assertTrue(StableClausePolicy.allows(LocalActionResult.Commands(listOf(LiveCommand.FocusWindow("Map")))))
         for (intent in listOf(ConversationIntent.SendMessage, ConversationIntent.Dictate, ConversationIntent.Assign,
             ConversationIntent.ApprovalAllow, ConversationIntent.SideTalk, ConversationIntent.Ignore)) {

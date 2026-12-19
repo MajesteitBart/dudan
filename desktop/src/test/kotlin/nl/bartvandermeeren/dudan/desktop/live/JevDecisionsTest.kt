@@ -242,6 +242,16 @@ class JevDecisionsTest {
         }
     }
 
+    @Test fun stoppingAClarkAssignmentCannotWithdrawLocalWork() = runBlocking {
+        for (partial in listOf(true, false)) {
+            val turn = input.copy(utterance = "Clark, stop working on the fix",
+                conversation = input.conversation!!.copy(partial = partial, extendedIntents = true))
+            val result = gate { 200 to jev("withdraw") }.evaluate(turn, prefs)
+            assertEquals(ConversationIntent.Ignore, result.intent)
+            assertEquals(StableClausePolicy.Effect.Wait, StableClausePolicy.effect(result, acting = true))
+        }
+    }
+
     @Test fun anUncertainClarkAddressAsksOnceOnFinalAndCannotDelegateDictation() = runBlocking {
         val ctx = input.conversation!!.copy(assignments = listOf("private-one" to "Reservoir"), extendedIntents = true)
         for (choice in listOf("clark", "pause_assignment", "both")) {
@@ -287,7 +297,10 @@ class JevDecisionsTest {
         val pause = gate { 200 to jev("pause_assignment", addressed = 0.0, assignment = "a0") }.evaluate(named, prefs)
         assertEquals("private-one", pause.assignmentId)
         assertTrue(pause.pauseAssignment)
-        assertFalse(gate { 200 to jev("clark", assignment = "a1", assignmentProbability = 0.6) }.evaluate(named, prefs).forMe)
+        val weak = gate { 200 to jev("clark", assignment = "a1", assignmentProbability = 0.6) }.evaluate(named, prefs)
+        assertEquals(ConversationIntent.Clarify, weak.intent)
+        assertTrue(weak.clarifyClark)
+        assertNull(weak.assignmentId)
         assertFalse(gate { 200 to jev("clark", assignment = "none") }.evaluate(named, prefs).forMe)
         assertFalse(gate { 200 to jev("clark") }.evaluate(input, prefs).forMe)
     }
