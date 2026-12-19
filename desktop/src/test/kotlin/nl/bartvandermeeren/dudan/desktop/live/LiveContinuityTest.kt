@@ -129,18 +129,34 @@ class LiveContinuityTest {
         }
     }
 
-    @Test fun explicitLockStopsImmediatelyButOneMissingReplyDoesNot() = runTest {
+    @Test fun lockSuspendsSpeechUntilUnlockAndRequiresFreshSharingConsent() = runTest {
         val session = begin()
+        session.share()
+        runCurrent()
+        val previous = callbacks.single()
         unlocked = null
         advanceTimeBy(1100)
-        assertTrue(session.active)
+        assertTrue(session.state.value.sharing)
         unlocked = true
         advanceTimeBy(500)
         assertTrue(session.active)
         unlocked = false
         advanceTimeBy(900)
-        assertFalse(session.active)
+        assertTrue(session.active)
+        assertFalse(session.state.value.sharing)
+        assertFalse(session.state.value.connected)
         assertEquals(ConversationState.Notice.Protected, session.state.value.notice)
+        previous(SpeechEvent.Final("Share screen", "stale", 1))
+        advanceTimeBy(2100)
+        assertEquals(1, callbacks.size)
+        unlocked = true
+        advanceTimeBy(1100)
+        assertTrue(session.state.value.connected)
+        assertFalse(session.state.value.sharing)
+        callbacks.last()(SpeechEvent.Final("Share screen", "new", 1))
+        runCurrent()
+        assertTrue(session.state.value.sharing)
+        session.stop()
     }
 
     @Test fun newSpeechSurvivesOlderEmptyCompletionAndOnlyRealStopInterrupts() = runTest {

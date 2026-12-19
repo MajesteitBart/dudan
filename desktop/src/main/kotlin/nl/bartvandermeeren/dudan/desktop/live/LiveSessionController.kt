@@ -1081,7 +1081,7 @@ class LiveSessionController(
                 }
             }
             is HelperEvent.UserTakeover -> if (conversation.active && event.reason == "capture_blocked") {
-                conversation.stop(ConversationState.Notice.Protected)
+                conversation.pauseCapture()
             } else cancelActive(event.reason, event.tsMs)
             is HelperEvent.Disconnected -> {
                 conversation.stop(ConversationState.Notice.Protected)
@@ -1742,6 +1742,7 @@ class LiveSessionController(
                     currentCoroutineContext().ensureActive()
                     checkExecutionCurrent(execGen)
                     if (e is CancellationException && e !is TimeoutCancellationException) throw e
+                    if (e is HelperCaptureBlockedException && conversation.active) return conversation.pauseCapture()
                     val problem = ExecutionIssue.from(e, taskTitle)
                     if (e is HelperCaptureBlockedException || e is SystemPanelHidden || isHelperAbortError(e) && !isForegroundOrLeaseRevoked(e) ||
                         !prefs.hasPlannerCredentials || handsFree && conversation.state.value.localOnly ||
@@ -1905,6 +1906,7 @@ class LiveSessionController(
                 currentCoroutineContext().ensureActive()
                 checkExecutionCurrent(execGen)
                 if (e is CancellationException && e !is TimeoutCancellationException) throw e
+                if (e is HelperCaptureBlockedException && conversation.active) return conversation.pauseCapture()
                 if (e is HelperCaptureBlockedException || e is SystemPanelHidden || isHelperAbortError(e) && !isForegroundOrLeaseRevoked(e)) {
                     reportInputFailure(execGen, ExecutionIssue.from(e, taskTitle).message)
                     return
@@ -2662,6 +2664,7 @@ class LiveSessionController(
                     return
                 }
                 val panel = e is SystemPanelHidden
+                if (e is HelperCaptureBlockedException && conversation.active) return conversation.pauseCapture()
                 if (conversation.active) conversation.notice(if (panel) ConversationState.Notice.SystemPanel else ConversationState.Notice.Routing)
                 val msg = if (panel) e.message.orEmpty() else run.executor.failureMessage ?: liveText(
                     "I couldn't finish the task. Check the screen before continuing.",

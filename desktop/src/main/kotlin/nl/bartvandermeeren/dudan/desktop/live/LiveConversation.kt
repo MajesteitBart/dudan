@@ -253,10 +253,14 @@ internal class LiveConversation(
                         "unfinished" to unfinished.size, "unlocked" to unlocked)
                     when (unlocked) {
                         true -> missedChecks = 0
-                        false -> return@launch stop(ConversationState.Notice.Protected)
+                        false -> {
+                            suspendForLock()
+                            delay(1000)
+                            continue
+                        }
                         null -> {
                             trace("helper.check-timeout")
-                            if (++missedChecks >= 3) return@launch stop(ConversationState.Notice.Protected)
+                            if (++missedChecks >= 3) suspendForLock()
                             delay(300)
                             continue
                         }
@@ -583,7 +587,11 @@ internal class LiveConversation(
             LiveTrace.current()?.event("route.failed", "kind" to err.javaClass.simpleName)
             System.err.println("[LiveConversation.launchRoute] ${err::class.simpleName}: ${err.message}")
             ensureActive()
-            notice(if (err is SystemPanelHidden) ConversationState.Notice.SystemPanel else ConversationState.Notice.Routing)
+            when (err) {
+                is HelperCaptureBlockedException -> pauseCapture()
+                is SystemPanelHidden -> notice(ConversationState.Notice.SystemPanel)
+                else -> notice(ConversationState.Notice.Routing)
+            }
         } finally {
             if (thinking && generation == started) mutable.update { it.copy(thinking = it.thinking - 1) }
         }
@@ -1488,6 +1496,33 @@ internal class LiveConversation(
         mutable.update { it.copy(notice = null) }
     }
 
+    fun pauseCapture() {
+        if (!active) return
+        autoShareOnReady = false
+        if (!state.value.sharing && state.value.notice == ConversationState.Notice.Protected) return
+        debugTrace?.span()?.event("capture.blocked")
+        stopSharing()
+        notice(ConversationState.Notice.Protected)
+    }
+
+    // Keep the session, but do not record audio on a locked or unverified desktop.
+    // Only the watchdog can reopen speech after a positive unlock check.
+    private fun suspendForLock() {
+        val listening = client
+        val sharing = state.value.sharing
+        pauseCapture()
+        if (listening == null) return
+        if (!sharing) invalidatePending()
+        connection++
+        orderOffset = sequence
+        completed.clear()
+        client = null
+        stopCues()
+        runCatching { listening.close() }
+        onAudioLevel(0f)
+        mutable.update { it.copy(connected = false, transcript = "") }
+    }
+
     fun share() {
         if (!state.value.connected || state.value.sharing) return
         debugTrace?.span()?.event("screen.sharing", "enabled" to true)
@@ -1500,8 +1535,7 @@ internal class LiveConversation(
         scope.launch {
             val started = visuals.start(consent = true, consentEpoch = consent) { state.value.sharing }
             if (!started && state.value.sharing && consent == visuals.consentEpoch) {
-                stopSharing()
-                notice(ConversationState.Notice.Protected)
+                pauseCapture()
             }
         }
     }

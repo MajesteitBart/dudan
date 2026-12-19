@@ -73,8 +73,8 @@ internal fun ConversationState.Notice.message() = when (this) {
         "Controleer je microfoon, OpenAI-sleutel en internetverbinding en probeer het opnieuw.",
     )
     ConversationState.Notice.Protected -> liveText(
-        "No screen image available. Check that Windows is unlocked and the active window allows capture.",
-        "Geen schermbeeld beschikbaar. Controleer of Windows ontgrendeld is en het actieve venster opnames toestaat.",
+        "Screen sharing stopped. Switch to a window you can share and say “Share screen”.",
+        "Scherm delen gestopt. Ga naar een venster dat je kunt delen en zeg ‘Deel scherm’.",
     )
     ConversationState.Notice.SystemPanel -> liveText(
         "I can’t look at the Start menu or system panels. I’ll open apps another way.",
