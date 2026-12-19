@@ -20,6 +20,7 @@ internal class LiveMemory {
         @Volatile var monitor: PlannerMonitor? = null
         @Volatile var sendingMessage = false
         @Volatile var dictating = false
+        @Volatile var dictationField: DictationField? = null
         @Volatile var source: HelperFrame? = null
         @Volatile var notes: String = ""
         @Volatile var openQuestion: String = ""

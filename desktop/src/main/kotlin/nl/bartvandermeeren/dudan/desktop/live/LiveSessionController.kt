@@ -1510,6 +1510,8 @@ class LiveSessionController(
         val effectiveGoal: String,
         val correctionNote: String,
         val decisionRisk: ActionRisk,
+        val dictating: Boolean,
+        val dictationMode: DictationMode?,
         val turnStarted: Long,
         prefetchedUia: UiElementListResult? = null,
         val task: LiveMemory.Task,
@@ -1737,7 +1739,8 @@ class LiveSessionController(
         val resumingTask = handsFree && !fromRule && memory.task.plannerProgress.paused
         if (resumingTask) controls.clear()
         val needsPlanner = fromRule || resumingTask || handsFree && conversation.ruleEngine.activeContextRules().isNotEmpty()
-        val step = if (fromRule) CorrectionStepResult(effectiveGoal = utterance)
+        val dictating = precomputedDecision?.intent == ConversationIntent.Dictate
+        val step = if (fromRule || dictating) CorrectionStepResult(effectiveGoal = utterance)
             else resolveCorrectionStep(utterance, taskTitle, sttMs, turnStarted)
         if (step.handled) return
         checkExecutionCurrent(execGen)
@@ -1760,7 +1763,7 @@ class LiveSessionController(
         var initialIssue: ExecutionIssue? = null
         if (!needsPlanner && !waitingForWindow && !step.bypassLocalAndDecision && riskIsSafe) {
             val matchedAction = grammar.matchAction(effectiveGoal)?.takeUnless { action ->
-                action.commands.any { it.requiresLiveApproval(false) }
+                action.commands.any { it.requiresLiveApproval(false) || dictating && it !is LiveCommand.TypeText }
             }
             if (matchedAction != null) {
                 try {
@@ -1907,7 +1910,7 @@ class LiveSessionController(
         // An open request goes through the decision gate first. Only try an exact foreground
         // control, never a fuzzy match for a possible app or destination.
         val explicitClick = directControlName(effectiveGoal)
-        val targetName = if (needsPlanner || waitingForWindow || initialIssue != null) null else explicitClick
+        val targetName = if (dictating || needsPlanner || waitingForWindow || initialIssue != null) null else explicitClick
             ?: effectiveGoal.takeIf {
                 "uia" in helper.capabilities && it.startsWith("open ", true) && !LocalCommandGrammar.compound(it)
             }?.drop(5)?.trim()?.trimEnd('.', '!')?.takeIf { it.length in 2..120 }
@@ -2429,6 +2432,19 @@ class LiveSessionController(
                     }
                     count++
                 }
+                is LiveCommand.TypeText -> {
+                    val task = memory.task.takeIf { conversation.active && it.dictating }
+                    // Reuse the native probe that would otherwise run at dispatch.
+                    val target = if (task != null && "target_guard" in helper.capabilities)
+                        currentCoroutineContext()[InputPermit]?.observedFocus ?: helper.inspectTarget(myActionGen, null)
+                    else null
+                    check(target?.readOnly != true) { "stale frame: input target changed" }
+                    withInputTarget(target) {
+                        dispatchCommand(cmd, null, prefs.cursorSpeed, taskTitle, myActionGen, run = null)
+                    }
+                    if (task != null && target != null) task.dictationField = DictationField(target)
+                    count++
+                }
                 is LiveCommand.ArrangeWindow -> {
                     safeOverlayIfCurrent(execGen, "acting", taskTitle)
                     val mappedLayout = mapArrangeLayout(cmd.layout)
@@ -2583,6 +2599,8 @@ class LiveSessionController(
             effectiveGoal = effectiveGoal,
             correctionNote = correctionNote,
             decisionRisk = decision.risk,
+            dictating = decision.intent == ConversationIntent.Dictate || task.dictating,
+            dictationMode = decision.dictationMode,
             turnStarted = turnStarted,
             prefetchedUia = prefetchedUia,
             task = task,
@@ -3010,6 +3028,8 @@ class LiveSessionController(
             ) {
                 run.discardRemainingInTurn = true
                 LiveTrace.current()?.event("command.skipped", "reason" to "verification_only")
+            } else if (run.dictating && !allowsDictation(run, event.command)) {
+                stopDictation(run)
             } else if (event.command is ReflexCommand) {
                 if (run.executor.issue == null) reflex = event.command
                 run.discardRemainingInTurn = true
@@ -3046,6 +3066,27 @@ class LiveSessionController(
         LiveTrace.current()?.event("reflex.stopped", "clicks" to count, "reason" to reason)
         run.commandsRun += count
         run.finalCaption = liveText("Rule stopped after $count clicks.", "Regel gestopt na $count klikken.")
+    }
+
+    // A quoted instruction is data even if the planner proposes a shortcut or a handoff.
+    // The helper emits line breaks as text without a bare Enter that could submit a form.
+    private fun allowsDictation(run: PlannerRunState, command: LiveCommand): Boolean = when (command) {
+        is LiveCommand.TypeText -> when (run.dictationMode) {
+            DictationMode.Paragraph -> command.text == "\n\n"
+            DictationMode.Line -> command.text == "\n"
+            else -> command.text.none { it.isISOControl() && it != '\n' }
+        }
+        is LiveCommand.Click, is LiveCommand.ClickElement, is LiveCommand.FocusWindow ->
+            run.dictationMode == null || run.dictationMode == DictationMode.RequestedText
+        is LiveCommand.AskAgent, is ReflexCommand -> false
+        else -> !isNativeInput(command)
+    }
+
+    private fun stopDictation(run: PlannerRunState) {
+        run.discardRemainingInTurn = true
+        run.finished = true
+        run.askedQuestion = liveText("Which field should I type in?", "In welk veld moet ik typen?")
+        LiveTrace.current()?.event("command.skipped", "reason" to "dictation_only")
     }
 
     private suspend fun executeProposal(
@@ -3472,6 +3513,14 @@ class LiveSessionController(
             val target = helper.plannedInputTarget(
                 cmd, frame, run.currentUiElements, resolvedElementPoint, run.actionGen, run.inputObservation,
             )
+            if (run.dictating) {
+                if ((cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement) && target?.acceptsPlainText() != true)
+                    return stopDictation(run)
+                if (cmd is LiveCommand.TypeText && target != null) {
+                    if (target.readOnly == true || (run.dictationMode != null &&
+                            run.task.dictationField?.matches(target) == false)) return stopDictation(run)
+                }
+            }
             val timedSend = run.sendingMessage && cmd.isMessageSend(resolvedElementLabel) &&
                 (target == null || cmd !is LiveCommand.Press || target.role in setOf("edit", "document") && !target.riskyFor(cmd))
             if (timedSend && run.actedOnFrame) {
@@ -3560,6 +3609,8 @@ class LiveSessionController(
                 memory.recordVisualTarget(run.task, frame, cmd, run.currentUiElements)
             }
             if (isNativeInput(cmd)) {
+                if (run.dictating && cmd is LiveCommand.TypeText && target != null)
+                    run.task.dictationField = DictationField(target)
                 if (conversation.active) run.task.finishInput(rawLine)
                 run.task.monitor = run.task.monitor?.commit()
                 run.actedOnFrame = true

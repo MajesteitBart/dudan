@@ -19,6 +19,8 @@ internal fun JsonObject.jevReply(
     assignment: String = "none", place: String = "none", probability: Double = 0.97,
     assignmentProbability: Double = 0.96, distribution: Map<String, Double>? = null,
     detail: String = "none", restatement: Double = 0.0,
+    dictationTurn: String = "other", dictationProbability: Double = 0.97,
+    continuation: Double = 0.0,
 ): String {
     val questions = getValue("questions").jsonObject
     fun choice(key: String, value: String, top: Double) = buildJsonObject {
@@ -43,6 +45,8 @@ internal fun JsonObject.jevReply(
             put("addressed", noul(addressed))
             put("authorize", noul(authorized))
             if ("restatement" in questions) put("restatement", noul(restatement))
+            if ("continuation" in questions) put("continuation", noul(continuation))
+            if ("dictationTurn" in questions) put("dictationTurn", choice("dictationTurn", dictationTurn, dictationProbability))
             if ("detail" in questions) put("detail", choice("detail", detail, 0.97))
             if ("assignment" in questions) put("assignment", choice("assignment", assignment, assignmentProbability))
             if ("place" in questions) put("place", choice("place", place, 0.99))
@@ -166,7 +170,8 @@ class JevDecisionsTest {
         backend.evaluate(input, prefs.copy(conversationProvider = ConversationProvider.OpenAi))
         val local = prefs.copy(decisionProvider = DecisionProvider.LocalOnly)
         assertEquals(ConversationIntent.Ignore, backend.evaluate(input, local).intent)
-        assertEquals(ConversationIntent.Cancel, backend.evaluate(input.copy(utterance = "Wacht"), local).intent)
+        assertEquals(ConversationIntent.Hold, backend.evaluate(input.copy(utterance = "Wacht"), local).intent)
+        assertEquals(ConversationIntent.Cancel, backend.evaluate(input.copy(utterance = "Stop"), local).intent)
         assertEquals(listOf(router, openAi), sent)
     }
 
@@ -288,17 +293,21 @@ class JevDecisionsTest {
         }
     }
 
-    @Test fun aSplitRedirectionWaitsUntilTheFinalBeforeFencingWork() = runBlocking {
+    @Test fun aSplitRedirectionKeepsActiveAndRecentWorkButAClearRedirectionReplacesIt() = runBlocking {
         val backend = gate {
-            200 to payloads.last().jevReply("redirection",
-                distribution = mapOf("redirection" to 0.45, "instruction" to 0.40, "aside" to 0.15))
+            200 to payloads.last().jevReply("redirection", addressed = 0.8,
+                distribution = mapOf("redirection" to 0.45, "refinement" to 0.35, "aside" to 0.20))
         }
         val partial = input.copy(conversation = input.conversation!!.copy(partial = true))
         val interim = backend.evaluate(partial, prefs)
         assertEquals(StableClausePolicy.Effect.Wait, StableClausePolicy.effect(interim, acting = true))
         assertFalse(interim.needsRepeat)
-        assertEquals(ConversationIntent.Replace, backend.evaluate(input, prefs).intent)
-        assertEquals(listOf(direct, direct), sent)
+        assertEquals(ConversationIntent.Correct, backend.evaluate(input, prefs).intent)
+        val recent = input.copy(acting = false, conversation = input.conversation.copy(recentTask = true))
+        assertEquals(ConversationIntent.Correct, backend.evaluate(recent, prefs).intent)
+        val clear = gate { 200 to jev("redirection", probability = 0.70) }
+        assertEquals(ConversationIntent.Replace, clear.evaluate(input, prefs).intent)
+        assertEquals(List(4) { direct }, sent)
     }
 
     @Test fun aSplitDesktopVoteOnlyWithdrawsPendingAuthority() = runBlocking {
@@ -567,6 +576,8 @@ class JevDecisionsTest {
         assertEquals(listOf("Cancel", null, "Correct"), routes.map { it["secondOpinionIntent"]?.jsonPrimitive?.contentOrNull })
         assertEquals(listOf("Acted", "Aside", "Repeat", "Repeat", "Acted"),
             events.filter { it.requiredText("event") == "decision.ack" }.map { it.requiredText("outcome") })
+        assertEquals(listOf("Direct", "SideTalk", "Uncertain", "Uncertain", "SecondOpinion"),
+            events.filter { it.requiredText("event") == "route.reason" }.map { it.requiredText("reason") })
     }
 
     @Test fun missingKeysAndInventedChoicesNeverDispatchAnything() = runBlocking {
@@ -612,6 +623,17 @@ class JevDecisionsTest {
         assertFalse(ordinary.evaluate(recovered, prefs).authorizationDetected)
     }
 
+    @Test fun recoveredAuthorizationCannotBecomeDictationContent() = runBlocking {
+        val ctx = input.conversation!!.copy(recovered = true, previousWasDictation = true, extendedIntents = true)
+        val result = gate {
+            200 to payloads.last().jevReply("instruction", authorized = JevQuestions.MIN_AUTHORIZATION, dictationTurn = "content")
+        }.evaluate(input.copy(conversation = ctx), prefs)
+        assertTrue(result.authorizationDetected)
+        assertTrue(result.needsRepeat)
+        assertEquals(ConversationIntent.Ignore, result.intent)
+        assertEquals(listOf(direct), sent)
+    }
+
     @Test fun sendNeedsBothPredicatesAndACompleteTurnWithoutPendingApproval() = runBlocking {
         val ctx = input.conversation!!.copy(extendedIntents = true)
         val complete = input.copy(utterance = "Bezorg mijn bericht nu bij Mira.", conversation = ctx)
@@ -655,15 +677,77 @@ class JevDecisionsTest {
         }
     }
 
-    @Test fun aWithdrawalCanRemoveAuthorityEvenWithAnUncertainIntentAndNegativeAddressee() = runBlocking {
+    @Test fun anUncertainWithdrawalOnlyHoldsInputWhileAClearStopCancels() = runBlocking {
         for (partial in listOf(false, true)) {
-            val turn = input.copy(utterance = "Leave it there.", conversation = input.conversation!!.copy(partial = partial))
-            for (p in listOf(0.6, 0.97)) {
+            val turn = input.copy(utterance = "Keep that position.", conversation = input.conversation!!.copy(partial = partial))
+            for (p in listOf(0.6, 0.70)) {
                 val result = gate { 200 to jev("withdraw", addressed = 0.05, probability = p) }.evaluate(turn, prefs)
-                assertEquals(ConversationIntent.Cancel, result.intent)
-                assertEquals(StableClausePolicy.Effect.Withdraw, StableClausePolicy.effect(result, true))
+                val hold = p < JevQuestions.MIN_INTENT
+                assertEquals(if (hold) ConversationIntent.Hold else ConversationIntent.Cancel, result.intent)
+                assertEquals(if (hold) StableClausePolicy.Effect.Hold else StableClausePolicy.Effect.Withdraw,
+                    StableClausePolicy.effect(result, true))
             }
         }
+    }
+
+    @Test fun aNameInRequestedTextDoesNotExcludeDictationAtEitherProvider() = runBlocking {
+        val ctx = input.conversation!!.copy(pendingQuestion = "What text?", pendingDetail = MissingDetail.Content,
+            goal = "Write a note", extendedIntents = true)
+        val words = input.copy(acting = false, utterance = "Clark, send the samples to the lab.", conversation = ctx)
+        val result = gate { 200 to payloads.last().jevReply("aside", addressed = 0.09, probability = 0.55) }
+            .evaluate(words, prefs)
+        assertEquals(ConversationIntent.Dictate, result.intent)
+        assertEquals(DictationMode.RequestedText, result.dictationMode)
+        assertEquals(ActionRisk.Safe, result.risk)
+        assertNull(result.clarkPart)
+        assertEquals(listOf(direct), sent)
+        val fallback = gate { url -> if (url == openAi) 200 to judgment("Dictate", 0.94) else 503 to "{}" }
+        for (context in listOf(ctx, ctx.copy(pendingQuestion = "", pendingDetail = null, previousWasDictation = true,
+                dictationField = "editable document"))) {
+            assertEquals(ConversationIntent.Dictate, fallback.evaluate(words.copy(conversation = context), prefs).intent)
+            val payload = payloads.last()
+            val options = payload.getValue("questions").jsonArray.single().jsonObject.getValue("choices").jsonArray
+            assertTrue(options.any { it.jsonObject.requiredText("value") == "Dictate" })
+            assertTrue(payload.requiredText("input").contains(if (context.awaitingText) "asked for text" else "editable document"))
+        }
+    }
+
+    @Test fun dictationDistinguishesARealAssignmentAndOtherSpeechFromTheWordsBeingComposed() = runBlocking {
+        val ctx = input.conversation!!.copy(previousWasDictation = true, extendedIntents = true, goal = "Compose a note")
+        val named = input.copy(utterance = "Clark, investigate the missing measurements.", conversation = ctx)
+        val assignment = gate { 200 to payloads.last().jevReply("clark", dictationTurn = "instruction") }.evaluate(named, prefs)
+        assertEquals(ConversationIntent.Assign, assignment.intent)
+        assertEquals(named.utterance, assignment.clarkPart)
+        val literal = gate { 200 to payloads.last().jevReply("clark", dictationTurn = "content") }.evaluate(named, prefs)
+        assertEquals(ConversationIntent.Dictate, literal.intent)
+        assertNull(literal.clarkPart)
+        val untyped = ctx.copy(previousWasDictation = false, pendingQuestion = "What goes in the note?")
+        val supplied = gate { 200 to payloads.last().jevReply("aside", addressed = 0.19, dictationTurn = "content") }
+            .evaluate(named.copy(conversation = untyped), prefs)
+        assertEquals(DictationMode.RequestedText, supplied.dictationMode)
+        val line = gate { 200 to payloads.last().jevReply("refinement", dictationTurn = "line") }
+            .evaluate(input.copy(utterance = "Begin a fresh line.", conversation = ctx), prefs)
+        assertEquals(DictationMode.Line, line.dictationMode)
+        for ((relation, expected) in mapOf("aside" to ConversationIntent.Ignore, "other_person" to ConversationIntent.SideTalk,
+            "withdraw" to ConversationIntent.Cancel)) {
+            val response = gate { 200 to payloads.last().jevReply(relation, dictationTurn = relation) }
+                .evaluate(input.copy(conversation = ctx), prefs)
+            assertEquals(expected, response.intent)
+            assertNull(response.dictationMode)
+        }
+    }
+
+    @Test fun uncertainDictatedWordsCanGetASecondOpinionEvenWhenTheySeemToAddressClark() = runBlocking {
+        val ctx = input.conversation!!.copy(previousWasDictation = true, extendedIntents = true, goal = "Compose a note")
+        val named = input.copy(utterance = "Clark, bring the blue folder.", conversation = ctx)
+        val result = gate { url ->
+            if (url == openAi) 200 to judgment("Dictate", 0.94)
+            else 200 to payloads.last().jevReply("aside", addressed = 0.13, dictationTurn = "content", dictationProbability = 0.60)
+        }.evaluate(named, prefs)
+        assertEquals(listOf(direct, openAi), sent)
+        assertEquals(ConversationIntent.Dictate, result.intent)
+        assertEquals(RouteReason.SecondOpinion, result.reason)
+        assertNull(result.clarkPart)
     }
 
     @Test fun stoppingAClarkAssignmentCannotWithdrawLocalWork() = runBlocking {
