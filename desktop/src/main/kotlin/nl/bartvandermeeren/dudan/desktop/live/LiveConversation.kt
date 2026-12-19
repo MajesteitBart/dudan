@@ -28,7 +28,10 @@ data class ConversationState(
     val activeRules: List<LiveRule> = emptyList(),
 ) {
     enum class ReplyKind { Message, Question, Completed }
-    enum class Notice { Funding, Quota, Connection, Protected, SystemPanel, ShareFirst, Routing, Handoff, Helper }
+    enum class Notice {
+        Funding, Quota, Connection, Protected, DesktopUnavailable, SystemPanel, ShareFirst, Routing, Handoff,
+        Helper, HelperTimeout,
+    }
 }
 
 private val continuation = Regex("""(?i)^[,.;:\s]*(?:(?:and|en)\s+(?:then|dan|also|ook)\s+|(?:and|en|daarna|then)\s+)""")
@@ -242,11 +245,20 @@ internal class LiveConversation(
             if (value.openAiApiKey.isBlank()) return@launch stop(ConversationState.Notice.Funding)
             var tick = 0
             var missedChecks = 0
+            var firstMissMs = 0L
+            var previousCheck: Job? = null
+            var refresh: Job? = null
             try {
                 while (isActive && epoch == id) {
-                    if (!helper.isRunning) return@launch stop(ConversationState.Notice.Protected)
+                    if (!helper.isRunning) return@launch stop(ConversationState.Notice.HelperTimeout)
                     val pulse = System.nanoTime()
-                    val unlocked = helper.isDesktopUnlocked()
+                    val checkStartedMs = nowMs()
+                    // A blocked pipe write can outlive the response timeout. Keep at most one
+                    // probe in flight and never use a late result as permission to reopen speech.
+                    val unlocked = withTimeoutOrNull(1_500L) {
+                        previousCheck?.join()
+                        this@launch.async { helper.isDesktopUnlocked() }.also { previousCheck = it }.await()
+                    }
                     ensureActive()
                     debugTrace?.span()?.event("session.pulse", "helperMs" to (System.nanoTime() - pulse) / 1_000_000,
                         "connected" to state.value.connected, "paused" to state.value.paused, "acting" to acting(),
@@ -254,12 +266,17 @@ internal class LiveConversation(
                     when (unlocked) {
                         true -> missedChecks = 0
                         false -> {
+                            missedChecks = 0
                             suspendForLock()
                             delay(1000)
                             continue
                         }
                         null -> {
                             trace("helper.check-timeout")
+                            if (missedChecks == 0) firstMissMs = checkStartedMs
+                            if (nowMs() - firstMissMs >= 30_000L) {
+                                return@launch stop(ConversationState.Notice.HelperTimeout)
+                            }
                             if (++missedChecks >= 3) suspendForLock()
                             delay(300)
                             continue
@@ -307,8 +324,8 @@ internal class LiveConversation(
                         if (!state.value.paused && !state.value.localOnly) {
                             budget?.recordRealtimeAudioSeconds(1.0)
                         }
-                        if (tick % 2 == 0) {
-                            refreshContextAndKeywords()
+                        if (tick % 2 == 0 && refresh?.isActive != true) {
+                            refresh = launch { refreshContextAndKeywords() }
                         }
                         tick++
                     }
@@ -341,11 +358,14 @@ internal class LiveConversation(
 
     private suspend fun refreshContextAndKeywords() {
         if (!helper.isRunning || !state.value.connected) return
+        val socket = connection
+        val consent = visuals.consentEpoch
         val goal = goals.current
         val observedAt = System.nanoTime() / 1_000_000L
         val windows = if (!state.value.sharing) emptyList() else runCatching { helper.listWindows() }
             .onFailure { if (it is CancellationException) throw it }
             .getOrDefault(emptyList())
+        if (socket != connection || consent != visuals.consentEpoch || !state.value.connected) return
         val titles = windows.filter { it.focused && state.value.sharing }.map { it.process.removeSuffix(".exe") }.filter { it.isNotBlank() }
         cachedOpenWindows = titles
         val ruleTriggers = ruleEngine.voiceTriggerRules().map { it.trigger }
@@ -440,7 +460,14 @@ internal class LiveConversation(
         when (event) {
             SpeechEvent.Ready -> {
                 trace("speech.ready")
-                mutable.update { it.copy(connected = true, shareCode = codes.nextInt(9000) + 1000) }
+                mutable.update {
+                    it.copy(
+                        connected = true, shareCode = codes.nextInt(9000) + 1000,
+                        notice = if (it.notice == ConversationState.Notice.DesktopUnavailable) {
+                            ConversationState.Notice.Protected
+                        } else it.notice,
+                    )
+                }
                 if (!localCommandsOnly) onPrewarm()
                 if (autoShareOnReady && !state.value.sharing) {
                     share()
@@ -1497,12 +1524,18 @@ internal class LiveConversation(
     }
 
     fun pauseCapture() {
+        if (state.value.notice != ConversationState.Notice.DesktopUnavailable) {
+            pauseCapture(ConversationState.Notice.Protected)
+        }
+    }
+
+    private fun pauseCapture(reason: ConversationState.Notice) {
         if (!active) return
         autoShareOnReady = false
-        if (!state.value.sharing && state.value.notice == ConversationState.Notice.Protected) return
+        if (!state.value.sharing && state.value.notice == reason) return
         debugTrace?.span()?.event("capture.blocked")
         stopSharing()
-        notice(ConversationState.Notice.Protected)
+        notice(reason)
     }
 
     // Keep the session, but do not record audio on a locked or unverified desktop.
@@ -1510,7 +1543,7 @@ internal class LiveConversation(
     private fun suspendForLock() {
         val listening = client
         val sharing = state.value.sharing
-        pauseCapture()
+        pauseCapture(ConversationState.Notice.DesktopUnavailable)
         if (listening == null) return
         if (!sharing) invalidatePending()
         connection++

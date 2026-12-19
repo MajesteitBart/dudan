@@ -77,7 +77,9 @@ Marks normally fade after 15 seconds. You can ask Dudan to leave them up until y
 
 Live normally shares a cropped view of the active window and its dialogs. It blacks out overlaps from other windows, including notification banners and floating tools. It does this before saving a view for recall or sending it to the planner or Clark. Text inside the active window can still be visible. Turn off screen control before opening sensitive material.
 
-If a window moves or changes focus during capture, Live skips that view and looks again. If Windows blocks capture or Live can’t verify the mask, screen sharing stops and the conversation stays open. Windows lock also pauses the microphone until you unlock the PC. Switch to a window you can share and say “Share screen” to resume screen control.
+If a window moves or changes focus during capture, Live skips that view and looks again. When a window is still opening or temporarily unavailable, Live retries for up to a second. If Windows blocks capture or Live still can’t verify the mask, screen sharing stops and the conversation stays open. Switch to a window you can share and say “Share screen” to resume screen control.
+
+Locking Windows also pauses the microphone until you unlock the PC. If the Windows helper misses three consecutive checks, Live pauses the microphone until the helper confirms that Windows is unlocked. After 30 seconds without a response, Live ends the session and asks you to restart it.
 
 Live keeps the Start menu, Search, Quick Settings, clipboard history (Win+V), task switcher (Alt+Tab), taskbar and system tray hidden, even when you share the whole monitor. These panels can show recent files or copied text. To open an app, say its name directly. If a system panel is in front, Live tells you it can’t see the panel and keeps listening.
 

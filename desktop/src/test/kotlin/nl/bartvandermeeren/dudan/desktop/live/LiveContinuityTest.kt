@@ -1,6 +1,9 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -15,6 +18,8 @@ class LiveContinuityTest {
     private val heard = mutableListOf<String>()
     private val traces = mutableListOf<String>()
     private var unlocked: Boolean? = true
+    private var blockedWrites = 0
+    private var stallHelper = false
     private var acting = false
     private var releases = 0
 
@@ -33,7 +38,13 @@ class LiveContinuityTest {
         val conversation = LiveConversation(
             scope = backgroundScope,
             helper = object : LiveHelper by native {
-                override suspend fun isDesktopUnlocked() = unlocked
+                override suspend fun isDesktopUnlocked(): Boolean? {
+                    if (stallHelper) {
+                        blockedWrites++
+                        withContext(NonCancellable) { delay(35_000) }
+                    }
+                    return unlocked
+                }
             },
             memory = LiveMemory(),
             factory = { _, callback -> listener(callback) },
@@ -145,18 +156,54 @@ class LiveContinuityTest {
         assertTrue(session.active)
         assertFalse(session.state.value.sharing)
         assertFalse(session.state.value.connected)
-        assertEquals(ConversationState.Notice.Protected, session.state.value.notice)
+        assertEquals(ConversationState.Notice.DesktopUnavailable, session.state.value.notice)
         previous(SpeechEvent.Final("Share screen", "stale", 1))
-        advanceTimeBy(2100)
+        advanceTimeBy(32_100)
+        assertTrue(session.active)
         assertEquals(1, callbacks.size)
         unlocked = true
         advanceTimeBy(1100)
         assertTrue(session.state.value.connected)
         assertFalse(session.state.value.sharing)
+        assertEquals(ConversationState.Notice.Protected, session.state.value.notice)
         callbacks.last()(SpeechEvent.Final("Share screen", "new", 1))
         runCurrent()
         assertTrue(session.state.value.sharing)
         session.stop()
+    }
+
+    @Test fun unresponsiveHelperPausesSpeechThenEndsTheSessionWithARestartNotice() = runTest {
+        val session = begin()
+        session.share()
+        runCurrent()
+        unlocked = null
+        advanceTimeBy(2_000)
+        assertTrue(session.active)
+        assertFalse(session.state.value.sharing)
+        assertFalse(session.state.value.connected)
+        session.pauseCapture() // A late stream event must not suggest a spoken command.
+        assertEquals(ConversationState.Notice.DesktopUnavailable, session.state.value.notice)
+        advanceTimeBy(28_000)
+        assertTrue(session.active)
+        advanceTimeBy(1_500)
+        assertFalse(session.active)
+        assertEquals(ConversationState.Notice.HelperTimeout, session.state.value.notice)
+        assertEquals(1, callbacks.size)
+    }
+
+    @Test fun stalledPipeCannotHoldTheWatchdogOrReopenSpeechWithALateResponse() = runTest {
+        val session = begin()
+        stallHelper = true
+        advanceTimeBy(7_000)
+        assertTrue(session.active)
+        assertFalse(session.state.value.connected)
+        assertEquals(ConversationState.Notice.DesktopUnavailable, session.state.value.notice)
+        advanceTimeBy(26_000)
+        assertFalse(session.active)
+        assertEquals(ConversationState.Notice.HelperTimeout, session.state.value.notice)
+        advanceTimeBy(5_000)
+        assertEquals(1, blockedWrites)
+        assertEquals(1, callbacks.size)
     }
 
     @Test fun newSpeechSurvivesOlderEmptyCompletionAndOnlyRealStopInterrupts() = runTest {

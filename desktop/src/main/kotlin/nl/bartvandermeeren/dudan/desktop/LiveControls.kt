@@ -72,6 +72,14 @@ internal fun ConversationState.Notice.message() = when (this) {
         "Check your microphone, OpenAI key, and internet connection, then try again.",
         "Controleer je microfoon, OpenAI-sleutel en internetverbinding en probeer het opnieuw.",
     )
+    ConversationState.Notice.DesktopUnavailable -> liveText(
+        "Screen unavailable or locked. The microphone is paused until Windows is available.",
+        "Scherm niet beschikbaar of vergrendeld. De microfoon is gepauzeerd tot Windows weer beschikbaar is.",
+    )
+    ConversationState.Notice.HelperTimeout -> liveText(
+        "Dudan Live stopped because the Windows helper stopped responding. Restart Dudan Live.",
+        "Dudan Live is gestopt omdat de Windows-helper niet meer reageert. Start Dudan Live opnieuw.",
+    )
     ConversationState.Notice.Protected -> liveText(
         "Screen sharing stopped. Switch to a window you can share and say “Share screen”.",
         "Scherm delen gestopt. Ga naar een venster dat je kunt delen en zeg ‘Deel scherm’.",

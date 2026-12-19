@@ -1088,7 +1088,7 @@ class LiveSessionController(
                 conversation.pauseCapture()
             } else cancelActive(event.reason, event.tsMs)
             is HelperEvent.Disconnected -> {
-                conversation.stop(ConversationState.Notice.Protected)
+                conversation.stop(ConversationState.Notice.HelperTimeout)
                 alwaysOn.stop()
                 _state.update { it.copy(helperRunning = false, phase = LivePhase.Error, statusText = "Helper disconnected") }
             }
