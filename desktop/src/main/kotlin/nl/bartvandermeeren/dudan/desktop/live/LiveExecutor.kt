@@ -15,21 +15,6 @@ import nl.bartvandermeeren.dudan.desktop.liveText
 enum class PlannerStage { Direct, Plan, Select, Verify }
 internal data object RequestReplan : LiveCommand
 
-// Three times measured p95 time to first text, rounded up to 100 ms.
-// Fast checks 565 ms (n=29), direct plans 1,307 ms (n=246), reviews 1,499 ms (n=8).
-// Selection uses the same fast model as the step check.
-internal enum class StepDeadline(val limitMs: Long) {
-    FAST_VERIFY(1_700), SELECT(1_700), PARALLEL_PLAN(4_000), GOAL_REVIEW(4_500);
-
-    suspend fun <T : Any> await(started: Long, block: suspend () -> T): T {
-        fun elapsedMs() = (System.nanoTime() - started) / 1_000_000L
-        return withTimeoutOrNull(limitMs - elapsedMs()) { block() }
-            ?: throw StepTimedOut(this, elapsedMs())
-    }
-}
-
-private class StepTimedOut(val deadline: StepDeadline, val elapsedMs: Long) : Exception()
-
 /** Per execution run. A plan describes outcomes, never reusable ids, coordinates or permission to act. */
 internal class LiveExecutor(
     private val planner: StreamingPlanner,
@@ -338,10 +323,9 @@ internal class LiveExecutor(
         if (proof != null || (literalAppeared && !planner.reusePlan)) pending = ""
         val fast = prefs.copy(plannerModel = LivePrefs.DEFAULT_DECISION_MODEL, plannerReasoningEffort = "none")
         suspend fun auxiliary(req: PlannerRequest, model: LivePrefs, deadline: StepDeadline): List<PlannerEvent> {
-            val started = System.nanoTime()
-            val events = planner.stepEvents(req, model, budget)
+            val events = planner.stepEvents(req, model, budget, deadline)
             try {
-                return deadline.await(started) { events.toList() }
+                return events.toList()
             } finally {
                 // In particular, never accept a partial verdict or a late completion.
                 events.cancel()
@@ -416,8 +400,8 @@ internal class LiveExecutor(
             supervisorScope {
                 // Both requests use this observation. Buffer proposals until the fast check
                 // returns. No controller callbacks run concurrently.
-                val started = System.nanoTime()
-                val events = planner.stepEvents(request, prefs, budget)
+                val deadline = if (stepCheck != null) StepDeadline.PARALLEL_PLAN else null
+                val events = planner.stepEvents(request, prefs, budget, deadline)
                 var socket = false
                 var backgroundDrain = false
                 // Never wait on a stale plan for the next observation. Only the controller
@@ -448,15 +432,7 @@ internal class LiveExecutor(
                             return@supervisorScope
                         }
                     }
-                    // Either transport can carry the proposal. The deadline runs from
-                    // launch, including time spent waiting for its parallel verifier.
-                    // It bounds only the wait for a usable proposal, never input delivery.
-                    val iterator = events.iterator()
-                    while (true) {
-                        val available = if (checks == null) iterator.hasNext()
-                            else StepDeadline.PARALLEL_PLAN.await(started) { iterator.hasNext() }
-                        if (!available) break
-                        val event = iterator.next()
+                    for (event in events) {
                         if (event !is PlannerEvent.Command) {
                             if (event is PlannerEvent.FirstToken) socket = event.transport == "ws"
                             observe(request, prefs, event)

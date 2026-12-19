@@ -48,6 +48,21 @@ class StreamingPlannerTest {
         assertEquals("none", effort(error("incomplete"), prefs.copy(plannerReasoningEffort = "none")))
     }
 
+    @Test fun firstOutputLimitRequiresTheMeasuredModelTierAuthenticationAndEffectiveEffort() {
+        fun capped(req: PlannerRequest = request, settings: LivePrefs = prefs, bearer: String = settings.openAiApiKey) =
+            StepDeadline.PARALLEL_PLAN.appliesTo(body(req, settings), settings, bearer)
+        assertTrue(capped())
+        assertTrue(capped(settings = prefs.copy(plannerServiceTier = "fast")))
+        assertFalse(capped(settings = prefs.copy(plannerServiceTier = "default")))
+        assertFalse(capped(bearer = "oauth-fixture"))
+        assertFalse(capped(settings = prefs.copy(plannerBaseUrl = "https://other.example/v1")))
+        assertFalse(capped(settings = prefs.copy(plannerBaseUrl = "https://openrouter.ai/api/v1")))
+        assertFalse(capped(settings = prefs.copy(plannerModel = "gpt-6.3-astra", plannerReasoningEffort = "none")))
+        assertFalse(capped(request.copy(stalled = true)))
+        assertFalse(capped(request.copy(retryEmpty = true)))
+        assertFalse(capped(settings = prefs.copy(plannerReasoningEffort = "low")))
+    }
+
     @Test fun cacheKeyIsRandomPerSessionAndStageAndOnlyGoesToOfficialResponses() {
         fun key(req: PlannerRequest = request) = body(req).getValue("prompt_cache_key").jsonPrimitive.content
         val first = key()

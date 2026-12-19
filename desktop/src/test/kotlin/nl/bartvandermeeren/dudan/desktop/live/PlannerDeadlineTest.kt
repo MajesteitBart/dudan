@@ -120,9 +120,65 @@ class PlannerDeadlineTest {
         recordInput(input, request.frame, emptyList(), null, null)
     }
 
+    // Keep the planner's normal configuration and route every HTTP exchange to loopback.
+    private fun stepFixture(block: suspend (MockWebServer, LivePrefs, StreamingPlanner) -> Unit) {
+        lateinit var local: MockWebServer
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            chain.proceed(chain.request().newBuilder().url(local.url("/v1/responses")).build())
+        }.build()
+        val planner = StreamingPlanner(client, preferWebSocket = false, reusePlan = false)
+        exercise(planner, timeoutMs = 9_000) { server, _ ->
+            local = server
+            block(server, LivePrefs(openAiApiKey = "fixture"), planner)
+        }
+    }
+
+    @Test fun earlyTokensAllowBothParallelStreamsToFinishAfterTheirFirstOutputLimits() {
+        stepFixture { server, prefs, planner ->
+            val duration = StepDeadline.PARALLEL_PLAN.limitMs + 300
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val check = "Check the previous input only" in request.body.clone().readUtf8()
+                    val command = if (check) "progress \"Row selected | Confirm\"" else "press down"
+                    fun chunk(text: String) = "data: {\"type\":\"response.output_text.delta\",\"delta\":" + JsonPrimitive(text) + "}\n\n"
+                    // The initial delta has no complete command. Deliver the rest in one later chunk.
+                    val prefix = ": " + " ".repeat(256) + "\n\n" + chunk(command.take(3))
+                    return MockResponse().setBody(prefix + chunk(command.drop(3) + "\n") + "data: $completed\n\n")
+                        .throttleBody(prefix.length.toLong(), duration, TimeUnit.MILLISECONDS)
+                }
+            }
+            val executor = LiveExecutor(planner)
+            executor.deliveredInput()
+            val sent = mutableListOf<String>()
+            val start = System.nanoTime()
+            val retry = executor.step(request, prefs, null, { _, _, _ -> }) { sent.add(it.rawLine) }
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) >= StepDeadline.PARALLEL_PLAN.limitMs)
+            assertFalse(retry || executor.needsFreshFrame)
+            assertEquals(listOf("press down"), sent)
+        }
+    }
+
+    @Test fun defaultTierCanWaitLongerForItsFirstToken() {
+        stepFixture { server, prefs, planner ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if ("Check the previous input only" !in request.body.clone().readUtf8()) return answer("press down")
+                    return answer("progress \"Row selected | Confirm\"")
+                        .setBodyDelay(StepDeadline.FAST_VERIFY.limitMs + 300, TimeUnit.MILLISECONDS)
+                }
+            }
+            val executor = LiveExecutor(planner)
+            executor.deliveredInput()
+            val sent = mutableListOf<String>()
+            val retry = executor.step(request, prefs.copy(plannerServiceTier = "default"), null,
+                { _, _, _ -> }) { sent.add(it.rawLine) }
+            assertFalse(retry || executor.needsFreshFrame)
+            assertEquals(listOf("press down"), sent)
+        }
+    }
+
     @Test fun aSilentCheckDiscardsTheBufferedProposalAndALateVerdictCannotAuthorizeIt() {
-        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false, reusePlan = false)
-        exercise(planner) { server, prefs ->
+        stepFixture { server, prefs, planner ->
             val release = CountDownLatch(1)
             val requested = CompletableDeferred<Unit>()
             val late = CompletableDeferred<Unit>()
@@ -181,8 +237,7 @@ class PlannerDeadlineTest {
     }
 
     @Test fun aFinishedCheckCannotHideAParallelPlanStuckBeforeItsFirstToken() {
-        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false, reusePlan = false)
-        exercise(planner, timeoutMs = 7_000) { server, prefs ->
+        stepFixture { server, prefs, planner ->
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     if ("Check the previous input only" in request.body.clone().readUtf8()) {
