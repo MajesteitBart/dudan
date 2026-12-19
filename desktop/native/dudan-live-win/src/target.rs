@@ -1,8 +1,9 @@
 //! Short-lived UI Automation evidence, owned by a single MTA thread. Never
 //! retain a COM pointer on the input thread or wait for UIA in the hooks.
-use crate::{input, privacy, uia};
+use crate::{hooks::EventEmitter, input, privacy, uia, watchdog::Watchdog};
 use serde_json::{json, Value};
-use std::sync::{mpsc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::POINT;
@@ -14,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetWindow, WindowFromPoint, GA_ROOT, GW_OWNER,
 };
 
-const STALE: &str = "stale frame: input target changed";
+pub(crate) const STALE: &str = "stale frame: input target changed";
 type Point = Option<(i32, i32)>;
 const ACTION_PATTERNS: [UIA_PROPERTY_ID; 4] = [
     UIA_IsInvokePatternAvailablePropertyId,
@@ -246,13 +247,35 @@ struct Job {
     reply: mpsc::Sender<Result<Value, String>>,
 }
 
+static INSPECTOR: OnceLock<Watchdog<Job>> = OnceLock::new();
+static INVALID_THROUGH: AtomicU64 = AtomicU64::new(0);
+
+pub fn invalidate_through(gen: u64) {
+    INVALID_THROUGH.fetch_max(gen, Ordering::AcqRel);
+}
+
+pub fn initialize(guard: Arc<input::InputGuard>, emit: EventEmitter) {
+    INSPECTOR.get_or_init(|| Watchdog::new("target", guard, emit, worker));
+}
+
+// An approval may outlive the apartment that observed its target. Never
+// restart the counter at one when replacing the inspector or helper.
+fn next_token() -> u64 {
+    static TOKEN: OnceLock<AtomicU64> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        AtomicU64::new(start.as_nanos() as u64)
+    }).fetch_add(1, Ordering::Relaxed)
+}
+
 fn worker(receiver: mpsc::Receiver<Job>) {
     if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
         return;
     }
     if let Ok(inspector) = unsafe { Inspector::new() } {
         let mut saved: Option<Saved> = None;
-        let mut token = 0u64;
         loop {
             // One target at most, long enough for a pending approval. Drop
             // idle UIA references on their owning apartment.
@@ -271,6 +294,11 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 let current = unsafe { inspector.observe(job.point, job.deadline) }?;
                 if let Some(prior) = job.prior {
                     let previous = saved.as_ref().ok_or(STALE)?;
+                    // Rebinding across a normal approval pause is allowed.
+                    // Evidence predating a failed window operation is not.
+                    if previous.gen <= INVALID_THROUGH.load(Ordering::Acquire) {
+                        return Err(STALE.into());
+                    }
                     if !previous.matches(prior, job.gen, !job.check, &current, |a, b| {
                         unsafe { inspector.auto.CompareElements(a, b) }
                             .is_ok_and(|same| same.as_bool())
@@ -281,7 +309,7 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 if job.check {
                     return Ok(Value::Null);
                 }
-                token += 1;
+                let token = next_token();
                 let response = current.target.describe(token, job.gen)?;
                 saved = Some(Saved {
                     token,
@@ -297,27 +325,9 @@ fn worker(receiver: mpsc::Receiver<Job>) {
 }
 
 fn request(gen: u64, point: Point, prior: Option<u64>, check: bool) -> Result<Value, String> {
-    static QUEUE: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
-    let queue = QUEUE.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel(1);
-        let _ = std::thread::Builder::new()
-            .name("dudan-target".into())
-            .spawn(move || worker(rx));
-        tx
-    });
-    let (reply, result) = mpsc::channel();
-    let timeout = Duration::from_millis(200);
-    queue
-        .try_send(Job {
-            gen,
-            point,
-            prior,
-            check,
-            deadline: Instant::now() + timeout,
-            reply,
-        })
-        .map_err(|_| STALE)?;
-    result.recv_timeout(timeout).map_err(|_| STALE)?
+    INSPECTOR.get().ok_or(STALE)?.request(gen, crate::watchdog::Work::Inspect, |deadline, reply| {
+        Job { gen, point, prior, check, deadline, reply }
+    })
 }
 
 pub fn inspect(gen: u64, point: Point, prior: Option<u64>) -> Result<Value, String> {
@@ -331,6 +341,35 @@ pub fn verify(gen: u64, point: Point, token: Option<u64>) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dead_inspector_releases_its_ticket_and_the_next_inspection_uses_a_new_apartment() {
+        let guard = Arc::new(input::InputGuard::new());
+        guard.hooks_ready.store(true, Ordering::Release);
+        guard.begin_acting_for_generation(true, Some(11)).unwrap();
+        let old_token = next_token();
+        let inspector = Watchdog::new("target", guard.clone(), Arc::new(|event| {
+            assert_eq!(event["reason"], "disconnected");
+            assert_eq!(event["worker"], "target");
+        }), |jobs: mpsc::Receiver<Job>| {
+            for job in jobs {
+                if job.gen == 11 {
+                    return; // lost COM apartment before a reply
+                }
+                let _ = job.reply.send(chart().target.describe(next_token(), job.gen));
+            }
+        });
+        let inspect = |gen| inspector.request(gen, crate::watchdog::Work::Inspect, |deadline, reply| {
+            Job { gen, point: None, prior: None, check: false, deadline, reply }
+        });
+        assert!(inspect(11).is_err());
+        assert!(guard.is_aborted());
+        assert!(inspect(11).is_err());
+        guard.begin_acting_for_generation(true, Some(12)).unwrap();
+        let hit = inspect(12).unwrap();
+        assert_eq!(hit["name"], "Tides");
+        assert_ne!(hit["token"], old_token);
+    }
 
     fn chart() -> Observation<u32> {
         let node = |role: UIA_CONTROLTYPE_ID, name: &str, dialog| Node {

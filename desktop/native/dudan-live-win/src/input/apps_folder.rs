@@ -251,6 +251,7 @@ pub(super) fn launch(
     name: &str,
     roots: &[PathBuf],
     guard: &Action<'_>,
+    progress: &super::WindowCall,
 ) -> Result<serde_json::Value, String> {
     let _apartment = Apartment::enter().map_err(|_| APP_NOT_FOUND)?;
     let apps = installed_apps().map_err(|_| APP_NOT_FOUND)?;
@@ -269,6 +270,7 @@ pub(super) fn launch(
                 kind: "app",
             },
             guard,
+            progress,
         );
     };
     let wide: Vec<u16> = id.encode_utf16().chain([0]).collect();
@@ -277,6 +279,7 @@ pub(super) fn launch(
             .map_err(|_| "app activation unavailable")?;
     guard.check_start()?;
     guard.commit(|| unsafe {
+        progress.enter()?;
         manager
             .ActivateApplication(PCWSTR(wide.as_ptr()), PCWSTR::null(), AO_NONE)
             .map_err(|_| "app activation failed".to_string())

@@ -73,7 +73,6 @@ class LiveSessionController(
             onReaderRestart = {
                 // A disconnect ends the recording. Keep the restart visible between sessions too.
                 diagnostics?.event("helper.reader.restart")
-                debugTrace?.span()?.event("helper.reader.restart")
             }
         }
     }
@@ -1095,7 +1094,10 @@ class LiveSessionController(
                 conversation.pauseCapture()
             } else cancelActive(event.reason, event.tsMs)
             is HelperEvent.Disconnected -> {
-                conversation.stop(ConversationState.Notice.HelperTimeout)
+                // Conversation.stop releases its operator. Standalone commands
+                // and approvals must also end before a new helper can take over.
+                if (conversation.active) conversation.stop(ConversationState.Notice.HelperTimeout)
+                else cancelActive("helper_disconnected")
                 alwaysOn.stop()
                 _state.update { it.copy(helperRunning = false, phase = LivePhase.Error, statusText = "Helper disconnected") }
             }
@@ -1103,7 +1105,11 @@ class LiveSessionController(
                 if (event.monitors.isNotEmpty()) {
                     knownMonitors = event.monitors
                 }
-                _state.update { it.copy(helperRunning = true) }
+                _state.update {
+                    if (!it.helperRunning && it.phase == LivePhase.Error) {
+                        it.copy(helperRunning = true, phase = LivePhase.Idle, statusText = "Ready")
+                    } else it.copy(helperRunning = true)
+                }
             }
         }
     }
@@ -3501,8 +3507,7 @@ class LiveSessionController(
         run.activeTurnLease = null
         run.unusedPlanningFrame = null
         run.history.add("Action observation: " + problem.reason)
-        // NativeHelperClient cancels `run.actionGen` whenever a guarded step fails (e.g. foreground_changed
-        // or stale lease). Allocate and re-arm a fresh native generation so the next planner iteration succeeds.
+        // A failed input can revoke the previous generation. Reobserve under a fresh one.
         run.actionGen = actionGeneration.incrementAndGet()
         helper.setActing(true, gen = run.actionGen)
     }

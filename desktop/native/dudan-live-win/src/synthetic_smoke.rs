@@ -7,7 +7,7 @@ use serde_json::json;
 use std::io::{self, BufRead};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn run() {
+pub fn run(control_thread: Option<u32>) {
     let stdout = StdoutWriter::spawn_stdout();
     let monitor = MonitorInfo {
         index: 0,
@@ -23,6 +23,7 @@ pub fn run() {
     };
     stdout.send(json!({
         "event": "ready", "version": env!("CARGO_PKG_VERSION"), "guard_version": 1,
+        "control_thread": control_thread,
         "fixture": "dudan-synthetic-smoke-v1",
         "capabilities": ["frame_privacy"],
         "virtual_screen": {"x": monitor.x, "y": monitor.y, "width": monitor.width, "height": monitor.height},

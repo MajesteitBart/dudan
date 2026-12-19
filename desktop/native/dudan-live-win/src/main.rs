@@ -10,6 +10,7 @@ mod reflex;
 mod synthetic_smoke;
 mod target;
 mod uia;
+mod watchdog;
 mod window_catalog;
 
 use std::collections::VecDeque;
@@ -35,6 +36,9 @@ use crate::input::{
 use crate::overlay::{OverlayHandle, OverlaySpec, OverlayTheme};
 use crate::protocol::{Command, Envelope, Response};
 use crate::uia::UiaService;
+use crate::watchdog::{Watchdog, WindowCall, Work};
+
+type WindowOperation = Box<dyn FnOnce() + Send>;
 
 const RPC_QUEUE_CAPACITY: usize = 256;
 const CONTROL_EVENT_CAPACITY: usize = 256;
@@ -65,7 +69,8 @@ impl Drop for HighResTimerGuard {
 fn is_protected_control_event(val: &serde_json::Value) -> bool {
     matches!(
         val.get("event").and_then(|v| v.as_str()),
-        Some("hotkey_up" | "hotkey_cancel" | "kill_esc_twice" | "send_now" | "overlay_stop_click")
+        Some("hotkey_up" | "hotkey_cancel" | "kill_esc_twice" | "send_now" | "overlay_stop_click"
+            | "revoked" | "worker_restart")
     ) || val["reason"] == privacy::BLOCKED
 }
 
@@ -102,11 +107,11 @@ impl WriterQueue {
         })
     }
 
-    fn block_stream(&self, capture: &CaptureService) {
+    fn block_stream(&self, capture: &CaptureService, emit: &EventEmitter) {
         let active = capture.stop_stream();
         self.lock.lock().unwrap().latest_frame = None;
         if active {
-            self.push_control_event(json!({"event":"user_takeover","reason":privacy::BLOCKED}));
+            emit(json!({"event":"user_takeover","reason":privacy::BLOCKED}));
         }
     }
 
@@ -131,12 +136,14 @@ impl WriterQueue {
             return;
         }
         if st.control_events.len() >= self.control_capacity {
-            if let Some(evict_idx) = st
-                .control_events
-                .iter()
-                .position(|v| !is_protected_control_event(v))
-            {
+            let replace_takeover = value["event"] == "user_takeover";
+            if let Some(evict_idx) = st.control_events.iter().position(|v| {
+                !is_protected_control_event(v)
+                    && (replace_takeover || v["event"] != "user_takeover")
+            }) {
                 st.control_events.remove(evict_idx);
+            } else if !is_protected_control_event(&value) && !replace_takeover {
+                return;
             } else {
                 st.control_events.pop_front();
             }
@@ -164,13 +171,20 @@ struct StdoutWriter {
 
 impl StdoutWriter {
     fn spawn_stdout() -> Self {
+        Self::spawn(false)
+    }
+
+    fn spawn(priority: bool) -> Self {
         let queue = WriterQueue::new(RPC_QUEUE_CAPACITY, CONTROL_EVENT_CAPACITY);
         let q = Arc::clone(&queue);
         let join = thread::Builder::new()
-            .name("dudan-live-stdout".to_string())
+            .name(if priority { "dudan-live-priority" } else { "dudan-live-stdout" }.into())
             .spawn(move || {
-                let stdout = io::stdout();
-                run_stdout_writer(q, stdout.lock());
+                if priority {
+                    run_stdout_writer(q, io::stderr());
+                } else {
+                    run_stdout_writer(q, io::stdout().lock());
+                }
             })
             .expect("spawn stdout writer");
         Self {
@@ -276,8 +290,14 @@ fn run_stdout_writer<W: Write>(queue: Arc<WriterQueue>, out: W) {
 }
 
 fn main() {
+    let priority = std::env::args_os().any(|arg| arg == "--priority-control")
+        .then(|| StdoutWriter::spawn(true));
     if std::env::args_os().skip(1).any(|arg| arg == "--synthetic-smoke") {
-        return synthetic_smoke::run();
+        // Exercise the real transport without starting hooks, capture or input.
+        let control_thread = priority.as_ref().map(|writer| {
+            control::revocations(Arc::new(InputGuard::new()), writer.hook_emitter())
+        });
+        return synthetic_smoke::run(control_thread);
     }
     if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.is_err()
     {
@@ -287,11 +307,15 @@ fn main() {
     let _timer_guard = HighResTimerGuard::new();
 
     let stdout = StdoutWriter::spawn_stdout();
-    let hook_emit: EventEmitter = stdout.hook_emitter();
+    // Keep standalone JSONL clients compatible. Dudan reserves stderr for
+    // small control events so a frame mid-flush cannot delay a takeover.
+    let control_out = priority.as_ref().unwrap_or(&stdout);
+    let hook_emit = control_out.hook_emitter();
     let guard = Arc::new(InputGuard::new());
     let frame_emit: EventEmitter = {
         let guard = Arc::clone(&guard);
         let frames = stdout.frame_emitter();
+        let control = hook_emit.clone();
         let queue = stdout.rpc_queue();
         Arc::new(move |event| {
             let blocked = event["reason"] == privacy::BLOCKED;
@@ -300,7 +324,7 @@ fn main() {
                     guard.abort();
                 }
                 queue.lock.lock().unwrap().latest_frame = None;
-                queue.push_control_event(event);
+                control(event);
             } else {
                 frames(event);
             }
@@ -308,9 +332,26 @@ fn main() {
     };
     let capture = CaptureService::new();
     let uia = Arc::new(UiaService::new());
-    let hooks = HookHandle::start(Arc::clone(&guard), hook_emit, "rctrl");
-    let overlay = OverlayHandle::start(Arc::clone(&guard), stdout.hook_emitter());
+    let hooks = HookHandle::start(Arc::clone(&guard), hook_emit.clone(), "rctrl");
+    let overlay = OverlayHandle::start(Arc::clone(&guard), hook_emit.clone());
+    let control_thread = priority.as_ref().map(|_| {
+        let nudger = overlay.nudger();
+        let emit = hook_emit.clone();
+        control::revocations(guard.clone(), Arc::new(move |event| {
+            emit(event);
+            nudger.nudge();
+        }))
+    });
     let mut theme = OverlayTheme::default();
+    target::initialize(guard.clone(), hook_emit.clone());
+    let windows = Arc::new(Watchdog::new(
+        "window", guard.clone(), hook_emit.clone(),
+        |commands: mpsc::Receiver<WindowOperation>| {
+            for command in commands {
+                command();
+            }
+        },
+    ));
 
     // Slow PrintWindow, UI Automation and OCR calls must never delay a cancel
     // on stdin. The worker exclusively owns the active planning ticket / turn lease.
@@ -318,6 +359,8 @@ fn main() {
     let (input_tx, input_rx) = mpsc::sync_channel::<Envelope>(16);
     let (snapshot_tx, snapshot_rx) = mpsc::sync_channel::<Envelope>(4);
     let spawn_worker = |name: &str, input_rx: mpsc::Receiver<Envelope>| {
+        let control = hook_emit.clone();
+        let windows = windows.clone();
         let guard = Arc::clone(&guard);
         let capture = Arc::clone(&capture);
         let stopping = Arc::clone(&stopping);
@@ -337,7 +380,38 @@ fn main() {
                     nudger.glance_for(&env.cmd);
                     let changes_ui = !matches!(env.cmd, Command::AuthorizeTurn { .. } | Command::Snapshot { .. } | Command::InspectTarget { .. });
                     let typing = matches!(&env.cmd, Command::TypeText { .. });
-                    let mut result = worker_command(env, &guard, &capture, &mut ticket, &mut failures);
+                    let mut result = if matches!(env.cmd,
+                        Command::FocusWindow { .. } | Command::ArrangeWindow { .. } | Command::LaunchApp { .. }
+                    ) {
+                        // Transfer (never clone) the ticket. A late reply cannot put it
+                        // back into the input queue or overwrite a replacement lease.
+                        let guard = guard.clone();
+                        let capture = capture.clone();
+                        let mut owned = ticket.take();
+                        let progress = Arc::new(WindowCall::default());
+                        let work = match &env.cmd {
+                            Command::LaunchApp { .. } => Work::Launch(&progress),
+                            Command::FocusWindow { .. } => Work::Focus(&progress),
+                            _ => Work::Arrange,
+                        };
+                        let dispatched = progress.clone();
+                        windows.request(generation, work, |_, reply| {
+                            Box::new(move || {
+                                let result = worker_command(
+                                    env, &guard, &capture, &mut owned, &mut Default::default(), Some(&dispatched),
+                                );
+                                let _ = reply.send(result.map(|data| (data, owned)));
+                            })
+                        }).map(|(data, next)| {
+                            ticket = next;
+                            data
+                        })
+                    } else {
+                        worker_command(env, &guard, &capture, &mut ticket, &mut failures, None)
+                    };
+                    if ticket.as_ref().is_some_and(|t| guard.check_action_allowed(Some(t.gen)).is_err()) {
+                        ticket = None;
+                    }
                     if changes_ui { uia::invalidate(); }
                     if stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
@@ -347,7 +421,7 @@ fn main() {
                     {
                         guard.cancel_for_generation(Some(generation));
                         ticket = None;
-                        out_queue.block_stream(&capture);
+                        out_queue.block_stream(&capture, &control);
                         if typing {
                             result = Err("typing_interrupted".into());
                         }
@@ -369,6 +443,7 @@ fn main() {
     // Dedicated UIA RPC worker so UIA queries never block stdin `Cancel` or in-flight input.
     let (uia_tx, uia_rx) = mpsc::sync_channel::<Envelope>(8);
     let uia_worker = {
+        let control = hook_emit.clone();
         let uia = Arc::clone(&uia);
         let guard = Arc::clone(&guard);
         let capture = Arc::clone(&capture);
@@ -417,7 +492,7 @@ fn main() {
                     }
                     if matches!(&result, Err(error) if error == privacy::BLOCKED) {
                         guard.abort();
-                        out_queue.block_stream(&capture);
+                        out_queue.block_stream(&capture, &control);
                     }
                     let response = match result {
                         Ok(data) => Response::ok(id, data),
@@ -432,6 +507,7 @@ fn main() {
     let (vx, vy, vw, vh) = virtual_desktop_bounds();
     stdout.send(json!({
         "event": "ready",
+        "control_thread": control_thread,
         "guard_version": 1,
         "version": env!("CARGO_PKG_VERSION"),
         "capabilities": [
@@ -458,7 +534,7 @@ fn main() {
         "monitors": enumerate_monitors(),
     }));
 
-    for env in control::commands(Arc::clone(&guard), stdout.rpc_queue(), overlay.nudger()) {
+    for env in control::commands(Arc::clone(&guard), control_out.rpc_queue(), overlay.nudger()) {
         let id = env.id;
         let gen = env.gen;
         let response = match env.cmd {
@@ -468,7 +544,7 @@ fn main() {
                 if !unlocked {
                     guard.abort();
                     overlay.nudge();
-                    stdout.queue.block_stream(&capture);
+                    stdout.queue.block_stream(&capture, &hook_emit);
                 }
                 Response::ok(id, json!({"unlocked": unlocked}))
             }
@@ -519,21 +595,22 @@ fn main() {
             | Command::FocusWindow { .. }
             | Command::ArrangeWindow { .. }
             | Command::LaunchApp { .. }) => {
-                let queue = if independent_observation(&cmd, gen) { &snapshot_tx } else { &input_tx };
-                if queue
-                    .try_send(Envelope {
-                        id,
-                        gen,
-                        cmd,
-                        target_token: env.target_token,
-                        source_frame: env.source_frame,
-                        lease_id: env.lease_id,
-                    })
-                    .is_err()
-                {
-                    Response::err(id, "input worker unavailable")
+                let (queue, worker) = if independent_observation(&cmd, gen) {
+                    (&snapshot_tx, "snapshot")
                 } else {
-                    continue;
+                    (&input_tx, "input")
+                };
+                match queue.try_send(Envelope { cmd, ..env }) {
+                    Ok(()) => continue,
+                    Err(mpsc::TrySendError::Full(_)) => Response::err(id, "input worker busy"),
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        let through = guard.cancel_for_generation(None);
+                        hook_emit(json!({
+                            "event": "worker_restart", "worker": worker, "reason": "disconnected",
+                            "gen": through, "recycle": true
+                        }));
+                        Response::err(id, "input worker unavailable")
+                    }
                 }
             }
             cmd @ (Command::ListUiElements { .. }
@@ -584,7 +661,7 @@ fn main() {
             }
             Command::RingList { .. } | Command::RingGet { .. } if !privacy::unlocked() => {
                 guard.abort();
-                stdout.queue.block_stream(&capture);
+                stdout.queue.block_stream(&capture, &hook_emit);
                 Response::err(id, privacy::BLOCKED)
             }
             Command::RingList { limit } => {
@@ -689,6 +766,9 @@ fn main() {
     uia.shutdown();
     hooks.stop();
     overlay.stop();
+    if let Some(writer) = priority {
+        writer.shutdown();
+    }
     stdout.shutdown();
 }
 
@@ -703,6 +783,7 @@ fn worker_command(
     capture: &CaptureService,
     latest: &mut Option<Ticket>,
     failures: &mut capture::CaptureFailures,
+    window_call: Option<&WindowCall>,
 ) -> Result<serde_json::Value, String> {
     let Envelope {
         gen,
@@ -902,7 +983,7 @@ fn worker_command(
             json!({})
         }
         Command::FocusWindow { query, hwnd } => {
-            let win = focus_window(query.as_deref(), hwnd, &action)?;
+            let win = focus_window(query.as_deref(), hwnd, &action, window_call.ok_or("missing focus watchdog")?)?;
             if win.focused {
                 focused_hwnd_update = Some(win.hwnd);
             }
@@ -915,7 +996,7 @@ fn worker_command(
         } => arrange_window(hwnd, &layout, monitor_index, &action)?,
         Command::LaunchApp { target } => {
             is_launch = true;
-            launch_app(&target, &action)?
+            launch_app(&target, &action, window_call.ok_or("missing launch watchdog")?)?
         }
         _ => return Err("unsupported input".into()),
     };
@@ -987,7 +1068,7 @@ mod tests {
             json!({"cmd":"snapshot","gen":2}),
         ] {
             let env: Envelope = serde_json::from_value(cmd).unwrap();
-            assert!(worker_command(env, &guard, &capture, &mut None, &mut Default::default()).is_err());
+            assert!(worker_command(env, &guard, &capture, &mut None, &mut Default::default(), None).is_err());
         }
         assert!(
             serde_json::from_value::<Envelope>(json!({"cmd":"mouse_down","x":0,"y":0})).is_err()
@@ -1020,7 +1101,7 @@ mod tests {
             "chord": "a"
         }))
         .unwrap();
-        let err = worker_command(press_env, &guard, &capture, &mut latest, &mut Default::default()).unwrap_err();
+        let err = worker_command(press_env, &guard, &capture, &mut latest, &mut Default::default(), None).unwrap_err();
         assert!(
             err == "foreground_changed" || err == privacy::BLOCKED,
             "unexpected error: {err}"
@@ -1037,7 +1118,7 @@ mod tests {
             "chord": "a"
         }))
         .unwrap();
-        assert!(worker_command(press_env2, &guard, &capture, &mut latest2, &mut Default::default()).is_err());
+        assert!(worker_command(press_env2, &guard, &capture, &mut latest2, &mut Default::default(), None).is_err());
     }
 
     struct BlockingWriter {

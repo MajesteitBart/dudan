@@ -36,6 +36,7 @@ use crate::capture::{
     enumerate_monitor_layouts, enumerate_monitors, monitor_for_rect, Ticket, WorkRect,
 };
 use crate::privacy;
+use crate::watchdog::WindowCall;
 use crate::protocol::{MonitorInfo, RectDto, WindowInfo};
 
 mod apps_folder;
@@ -299,7 +300,8 @@ impl Action<'_> {
         if !privacy::unlocked_cached() {
             return Err(privacy::BLOCKED.into());
         }
-        Ok(())
+        // A privacy probe can itself cross a process boundary.
+        self.check_action_allowed(Some(self.ticket.gen))
     }
 
     pub(crate) fn commit<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -310,11 +312,15 @@ impl Action<'_> {
             if !privacy::unlocked_cached() {
                 return Err(privacy::BLOCKED.into());
             }
-            self.injecting.store(self.ticket.gen, Ordering::Release);
+            self.injecting.fetch_max(self.ticket.gen, Ordering::AcqRel);
             let result = self
                 .check_action_allowed(Some(self.ticket.gen))
                 .and_then(|_| f());
-            self.injecting.store(0, Ordering::Release);
+            // A timed-out shell call can finish after a replacement command
+            // started injecting. Only clear our own generation's marker.
+            let _ = self.injecting.compare_exchange(
+                self.ticket.gen, 0, Ordering::AcqRel, Ordering::Acquire,
+            );
             result
         })
     }
@@ -1379,15 +1385,35 @@ fn window_info_from_hwnd(hwnd: HWND) -> Result<WindowInfo, String> {
     })
 }
 
+// While attached, a hung foreign GUI thread can also block the user's keyboard.
+// Mark the whole interval including attach/detach so a timeout during any of
+// these calls recycles the helper immediately. Drop also covers early errors.
+struct AttachedInput<'a> {
+    current: u32,
+    threads: [u32; 2],
+    progress: &'a WindowCall,
+}
+
+impl Drop for AttachedInput<'_> {
+    fn drop(&mut self) {
+        for tid in self.threads.into_iter().rev().filter(|&tid| tid != 0) {
+            unsafe { let _ = AttachThreadInput(self.current, tid, false); }
+        }
+        self.progress.detached();
+    }
+}
+
 /// Brings `hwnd` reliably to the foreground, falling back to `AttachThreadInput` +
 /// `BringWindowToTop` + `SetForegroundWindow` when Windows' foreground lock resists.
-unsafe fn force_foreground_window(hwnd: HWND) -> bool {
+unsafe fn force_foreground_window(hwnd: HWND, guard: &Action<'_>, progress: &WindowCall) -> Result<bool, String> {
     if IsIconic(hwnd).as_bool() {
+        guard.check_step()?;
         let _ = ShowWindow(hwnd, SW_RESTORE);
     }
+    guard.check_step()?;
     let _ = SetForegroundWindow(hwnd);
     if GetForegroundWindow() == hwnd {
-        return true;
+        return Ok(true);
     }
 
     let fg = GetForegroundWindow();
@@ -1399,33 +1425,38 @@ unsafe fn force_foreground_window(hwnd: HWND) -> bool {
     };
     let target_tid = GetWindowThreadProcessId(hwnd, None);
 
-    let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-    let attached_target = target_tid != 0
-        && target_tid != cur_tid
-        && target_tid != fg_tid
-        && AttachThreadInput(cur_tid, target_tid, true).as_bool();
-
+    guard.check_step()?;
+    progress.enter()?;
+    let mut attached = AttachedInput { current: cur_tid, threads: [0; 2], progress };
+    for (index, tid) in [fg_tid, target_tid].into_iter().enumerate() {
+        if tid != 0 && tid != cur_tid && !attached.threads.contains(&tid) {
+            guard.check_step()?;
+            if AttachThreadInput(cur_tid, tid, true).as_bool() {
+                attached.threads[index] = tid;
+            }
+        }
+    }
+    if attached.threads == [0; 2] {
+        progress.detached();
+    }
+    guard.check_step()?;
     let _ = BringWindowToTop(hwnd);
     if !IsIconic(hwnd).as_bool() {
+        guard.check_step()?;
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
+    guard.check_step()?;
     let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    guard.check_step()?;
     let _ = SetForegroundWindow(hwnd);
-
-    if attached_target {
-        let _ = AttachThreadInput(cur_tid, target_tid, false);
-    }
-    if attached_fg {
-        let _ = AttachThreadInput(cur_tid, fg_tid, false);
-    }
-
-    GetForegroundWindow() == hwnd
+    Ok(GetForegroundWindow() == hwnd)
 }
 
 pub fn focus_window(
     query: Option<&str>,
     hwnd_opt: Option<i64>,
     guard: &Action<'_>,
+    progress: &WindowCall,
 ) -> Result<WindowInfo, String> {
     guard.check_start()?;
     let target_hwnd = if let Some(h) = hwnd_opt.filter(|&h| h > 0) {
@@ -1453,7 +1484,7 @@ pub fn focus_window(
         return Err("hwnd or query required".into());
     };
 
-    let focused = guard.commit(|| unsafe { Ok(force_foreground_window(target_hwnd)) })?;
+    let focused = unsafe { force_foreground_window(target_hwnd, guard, progress) }?;
     let mut info = window_info_from_hwnd(target_hwnd)?;
     info.focused = focused || unsafe { GetForegroundWindow() == target_hwnd };
     Ok(info)
@@ -1621,7 +1652,8 @@ pub fn arrange_window(
     };
     let desired_rect = compute_arranged_rect(layout, work, Some(cur));
 
-    guard.commit(|| unsafe {
+    guard.check_step()?;
+    unsafe {
         match layout {
             WindowLayout::Minimize => {
                 let _ = ShowWindow(target_hwnd, SW_MINIMIZE);
@@ -1634,6 +1666,7 @@ pub fn arrange_window(
                     let _ = ShowWindow(target_hwnd, SW_RESTORE);
                     let w = (work.right - work.left).max(1);
                     let h = (work.bottom - work.top).max(1);
+                    guard.check_step()?;
                     let _ = SetWindowPos(
                         target_hwnd,
                         None,
@@ -1644,11 +1677,13 @@ pub fn arrange_window(
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
                 }
+                guard.check_step()?;
                 let _ = ShowWindow(target_hwnd, SW_MAXIMIZE);
             }
             _ => {
                 if let Some(rect) = desired_rect {
                     let _ = ShowWindow(target_hwnd, SW_RESTORE);
+                    guard.check_step()?;
                     SetWindowPos(
                         target_hwnd,
                         None,
@@ -1662,15 +1697,15 @@ pub fn arrange_window(
                 }
             }
         }
-        Ok(())
-    })?;
+    }
 
     // Crossing monitors with different DPI scales can trigger Per-Monitor DPI v2 WM_DPICHANGED
     // rescaling right after the first SetWindowPos. Wait ~15ms and re-apply the exact target rect.
     if target_mon_idx != info.monitor_index {
         if let Some(rect) = desired_rect {
             thread::sleep(Duration::from_millis(15));
-            guard.commit(|| unsafe {
+            guard.check_step()?;
+            unsafe {
                 SetWindowPos(
                     target_hwnd,
                     None,
@@ -1680,8 +1715,8 @@ pub fn arrange_window(
                     rect.height,
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 )
-                .map_err(|_| "SetWindowPos failed".to_string())
-            })?;
+                .map_err(|_| "SetWindowPos failed".to_string())?;
+            }
         }
     }
 
@@ -1836,19 +1871,19 @@ fn validate_launch_target(raw: &str, roots: &[PathBuf]) -> Result<ValidatedLaunc
     })
 }
 
-pub fn launch_app(target: &str, guard: &Action<'_>) -> Result<serde_json::Value, String> {
+pub fn launch_app(target: &str, guard: &Action<'_>, progress: &WindowCall) -> Result<serde_json::Value, String> {
     guard.check_start()?;
     let roots = start_menu_roots();
     let spec = match validate_launch_target(target, &roots) {
         Ok(spec) => spec,
-        Err(e) if e == APP_NOT_FOUND => return apps_folder::launch(target.trim(), &roots, guard),
+        Err(e) if e == APP_NOT_FOUND => return apps_folder::launch(target.trim(), &roots, guard, progress),
         Err(e) if e == APP_AMBIGUOUS => return apps_folder::suggestions(target.trim()),
         Err(e) => return Err(e),
     };
-    launch_shell_target(spec, guard)
+    launch_shell_target(spec, guard, progress)
 }
 
-fn launch_shell_target(spec: ValidatedLaunch, guard: &Action<'_>) -> Result<serde_json::Value, String> {
+fn launch_shell_target(spec: ValidatedLaunch, guard: &Action<'_>, progress: &WindowCall) -> Result<serde_json::Value, String> {
     let wide_target: Vec<u16> = spec
         .shell_target
         .encode_utf16()
@@ -1856,6 +1891,7 @@ fn launch_shell_target(spec: ValidatedLaunch, guard: &Action<'_>) -> Result<serd
         .collect();
 
     guard.commit(|| unsafe {
+        progress.enter()?;
         let res = ShellExecuteW(
             None,
             w!("open"),

@@ -35,6 +35,10 @@ internal data class ExecutionIssue(
         fun from(error: Exception, action: String): ExecutionIssue {
             val text = error.message.orEmpty().lowercase()
             return when {
+                text == "launch_uncertain" -> ExecutionIssue("launch_uncertain", action, liveText(
+                    "The app may still open. Check the screen before trying again.",
+                    "De app kan nog openen. Controleer het scherm voordat je het opnieuw probeert.",
+                ), uncertain = true)
                 error is TypingUnverified || text == "typing_unverified" -> ExecutionIssue("typing_unverified", action, liveText(
                     "I typed it but couldn't confirm what the field shows.",
                     "Ik heb het getypt, maar kon niet controleren wat er in het veld staat.",
