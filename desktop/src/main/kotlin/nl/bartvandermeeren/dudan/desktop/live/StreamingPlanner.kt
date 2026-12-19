@@ -70,6 +70,7 @@ data class PlannerRequest(
     val actionError: JsonObject? = null,
     val checkpoint: String = "",
     val compareGesture: Boolean = false,
+    val monitorResolved: Boolean = false,
     val stepCheck: Boolean = false,
 )
 
@@ -930,6 +931,9 @@ class StreamingPlanner(
         val currentMonDesc = currentMon?.let { MonitorNavigator.describeForPlanner(it, allMonitors) }
             ?: "Monitor ${req.frame.monitorIndex} (${req.frame.screenWidth}x${req.frame.screenHeight} at (${req.frame.originX},${req.frame.originY}))"
         appendLine("Current screenshot monitor: $currentMonDesc")
+        if (req.monitorResolved && allMonitors.size > 1) {
+            appendLine("Monitor ${req.frame.monitorIndex} is already selected for this task. Continue here without switching or asking again which monitor to use.")
+        }
         if (req.frame.maskedRegions >= 0) {
             appendLine("Task crop at (${req.frame.originX},${req.frame.originY}) in desktop pixels, ${req.frame.screenWidth}x${req.frame.screenHeight}. " +
                 "Black masks hide other windows. Never act inside a mask. Use focus with the requested window name to find it locally.")
@@ -947,7 +951,7 @@ class StreamingPlanner(
                 if (mon.index == req.frame.monitorIndex) tags += "CURRENT SCREENSHOT"
                 if (mon.index in req.excludedMonitors) tags += "EXCLUDED BY USER - DO NOT CLICK"
                 if (mon.index in req.checkedMonitors && mon.index != req.frame.monitorIndex) tags += "ALREADY CHECKED"
-                if (mon.index != req.frame.monitorIndex &&
+                if (!req.monitorResolved && mon.index != req.frame.monitorIndex &&
                     mon.index !in req.checkedMonitors &&
                     mon.index !in req.excludedMonitors
                 ) {

@@ -222,6 +222,9 @@ internal class LiveExecutor(
         if (proof != null) verified(proof)
         else if (literalAppeared && !planner.reusePlan) verified("One typed character appeared in the target")
         val before = gesture?.takeUnless { it.command is LiveCommand.Move }?.before
+        // The target may have moved between observations. Never compare a
+        // gesture on one display against pixels from a different display.
+        if (before != null && before.monitorIndex != screen.frame.monitorIndex) throw MissingGestureView()
         if (gesture?.gestureVisible(screen.frame) == false) {
             LiveTrace.current()?.event("executor.verification", "verdict" to "gesture_unobserved")
             if (!waitedForGesture) {

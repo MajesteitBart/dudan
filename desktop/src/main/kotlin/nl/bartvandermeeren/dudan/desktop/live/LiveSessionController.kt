@@ -1507,7 +1507,6 @@ class LiveSessionController(
         val execGen: Long,
         var actionGen: Long,
         var taskTitle: String,
-        var targetMonitor: Int?,
         val effectiveGoal: String,
         val correctionNote: String,
         val decisionRisk: ActionRisk,
@@ -1515,6 +1514,7 @@ class LiveSessionController(
         prefetchedUia: UiElementListResult? = null,
         val task: LiveMemory.Task,
     ) {
+        val targetMonitor get() = task.monitor?.index
         val controlReads = TurnControlReads(prefetchedUia)
         val history = mutableListOf<String>()
         val checkedMonitors = mutableSetOf<Int>()
@@ -1742,6 +1742,7 @@ class LiveSessionController(
         if (step.handled) return
         checkExecutionCurrent(execGen)
 
+        val priorMonitor = if (handsFree && !fromRule) memory.task.monitor else null
         val effectiveGoal = step.effectiveGoal
         if (step.bypassLocalAndDecision) {
             taskTitle = TaskDistiller.distill(effectiveGoal)
@@ -1804,7 +1805,7 @@ class LiveSessionController(
         val preparedWindows = if (precomputedDecision?.route == LiveRoute.ScreenAction && precomputedDecision.forMe) {
             CoroutineScope(currentCoroutineContext()).prepareExecution(
                 helper, controls, effectiveGoal,
-                needWindows = step.forcedStartMonitor == null && knownMonitors.size >= 2,
+                needWindows = step.forcedStartMonitor == null && priorMonitor == null && knownMonitors.size >= 2,
                 inventory = inventory,
                 needControls = !handsFree && !needsPlanner && !waitingForWindow && riskIsSafe && initialIssue == null,
             )
@@ -1857,8 +1858,9 @@ class LiveSessionController(
         }
 
         // ==================== Initial Multi-Monitor Target Resolution ====================
-        var targetMonitor: Int? = step.forcedStartMonitor
-        if (targetMonitor == null && knownMonitors.size >= 2) {
+        var monitorChoice = step.forcedStartMonitor?.let { PlannerMonitor(it, PlannerMonitor.Basis.User) }
+            ?: priorMonitor
+        if (monitorChoice == null && knownMonitors.size >= 2) {
             preparedWindows?.await()
             val initialWindows = inventory.read(cursor.foregroundHwnd)
             when (
@@ -1887,10 +1889,15 @@ class LiveSessionController(
                     return
                 }
                 is MonitorNavigator.InitialMonitorResolution.Selected -> {
-                    targetMonitor = resolved.monitorIndex
+                    monitorChoice = when {
+                        resolved.explicit -> PlannerMonitor(resolved.monitorIndex, PlannerMonitor.Basis.User)
+                        resolved.hwnd != null -> PlannerMonitor(resolved.monitorIndex, PlannerMonitor.Basis.Target, resolved.hwnd)
+                        else -> PlannerMonitor(resolved.monitorIndex, PlannerMonitor.Basis.Fallback)
+                    }
                 }
             }
         }
+        val targetMonitor = monitorChoice?.index
         if (targetMonitor != null) {
             lastCapturedMonitor = targetMonitor
         }
@@ -1923,6 +1930,7 @@ class LiveSessionController(
             try {
                 if (tryFastUiaTargetClick(
                     uiList = prefetchedUia,
+                    monitor = targetMonitor,
                     targetPhrase = targetName,
                     exactOnly = explicitClick == null,
                     effectiveGoal = effectiveGoal,
@@ -1964,7 +1972,7 @@ class LiveSessionController(
             execGen = execGen,
             effectiveGoal = effectiveGoal,
             initialTaskTitle = taskTitle,
-            initialTargetMonitor = targetMonitor,
+            initialTargetMonitor = monitorChoice,
             correctionNote = step.correctionNote,
             decision = decision,
             prefs = prefs,
@@ -1977,6 +1985,7 @@ class LiveSessionController(
 
     private suspend fun tryFastUiaTargetClick(
         uiList: UiElementListResult,
+        monitor: Int?,
         targetPhrase: String,
         exactOnly: Boolean,
         effectiveGoal: String,
@@ -2007,6 +2016,7 @@ class LiveSessionController(
                     turnStarted = turnStarted,
                     execGen = execGen,
                     before = uiList,
+                    monitor = monitor,
                 )
             }
         }
@@ -2046,6 +2056,7 @@ class LiveSessionController(
                     turnStarted = turnStarted,
                     execGen = execGen,
                     before = uiList,
+                    monitor = monitor,
                 )
             }
             // A control list describes affordances. It cannot prove a requested action happened.
@@ -2055,6 +2066,7 @@ class LiveSessionController(
 
     private suspend fun executeValidatedUiaClick(
         target: HelperUiElement,
+        monitor: Int?,
         route: String,
         effectiveGoal: String,
         taskTitle: String,
@@ -2103,7 +2115,7 @@ class LiveSessionController(
         val clicked = liveText("Clicked $label", "Geklikt op $label")
         checkExecutionCurrent(execGen)
         if (conversation.active) memory.operator(clicked)
-        val result = observeControlResult(before, label, effectiveGoal, execGen)
+        val result = observeControlResult(before, label, effectiveGoal, execGen, monitor)
         checkExecutionCurrent(execGen)
         val caption = result?.first ?: liveText(
             "I clicked $label but couldn't confirm the result.",
@@ -2135,6 +2147,7 @@ class LiveSessionController(
         label: String,
         goal: String,
         execGen: Long,
+        monitor: Int?,
     ): Pair<String, ConversationState.ReplyKind>? {
         val opening = LocalCommandGrammar.stripLeadingFillers(goal).startsWith("open ", ignoreCase = true)
         for (attempt in 0..1) {
@@ -2155,9 +2168,9 @@ class LiveSessionController(
         // A web page can navigate without changing its window title or UIA focus.
         // Use the read-only path so an uncertain result cannot trigger another input.
         return try {
-            val view = helper.snapshot(LIVE_FRAME_WIDTH, LIVE_FRAME_QUALITY, includeWindows = false)
+            val view = helper.snapshot(LIVE_FRAME_WIDTH, LIVE_FRAME_QUALITY, includeWindows = false, monitor = monitor)
             checkExecutionCurrent(execGen)
-            if (view.jpegB64.isBlank()) return null
+            if (view.jpegB64.isBlank() || monitor != null && view.monitorIndex != monitor) return null
             answerQuestion(
                 "User request: $goal\nAfter one click on '$label', what result is visible now? " +
                     "Describe only the observed outcome in the user's language. If unclear, say so.",
@@ -2236,6 +2249,8 @@ class LiveSessionController(
                 if (correction.rejectPrevious) {
                     rejectedMonitors = rejectedMonitors + referenceMon
                 }
+                // An explicit choice can restore a previously rejected display.
+                rejectedMonitors = rejectedMonitors - correction.monitorIndex
                 val resumedGoal = pendingClarificationGoal
                 pendingClarificationGoal = null
                 val goal = when {
@@ -2546,7 +2561,7 @@ class LiveSessionController(
         execGen: Long,
         effectiveGoal: String,
         initialTaskTitle: String,
-        initialTargetMonitor: Int?,
+        initialTargetMonitor: PlannerMonitor?,
         correctionNote: String,
         decision: DecisionOutput,
         prefs: LivePrefs,
@@ -2559,12 +2574,12 @@ class LiveSessionController(
         lastActiveGoal = effectiveGoal
         val task = if (conversation.active && decision.provider != "rule_engine") memory.task else LiveMemory.Task()
         val progress = task.plannerProgress
+        task.monitor = initialTargetMonitor
         val run = PlannerRunState(
             executor = LiveExecutor(planner, progress),
             execGen = execGen,
             actionGen = actionGeneration.incrementAndGet(),
             taskTitle = initialTaskTitle,
-            targetMonitor = initialTargetMonitor,
             effectiveGoal = effectiveGoal,
             correctionNote = correctionNote,
             decisionRisk = decision.risk,
@@ -2750,6 +2765,13 @@ class LiveSessionController(
         }
     }
 
+    private fun PlannerRunState.followWindow(window: HelperWindow) {
+        checkExecutionCurrent(execGen)
+        task.monitor = task.monitor?.focused(window)
+            ?: PlannerMonitor(window.monitorIndex, PlannerMonitor.Basis.Target, window.hwnd)
+        lastCapturedMonitor = targetMonitor
+    }
+
     /** Waits briefly for a launched app to create and focus its window. */
     private suspend fun awaitLaunchedWindow(run: PlannerRunState, previousHwnd: Long) {
         val deadlineMs = System.nanoTime() / 1_000_000L + 2_500L
@@ -2761,8 +2783,7 @@ class LiveSessionController(
                 .getOrDefault(emptyList())
                 .firstOrNull { it.focused && it.hwnd != 0L }
             if (focused != null && focused.hwnd != previousHwnd) {
-                run.targetMonitor = focused.monitorIndex
-                lastCapturedMonitor = focused.monitorIndex
+                run.followWindow(focused)
                 memory.recordLocation(focused.title, focused.process, focused.hwnd)
                 return
             }
@@ -2776,6 +2797,7 @@ class LiveSessionController(
     ): Pair<HelperFrame, UiElementListResult?> {
         checkExecutionCurrent(run.execGen)
         val frameGen = run.actionGen
+        val monitor = run.targetMonitor
         run.activeTurnLease = null
         run.unusedPlanningFrame = null
 
@@ -2784,7 +2806,7 @@ class LiveSessionController(
             run.controlReads.observe(controls) {
                 val visuals = conversation.visuals
                 val candidate = if (allowStream && conversation.active && helper.supportsLease) {
-                    visuals.planningCandidate(run.targetMonitor, afterFrameId = run.lastPlanningFrameId, afterInputMs = run.lastInputCompletedMs)
+                    visuals.planningCandidate(monitor, afterFrameId = run.lastPlanningFrameId, afterInputMs = run.lastInputCompletedMs)
                 } else null
                 val reused = candidate?.let { pending ->
                     val lease = helper.authorizeTurn(
@@ -2794,7 +2816,9 @@ class LiveSessionController(
                         allowHwndChange = false,
                         sourceFrame = pending.frame.frameId,
                     )
-                    visuals.planningFrame(pending, lease, frameGen)?.also { run.activeTurnLease = lease }
+                    visuals.planningFrame(pending, lease, frameGen)
+                        ?.takeIf { monitor == null || it.monitorIndex == monitor }
+                        ?.also { run.activeTurnLease = lease }
                 }
                 reused ?: run {
                     val snap = helper.guardedSnapshot(
@@ -2802,10 +2826,13 @@ class LiveSessionController(
                         maxWidth = LIVE_FRAME_WIDTH,
                         quality = LIVE_FRAME_QUALITY,
                         includeWindows = true,
-                        monitor = run.targetMonitor,
+                        monitor = monitor,
                         leaseSteps = BOUND_SNAPSHOT_STEPS,
                         allowHwndChange = false,
                     )
+                    // A removed display can make the native helper fall back to
+                    // the foreground monitor. Never plan or verify on that image.
+                    if (monitor != null && snap.monitorIndex != monitor) throw HelperCaptureTransientException()
                     snap
                 }
             }.also { (captured, _) ->
@@ -2821,7 +2848,21 @@ class LiveSessionController(
         var allowStream = true
         while (true) {
             try {
-                return observePlannerScreen(run, allowStream)
+                val (frame, ui) = observePlannerScreen(run, allowStream)
+                checkExecutionCurrent(run.execGen)
+                val previous = run.task.monitor ?: PlannerMonitor(frame.monitorIndex, PlannerMonitor.Basis.Fallback)
+                val choice = previous.observe(frame, guarded = run.activeTurnLease == null, excluded = rejectedMonitors)
+                run.task.monitor = choice
+                if (choice.index != previous.index) {
+                    LiveTrace.current()?.event("planner.monitor_moved", "from" to previous.index,
+                        "to" to choice.index, "frame" to frame.frameId)
+                    run.history.add("The target window moved to Monitor ${choice.index}. Use the new view.")
+                    controls.invalidateScreen()
+                    allowStream = false
+                    continue
+                }
+                val focused = frame.focusedWindowOnDesktop()
+                return frame to ui.takeIf { focused == null || focused.monitorIndex == frame.monitorIndex }
             } catch (e: HelperCaptureTransientException) {
                 if (System.nanoTime() >= deadline) throw e
                 controls.invalidateScreen()
@@ -2899,7 +2940,8 @@ class LiveSessionController(
             monitors = knownMonitors,
             excludedMonitors = rejectedMonitors,
             checkedMonitors = run.checkedMonitors.toSet(),
-            correctionNote = run.correctionNote,
+            correctionNote = run.correctionNote.takeUnless { run.task.monitor?.moved == true }.orEmpty(),
+            monitorResolved = run.task.monitor?.resolved == true,
             uiElements = run.currentUiElements.forPlanner(run.effectiveGoal),
             visualSummary = listOfNotNull(
                 uiaResult.plannerHint(run.effectiveGoal).ifEmpty { null },
@@ -2919,7 +2961,8 @@ class LiveSessionController(
         )
 
         LiveTrace.current()?.event("planner.screen", "iteration" to iteration, "frame" to frame.frameId,
-            "monitor" to frame.monitorIndex, "captureMs" to frame.captureMs, "process" to frame.activeProcess,
+            "monitor" to frame.monitorIndex, "taskMonitor" to run.targetMonitor, "monitorBasis" to run.task.monitor?.basis?.name,
+            "captureMs" to frame.captureMs, "process" to frame.activeProcess,
             "screenReadMs" to screenReadMs, "reusedStream" to (run.activeTurnLease != null),
             "streamAgeMs" to run.activeTurnLease?.streamAgeMs,
             "title" to frame.activeWindow, "uiaTimeout" to uiaResult?.timedOut, "uia" to Json.encodeToJsonElement(req.uiElements),
@@ -3196,8 +3239,18 @@ class LiveSessionController(
             }
             is LiveCommand.InspectMonitor -> {
                 val valid = knownMonitors.isEmpty() || knownMonitors.any { it.index == cmd.monitorIndex }
-                if (valid) {
-                    run.targetMonitor = cmd.monitorIndex
+                val choice = run.task.monitor
+                val conflicting = choice?.resolved == true && choice.index != cmd.monitorIndex
+                if (conflicting || cmd.monitorIndex in rejectedMonitors) {
+                    run.sawAnyActionInTurn = true
+                    run.discardRemainingInTurn = true
+                    run.history.add("Stay on Monitor ${frame.monitorIndex}. The task monitor is already selected.")
+                    LiveTrace.current()?.event("command.skipped", "reason" to "task_monitor",
+                        "monitor" to frame.monitorIndex, "requested" to cmd.monitorIndex)
+                } else if (valid) {
+                    run.task.monitor = if (choice?.index == cmd.monitorIndex) {
+                        choice.commit()
+                    } else PlannerMonitor(cmd.monitorIndex, PlannerMonitor.Basis.Target)
                     run.sawAnyActionInTurn = true
                     run.discardRemainingInTurn = true
                     run.commandsRun++
@@ -3295,8 +3348,7 @@ class LiveSessionController(
             run.lastInput = cmd to frame
             val movedMonitor = focused.monitorIndex != frame.monitorIndex
             val changedActive = !focused.title.equals(frame.activeWindow, ignoreCase = true)
-            run.targetMonitor = focused.monitorIndex
-            lastCapturedMonitor = focused.monitorIndex
+            run.followWindow(focused)
             run.sawAnyActionInTurn = true
             run.commandsRun++
             memory.recordLocation(focused.title, focused.process, focused.hwnd)
@@ -3310,7 +3362,7 @@ class LiveSessionController(
                 run.needsNavigationSettle = true
                 run.history.add(
                     "$rawLine -> focused '${focused.title}' on Monitor ${focused.monitorIndex} " +
-                        "(re-capturing Monitor ${focused.monitorIndex} before clicking)",
+                        "(re-capturing Monitor ${run.targetMonitor} before clicking)",
                 )
             } else {
                 run.history.add(rawLine)
@@ -3358,7 +3410,7 @@ class LiveSessionController(
                 it.index !in rejectedMonitors && it.index !in run.checkedMonitors
             } ?: knownMonitors.firstOrNull { it.index !in rejectedMonitors }
             if (nextMon != null) {
-                run.targetMonitor = nextMon.index
+                run.task.monitor = PlannerMonitor(nextMon.index, PlannerMonitor.Basis.Target)
                 run.sawAnyActionInTurn = true
                 run.history.add(
                     "blocked '$rawLine' on excluded Monitor ${frame.monitorIndex}; switching to Monitor ${nextMon.index}",
@@ -3509,6 +3561,7 @@ class LiveSessionController(
             }
             if (isNativeInput(cmd)) {
                 if (conversation.active) run.task.finishInput(rawLine)
+                run.task.monitor = run.task.monitor?.commit()
                 run.actedOnFrame = true
                 run.lastInput = run.inputKey(cmd, frame) to frame
             }
