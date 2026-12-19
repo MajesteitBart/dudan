@@ -126,27 +126,43 @@ class LiveTraceTest {
             live.conversation.setPaused(false)
             until { polls.last() != polls.first() }
             val path = live.debugTrace.latest.value!!
+            val timeline = path.resolve("timeline.txt")
             script.responses.add("ask \"Which document?\"")
             speech.partial("Organize")
+            // Replay simulates a pause. Wait for the partial decision so the final
+            // cannot race its dispatch to the IO thread.
+            until { timeline.exists() && "\troute.decision\t" in timeline.readText() }
             speech.finish("Organize my documents for the meeting")
             until { live.conversation.state.value.pendingQuestion == "Which document?" }
             native._events.emit(HelperEvent.UserTakeover("mouse", 123L,
                 Json.parseToJsonElement("""{"kind":"move","legs":3,"dx":38}""").jsonObject))
-            until { path.resolve("timeline.txt").readText().contains("mouse shake") }
+            until { "mouse shake" in timeline.readText() }
             live.setDebugEnabled(false)
             assertNull(live.debugTrace.span())
-            until { path.resolve("timeline.txt").let { it.exists() && "session.stop" in it.readText() } }
+            until { "session.stop" in timeline.readText() }
             val events = path.events()
             val final = events.single { it.text("event") == "speech.final" }
             assertEquals("Organize my documents for the meeting", final.text("text"))
-            val sameTurn = events.filter { it["turn"] == final["turn"] }.map { it.text("event") }
+            val turn = events.filter { it["turn"] == final["turn"] }
+            val sameTurn = turn.map { it.text("event") }
             for (event in listOf("speech.partial", "route.decision", "execution.start", "planner.screen", "command.proposed",
                 "model.response", "usage.planner", "planner.end")) assertTrue("$event missing: $sameTurn", event in sameTurn)
-            assertEquals(2, sameTurn.count { it == "model.request" })
+            assertEquals(
+                listOf("decision.conversation", "decision.conversation", "planner.sse"),
+                turn.filter { it.text("event") == "model.request" }.map { it.text("kind") },
+            )
+            assertEquals(
+                listOf("Organize", final.text("text")),
+                script.prompts.map { it.substringAfterLast("Latest utterance: ") },
+            )
+            assertEquals(
+                listOf("route.decision", "speech.final", "route.decision"),
+                sameTurn.filter { it == "route.decision" || it == "speech.final" },
+            )
             assertTrue(events.any { it.text("event") == "privacy.image" && it["maskedRegions"]!!.jsonPrimitive.int == 0 })
             assertEquals(
-                listOf(EgressPurpose.Decision to EgressKind.Text, EgressPurpose.Planner to EgressKind.Image,
-                    EgressPurpose.Planner to EgressKind.Text),
+                listOf(EgressPurpose.Decision to EgressKind.Text, EgressPurpose.Decision to EgressKind.Text,
+                    EgressPurpose.Planner to EgressKind.Image, EgressPurpose.Planner to EgressKind.Text),
                 live.budget.egress.entries().map { it.purpose to it.kind },
             )
             assertTrue(events.any { it.text("event") == "input.activity" })
