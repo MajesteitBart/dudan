@@ -61,7 +61,7 @@ Below the bar, a brief note shows whether Dudan picked up your request, needs mo
 
 If a detail is missing, Dudan asks for it, such as where to move a selection. If you repeat or rephrase the request, Jev can recognize that you still want the same task. Dudan can then check the shared screen for an answer or ask a more precise question. Repetition never gives permission to send a message.
 
-When Dudan asks what to type, say the text directly. You can mention Clark in the text or continue with another sentence. Dudan inserts line and paragraph breaks only when Windows identifies the field as a document. In other fields the same keystroke could submit a form, so Dudan asks which document to use. To give Clark a separate assignment, address him with a new request.
+When Dudan asks what to type, say the text directly. You can mention Clark in the text or continue with another sentence. You can ask for a new line or paragraph and dictate the next sentence in the same breath. Dudan inserts breaks only when Windows identifies the field as a document. In other fields the same keystroke could submit a form, so Dudan asks which document to use. To give Clark a separate assignment, address him with a new request.
 
 If a pause splits your instruction, Dudan can keep the next clause with the original task. If it sounds like you might want to stop, Dudan pauses input and asks whether to stop. Say “yes” to cancel or “continue” to resume. You can ask a question or give Clark an assignment while the desktop stays paused. A new desktop request replaces the paused task.
 

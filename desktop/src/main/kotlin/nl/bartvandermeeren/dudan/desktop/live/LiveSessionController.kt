@@ -3086,10 +3086,13 @@ class LiveSessionController(
     // A quoted instruction is data even if the planner proposes a shortcut or a handoff.
     // A newline becomes Shift+Enter in the helper. Only explicit formatting can request one.
     private fun allowsDictation(run: PlannerRunState, command: LiveCommand): Boolean = when (command) {
-        is LiveCommand.TypeText -> when (run.dictationMode) {
-            DictationMode.Paragraph -> command.text == "\n\n"
-            DictationMode.Line -> command.text == "\n"
-            else -> command.text.none { it.isISOControl() }
+        is LiveCommand.TypeText -> {
+            val prefix = when (run.dictationMode) {
+                DictationMode.Paragraph -> "\n\n"
+                DictationMode.Line -> "\n"
+                else -> ""
+            }
+            command.text.startsWith(prefix) && command.text.drop(prefix.length).none(Char::isISOControl)
         }
         is LiveCommand.Click, is LiveCommand.ClickElement, is LiveCommand.FocusWindow ->
             run.dictationMode == null || run.dictationMode == DictationMode.RequestedText
