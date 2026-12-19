@@ -1541,6 +1541,8 @@ class LiveSessionController(
         var sawAnyActionInTurn = false
         val stalled get() = retryEmpty || consecutiveNoteUpdates > 1 || executor.needsReasoning
         var retryEmpty = false
+        var requestedWaitMs = 0L
+        var staleTarget = false
         val sendingMessage = task.sendingMessage
         var messageSent = false
         var drewAnnotation = false
@@ -2664,6 +2666,9 @@ class LiveSessionController(
                 })
                 if (run.actedOnFrame) run.lastMessageText = null
                 run.actedOnFrame = false
+                run.requestedWaitMs = 0L
+                run.staleTarget = false
+                val roundStarted = System.nanoTime()
                 try {
                     runSinglePlannerIteration(run, iteration, plannerPrefs)
                 } catch (_: MissingGestureView) {
@@ -2681,8 +2686,13 @@ class LiveSessionController(
                 }
                 if (run.finished || run.escalatedToAgent) break
                 if (run.executor.issue?.uncertain == true && !run.sawAnyActionInTurn) break
-                if (run.executor.atCallLimit || run.executor.finishRound(run.actedOnFrame)) {
-                    checkpoint(if (run.executor.atCallLimit) "call_limit" else "no_progress")
+                // Wait commands already include time since capture. Count that interval
+                // once, including slow planning when it exceeds the requested delay.
+                val waitMs = if (run.requestedWaitMs > 0) maxOf(run.requestedWaitMs, elapsedMs(roundStarted)) else 0L
+                val stop = if (run.executor.atCallLimit) "call_limit"
+                    else run.executor.finishRound(run.actedOnFrame, waitMs, run.staleTarget)
+                if (stop != null) {
+                    checkpoint(stop)
                     break
                 }
                 // Close-ups and notes share a limited number of read-only turns.
@@ -2863,7 +2873,8 @@ class LiveSessionController(
     // let the window settle without spending the executor's failure budget on each frame.
     private suspend fun readStableScreen(run: PlannerRunState): Pair<HelperFrame, UiElementListResult?> {
         val deadline = System.nanoTime() + 1_000_000_000L
-        var allowStream = true
+        var allowStream = !run.executor.needsFreshFrame
+        if (!allowStream) controls.invalidateScreen()
         while (true) {
             try {
                 val (frame, ui) = observePlannerScreen(run, allowStream)
@@ -2968,7 +2979,8 @@ class LiveSessionController(
             sourceJpeg = detail?.frame?.jpegB64 ?: if (run.task.notes.isNotBlank()) run.task.sourceFor(frame) else null,
             inspectedRegion = detail?.box,
             stalled = run.stalled,
-            imageDetail = if (run.currentUiElements.isEmpty() || run.executor.lastWasCoordinateClick ||
+            imageDetail = if (run.currentUiElements.isEmpty() || uiaResult?.timedOut == true ||
+                run.executor.lastWasCoordinateClick ||
                 run.stalled || run.executor.issue != null || run.sendingMessage ||
                 run.decisionRisk == ActionRisk.Irreversible) "high" else "low",
             taskNotes = run.task.notes,
@@ -3022,7 +3034,7 @@ class LiveSessionController(
                     if (event.command is LiveCommand.Done) run.needsNavigationSettle = true
                 }
                 LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
-            } else if ((run.executor.needsProof || run.executor.atCallLimit) &&
+            } else if ((run.executor.atCallLimit || run.executor.needsProof && event.command !is LiveCommand.Wait) &&
                 event.command !is LiveCommand.Done && event.command !is LiveCommand.AskUser &&
                 event.command !is LiveCommand.Say && event.command !is LiveCommand.TaskTitle
             ) {
@@ -3113,7 +3125,10 @@ class LiveSessionController(
                 run.focusedWindow = null
                 run.discardRemainingInTurn = true
             }
-            if (cmd is LiveCommand.Wait) run.discardRemainingInTurn = true
+            if (cmd is LiveCommand.Wait) {
+                run.requestedWaitMs = cmd.ms
+                run.discardRemainingInTurn = true
+            }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             checkExecutionCurrent(run.execGen)
@@ -3705,6 +3720,7 @@ class LiveSessionController(
     private suspend fun reobserve(run: PlannerRunState, problem: ExecutionIssue) {
         checkExecutionCurrent(run.execGen)
         run.executor.recordFailure(problem)
+        run.staleTarget = problem.reason == "stale_target" && !problem.uncertain
         run.lastMessageText = null
         run.sawAnyActionInTurn = true
         run.discardRemainingInTurn = true

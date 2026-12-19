@@ -522,13 +522,50 @@ class LiveFlowTest {
         }
     }
 
-    @Test fun partialRowsKeepNormalImageDetailWhileAnEmptyTimeoutNeedsHighDetail() {
-        for (partial in listOf(true, false)) {
+    @Test fun aBlockedStepCheckCannotHoldTheNextCaptureOrReleaseAnOldProposal() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val freshCapture = java.util.concurrent.CountDownLatch(1)
+        val checks = java.util.concurrent.atomic.AtomicInteger()
+        val helper = object : LiveHelper by base {
+            var captures = 0
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ): HelperFrame {
+                val frame = base.guardedSnapshot(gen, maxWidth, quality, includeWindows, monitor, crop, leaseSteps, allowHwndChange)
+                if (++captures == 3) freshCapture.countDown()
+                return frame.copy(jpegB64 = "synthetic-view-$captures").asMaskedFixture()
+            }
+        }
+        journey(helper, inspectPlan = { body ->
+            val instructions = body.getValue("instructions").jsonPrimitive.content
+            if (instructions.startsWith("Check the previous input only") && checks.incrementAndGet() == 1) {
+                // Deliberately ignore cancellation until the controller takes a new view.
+                freshCapture.await(6, TimeUnit.SECONDS)
+            }
+        }) { live, script, speech ->
+            try {
+                script.responses.add("press right")
+                script.responses.add("press enter")
+                script.responses.add("done \"Next row visible\"")
+                speech.finish("Advance to the next row")
+                until { live.conversation.state.value.reply == "Next row visible" }
+                assertEquals(2, checks.get())
+                assertEquals(listOf("press:right"), base.actions.filter { it.startsWith("press:") })
+                assertEquals(listOf("synthetic-view-3"), script.images.last())
+                val retry = script.plans.last()
+                assertTrue(retry, "\"confirmedCount\":0" in retry && "\"deliveredButUnverified\":\"press right\"" in retry)
+            } finally { freshCapture.countDown() }
+        }
+    }
+
+    @Test fun uiaTimeoutUsesHighDetailEvenWhenSomeControlsAreAvailable() {
+        for ((partial, timedOut) in listOf(true to true, false to true, true to false)) {
             val base = FakeLiveHelper(capabilities = setOf("uia"))
             if (partial) base.uiElements.add(HelperUiElement(17, "Current transects", "link"))
             val helper = object : LiveHelper by base {
                 override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long) =
-                    base.listUiElements(hwnd, maxElements, timeoutMs).copy(truncated = true, timedOut = true)
+                    base.listUiElements(hwnd, maxElements, timeoutMs).copy(truncated = true, timedOut = timedOut)
             }
             val detail = CompletableDeferred<String>()
             journey(helper, inspectPlan = { body ->
@@ -539,7 +576,7 @@ class LiveFlowTest {
                 script.responses.add("ask \"Where next?\"")
                 speech.finish("Bring up the depth profiles")
                 until { script.plans.isNotEmpty() }
-                assertEquals(if (partial) "low" else "high", detail.await())
+                assertEquals(if (timedOut) "high" else "low", detail.await())
                 assertEquals(partial, script.plans.single().contains("Current transects"))
             }
         }

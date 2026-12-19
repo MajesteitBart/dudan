@@ -176,7 +176,7 @@ class PlannerProgressTest {
                 assertEquals(!allow, retry)
                 assertEquals(if (allow) listOf(LiveCommand.Press("down")) else emptyList<LiveCommand>(), actions)
                 assertEquals(if (allow) 1 else 0, progress.confirmed)
-                assertEquals(2, progress.calls)
+                assertEquals(2, executor.budget.calls)
             } finally { planner.close() }
         }
     }
@@ -219,12 +219,12 @@ class PlannerProgressTest {
                             else -> fail("Unexpected proposal")
                         }
                     }
-                    assertFalse(executor.finishRound(acted))
+                    assertNull(executor.finishRound(acted))
                 }
             }
             assertTrue(finished)
             assertEquals(120, progress.confirmed)
-            assertEquals(243, progress.calls)
+            assertEquals(243, executor.budget.calls)
         } finally {
             planner.close()
         }
@@ -270,7 +270,7 @@ class PlannerProgressTest {
         progress.outcomes.begin("Show the index")
         memory.steer("correct", "No, the other window")
         memory.steer("correct", "Faster")
-        progress.pause("Show the index", "", "no_progress", true)
+        progress.pause("Show the index", "", "no_progress", true, PlannerCallBudget())
         val goal = memory.steer("correct", "Continue")!!.instruction
         val script = Script()
         script.responses.add("done \"Index visible there\"")
@@ -332,14 +332,14 @@ class PlannerProgressTest {
         val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false)
         val executor = LiveExecutor(planner, progress)
         try {
-            repeat(7) { assertFalse(executor.finishRound(false)) }
+            repeat(7) { assertNull(executor.finishRound(false)) }
             progress.markVisible("annotate circle el 4")
-            assertFalse(executor.finishRound(false))
+            assertNull(executor.finishRound(false))
             repeat(7) {
                 progress.markVisible("annotate circle el 4")
-                assertFalse(executor.finishRound(false))
+                assertNull(executor.finishRound(false))
             }
-            assertTrue(executor.finishRound(false))
+            assertEquals("no_progress", executor.finishRound(false))
             assertEquals(1, progress.confirmed)
         } finally {
             planner.close()
@@ -402,7 +402,7 @@ class PlannerProgressTest {
             script.responses.add("press right")
             script.responses.add("progress \"Row checked | No work left\"\ndone \"All set\"")
             script.verdicts.add("say \"failed\"")
-            repeat(12) { script.responses.add("wait 50") }
+            repeat(40) { script.responses.add("wait 50") }
             speech.finish("Check the first row")
             while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
             val pausedAt = script.plans.size
@@ -432,13 +432,13 @@ class PlannerProgressTest {
         }
     }
 
-    @Test fun noProgressPausesAndAnAnswerResumesOnlyRemainingWorkFromFreshEvidence() {
+    @Test fun boundedWaitPausesAndAnAnswerResumesOnlyRemainingWorkFromFreshEvidence() {
         val surface = Surface()
         journey(surface) { live, script, speech ->
             script.responses.add("press right")
             script.stepVerdicts.add("progress \"First item checked | Check the second item\"")
             script.responses.add("progress \"First item checked | Check the second item\"\nwait 50")
-            repeat(20) { script.responses.add("wait 50") }
+            repeat(40) { script.responses.add("wait 50") }
             speech.finish("Check both items in order")
             while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
             val question = live.conversation.state.value.pendingQuestion
@@ -446,7 +446,8 @@ class PlannerProgressTest {
             assertTrue(question, "continue" in question || "ga door" in question)
             assertTrue(question, "Check the second item" in question)
             assertEquals(1, surface.index)
-            assertTrue(script.plans.size in 4..20)
+            assertTrue(question, "waiting" in question || "wacht" in question)
+            assertTrue(script.plans.size in 10..40)
             val pausedAt = script.plans.size
             script.responses.clear()
             surface.context = "refreshed"
@@ -478,7 +479,7 @@ class PlannerProgressTest {
         journey(surface) { live, script, speech ->
             script.responses.add("monitor 0")
             script.responses.add("press right")
-            repeat(15) { script.responses.add("wait 50") }
+            repeat(40) { script.responses.add("wait 50") }
             speech.finish("Advance to the next item")
             while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
             val pausedAt = script.plans.size
@@ -510,7 +511,7 @@ class PlannerProgressTest {
             val planner = StreamingPlanner(OkHttpClient.Builder().addInterceptor(script).build(), preferWebSocket = false)
             val progress = PlannerProgress()
             progress.input(line, key, 100)
-            progress.pause("Fill in the field", "", "no_progress", true)
+            progress.pause("Fill in the field", "", "no_progress", true, PlannerCallBudget())
             val executor = LiveExecutor(planner, progress)
             progress.resume()
             val frame = HelperFrame(activeWindow = "Unrelated change", jpegB64 = "AA==").asMaskedFixture()
@@ -607,7 +608,7 @@ class PlannerProgressTest {
         val progress = memory.task.plannerProgress
         val stroke = LiveCommand.Stroke(listOf(10 to 20, 30 to 40))
         progress.input("stroke 10 20 30 40", stroke, 1)
-        progress.pause("Extend the line", "", "deadline", true)
+        progress.pause("Extend the line", "", "deadline", true, PlannerCallBudget())
         progress.askedAboutInput()
         memory.steer("correct", "Go on")
         assertTrue(progress.needsResumeCheck && progress.needsGestureView)
@@ -625,7 +626,7 @@ class PlannerProgressTest {
         val surface = Surface().apply { frozen = true }
         journey(surface) { live, script, speech ->
             script.responses.add("press right")
-            repeat(15) { script.responses.add("wait 50") }
+            repeat(40) { script.responses.add("wait 50") }
             speech.finish("Advance to the next item")
             while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
             val pause = live.conversation.state.value.pendingQuestion
@@ -662,7 +663,7 @@ class PlannerProgressTest {
             script.responses.add("press a")
             script.stepVerdicts.add("progress \"First marker placed | Place the next marker\"")
             script.responses.add("progress \"First marker placed | Place the next marker\"\nwait 50")
-            repeat(12) { script.responses.add("wait 50") }
+            repeat(40) { script.responses.add("wait 50") }
             speech.finish("Mark the two positions")
             while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
             val question = live.conversation.state.value.pendingQuestion
@@ -728,10 +729,60 @@ class PlannerProgressTest {
         }
     }
 
+    @Test fun waitingForALateViewDoesNotSpendTheActionBudget() {
+        val surface = Surface()
+        journey(surface) { live, script, speech ->
+            repeat(12) { script.responses.add("wait 50") }
+            script.responses.add("press right")
+            script.responses.add("done \"Item selected\"")
+            speech.finish("Select the item once it appears")
+            while (live.conversation.state.value.reply.isEmpty()) delay(5)
+            assertEquals("Item selected", live.conversation.state.value.reply)
+            assertEquals(1, surface.index)
+        }
+    }
+
+    @Test fun waitsAndStaleRefusalsHaveSeparateBoundsAndPreserveTheStallCount() {
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false)
+        try {
+            val executor = LiveExecutor(planner)
+            repeat(7) { assertNull(executor.finishRound(false)) }
+            repeat(2) { assertNull(executor.finishRound(false, staleTarget = true)) }
+            repeat(8) { assertNull(executor.finishRound(false, waitMs = 5_000)) }
+            assertFalse(executor.needsProof)
+            assertEquals("wait_limit", executor.finishRound(false, waitMs = 5_000))
+            assertNull(executor.finishRound(false, staleTarget = true))
+            assertEquals("no_progress", executor.finishRound(false))
+        } finally { planner.close() }
+    }
+
+    @Test fun threeNativeTargetRefusalsAskWhichControlToUseWithoutSendingInput() {
+        val surface = Surface()
+        var rejected = 0
+        val helper = object : LiveHelper by surface {
+            override suspend fun press(chord: String, gen: Long?) {
+                rejected++
+                error("stale_target")
+            }
+        }
+        journey(helper) { live, script, speech ->
+            repeat(5) { script.responses.add("press down") }
+            speech.finish("Select the next row")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            val question = live.conversation.state.value.pendingQuestion
+            assertTrue(question, "Which window or control" in question || "Welk venster of onderdeel" in question)
+            assertEquals(3, rejected)
+            assertEquals(3, script.plans.size)
+            assertTrue(script.plans.drop(1).all { "stale_target" in it && "\"confirmedCount\":0" in it })
+            assertTrue(surface.base.actions.none { it.startsWith("press:") })
+            assertTrue(script.stepChecks.isEmpty())
+        }
+    }
+
     @Test fun aProductiveInputAtTheStallBoundaryStillGetsChecked() {
         val surface = Surface()
         journey(surface) { live, script, speech ->
-            repeat(7) { script.responses.add("wait 50") }
+            repeat(7) { script.responses.add("click_el 999") }
             script.responses.add("press right")
             script.stepVerdicts.add("progress \"Moved one item | Go down\"")
             script.responses.add("progress \"Moved one item | Go down\"\npress down")
@@ -749,8 +800,8 @@ class PlannerProgressTest {
         script.verdicts.add("outcomes [[\"verified\",\"Result visible\"]]")
         val http = OkHttpClient.Builder().addInterceptor(script).build()
         val planner = StreamingPlanner(http, preferWebSocket = false, reusePlan = false)
-        val progress = PlannerProgress(limit = 2)
-        val executor = LiveExecutor(planner, progress)
+        val progress = PlannerProgress()
+        val executor = LiveExecutor(planner, progress, callLimit = 2)
         val commands = mutableListOf<LiveCommand>()
         try {
             for (index in 1..2) {
@@ -761,7 +812,7 @@ class PlannerProgressTest {
                     if (event.command is LiveCommand.Press) executor.recordInput(event, frame, emptyList(), null, null)
                 }
             }
-            assertEquals(2, progress.calls)
+            assertEquals(2, executor.budget.calls)
             assertEquals(1, progress.confirmed)
             assertEquals(1, script.plans.size)
             assertEquals(1, script.checks.size)
@@ -771,25 +822,69 @@ class PlannerProgressTest {
         }
     }
 
-    @Test fun compactRetryCannotExceedTheTaskCallLimit() = runBlocking {
+    @Test fun compactRetryCannotExceedTheRunCallLimit() = runBlocking {
         val script = Script()
         script.responses.add("<full>")
         val http = OkHttpClient.Builder().addInterceptor(script).build()
         val planner = StreamingPlanner(http, preferWebSocket = false)
-        val progress = PlannerProgress(limit = 1)
+        val progress = PlannerProgress()
+        val budget = PlannerCallBudget(limit = 1)
         val request = PlannerRequest("Look", HelperFrame(jpegB64 = "AA==").asMaskedFixture(), emptyList(), emptyList(), 1)
         try {
-            val failure = runCatching { planner.streamPlan(request, prefs, progress).toList() }.exceptionOrNull()
+            val failure = runCatching { planner.streamPlan(request, prefs, budget).toList() }.exceptionOrNull()
             assertTrue(failure is PlannerCallLimit)
             assertEquals(1, script.plans.size)
-            assertEquals(1, progress.calls)
-            assertTrue("1" in progress.pause(request.goal, "", "call_limit", true))
+            assertEquals(1, budget.calls)
+            assertTrue("1" in progress.pause(request.goal, "", "call_limit", true, budget))
             progress.resume()
-            assertThrows(PlannerCallLimit::class.java) { progress.reserve() }
-            assertEquals(1, progress.calls)
+            assertThrows(PlannerCallLimit::class.java) { budget.reserve() }
+            assertEquals(1, budget.calls)
         } finally {
             planner.close()
         }
+    }
+
+    @Test fun threeHundredCallsAcrossCorrectionsKeepEvidenceAndRespectEachRunsLimit() = runBlocking {
+        val memory = LiveMemory()
+        memory.steer("start", "Extend the outline")
+        val progress = memory.task.plannerProgress
+        val script = Script()
+        val planner = StreamingPlanner(OkHttpClient.Builder().addInterceptor(script).build(),
+            preferWebSocket = false, reusePlan = false)
+        val frame = HelperFrame(jpegB64 = "AA==").asMaskedFixture()
+        var segments = 0
+        try {
+            repeat(3) { run ->
+                val goal = memory.steer("correct", "Refine section $run")!!.instruction
+                assertSame(progress, memory.task.plannerProgress)
+                val executor = LiveExecutor(planner, progress, callLimit = 100)
+                progress.resume()
+                assertFalse(executor.atCallLimit)
+                // 50 actions, 49 parallel checks, then the reserved final check.
+                repeat(50) { script.responses.add("press right") }
+                script.verdicts.add("progress \"Section $run visible | Extend the outline\"")
+                repeat(51) { index ->
+                    val view = frame.copy(activeWindow = "Segments $segments")
+                    val request = PlannerRequest(goal, view, emptyList(), emptyList(), index + 1)
+                    var acted = false
+                    executor.step(request, prefs, null, { _, _, _ -> }) { event ->
+                        assertTrue(event.command is LiveCommand.Press)
+                        executor.recordInput(event, view, emptyList(), null, null)
+                        segments++
+                        acted = true
+                    }
+                    assertNull(executor.finishRound(acted))
+                    if (index == 0 && run > 0) assertTrue("Section ${run - 1} visible" in script.plans.last())
+                }
+                assertEquals(segments, progress.confirmed)
+                assertTrue(executor.atCallLimit)
+                assertThrows(PlannerCallLimit::class.java) { executor.budget.reserve() }
+                val message = executor.pause(goal, "call_limit", true)
+                assertTrue(message, "continue" in message || "ga door" in message)
+            }
+            assertEquals(150, segments)
+            assertEquals(300, script.plans.size + script.stepChecks.size + script.checks.size)
+        } finally { planner.close() }
     }
 
     @Test fun newGoalAndRevokedSharingDropTheCheckpoint() {
@@ -798,12 +893,12 @@ class PlannerProgressTest {
         val progress = memory.task.plannerProgress
         progress.input("press right", LiveCommand.Press("right"), 1)
         progress.verify("Page two", 2, "Review page three")
-        progress.pause("First", "", "no_progress", true)
+        progress.pause("First", "", "no_progress", true, PlannerCallBudget())
         memory.steer("correct", "Go on")
         assertSame(progress, memory.task.plannerProgress)
         memory.steer("start", "Other")
         assertEquals("", memory.task.plannerProgress.checkpoint())
-        memory.task.plannerProgress.pause("Other", "", "no_progress", true)
+        memory.task.plannerProgress.pause("Other", "", "no_progress", true, PlannerCallBudget())
         memory.clearScreenMemory()
         assertEquals("", memory.task.plannerProgress.checkpoint())
     }

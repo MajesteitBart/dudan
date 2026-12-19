@@ -1,9 +1,15 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import java.net.InetAddress
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.toList
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import okhttp3.OkHttpClient
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -12,9 +18,12 @@ import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class PlannerDeadlineTest {
+    @get:Rule val folder = TemporaryFolder()
     private val request = PlannerRequest("Look", HelperFrame(jpegB64 = ""), emptyList(), emptyList(), 1)
     private val completed = """{"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":8}}}"""
     private val delta = """{"type":"response.output_text.delta","delta":"press right\n"}"""
@@ -32,12 +41,13 @@ class PlannerDeadlineTest {
 
     private fun exercise(
         planner: StreamingPlanner,
+        timeoutMs: Long = 5_000,
         block: suspend (MockWebServer, LivePrefs) -> Unit,
     ) = runBlocking {
         MockWebServer().use { server ->
             server.start(InetAddress.getByName("127.0.0.1"), 0)
             try {
-                withTimeout(5_000) {
+                withTimeout(timeoutMs) {
                     block(server, LivePrefs(openAiApiKey = "fixture", plannerBaseUrl = server.url("/v1").toString()))
                 }
             } finally {
@@ -100,6 +110,99 @@ class PlannerDeadlineTest {
         }
     }
 
+    private fun answer(command: String): MockResponse {
+        val text = JsonPrimitive(command + "\n")
+        return MockResponse().setBody("data: {\"type\":\"response.output_text.delta\",\"delta\":$text}\n\ndata: $completed\n\n")
+    }
+
+    private fun LiveExecutor.deliveredInput() {
+        val input = PlannerEvent.Command(LiveCommand.Press("right"), "press right", 0)
+        recordInput(input, request.frame, emptyList(), null, null)
+    }
+
+    @Test fun aSilentCheckDiscardsTheBufferedProposalAndALateVerdictCannotAuthorizeIt() {
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false, reusePlan = false)
+        exercise(planner) { server, prefs ->
+            val release = CountDownLatch(1)
+            val requested = CompletableDeferred<Unit>()
+            val late = CompletableDeferred<Unit>()
+            val fresh = CompletableDeferred<Unit>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val body = request.body.clone().readUtf8()
+                    val check = "Check the previous input only" in body
+                    val nextView = "Fresh selection" in body
+                    if (!check) return answer(if (nextView) "press down" else "press enter")
+                    if (nextView) {
+                        if ("press right" in body) fresh.complete(Unit)
+                    } else {
+                        requested.complete(Unit)
+                        release.await(5, TimeUnit.SECONDS)
+                        late.complete(Unit)
+                    }
+                    return answer("progress \"Next row visible | Continue\"")
+                }
+            }
+            val progress = PlannerProgress()
+            val executor = LiveExecutor(planner, progress)
+            executor.deliveredInput()
+            val sent = mutableListOf<String>()
+            val trace = LiveTrace(CoroutineScope(currentCoroutineContext()), folder.root)
+            trace.start(prefs)
+            try {
+                withContext(trace.span(1)!!.context()) {
+                    val retry = withTimeout(3_000) {
+                        executor.step(request, prefs, null, { _, _, _ -> }) { sent.add(it.rawLine) }
+                    }
+                    assertTrue(requested.isCompleted)
+                    assertTrue(retry && executor.needsFreshFrame && executor.hasPendingCheck)
+                    assertEquals(0, progress.confirmed)
+                    assertTrue(sent.isEmpty())
+                    assertFalse(late.isCompleted)
+                    release.countDown()
+                    late.await()
+                    val next = request.copy(iteration = 2, frame = request.frame.copy(activeWindow = "Fresh selection"))
+                    executor.step(next, prefs, null, { _, _, _ -> }) { sent.add(it.rawLine) }
+                    assertTrue(fresh.isCompleted)
+                    assertFalse(executor.needsFreshFrame)
+                    assertEquals(listOf("press down"), sent)
+                    assertEquals(1, progress.confirmed)
+                }
+            } finally {
+                release.countDown()
+                trace.stop("test")?.join()
+            }
+            val timeout = trace.latest.value!!.resolve("events.jsonl").readLines().map { Json.parseToJsonElement(it).jsonObject }
+                .single { it["event"] == JsonPrimitive("planner.deadline") }
+            assertEquals("fast_verify", timeout.getValue("reason").jsonPrimitive.content)
+            assertEquals(StepDeadline.FAST_VERIFY.limitMs, timeout.getValue("limitMs").jsonPrimitive.long)
+            assertTrue(timeout.getValue("elapsedMs").jsonPrimitive.long in 1_600L..3_000L)
+        }
+    }
+
+    @Test fun aFinishedCheckCannotHideAParallelPlanStuckBeforeItsFirstToken() {
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false, reusePlan = false)
+        exercise(planner, timeoutMs = 7_000) { server, prefs ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if ("Check the previous input only" in request.body.clone().readUtf8()) {
+                        return answer("progress \"Row selected | Confirm\"")
+                    }
+                    return streaming("data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.in_progress\"}\n\n")
+                }
+            }
+            val progress = PlannerProgress()
+            val executor = LiveExecutor(planner, progress)
+            executor.deliveredInput()
+            val retry = withTimeout(StepDeadline.PARALLEL_PLAN.limitMs + 1_000) {
+                executor.step(request, prefs, null, { _, _, _ -> }) { fail("A stalled proposal cannot authorize input") }
+            }
+            assertTrue(retry && executor.needsFreshFrame && executor.hasPendingCheck)
+            assertEquals(0, progress.confirmed)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
     @Test fun inputDoesNotWaitForStalledStreamOrReplayOnTheOldFrame() {
         val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false, reusePlan = false)
         exercise(planner) { server, prefs ->
@@ -124,6 +227,76 @@ class PlannerDeadlineTest {
                 webSocket.close(code, reason)
             }
         })
+
+    @Test fun lateSocketCommandsAreDiscardedAndTheNextFreeTurnReusesTheConnection() {
+        val planner = StreamingPlanner(OkHttpClient(), reusePlan = false)
+        exercise(planner) { server, prefs ->
+            val old = CompletableDeferred<WebSocket>()
+            val cancelled = CompletableDeferred<Unit>()
+            server.enqueue(socket { ws, text ->
+                when {
+                    "response.cancel" in text -> cancelled.complete(Unit)
+                    old.complete(ws) -> ws.send(delta)
+                    else -> {
+                        ws.send(delta.replace("press right", "press down"))
+                        ws.send(completed)
+                    }
+                }
+            })
+            // A new observation can proceed over SSE while the original socket is busy.
+            server.enqueue(MockResponse().setBody("data: $completed\n\n"))
+            val sent = mutableListOf<String>()
+            val observed = mutableListOf<PlannerEvent>()
+            val executor = LiveExecutor(planner)
+            withTimeout(1_500) {
+                executor.step(request, prefs, null, { _, _, event -> observed.add(event) }) {
+                    sent.add(it.rawLine)
+                    executor.recordInput(it, request.frame, emptyList(), null, null)
+                }
+            }
+            val busy = planner.streamPlan(request.copy(iteration = 2), prefs).toList()
+            assertEquals("sse", busy.filterIsInstance<PlannerEvent.Complete>().single().transport)
+            val ws = old.await()
+            // Exceed the event buffer so ignoring the stream without consuming it would stall.
+            repeat(80) { assertTrue(ws.send(delta.replace("press right", "press enter"))) }
+            assertTrue(ws.send(completed))
+            assertTrue(planner.prewarm(prefs)) // waits for the current socket turn to release its lock
+            val next = planner.streamPlan(request.copy(iteration = 3), prefs).toList()
+            assertEquals("ws", next.filterIsInstance<PlannerEvent.Complete>().single().transport)
+            assertEquals("press down", next.filterIsInstance<PlannerEvent.Command>().single().rawLine)
+            assertEquals(listOf("press right"), sent)
+            assertTrue(observed.single() is PlannerEvent.FirstToken)
+            assertFalse(cancelled.isCompleted)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test fun aSupersededDirectStreamCannotDispatchAndStillCancelsBeforeInput() {
+        val planner = StreamingPlanner(OkHttpClient(), reusePlan = false)
+        exercise(planner) { server, prefs ->
+            val socketReady = CompletableDeferred<WebSocket>()
+            val cancelled = CompletableDeferred<Unit>()
+            server.enqueue(socket { ws, text ->
+                if ("response.cancel" in text) cancelled.complete(Unit) else socketReady.complete(ws)
+            })
+            val current = java.util.concurrent.atomic.AtomicBoolean(true)
+            val executor = LiveExecutor(planner)
+            val sent = mutableListOf<String>()
+            coroutineScope {
+                val turn = launch(GoalExecution(1) { current.get() }) {
+                    executor.step(request, prefs, null, { _, _, _ -> }) { sent.add(it.rawLine) }
+                }
+                val ws = socketReady.await()
+                current.set(false)
+                ws.send(delta)
+                turn.join()
+                assertTrue(turn.isCancelled)
+                cancelled.await()
+            }
+            assertTrue(sent.isEmpty())
+            assertEquals(1, server.requestCount)
+        }
+    }
 
     @Test fun anUndrainedSocketIsRetiredAndTheTurnAfterTheRedirectUsesANewSocket() {
         val planner = StreamingPlanner(OkHttpClient())
