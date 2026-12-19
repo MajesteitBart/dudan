@@ -28,6 +28,7 @@ class LiveFlowTest {
         helper: LiveHelper,
         rules: Map<String, JsonObject> = emptyMap(),
         gate: DecisionBackend? = null,
+        inspectPlan: ((JsonObject) -> Unit)? = null,
         block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit,
     ) =
         runBlocking {
@@ -35,6 +36,14 @@ class LiveFlowTest {
             val script = Script()
             val http = OkHttpClient.Builder().apply {
                 if (rules.isNotEmpty()) withRuleResponses(rules)
+                if (inspectPlan != null) addInterceptor { chain ->
+                    val request = chain.request()
+                    if (request.url.encodedPath == "/v1/responses") {
+                        val body = Buffer().apply { request.body!!.writeTo(this) }.readUtf8()
+                        inspectPlan(Json.parseToJsonElement(body).jsonObject)
+                    }
+                    chain.proceed(request)
+                }
             }.addInterceptor(script).build()
             val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
             lateinit var speech: TranscriptReplay
@@ -199,13 +208,15 @@ class LiveFlowTest {
         }
     }
 
-    @Test fun settlingStartsOneProbeAndAnAsideCancelsItWithoutProbingClark() {
+    @Test fun onlyFinalDecisionStartsAProbeAndAnAsideCancelsItWithoutProbingClark() {
         var reads = 0
         var decisions = 0
+        val started = CompletableDeferred<Unit>()
         val cancelled = CompletableDeferred<Boolean>()
         val helper = object : LiveHelper by FakeLiveHelper(capabilities = setOf("uia")) {
             override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
                 reads++
+                started.complete(Unit)
                 try {
                     awaitCancellation()
                 } catch (e: CancellationException) {
@@ -217,6 +228,7 @@ class LiveFlowTest {
         val gate = object : DecisionBackend {
             override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
                 decisions++
+                if (decisions == 1) started.await()
                 return DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.SideTalk)
             }
         }
@@ -224,7 +236,8 @@ class LiveFlowTest {
             val session = live.conversation
             val aside = "Those measurements look good"
             session.speech(aside, false, "aside", settling = true)
-            until { reads == 1 }
+            yield()
+            assertEquals(0, reads)
             assertEquals(0, decisions)
             session.speech(aside, true, "aside")
             until { decisions == 1 && cancelled.isCompleted }
@@ -266,9 +279,102 @@ class LiveFlowTest {
             frame
         }.second
         assertEquals(4, fresh?.elements?.single()?.id)
+        assertEquals(270L, testScheduler.currentTime) // Both reads overlap the capture.
     }
 
-    @Test fun partialReadsOnceAndClickRequiresAFinalEvenWhenFocusChanges() {
+    @Test fun validDecisionProbeCancelsTheParallelFallback() = runTest {
+        var reads = 0
+        var cancelled = false
+        val controls = LiveControlsLookup(object : LiveHelper by FakeLiveHelper(capabilities = setOf("uia")) {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                if (++reads == 1) return UiElementListResult(hwnd = 42, elements = listOf(HelperUiElement(8, "Current")))
+                try {
+                    awaitCancellation()
+                } catch (e: CancellationException) {
+                    cancelled = e !is TimeoutCancellationException
+                    throw e
+                }
+            }
+        }) { 0L }
+        controls.prepare(this, "Locate the survey", turn = 1)
+        controls.handoff(1)
+        val rows = TurnControlReads().observe(controls) {
+            delay(10)
+            HelperFrame(foregroundHwnd = 42)
+        }.second
+        assertEquals(8, rows?.elements?.single()?.id)
+        assertEquals(2, reads)
+        assertTrue(cancelled)
+    }
+
+    @Test fun decisionsDoNotQueueNativeScansDuringActionsOrApprovals() = runTest {
+        var acting = true
+        var reads = 0
+        var decisions = 0
+        val approvals = LiveApprovals()
+        val base = FakeLiveHelper(capabilities = setOf("uia")).apply { start() }
+        val helper = object : LiveHelper by base {
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                reads++
+                return UiElementListResult(hwnd = 42)
+            }
+        }
+        val session = LiveConversation(
+            backgroundScope, helper, LiveMemory(),
+            factory = { _, emit -> TranscriptReplay(emit) },
+            gate = object : DecisionBackend {
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    delay(20)
+                    decisions++
+                    return DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.SideTalk)
+                }
+            },
+            approvals = approvals, acting = { acting }, release = {},
+            execute = { _, _ -> error("Unexpected action") }, answer = { _, _ -> "" },
+            controls = LiveControlsLookup(helper),
+        )
+        try {
+            session.start(LivePrefs(enabled = true, openAiApiKey = "fixture"), shareImmediately = true)
+            until { session.state.value.sharing }
+            session.speech("Those readings look good", true, "working")
+            until { decisions == 1 }
+            acting = false
+            val pending = launch { approvals.ask("Confirm", null, 2_000, sendMessage = true) }
+            until { approvals.pending.value != null }
+            session.speech("I was thinking aloud", true, "pending")
+            until { decisions == 2 }
+            assertEquals(0, reads)
+            approvals.invalidate()
+            pending.join()
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test fun partialRowsKeepNormalImageDetailWhileAnEmptyTimeoutNeedsHighDetail() {
+        for (partial in listOf(true, false)) {
+            val base = FakeLiveHelper(capabilities = setOf("uia"))
+            if (partial) base.uiElements.add(HelperUiElement(17, "Current transects", "link"))
+            val helper = object : LiveHelper by base {
+                override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long) =
+                    base.listUiElements(hwnd, maxElements, timeoutMs).copy(truncated = true, timedOut = true)
+            }
+            val detail = CompletableDeferred<String>()
+            journey(helper, inspectPlan = { body ->
+                val content = body.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray
+                val image = content.single { it.jsonObject["type"] == JsonPrimitive("input_image") }
+                detail.complete(image.jsonObject.getValue("detail").jsonPrimitive.content)
+            }) { _, script, speech ->
+                script.responses.add("ask \"Where next?\"")
+                speech.finish("Bring up the depth profiles")
+                until { script.plans.isNotEmpty() }
+                assertEquals(if (partial) "low" else "high", detail.await())
+                assertEquals(partial, script.plans.single().contains("Current transects"))
+            }
+        }
+    }
+
+    @Test fun directClickReadsOnceAtDecisionThenVerifiesItsEffect() {
         val base = FakeLiveHelper(capabilities = setOf("uia", "authorize_turn"))
         val item = HelperUiElement(1, "Downloads", "button", centerX = 330, centerY = 150)
         base.uiElements.add(item)
@@ -282,12 +388,13 @@ class LiveFlowTest {
         base.onClickStarted = { base.uiElements[0] = item.copy(focused = true) }
         journey(helper) { live, script, _ ->
             val session = live.conversation
-            session.speech("Click Downloads", false, "click")
-            until { reads > 0 }
+            session.speech("Click Downloads", false, "click", settling = true)
+            yield()
+            assertEquals(0, reads)
             assertFalse(base.actions.any { it.startsWith("click:") })
             session.speech("Click Downloads.", true, "click")
             until { live.state.value.lastTelemetry?.route == "uia_exact" }
-            assertEquals(2, reads) // Read while speaking, then verify the effect.
+            assertEquals(2, reads) // Decision probe, then verify the effect.
             assertEquals(1, base.actions.count { it.startsWith("click:") })
             assertTrue(script.prompts.single().endsWith("Click Downloads."))
             assertTrue(script.plans.isEmpty())

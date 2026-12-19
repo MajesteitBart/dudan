@@ -10,7 +10,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Reading controls can overlap speech and classification. Only final instructions can use them. */
+/** Only a final instruction can start a speculative control read during classification. */
 internal class LiveControlsLookup(
     private val helper: LiveHelper,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -34,15 +34,15 @@ internal class LiveControlsLookup(
         val now = clock()
         val previous = if (turn == null) prepared else pending
         if (turn != null && previous?.turn != null && previous.turn > turn) return
-        // Revisions of the same utterance share one scan. Keep speculative work
-        // separate from the controls already handed to a running desktop task.
+        // Keep decision reads separate from the controls already handed to a
+        // desktop task. Never restart a scan just because a frame arrived.
         if (previous != null && previous.turn == turn && !previous.result.isCancelled &&
             now - previous.started in 0L..MAX_AGE_MS && (previous.screen == screen || previous.result.isActive)
         ) return
         previous?.result?.cancel()
         val probe = Probe(scope.async { query(0L) }, now, screen, turn)
         if (turn == null) prepared = probe else pending = probe
-        LiveTrace.current()?.event("uia.prepare", "duringSpeech" to (turn != null))
+        LiveTrace.current()?.event("uia.prepare", "duringDecision" to (turn != null))
     }
 
     @Synchronized
@@ -179,14 +179,14 @@ internal class TurnControlReads(private var initial: UiElementListResult? = null
         // identify the foreground window before spending another lookup budget.
         val probe = if (firstObservation && first == null) controls.claim() else null
         firstObservation = false
-        val lookup = if (probe == null && prefetched == null && timedOutWindows.isEmpty()) {
-            async { controls.query(0L) }
-        } else null
+        // A probe may become stale while the frame is captured. Start the
+        // fallback in parallel so rejecting it costs no serial lookup budget.
+        val lookup = if (prefetched == null && timedOutWindows.isEmpty()) async { controls.query(0L) } else null
         val frame = capture()
         val hwnd = frame.foregroundHwnd
         val result = when {
             prefetched != null && controls.isCurrent(prefetched) && (hwnd == 0L || prefetched.hwnd == hwnd) -> prefetched
-            probe != null -> probe(hwnd) ?: controls.query(hwnd)
+            probe != null -> probe(hwnd)?.also { lookup?.cancel() } ?: lookup?.await()
             lookup != null -> lookup.await()
             hwnd in timedOutWindows -> null
             else -> controls.query(hwnd)

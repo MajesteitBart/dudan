@@ -190,7 +190,6 @@ internal class LiveConversation(
         var executedPrefix: String? = null
         var executedAction: LocalActionResult? = null
         var focusing: Job? = null
-        var finalRoute: Job? = null
         // Spoken across a physical takeover. Only its complete final may act.
         var takenOver = false
         var committedEndMs = 0L
@@ -700,15 +699,9 @@ internal class LiveConversation(
             if (order == 0L || order >= sequence) mutable.update { it.copy(transcript = "") }
             // A capture reset has no item id. Its probes must never affect later work.
             if (id.isEmpty()) {
-                unfinished.values.forEach {
-                    it.focusing?.cancel()
-                    controls?.discard(it.number)
-                }
+                unfinished.values.forEach { it.focusing?.cancel() }
                 unfinished.clear()
-            } else unfinished.remove(id)?.let {
-                it.focusing?.cancel()
-                controls?.discard(it.number)
-            }
+            } else unfinished.remove(id)?.let { it.focusing?.cancel() }
             onOverlaySync(state.value)
             return
         }
@@ -756,17 +749,7 @@ internal class LiveConversation(
         // Probes can start synchronously. Capture the same
         // immutable turn context when their jobs outlive this callback.
         LiveTrace.withSpan(turn.span.takeUnless { turn.omitSpeech }) {
-            if (turn.omitSpeech || addressed.containsMatchIn(text) || hasActiveClarkLead(turn)) {
-                controls?.discard(turn.number)
-            }
-            routeSpeech(turn, id, text, final, stable, clause, earlyActionableClause, isLikelySensitive, timing, settling)
-            if (final) {
-                // A desktop route transfers its probe before completing. Every
-                // other exit, including a cancelled decision, drops just this turn.
-                val route = turn.finalRoute
-                if (route == null) controls?.discard(turn.number)
-                else route.invokeOnCompletion { controls?.discard(turn.number) }
-            }
+            routeSpeech(turn, id, text, final, stable, clause, earlyActionableClause, isLikelySensitive, timing)
         }
     }
 
@@ -776,7 +759,7 @@ internal class LiveConversation(
 
     private fun routeSpeech(
         turn: Utterance, id: String, text: String, final: Boolean, stable: String, clause: String,
-        earlyActionableClause: String?, isLikelySensitive: Boolean, timing: SpeechTiming, settling: Boolean,
+        earlyActionableClause: String?, isLikelySensitive: Boolean, timing: SpeechTiming,
     ) {
         if (turn.number >= sequence) {
             val current = state.value
@@ -809,12 +792,10 @@ internal class LiveConversation(
                 earlyActionableClause?.let(matchesStableTrigger) == true
             ) return
             val prefix = earlyActionableClause?.takeIf { it.isNotBlank() } ?: clause.trim()
-            if (!isLikelySensitive && (settling || prefix.isBlank() && !acting() && directControlName(stable) != null)) {
-                prepareControls(turn, text)
-            }
             if (prefix.isNotBlank()) {
                 routeStable(turn, text, stable, prefix, isLikelySensitive || BilingualClauseAnalyzer.requiresFinal(text),
                     earlyActionableClause != null)
+                return
             }
             return
         }
@@ -885,7 +866,7 @@ internal class LiveConversation(
         } ?: text
 
         val protectWork = workInProgress(turn)
-        turn.finalRoute = launchRoute(thinking = true) {
+        launchRoute(thinking = true) {
             turn.focusing?.join()
             if (turn.number < accepted) return@launchRoute skipped("superseded")
             if (turn.focusUncertain) return@launchRoute skipped("focus_uncertain")
@@ -923,8 +904,8 @@ internal class LiveConversation(
             }
 
             val semantic = if (localCommandsOnly) null else {
-                prepareControls(turn, remaining)
                 val job = coroutineContext.job
+                prepareControls(turn, remaining, job)
                 deciding[turn.number] = job
                 val protected = protectWork || acting() || approvals.pending.value != null
                 val decision = try {
@@ -1193,9 +1174,16 @@ internal class LiveConversation(
             (nowMs() - leadAtMs) <= PENDING_RULE_LEAD_MAX_MS
     }
 
-    private fun prepareControls(turn: Utterance, text: String) {
-        if (!state.value.sharing || turn.omitSpeech || hasActiveClarkLead(turn) || addressed.containsMatchIn(text)) return
-        controls?.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), text, turn.number)
+    private fun prepareControls(turn: Utterance, text: String, route: Job) {
+        // The helper shares an RPC queue with pre-click validation. Cancelling
+        // a coroutine cannot withdraw a native scan already sent to that queue.
+        if (controls == null || acting() || approvals.pending.value != null || turn.approval != null ||
+            !state.value.sharing || turn.omitSpeech || hasActiveClarkLead(turn) || addressed.containsMatchIn(text)
+        ) return
+        controls.prepare(CoroutineScope(scope.coroutineContext + routing + LiveTrace.context()), text, turn.number)
+        // A desktop route transfers its probe before completing. Other exits,
+        // including a cancelled decision, drop just this turn.
+        route.invokeOnCompletion { controls.discard(turn.number) }
     }
 
     private fun routeStable(
@@ -1208,7 +1196,6 @@ internal class LiveConversation(
             matchesStableTrigger(prefix)
         ) return
         provisional.offer(turn.number, prefix) {
-            if (!sensitive) prepareControls(turn, text)
             scope.launch(routing + LiveTrace.context(), start = CoroutineStart.UNDISPATCHED) {
                 val working = workInProgress(turn)
                 val result = decide(text, turn, prefix, hadApproval = turn.approval != null, working = working)
