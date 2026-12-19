@@ -377,6 +377,25 @@ class SteeringTest {
         live.stop()
     }
 
+    @Test fun aClearAsideAfterAProvisionalHoldResumesTheSameSafeTask() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.decide = { ConversationIntent.Start }
+        live.speech("Find the training schedule", true, "request")
+        runCurrent()
+        val task = fixture.memory.task
+        fixture.active = backgroundScope.launch { awaitCancellation() }
+        fixture.decide = { if (it.conversation!!.partial) ConversationIntent.Hold else ConversationIntent.SideTalk }
+        live.speech("Stay here", false, "aside", earlyActionableClause = "Stay here")
+        runCurrent()
+        assertFalse(fixture.active!!.isActive)
+        live.speech("Stay here, Milo, I will get your leash.", true, "aside")
+        runCurrent()
+        assertSame(task, fixture.memory.task)
+        assertEquals(listOf("Find the training schedule", "Find the training schedule"), fixture.dispatched)
+        live.stop()
+    }
+
     @Test fun aNewRequestAfterAPauseDoesNotInheritThePreviousClause() = runTest {
         val fixture = Fixture()
         val live = fixture.start(this)

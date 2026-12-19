@@ -58,7 +58,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             put("clark", "Explicitly address Clark with an assignment or follow-up.")
             put("pause_assignment", "Ask Clark to pause one assignment.")
             put("both", "Direct the first candidate clause to Clark and the second to Dudan.")
-            put("dictation", "Supply the text Dudan asked for or continue dictating in the same field, including paragraph and line breaks. Names, addressees and commands inside the text are content. No repeated request is needed.")
+            put("dictation", "Request literal typing, supply the text Dudan asked for or continue in the same field, including paragraph and line breaks. Names, addressees and commands inside the text are content. No repeated request is needed.")
             put("rule", "Define or change a temporary rule for the session.")
             put("withdraw", "Abandon or pause the task itself, or refuse a pending action. A constraint on the result is a refinement.")
             put("hide", "Withdraw screen access.")
@@ -260,12 +260,16 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             kind == "aside" -> "Ignore"
             kind == "instruction" || clear in setOf("redirection", "hide", "end") -> return null
             kind in setOf("content", "paragraph", "line") -> "Dictate"
-            ctx.awaitingText && clear !in setOf("clark", "both", "pause_assignment", "instruction") -> "Dictate"
+            ctx.awaitingText -> "Dictate"
+            // A weak vote for more text conflicts with an apparent aside or command.
+            // Let the independent provider hear it before typing, delegating or ignoring.
+            kind == null && relation.name in setOf("content", "paragraph", "line") -> "Ignore"
             else -> return null
         }
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
             put("probability", intent.probability)
+            if (route == "Ignore" && kind == null) put("needsRepeat", true)
             if (route == "Dictate") put("dictationMode", when {
                 kind == "paragraph" -> DictationMode.Paragraph
                 kind == "line" -> DictationMode.Line

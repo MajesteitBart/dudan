@@ -2408,6 +2408,19 @@ class LiveSessionController(
                     }
                     count++
                 }
+                is LiveCommand.TypeText -> {
+                    val task = memory.task.takeIf { conversation.active && it.dictating }
+                    // Reuse the native probe that would otherwise run at dispatch.
+                    val target = if (task != null && "target_guard" in helper.capabilities)
+                        currentCoroutineContext()[InputPermit]?.observedFocus ?: helper.inspectTarget(myActionGen, null)
+                    else null
+                    check(target?.readOnly != true) { "stale frame: input target changed" }
+                    withInputTarget(target) {
+                        dispatchCommand(cmd, null, prefs.cursorSpeed, taskTitle, myActionGen, run = null)
+                    }
+                    if (task != null && target != null) task.dictationField = DictationField(target)
+                    count++
+                }
                 is LiveCommand.ArrangeWindow -> {
                     safeOverlayIfCurrent(execGen, "acting", taskTitle)
                     val mappedLayout = mapArrangeLayout(cmd.layout)
@@ -2560,7 +2573,7 @@ class LiveSessionController(
             effectiveGoal = effectiveGoal,
             correctionNote = correctionNote,
             decisionRisk = decision.risk,
-            dictating = decision.intent == ConversationIntent.Dictate || (decision.continuesRequest && task.dictating),
+            dictating = decision.intent == ConversationIntent.Dictate || task.dictating,
             dictationMode = decision.dictationMode,
             turnStarted = turnStarted,
             prefetchedUia = prefetchedUia,

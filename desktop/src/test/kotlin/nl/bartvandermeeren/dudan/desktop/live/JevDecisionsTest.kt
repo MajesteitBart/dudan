@@ -699,6 +699,9 @@ class JevDecisionsTest {
         val supplied = gate { 200 to payloads.last().jevReply("aside", addressed = 0.19, dictationTurn = "content") }
             .evaluate(named.copy(conversation = untyped), prefs)
         assertEquals(DictationMode.RequestedText, supplied.dictationMode)
+        val line = gate { 200 to payloads.last().jevReply("refinement", dictationTurn = "line") }
+            .evaluate(input.copy(utterance = "Begin a fresh line.", conversation = ctx), prefs)
+        assertEquals(DictationMode.Line, line.dictationMode)
         for ((relation, expected) in mapOf("aside" to ConversationIntent.Ignore, "other_person" to ConversationIntent.SideTalk,
             "withdraw" to ConversationIntent.Cancel)) {
             val response = gate { 200 to payloads.last().jevReply(relation, dictationTurn = relation) }
@@ -706,6 +709,19 @@ class JevDecisionsTest {
             assertEquals(expected, response.intent)
             assertNull(response.dictationMode)
         }
+    }
+
+    @Test fun uncertainDictatedWordsCanGetASecondOpinionEvenWhenTheySeemToAddressClark() = runBlocking {
+        val ctx = input.conversation!!.copy(previousWasDictation = true, extendedIntents = true, goal = "Compose a note")
+        val named = input.copy(utterance = "Clark, bring the blue folder.", conversation = ctx)
+        val result = gate { url ->
+            if (url == openAi) 200 to judgment("Dictate", 0.94)
+            else 200 to payloads.last().jevReply("aside", addressed = 0.13, dictationTurn = "content", dictationProbability = 0.60)
+        }.evaluate(named, prefs)
+        assertEquals(listOf(direct, openAi), sent)
+        assertEquals(ConversationIntent.Dictate, result.intent)
+        assertEquals(RouteReason.SecondOpinion, result.reason)
+        assertNull(result.clarkPart)
     }
 
     @Test fun stoppingAClarkAssignmentCannotWithdrawLocalWork() = runBlocking {

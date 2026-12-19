@@ -861,11 +861,10 @@ internal class LiveConversation(
             // Only complete withdrawal phrases may bypass the model. Reuse the speech
             // controls for stop/wait/hold on/never mind and their Dutch equivalents.
             // They can remove authority or stop sharing, never start an action.
-            if ((earlyActionableClause != null || text.endsWith('.')) &&
-                BilingualClauseAnalyzer.isInterruptionCue(text) && interrupt(text, turn.number)
-            ) {
-                turn.stopped = BilingualClauseAnalyzer.isHardStop(text)
-                turn.held = !turn.stopped
+            if ((earlyActionableClause != null || text.endsWith('.')) && BilingualClauseAnalyzer.isInterruptionCue(text)) {
+                if (BilingualClauseAnalyzer.isHardStop(text)) {
+                    if (interrupt(text, turn.number)) turn.stopped = true
+                } else if (workInProgress(turn)) hold(turn, final = false)
                 return
             }
             if (localCommandsOnly || parsingRule != null || matchesStableTrigger(clause) ||
@@ -1300,7 +1299,7 @@ internal class LiveConversation(
             deadline, if (protectWork) { decision -> uncertain = decision } else null)
         var input = snapshot(working)
         trace("decision.begin")
-        val output = try {
+        val evaluation = try {
             withTimeoutOrNull(timeoutMs) {
                 val ctx = checkNotNull(input.conversation)
                 val result = gate.evaluate(input, checkNotNull(prefs))
@@ -1324,6 +1323,9 @@ internal class LiveConversation(
             currentCoroutineContext().ensureActive()
             null
         } ?: uncertain ?: DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, provider = "unavailable")
+        val output = if (turn.held && stableClause == null && (evaluation.needsRepeat || evaluation.intent == null))
+            evaluation.copy(intent = ConversationIntent.Hold, route = LiveRoute.ScreenAction, forMe = true, needsRepeat = false)
+        else evaluation
         // Include time spent waiting for a timed-out second opinion or a refreshed decision.
         val elapsed = (System.nanoTime() - started) / 1_000_000L
         LiveTrace.current()?.event(
@@ -1405,16 +1407,11 @@ internal class LiveConversation(
                         accepted = turn.number
                         // Keep the exact existing instruction, progress and task object. Only the
                         // same turn can undo this interruption, and it cannot restore send authority.
-                        val canContinue = acting() && !memory.task.sendingMessage &&
-                            turn.approval == null && approvals.pending.value == null &&
-                            currentRisk == ActionRisk.Safe && lastInstruction.isNotBlank()
+                        GoalAnchor.from(visuals.latestObservation())?.let(goals::observe)
+                        rememberRunningGoal(turn, replaced = result.intent == ConversationIntent.Replace)
                         release()
                         replies?.cancel()
                         approvals.invalidate()
-                        GoalAnchor.from(visuals.latestObservation())?.let(goals::observe)
-                        if (canContinue) goals.current?.let {
-                            heldGoal = HeldGoal(turn.number, lastInstruction, it, result.intent == ConversationIntent.Replace)
-                        }
                         if (result.intent == ConversationIntent.Replace) {
                             goals.suspendCurrent()
                             // The final may contain only a refinement of this new request.
@@ -1536,11 +1533,18 @@ internal class LiveConversation(
         }
     }
 
+    private fun rememberRunningGoal(turn: Utterance, replaced: Boolean) {
+        if (acting() && !memory.task.sendingMessage && turn.approval == null && approvals.pending.value == null &&
+            currentRisk == ActionRisk.Safe && lastInstruction.isNotBlank()
+        ) goals.current?.let { heldGoal = HeldGoal(turn.number, lastInstruction, it, replaced) }
+    }
+
     /** Stop input and revoke approval without retiring the goal, checkpoint or replay guard. */
     private fun hold(turn: Utterance, final: Boolean) {
         if (!turn.held) {
             turn.held = true
             accepted = maxOf(accepted, turn.number)
+            if (!final) rememberRunningGoal(turn, replaced = false)
             approvals.invalidate()
             memory.task.sendingMessage = false
             release()

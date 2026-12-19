@@ -95,7 +95,9 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
         }
         if (first == null) {
             val answer = askOpenAi()
-            return if (ctx.questionCurrent()) answer else ctx.expiredQuestion()
+            if (!ctx.questionCurrent()) return ctx.expiredQuestion()
+            return if (answer.intent == ConversationIntent.Cancel && answer.confidence != null &&
+                answer.confidence < JevQuestions.MIN_INTENT) answer.copy(intent = ConversationIntent.Hold) else answer
         }
 
         // A second Jev endpoint would just repeat the same model. Keep the uncertain

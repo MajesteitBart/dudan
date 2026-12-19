@@ -29,6 +29,7 @@ class LiveFlowTest {
         rules: Map<String, JsonObject> = emptyMap(),
         gate: DecisionBackend? = null,
         inspectPlan: ((JsonObject) -> Unit)? = null,
+        handoff: LiveHandoff? = null,
         block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit,
     ) =
         runBlocking {
@@ -49,7 +50,7 @@ class LiveFlowTest {
             lateinit var speech: TranscriptReplay
             val live = LiveSessionController(
                 scope, helper, gate ?: DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
-                prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http), ruleClient = http,
+                prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http), ruleClient = http, handoff = handoff,
                 speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
             try {
@@ -700,6 +701,14 @@ class LiveFlowTest {
 
     @Test fun aSplitDictationKeepsNamesAndInstructionsLiteralThenAcceptsMoreTextAndFormatting() {
         val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val briefs = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val handoff = object : LiveHandoff {
+            override fun assignments() = emptyList<LiveAssignment>()
+            override fun submit(request: LiveAssignmentRequest, onReceipt: (LiveReceipt) -> Unit): LiveReceipt {
+                briefs += request.brief
+                return LiveReceipt(LiveStatus.Queued)
+            }
+        }
         val gate = scriptedJev { body ->
             requests += body
             when (requests.size) {
@@ -707,11 +716,12 @@ class LiveFlowTest {
                 2 -> body.jevReply("aside", addressed = 0.09, probability = 0.55, dictationTurn = "content")
                 3 -> body.jevReply("end", addressed = 0.51, probability = 0.39, dictationTurn = "content")
                 4 -> body.jevReply("dictation", probability = 0.50, dictationTurn = "paragraph")
+                6 -> body.jevReply("clark", dictationTurn = "instruction")
                 else -> body.jevReply("aside", dictationTurn = "aside")
             }
         }
         val helper = FakeLiveHelper()
-        journey(helper, gate = gate) { live, script, speech ->
+        journey(helper, gate = gate, handoff = handoff) { live, script, speech ->
             val session = live.conversation
             val request = "Take down the following in the note field."
             speech.finish(request)
@@ -742,9 +752,43 @@ class LiveFlowTest {
             assertEquals(listOf("type:$sentence", "type: The labels are blue.", "type:\n\n"),
                 helper.actions.filter { it.startsWith("type:") })
             assertFalse(helper.actions.any { it.startsWith("press:") || it.startsWith("click:") })
+            assertTrue(briefs.isEmpty())
+            val assignment = "Clark, investigate the missing measurements."
+            speech.finish(assignment)
+            until { briefs.isNotEmpty() }
+            assertEquals(listOf(assignment), briefs.toList())
             speech.finish("Stop")
             until { session.goals.current == null }
-            assertEquals(5, requests.size)
+            assertEquals(6, requests.size)
+        }
+    }
+
+    @Test fun continuedDictationChecksTheFieldIdentityEvenWhenTheWindowDidNotChange() {
+        val base = FakeLiveHelper(capabilities = setOf("target_guard"))
+        var fieldId = 73
+        val helper = object : LiveHelper by base {
+            override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?, controlType: String?): LiveInputTarget {
+                val window = base.snapshot().foregroundHwnd
+                return LiveInputTarget(11, gen, window, window, "", "Private field name", "edit", "",
+                    HelperRect(4, 2, 20, 20), runtimeId = fieldId, readOnly = false)
+            }
+        }
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val gate = scriptedJev { body ->
+            requests += body.getValue("state").jsonObject
+            if (requests.size == 1) body.jevReply("dictation")
+            else body.jevReply("aside", probability = 0.49, dictationTurn = "content")
+        }
+        journey(helper, gate = gate) { live, script, speech ->
+            speech.finish("Type marigold")
+            until { base.actions.contains("type:marigold") && !base.isHelperActing }
+            fieldId++
+            script.responses.add("type \" The blossoms are golden.\"")
+            speech.finish("The blossoms are golden.")
+            until { live.conversation.state.value.pendingQuestion.isNotEmpty() }
+            assertTrue("editable" in requests.last().requiredText("dictationField"))
+            assertFalse("Private field name" in requests.last().toString())
+            assertEquals(listOf("type:marigold"), base.actions.filter { it.startsWith("type:") })
         }
     }
 
