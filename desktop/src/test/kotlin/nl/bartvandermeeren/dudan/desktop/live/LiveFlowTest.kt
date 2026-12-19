@@ -109,6 +109,35 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun aQuestionAfterAKeypressUsesTheNewWindowEvenWithoutAStreamUpdate() {
+        val canvas = HelperFrame(frameId = 1, foregroundHwnd = 7, activeWindow = "Canvas", jpegB64 = "page")
+        val settings = canvas.copy(frameId = 2, foregroundHwnd = 8, activeWindow = "Preferences", jpegB64 = "note")
+        val base = FakeLiveHelper(frame = canvas)
+        val helper = object : LiveHelper by base {
+            override suspend fun snapshot(
+                maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+            ): HelperFrame = (if ("press:win+i" in base.actions) settings else canvas).asMaskedFixture()
+
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ) = snapshot(maxWidth, quality, includeWindows, monitor)
+        }
+        journey(helper) { live, script, speech ->
+            until { live.conversation.visuals.latestObservation()?.activeWindow == "Canvas" }
+            script.responses.addAll(listOf("press win+i", "done \"Opened preferences\""))
+            speech.finish("Open the computer preferences")
+            until { live.conversation.state.value.reply == "Opened preferences" }
+            assertTrue("press:win+i" in base.actions)
+            assertTrue(script.stepChecks.isNotEmpty())
+            assertTrue((script.stepChecks + script.checks).all { "Preferences" in it })
+            script.responses.add("say \"Preferences are visible\"")
+            speech.finish("What can you see now?")
+            until { live.conversation.state.value.reply == "Preferences are visible" }
+            assertEquals(listOf("note"), script.images.last())
+        }
+    }
+
     @Test fun systemPanelHasItsOwnNoticeAndKeepsListeningWithoutSendingAnImage() {
         val base = FakeLiveHelper()
         val helper = object : LiveHelper by base {

@@ -1107,6 +1107,55 @@ class LiveVisualObserverTest {
     )
 
     @Test
+    fun completedInputFencesQuestionsWindowsAndDelayedStreamPackets() = runTest {
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L)) { 100L }
+        assertTrue(observer.start(consent = true))
+        val before = syntheticFrame(10, tsMs = 90, includeWindows = true, payload = byteArrayOf(1))
+            .copy(foregroundHwnd = 10, maskedRegions = 0)
+        helper.emit(HelperEvent.FrameChanged(FramePrivacy.acceptNative(before, false)))
+        runCurrent()
+        val pending = checkNotNull(observer.planningCandidate(0))
+        assertNotNull(observer.planningFrame(pending, lease(hwnd = 10), 4))
+        assertTrue(observer.decisionContext(includeWindows = true).timing.usedCachedStreamFrame)
+
+        observer.inputCompleted(atMs = 100)
+        // The helper finished encoding this packet after the key was released.
+        helper.emit(HelperEvent.FrameChanged(before.copy(frameId = 11, tsMs = 99)))
+        runCurrent()
+        assertNull(observer.latestObservation())
+        assertNull(observer.freshFrameIfRecent())
+        assertNull(observer.planningCandidate(0))
+        assertNull(observer.planningFrame(pending, lease(hwnd = 10), 4))
+        assertNull(observer.decisionContext(VisualFreshnessPolicy.CachedOnly, includeImage = true).helperFrame)
+
+        helper.snapshotHandler = { call ->
+            syntheticFrame(12, tsMs = 101, activeWindow = "Preferences", payload = byteArrayOf(2),
+                includeWindows = call.includeWindows)
+        }
+        val answer = observer.decisionContext(includeImage = true, includeWindows = true)
+        assertFalse(answer.timing.usedCachedStreamFrame)
+        assertEquals("Preferences", answer.helperFrame?.activeWindow)
+        assertEquals("Preferences", answer.observation?.windows?.single()?.title)
+        assertEquals(1, helper.snapshotCalls.size)
+        observer.stop()
+    }
+
+    @Test
+    fun aSnapshotStartedBeforeInputCannotBecomeTheCurrentAnswer() = runTest {
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L)) { 100L }
+        assertTrue(observer.start(consent = true))
+        helper.snapshotHandler = {
+            observer.inputCompleted(100)
+            syntheticFrame(9, tsMs = 90, payload = byteArrayOf(1))
+        }
+        assertNull(observer.decisionContext(includeImage = true).helperFrame)
+        assertNull(observer.latestObservation())
+        observer.stop()
+    }
+
+    @Test
     fun planningUsesTheMaskInventoryAndRequiresAConfirmedImageAndMatchingLease() = runTest {
         var time = 0L
         val base = SyntheticLiveHelper()

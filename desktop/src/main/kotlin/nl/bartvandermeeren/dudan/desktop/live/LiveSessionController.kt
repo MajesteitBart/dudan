@@ -500,7 +500,7 @@ class LiveSessionController(
             checkExecutionCurrent(exec)
             val window = runWithTurnLease(gen, maxSteps = 2, allowHwndChange = true) {
                 checkExecutionCurrent(exec)
-                helper.focusWindowByHwnd(target.hwnd, gen)
+                trackInput { helper.focusWindowByHwnd(target.hwnd, gen) }
             }
             checkExecutionCurrent(exec)
             check(window.hwnd == target.hwnd) { "Focus target changed" }
@@ -1590,6 +1590,14 @@ class LiveSessionController(
         runCatching { helper.setActing(false, gen = gen) }
     }
 
+    // A native call can be cancelled after Windows has already accepted input.
+    // Invalidate current visual context even when its outcome is uncertain.
+    private suspend fun <T> trackInput(block: suspend () -> T): T = try {
+        block()
+    } finally {
+        conversation.visuals.inputCompleted()
+    }
+
     private suspend fun <T> runWithTurnLease(
         gen: Long,
         maxSteps: Int = 8,
@@ -1683,7 +1691,7 @@ class LiveSessionController(
                     helper.setActing(true, gen)
                     runWithTurnLease(gen, maxSteps = 1, allowHwndChange = true) {
                         checkExecutionCurrent(execGen)
-                        helper.focusWindowByHwnd(hwnd, gen)
+                        trackInput { helper.focusWindowByHwnd(hwnd, gen) }
                     }
                 } finally {
                     if (isExecutionCurrent(execGen)) helper.setActing(false, gen)
@@ -2070,7 +2078,7 @@ class LiveSessionController(
             checkExecutionCurrent(execGen)
             suspend fun clickIfCurrent() {
                 if (checkedTarget != null && !controls.isCurrent(before)) error("stale frame: controls changed")
-                withInputTarget(checkedTarget) { helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen) }
+                withInputTarget(checkedTarget) { trackInput { helper.click(x, y, "left", 1, prefs.cursorSpeed, gen = myActionGen) } }
             }
             if (lease != null) {
                 helper.guardedLeaseStep(lease, myActionGen) {
@@ -2455,12 +2463,14 @@ class LiveSessionController(
                     maxSteps = (localCmds.size * 3 + 4).coerceAtMost(32),
                     allowHwndChange = true,
                 ) {
-                    for (cmd in localCmds) runOne(cmd)
+                    for (cmd in localCmds) {
+                        if (isNativeInput(cmd)) trackInput { runOne(cmd) } else runOne(cmd)
+                    }
                 }
             } else {
                 for (cmd in localCmds) {
                     if (isNativeInput(cmd)) {
-                        helper.guardedInput(null, myActionGen) { runOne(cmd) }
+                        helper.guardedInput(null, myActionGen) { trackInput { runOne(cmd) } }
                     } else {
                         runOne(cmd)
                     }
@@ -2988,7 +2998,7 @@ class LiveSessionController(
         _state.update { it.copy(phase = LivePhase.Acting, statusText = target.caption, distilledTask = target.caption) }
         updateOverlay("acting", target.caption, subPill = target.caption, monitor = frame.monitorIndex)
         checkExecutionCurrent(run.execGen)
-        val (count, reason) = helper.guardedInput(reviewed, run.actionGen) { helper.reflexElement(target.rule, run.actionGen) }
+        val (count, reason) = helper.guardedInput(reviewed, run.actionGen) { trackInput { helper.reflexElement(target.rule, run.actionGen) } }
         checkExecutionCurrent(run.execGen)
         LiveTrace.current()?.event("reflex.stopped", "clicks" to count, "reason" to reason)
         run.commandsRun += count
@@ -3579,9 +3589,10 @@ class LiveSessionController(
         lease: TurnLease?,
         gen: Long,
         block: suspend () -> T,
-    ): T = when {
-        lease != null -> helper.guardedLeaseStep(lease, gen, block)
-        else -> helper.guardedInput(frame, gen, block)
+    ): T = if (lease != null) {
+        helper.guardedLeaseStep(lease, gen) { trackInput(block) }
+    } else {
+        helper.guardedInput(frame, gen) { trackInput(block) }
     }
 
     private suspend fun replanAfterTargetChange(run: PlannerRunState, rawLine: String) =
