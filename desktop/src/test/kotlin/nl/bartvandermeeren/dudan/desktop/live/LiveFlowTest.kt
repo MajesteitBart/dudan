@@ -717,17 +717,23 @@ class LiveFlowTest {
         }
     }
 
-    @Test fun aRepeatedClarificationConsultsTheScreenInsteadOfAskingTheSameQuestionAgain() {
+    @Test fun aVerbatimRepeatCanResolveAClarificationFromTheScreen() =
+        checkRestatement("Move the selected entries")
+
+    @Test fun aRephrasedRequestCanResolveAClarificationFromTheScreen() =
+        checkRestatement("Please relocate those highlighted rows for me")
+
+    private fun checkRestatement(words: String) {
         val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
         val gate = scriptedJev { body ->
             requests += body
-            body.jevReply("instruction", probability = 0.56, detail = "Destination")
+            body.jevReply("instruction", probability = 0.56, detail = "Destination", restatement = 0.70)
         }
         val helper = FakeLiveHelper()
         journey(helper, gate = gate) { live, script, speech ->
             val session = live.conversation
-            val words = "Move the selected entries"
-            speech.finish("MOVE,   the selected entries…")
+            val original = "Move the selected entries"
+            speech.finish(original)
             until { session.state.value.pendingQuestion.isNotBlank() }
             val first = session.state.value.pendingQuestion
             assertTrue(first in listOf("Where should I put it?", "Waar moet ik het plaatsen?"))
@@ -737,6 +743,11 @@ class LiveFlowTest {
             speech.finish(words)
             until { session.state.value.pendingQuestion == "Should I move them to Review or Archive?" }
             assertEquals(2, requests.size)
+            assertFalse("restatement" in requests.first().getValue("questions").jsonObject)
+            val followUp = requests.last().getValue("questions").jsonObject
+            assertTrue("intent" in followUp)
+            assertEquals("noul", followUp.getValue("restatement").jsonObject.requiredText("type"))
+            assertEquals(original, requests.last().getValue("state").jsonObject.requiredText("clarifiedRequest"))
             assertEquals(first, requests.last().getValue("state").jsonObject.requiredText("pendingQuestion"))
             assertEquals(ConversationState.Outcome.Acted, session.state.value.feedback?.outcome)
             assertTrue(words in script.plans.single())

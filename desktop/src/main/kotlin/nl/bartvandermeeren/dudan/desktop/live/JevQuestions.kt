@@ -7,6 +7,8 @@ import kotlin.math.abs
  * the wire as choices. A reply can neither invent a thread ID nor change the user's words. */
 internal class JevQuestions(private val input: DecisionInput, split: Pair<String, String>?) {
     private val ctx = requireNotNull(input.conversation)
+    private val checkRestatement = ctx.clarifiedRequest.isNotBlank() && ctx.pendingQuestion.isNotBlank() &&
+        !ctx.partial && !input.acting && ctx.sharingScreen && !ctx.pending && !ctx.pendingSendQuestion && !ctx.pendingAuthority
     private val hasTask = input.acting || ctx.pending || ctx.pendingQuestion.isNotBlank() || ctx.recentTask
     private val assignments = ctx.assignments.takeIf { !ctx.partial }.orEmpty()
     private val places = ctx.previousGoals.takeIf { !ctx.partial && !addressed.containsMatchIn(input.utterance) }.orEmpty()
@@ -23,6 +25,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         putJsonArray("pendingSteps") { ctx.pendingSteps.take(5).forEach { add(it.take(160)) } }
         put("approvalPending", ctx.pending)
         put("pendingQuestion", ctx.pendingQuestion.take(500))
+        put("clarifiedRequest", if (checkRestatement) ctx.clarifiedRequest.take(500) else "")
         put("conversation", ctx.memory.take(1200))
         put("window", input.activeWindow.take(240))
         put("process", input.activeProcess.take(100))
@@ -64,6 +67,10 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         })
         put("addressed", noul("Is any part of the latest utterance directed to Dudan, the desktop assistant, even without naming Dudan? Include a clear continuation of dictation."))
         put("authorize", noul("Does the speaker explicitly authorize a specific external, destructive, financial or access-changing action on the intended target now, beyond drafting, quoting or discussing it?"))
+        if (checkRestatement) put("restatement", noul(
+            "Does the latest utterance repeat or rephrase the same request as clarifiedRequest, even with different wording or emphasis? " +
+                "Exclude an answer supplying the missing detail, a new request, a change of intent, or an aside."
+        ))
         if (!ctx.partial && !input.acting && !ctx.pending && ctx.pendingQuestion.isBlank() &&
             !addressed.containsMatchIn(input.utterance)
         ) put("detail", choice("Which essential detail, if any, must the speaker supply before work can begin? Do not ask for details that can be resolved by looking at the screen.") {
@@ -93,6 +100,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val intent = selection(answers, "intent")
         val addressed = answers.noul("addressed")
         val authorization = answers.noul("authorize")
+        val restatement = if (checkRestatement) answers.noul("restatement") else null
         val assignment = if (assignments.isEmpty()) null else selection(answers, "assignment")
         val place = if (places.isEmpty()) null else selection(answers, "place")
         val detail = if ("detail" in questions) selection(answers, "detail") else null
@@ -110,6 +118,13 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val desktopIntent = if (combinedDesktop && background) {
             DESKTOP_INTENTS.maxBy { intent.probabilities.getValue(it) }
         } else intent.name
+        // A confirmed restatement can settle a weak desktop vote, but a stronger
+        // competing explanation still takes the ordinary route and second opinion.
+        val inspectScreen = restatement != null && restatement >= MIN_INTENT &&
+            !combinedDesktop && intent.probability < MIN_INTENT && (intent.name in DESKTOP_INTENTS || background) &&
+            intent.probabilities.none { (name, p) -> name !in DESKTOP_INTENTS && p >= desktopProbability } &&
+            addressed >= MIN_ADDRESSED && authorization <= MAX_ROUTINE && "Replace" in allowed &&
+            !isConsequentialUtterance(input.utterance)
         val missing = when {
             intent.name == "send" -> MissingDetail.Delivery
             intent.name == "consequential" || authorization >= MIN_AUTHORIZATION -> MissingDetail.Permission
@@ -118,7 +133,6 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         }
         val uncertain = when {
             pendingAuthority -> "Cancel"
-            ctx.repeatingClarification && intent.name in DESKTOP_INTENTS && authorization < MIN_AUTHORIZATION -> "Clarify"
             ctx.partial || active -> "Ignore"
             // Without a concrete gap, let the independent decision settle a weak
             // desktop vote rather than manufacturing a question for the speaker.
@@ -130,6 +144,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             intent.name == "withdraw" -> "Cancel"
             intent.name == "retarget" -> if (addressed >= MIN_ADDRESSED && intent.probability >= MIN_INTENT &&
                 "Retarget" in allowed) "Retarget" else "Cancel"
+            inspectScreen -> "Replace"
             background && !combinedDesktop -> "Ignore"
             intent.name == "other_person" -> "SideTalk"
             clarkIntent -> {
@@ -183,6 +198,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             "redirection" to intent.probabilities["redirection"])
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
+            if (inspectScreen) put("checkRestatement", true)
             // A low addressee score agrees with a clear aside. For a command it
             // conflicts with the intent, so give the speaker a second hearing.
             if (!ctx.partial && route == "Ignore" && !clarkIntent && intent.name != "other_person" &&

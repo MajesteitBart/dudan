@@ -41,8 +41,6 @@ data class ConversationState(
 private val continuation = Regex("""(?i)^[,.;:\s]*(?:(?:and|en)\s+(?:then|dan|also|ook)\s+|(?:and|en|daarna|then)\s+)""")
 private val approvalResponse = Regex("""(?i)(?:(?:yes|ja)[,\s]+)?(?:approve|bevestig)[,\s]+(.+?)[.!]?""")
 internal val spokenSeparators = Regex("""[,\s]+""")
-private val clarificationSeparators = Regex("""[\p{P}\p{Z}\s]+""")
-private fun clarificationKey(text: String) = text.lowercase().replace(clarificationSeparators, " ").trim()
 
 /** Speech can render the same four digits as "4821", "4, 8, 2, 1" or "vier acht twee één". */
 internal fun spokenApprovalCode(text: String): Int? {
@@ -1201,13 +1199,12 @@ internal class LiveConversation(
         if (stableClause == null) turn.dictationGoal = goal?.id.takeIf { previousWasDictation }
         val question = questionExpiry
         val deadline = questionDeadlineMs
-        val repeating = lastClarification?.let { (order, request) ->
-            turn.number == order + 1 && request.isNotEmpty() && request == clarificationKey(text) &&
-                stableClause == null && !working && state.value.sharing && !hadApproval &&
-                approvals.pending.value == null && !memory.task.sendingMessage && !turn.takenOver
-        } == true
+        val clarifiedRequest = lastClarification?.takeIf { (order, _) ->
+            turn.number == order + 1 && question != null && !turn.takenOver &&
+                currentRisk == ActionRisk.Safe && !memory.task.sendingMessage
+        }?.second.orEmpty()
         val ctx = ConversationContext(
-            repeatingClarification = repeating,
+            clarifiedRequest = clarifiedRequest,
             questionCurrent = { question == null || (question.isActive && nowMs() < deadline) },
             decisionDeadlineNanos = deadlineNanos,
             onUncertain = onUncertain,
@@ -1295,15 +1292,15 @@ internal class LiveConversation(
             "secondOpinionIntent" to output.secondOpinionIntent?.name,
         )
         trace("decision." + (output.intent?.name ?: "unknown") + "." + elapsed)
-        if (output.intent != ConversationIntent.Clarify || output.clarifyClark) return output
-        if (input.conversation?.repeatingClarification == true && !acting() && approvals.pending.value == null &&
-            output.risk == ActionRisk.Safe && output.missingDetail?.concernsAuthority != true &&
-            !isConsequentialUtterance(text)
-        ) {
+        if (output.resumeFromObservation && output.intent == ConversationIntent.Replace) {
+            // Work or an approval may have started while Jev was answering.
+            if (acting() || approvals.pending.value != null || currentRisk != ActionRisk.Safe ||
+                memory.task.sendingMessage || output.risk != ActionRisk.Safe || output.missingDetail?.concernsAuthority == true ||
+                isConsequentialUtterance(text)
+            ) return DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.Ignore, needsRepeat = true)
             LiveTrace.current()?.event("decision.clarification_repeated")
-            return output.copy(intent = ConversationIntent.Replace, resumeFromObservation = true,
-                missingDetail = output.missingDetail ?: MissingDetail.Target)
         }
+        if (output.intent != ConversationIntent.Clarify || output.clarifyClark) return output
         // A clarification that cannot open a question still needs visible feedback.
         return if (acting() || state.value.pendingQuestion.isNotBlank()) output.copy(needsRepeat = true) else output
     }
@@ -1532,7 +1529,7 @@ internal class LiveConversation(
                 val detail = decision.missingDetail ?: MissingDetail.Target
                 reply(liveText(detail.en, detail.nl), ConversationState.ReplyKind.Question)
                 if (currentRisk == ActionRisk.Safe && !detail.concernsAuthority) {
-                    lastClarification = turn.number to clarificationKey(text)
+                    lastClarification = turn.number to text
                 }
             }
             ConversationIntent.Ignore, ConversationIntent.SideTalk -> {
@@ -1704,7 +1701,7 @@ internal class LiveConversation(
             decision.intent != ConversationIntent.ReadOnly && isConsequentialUtterance(text) -> ActionRisk.Irreversible
             else -> decision.risk
         }
-        val instruction = if (decision.resumeFromObservation && decision.missingDetail != null) {
+        val instruction = if (decision.resumeFromObservation && decision.intent == ConversationIntent.Replace) {
             "The speaker repeated the request. Inspect the screen and proceed if the next step is unambiguous. " +
                 "If a detail is still missing, ask one precise question naming the visible alternatives.\n" + goal.instruction
         } else if (moreDictation) {

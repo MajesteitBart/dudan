@@ -59,7 +59,7 @@ Click the Dudan avatar at the top of the chat list to start or stop Live. When t
 
 Below the bar, a brief note shows whether Dudan picked up your request, needs more detail or heard an aside. You can answer an open question or give a new instruction right away. Either clears the question, as does finishing the task. Unanswered questions expire after one minute.
 
-If a detail is missing, Dudan asks for it, such as where to move a selection. If you repeat the same routine request and it is still unclear, Dudan checks the shared screen for an answer or asks a more precise question. Repetition never gives permission to send a message. When dictating, you can continue with another sentence without repeating the request to type.
+If a detail is missing, Dudan asks for it, such as where to move a selection. If you repeat or rephrase the request, Jev can recognize that you still want the same task. Dudan can then check the shared screen for an answer or ask a more precise question. Repetition never gives permission to send a message. When dictating, you can continue with another sentence without repeating the request to type.
 
 You can change direction while Dudan works. “No, that’s fine” or a remark to someone else lets the task continue. “No, the other window” changes the target. Dudan can stop the old task and take a reversible step, such as switching windows, while you finish speaking. If you change the recipient during a send countdown, Dudan cancels the old countdown. The new recipient needs a fresh send request.
 
