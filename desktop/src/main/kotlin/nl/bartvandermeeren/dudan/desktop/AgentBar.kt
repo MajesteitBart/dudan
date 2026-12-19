@@ -13,6 +13,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -38,17 +40,22 @@ internal data class AgentBarState(
     val notification: String? = null,
     val progress: Float? = null,
     val replyId: Long = 0,
+    val pointing: Boolean = false,
 )
+
+internal val LiveSessionController.Overlay?.isWorking: Boolean
+    get() = this?.state == "acting" || this?.state == "working"
 
 internal fun agentBarState(
     session: ConversationState,
     approval: LiveApproval?,
     signal: LiveSessionController.Overlay?,
+    pointing: Boolean = false,
 ): AgentBarState? {
     if (approval != null) return AgentBarState(BarMode.Confirm, approval.detail, approval)
-    val working = signal?.state == "acting" || signal?.state == "working"
+    val working = signal.isWorking
     if (!working && !session.paused) {
-        if (session.transcript.isNotBlank()) return AgentBarState(BarMode.Hearing, session.transcript)
+        if (session.transcript.isNotBlank()) return AgentBarState(BarMode.Hearing)
         if (session.thinking > 0) return AgentBarState(BarMode.Thinking, liveText("Thinking…", "Even denken…"))
     }
     session.notice?.let { return AgentBarState(BarMode.Error, it.message()) }
@@ -68,7 +75,7 @@ internal fun agentBarState(
         } else note.previewText.ifBlank { note.title }
         return AgentBarState(BarMode.Clark, text, notification = note.id)
     }
-    if (working) return AgentBarState(BarMode.Working, signal.caption)
+    if (working && signal != null) return AgentBarState(BarMode.Working, signal.caption, pointing = pointing)
     if (!session.active) {
         when (signal?.state) {
             null -> return null
@@ -77,7 +84,13 @@ internal fun agentBarState(
     }
     if (session.paused) return AgentBarState(BarMode.Paused, liveText("Paused", "Gepauzeerd"))
     if (session.active && !session.connected) return AgentBarState(BarMode.Paused, liveText("Connecting…", "Verbinden…"))
-    return AgentBarState(BarMode.Listening, liveText("Listening…", "Luisteren…"))
+    val count = session.activeRules.size
+    val rules = when (count) {
+        0 -> ""
+        1 -> liveText("1 rule", "1 regel")
+        else -> liveText("$count rules", "$count regels")
+    }
+    return AgentBarState(BarMode.Listening, rules)
 }
 
 private fun barPosition(monitor: HelperMonitor?, size: DpSize): WindowPosition {
@@ -101,6 +114,8 @@ internal fun ApplicationScope.AgentBarWindow(
     demoMode: Boolean,
     sendNow: (Long) -> Unit,
     armSendKey: suspend (Long, Boolean) -> Unit,
+    openThread: (() -> Unit)? = null,
+    feedback: ConversationState.Feedback? = null,
     onRead: () -> Unit,
 ) {
     // Animate within one transparent peer. Resizing the HWND per frame causes Windows to flicker.
@@ -119,7 +134,8 @@ internal fun ApplicationScope.AgentBarWindow(
     ) {
         val timed = bar.approval?.sendMessage == true
         val recordable = demoMode && (bar.approval == null || timed)
-        LaunchedEffect(window, timed, recordable) {
+        val interactive = timed || openThread != null
+        LaunchedEffect(window, interactive, recordable) {
             runCatching {
                 val api = Native.load("user32", CaptureAffinity::class.java)
                 val hwnd = Native.getWindowPointer(window)
@@ -127,7 +143,7 @@ internal fun ApplicationScope.AgentBarWindow(
                 val style = api.GetWindowLongW(hwnd, -20)
                 // WS_EX_LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW
                 val base = style or 0x80000 or 0x08000000 or 0x80
-                api.SetWindowLongW(hwnd, -20, if (timed) base and 0x20.inv() else base or 0x20)
+                api.SetWindowLongW(hwnd, -20, if (interactive) base and 0x20.inv() else base or 0x20)
                 api.SetWindowDisplayAffinity(hwnd, if (recordable) 0 else 0x11)
             }.onFailure {
                 // Never leave an unconfigured always-on-top peer intercepting desktop clicks.
@@ -138,7 +154,7 @@ internal fun ApplicationScope.AgentBarWindow(
         val density = LocalDensity.current
         CompositionLocalProvider(LocalDensity provides Density(density.density * scale, 1f)) {
             Box(Modifier.fillMaxSize().padding(top = 16.dp), contentAlignment = Alignment.TopCenter) {
-                AgentBar(bar, audioLevel, sendNow, armSendKey, onRead)
+                AgentBar(bar, audioLevel, sendNow, armSendKey, openThread, feedback, onRead)
             }
         }
     }
@@ -154,6 +170,57 @@ internal fun AgentBar(
     audioLevel: StateFlow<Float>,
     sendNow: (Long) -> Unit = {},
     armSendKey: suspend (Long, Boolean) -> Unit = { _, _ -> },
+    openThread: (() -> Unit)? = null,
+    feedback: ConversationState.Feedback? = null,
+    onRead: () -> Unit,
+) {
+    // Keep the receipt outside the bar's identity. It must not restart a send countdown,
+    // dismiss a question, pause a message or replace the current task title.
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        AgentBarBody(bar, audioLevel, sendNow, armSendKey, openThread, onRead)
+        if (feedback != null) key(feedback) {
+            var visible by remember { mutableStateOf(true) }
+            val repeat = feedback.outcome == ConversationState.Outcome.Repeat
+            LaunchedEffect(Unit) {
+                delay(if (repeat) 5_000L else 2_000L)
+                visible = false
+            }
+            if (visible) BasicText(
+                when (feedback.outcome) {
+                    ConversationState.Outcome.Acted -> liveText("Got it", "Begrepen")
+                    ConversationState.Outcome.Asked -> liveText("Listening for details", "Ik luister verder")
+                    ConversationState.Outcome.Aside -> liveText("Heard as an aside", "Geen opdracht gehoord")
+                    ConversationState.Outcome.Skipped -> liveText("Request skipped", "Opdracht overgeslagen")
+                    ConversationState.Outcome.Repeat -> when (feedback.repeatReason) {
+                        ConversationState.RepeatReason.FreshSpeechRequired -> liveText(
+                            "That came in late. Say it again to confirm.",
+                            "Dat kwam te laat. Zeg het nog eens ter bevestiging.",
+                        )
+                        ConversationState.RepeatReason.TranscriptExpired -> liveText(
+                            "I didn't catch that, please say it again.",
+                            "Dat verstond ik niet, zeg het nog eens.",
+                        )
+                        null -> liveText(
+                            "Not sure that was for me. Say it again if it was.",
+                            "Ik weet niet zeker of dat voor mij was. Zeg het dan nog eens.",
+                        )
+                    }
+                },
+                Modifier.padding(top = 5.dp).background(surface, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                style = label.copy(fontWeight = FontWeight.Normal),
+            )
+        }
+    }
+}
+
+@Composable
+private fun AgentBarBody(
+    bar: AgentBarState,
+    audioLevel: StateFlow<Float>,
+    sendNow: (Long) -> Unit,
+    armSendKey: suspend (Long, Boolean) -> Unit,
+    openThread: (() -> Unit)?,
     onRead: () -> Unit,
 ) {
     val mode = bar.mode
@@ -162,20 +229,23 @@ internal fun AgentBar(
     val density = LocalDensity.current
     val measure = rememberTextMeasurer()
     val style = if (expanded) message else label
-    val maxWidth = if (expanded) 274.dp else if (meter) 290.dp else 332.dp
+    val maxWidth = if (expanded) 274.dp else 332.dp
     val layout = remember(bar.text, style, maxWidth, density) {
         measure.measure(bar.text, style, constraints = Constraints(maxWidth = with(density) { maxWidth.roundToPx() }),
             softWrap = expanded, maxLines = if (expanded) Int.MAX_VALUE else 1)
     }
     val visible = minOf(5, layout.lineCount)
-    val textHeight = with(density) { layout.getLineBottom(visible - 1).toDp() }
+    val textHeight = if (expanded && visible > 0) with(density) { layout.getLineBottom(visible - 1).toDp() } else 0.dp
+    val away = bar.pointing
     val targetWidth = when {
         expanded -> 352.dp
         mode == BarMode.Done -> 54.dp
-        else -> with(density) { layout.size.width.toDp() } + if (meter) 119.dp else 78.dp
+        meter -> if (bar.text.isEmpty()) 96.dp else 108.dp + with(density) { layout.size.width.toDp() }
+        away -> with(density) { layout.size.width.toDp() } + 42.dp
+        else -> with(density) { layout.size.width.toDp() } + 78.dp
     }
     val timed = bar.approval?.sendMessage == true
-    val codeHeight = if (timed) 52.dp else if (bar.approval != null) 26.dp else 0.dp
+    val codeHeight = if (timed) 52.dp else if (bar.approval != null || openThread != null) 26.dp else 0.dp
     val targetHeight = if (expanded) maxOf(66.dp, 38.dp + textHeight) + codeHeight else 54.dp
     val width by animateDpAsState(targetWidth, tween(400))
     val height by animateDpAsState(targetHeight, tween(400))
@@ -185,16 +255,22 @@ internal fun AgentBar(
     val read by rememberUpdatedState(onRead)
     LaunchedEffect(bar) {
         if (mode == BarMode.Done) {
-            delay(600)
+            delay(800)
             read()
         }
     }
     Box(Modifier.size(width, height).shadow(10.dp, shape).clip(shape).background(surface)
         .border(1.dp, Color(0xff212121), shape)) {
-        AgentFace(mode, Modifier.offset(inset, if (expanded) inset else (height - 36.dp) / 2).requiredSize(36.dp))
+        if (!away) AgentFace(mode, Modifier.offset(inset, if (expanded) inset else (height - 36.dp) / 2).requiredSize(36.dp))
         if (expanded) {
             key(bar.copy(progress = null)) {
                 AgentMessage(bar, layout, textHeight, maxWidth) { read() }
+            }
+            if (openThread != null && mode == BarMode.Clark) {
+                BasicText(liveText("Open chat", "Chat openen"),
+                    Modifier.offset(55.dp, targetHeight - 40.dp).clickable(onClick = openThread)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    style = label.copy(color = Color(0xff91caff)))
             }
             if (timed) {
                 SendButton(bar.approval.id, sendNow, armSendKey, Modifier.offset(16.dp, targetHeight - 60.dp))
@@ -205,23 +281,19 @@ internal fun AgentBar(
                     style = label.copy(color = Color(0xffb3b3b3), fontWeight = FontWeight.Normal, fontSize = 12.sp))
             }
             if (mode == BarMode.Confirm && !timed) ApprovalClock(bar, Modifier.align(Alignment.BottomCenter))
-        } else if (mode != BarMode.Done) {
-            // Keep the text between the face and the meter even mid-transition.
-            val available = (width - if (meter) 119.dp else 78.dp).coerceAtLeast(0.dp)
-            val rowWidth = minOf(available, with(density) { layout.size.width.toDp() })
-            val row = Modifier.align(Alignment.CenterStart).offset(x = 57.dp).width(rowWidth).clipToBounds()
-            // Skia renders StartEllipsis as an end ellipsis on desktop. Anchor the full line to its tail.
-            val text = if (mode == BarMode.Hearing) row.drawWithContent {
-                drawContent()
-                if (layout.multiParagraph.maxIntrinsicWidth > size.width + 1) {
-                    drawRect(Brush.horizontalGradient(listOf(surface, Color.Transparent), endX = 20.dp.toPx()))
-                }
-            }.wrapContentWidth(Alignment.End, unbounded = true) else row
-            if (rowWidth > 0.dp) {
-                BasicText(bar.text, text, style = label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        } else if (meter) {
+            LevelMeter(audioLevel, Modifier.align(Alignment.CenterStart).offset(x = 57.dp).size(21.dp, 16.dp)
+                .semantics { contentDescription = liveText("Listening", "Luisteren") })
+            if (bar.text.isNotEmpty()) {
+                BasicText(bar.text, Modifier.align(Alignment.CenterStart).offset(x = 90.dp), style = label, maxLines = 1)
             }
-            if (meter && available > 0.dp) {
-                LevelMeter(audioLevel, Modifier.align(Alignment.CenterEnd).offset((-21).dp).size(21.dp, 16.dp))
+        } else if (mode != BarMode.Done) {
+            val available = (width - if (away) 42.dp else 78.dp).coerceAtLeast(0.dp)
+            val rowWidth = minOf(available, with(density) { layout.size.width.toDp() })
+            val row = Modifier.align(if (away) Alignment.Center else Alignment.CenterStart)
+                .offset(x = if (away) 0.dp else 57.dp).width(rowWidth).clipToBounds()
+            if (rowWidth > 0.dp) {
+                BasicText(bar.text, row, style = label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
     }

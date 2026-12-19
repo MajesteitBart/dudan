@@ -10,6 +10,9 @@ import javax.sound.sampled.TargetDataLine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -403,7 +406,7 @@ data class TranscriptResult(
  * - `voxtral-mini-latest` uses temperature 0 and repeated `context_bias` keyphrases.
  * - Any non-Latin script output (e.g. CJK, Korean, Cyrillic, Arabic) triggers a pinned retry and is dropped if it persists.
  */
-class SpeechTranscriber(http: OkHttpClient) {
+class SpeechTranscriber(http: OkHttpClient, private val egress: EgressGate = EgressGate()) {
     private val json = Json { ignoreUnknownKeys = true }
     private val client = http.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -527,26 +530,37 @@ class SpeechTranscriber(http: OkHttpClient) {
             .post(builder.build())
             .build()
 
-        client.newCall(req).execute().use { resp ->
-            if (resp.code == 422 && provider == SttProvider.Mistral && includeBias) {
-                return executeRequest(
-                    url = url,
-                    key = key,
-                    provider = provider,
-                    model = model,
-                    wavBytes = wavBytes,
-                    forcedLanguage = forcedLanguage,
-                    includeBias = false,
-                    assistantName = assistantName,
-                )
+        val call = LiveTrace.current()?.request("speech.clip", buildJsonObject {
+            put("model", model)
+            put("temperature", "0")
+            if (!forcedLanguage.isNullOrBlank()) put("language", forcedLanguage)
+            when {
+                provider == SttProvider.Mistral -> if (includeBias) put("context_bias", Json.encodeToJsonElement(mistralBias(assistantName)))
+                model == "whisper-1" -> put("prompt", whisperVocab(assistantName))
+                else -> put("prompt", bilingualPrompt(assistantName))
             }
-            if (!resp.isSuccessful) error("STT HTTP ${resp.code}: ${resp.body?.string().orEmpty().take(200)}")
-            val raw = resp.body?.string().orEmpty()
-            val obj = json.parseToJsonElement(raw).jsonObject
-            val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
-            val lang = obj["language"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            return RawTranscript(text, lang)
+        })
+        val result = try {
+            egress.call(client, req, EgressPurpose.Transcription, wavBytes.size).execute().use { resp ->
+                call?.event("http.response", "status" to resp.code)
+                if (resp.code == 422 && provider == SttProvider.Mistral && includeBias) {
+                    call?.response(resp.peekBody(256L * 1024).string())
+                    return@use null
+                }
+                val raw = resp.body?.string().orEmpty()
+                call?.response(raw)
+                if (!resp.isSuccessful) error("STT HTTP ${resp.code}: ${raw.take(200)}")
+                val obj = json.parseToJsonElement(raw).jsonObject
+                val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                val lang = obj["language"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                RawTranscript(text, lang)
+            }
+        } catch (e: Exception) {
+            call?.finish("error." + e.javaClass.simpleName)
+            throw e
         }
+        call?.finish(if (result == null) "retry_without_bias" else "ok")
+        return result ?: executeRequest(url, key, provider, model, wavBytes, forcedLanguage, false, assistantName)
     }
 
     companion object {
@@ -557,43 +571,24 @@ class SpeechTranscriber(http: OkHttpClient) {
             raw.trim().replace(BIAS_SANITIZE, "").replace(MULTI_SPACE, " ").take(32).trim()
 
         internal fun bilingualPrompt(assistantName: String = ""): String {
-            val name = sanitizeAssistantName(assistantName)
-            val extra = if (name.isNotEmpty() && !name.equals("Dudan", ignoreCase = true)) ", $name" else ""
             return "The speaker only speaks Dutch (Nederlands) or English, often mixing both in short Windows desktop commands " +
-                "(for example Dudan$extra, Clark, Chrome, GitHub, Excalidraw, Marktplaats, Slack, Outlook, Calendar, Notes). " +
+                "(${whisperVocab(assistantName)}). " +
                 "Transcribe strictly in Dutch (Netherlands) or English only, keeping whichever language is spoken without translating. " +
                 "Never output Afrikaans, West Frisian (Frysk), German, French, Spanish, Welsh, or any other language or non-Latin script."
         }
 
-        internal fun whisperVocab(assistantName: String = ""): String {
-            val name = sanitizeAssistantName(assistantName)
-            val extra = if (name.isNotEmpty() && !name.equals("Dudan", ignoreCase = true)) ", $name" else ""
-            val askTarget = name.ifEmpty { "assistent" }
-            return "Dudan$extra, Chrome, Slack, Calendar, Notes. Scroll naar beneden, klik op verstuur, open settings, vraag $askTarget."
-        }
+        internal fun whisperVocab(assistantName: String = ""): String =
+            speechKeywords(assistantName).joinToString(", ")
 
-        internal fun mistralBias(assistantName: String = ""): List<String> {
-            val name = sanitizeAssistantName(assistantName)
-            return buildList {
-                add("Dudan")
-                if (name.isNotEmpty() && !name.equals("Dudan", ignoreCase = true) && !name.contains(' ')) {
-                    add(name)
-                }
-                addAll(MISTRAL_NL_EN_BIAS)
-            }
-        }
+        internal fun mistralBias(assistantName: String = ""): List<String> =
+            speechKeywords(assistantName).filterNot { it.contains(' ') }
 
-        internal val MISTRAL_NL_EN_BIAS = listOf(
-            "Nederlands",
-            "English",
-            "Chrome",
-            "Slack",
-            "klik",
-            "scroll",
-            "open",
-            "sluit",
-            "verstuur",
-        )
+        private fun speechKeywords(assistantName: String): List<String> {
+            val name = sanitizeAssistantName(assistantName)
+            val defaults = RealtimeSpeechConfig.DEFAULT_KEYWORDS
+            if (name.isEmpty() || defaults.any { it.equals(name, ignoreCase = true) }) return defaults
+            return defaults.toMutableList().apply { add(1, name) }
+        }
 
         private val ALLOWED_LANGUAGES = setOf("en", "eng", "english", "nl", "nld", "dut", "dutch")
 

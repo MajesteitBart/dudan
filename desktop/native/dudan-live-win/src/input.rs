@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -16,10 +17,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    SHGetFolderPathW, ShellExecuteW, CSIDL_COMMON_PROGRAMS, CSIDL_PROGRAMS, SHGFP_TYPE_CURRENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
@@ -33,11 +36,36 @@ use crate::capture::{
     enumerate_monitor_layouts, enumerate_monitors, monitor_for_rect, Ticket, WorkRect,
 };
 use crate::privacy;
+use crate::target::Input;
+use crate::watchdog::WindowCall;
 use crate::protocol::{MonitorInfo, RectDto, WindowInfo};
 
-/// Magic `dwExtraInfo` tag stamped on every event Dudan injects so our low-level hooks
+mod apps_folder;
+#[path = "verified_typing.rs"]
+mod verified_typing;
+pub(crate) use verified_typing::UNVERIFIED as TYPING_UNVERIFIED;
+
+/// `dwExtraInfo` tag stamped on every event Dudan injects so our low-level hooks
 /// ignore Dudan's own input and only trip on real physical user mouse/keyboard input.
-pub const DUDAN_EXTRA_INFO: usize = 0x4455_4441; // "DUDA"
+// Every low-level keyboard and mouse hook sees events from every running helper.
+// An idle instance must never discard another instance's input as its own stale work.
+// Windows keeps only the low 32 bits of MOUSEINPUT.dwExtraInfo by the time WH_MOUSE_LL
+// sees it, so the whole tag must fit in 32 bits: a 'D' marker byte plus 24 bits of the
+// process id. Windows process ids are multiples of four, so drop the two zero bits.
+fn input_tag(pid: u32) -> usize {
+    (0x4400_0000 | ((pid >> 2) & 0x00FF_FFFF)) as usize
+}
+
+pub fn injection_tag() -> usize {
+    input_tag(std::process::id())
+}
+
+/// True only for an event this helper injected itself. Compare the low 32 bits because
+/// mouse hooks never see more, and require the OS injected flag so a physical event can
+/// never pass as Dudan's own.
+pub fn is_own_injection(extra_info: usize, injected_flag: bool) -> bool {
+    injected_flag && extra_info as u32 == injection_tag() as u32
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorSpeed {
@@ -92,7 +120,8 @@ pub struct InputGuard {
     pub acting: AtomicBool,
     pub min_gen: AtomicU64,
     pub hooks_ready: AtomicBool,
-    dispatch: Mutex<()>,
+    // Serializes generation transitions only. Never held across OS calls.
+    control: Mutex<()>,
     injecting: AtomicU64,
     revoked: AtomicU64,
     pub last_click: Mutex<Option<Instant>>,
@@ -105,7 +134,7 @@ impl InputGuard {
             acting: AtomicBool::new(false),
             min_gen: AtomicU64::new(0),
             hooks_ready: AtomicBool::new(false),
-            dispatch: Mutex::new(()),
+            control: Mutex::new(()),
             injecting: AtomicU64::new(0),
             revoked: AtomicU64::new(0),
             last_click: Mutex::new(None),
@@ -117,7 +146,7 @@ impl InputGuard {
     }
 
     pub fn cancel_for_generation(&self, gen: Option<u64>) -> u64 {
-        let _lock = self.dispatch.lock().unwrap();
+        let _lock = self.control.lock().unwrap();
         if let Some(g) = gen {
             if g < self.min_gen.fetch_max(g, Ordering::AcqRel) {
                 return self.current_gen();
@@ -132,7 +161,7 @@ impl InputGuard {
         acting: bool,
         gen: Option<u64>,
     ) -> Result<bool, String> {
-        let _lock = self.dispatch.lock().unwrap();
+        let _lock = self.control.lock().unwrap();
         if !acting {
             if gen.is_some_and(|g| g < self.current_gen()) {
                 return Ok(false);
@@ -174,7 +203,8 @@ impl InputGuard {
         gen: u64,
         dispatch: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let _lock = self.dispatch.lock().unwrap();
+        // The input worker already serializes commands. Cancellation must
+        // revoke the hook's permission even if dispatch never returns.
         self.check_action_allowed(Some(gen))?;
         dispatch()
     }
@@ -238,6 +268,7 @@ fn to_abs_virtual(x: i32, y: i32) -> (i32, i32) {
 pub struct Action<'a> {
     pub guard: &'a InputGuard,
     pub ticket: &'a Ticket,
+    pub target_token: Option<u64>,
 }
 impl std::ops::Deref for Action<'_> {
     type Target = InputGuard;
@@ -270,10 +301,11 @@ impl Action<'_> {
         if !privacy::unlocked_cached() {
             return Err(privacy::BLOCKED.into());
         }
-        Ok(())
+        // A privacy probe can itself cross a process boundary.
+        self.check_action_allowed(Some(self.ticket.gen))
     }
 
-    fn commit<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    pub(crate) fn commit<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         self.with_ownership(self.ticket.gen, || {
             if !self.ticket.fresh() {
                 return Err("stale frame".into());
@@ -281,25 +313,37 @@ impl Action<'_> {
             if !privacy::unlocked_cached() {
                 return Err(privacy::BLOCKED.into());
             }
-            self.injecting.store(self.ticket.gen, Ordering::Release);
+            self.injecting.fetch_max(self.ticket.gen, Ordering::AcqRel);
             let result = self
                 .check_action_allowed(Some(self.ticket.gen))
                 .and_then(|_| f());
-            self.injecting.store(0, Ordering::Release);
+            // A timed-out shell call can finish after a replacement command
+            // started injecting. Only clear our own generation's marker.
+            let _ = self.injecting.compare_exchange(
+                self.ticket.gen, 0, Ordering::AcqRel, Ordering::Acquire,
+            );
             result
         })
     }
 
-    fn send(
-        &self,
-        inputs: &[INPUT],
-        _point: Option<(i32, i32)>,
-        _at_cursor: bool,
-    ) -> Result<(), String> {
+    fn verify_target(&self, input: Input) -> Result<(), String> {
+        self.check_step()?;
+        // Never hold dispatch across provider calls. commit re-checks ownership
+        // and ticket freshness after UIA returns, immediately before SendInput.
+        crate::target::verify(
+            self.ticket.gen, input, self.target_token, self.ticket.planning_view()?,
+        )
+    }
+
+    fn send(&self, inputs: &[INPUT], target: Option<Input>) -> Result<(), String> {
         if inputs.is_empty() {
             return Ok(());
         }
-        self.check_step()?;
+        if let Some(input) = target {
+            self.verify_target(input)?;
+        } else {
+            self.check_step()?;
+        }
         self.commit(|| deliver(inputs, raw_send))
     }
 }
@@ -364,7 +408,7 @@ fn mouse_input(
                 mouseData: mouse_data,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: DUDAN_EXTRA_INFO,
+                dwExtraInfo: injection_tag(),
             },
         },
     }
@@ -383,13 +427,33 @@ fn key_input(
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: DUDAN_EXTRA_INFO,
+                dwExtraInfo: injection_tag(),
             },
         },
     }
 }
 
 pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<(), String> {
+    approach_cursor(x, y, speed, guard).map(|_| ())
+}
+
+// Click, drag and stroke share one pre-move capture and the same final
+// proof. The crop is never used for ordinary pointer motion or scrolling.
+fn approach_target(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<Input, String> {
+    let mut approach = guard.ticket.planning_view()?
+        .map(|view| {
+            let rect = crate::target::pointer_bounds(guard.target_token, guard.ticket.gen, (x, y))?;
+            view.before_move((x, y), rect)
+        })
+        .transpose()?;
+    let moved = approach_cursor(x, y, speed, guard)?;
+    if let Some(proof) = &mut approach {
+        proof.moved = moved;
+    }
+    Ok(Input::Down((x, y), approach))
+}
+
+fn approach_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<bool, String> {
     guard.check_start()?;
     let (sx, sy) = checked_cursor()?;
     let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
@@ -412,14 +476,13 @@ pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Re
                 0,
                 MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             )],
-            Some((cx, cy)),
-            false,
+            None,
         )?;
         if delay_ms > 0 && i < steps {
             thread::sleep(Duration::from_millis(delay_ms));
         }
     }
-    Ok(())
+    Ok((sx, sy) != (x, y))
 }
 
 fn validate_button(button: Option<&str>) -> Result<(), String> {
@@ -464,12 +527,12 @@ pub fn click(
         return Err("invalid click count".into());
     }
     validate_button(button)?;
-    move_cursor(x, y, speed, guard)?;
+    let target = approach_target(x, y, speed, guard)?;
     // One approved gesture has one target proof and one SendInput call. An intervening
     // selection repaint must not split a double-click into two independent actions.
     let (ax, ay) = to_abs_virtual(x, y);
     let inputs = click_batch(ax, ay, button, count);
-    guard.send(&inputs, Some((x, y)), true)?;
+    guard.send(&inputs, Some(target))?;
     if let Ok(mut click) = guard.last_click.lock() {
         *click = Some(Instant::now());
     }
@@ -480,7 +543,9 @@ fn click_batch(ax: i32, ay: i32, button: Option<&str>, count: u32) -> Vec<INPUT>
     let (down, up) = button_flags(button);
     let flags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     [
-        mouse_input(ax, ay, 0, down | flags),
+        // An incidental nudge no longer cancels the gesture. Reassert the target
+        // in the same input as button-down, including on repeated clicks.
+        mouse_input(ax, ay, 0, down | flags | MOUSEEVENTF_MOVE),
         mouse_input(ax, ay, 0, up | flags),
     ]
     .repeat(count as usize)
@@ -493,7 +558,7 @@ fn mouse_down(
     speed: CursorSpeed,
     guard: &Action<'_>,
 ) -> Result<(), String> {
-    move_cursor(x, y, speed, guard)?;
+    let target = approach_target(x, y, speed, guard)?;
     if let Ok(mut click) = guard.last_click.lock() {
         *click = Some(Instant::now());
     }
@@ -504,10 +569,9 @@ fn mouse_down(
             ax,
             ay,
             0,
-            down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            down | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         )],
-        Some((x, y)),
-        true,
+        Some(target),
     )
 }
 
@@ -552,6 +616,19 @@ pub fn drag(
     speed: CursorSpeed,
     guard: &Action<'_>,
 ) -> Result<(), String> {
+    with_drag(x1, y1, button, speed, guard, |drag_speed| {
+        move_cursor(x2, y2, drag_speed, guard)
+    })
+}
+
+fn with_drag(
+    x1: i32,
+    y1: i32,
+    button: Option<&str>,
+    speed: CursorSpeed,
+    guard: &Action<'_>,
+    motion: impl FnOnce(CursorSpeed) -> Result<(), String> + Send,
+) -> Result<(), String> {
     validate_button(button)?;
     mouse_down(x1, y1, button, speed, guard)?;
     let drag_speed = if speed == CursorSpeed::Instant {
@@ -562,7 +639,7 @@ pub fn drag(
     with_release(
         || {
             thread::sleep(Duration::from_millis(15));
-            move_cursor(x2, y2, drag_speed, guard)
+            motion(drag_speed)
         },
         || !guard.ticket.fresh() || guard.check_action_allowed(Some(guard.ticket.gen)).is_err(),
         || {
@@ -570,6 +647,56 @@ pub fn drag(
             deliver(&[mouse_input(0, 0, 0, up)], raw_send)
         },
     )
+}
+
+// Validate the full path before pressing the button. Preserve each bend even if Windows
+// would normally combine consecutive mouse moves into a single WM_MOUSEMOVE.
+fn stroke_moves(
+    points: &[(i32, i32)],
+    (vx, vy, vw, vh): (i32, i32, i32, i32),
+) -> Result<Vec<INPUT>, String> {
+    if !(2..=64).contains(&points.len()) {
+        return Err("invalid stroke length".into());
+    }
+    if points.iter().any(|&(x, y)| {
+        !(0..vw).contains(&x.saturating_sub(vx)) || !(0..vh).contains(&y.saturating_sub(vy))
+    }) {
+        return Err("stroke outside desktop".into());
+    }
+    let flags = MOUSEEVENTF_MOVE
+        | MOUSEEVENTF_ABSOLUTE
+        | MOUSEEVENTF_VIRTUALDESK
+        | MOUSEEVENTF_MOVE_NOCOALESCE;
+    Ok(points[1..]
+        .iter()
+        .map(|&(x, y)| {
+            let (ax, ay) = to_abs_virtual_in_bounds(x, y, vx, vy, vw, vh);
+            mouse_input(ax, ay, 0, flags)
+        })
+        .collect())
+}
+
+pub fn stroke(points: &[(i32, i32)], speed: CursorSpeed, guard: &Action<'_>) -> Result<(), String> {
+    let moves = stroke_moves(points, virtual_desktop_bounds())?;
+    let (x, y) = points[0];
+    with_drag(x, y, None, speed, guard, |drag_speed| {
+        let delay_ms = match drag_speed {
+            CursorSpeed::Slow => 6,
+            CursorSpeed::Normal => 4,
+            CursorSpeed::Fast | CursorSpeed::Instant => 2,
+        };
+        for (i, event) in moves.iter().enumerate() {
+            if i > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            guard.commit(|| {
+                let hwnd = unsafe { GetForegroundWindow() }.0 as usize as u64;
+                guard.ticket.validate_foreground(hwnd)?;
+                deliver(std::slice::from_ref(event), raw_send)
+            })?;
+        }
+        Ok(())
+    })
 }
 
 pub fn scroll(
@@ -580,15 +707,18 @@ pub fn scroll(
     guard: &Action<'_>,
 ) -> Result<(), String> {
     guard.check_start()?;
-    if let (Some(tx), Some(ty)) = (x, y) {
-        move_cursor(tx, ty, CursorSpeed::Fast, guard)?;
-    }
-    let point = match (x, y) {
-        (Some(tx), Some(ty)) => (tx, ty),
-        (None, None) => checked_cursor()?,
+    match (x, y) {
+        (Some(tx), Some(ty)) => move_cursor(tx, ty, CursorSpeed::Fast, guard)?,
+        (None, None) => {
+            checked_cursor()?;
+        }
         _ => return Err("incomplete scroll target".into()),
     };
     let mut events = Vec::new();
+    if let (Some(tx), Some(ty)) = (x, y) {
+        let (ax, ay) = to_abs_virtual(tx, ty);
+        events.push(mouse_input(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK));
+    }
     if dy != 0 {
         let delta = dy.checked_mul(120).ok_or("invalid scroll")? as u32;
         events.push(mouse_input(0, 0, delta, MOUSEEVENTF_WHEEL));
@@ -597,7 +727,7 @@ pub fn scroll(
         let delta = dx.checked_mul(120).ok_or("invalid scroll")? as u32;
         events.push(mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL));
     }
-    guard.send(&events, Some(point), true)
+    guard.send(&events, None)
 }
 
 const VK_HOLD_MS: u64 = 6;
@@ -753,6 +883,9 @@ fn deliver_paced_vk_sequence(
 }
 
 fn send_paced_vk_sequence(inputs: &[INPUT], guard: &Action<'_>) -> Result<(), String> {
+    // The full target was verified before this string started. Typing can
+    // resize a field, dirty a title or move focus to the next cell. Keep
+    // checking the lease and foreground for every event, including key-up.
     deliver_paced_vk_sequence(
         inputs,
         || guard.is_aborted(),
@@ -780,13 +913,21 @@ fn advance_typing(ticket: &mut Ticket, foreground: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Lossless per-character typing with native virtual-key injection for standard layout characters
+/// Batch literal text in a verified UIA field. Otherwise use per-character typing with
+/// native virtual-key injection for standard layout characters
 /// (paced key-hold + Shift-settle with 1ms timer resolution) and paced `KEYEVENTF_UNICODE`
 /// fallback (22ms/code-unit) for dead keys, accented/non-ASCII characters, and surrogate pairs so
 /// Windows 11 WinUI 3 / RichEditD2DPT editors (such as Notepad) never drop, shift-corrupt, or
 /// coalesce `VK_PACKET` bursts.
-pub fn type_text(text: &str, action: &Action<'_>, foreground: u64) -> Result<(), String> {
+pub fn type_text(
+    text: &str,
+    action: &Action<'_>,
+    foreground: u64,
+) -> Result<(), String> {
     action.check_start()?;
+    if verified_typing::try_type(text, action, foreground)? {
+        return Ok(());
+    }
     let mut typing = Ticket::lease(
         action.ticket.id,
         action.ticket.gen,
@@ -807,6 +948,7 @@ pub fn type_text(text: &str, action: &Action<'_>, foreground: u64) -> Result<(),
         let guard = &Action {
             guard: action.guard,
             ticket: &typing,
+            target_token: None,
         };
         if guard.is_aborted() {
             return Err("aborted".to_string());
@@ -814,8 +956,6 @@ pub fn type_text(text: &str, action: &Action<'_>, foreground: u64) -> Result<(),
         let is_last = idx + 1 == total_chars;
         match ch {
             '\n' => {
-                // Insert a soft line break (Shift+Enter) rather than bare Return so typing
-                // multiline text into chat composers never submits unconfirmed messages.
                 let inputs = line_break_inputs();
                 send_paced_vk_sequence(&inputs, guard)?;
                 prev_was_vk = true;
@@ -890,7 +1030,8 @@ fn line_break_inputs() -> [INPUT; 4] {
 
 /// Complete Win32 virtual key parser supporting any keyboard chord (modifiers + key).
 pub fn parse_vk(token: &str) -> Option<(u16, bool)> {
-    let t = token.trim().to_ascii_lowercase();
+    let lower = token.trim().to_ascii_lowercase();
+    let t = lower.strip_prefix("vk_").unwrap_or(&lower);
     let extended = |vk: u16| (vk, true);
     let normal = |vk: u16| (vk, false);
     if t.len() == 1 {
@@ -902,7 +1043,18 @@ pub fn parse_vk(token: &str) -> Option<(u16, bool)> {
             return Some(normal(b as u16));
         }
     }
-    match t.as_str() {
+    match t {
+        "back" if lower == "vk_back" => Some(normal(0x08)),
+        "menu" if lower == "vk_menu" => Some(normal(0xA4)),
+        "multiply" => Some(normal(0x6A)),
+        "add" => Some(normal(0x6B)),
+        "subtract" => Some(normal(0x6D)),
+        "decimal" => Some(normal(0x6E)),
+        "divide" => Some(extended(0x6F)),
+        name if name.starts_with("numpad") && name.len() == 7 => name[6..]
+            .parse::<u16>()
+            .ok()
+            .map(|digit| normal(0x60 + digit)),
         "ctrl" | "control" | "lctrl" => Some(normal(0xA2)),
         "rctrl" | "rightctrl" | "right_ctrl" => Some(extended(0xA3)),
         "alt" | "option" | "lalt" => Some(normal(0xA4)),
@@ -950,11 +1102,11 @@ pub fn parse_vk(token: &str) -> Option<(u16, bool)> {
         "f22" => Some(normal(0x85)),
         "f23" => Some(normal(0x86)),
         "f24" => Some(normal(0x87)),
-        "plus" | "=" | "equals" | "equal" => Some(normal(0xBB)),
-        "minus" | "-" | "dash" => Some(normal(0xBD)),
+        "plus" | "+" | "=" | "equals" | "equal" | "oem_plus" => Some(normal(0xBB)),
+        "minus" | "-" | "dash" | "oem_minus" => Some(normal(0xBD)),
         "comma" | "," => Some(normal(0xBC)),
         "period" | "." | "dot" => Some(normal(0xBE)),
-        "slash" | "/" => Some(normal(0xBF)),
+        "slash" | "/" | "oem_2" => Some(normal(0xBF)),
         "backslash" | "\\" => Some(normal(0xDC)),
         "semicolon" | ";" => Some(normal(0xBA)),
         "quote" | "'" | "apostrophe" => Some(normal(0xDE)),
@@ -979,24 +1131,58 @@ pub fn parse_vk(token: &str) -> Option<(u16, bool)> {
     }
 }
 
+fn parse_chord(chord: &str) -> Result<Vec<(u16, bool)>, String> {
+    parse_chord_with_layout(chord, |symbol| unsafe {
+        VkKeyScanExW(symbol as u16, foreground_keyboard_layout())
+    })
+}
+
+fn parse_chord_with_layout(
+    chord: &str,
+    lookup: impl Fn(char) -> i16,
+) -> Result<Vec<(u16, bool)>, String> {
+    let mut keys: Vec<(u16, bool)> = Vec::new();
+    let mut rest = chord.trim();
+    loop {
+        let (part, tail) = if rest == "+" {
+            (rest, None)
+        } else if let Some((head, tail)) = rest.split_once('+') {
+            (head, Some(tail.trim()))
+        } else {
+            (rest, None)
+        };
+        // Literal symbols can require Shift on the foreground layout. Never synthesize
+        // Ctrl or Alt, or silently substitute a keypad operator in a shortcut.
+        let part = part.trim();
+        let key = if part == "*" || (keys.is_empty() && (part == "+" || part.eq_ignore_ascii_case("plus"))) {
+            let mapped = lookup(if part == "*" { '*' } else { '+' }) as u16;
+            let vk = mapped & 0xFF;
+            if mapped >> 8 > 1 || vk == 0 || (0x60..=0x6F).contains(&vk) {
+                return Err("unknown_key".into());
+            }
+            if mapped >> 8 == 1 && !keys.iter().any(|key| matches!(key.0, 0xA0 | 0xA1)) {
+                keys.push((0xA0, false));
+            }
+            (vk, false)
+        } else {
+            parse_vk(part).ok_or("unknown_key")?
+        };
+        if keys.len() >= 5 || keys.contains(&key)
+            || (tail.is_some() && !matches!(key.0, 0xA0..=0xA5 | 0x5B | 0x5C))
+        {
+            return Err("invalid_chord".into());
+        }
+        keys.push(key);
+        match tail {
+            Some(next) => rest = next,
+            None => return Ok(keys),
+        }
+    }
+}
+
 pub fn press_chord(chord: &str, guard: &Action<'_>) -> Result<(), String> {
     guard.check_start()?;
-    let parts: Vec<&str> = chord
-        .split('+')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
-        return Err("empty key chord".to_string());
-    }
-    if parts.len() > 8 {
-        return Err("key chord too long".into());
-    }
-    let mut keys = Vec::with_capacity(parts.len());
-    for part in parts {
-        let parsed = parse_vk(part).ok_or("unknown key")?;
-        keys.push(parsed);
-    }
+    let keys = parse_chord(chord)?;
     let mut events = Vec::with_capacity(keys.len() * 2);
     for &(vk, ext) in &keys {
         let flags = if ext {
@@ -1014,7 +1200,7 @@ pub fn press_chord(chord: &str, guard: &Action<'_>) -> Result<(), String> {
         };
         events.push(key_input(vk, 0, flags));
     }
-    guard.send(&events, None, false)
+    guard.send(&events, Some(Input::press(&keys)))
 }
 
 pub fn process_name_for_hwnd(hwnd: HWND) -> String {
@@ -1069,7 +1255,11 @@ pub fn active_window_info() -> (u64, String, String) {
     }
     (
         hwnd.0 as usize as u64,
-        window_title(hwnd),
+        if privacy::frame::notification(hwnd) {
+            String::new()
+        } else {
+            window_title(hwnd)
+        },
         process_name_for_hwnd(hwnd),
     )
 }
@@ -1103,8 +1293,25 @@ pub fn list_windows() -> Vec<WindowInfo> {
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
+        // Task View leaves windows from other virtual desktops marked visible.
+        // They are not candidates for voice focus, transcription hints or planner context.
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            std::ptr::addr_of_mut!(cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
         let mut pid = 0;
         if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+            return BOOL(1);
+        }
+        if privacy::frame::notification(hwnd) {
             return BOOL(1);
         }
         let title = window_title(hwnd);
@@ -1193,15 +1400,35 @@ fn window_info_from_hwnd(hwnd: HWND) -> Result<WindowInfo, String> {
     })
 }
 
+// While attached, a hung foreign GUI thread can also block the user's keyboard.
+// Mark the whole interval including attach/detach so a timeout during any of
+// these calls recycles the helper immediately. Drop also covers early errors.
+struct AttachedInput<'a> {
+    current: u32,
+    threads: [u32; 2],
+    progress: &'a WindowCall,
+}
+
+impl Drop for AttachedInput<'_> {
+    fn drop(&mut self) {
+        for tid in self.threads.into_iter().rev().filter(|&tid| tid != 0) {
+            unsafe { let _ = AttachThreadInput(self.current, tid, false); }
+        }
+        self.progress.detached();
+    }
+}
+
 /// Brings `hwnd` reliably to the foreground, falling back to `AttachThreadInput` +
 /// `BringWindowToTop` + `SetForegroundWindow` when Windows' foreground lock resists.
-unsafe fn force_foreground_window(hwnd: HWND) -> bool {
+unsafe fn force_foreground_window(hwnd: HWND, guard: &Action<'_>, progress: &WindowCall) -> Result<bool, String> {
     if IsIconic(hwnd).as_bool() {
+        guard.check_step()?;
         let _ = ShowWindow(hwnd, SW_RESTORE);
     }
+    guard.check_step()?;
     let _ = SetForegroundWindow(hwnd);
     if GetForegroundWindow() == hwnd {
-        return true;
+        return Ok(true);
     }
 
     let fg = GetForegroundWindow();
@@ -1213,33 +1440,38 @@ unsafe fn force_foreground_window(hwnd: HWND) -> bool {
     };
     let target_tid = GetWindowThreadProcessId(hwnd, None);
 
-    let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-    let attached_target = target_tid != 0
-        && target_tid != cur_tid
-        && target_tid != fg_tid
-        && AttachThreadInput(cur_tid, target_tid, true).as_bool();
-
+    guard.check_step()?;
+    progress.enter()?;
+    let mut attached = AttachedInput { current: cur_tid, threads: [0; 2], progress };
+    for (index, tid) in [fg_tid, target_tid].into_iter().enumerate() {
+        if tid != 0 && tid != cur_tid && !attached.threads.contains(&tid) {
+            guard.check_step()?;
+            if AttachThreadInput(cur_tid, tid, true).as_bool() {
+                attached.threads[index] = tid;
+            }
+        }
+    }
+    if attached.threads == [0; 2] {
+        progress.detached();
+    }
+    guard.check_step()?;
     let _ = BringWindowToTop(hwnd);
     if !IsIconic(hwnd).as_bool() {
+        guard.check_step()?;
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
+    guard.check_step()?;
     let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    guard.check_step()?;
     let _ = SetForegroundWindow(hwnd);
-
-    if attached_target {
-        let _ = AttachThreadInput(cur_tid, target_tid, false);
-    }
-    if attached_fg {
-        let _ = AttachThreadInput(cur_tid, fg_tid, false);
-    }
-
-    GetForegroundWindow() == hwnd
+    Ok(GetForegroundWindow() == hwnd)
 }
 
 pub fn focus_window(
     query: Option<&str>,
     hwnd_opt: Option<i64>,
     guard: &Action<'_>,
+    progress: &WindowCall,
 ) -> Result<WindowInfo, String> {
     guard.check_start()?;
     let target_hwnd = if let Some(h) = hwnd_opt.filter(|&h| h > 0) {
@@ -1267,7 +1499,7 @@ pub fn focus_window(
         return Err("hwnd or query required".into());
     };
 
-    let focused = guard.commit(|| unsafe { Ok(force_foreground_window(target_hwnd)) })?;
+    let focused = unsafe { force_foreground_window(target_hwnd, guard, progress) }?;
     let mut info = window_info_from_hwnd(target_hwnd)?;
     info.focused = focused || unsafe { GetForegroundWindow() == target_hwnd };
     Ok(info)
@@ -1435,7 +1667,8 @@ pub fn arrange_window(
     };
     let desired_rect = compute_arranged_rect(layout, work, Some(cur));
 
-    guard.commit(|| unsafe {
+    guard.check_step()?;
+    unsafe {
         match layout {
             WindowLayout::Minimize => {
                 let _ = ShowWindow(target_hwnd, SW_MINIMIZE);
@@ -1448,6 +1681,7 @@ pub fn arrange_window(
                     let _ = ShowWindow(target_hwnd, SW_RESTORE);
                     let w = (work.right - work.left).max(1);
                     let h = (work.bottom - work.top).max(1);
+                    guard.check_step()?;
                     let _ = SetWindowPos(
                         target_hwnd,
                         None,
@@ -1458,11 +1692,13 @@ pub fn arrange_window(
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
                 }
+                guard.check_step()?;
                 let _ = ShowWindow(target_hwnd, SW_MAXIMIZE);
             }
             _ => {
                 if let Some(rect) = desired_rect {
                     let _ = ShowWindow(target_hwnd, SW_RESTORE);
+                    guard.check_step()?;
                     SetWindowPos(
                         target_hwnd,
                         None,
@@ -1476,15 +1712,15 @@ pub fn arrange_window(
                 }
             }
         }
-        Ok(())
-    })?;
+    }
 
     // Crossing monitors with different DPI scales can trigger Per-Monitor DPI v2 WM_DPICHANGED
     // rescaling right after the first SetWindowPos. Wait ~15ms and re-apply the exact target rect.
     if target_mon_idx != info.monitor_index {
         if let Some(rect) = desired_rect {
             thread::sleep(Duration::from_millis(15));
-            guard.commit(|| unsafe {
+            guard.check_step()?;
+            unsafe {
                 SetWindowPos(
                     target_hwnd,
                     None,
@@ -1494,8 +1730,8 @@ pub fn arrange_window(
                     rect.height,
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 )
-                .map_err(|_| "SetWindowPos failed".to_string())
-            })?;
+                .map_err(|_| "SetWindowPos failed".to_string())?;
+            }
         }
     }
 
@@ -1524,49 +1760,90 @@ pub struct ValidatedLaunch {
     pub kind: &'static str,
 }
 
-fn find_first_existing(paths: &[String]) -> Option<String> {
-    paths.iter().find(|p| Path::new(p).is_file()).cloned()
+// Resolve a display name against installed Start menu entries. Never pass a model's
+// text to the shell as a command, file path, shortcut path or protocol handler.
+fn find_shortcuts(dir: &Path, name: &str, depth: u8, matches: &mut Vec<PathBuf>) {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            continue;
+        }
+        let path = entry.path();
+        if meta.is_dir() && depth > 0 {
+            find_shortcuts(&path, name, depth - 1, matches);
+        } else if meta.is_file()
+            && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            && path.file_stem().and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.to_lowercase() == name)
+        {
+            matches.push(path);
+        }
+        if matches.len() > 1 {
+            break;
+        }
+    }
 }
 
-fn resolve_preferred_browser() -> String {
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-    let pf86 =
-        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
-    let candidates = vec![
-        format!(r"{pf}\Zen Browser\zen.exe"),
-        format!(r"{local}\Programs\Zen Browser\zen.exe"),
-        format!(r"{pf}\Google\Chrome\Application\chrome.exe"),
-        format!(r"{pf86}\Google\Chrome\Application\chrome.exe"),
-        format!(r"{local}\Google\Chrome\Application\chrome.exe"),
-    ];
-    find_first_existing(&candidates).unwrap_or_else(|| "msedge.exe".to_string())
+const APP_NOT_FOUND: &str = "app not found in Start menu";
+const APP_AMBIGUOUS: &str = "ambiguous app name";
+
+fn safe_app_name(name: &str) -> bool {
+    name.len() <= 120 && name.starts_with(char::is_alphanumeric)
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '+'))
 }
 
-fn resolve_vscode() -> String {
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-    let candidates = vec![
-        format!(r"{local}\Programs\Microsoft VS Code\Code.exe"),
-        format!(r"{pf}\Microsoft VS Code\Code.exe"),
-    ];
-    find_first_existing(&candidates).unwrap_or_else(|| "code".to_string())
+fn resolve_app(name: &str, roots: &[PathBuf]) -> Result<String, String> {
+    if !safe_app_name(name) {
+        return Err("unsupported or unsafe launch target".into());
+    }
+    let mut shortcuts = std::collections::HashMap::new();
+    for root in roots {
+        let mut matches = Vec::new();
+        find_shortcuts(root, name, 5, &mut matches);
+        for path in matches {
+            // Start merges matching relative paths, with the user's shortcut first.
+            let relative = path.strip_prefix(root).ok().and_then(Path::to_str)
+                .ok_or("invalid shortcut path")?;
+            shortcuts.entry(relative.to_lowercase()).or_insert(path);
+        }
+    }
+    let mut paths = shortcuts.into_values();
+    let path = paths.next().ok_or(APP_NOT_FOUND)?;
+    if paths.next().is_some() {
+        return Err(APP_AMBIGUOUS.into());
+    }
+    path.into_os_string().into_string().map_err(|_| "invalid shortcut path".into())
 }
 
-fn resolve_obsidian() -> String {
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let candidates = vec![
-        format!(r"{local}\Programs\obsidian\Obsidian.exe"),
-        format!(r"{local}\Obsidian\Obsidian.exe"),
-    ];
-    find_first_existing(&candidates).unwrap_or_else(|| "obsidian://".to_string())
+fn start_menu_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for folder in [CSIDL_PROGRAMS, CSIDL_COMMON_PROGRAMS] {
+        let mut path = [0u16; 260];
+        let result = unsafe {
+            SHGetFolderPathW(
+                None,
+                folder as i32,
+                None,
+                SHGFP_TYPE_CURRENT.0 as u32,
+                &mut path,
+            )
+        };
+        if result.is_err() {
+            continue;
+        }
+        let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+        let programs = String::from_utf16_lossy(&path[..len]);
+        if !Path::new(&programs).is_absolute() {
+            continue;
+        }
+        roots.push(PathBuf::from(programs));
+    }
+    roots
 }
-
-/// Validates and maps a `launch_app` target to a safe `ShellExecuteW` target.
-/// Allows ONLY `https://` / `http://` URLs, `ms-settings:` URIs, and explicitly allowlisted
-/// safe desktop app aliases. Rejects shell metacharacters, script extensions, arbitrary paths,
-/// and dangerous URI schemes (`file:`, `javascript:`, `cmd:`, `powershell:`, `mshta:`, etc.).
-pub fn validate_launch_target(raw: &str) -> Result<ValidatedLaunch, String> {
+fn validate_launch_target(raw: &str, roots: &[PathBuf]) -> Result<ValidatedLaunch, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return Err("invalid launch target".into());
@@ -1601,85 +1878,7 @@ pub fn validate_launch_target(raw: &str) -> Result<ValidatedLaunch, String> {
         });
     }
 
-    // 2. Windows Settings deep-links (`ms-settings:` or `ms-settings:display`, etc.).
-    if let Some(page) = lower.strip_prefix("ms-settings:") {
-        if page.len() <= 64
-            && page
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        {
-            return Ok(ValidatedLaunch {
-                normalized_target: lower.clone(),
-                shell_target: lower,
-                kind: "settings",
-            });
-        }
-        return Err("invalid ms-settings uri".into());
-    }
-
-    // 3. Reject any shell metacharacters, path separators, or arbitrary URI schemes for aliases.
-    if trimmed.chars().any(|c| {
-        matches!(
-            c,
-            '&' | '|'
-                | ';'
-                | '`'
-                | '$'
-                | '<'
-                | '>'
-                | '"'
-                | '\''
-                | '\\'
-                | '/'
-                | ':'
-                | '%'
-                | '^'
-                | '!'
-                | '*'
-                | '?'
-                | '('
-                | ')'
-        )
-    }) {
-        return Err("unsupported or unsafe launch target".into());
-    }
-
-    let resolved: Option<String> = match lower.as_str() {
-        "chrome" | "google chrome" => Some("chrome.exe".into()),
-        "msedge" | "edge" | "microsoft edge" => Some("msedge.exe".into()),
-        "firefox" => Some("firefox.exe".into()),
-        "zen" | "zen browser" => Some("zen.exe".into()),
-        "brave" => Some("brave.exe".into()),
-        "browser" => Some(resolve_preferred_browser()),
-        "notepad" | "kladblok" => Some("notepad.exe".into()),
-        "explorer" | "verkenner" | "files" => Some("explorer.exe".into()),
-        "calc" | "calculator" | "rekenmachine" => Some("calc.exe".into()),
-        "wt" | "terminal" | "windows terminal" => Some("wt.exe".into()),
-        "code" | "vscode" | "vs code" => Some(resolve_vscode()),
-        "obsidian" => Some(resolve_obsidian()),
-        "settings" | "instellingen" => Some("ms-settings:".into()),
-        "spotify" => Some("spotify:".into()),
-        "slack" => Some("slack:".into()),
-        "teams" => Some("msteams:".into()),
-        "outlook" => Some("outlook.exe".into()),
-        "excel" => Some("excel.exe".into()),
-        "word" => Some("winword.exe".into()),
-        "powerpoint" => Some("powerpnt.exe".into()),
-        "paint" | "mspaint" => Some("mspaint.exe".into()),
-        "snip" | "snippingtool" => Some("ms-screenclip:".into()),
-        "taskmgr" | "task manager" => Some("taskmgr.exe".into()),
-        "whatsapp" => Some("whatsapp:".into()),
-        "notion" => Some("notion:".into()),
-        "linear" => Some("linear:".into()),
-        "figma" => Some("figma:".into()),
-        "discord" => Some("discord:".into()),
-        _ => None,
-    };
-
-    let Some(shell_target) = resolved else {
-        return Err(format!("app alias '{trimmed}' is not allowlisted"));
-    };
-
+    let shell_target = resolve_app(&trimmed.to_lowercase(), roots)?;
     Ok(ValidatedLaunch {
         normalized_target: lower,
         shell_target,
@@ -1687,9 +1886,19 @@ pub fn validate_launch_target(raw: &str) -> Result<ValidatedLaunch, String> {
     })
 }
 
-pub fn launch_app(target: &str, guard: &Action<'_>) -> Result<serde_json::Value, String> {
+pub fn launch_app(target: &str, guard: &Action<'_>, progress: &WindowCall) -> Result<serde_json::Value, String> {
     guard.check_start()?;
-    let spec = validate_launch_target(target)?;
+    let roots = start_menu_roots();
+    let spec = match validate_launch_target(target, &roots) {
+        Ok(spec) => spec,
+        Err(e) if e == APP_NOT_FOUND => return apps_folder::launch(target.trim(), &roots, guard, progress),
+        Err(e) if e == APP_AMBIGUOUS => return apps_folder::suggestions(target.trim()),
+        Err(e) => return Err(e),
+    };
+    launch_shell_target(spec, guard, progress)
+}
+
+fn launch_shell_target(spec: ValidatedLaunch, guard: &Action<'_>, progress: &WindowCall) -> Result<serde_json::Value, String> {
     let wide_target: Vec<u16> = spec
         .shell_target
         .encode_utf16()
@@ -1697,6 +1906,7 @@ pub fn launch_app(target: &str, guard: &Action<'_>) -> Result<serde_json::Value,
         .collect();
 
     guard.commit(|| unsafe {
+        progress.enter()?;
         let res = ShellExecuteW(
             None,
             w!("open"),
@@ -1724,9 +1934,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_navigation_and_zoom_chords_can_follow_focus_through_reflow() {
+        let button = crate::uia::Node {
+            role: "button",
+            runtime: Some(12),
+            focused: true,
+            ..Default::default()
+        };
+        let checks_region = |chord| {
+            let keys =
+                parse_chord_with_layout(chord, |_| panic!("unexpected layout lookup")).unwrap();
+            Input::press(&keys).needs_region(&button, &button)
+        };
+        for chord in [
+            "enter", "return", "ret", "space", "spacebar", "ctrl+enter", "shift+space",
+            "delete", "backspace", "a", "ctrl+x", "shift+delete", "ctrl+tab", "alt+left",
+            "ctrl+shift+0", "shift+home", "0", "minus",
+        ] {
+            assert!(checks_region(chord), "{chord}");
+        }
+        for chord in [
+            "tab", "shift+tab", "left", "right", "up", "down", "home", "end", "pageup",
+            "pagedown", "esc", "ctrl+plus", "ctrl++", "ctrl+minus", "ctrl+0",
+        ] {
+            assert!(!checks_region(chord), "{chord}");
+        }
+    }
+
+    #[test]
     fn approved_multi_click_is_one_batch_and_partial_delivery_only_releases() {
         for count in 1..=3 {
             let inputs = click_batch(12, 14, None, count);
+            for click in inputs.chunks_exact(2) {
+                let down = unsafe { click[0].Anonymous.mi };
+                assert!(down.dwFlags.contains(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE));
+                assert_eq!((down.dx, down.dy), (12, 14));
+            }
             let mut batches = vec![];
             deliver(&inputs, |events| {
                 batches.push(events.len());
@@ -1745,6 +1988,36 @@ mod tests {
             })
             .is_err());
             assert_eq!(attempts, [2 * count as usize, 1]);
+        }
+    }
+
+    #[test]
+    fn operator_keys_and_chords_are_one_batch() {
+        for (name, key) in [
+            ("VK_MULTIPLY", (0x6A, false)),
+            ("VK_ADD", (0x6B, false)),
+            ("VK_SUBTRACT", (0x6D, false)),
+            ("VK_DIVIDE", (0x6F, true)),
+            ("-", (0xBD, false)),
+            ("/", (0xBF, false)),
+            ("VK_OEM_2", (0xBF, false)),
+        ] {
+            assert_eq!(parse_chord(name), Ok(vec![key]));
+        }
+        assert_eq!(parse_chord("ctrl++"), Ok(vec![(0xA2, false), (0xBB, false)]));
+        assert_eq!(parse_chord("ctrl+/"), Ok(vec![(0xA2, false), (0xBF, false)]));
+        assert_eq!(parse_chord("shift+/"), Ok(vec![(0xA0, false), (0xBF, false)]));
+        assert_eq!(parse_chord("ctrl+slash"), parse_chord("ctrl+/"));
+        assert_eq!(parse_chord("shift+slash"), parse_chord("shift+/"));
+        let layout = |symbol| if symbol == '*' { 0x138 } else { 0x1BB };
+        assert_eq!(parse_chord_with_layout("*", layout), Ok(vec![(0xA0, false), (0x38, false)]));
+        assert_eq!(parse_chord_with_layout("+", layout), Ok(vec![(0xA0, false), (0xBB, false)]));
+        assert_eq!(parse_chord_with_layout("*", |_| 0xDC), Ok(vec![(0xDC, false)]));
+        assert!(parse_chord_with_layout("*", |_| -1).is_err());
+        assert_eq!(parse_vk("VK_NUMPAD8"), Some((0x68, false)));
+        assert_eq!(parse_vk("VK_DECIMAL"), Some((0x6E, false)));
+        for invalid in ["", "ctrl+", "ctrl++r", "ctrl+ctrl+x", "r+enter", "ctrl+unknown"] {
+            assert!(parse_chord(invalid).is_err());
         }
     }
 
@@ -1860,25 +2133,178 @@ mod tests {
     }
 
     #[test]
+    fn desktop_helpers_can_identify_their_own_input() {
+        // Windows process ids are multiples of four. Neighbouring helpers need distinct tags.
+        assert_ne!(input_tag(44), input_tag(48));
+        for pid in [4, 44, 48, std::process::id(), u32::MAX & !3] {
+            let tag = input_tag(pid);
+            assert_eq!(tag as u64 >> 32, 0, "tag {tag:#x} must survive 32-bit mouse truncation");
+            assert_eq!(tag >> 24, 0x44);
+        }
+        assert!(is_own_injection(injection_tag(), true));
+        assert!(!is_own_injection(injection_tag(), false), "physical input never passes as own");
+        assert!(!is_own_injection(input_tag(std::process::id() + 4), true));
+        let mouse = mouse_input(0, 0, 0, MOUSEEVENTF_MOVE);
+        assert_eq!(unsafe { mouse.Anonymous.mi.dwExtraInfo }, injection_tag());
+    }
+
+    // Struct checks cannot catch what Windows changes between SendInput and the hook.
+    // Send real tagged input through real low-level hooks and classify what they receive.
+    // The probe hooks swallow the events, so the cursor and focused app never see them.
+    #[test]
+    fn real_hooks_recognise_own_mouse_and_key_input() {
+        if std::env::var("DUDAN_REAL_DESKTOP_TEST").as_deref() != Ok("1") {
+            eprintln!("SKIPPED real hook check: requires DUDAN_REAL_DESKTOP_TEST=1 on a disposable desktop");
+            return;
+        }
+
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+        use windows::Win32::Foundation::{LRESULT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
+            UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
+            MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
+        };
+
+        const PROBE_VK: u32 = 0x87; // F24 has no default action in Windows.
+        static MOUSE_EXTRA: AtomicUsize = AtomicUsize::new(0);
+        static LEGACY_EXTRA: AtomicUsize = AtomicUsize::new(0);
+        static MOUSE_OWN: AtomicBool = AtomicBool::new(false);
+        static KEY_OWN: AtomicBool = AtomicBool::new(false);
+        static KEY_SEEN: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "system" fn mouse_probe(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if code >= 0 {
+                let ms = &*(l.0 as *const MSLLHOOKSTRUCT);
+                let injected = (ms.flags & LLMHF_INJECTED) != 0;
+                let low = ms.dwExtraInfo as u32;
+                if injected && low == injection_tag() as u32 {
+                    MOUSE_OWN.store(is_own_injection(ms.dwExtraInfo, injected), Ordering::SeqCst);
+                    MOUSE_EXTRA.store(ms.dwExtraInfo, Ordering::SeqCst);
+                    return LRESULT(1);
+                }
+                if injected && low == std::process::id() {
+                    LEGACY_EXTRA.store(ms.dwExtraInfo, Ordering::SeqCst);
+                    return LRESULT(1);
+                }
+            }
+            CallNextHookEx(None, code, w, l)
+        }
+
+        unsafe extern "system" fn key_probe(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if code >= 0 {
+                let kb = &*(l.0 as *const KBDLLHOOKSTRUCT);
+                let injected = (kb.flags & LLKHF_INJECTED).0 != 0;
+                if injected && kb.vkCode == PROBE_VK && kb.dwExtraInfo as u32 == injection_tag() as u32 {
+                    KEY_OWN.store(is_own_injection(kb.dwExtraInfo, injected), Ordering::SeqCst);
+                    KEY_SEEN.store(true, Ordering::SeqCst);
+                    return LRESULT(1);
+                }
+            }
+            CallNextHookEx(None, code, w, l)
+        }
+
+        let (ready, hooked) = mpsc::channel();
+        let pump = thread::spawn(move || unsafe {
+            let module = GetModuleHandleW(None).ok().map(Into::into);
+            let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_probe), module, 0).unwrap();
+            let key = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_probe), module, 0).unwrap();
+            ready.send(GetCurrentThreadId()).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+            let _ = UnhookWindowsHookEx(mouse);
+            let _ = UnhookWindowsHookEx(key);
+        });
+        let pump_thread = hooked.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // A zero-distance move never reaches low-level hooks. The probe swallows this one.
+        let mut legacy = mouse_input(1, 0, 0, MOUSEEVENTF_MOVE);
+        legacy.Anonymous.mi.dwExtraInfo =
+            ((0x4455_4441_u64 << 32) | u64::from(std::process::id())) as usize;
+        let inputs = [
+            mouse_input(1, 0, 0, MOUSEEVENTF_MOVE),
+            key_input(PROBE_VK as u16, 0, KEYBD_EVENT_FLAGS(0)),
+            key_input(PROBE_VK as u16, 0, KEYEVENTF_KEYUP),
+            legacy,
+        ];
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while sent > 0
+            && Instant::now() < deadline
+            && (MOUSE_EXTRA.load(Ordering::SeqCst) == 0 || !KEY_SEEN.load(Ordering::SeqCst))
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        unsafe {
+            let _ = PostThreadMessageW(pump_thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        pump.join().unwrap();
+
+        if sent == 0 {
+            // A locked or non-interactive session refuses injection. Nothing was proven.
+            eprintln!("SKIPPED real hook check: SendInput was refused by this session");
+            return;
+        }
+        eprintln!(
+            "hook saw own mouse tag {:#x}; a 64-bit tag {:#x} arrived as {:#x}",
+            MOUSE_EXTRA.load(Ordering::SeqCst),
+            (0x4455_4441_u64 << 32) | u64::from(std::process::id()),
+            LEGACY_EXTRA.load(Ordering::SeqCst),
+        );
+        assert_ne!(MOUSE_EXTRA.load(Ordering::SeqCst), 0, "mouse hook never saw the injected move");
+        assert!(MOUSE_OWN.load(Ordering::SeqCst), "own mouse input was classified as foreign");
+        assert!(KEY_SEEN.load(Ordering::SeqCst), "keyboard hook never saw the injected key");
+        assert!(KEY_OWN.load(Ordering::SeqCst), "own key input was classified as foreign");
+    }
+
+    #[test]
+    fn exact_start_menu_name_only_and_ambiguous_names_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("dudan-launch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let group = dir.join("Utilities");
+        std::fs::create_dir(&group).unwrap();
+        let shortcut = group.join("Paper Kite.lnk");
+        std::fs::write(&shortcut, []).unwrap();
+        std::fs::write(dir.join("Paper Kite.exe"), []).unwrap();
+        let roots = std::slice::from_ref(&dir);
+        assert_eq!(validate_launch_target("Paper KITE", roots).unwrap().shell_target, shortcut.to_str().unwrap());
+        for invalid in ["paper", "paper kite.lnk", "../paper kite", "paper kite;run", "paper kite.exe"] {
+            assert!(resolve_app(invalid, roots).is_err());
+        }
+        std::fs::write(dir.join("Paper Kite.lnk"), []).unwrap();
+        assert_eq!(resolve_app("paper kite", roots).unwrap_err(), "ambiguous app name");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn start_menu_merges_the_same_relative_shortcut_and_prefers_the_user_entry() {
+        let dir = std::env::temp_dir().join(format!("dudan-merged-launch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let roots = [dir.join("User"), dir.join("Common")];
+        let user = roots[0].join("Utilities").join("Paper Kite.lnk");
+        let common = roots[1].join("utilities").join("Paper Kite.LNK");
+        for path in [&user, &common] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, []).unwrap();
+        }
+        assert_eq!(resolve_app("paper kite", &roots).unwrap(), user.to_str().unwrap());
+        std::fs::write(roots[1].join("Paper Kite.lnk"), []).unwrap();
+        assert_eq!(resolve_app("paper kite", &roots).unwrap_err(), "ambiguous app name");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn launch_app_safety_validation_allows_safe_targets_and_rejects_injection() {
         for safe in [
             "https://github.com/MajesteitBart/dudan/pulls?state=open&sort=updated",
             "http://localhost:3000/test",
-            "ms-settings:",
-            "ms-settings:display",
-            "chrome",
-            "msedge",
-            "browser",
-            "notepad",
-            "kladblok",
-            "explorer",
-            "calc",
-            "wt",
-            "code",
-            "obsidian",
+            "https://example.org/collections?q=timber",
         ] {
             assert!(
-                validate_launch_target(safe).is_ok(),
+                validate_launch_target(safe, &[]).is_ok(),
                 "expected '{safe}' to be allowed"
             );
         }
@@ -1886,10 +2312,14 @@ mod tests {
         for dangerous in [
             "",
             "   ",
-            "cmd",
+            "ms-settings:",
             "cmd.exe",
+            "cmd",
             "powershell",
             "pwsh",
+            "mshta",
+            "custom:target",
+            "unknown application that is not installed",
             "notepad.exe & calc.exe",
             "notepad; whoami",
             "chrome | calc",
@@ -1904,10 +2334,10 @@ mod tests {
             "https://",
             "script.ps1",
             "run.bat",
-            "mshta",
+            "payload.lnk",
         ] {
             assert!(
-                validate_launch_target(dangerous).is_err(),
+                validate_launch_target(dangerous, &[]).is_err(),
                 "expected '{dangerous}' to be rejected"
             );
         }
@@ -1983,6 +2413,35 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_and_rearm_do_not_wait_for_a_stalled_dispatch() {
+        let guard = InputGuard::new();
+        guard.hooks_ready.store(true, Ordering::Release);
+        guard.begin_acting_for_generation(true, Some(11)).unwrap();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let current = &guard;
+            let stalled = scope.spawn(move || {
+                current.with_ownership(11, || {
+                    current.injecting.store(11, Ordering::Release);
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(2)).map_err(|_| "cancel blocked")?;
+                    assert!(!current.injection_live());
+                    Ok(())
+                })
+            });
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(guard.injection_live());
+            assert_eq!(guard.cancel_for_generation(Some(12)), 12);
+            assert!(!guard.injection_live());
+            assert!(guard.begin_acting_for_generation(true, Some(13)).unwrap());
+            resume.send(()).expect("cancel waited for the input worker");
+            stalled.join().unwrap().unwrap();
+            assert!(guard.check_action_allowed(Some(13)).is_ok());
+        });
+    }
+
+    #[test]
     fn cancellation_between_preflight_and_dispatch_never_delivers() {
         use std::sync::{Arc, Barrier};
         for iteration in 0..100 {
@@ -2034,6 +2493,76 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(releases, vec![0x0d, 0x10]);
+    }
+
+    #[test]
+    fn stroke_keeps_bends_and_validates_every_point_before_pressing() {
+        let bounds = (-100, 0, 200, 100);
+        let path = [(-50, 20), (10, 30), (40, 50), (-50, 20)];
+        let moves = stroke_moves(&path, bounds).unwrap();
+        assert_eq!(moves.len(), path.len() - 1);
+        for (event, &(x, y)) in moves.iter().zip(&path[1..]) {
+            let mouse = unsafe { event.Anonymous.mi };
+            assert_eq!(
+                (mouse.dx, mouse.dy),
+                to_abs_virtual_in_bounds(x, y, -100, 0, 200, 100)
+            );
+            assert_eq!(
+                mouse.dwFlags,
+                MOUSEEVENTF_MOVE
+                    | MOUSEEVENTF_ABSOLUTE
+                    | MOUSEEVENTF_VIRTUALDESK
+                    | MOUSEEVENTF_MOVE_NOCOALESCE
+            );
+        }
+        assert!(stroke_moves(&path[..1], bounds).is_err());
+        assert!(stroke_moves(&path[..2], bounds).is_ok());
+        assert!(stroke_moves(&[(0, 0); 64], bounds).is_ok());
+        assert!(stroke_moves(&[(0, 0); 65], bounds).is_err());
+        assert!(stroke_moves(&[(0, 0), (100, 0), (0, 0)], bounds).is_err());
+        assert!(stroke_moves(&[(i32::MAX, 0), (0, 0)], bounds).is_err());
+    }
+
+    #[test]
+    fn takeover_during_drag_releases_once_and_fences_the_pending_queue() {
+        let guard = InputGuard::new();
+        guard.hooks_ready.store(true, Ordering::Release);
+        guard.begin_acting_for_generation(true, Some(41)).unwrap();
+        let delivered = Mutex::new(vec![]);
+        let dispatch = |name| guard.with_ownership(41, || {
+            delivered.lock().unwrap().push(name);
+            Ok(())
+        });
+        let (queue, worker) = std::sync::mpsc::channel();
+        for event in ["drag", "click", "key"] {
+            queue.send(event).unwrap();
+        }
+        drop(queue);
+        dispatch("down").unwrap();
+        let (released, wait) = std::sync::mpsc::channel();
+        let current = &guard;
+        let result = with_release(
+            move || {
+                dispatch("move")?;
+                current.abort();
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                // New ownership cannot revive the old worker's queued steps.
+                current.begin_acting_for_generation(true, Some(42)).unwrap();
+                for event in worker {
+                    assert!(dispatch(event).is_err());
+                }
+                Err("cancelled".into())
+            },
+            || guard.check_action_allowed(Some(41)).is_err(),
+            || {
+                delivered.lock().unwrap().push("up");
+                released.send(()).unwrap();
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(*delivered.lock().unwrap(), ["down", "move", "up"]);
+        assert!(guard.check_action_allowed(Some(42)).is_ok());
     }
 
     #[test]
@@ -2099,6 +2628,7 @@ mod tests {
     #[test]
     fn multiline_type_newline_uses_shift_enter_not_bare_return() {
         let seq = line_break_inputs();
+        assert_eq!(seq.len(), 4);
         unsafe {
             assert_eq!(seq[0].Anonymous.ki.wVk.0, 0x10); // VK_SHIFT down
             assert_eq!(seq[0].Anonymous.ki.dwFlags.0, 0);
@@ -2132,8 +2662,8 @@ mod tests {
                 assert!(!down.dwFlags.contains(KEYEVENTF_KEYUP));
                 assert!(up.dwFlags.contains(KEYEVENTF_KEYUP));
                 assert!(!up.dwFlags.contains(KEYEVENTF_UNICODE));
-                assert_eq!(down.dwExtraInfo, DUDAN_EXTRA_INFO);
-                assert_eq!(up.dwExtraInfo, DUDAN_EXTRA_INFO);
+                assert_eq!(down.dwExtraInfo, injection_tag());
+                assert_eq!(up.dwExtraInfo, injection_tag());
             }
         }
 

@@ -82,7 +82,6 @@ val buildLiveHelper by tasks.registering(Exec::class) {
     }
 }
 tasks.processResources {
-    from(liveHelperDir.file("src/live-face.json"))
     from(rootProject.file("app/src/main/res/font")) { into("fonts") }
     if (OperatingSystem.current().isWindows) {
         dependsOn(buildLiveHelper)
@@ -132,6 +131,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.swing)
     implementation(libs.haze)
     implementation(libs.jna.platform)
+    implementation("org.jsoup:jsoup:1.24.1")
     implementation(libs.commonmark)
     implementation(libs.commonmark.ext.gfm.tables)
     implementation(libs.commonmark.ext.gfm.strikethrough)

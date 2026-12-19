@@ -7,7 +7,7 @@ use serde_json::json;
 use std::io::{self, BufRead};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn run() {
+pub fn run(control_thread: Option<u32>) {
     let stdout = StdoutWriter::spawn_stdout();
     let monitor = MonitorInfo {
         index: 0,
@@ -23,7 +23,9 @@ pub fn run() {
     };
     stdout.send(json!({
         "event": "ready", "version": env!("CARGO_PKG_VERSION"), "guard_version": 1,
+        "control_thread": control_thread,
         "fixture": "dudan-synthetic-smoke-v1",
+        "capabilities": ["frame_privacy"],
         "virtual_screen": {"x": monitor.x, "y": monitor.y, "width": monitor.width, "height": monitor.height},
         "monitors": [&monitor],
     }));
@@ -72,7 +74,7 @@ pub fn run() {
     stdout.shutdown();
 }
 
-fn frame(
+pub(crate) fn frame(
     mon: &MonitorInfo,
     id: u64,
     max_width: u32,
@@ -85,6 +87,7 @@ fn frame(
     let mut jpeg = Vec::new();
     Encoder::new(&mut jpeg, quality.clamp(1, 100)).encode(&rgb, width, height, ColorType::Rgb)?;
     Ok(FramePayload {
+        tile_hashes: crate::capture::tile_hashes(&rgb, width.into(), height.into()),
         foreground_hwnd: 42,
         frame_id: id,
         ts_ms: SystemTime::now()
@@ -106,6 +109,8 @@ fn frame(
         hash: "ab".repeat(32),
         backend: "foreground".into(),
         jpeg_b64: STANDARD.encode(jpeg),
+        masked_regions: 0,
+        whole_screen: false,
         windows: None,
         monitors: include_windows.then(|| vec![mon.clone()]),
     })

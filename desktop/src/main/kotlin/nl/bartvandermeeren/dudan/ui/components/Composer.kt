@@ -4,6 +4,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,12 +29,13 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.MicNone
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +55,8 @@ import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -93,7 +98,7 @@ data class Attachment(
     val file: PickedFile? = null,
 )
 
-/** One expanding pill composer shared by Today, active chats, and Quick Ask. */
+/** Today and active chats use the full editor. Quick Ask keeps a compact input. */
 @Composable
 fun Composer(
     text: String,
@@ -101,17 +106,13 @@ fun Composer(
     placeholder: String,
     attachments: List<Attachment>,
     onRemoveAttachment: (Attachment) -> Unit,
-    listening: Boolean,
-    voiceLevel: Float,
-    voiceText: String = "",
     busy: Boolean,
     queueEnabled: Boolean = false,
     onAddClick: (() -> Unit)?,
-    onMicClick: (() -> Unit)?,
-    onStopListening: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
-    onLiveClick: (() -> Unit)?,
+    compact: Boolean = false,
+    onSelection: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
     containerColor: Color = Palette.Composer,
     containerWash: Color = Color.Transparent,
@@ -124,37 +125,62 @@ fun Composer(
     skills: List<SkillInfo> = emptyList(),
     iris: Boolean = false,
 ) {
-    var cursor by remember { mutableStateOf(text.length) }
-    var field by remember { mutableStateOf(TextFieldValue(text, TextRange(cursor.coerceIn(0, text.length)))) }
+    var field by remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
     val value = if (field.text == text) field else TextFieldValue(text, TextRange(text.length))
     SideEffect {
         if (field != value) field = value
-        cursor = value.selection.end
     }
-    val query = remember(value.text, value.selection, skills) {
-        if (skills.isEmpty() || !value.selection.collapsed) null else SkillTags.queryAt(value.text, value.selection.start)
+    val focus = focusRequester ?: remember { FocusRequester() }
+    var focused by remember { mutableStateOf(false) }
+    // Compose can collapse the field selection when focus moves to a toolbar button.
+    var editingSelection by remember(text) { mutableStateOf(value.selection) }
+    val selection = if (focused) value.selection else editingSelection
+    var formatting by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(false) }
+    var preview by remember { mutableStateOf(false) }
+    fun change(next: TextFieldValue) {
+        field = next
+        if (next.text != text) onTextChange(next.text)
+    }
+    fun applyFormat(action: DraftFormat) {
+        change(value.copy(selection = selection).formatDraft(action))
+        focus.requestFocus()
+    }
+    val query = remember(value.text, value.selection, skills, preview) {
+        if (skills.isEmpty() || !value.selection.collapsed || preview) null else SkillTags.queryAt(value.text, value.selection.start)
     }
     val suggestions = remember(query, skills) { query?.let { SkillTags.suggest(it.text, skills) }.orEmpty() }
     val skillSlugs = remember(skills) { skills.mapTo(HashSet()) { SkillTags.slug(it.name) } }
     fun pickSkill(skill: SkillInfo) {
         val q = query ?: return
         val (completed, end) = SkillTags.complete(value.text, q, skill)
-        field = TextFieldValue(completed, TextRange(end))
-        onTextChange(completed)
+        change(TextFieldValue(completed, TextRange(end)))
+        focus.requestFocus()
     }
 
     val hasContent = text.isNotBlank() || attachments.isNotEmpty() || quote != null
-    val queue = queueEnabled && (busy || hasContent) && !listening
+    val queue = queueEnabled && (busy || hasContent)
     val accent = LocalAccent.current
     val focusColor = if (iris) Color(0xFFC6A9FF) else accent.soft
     val link = accent.soft
     val surface = if (LocalReduceTransparency.current) solidColor else containerColor.compositeOver(containerWash)
-    var focused by remember { mutableStateOf(false) }
+    SideEffect {
+        if (focused) editingSelection = value.selection
+        onSelection(focused && !preview && !value.selection.collapsed)
+    }
+    DisposableEffect(Unit) { onDispose { onSelection(false) } }
+    var resumeEditing by remember { mutableStateOf(false) }
+    LaunchedEffect(text.isEmpty()) {
+        if (text.isEmpty()) {
+            expanded = false
+            preview = false
+        }
+    }
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (quote != null || attachments.isNotEmpty() || (suggestions.isNotEmpty() && !listening)) {
+        if (quote != null || attachments.isNotEmpty() || suggestions.isNotEmpty()) {
             Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (suggestions.isNotEmpty() && !listening) {
+                if (suggestions.isNotEmpty()) {
                     SkillSuggestions(suggestions, onPick = ::pickSkill)
                 }
                 quote?.invoke()
@@ -179,158 +205,111 @@ fun Composer(
                 }
             }
         }
-        val compactQueue = LocalDensity.current.fontScale > 1.3f
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            val shape = RoundedCornerShape(22.dp)
-            Row(
-                Modifier.weight(1f)
-                    .clip(shape).background(surface)
-                    .then(if (focused && !listening) Modifier.border(1.5.dp, focusColor, shape) else Modifier),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                if (onAddClick != null) {
-                    PlainIconButton(
-                        Icons.Rounded.Add,
-                        stringResource(Res.string.action_add),
-                        onClick = onAddClick,
-                        modifier = Modifier.padding(start = 2.dp, bottom = 2.dp),
-                        size = 40.dp,
-                        iconSize = 20.dp,
-                    )
+        val shape = RoundedCornerShape(if (compact) 22.dp else 20.dp)
+        BoxWithConstraints(Modifier.fillMaxWidth().clip(shape).background(surface)
+            .border(if (focused) 1.5.dp else 1.dp, if (focused) focusColor else Palette.Outline, shape)) {
+            LaunchedEffect(preview) {
+                if (!preview && resumeEditing) {
+                    focus.requestFocus()
+                    resumeEditing = false
                 }
-                if (modelPicker != null) {
-                    Box(Modifier.padding(bottom = 4.dp, start = if (onAddClick == null) 8.dp else 0.dp)) {
-                        modelPicker()
-                    }
-                }
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .heightIn(min = 44.dp)
-                        .padding(start = if (onAddClick == null && modelPicker == null) 16.dp else 6.dp, end = 8.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (listening && voiceText.isNotBlank()) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                voiceText,
-                                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
-                                color = Palette.TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.StartEllipsis,
-                                modifier = Modifier.weight(1f).padding(vertical = 10.dp),
+            }
+            val small = maxWidth < 390.dp || LocalDensity.current.fontScale > 1.3f
+            val limit = when {
+                compact -> 152.dp
+                expanded -> maxHeight * .56f
+                else -> minOf(232.dp, maxHeight * .32f)
+            }.coerceAtLeast(48.dp)
+            val bounds = Modifier.fillMaxWidth().heightIn(min = if (expanded) limit else 0.dp, max = limit)
+            val draft: @Composable () -> Unit = {
+                if (preview) DraftPreview(text, bounds) else BasicTextField(
+                    value = value,
+                    onValueChange = ::change,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = Palette.TextPrimary, fontSize = 15.sp, lineHeight = 22.sp),
+                    visualTransformation = remember(skillSlugs, link) { DraftHighlight(skillSlugs, link) },
+                    cursorBrush = SolidColor(focusColor),
+                    minLines = if (compact) 1 else 2,
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    modifier = bounds.focusRequester(focus).onFocusChanged { focused = it.isFocused }
+                        .semantics { contentDescription = placeholder }
+                        .onPreviewKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown || value.composition != null) return@onPreviewKeyEvent false
+                            if (event.isCtrlPressed && !event.isAltPressed) {
+                                when (event.key) {
+                                    Key.B -> if (!value.selection.collapsed) applyFormat(DraftFormat.Bold) else return@onPreviewKeyEvent false
+                                    Key.I -> applyFormat(DraftFormat.Italic)
+                                    Key.V -> {
+                                        if (event.isShiftPressed) return@onPreviewKeyEvent false
+                                        val rich = clipboardMarkdown() ?: return@onPreviewKeyEvent false
+                                        change(value.insertDraft(rich))
+                                    }
+                                    else -> return@onPreviewKeyEvent false
+                                }
+                                return@onPreviewKeyEvent true
+                            }
+                            if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
+                            when {
+                                event.isShiftPressed -> change(value.lineBreak())
+                                suggestions.isNotEmpty() -> pickSkill(suggestions.first())
+                                hasContent && (!busy || queueEnabled) -> onSend()
+                            }
+                            true
+                        },
+                    decorationBox = { inner ->
+                        Box {
+                            if (text.isEmpty()) Text(
+                                placeholder,
+                                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp, lineHeight = 22.sp),
+                                color = Palette.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
-                            VoiceWaveform(voiceLevel, Modifier.padding(start = 4.dp).width(34.dp), bars = 12)
+                            inner()
                         }
-                    } else if (listening) {
-                        VoiceWaveform(voiceLevel, Modifier.padding(horizontal = 4.dp))
-                    } else {
-                        BasicTextField(
-                            value = value,
-                            onValueChange = {
-                                field = it
-                                if (it.text != text) onTextChange(it.text)
-                            },
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = Palette.TextPrimary, fontSize = 15.sp),
-                            visualTransformation = remember(skillSlugs, link) { SkillTagHighlight(skillSlugs, link) },
-                            cursorBrush = SolidColor(focusColor),
-                            maxLines = if (queueEnabled) 3 else 6,
-                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .onFocusChanged { focused = it.isFocused }
-                                .semantics { contentDescription = placeholder }
-                                // Enter picks the first suggested skill, or sends/queues; Shift+Enter inserts newline.
-                                .onPreviewKeyEvent { event ->
-                                    if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
-                                    if (event.isShiftPressed) return@onPreviewKeyEvent false
-                                    if (event.type == KeyEventType.KeyDown) {
-                                        when {
-                                            suggestions.isNotEmpty() -> pickSkill(suggestions.first())
-                                            hasContent && (!busy || queueEnabled) -> onSend()
-                                        }
-                                    }
-                                    true
-                                }
-                                .padding(vertical = 10.dp)
-                                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
-                            decorationBox = { inner ->
-                                Box {
-                                    if (text.isEmpty()) {
-                                        Text(
-                                            placeholder,
-                                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
-                                            color = Palette.TextSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    inner()
-                                }
-                            },
-                        )
-                    }
-                }
+                    },
+                )
+            }
+            val send: @Composable () -> Unit = {
+                if (busy) PlainIconButton(
+                    Icons.Rounded.Stop, stringResource(Res.string.action_stop), onStop, size = 38.dp, iconSize = 20.dp,
+                )
                 when {
-                    listening -> PlainIconButton(
-                        Icons.Rounded.Stop,
-                        stringResource(Res.string.action_stop_listening),
-                        onStopListening,
-                        modifier = Modifier.padding(end = 2.dp, bottom = 2.dp),
-                        size = 40.dp,
-                        iconSize = 20.dp,
-                    )
-                    busy && queue -> PlainIconButton(
-                        Icons.Rounded.Stop,
-                        stringResource(Res.string.action_stop),
-                        onStop,
-                        modifier = Modifier.padding(end = 2.dp, bottom = 2.dp),
-                        size = 40.dp,
-                        iconSize = 20.dp,
-                    )
-                    !busy && onMicClick != null -> PlainIconButton(
-                        Icons.Rounded.MicNone,
-                        stringResource(Res.string.action_voice),
-                        onMicClick,
-                        modifier = Modifier.padding(end = 2.dp, bottom = 2.dp),
-                        size = 40.dp,
-                        iconSize = 20.dp,
+                    queue -> QueueButton(accent.fill, accent.onFill, hasContent, small, onSend)
+                    hasContent && !busy -> CircleIconButton(
+                        Icons.Rounded.ArrowUpward, stringResource(Res.string.action_send),
+                        if (iris) focusColor else accent.fill, onSend, size = 38.dp,
+                        tint = if (iris) Color(0xFF261240) else accent.onFill,
                     )
                 }
             }
-            when {
-                queue -> QueueButton(accent.fill, accent.onFill, hasContent, compactQueue, onSend, Modifier.padding(bottom = 3.dp))
-                busy -> CircleIconButton(
-                    Icons.Rounded.Stop,
-                    stringResource(Res.string.action_stop),
-                    accent.fill,
-                    onStop,
-                    size = 38.dp,
-                    tint = accent.onFill,
-                    modifier = Modifier.padding(bottom = 3.dp),
-                )
-                listening || hasContent -> CircleIconButton(
-                    Icons.Rounded.ArrowUpward,
-                    stringResource(Res.string.action_send),
-                    if (iris) focusColor else accent.fill,
-                    onSend,
-                    size = 38.dp,
-                    tint = if (iris) Color(0xFF261240) else accent.onFill,
-                    modifier = Modifier.padding(bottom = 3.dp),
-                )
-                onLiveClick != null -> CircleIconButton(
-                    DudanIcons.Live,
-                    stringResource(Res.string.action_live),
-                    accent.fill,
-                    onLiveClick,
-                    size = 38.dp,
-                    tint = accent.onFill,
-                    modifier = Modifier.padding(bottom = 3.dp),
-                )
+            if (compact) {
+                Row(Modifier.fillMaxWidth().padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    modelPicker?.invoke()
+                    Box(Modifier.weight(1f).padding(horizontal = 10.dp)) { draft() }
+                    send()
+                }
+            } else {
+                Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 7.dp, top = 13.dp)) {
+                    Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) { draft() }
+                    if (formatting && !preview) FormatTools(::applyFormat)
+                    Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (onAddClick != null) PlainIconButton(
+                            Icons.Rounded.Add, stringResource(Res.string.action_add), onAddClick, size = 36.dp, iconSize = 21.dp,
+                        )
+                        DraftControls(
+                            formatting = formatting, expanded = expanded, preview = preview, hasText = text.isNotBlank(),
+                            onFormat = { formatting = !formatting; field = value.copy(selection = selection); focus.requestFocus() },
+                            onExpand = { expanded = !expanded; if (!preview) focus.requestFocus() },
+                            onPreview = {
+                                if (preview) {
+                                    field = value.copy(selection = editingSelection)
+                                    resumeEditing = true
+                                }
+                                preview = !preview
+                            },
+                        )
+                        Spacer(Modifier.weight(1f))
+                        send()
+                    }
+                }
             }
         }
     }

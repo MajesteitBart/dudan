@@ -28,7 +28,12 @@ object MonitorNavigator {
     }
 
     sealed interface InitialMonitorResolution {
-        data class Selected(val monitorIndex: Int, val reason: String) : InitialMonitorResolution
+        data class Selected(
+            val monitorIndex: Int,
+            val reason: String,
+            val hwnd: Long? = null,
+            val explicit: Boolean = false,
+        ) : InitialMonitorResolution
         data class Ambiguous(val candidates: List<HelperMonitor>, val question: String) : InitialMonitorResolution
     }
 
@@ -131,6 +136,10 @@ object MonitorNavigator {
             }
         }
     }
+
+    // Earlier goals and completed actions can refer to a different display.
+    fun latestInstruction(utterance: String) =
+        utterance.substringBefore("\nAlready done:").substringAfterLast("\nCorrection: ")
 
     fun looksLikeMonitorUtterance(utterance: String): Boolean {
         val norm = normalize(utterance)
@@ -248,7 +257,7 @@ object MonitorNavigator {
     /**
      * Picks the best initial monitor for a fresh command:
      * 1. Explicit monitor hint in the utterance ("op het linker scherm")
-     * 2. Visible window matching the app/title mentioned in the utterance
+     * 2. Open window matching the app/title mentioned in the utterance
      *    - Unambiguous single monitor -> capture that monitor right away
      *    - Ambiguous tie across 2+ monitors -> ask the user which screen they mean
      * 3. Active foreground window's monitor, then cursor monitor.
@@ -273,24 +282,21 @@ object MonitorNavigator {
 
         val norm = normalize(utterance)
         val explicit = resolveExplicitMonitor(
-            norm = norm,
+            norm = normalize(latestInstruction(utterance)),
             monitors = monitors,
             allowBareDirection = false,
             rejectPrevious = false,
             lastMonitor = null,
         )
         if (explicit != null && explicit.index !in rejectedMonitors) {
-            return InitialMonitorResolution.Selected(explicit.index, "utterance_monitor_hint")
+            return InitialMonitorResolution.Selected(explicit.index, "utterance_monitor_hint", explicit = true)
         }
 
-        // Match visible non-minimized windows to the app/target mentioned in the utterance.
-        val visibleWindows = windows.filter {
-            !it.minimized && it.width > 40 && it.height > 40 &&
-                it.monitorIndex in validIndices && it.monitorIndex !in rejectedMonitors
-        }
-        val scored = visibleWindows.mapNotNull { win ->
-            val match = scoreWindowMatch(norm, win)
-            if (match.score >= 10) Triple(win, match.score, match.displayName) else null
+        val scored = windows.filter {
+            it.monitorIndex in validIndices && it.monitorIndex !in rejectedMonitors
+        }.mapNotNull { win ->
+            val score = scoreWindowMatch(norm, win)
+            if (score > 0) Triple(win, score, win.process.substringBeforeLast('.').ifBlank { win.title.take(30) }) else null
         }
 
         if (scored.isNotEmpty()) {
@@ -304,6 +310,7 @@ object MonitorNavigator {
                 val win = bestPerMonitor[monIdx]!!.first
                 return InitialMonitorResolution.Selected(
                     monitorIndex = monIdx,
+                    hwnd = win.hwnd,
                     reason = "window '${win.process.ifBlank { win.title }}' is on Monitor $monIdx",
                 )
             }
@@ -327,48 +334,27 @@ object MonitorNavigator {
         return InitialMonitorResolution.Selected(fallback, "active_or_cursor_fallback")
     }
 
-    private data class WindowMatch(val score: Int, val displayName: String)
+    /** Keep requested windows in the planner's bounded lists even on a crowded desktop. */
+    internal fun forPlanner(goal: String, windows: List<HelperWindow>): List<HelperWindow> {
+        val norm = normalize(goal)
+        val scores = windows.associateWith { scoreWindowMatch(norm, it) }
+        return windows.sortedWith(compareByDescending<HelperWindow> { scores[it] }
+            .thenByDescending { it.focused }.thenByDescending { it.layer != "window" }
+            .thenBy { it.title.isBlank() }.thenBy { it.zOrder })
+    }
 
-    private fun scoreWindowMatch(normUtterance: String, win: HelperWindow): WindowMatch {
-        val procStem = win.process.substringBeforeLast('.').lowercase().trim()
-        val normTitle = normalize(win.title)
-        var score = 0
-        var displayName = win.process.substringBeforeLast('.').ifBlank { win.title.take(30) }
-
-        // Check known app alias table first for crisp, false-positive-free matching.
-        for (alias in APP_ALIASES) {
-            val winMatchesApp = alias.processMarkers.any { procStem.contains(it) || normTitle.contains(it) }
-            if (!winMatchesApp) continue
-            if (alias.utteranceKeywords.any { containsWholePhrase(normUtterance, it) }) {
-                score = maxOf(score, 12)
-                displayName = alias.label
-            }
-        }
-
-        // Generic process stem matching (e.g. "spotify", "figma", "notepad", "linear").
-        if (score == 0 && procStem.length >= 4 && procStem !in GENERIC_PROCESS_WORDS) {
-            val procTokens = procStem.split(Regex("""[^a-z0-9]+""")).filter { it.length >= 4 && it !in GENERIC_PROCESS_WORDS }
-            if (containsWholePhrase(normUtterance, procStem)) {
-                score = 10
-            } else if (procTokens.any { containsWholePhrase(normUtterance, it) }) {
-                score = 10
-            }
-        }
-
-        // Title-specific bonus disambiguates two windows of the same app (e.g. "Editor - App" vs "Editor - Docs").
-        if (score >= 10 && normTitle.isNotEmpty()) {
-            val utteranceTokens = normUtterance.split(' ')
-                .filter { it.length >= 4 && it !in GENERIC_UTTERANCE_STOPWORDS }
-            val titleTokens = normTitle.split(' ')
-                .filter { it.length >= 4 && it !in GENERIC_UTTERANCE_STOPWORDS }
-                .toSet()
-            val extraMatches = utteranceTokens.count { tok ->
-                tok in titleTokens && !procStem.contains(tok)
-            }
-            score += extraMatches * 4
-        }
-
-        return WindowMatch(score, displayName)
+    private fun scoreWindowMatch(norm: String, win: HelperWindow): Int {
+        val process = normalize(win.process.substringBeforeLast('.'))
+        val title = normalize(win.title)
+        // An incidental word in a background title must not redirect a control request.
+        val words = norm.split(' ').filter { it.length >= 4 && it !in GENERIC_UTTERANCE_STOPWORDS }.distinct()
+        val byProcess = process.length >= 3 && process !in GENERIC_PROCESS_WORDS && containsWholePhrase(norm, process)
+        val byTitle = title.length >= 3 && containsWholePhrase(norm, title)
+        val parts = title.split(' ').toSet()
+        val shared = words.count { it in parts && it !in GENERIC_PROCESS_WORDS }
+        if (!byProcess && !byTitle && shared < 2) return 0
+        val front = win.layer != "window" && !win.minimized && win.focused
+        return shared * 4 + (if (byProcess) 12 else 0) + (if (byTitle) 16 else 0) + (if (front) 2 else 0)
     }
 
     private fun resolveExplicitMonitor(
@@ -505,35 +491,6 @@ object MonitorNavigator {
         if (haystack.isEmpty() || phrase.isEmpty()) return false
         return Regex("""(?:^|\s)${Regex.escape(phrase)}(?:$|\s)""").containsMatchIn(haystack)
     }
-
-    private data class AppAlias(
-        val label: String,
-        val processMarkers: List<String>,
-        val utteranceKeywords: List<String>,
-    )
-
-    private val APP_ALIASES = listOf(
-        AppAlias("T3 Code", listOf("t3 code", "t3code"), listOf("t3 code", "t3code", "t3")),
-        AppAlias("Obsidian", listOf("obsidian"), listOf("obsidian")),
-        AppAlias("Zen", listOf("zen"), listOf("zen", "zen browser")),
-        AppAlias("Outlook", listOf("olk", "outlook"), listOf("outlook", "mail")),
-        AppAlias("Chrome", listOf("chrome"), listOf("chrome", "google chrome")),
-        AppAlias("Edge", listOf("msedge", "microsoft edge"), listOf("edge", "microsoft edge")),
-        AppAlias("Firefox", listOf("firefox"), listOf("firefox")),
-        AppAlias("VS Code", listOf("visual studio code"), listOf("vs code", "vscode", "visual studio code")),
-        AppAlias("Word", listOf("winword", "microsoft word"), listOf("word", "microsoft word")),
-        AppAlias("Excel", listOf("excel"), listOf("excel")),
-        AppAlias("PowerPoint", listOf("powerpnt", "powerpoint"), listOf("powerpoint")),
-        AppAlias("Slack", listOf("slack"), listOf("slack")),
-        AppAlias("Mattermost", listOf("mattermost"), listOf("mattermost")),
-        AppAlias("Teams", listOf("ms-teams", "teams"), listOf("teams", "microsoft teams")),
-        AppAlias("WhatsApp", listOf("whatsapp"), listOf("whatsapp")),
-        AppAlias("Telegram", listOf("telegram"), listOf("telegram")),
-        AppAlias("Spotify", listOf("spotify"), listOf("spotify")),
-        AppAlias("Terminal", listOf("windowsterminal", "powershell", "cmd"), listOf("terminal", "powershell")),
-        AppAlias("Notepad", listOf("notepad"), listOf("notepad", "kladblok")),
-        AppAlias("Dudan", listOf("dudan"), listOf("dudan app")),
-    )
 
     private val NUMBERED_MONITOR_REGEX = Regex("""\b(monitor|scherm|beeldscherm|screen|display)\s*(?:nummer|number|nr|no)?\s*(\d+)\b""")
     private val MONITOR_NOUN_REGEX = Regex("""\b(monitor|monitoren|monitors|scherm|schermen|beeldscherm|beeldschermen|hoofdscherm|screen|screens|display|displays)\b""")

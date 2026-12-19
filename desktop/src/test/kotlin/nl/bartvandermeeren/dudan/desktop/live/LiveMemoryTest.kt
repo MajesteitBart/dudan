@@ -30,7 +30,7 @@ class LiveMemoryTest {
         val memory = LiveMemory()
         memory.steer("start", "Write a summary")
         val first = memory.task
-        val page = HelperFrame(activeWindow = "Browser", foregroundHwnd = 1, jpegB64 = "page")
+        val page = HelperFrame(activeWindow = "Browser", foregroundHwnd = 1, jpegB64 = "page").asMaskedFixture()
         first.source = page
         assertNull(first.sourceFor(page.copy(jpegB64 = "scrolled")))
         assertEquals("page", first.sourceFor(page.copy(activeWindow = "Notes", jpegB64 = "editor")))
@@ -181,6 +181,56 @@ class LiveMemoryTest {
         assertFalse(memory.context().contains("prepare report"))
     }
 
+    // Regression for the 18 December one-shot run: after a takeover, every new task was
+    // merged into the stopped Dom Tower goal as "Keep unfinished parts of".
+    @Test fun stoppedGoalBecomesContextAndNewInstructionsNeverMergeIntoIt() {
+        val memory = LiveMemory()
+        memory.steer("start", "Open the Dom Tower article")
+        memory.add("user", "\nOpen the Dom Tower article")
+        memory.steer("correct", "Then highlight how tall the tower is")
+        memory.add("user", "\nThen highlight how tall the tower is")
+        memory.task.recordInput("press ctrl+l")
+        memory.task.beginInput("click 586 345 \"Dom Tower link\"")
+
+        memory.pause()
+
+        assertFalse(memory.hasGoal())
+        val context = Json.parseToJsonElement(memory.context()).jsonObject
+        assertEquals("", context.getValue("goal").jsonPrimitive.content)
+        assertEquals("", context.getValue("correction").jsonPrimitive.content)
+        assertEquals("Idle", context.getValue("operator").jsonPrimitive.content)
+        val paused = context.getValue("paused_goal").jsonPrimitive.content
+        for (part in listOf("Dom Tower article", "highlight", "press ctrl+l", "interrupted, outcome unknown")) {
+            assertTrue("$part missing from $paused", paused.contains(part))
+        }
+        assertTrue(memory.plannerContext("").contains("not the current goal"))
+        assertEquals("", memory.task.progress())
+        assertTrue(memory.recent().last().startsWith("Dudan: \nStopped by the user before finishing"))
+
+        // The next instruction stands alone and the planner sees only what was said for it.
+        val next = checkNotNull(memory.steer("start", "Open the Python tutorial"))
+        memory.add("user", "\nOpen the Python tutorial")
+        assertEquals("Open the Python tutorial", next.instruction)
+        assertEquals(listOf("user: \nOpen the Python tutorial"), memory.recentForGoal())
+        assertTrue(memory.recent().any { it.contains("Dom Tower") })
+        memory.add("user", "\nand zoom in")
+        assertEquals(listOf("user: \nOpen the Python tutorial\nand zoom in"), memory.recentForGoal())
+
+        // A correction after a normal finish still refines the finished goal.
+        memory.operator("Opened the tutorial")
+        val refined = checkNotNull(memory.steer("correct", "No, the other window"))
+        assertTrue(refined.instruction.startsWith("Keep unfinished parts of: Open the Python tutorial"))
+
+        // Confirmed input replaces its uncertain marker.
+        memory.task.beginInput("press enter")
+        memory.task.finishInput("press enter")
+        assertEquals("press enter", memory.task.progress())
+
+        memory.steer("cancel", "")
+        assertFalse(memory.context().contains("Dom Tower"))
+        assertFalse(memory.plannerContext("").contains("not the current goal"))
+    }
+
     @Test fun successiveRefinementsSurviveAnIndependentHandoff() {
         val memory = LiveMemory()
         memory.accept(directive(0, "start", "prepare report"))
@@ -259,15 +309,97 @@ class LiveMemoryTest {
         assertEquals("", memory.workingSummary())
     }
 
+    @Test fun outboundAnchorsAreScopedToTheCurrentWindowAndDocument() {
+        val memory = LiveMemory()
+        val frame = HelperFrame(activeWindow = "Earlier draft", foregroundHwnd = 27, imageWidth = 80, imageHeight = 80)
+        memory.recordAnchor(memory.task, frame, HelperRect(1, 2, 3, 4), "Review text")
+        memory.recordLocation("Background draft", hwnd = 28)
+        memory.recordLocation(frame.activeWindow, hwnd = frame.foregroundHwnd)
+        assertFalse("Background draft" in memory.plannerContext("", frame))
+        assertFalse("Earlier draft" in memory.plannerContext("", frame.copy(activeWindow = "Another draft")))
+        assertTrue("Review text" in memory.plannerContext("", frame))
+        assertFalse("Review text" in memory.plannerContext("", frame.copy(foregroundHwnd = 28)))
+        assertFalse("Review text" in memory.plannerContext("", frame.copy(activeWindow = "Another draft")))
+        assertFalse("Review text" in memory.context(includeLocations = false))
+    }
+
+    @Test fun steeringAndConfirmedControlsSurviveRollOffWithoutCarryingScreenAnchorsAcrossConsent() {
+        val memory = LiveMemory()
+        val view = HelperFrame(activeWindow = "Orchard", monitorIndex = 2, jpegB64 = "private-pixels")
+        val button = HelperUiElement(77, "Harvest", "button", centerX = 155, centerY = 91)
+        memory.steer("start", "Prepare the chart")
+        memory.rememberQuestion("Which year should I include?")
+        assertTrue(memory.workingSummary().contains("Which year"))
+        memory.steer("correct", "Only the last complete year")
+        assertFalse(memory.workingSummary().contains("Which year"))
+        memory.recordVisualTarget(memory.task, view, LiveCommand.ClickElement(77), listOf(button))
+        memory.recordAnchor(memory.task, view, HelperRect(4, 8, 24, 48))
+        memory.recordActiveThread("topic", "Crop yields")
+        memory.recordOpenTask("Choose a reviewer")
+        memory.steer("start", "Check the totals")
+        repeat(40) {
+            memory.add("user", "Check row $it")
+            memory.add("Dudan", "Looked at row $it")
+        }
+        val summary = memory.plannerContext("")
+        for (detail in listOf("Only the last complete year", "Harvest", "Orchard", "M2 4,8 24x48", "topic:Crop yields", "Choose a reviewer")) {
+            assertTrue("Missing $detail from $summary", detail in summary)
+        }
+        assertFalse(summary.contains("private-pixels"))
+        val oldTask = memory.task
+        memory.clearScreenMemory()
+        memory.recordVisualTarget(oldTask, view, LiveCommand.ClickElement(77), listOf(button))
+        assertFalse(memory.workingSummary().contains("Orchard"))
+        assertFalse(memory.context().contains("Harvest"))
+        assertTrue(memory.context().contains("Crop yields"))
+        memory.clear()
+        assertTrue(memory.workingSummary().isBlank())
+    }
+
+    @Test fun anHourOfChangingTasksKeepsEveryCategoryAndAFlatPlannerPrompt() {
+        val memory = LiveMemory()
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false)
+        val view = HelperFrame(activeWindow = "Chart", jpegB64 = "local-only")
+        val sizes = mutableListOf<Int>()
+        // One exchange every five seconds. Fixed width labels isolate growth from input length.
+        repeat(720) { turn ->
+            val id = turn.toString().padStart(3, '0')
+            val goal = "Check column $id"
+            memory.steer("start", goal)
+            memory.add("user", goal)
+            memory.steer("correct", "Keep draft $id")
+            memory.add("user", "\nKeep draft $id")
+            memory.recordDecision("Choice $id " + "x".repeat(145))
+            memory.recordOpenTask("Review $id")
+            memory.recordReference("Range $id")
+            memory.recordAnchor(memory.task, view, HelperRect(15, 20, 90, 80), "Series $id")
+            memory.recordLocation("Sheet $id")
+            memory.recordActiveThread("work-$id", "Verify data $id")
+            memory.add("Dudan", "Checked column $id")
+            val summary = memory.plannerContext("Running") + "\nRecent conversation for reference only: " +
+                memory.recentForGoal().takeLast(5).joinToString("\n")
+            val request = PlannerRequest(goal, view, emptyList(), emptyList(), 1, sessionSummary = summary)
+            val prompt = StreamingPlanner.SYSTEM_INSTRUCTIONS + planner.buildUserContext(request)
+            sizes += prompt.toByteArray().size
+            assertFalse("local-only" in prompt)
+            for (item in listOf("Choice $id", "Review $id", "Range $id", "Series $id", "Sheet $id", "work-$id")) {
+                assertTrue(item in summary)
+            }
+        }
+        assertEquals(1, sizes.drop(12).distinct().size)
+        println("Vision planner text bytes at turns 1/120/360/720: " + listOf(0, 119, 359, 719).map { sizes[it] })
+        planner.close()
+    }
+
     @Test fun terraDefaultPriorityApiKeyAuthAndAdaptiveReasoning() {
         assertEquals("gpt-6.1-terra", LivePrefs.DEFAULT_PLANNER_MODEL)
         assertEquals("gpt-6.1-terra", LivePrefs().plannerModel)
 
-        // Adaptive reasoning effort: Terra uses none on iteration 1 and low on retry/iteration >= 2; Astra uses low.
-        assertEquals("none", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "auto", iteration = 1))
-        assertEquals("low", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "auto", iteration = 2))
-        assertEquals("low", StreamingPlanner.resolveReasoningEffort("gpt-6.3-astra", "auto", iteration = 1))
-        assertEquals("medium", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "medium", iteration = 1))
+        // Only a stall raises automatic Terra effort.
+        assertEquals("none", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "auto", stalled = false))
+        assertEquals("low", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "auto", stalled = true))
+        assertEquals("low", StreamingPlanner.resolveReasoningEffort("gpt-6.3-astra", "auto", stalled = false))
+        assertEquals("medium", StreamingPlanner.resolveReasoningEffort("gpt-6.1-terra", "medium", stalled = false))
 
         val chatGpt = ChatGptAuth(
             clientId = "app_1",
@@ -299,6 +431,42 @@ class LiveMemoryTest {
         // Non-OpenAI origin -> never leak ChatGPT OAuth token.
         val customOrigin = priorityBoth.copy(plannerBaseUrl = "https://openrouter.ai/api/v1", plannerServiceTier = "default")
         assertEquals("sk-priority-key", StreamingPlanner.resolveDefaultBearerToken(customOrigin))
+    }
+
+    @Test fun firstPlanDoesNotQueueBehindTheWebSocketHandshake() = runBlocking {
+        val server = MockWebServer()
+        val warming = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.getHeader("Upgrade") != null) {
+                    warming.complete(Unit)
+                    release.await(5, TimeUnit.SECONDS)
+                    return MockResponse().setResponseCode(503)
+                }
+                return MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done \\\"Ready\\\"\\n\"}\n\n" +
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                )
+            }
+        }
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val planner = StreamingPlanner(http = OkHttpClient(), preferWebSocket = true)
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "test", plannerBaseUrl = server.url("/v1").toString())
+        val handshake = async { planner.prewarm(prefs) }
+        try {
+            withTimeout(3_000) { warming.await() }
+            val request = PlannerRequest("look", HelperFrame(jpegB64 = "AA==").asMaskedFixture(), emptyList(), emptyList(), 1)
+            val events = withTimeout(1_500) { planner.streamPlan(request, prefs).toList() }
+            assertFalse(handshake.isCompleted)
+            assertEquals("sse", events.filterIsInstance<PlannerEvent.Complete>().single().transport)
+            assertEquals(2, server.requestCount)
+        } finally {
+            release.countDown()
+            handshake.join()
+            planner.close()
+            server.shutdown()
+        }
     }
 
     @Test fun prewarmedWebSocketSurvivesCancellationWithResponseCancelAndSendsUiaAndVisualContext() = runBlocking {
@@ -364,7 +532,7 @@ class LiveMemoryTest {
             assertTrue(planner.isWebSocketWarm)
             assertEquals(1, upgrades.get())
 
-            val frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 1920, screenHeight = 1080, jpegB64 = "AA==")
+            val frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 1920, screenHeight = 1080, jpegB64 = "AA==").asMaskedFixture()
             val req1 = PlannerRequest(
                 goal = "open marktplaats",
                 frame = frame,
@@ -390,7 +558,7 @@ class LiveMemoryTest {
             withTimeout(2_000L) { cancelReceived.await() }
             assertTrue("WebSocket must stay warm across mid-stream cancellation", planner.isWebSocketWarm)
 
-            // 3. Turn 2 (iteration 2 -> effort=low) reuses the EXACT SAME WS and never sees stale Turn 1 commands!
+            // 3. Turn 2 (healthy progress) reuses the EXACT SAME WS and never sees stale Turn 1 commands!
             val req2 = req1.copy(goal = "open github instead", iteration = 2, imageDetail = "auto")
             val turn2Events = planner.streamPlan(req2, prefs).toList()
             planner.close()
@@ -406,16 +574,20 @@ class LiveMemoryTest {
             assertEquals("none", p1["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
             assertEquals("priority", p1["service_tier"]!!.jsonPrimitive.content)
             val content1 = p1["input"]!!.jsonArray[0].jsonObject["content"]!!.jsonArray
+            assertEquals(listOf("input_text", "input_text", "input_image"),
+                content1.map { it.jsonObject.getValue("type").jsonPrimitive.content })
             val text1 = content1[0].jsonObject["text"]!!.jsonPrimitive.content
-            assertTrue(text1.contains("[4] Edit \"Address bar\""))
-            assertTrue(text1.contains("2s gap missing"))
+            val latest = content1[1].jsonObject["text"]!!.jsonPrimitive.content
+            assertFalse(text1.contains("Address bar"))
+            assertTrue(latest.contains("[4] Edit \"Address bar\""))
+            assertTrue(latest.contains("2s gap missing"))
             assertTrue(text1.contains("Whenever I say next"))
-            assertEquals("low", content1[1].jsonObject["detail"]!!.jsonPrimitive.content)
+            assertEquals("low", content1.last().jsonObject["detail"]!!.jsonPrimitive.content)
 
             val p2 = createPayloads[1]
-            assertEquals("low", p2["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
+            assertEquals("none", p2["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
             val content2 = p2["input"]!!.jsonArray[0].jsonObject["content"]!!.jsonArray
-            assertEquals("auto", content2[1].jsonObject["detail"]!!.jsonPrimitive.content)
+            assertEquals("auto", content2.last().jsonObject["detail"]!!.jsonPrimitive.content)
 
             val cmds2 = turn2Events.filterIsInstance<PlannerEvent.Command>().map { it.command }
             assertEquals(listOf(LiveCommand.LaunchApp("https://github.com"), LiveCommand.Done("Opened")), cmds2)
@@ -498,7 +670,7 @@ class LiveMemoryTest {
         assertFalse(requiresLiveApproval(LiveCommand.Click(320, 180, label = ""), ActionRisk.Safe, "Zen Browser"))
         assertFalse(requiresLiveApproval(LiveCommand.Click(320, 180, label = "Search box"), ActionRisk.Safe, "Zen Browser"))
         assertFalse(requiresLiveApproval(LiveCommand.ClickElement(4, label = "Open issue"), ActionRisk.Safe, "GitHub"))
-        assertFalse(requiresLiveApproval(LiveCommand.Press("ctrl+enter"), ActionRisk.Safe, "Excalidraw"))
+        assertTrue(requiresLiveApproval(LiveCommand.Press("ctrl+enter"), ActionRisk.Safe, "Unknown editor"))
 
         // Genuinely sensitive / irreversible actions ALWAYS require explicit approval.
         assertTrue(requiresLiveApproval(LiveCommand.Click(320, 180, label = "Send email"), ActionRisk.Safe, "Outlook"))

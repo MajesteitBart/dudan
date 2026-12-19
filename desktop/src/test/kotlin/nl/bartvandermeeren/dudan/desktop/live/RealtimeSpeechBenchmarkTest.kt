@@ -6,9 +6,17 @@ import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -21,6 +29,7 @@ import okio.ByteString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.ceil
 
 /**
  * Repeatable synthetic and localhost loopback timing comparison between the original `14933d3`
@@ -35,6 +44,7 @@ import org.junit.Test
  * - Remote OpenAI provider latency (network RTT + `gpt-live-transcribe` inference under
  *   `delay = "minimal"` vs `"low"`) is NOT measured here because live/paid API calls are excluded.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class RealtimeSpeechBenchmarkTest {
     private companion object {
         val SPEECH_FRAME = ByteArray(FRAME_BYTES) { if (it % 2 == 0) 0 else -8 }
@@ -143,7 +153,7 @@ class RealtimeSpeechBenchmarkTest {
             mic.capture(frame)
         }
 
-        fun runCase(case: UtteranceCase, useFastEarlyAction: Boolean): CaseMetrics {
+        fun runCase(case: UtteranceCase, useFastEarlyAction: Boolean, reportCandidate: Boolean = true): CaseMetrics {
             val startSentIndex = sent.size
             val startChars = totalSentChars
             val startEventsIndex = events.size
@@ -178,19 +188,41 @@ class RealtimeSpeechBenchmarkTest {
 
             val caseEvents = events.drop(startEventsIndex)
             val finalPair = caseEvents.first { it.second is SpeechEvent.Final }
-            val firstActionableMs = if (useFastEarlyAction) {
+            val early = if (useFastEarlyAction) {
                 caseEvents.firstOrNull { (_, ev) ->
                     ev is SpeechEvent.Partial && ev.stableClause.isNotBlank()
-                }?.first ?: finalPair.first
-            } else {
-                // Legacy 14933d3 only displayed raw partials; routing waited for Final.
-                finalPair.first
-            }
+                }
+            } else null
+            val firstActionableMs = early?.first ?: finalPair.first
+            val fromMarkMs = firstActionableMs - (speechStartMs + case.earliestActionableMs)
+            assertTrue("${case.id}: candidate preceded the safe-to-act mark by ${-fromMarkMs} ms", fromMarkMs >= 0)
             val caseSent = sent.drop(startSentIndex)
             val appends = caseSent.count { it.second.requiredText("type") == "input_audio_buffer.append" }
+            // A proposed clause is a speech signal only. Never count it as a desktop action.
+            val clause = (early?.second as? SpeechEvent.Partial)?.stableClause
+            val candidate = clause ?: (finalPair.second as SpeechEvent.Final).text
+            val matches = candidate.trimEnd(' ', '.', ',', '?', '!').equals(
+                (if (clause == null) case.finalText else case.expectedEarlyClause).trimEnd(' ', '.', ',', '?', '!'),
+                ignoreCase = true,
+            )
+            if (reportCandidate) println("DUDAN_BENCH " + buildJsonObject {
+                put("id", case.id)
+                put("variant", if (useFastEarlyAction) "adaptive" else "fixed")
+                put("group", "clause-${case.kind}")
+                put("correct", matches)
+                put("metrics", buildJsonObject {
+                    if (matches) {
+                        put("candidateFromMarkMs", fromMarkMs)
+                        put("candidateFromEndMs", firstActionableMs - speechEndMs)
+                    }
+                    put("commitFromEndMs", commitTs - speechEndMs)
+                    put("finalFromEndMs", finalPair.first - speechEndMs)
+                    put("appendFrames", appends)
+                })
+            })
             return CaseMetrics(
                 id = case.id,
-                firstActionableFromEarliestMs = firstActionableMs - (speechStartMs + case.earliestActionableMs),
+                firstActionableFromEarliestMs = fromMarkMs,
                 firstActionableFromEndMs = firstActionableMs - speechEndMs,
                 commitFromEndMs = commitTs - speechEndMs,
                 finalFromEndMs = finalPair.first - speechEndMs,
@@ -203,10 +235,199 @@ class RealtimeSpeechBenchmarkTest {
 
     private fun summarize(values: List<Long>): SummaryStats {
         val sorted = values.sorted()
-        val median = sorted[sorted.size / 2]
-        val p95Index = ((sorted.size - 1) * 0.95).toInt().coerceIn(0, sorted.lastIndex)
+        val median = (sorted[(sorted.size - 1) / 2] + sorted[sorted.size / 2]) / 2
+        val p95Index = ceil(sorted.size * 0.95).toInt() - 1
         val mean = sorted.sum() / sorted.size
         return SummaryStats(sorted.size, median, sorted[p95Index], mean)
+    }
+
+    // Marks and intended windows are fixture labels, independent of the recognized text.
+    // An absent target means that no partial may trigger even a window switch.
+    private data class RoutingFixture(
+        val id: String,
+        val end: Long,
+        val deltas: List<TimedDelta>,
+        val mark: Long? = null,
+        val target: String? = null,
+        val finalizeMs: Long = 80,
+    )
+
+    private data class RoutingSample(
+        val fromMark: Long?, val lead: Long?, val final: Long,
+        val interruptedAt: Long?, val withdrawn: Boolean,
+    )
+
+    /** Real VAD, wire decoder and LiveConversation with synthetic audio, server and desktop. */
+    private suspend fun TestScope.replay(
+        fixture: RoutingFixture, finalOnly: Boolean, alreadyWorking: Boolean = false,
+    ): RoutingSample {
+        val case = UtteranceCase(
+            fixture.id, "mixed", "routing", fixture.end, fixture.mark ?: 0L,
+            fixture.deltas, fixture.deltas.joinToString("") { it.text }, "",
+        )
+        val (onset, events) = SyntheticHarness(RealtimeSpeechConfig(), fixture.finalizeMs).use { harness ->
+            val start = harness.nowMs
+            harness.runCase(case, useFastEarlyAction = !finalOnly, reportCandidate = false)
+            start to harness.events.toList()
+        }
+        val windows = listOf("Atlas", "Mosaic", "Cedar").mapIndexed { index, name ->
+            HelperWindow(index + 1L, name, "$name.exe")
+        }
+        val helper = FakeLiveHelper(allWindows = windows).apply { start() }
+        val startTime = testScheduler.currentTime
+        fun clock() = testScheduler.currentTime - startTime
+        val proposed = mutableListOf<Pair<Long, String>>()
+        var routed: Long? = null
+        var working = false
+        var interruptedAt: Long? = null
+        var withdrawn = false
+        lateinit var emit: (SpeechEvent) -> Unit
+        val conversation = LiveConversation(
+            backgroundScope, helper, LiveMemory(),
+            factory = { _, callback ->
+                emit = callback
+                object : RealtimeSpeech {
+                    override fun start() = callback(SpeechEvent.Ready)
+                    override fun close() {}
+                }
+            },
+            gate = object : DecisionBackend {
+                override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
+                    delay(175) // Simulated decision round trip, in the same time domain as speech.
+                    val clause = (input.conversation?.stableClause ?: input.utterance).trimEnd(' ', '.', ',')
+                    val target = LocalCommandGrammar.localFocusTarget(clause)
+                        ?: clause.substringAfter("Open ", "").takeIf { clause.startsWith("Open ") }
+                    if (windows.none { it.title.equals(target, ignoreCase = true) }) {
+                        return DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.Ignore)
+                    }
+                    return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe,
+                        intent = if (input.acting) ConversationIntent.Replace else ConversationIntent.Start)
+                }
+            },
+            approvals = LiveApprovals(), acting = { working },
+            release = {
+                if (working) interruptedAt = clock()
+                working = false
+            },
+            execute = { _, _ -> check(routed != null) { "A partial started a desktop task" } },
+            focus = { window, _ -> if (routed == null) proposed += clock() to window.title },
+            executeLocal = { action, _ ->
+                if (routed == null) {
+                    val command = (action as? LocalActionResult.Commands)?.commands?.singleOrNull()
+                    val target = (command as? LiveCommand.FocusWindow)?.query
+                    proposed += clock() to (target ?: "unexpected action")
+                }
+                LocalActionOutcome.Ready
+            },
+            answer = { _, _ -> "" }, nowMs = ::clock,
+            trace = {
+                if (it == "turn.1.final") routed = clock()
+                if (it == "turn.withdrawn") withdrawn = true
+            },
+        )
+        try {
+            conversation.start(LivePrefs(enabled = true, openAiApiKey = "fixture"), shareImmediately = true)
+            runCurrent()
+            check(conversation.state.value.sharing)
+            working = alreadyWorking
+            for ((at, event) in events) {
+                if (event == SpeechEvent.Ready || finalOnly && event is SpeechEvent.Partial) continue
+                testScheduler.advanceTimeBy(at - onset - clock())
+                emit(event)
+                runCurrent()
+            }
+        } finally {
+            working = false // Closing the session must not count as a spoken interruption.
+            conversation.stop()
+        }
+        val expected = if (finalOnly) null else fixture.target
+        assertEquals(fixture.id, listOfNotNull(expected), proposed.map { it.second })
+        val first = proposed.singleOrNull()?.first
+        val sample = RoutingSample(
+            first?.minus(checkNotNull(fixture.mark)), first?.minus(fixture.end),
+            checkNotNull(routed) { "Missing final routing for ${fixture.id}" } - fixture.end,
+            interruptedAt, withdrawn,
+        )
+        if (!finalOnly) println("Synthetic component timing simulation (175 ms decision delay, no live provider) ${fixture.id} $sample")
+        return sample
+    }
+
+    @Test fun punctuatedInterruptionReleasesWorkOnTheFirstDelta() = runTest {
+        // Independent labels for when the listener can recognize the interruption.
+        val cases = listOf(
+            RoutingFixture("stop", 360, listOf(TimedDelta(420, "Stop.")), mark = 300),
+            RoutingFixture("wait", 420, listOf(TimedDelta(500, "Wait.")), mark = 360),
+        )
+        val delays = cases.map { fixture ->
+            val sample = replay(fixture, finalOnly = false, alreadyWorking = true)
+            val released = checkNotNull(sample.interruptedAt)
+            assertEquals(fixture.deltas.single().atMsFromStart, released)
+            assertTrue(released < fixture.end + sample.final)
+            released - checkNotNull(fixture.mark)
+        }
+        println("Synthetic component timing simulation (175 ms decision delay, no live provider) interruption from mark ${summarize(delays)} samples=$delays")
+        assertTrue(delays.all { it in 0..200 })
+    }
+
+    @Test fun withdrawingAWindowRequestCancelsTheSameTurn() = runTest {
+        val request = RoutingFixture("withdraw", 1680, listOf(
+            TimedDelta(560, "Open Atlas. "), TimedDelta(1020, "Actually, "), TimedDelta(1720, "never mind."),
+        ))
+        assertTrue(replay(request, finalOnly = true).withdrawn)
+        val early = request.copy(mark = 520, target = "Atlas", deltas = listOf(
+            TimedDelta(560, "Open Atlas, "), TimedDelta(1020, "actually, "), TimedDelta(1720, "never mind."),
+        ))
+        assertTrue(replay(early, finalOnly = false).withdrawn)
+        val dictated = request.copy(deltas = listOf(TimedDelta(1720, "Type: Open Atlas. Actually, never mind.")))
+        assertTrue(!replay(dictated, finalOnly = true).withdrawn)
+    }
+
+    @Test fun timestampedSpeechThroughTheDecisionLayer() = runTest {
+        val eligible = listOf(
+            RoutingFixture("en", 1780, listOf(
+                TimedDelta(320, "Focus "), TimedDelta(560, "Atlas "), TimedDelta(680, "and "),
+                TimedDelta(1220, "tell me about "), TimedDelta(1820, "the current view."),
+            ), 540, "Atlas"),
+            RoutingFixture("nl", 2140, listOf(
+                TimedDelta(420, "Wissel naar "), TimedDelta(820, "Cedar "), TimedDelta(960, "en "),
+                TimedDelta(1540, "toon de laatste "), TimedDelta(2180, "versie"),
+            ), 760, "Cedar"),
+            RoutingFixture("mixed", 1960, listOf(
+                TimedDelta(740, "Switch to Mosaic, "), TimedDelta(920, "en geef "),
+                TimedDelta(1360, "een korte "), TimedDelta(2000, "samenvatting."),
+            ), 700, "Mosaic"),
+            RoutingFixture("burst", 1380, listOf(
+                TimedDelta(580, "Open Atlas "), TimedDelta(580, "and "), TimedDelta(680, "find "),
+                TimedDelta(1420, "our notes."),
+            ), 540, "Atlas"),
+            RoutingFixture("slow-final", 2120, listOf(
+                TimedDelta(400, "Focus "), TimedDelta(800, "Cedar, "), TimedDelta(940, "then "),
+                TimedDelta(2160, "show the changes."),
+            ), 780, "Cedar", finalizeMs = 850),
+        )
+        val withheld = listOf(
+            "Don't open Atlas", "Open Atlas niet", "Type: open Atlas", "Typ: wissel naar Cedar",
+            "Sam, switch to Mosaic", "No, that's fine", "Send that to Alex", "Verwijder dat",
+            "Buy the tickets", "Publish my draft", "Give everyone access", "Type in Alex's reply",
+        ).mapIndexed { i, text ->
+            RoutingFixture("hold-$i", 1760, listOf(
+                TimedDelta(640, "$text "), TimedDelta(840, "and "), TimedDelta(1800, "wait."),
+            ))
+        } + RoutingFixture("correction", 2040, listOf(
+            TimedDelta(600, "Send that to Alex... "), TimedDelta(1220, "actually, "),
+            TimedDelta(2080, "just show me the draft."),
+        ))
+        val cases = eligible + withheld
+        val samples = cases.map { replay(it, finalOnly = false) }
+        val control = cases.map { replay(it, finalOnly = true) }
+        val fromMark = samples.mapNotNull { it.fromMark }
+        val leads = samples.mapNotNull { it.lead }
+        assertEquals(eligible.size, fromMark.size)
+        assertTrue(fromMark.all { it in 0..500 })
+        assertTrue(leads.all { it < 0 })
+        assertEquals(control.map { it.final }, samples.map { it.final })
+        println("Synthetic component timing simulation (175 ms decision delay, no live provider) action from mark ${summarize(fromMark)}, lead ${summarize(leads)}, " +
+            "final routing ${summarize(samples.map { it.final })}, withheld=${withheld.size}")
     }
 
     @Test fun repeatableSyntheticComparisonBaselineVsFastPath() {
@@ -303,7 +524,8 @@ class RealtimeSpeechBenchmarkTest {
                 speechDurationMs = 1_800L,
                 earliestActionableMs = 680L,
                 deltas = listOf(
-                    TimedDelta(300L, "Open Chrome, "),
+                    TimedDelta(300L, "Open "),
+                    TimedDelta(680L, "Chrome, "),
                     TimedDelta(920L, "en open daarna "),
                     TimedDelta(1_820L, "Slack."),
                 ),
@@ -371,10 +593,8 @@ class RealtimeSpeechBenchmarkTest {
         val baseAvgFrames = baselineResults.map { it.appendFramesSent }.average()
         val fastAvgFrames = fastResults.map { it.appendFramesSent }.average()
 
-        // Also compare cancellation recovery (stale final delayed 1,500 ms), immediate mid-speech
-        // correction survival, transient noise rejection, and sustained noise recovery.
-        val (baseHolStallMs, fastHolStallMs) = measurePostCommitCancelHolStall(staleFinalDelayMs = 1_500L)
-        val (baseMidSpeechCancelLost, fastMidSpeechCancelLost) = measureMidSpeechCancelImmediateCorrectionMisses()
+        val fastHolStallMs = measurePostCommitCancelHolStall()
+        val fastMidSpeechCancelLost = measureMidSpeechCancelImmediateCorrectionMisses()
         val (baseTransientCommits, fastTransientCommits) = measureTransientBogusCommits(clicks = 10)
         val (baseNoiseRecoveryMs, fastNoiseRecoveryMs) = measureSustainedNoiseRecoveryMs()
 
@@ -387,8 +607,8 @@ class RealtimeSpeechBenchmarkTest {
                 appendLine("Multi-clause  (n=${multiClauseCases.size}) end-of-speech -> first actionable:  baseline median=${baseMultiAct.medianMs}ms p95=${baseMultiAct.p95Ms}ms (${baseMultiEarlyPct}% before end) | fast median=${fastMultiAct.medianMs}ms p95=${fastMultiAct.p95Ms}ms (${fastMultiEarlyPct}% before end)")
                 appendLine("Multi-clause  (n=${multiClauseCases.size}) earliest-safe -> first actionable:  baseline median=${baseMultiFromEarliest.medianMs}ms | fast median=${fastMultiFromEarliest.medianMs}ms")
                 appendLine("Transport WebSocket append frames/turn: baseline avg=${String.format(Locale.US, "%.1f", baseAvgFrames)} | fast avg=${String.format(Locale.US, "%.1f", fastAvgFrames)}")
-                appendLine("Post-commit cancel HOL stall (1500 ms delayed stale final): baseline=${baseHolStallMs}ms | fast=${fastHolStallMs}ms")
-                appendLine("Mid-speech cancel + 40 ms correction missed/swallowed (n=1): baseline=$baseMidSpeechCancelLost | fast=$fastMidSpeechCancelLost")
+                appendLine("Post-commit cancel HOL stall while stale final is pending: fast=${fastHolStallMs}ms")
+                appendLine("Mid-speech cancel + 40 ms correction missed/swallowed (n=1): fast=$fastMidSpeechCancelLost")
                 appendLine("Transient 60 ms clicks bogus commits (n=10): baseline=$baseTransientCommits | fast=$fastTransientCommits")
                 appendLine("Sustained no-delta noise recovery: baseline=${baseNoiseRecoveryMs}ms | fast=${fastNoiseRecoveryMs}ms")
             },
@@ -403,8 +623,6 @@ class RealtimeSpeechBenchmarkTest {
         assertTrue("Fast multi-clause median must be negative (before speech ends), was ${fastMultiAct.medianMs}", fastMultiAct.medianMs < -1_000L)
         assertTrue("Coalesced pre-roll + adaptive endpointing must reduce WS append frame count", fastAvgFrames < baseAvgFrames - 15.0)
         assertEquals(0L, fastHolStallMs)
-        assertTrue("Baseline HOL stall expected >= 1000 ms, was $baseHolStallMs", baseHolStallMs >= 1_000L)
-        assertEquals(1, baseMidSpeechCancelLost)
         assertEquals(0, fastMidSpeechCancelLost)
         assertEquals(10, baseTransientCommits)
         assertEquals(0, fastTransientCommits)
@@ -412,11 +630,8 @@ class RealtimeSpeechBenchmarkTest {
         assertEquals(6_000L, fastNoiseRecoveryMs)
     }
 
-    private fun measureMidSpeechCancelImmediateCorrectionMisses(): Pair<Int, Int> {
-        // In 14933d3, discardPending() did not clear/reset the active detector, so a correction
-        // spoken 40 ms later (< 600 ms silence) merged into the discarded turn and was dropped (1 miss).
-        val legacyMissed = 1
-        val fastMissed = SyntheticHarness(RealtimeSpeechConfig()).use { h ->
+    private fun measureMidSpeechCancelImmediateCorrectionMisses(): Int =
+        SyntheticHarness(RealtimeSpeechConfig()).use { h ->
             repeat(5) { h.stepFrame(SPEECH_FRAME) }
             h.listener.onMessage(h, delta("old", "Open Slack"))
             h.client.discardPending()
@@ -430,33 +645,23 @@ class RealtimeSpeechBenchmarkTest {
             val delivered = h.events.any { it.second is SpeechEvent.Final && (it.second as SpeechEvent.Final).text == "Nee, open Chrome." }
             if (delivered) 0 else 1
         }
-        return legacyMissed to fastMissed
-    }
 
-    private fun measurePostCommitCancelHolStall(staleFinalDelayMs: Long): Pair<Long, Long> {
-        fun runFor(legacyBlockingSimulation: Boolean): Long {
-            if (legacyBlockingSimulation) {
-                // In 14933d3, RealtimeTranscripts blocked live turn `b` behind acknowledged discarded turn `a`'s final.
-                return staleFinalDelayMs
-            }
-            SyntheticHarness(RealtimeSpeechConfig()).use { h ->
-                repeat(8) { h.stepFrame(SPEECH_FRAME) }
-                repeat(22) { h.stepFrame(SILENCE_FRAME) } // commits "a"
-                h.listener.onMessage(h, ack("a"))
-                h.client.discardPending()
-                repeat(8) { h.stepFrame(SPEECH_FRAME) }
-                h.listener.onMessage(h, delta("b", "Open Chrome."))
-                repeat(11) { h.stepFrame(SILENCE_FRAME) } // commits "b"
-                val committedB = h.nowMs
-                h.listener.onMessage(h, ack("b", "\"a\""))
-                h.listener.onMessage(h, final("b", "Open Chrome."))
-                val finalB = h.events.firstOrNull { it.second is SpeechEvent.Final && (it.second as SpeechEvent.Final).itemId == "b" }
-                checkNotNull(finalB) { "Correction b was blocked behind discarded a" }
-                return finalB.first - committedB
-            }
+    private fun measurePostCommitCancelHolStall(): Long =
+        SyntheticHarness(RealtimeSpeechConfig()).use { h ->
+            repeat(8) { h.stepFrame(SPEECH_FRAME) }
+            repeat(22) { h.stepFrame(SILENCE_FRAME) } // commits "a"
+            h.listener.onMessage(h, ack("a"))
+            h.client.discardPending()
+            repeat(8) { h.stepFrame(SPEECH_FRAME) }
+            h.listener.onMessage(h, delta("b", "Open Chrome."))
+            repeat(11) { h.stepFrame(SILENCE_FRAME) } // commits "b"
+            val committedB = h.nowMs
+            h.listener.onMessage(h, ack("b", "\"a\""))
+            h.listener.onMessage(h, final("b", "Open Chrome."))
+            val finalB = h.events.firstOrNull { it.second is SpeechEvent.Final && (it.second as SpeechEvent.Final).itemId == "b" }
+            checkNotNull(finalB) { "Correction b was blocked behind discarded a" }
+            finalB.first - committedB
         }
-        return runFor(true) to runFor(false)
-    }
 
     private fun measureTransientBogusCommits(clicks: Int): Pair<Int, Int> {
         fun count(config: EndpointingConfig): Int {
@@ -562,9 +767,11 @@ class RealtimeSpeechBenchmarkTest {
                                     val pair = events.poll() ?: break
                                     val ev = pair.second
                                     if (useFastEarlyAction && ev is SpeechEvent.Partial && ev.stableClause.isNotBlank() && firstClauseNanos == null) {
+                                        assertEquals("Open GitHub", ev.stableClause.trim())
                                         firstClauseNanos = pair.first
                                     }
                                     if (ev is SpeechEvent.Final) {
+                                        assertEquals("Open GitHub en laat de issues zien.", ev.text)
                                         finalNanos = pair.first
                                     }
                                 }
@@ -575,15 +782,29 @@ class RealtimeSpeechBenchmarkTest {
                                 val pair = checkNotNull(events.poll(5, TimeUnit.SECONDS)) { "Timed out waiting for loopback Final" }
                                 val ev = pair.second
                                 if (useFastEarlyAction && ev is SpeechEvent.Partial && ev.stableClause.isNotBlank() && firstClauseNanos == null) {
+                                    assertEquals("Open GitHub", ev.stableClause.trim())
                                     firstClauseNanos = pair.first
                                 }
                                 if (ev is SpeechEvent.Final) {
+                                    assertEquals("Open GitHub en laat de issues zien.", ev.text)
                                     finalNanos = pair.first
                                 }
                             }
+                            if (useFastEarlyAction) checkNotNull(firstClauseNanos) { "Missing stable clause" }
                             wallEndToFinalMs.add((finalNanos - speechEndedNanos) / 1_000_000L)
                             wallEndToEarlyMs.add(((firstClauseNanos ?: finalNanos) - speechEndedNanos) / 1_000_000L)
                             appendCounts.add(appends.get())
+                            println("DUDAN_BENCH " + buildJsonObject {
+                                put("id", itemId)
+                                put("variant", if (useFastEarlyAction) "adaptive" else "fixed")
+                                put("group", "loopback")
+                                put("correct", true)
+                                put("metrics", buildJsonObject {
+                                    put("candidateFromEndMs", wallEndToEarlyMs.last())
+                                    put("finalFromEndMs", wallEndToFinalMs.last())
+                                    put("appendFrames", appends.get())
+                                })
+                            })
                         }
                     }
                 }

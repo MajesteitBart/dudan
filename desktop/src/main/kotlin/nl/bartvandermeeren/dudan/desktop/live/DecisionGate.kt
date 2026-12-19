@@ -3,6 +3,8 @@ package nl.bartvandermeeren.dudan.desktop.live
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -19,10 +21,75 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+
+// Trace only the JSON exchanged with a model. Never serialize a Request, URL or headers.
+internal inline fun <T> tracedModelRequest(kind: String, payload: JsonObject, block: (TraceCall?) -> T): T {
+    val trace = LiveTrace.current()?.request(kind, payload) ?: return block(null)
+    return try {
+        block(trace).also { trace.finish("ok") }
+    } catch (cancel: CancellationException) {
+        trace.finish("cancelled")
+        throw cancel
+    } catch (e: Exception) {
+        trace.finish("error." + e.javaClass.simpleName)
+        throw e
+    }
+}
+
+internal fun Response.checkModelStatus(trace: TraceCall?) {
+    trace?.event("http.response", "status" to code)
+    if (!isSuccessful && trace != null) {
+        // Error bodies would otherwise be discarded. Bound even non-JSON failures from custom endpoints.
+        val preview = peekBody(256L * 1024 + 1)
+        if (preview.contentLength() <= 256L * 1024) trace.response(preview.string())
+        else trace.event("http.errorBodyTooLarge")
+    }
+    check(isSuccessful) { "HTTP $code" }
+}
+
+internal suspend inline fun <T> OkHttpClient.decisionResponse(
+    egress: EgressGate,
+    kind: String,
+    request: Request,
+    payload: JsonObject,
+    provider: String? = null,
+    noinline onAttempt: ((inputTokens: Long, latencyMs: Long) -> Unit)? = null,
+    parse: (String) -> T,
+): T = tracedModelRequest(kind, payload) { trace ->
+    val started = System.nanoTime()
+    val call = egress.modelCall(this, request, EgressPurpose.Decision, payload)
+    val reader = Job(currentCoroutineContext()[Job])
+    reader.invokeOnCompletion { if (it != null) call.cancel() }
+    try {
+        call.execute().use { response ->
+            response.checkModelStatus(trace)
+            val raw = response.body?.string().orEmpty()
+            trace?.response(raw)
+            parse(raw).also { result ->
+                when (result) {
+                    is DecisionOutput -> trace?.event(
+                        "decision.result", "route" to result.route.name, "intent" to result.intent?.name,
+                        "confidence" to result.confidence, "risk" to result.risk.name,
+                    )
+                    is TargetSelectionResult -> trace?.event(
+                        "target.result", "outcome" to result.outcome.name, "controlId" to result.controlId,
+                        "confidence" to result.confidence,
+                    )
+                }
+            }
+        }
+    } finally {
+        reader.complete()
+        val elapsed = (System.nanoTime() - started) / 1_000_000L
+        onAttempt?.invoke((payload.toString().length / 4L).coerceAtLeast(64L), elapsed)
+        if (provider != null) trace?.event(
+            "decision.attempt", "provider" to provider, "latencyMs" to elapsed,
+        )
+    }
+}
 
 enum class LiveRoute {
     ScreenAction,
@@ -33,6 +100,14 @@ enum class LiveRoute {
 enum class ActionRisk {
     Safe,
     Irreversible,
+}
+
+enum class DictationMode { RequestedText, Continuation, Paragraph, Line }
+
+internal enum class RouteReason {
+    Local, Unavailable, Uncertain, SecondOpinion, Clarification, Restatement, DesktopAgreement,
+    RequestedText, ContinuedText, ParagraphBreak, LineBreak, Dictation, Withdrawal, SideTalk, Aside,
+    Assignment, Direct, Held, ContinuedRequest,
 }
 
 data class DecisionInput(
@@ -64,14 +139,58 @@ data class DecisionOutput(
     val ruleUtterance: String? = null,
     val isAside: Boolean = false,
     val confidence: Double? = null,
+    // Set by the conversation after an early launch, never inferred by the classifier.
+    val pendingLaunch: String? = null,
+    /** A local session reference selected from an offered list, never a model-supplied target. */
+    val returnGoalId: Long? = null,
+    /** Re-observe after an interruption or a dictation boundary. Never replay a local command on faith. */
+    val resumeFromObservation: Boolean = false,
+    /** A clarification about the addressee carries no assignment or desktop instruction. */
+    val clarifyClark: Boolean = false,
+    /** A repeat prompt is feedback only, never a new task, pending question or approval. */
+    val needsRepeat: Boolean = false,
+    /** Keep the original confidence even when an independent judgment changes the route. */
+    val secondOpinionConfidence: Double? = null,
+    val secondOpinionIntent: ConversationIntent? = null,
+    val missingDetail: MissingDetail? = null,
+    /** A high authorization score is a reason to reject late speech, never a grant of permission. */
+    val authorizationDetected: Boolean = false,
+    val combinedDesktop: Boolean = false,
+    val dictationMode: DictationMode? = null,
+    val continuesRequest: Boolean = false,
 )
+
+internal val DecisionOutput.reason: RouteReason
+    get() = when {
+        intent == null -> RouteReason.Unavailable
+        needsRepeat -> RouteReason.Uncertain
+        intent == ConversationIntent.Hold -> RouteReason.Held
+        continuesRequest -> RouteReason.ContinuedRequest
+        secondOpinionIntent != null && provider == "openai-decisions" -> RouteReason.SecondOpinion
+        combinedDesktop -> RouteReason.DesktopAgreement
+        intent == ConversationIntent.Replace && resumeFromObservation -> RouteReason.Restatement
+        intent == ConversationIntent.Clarify -> RouteReason.Clarification
+        intent == ConversationIntent.Dictate -> when (dictationMode) {
+            DictationMode.RequestedText -> RouteReason.RequestedText
+            DictationMode.Continuation -> RouteReason.ContinuedText
+            DictationMode.Paragraph -> RouteReason.ParagraphBreak
+            DictationMode.Line -> RouteReason.LineBreak
+            null -> RouteReason.Dictation
+        }
+        intent == ConversationIntent.Cancel -> RouteReason.Withdrawal
+        intent == ConversationIntent.SideTalk -> RouteReason.SideTalk
+        intent == ConversationIntent.Ignore -> RouteReason.Aside
+        clarkPart != null -> RouteReason.Assignment
+        else -> RouteReason.Direct
+    }
 
 interface DecisionBackend {
     suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput
 }
 
 /**
- * Pluggable fast decision gate supporting:
+ * Conversation turns use Jev with OpenAI fallback and never fall through to local execution.
+ * Standalone commands use:
  * 1. OpenAI Decisions API (`POST /v1/decisions` with `gpt-6-luna`)
  * 2. Custom Jev / Clef-Omni HTTP endpoint
  * 3. Instant local heuristic fallback (used offline or if remote returns an error)
@@ -79,10 +198,11 @@ interface DecisionBackend {
 class DecisionGate(
     private val http: OkHttpClient,
     private val local: LocalHeuristicDecisionBackend = LocalHeuristicDecisionBackend(),
+    egress: EgressGate = EgressGate(),
 ) : DecisionBackend {
-    private val session = ConversationDecisions(http)
-    private val openAi = OpenAiDecisionsBackend(http, local)
-    private val jevClef = JevClefDecisionBackend(http, local)
+    private val session = ConversationDecisions(http, egress)
+    private val openAi = OpenAiDecisionsBackend(http, local, egress)
+    private val jevClef = JevClefDecisionBackend(http, local, egress)
 
     override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
         if (input.conversation != null) return session.evaluate(input, prefs)
@@ -105,7 +225,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
         val started = System.nanoTime()
         val text = input.utterance.trim()
         val lower = text.lowercase()
-        if (text.isEmpty() || (input.alwaysOn && (lower in ALWAYS_ON_NOISE_WORDS || isLikelyAside(text)))) {
+        if (text.isEmpty() || (input.alwaysOn && isLikelyAside(text))) {
             return DecisionOutput(
                 forMe = false,
                 route = LiveRoute.Ignore,
@@ -116,7 +236,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             )
         }
 
-        val risky = CommandDslParser.isRiskyLabel(lower)
+        val risky = isConsequentialUtterance(lower)
         val mentionsScreen = SCREEN_REF_HINTS.any { lower.contains(it) }
 
         // Explicit assistant handoff triggers ("ask <assistant> ...", "vraag assistent ...", "not for me").
@@ -151,6 +271,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
                 risk = ActionRisk.Safe,
                 latencyMs = elapsedMs(started),
                 provider = "local",
+                isAside = true,
             )
         }
 
@@ -160,6 +281,8 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             route = route,
             risk = if (risky) ActionRisk.Irreversible else ActionRisk.Safe,
             attachScreenForAgent = route == LiveRoute.ChatAgent && mentionsScreen,
+            intent = if (input.conversation != null && route == LiveRoute.ScreenAction && !input.acting)
+                ConversationIntent.Start else null,
             latencyMs = elapsedMs(started),
             provider = "local",
         )
@@ -223,8 +346,13 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
             "yeah", "yep", "nope", "okay", "ok", "oké", "nou", "dus", "thanks", "bedankt",
             "thank you", "you", "bye",
         )
+
+        internal fun noise(text: String) = text.trim().trimEnd('.', ',', '!', '?').lowercase() in ALWAYS_ON_NOISE_WORDS
     }
 }
+
+/** Unaddressed noise in the offline shortcut path. Conversation steering always uses the decision. */
+internal fun isLikelyAside(text: String) = LocalHeuristicDecisionBackend.noise(text)
 
 /**
  * Calls OpenAI's Decisions API (`POST /v1/decisions` with `gpt-6-luna`) using the official
@@ -235,6 +363,7 @@ class LocalHeuristicDecisionBackend : DecisionBackend {
 class OpenAiDecisionsBackend(
     private val http: OkHttpClient,
     private val fallback: LocalHeuristicDecisionBackend,
+    private val egress: EgressGate = EgressGate(),
 ) : DecisionBackend {
     private val json = Json { ignoreUnknownKeys = true }
     private val shortClient = http.newBuilder()
@@ -318,14 +447,11 @@ class OpenAiDecisionsBackend(
             .url("$base/decisions")
             .header("Authorization", "Bearer ${prefs.openAiApiKey.trim()}")
             .header("Content-Type", "application/json")
-            .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
         try {
             ensureActive()
-            shortClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val raw = resp.body?.string().orEmpty()
+            shortClient.decisionResponse(egress, "decision.hotkey", req, bodyJson) { raw ->
                 parseDecisionResponse(json.parseToJsonElement(raw), elapsedMs(started), "openai-decisions")
             }
         } catch (cancel: CancellationException) {
@@ -344,6 +470,7 @@ class OpenAiDecisionsBackend(
 class JevClefDecisionBackend(
     private val http: OkHttpClient,
     private val fallback: LocalHeuristicDecisionBackend,
+    private val egress: EgressGate = EgressGate(),
 ) : DecisionBackend {
     private val json = Json { ignoreUnknownKeys = true }
     private val shortClient = http.newBuilder()
@@ -363,15 +490,12 @@ class JevClefDecisionBackend(
         val builder = Request.Builder()
             .url(prefs.decisionEndpoint.trim())
             .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
         if (prefs.decisionApiKey.isNotBlank()) {
             builder.header("Authorization", "Bearer ${prefs.decisionApiKey.trim()}")
         }
         try {
             ensureActive()
-            shortClient.newCall(builder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val raw = resp.body?.string().orEmpty()
+            shortClient.decisionResponse(egress, "decision.jev", builder.build(), payload) { raw ->
                 parseDecisionResponse(json.parseToJsonElement(raw), elapsedMs(started), "jev-clef")
             }
         } catch (cancel: CancellationException) {
@@ -415,12 +539,10 @@ data class TargetSelectionResult(
 )
 
 /**
- * Fast target selector backed by OpenAI Decisions API (`gpt-6-luna`, ~135 ms) implementing
- * `plan.md`: "plan once with Astra, give Luna a compact numbered list of current Windows UIA
- * controls plus explicit wait/done/replan choices, then validate the selected control in Windows
- * before acting."
+ * Target selection for the planning experiment in `GOAL.md`. Luna can choose a control,
+ * wait, finish or request a new plan. The caller must validate the target in Windows.
  */
-class LunaTargetSelector(http: OkHttpClient) {
+class LunaTargetSelector(http: OkHttpClient, private val egress: EgressGate = EgressGate()) {
     private val json = Json { ignoreUnknownKeys = true }
     private val client = http.newBuilder()
         .retryOnConnectionFailure(false)
@@ -462,15 +584,6 @@ class LunaTargetSelector(http: OkHttpClient) {
                 if (recentActions.isNotEmpty()) {
                     append("\nRecent actions: ").append(recentActions.takeLast(4).joinToString("; "))
                 }
-                append("\nLive UI controls:")
-                if (bounded.isEmpty()) {
-                    append("\n(none)")
-                } else {
-                    bounded.forEachIndexed { idx, ctrl ->
-                        append("\n").append(idx + 1).append(" (c").append(idx + 1).append("): ")
-                            .append(ctrl.compactDescription())
-                    }
-                }
             })
             put("questions", buildJsonArray {
                 add(buildJsonObject {
@@ -509,14 +622,11 @@ class LunaTargetSelector(http: OkHttpClient) {
             .url("$base/decisions")
             .header("Authorization", "Bearer ${prefs.openAiApiKey.trim()}")
             .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
         try {
             ensureActive()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val raw = resp.body?.string().orEmpty()
+            client.decisionResponse(egress, "decision.target", req, payload) { raw ->
                 val root = json.parseToJsonElement(raw).jsonObject
                 val answers = root["answers"]?.jsonArray ?: error("Missing answers")
                 val answer = answers.firstOrNull {

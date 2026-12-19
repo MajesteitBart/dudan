@@ -1,17 +1,22 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+// Live compares streamed frames with planning and post-confirmation captures.
+// Different sampling grids and JPEG quantization can make unchanged text look edited.
+internal const val LIVE_FRAME_WIDTH = 960
+internal const val LIVE_FRAME_QUALITY = 78
+
 /**
  * Tuning and safety caps for [LiveVisualObserver].
- * Defaults keep capture local, opt-in, low-overhead (~10 Hz local DXGI change check instead of
+ * Defaults keep capture local, opt-in, low-overhead (up to 12.5 Hz local DXGI change check instead of
  * 1 Hz polling), and strictly memory-bounded.
  */
 data class VisualObserverConfig(
     val streamMaxWidth: Int = 960,
     val streamQuality: Int = 68,
-    val streamIntervalMs: Long = 100L,
+    val streamIntervalMs: Long = 80L,
     val ringSeconds: Long = 300L,
-    val snapshotMaxWidth: Int = 1280,
-    val snapshotQuality: Int = 78,
+    val snapshotMaxWidth: Int = LIVE_FRAME_WIDTH,
+    val snapshotQuality: Int = LIVE_FRAME_QUALITY,
     val decisionMaxAgeMs: Long = 150L,
     val actionMaxAgeMs: Long = 250L,
     val gapThresholdMs: Long = 1_600L,
@@ -21,10 +26,10 @@ data class VisualObserverConfig(
     val maxChangeEvents: Int = 64,
     val maxGaps: Int = 32,
     val maxFrameBytes: Int = 2_000_000,
-    val maxLocalRecallImages: Int = 48,
-    val maxLocalRecallBytes: Int = 8 * 1024 * 1024,
+    val maxLocalRecallImages: Int = 192,
+    val maxLocalRecallBytes: Int = 24 * 1024 * 1024,
     val recallRepeatMinIntervalMs: Long = 800L,
-    val recallChangeMinIntervalMs: Long = 80L,
+    val recallChangeMinIntervalMs: Long = 0L,
     val captureInitialSnapshot: Boolean = false,
 ) {
     init {
@@ -115,13 +120,26 @@ data class VisualObservation(
     val actionable: Boolean,
     val windows: List<HelperWindow>? = null,
     val monitors: List<HelperMonitor>? = null,
+    val foregroundHwnd: Long = 0L,
+    val deliveryMs: Long = 0L,
+    val tileHashes: List<Long> = emptyList(),
 ) {
     /** Elapsed monotonic milliseconds since this observation was recorded locally. */
     fun ageMs(nowMs: Long): Long = (nowMs - observedAtMs).coerceAtLeast(0L)
 
+    /** Age at a planning read. Delivery still counts, encoding before completion does not. */
+    fun completionAgeMs(nowMs: Long): Long = ageMs(nowMs) + deliveryMs
+
     /** End-to-end visual age including helper capture time. */
-    fun totalVisualAgeMs(nowMs: Long): Long = ageMs(nowMs) + captureMs.coerceAtLeast(0L)
+    fun totalVisualAgeMs(nowMs: Long): Long = ageMs(nowMs) + captureMs.coerceAtLeast(0L) + deliveryMs
 }
+
+/** An image to ask the helper about. It conveys no input authority. */
+internal data class PlanningCandidate(
+    val frame: HelperFrame,
+    val epoch: Long,
+    val requestedAtMs: Long,
+)
 
 data class VisualChangeEvent(
     val tsMs: Long,
@@ -132,6 +150,7 @@ data class VisualChangeEvent(
     val frameId: Long? = null,
     val hash: String = "",
     val detail: String = "",
+    val regions: List<HelperRect> = emptyList(),
 )
 
 data class VisualGap(
@@ -182,6 +201,7 @@ sealed interface VisualRecallResult {
         val observation: VisualObservation?,
         val requestedAtMs: Long,
         val deltaMs: Long,
+        val region: HelperRect? = null,
     ) : VisualRecallResult
 
     data class Missing(
@@ -190,6 +210,17 @@ sealed interface VisualRecallResult {
         val gap: VisualGap? = null,
         val message: String,
     ) : VisualRecallResult
+}
+
+sealed interface VisualComparison {
+    data class Missing(val reason: MissingRecallReason) : VisualComparison
+    data class Compared(
+        val before: VisualObservation,
+        val after: VisualObservation,
+        val pixelsChanged: Boolean,
+        val regions: List<HelperRect>,
+        val hasGap: Boolean,
+    ) : VisualComparison
 }
 
 enum class StaleVisualReason {

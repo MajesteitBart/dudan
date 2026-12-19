@@ -14,7 +14,7 @@ import org.junit.Test
 /** Only Booper uses a socket, on loopback. OpenAI traffic ends in an in-process interceptor.
  * Native calls go to a recording helper. No desktop, microphone, account or profile is used. */
 class LiveMorningJourneyTest {
-    private class TranscriptReplay(private val emit: (SpeechEvent) -> Unit) : RealtimeSpeech {
+    internal class TranscriptReplay(private val emit: (SpeechEvent) -> Unit) : RealtimeSpeech {
         private val transcripts = RealtimeTranscripts()
         private var item = 1
         var closed = false
@@ -28,6 +28,7 @@ class LiveMorningJourneyTest {
                 if (key != null) put(key, text)
             }
             transcripts.receive(payload, speaking = key == "delta").forEach(emit)
+            if (key == "delta") transcripts.onAudioFrame(120L, TurnAudioTiming(1L, 20L), settling = true)?.let(emit)
         }
         fun partial(text: String) = event("conversation.item.input_audio_transcription.delta", "delta", text)
         fun finish(text: String) {
@@ -38,11 +39,15 @@ class LiveMorningJourneyTest {
         }
     }
 
-    private class Script : Interceptor {
+    internal class Script : Interceptor {
         val prompts = CopyOnWriteArrayList<String>()
         val plans = CopyOnWriteArrayList<String>()
         val images = CopyOnWriteArrayList<List<String>>()
         val responses = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val stepChecks = CopyOnWriteArrayList<String>()
+        val stepVerdicts = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val checks = CopyOnWriteArrayList<String>()
+        val verdicts = java.util.concurrent.ConcurrentLinkedQueue<String>()
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
             val body = Json.parseToJsonElement(Buffer().apply { req.body!!.writeTo(this) }.readUtf8()).jsonObject
@@ -52,11 +57,16 @@ class LiveMorningJourneyTest {
                     prompts += context
                     val text = context.substringAfterLast("Latest utterance: ")
                     val choice = when {
-                        text.startsWith("Hey Clark") -> "Both"
-                        text.startsWith("Clark, check") -> "FollowUp0"
+                        text.startsWith("Hey Clark, investigate") -> "Both"
                         text.startsWith("Clark, investigate") -> "Assign"
+                        text.startsWith("Clark, check") -> "FollowUp0"
+                        text.startsWith("Clark, what did") -> "Result0"
+                        text.startsWith("Clark, leave") -> "PauseAssignment1"
+                        text == "Clark, which one failed?" -> "WhichAssignment"
+                        text == "Nee. Wacht." -> "Cancel"
+                        text in listOf("No.", "No. That's fine.", "Actually, switch to Not") -> "Ignore"
                         text.startsWith("No, that's") -> "Ignore"
-                        text.startsWith("Nee, zoom") -> "Correct"
+                        text.startsWith("Nee, zoom") || text == "Nee, het andere scherm" -> "Correct"
                         text.startsWith("En stuur") -> "Correct"
                         text.startsWith("What") -> "Question"
                         text.startsWith("Send") -> "SendMessage"
@@ -70,14 +80,29 @@ class LiveMorningJourneyTest {
                     }
                     val choices = body["questions"]!!.jsonArray.single().jsonObject["choices"]!!.jsonArray
                     check(choices.any { it.jsonObject["value"] == JsonPrimitive(choice) }) { context }
-                    """{"answers":[{"name":"route","type":"choice","choice":"$choice"}]}"""
+                    """{"answers":[{"name":"route","type":"choice","choice":"$choice","probability":0.97}]}"""
                 }
                 "/v1/responses" -> {
                     val prompt = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray
                     check(prompt.any { it.jsonObject["type"] == JsonPrimitive("input_image") })
-                    images.add(prompt.mapNotNull { it.jsonObject["image_url"]?.jsonPrimitive?.content?.substringAfter(',') })
-                    plans += prompt.first().jsonObject["text"]!!.jsonPrimitive.content
-                    val commands = checkNotNull(responses.poll()) { "Unexpected planner call" }
+                    val text = prompt.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
+                    val instructions = body.getValue("instructions").jsonPrimitive.content
+                    val commands = if (instructions.startsWith("Check the previous input only")) {
+                        check(body.getValue("model").jsonPrimitive.content == LivePrefs.DEFAULT_DECISION_MODEL)
+                        stepChecks += text
+                        stepVerdicts.poll() ?: "progress \"Effect visible | Check remaining work\""
+                    } else if (instructions.startsWith("Check the previous")) {
+                        checks += text
+                        verdicts.poll() ?: run {
+                            val checkpoint = text.lineSequence().first { it.startsWith("Task checkpoint (") }.substringAfter("): ")
+                            val parts = Json.parseToJsonElement(checkpoint).jsonObject.getValue("requestedParts").jsonArray
+                            parts.joinToString(prefix = "outcomes [", postfix = "]") { "[\"verified\",\"Result visible\"]" }
+                        }
+                    } else {
+                        images.add(prompt.mapNotNull { it.jsonObject["image_url"]?.jsonPrimitive?.content?.substringAfter(',') })
+                        plans += text
+                        checkNotNull(responses.poll()) { "Unexpected planner call" }
+                    }
                     if (commands == "<full>") return Response.Builder().request(req).code(400).message("Full")
                         .protocol(Protocol.HTTP_1_1).body("""{"error":{"code":"context_length_exceeded"}}""".toResponseBody()).build()
                     val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
@@ -104,17 +129,63 @@ class LiveMorningJourneyTest {
         assertFalse("Clarify" in conversationChoices("The other one", ctx.copy(pendingQuestion = "Which?")))
     }
 
+    @Test fun dictatingASentenceAboutClarkTypesTheWholeSentenceWithoutHandingItOff() {
+        val mock = LiveHandoffTest.Booper()
+        LiveHandoffTest().exercise(mock) {
+            val helper = FakeLiveHelper()
+            val script = Script()
+            val http = OkHttpClient.Builder().addInterceptor(script).build()
+            val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+            lateinit var speech: TranscriptReplay
+            val live = LiveSessionController(
+                scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+                prefsProvider = { prefs }, handoff = binding,
+                speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+            )
+            try {
+                live.applyPrefs(prefs)
+                while (!live.state.value.helperRunning) delay(5)
+                live.startConversation(allowApiPlanning = true)
+                while (!live.conversation.state.value.sharing) delay(5)
+                val sentence = "Clark will review the draft tomorrow"
+                val instruction = "Type this sentence here: $sentence"
+                script.responses.add("type \"$sentence\"")
+                script.responses.add("done \"Draft ready\"")
+                speech.partial("Type this sentence here:")
+                speech.finish(instruction)
+                while (live.conversation.state.value.reply != "Draft ready") delay(5)
+                assertTrue(script.plans.first().startsWith("Goal: $instruction"))
+                assertEquals(listOf("type:$sentence"), helper.actions.filter { it.startsWith("type:") })
+                assertTrue(LocalCommandGrammar.isDirectDictation("Type 10:30"))
+                assertFalse(LocalCommandGrammar.isDirectDictation("Type this sentence here:"))
+                assertTrue(mock.created.isEmpty())
+                assertTrue(mock.runs.isEmpty())
+            } finally {
+                live.stopService()
+            }
+        }
+    }
+
     @Test fun oneMorningAcrossDesktopAndTwoClarkThreads() {
         val mock = LiveHandoffTest.Booper().apply { firstRunDrops = true }
         LiveHandoffTest().exercise(mock) {
             val helper = FakeLiveHelper(allWindows = listOf(HelperWindow(7, "Inbox", "Mail.exe")))
             helper.strictGenerations = true
+            // Match the native ordering across stream events and later question
+            // snapshots. A fixed frame ID would put new captures before the stream.
+            val captures = object : LiveHelper by helper {
+                private val sequence = java.util.concurrent.atomic.AtomicLong()
+                override suspend fun snapshot(
+                    maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                ) = helper.snapshot(maxWidth, quality, includeWindows, monitor)
+                    .copy(frameId = sequence.incrementAndGet(), tsMs = System.currentTimeMillis())
+            }
             val script = Script()
             val http = OkHttpClient.Builder().addInterceptor(script).build()
             val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture", confirmIrreversible = false)
             lateinit var speech: TranscriptReplay
             val live = LiveSessionController(
-                scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+                scope, captures, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
                 prefsProvider = { prefs }, handoff = binding,
                 speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
@@ -134,18 +205,19 @@ class LiveMorningJourneyTest {
                 speech.finish("Deel scherm " + session.state.value.shareCode)
                 until { session.visuals.state.value.framesObserved > 0 }
                 val startFrames = session.visuals.state.value.framesObserved
-                val changed = helper.snapshot().copy(frameId = 50, tsMs = System.currentTimeMillis(), hash = "review-42")
+                val changed = captures.snapshot().copy(hash = "review-42")
                 helper._events.emit(HelperEvent.FrameChanged(changed))
                 until { session.visuals.state.value.framesObserved > startFrames }
-                assertEquals(50L, session.visuals.latestObservation()?.frameId)
+                assertEquals(changed.frameId, session.visuals.latestObservation()?.frameId)
                 val original = "Dudan open Mail and show overnight reviews"
                 speech.partial(original)
-                until { helper.actions.contains("focus:Mail.exe") }
+                assertFalse(helper.actions.any { it.startsWith("focus:") })
                 assertTrue(script.plans.isEmpty())
+                script.responses.add("focus \"Mail.exe\"")
                 script.responses.add("say \"Build 42 failed overnight\"\ndone \"Checked\"")
                 speech.finish(original)
                 until { session.state.value.reply.contains("Build 42") }
-                assertTrue(script.plans.first().startsWith("Goal: show overnight reviews"))
+                assertTrue(script.plans.first().startsWith("Goal: $original"))
                 assertEquals(1, helper.actions.count { it.startsWith("focus:") })
 
                 // A stalled deployment assignment must not delay local work or a second agent.
@@ -157,7 +229,7 @@ class LiveMorningJourneyTest {
                 until { clicking.isCompleted && mock.runs.size == 1 }
                 val firstRunInput = mock.runs.single()["input"]!!.jsonPrimitive.content
                 assertTrue(firstRunInput.startsWith("Hey Clark, investigate failed deployment 42"))
-                assertTrue(firstRunInput.contains(LIVE_CONTEXT_HEADER))
+                assertFalse("A named deployment needs no screen", firstRunInput.contains(LIVE_CONTEXT_HEADER))
                 assertFalse("Must never leak raw base64 screenshots to Clark", firstRunInput.contains("data:image"))
                 val before = helper.actions.count { it == "cancel" }
                 speech.partial("No, that's fine with me")
@@ -183,13 +255,27 @@ class LiveMorningJourneyTest {
                 until { session.state.value.reply == "Draft ready" }
                 assertEquals(2, mock.runs.size)
                 assertEquals(1, helper.actions.count { it.startsWith("type:") })
-                speech.finish("Clark, check whether yesterday's migration affected deployment 42")
-                until { script.prompts.last().contains("migration") }
+                speech.finish("Clark, which one failed?")
+                until { session.state.value.reply == LiveReceipt(LiveStatus.Ambiguous).caption() }
+                assertEquals(2, mock.runs.size)
+                speech.finish("Clark, check whether yesterday's migration had anything to do with it.")
+                until { session.state.value.receipt == LiveReceipt(LiveStatus.Queued).caption() }
                 mock.release.countDown()
                 until { mock.runs.size == 3 }
                 assertEquals(2, mock.created.size)
                 assertEquals(mock.runs.first()["session_id"], mock.runs.last()["session_id"])
                 assertNotEquals(mock.runs.first()["session_id"], mock.runs[1]["session_id"])
+
+                val deployment = mock.created.first()
+                until { binding.assignments().first { it.id == deployment }.latestReply == "Answer 3" }
+                val desktopBeforeQuery = helper.actions.toList()
+                speech.finish("Clark, what did you find out about the deployment?")
+                until { session.state.value.clarkNotifications.firstOrNull()?.id?.startsWith("latest:") == true }
+                val latest = session.state.value.clarkNotifications.first()
+                assertEquals(deployment, latest.sessionId)
+                assertEquals("Answer 3", latest.previewText)
+                assertEquals(3, mock.runs.size)
+                assertEquals(desktopBeforeQuery, helper.actions.toList())
 
                 // Read-only output cannot inject an input or delegate.
                 script.responses.add("click 1 1 \"Send\"\ndone \"The proposal is a draft\"")
@@ -306,7 +392,7 @@ class LiveMorningJourneyTest {
             until { session.value.reply == "Saved" }
             assertTrue("Which folder?" in script.prompts.last())
             assertTrue(script.plans.last().let { "Summarize this page" in it && "In de map Reizen" in it && "April opening" in it })
-            assertEquals(listOf("note", "page"), script.images.last())
+            assertEquals(listOf("page", "note"), script.images.last())
             assertEquals(1, base.actions.count { it == "type:April opening" })
             assertEquals("", session.value.pendingQuestion)
             assertFalse(live.state.value.recentLogs.any { "Keep unfinished parts" in it })
@@ -356,7 +442,7 @@ class LiveMorningJourneyTest {
             until { live.conversation.state.value.reply == "Checked the note" }
             assertEquals(4, script.plans.size)
             assertEquals(listOf("page"), script.images.first())
-            assertEquals(listOf("note", "page"), script.images.last())
+            assertEquals(listOf("page", "note"), script.images.last())
             assertTrue(script.plans.last().contains("April opening"))
             assertTrue(script.plans[2].contains("No usable command"))
             assertEquals(listOf("type:$text"), helper.actions.filter { it.startsWith("type:") || it.startsWith("press:") })
@@ -370,8 +456,8 @@ class LiveMorningJourneyTest {
             assertFalse(script.plans.last().contains("April opening"))
             assertEquals(1, script.images.last().size)
 
-            script.responses.add("done \"Already finished\"")
-            script.responses.add("stop")
+            script.responses.add("unusable line")
+            script.responses.add("still unusable")
             speech.finish("Find a different proposal")
             until { script.plans.size == 8 && live.conversation.state.value.pendingQuestion.isNotBlank() }
             assertTrue("No usable command" in script.plans.last())
@@ -422,7 +508,7 @@ class LiveMorningJourneyTest {
             budget.recordPlannerTurn("prior work", 310_000, 100, model = "gpt-6.3-astra")
             script.responses.addAll(listOf(
                 "remember \"Opened in April\"", "remember \"Grant of 12000\"",
-                "focus \"Obsidian\"", "press right", "press right", "type 's middags", "done \"Note complete\"",
+                "focus \"Obsidian\"", "launch \"obsidian\"", "press right", "press right", "type 's middags", "done \"Note complete\"",
             ))
             speech.finish("Summarize this in a new Obsidian note")
             until { live.conversation.state.value.reply == "Note complete" }
@@ -431,7 +517,7 @@ class LiveMorningJourneyTest {
             assertTrue("type:'s middags" in base.actions)
             assertTrue(script.plans.none { "No usable command" in it })
             assertTrue(script.plans.last().let { "Opened in April" in it && "Grant of 12000" in it })
-            assertEquals(listOf("note", "page"), script.images.last())
+            assertEquals(listOf("page", "note"), script.images.last())
             assertTrue(live.state.value.sessionUsage.estimatedCostUsd > 1.50)
             assertFalse(live.conversation.state.value.paused)
 

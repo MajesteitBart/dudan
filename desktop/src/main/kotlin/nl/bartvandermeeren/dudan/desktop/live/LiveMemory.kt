@@ -16,9 +16,37 @@ internal class LiveMemory {
     // A redirect can overlap teardown of the old run. Replace the object on a new goal so
     // a late result cannot put old screen contents into the next task.
     class Task {
+        val plannerProgress = PlannerProgress()
+        @Volatile var monitor: PlannerMonitor? = null
         @Volatile var sendingMessage = false
+        @Volatile var dictating = false
+        @Volatile var dictationField: DictationField? = null
         @Volatile var source: HelperFrame? = null
         @Volatile var notes: String = ""
+        @Volatile var openQuestion: String = ""
+        private val inputs = ArrayDeque<String>()
+
+        @Synchronized fun recordInput(step: String) {
+            inputs.addLast(step.take(220))
+            if (inputs.size > 8) inputs.removeFirst()
+        }
+
+        // A takeover can cancel input after Windows already delivered it. Until the helper
+        // confirms the step, later plans must treat it as uncertain and never repeat it blindly.
+        @Synchronized fun beginInput(step: String) = recordInput("${step.take(180)} (interrupted, outcome unknown)")
+
+        @Synchronized fun finishInput(step: String) {
+            if (inputs.isNotEmpty()) inputs.removeLast()
+            recordInput(step)
+        }
+
+        @Synchronized fun progress(): String = inputs.joinToString(" → ")
+
+        fun inputHistory(): String {
+            val actions = progress()
+            if (plannerProgress.delivered == 0) return actions
+            return "${plannerProgress.confirmed} verified actions. Input history (check outcomes separately): $actions"
+        }
 
         fun remember(update: String) {
             val next = update.trim()
@@ -31,14 +59,21 @@ internal class LiveMemory {
             frame.jpegB64.isNotBlank() && it.jpegB64 != frame.jpegB64 &&
                 (it.foregroundHwnd != frame.foregroundHwnd || it.monitorIndex != frame.monitorIndex ||
                     it.activeWindow != frame.activeWindow)
-        }?.jpegB64
+        }?.jpegB64?.takeIf(FramePrivacy::hasSourceProof)
     }
 
     @Volatile var task = Task()
         private set
-    private val turns = ArrayDeque<Pair<String, String>>()
+    private data class Turn(val role: String, val text: String, val question: Boolean)
+    private val turns = ArrayDeque<Turn>()
     private var goal = ""
     private val corrections = ArrayDeque<String>()
+    // The goal the user withdrew by taking control or stopping. Context for a later
+    // "continue with that", never a goal that new instructions are merged into.
+    private var paused = ""
+    // Index of the first turn spoken for the current goal. Older turns stay available to
+    // decisions, but the planner only works on what was said since the last new goal.
+    private var goalStart = 0
     private var operator = "Idle"
     private var revision = 0L
 
@@ -46,6 +81,8 @@ internal class LiveMemory {
     private val decisions = ArrayDeque<String>()
     private val openTasks = ArrayDeque<String>()
     private val references = ArrayDeque<String>()
+    private data class ScreenAnchor(val hwnd: Long, val title: String, val detail: String)
+    private val screenAnchors = ArrayDeque<ScreenAnchor>()
     private val activeThreads = LinkedHashMap<String, String>()
     private var boundRecall: ScreenRecall? = null
 
@@ -53,18 +90,42 @@ internal class LiveMemory {
         boundRecall = recall
     }
 
-    @Synchronized fun add(role: String, text: String) {
+    @Synchronized fun add(role: String, text: String, question: Boolean = false) {
         if (text.isEmpty()) return
         val last = turns.lastOrNull()
-        val previous = if (last?.first == role) turns.removeLast().second else ""
-        turns.addLast(role to (previous + text.takeLast(420)).takeLast(420))
-        while (turns.size > MAX_TURNS) turns.removeFirst()
+        val previous = if (last?.role == role && !last.question && !question && turns.size > goalStart)
+            turns.removeLast().text else ""
+        turns.addLast(Turn(role, (previous + text.takeLast(420)).takeLast(420), question))
+        while (turns.size > MAX_TURNS) {
+            turns.removeFirst()
+            if (goalStart > 0) goalStart--
+        }
     }
 
-    @Synchronized fun recent() = turns.map { (role, text) -> "$role: $text" }
+    // The planner needs the question beside its answer. Decisions get only the live question,
+    // in a dedicated field, so a resolved question cannot resurface as another instruction.
+    @Synchronized fun recent(includeQuestions: Boolean = true) = turns
+        .filter { includeQuestions || !it.question }.map { (role, text) -> "$role: $text" }
+    @Synchronized fun recentForGoal() = turns.drop(goalStart).map { (role, text) -> "$role: $text" }
     @Synchronized fun operator(status: String) { operator = status.take(240) }
     @Synchronized fun goal(value: String) { goal = value.take(800) }
     @Synchronized fun invalidate() { revision++ }
+    @Synchronized fun hasGoal() = goal.isNotBlank() || corrections.isNotEmpty()
+
+    /** The user took control or stopped Dudan. The goal stops being current but stays available as context. */
+    @Synchronized fun pause() {
+        val current = (listOf(goal) + corrections).filter { it.isNotBlank() }.joinToString("\nCorrection: ")
+        if (current.isNotEmpty()) {
+            val done = task.inputHistory()
+            paused = (if (done.isBlank()) current else "$current\nAlready done: $done").take(800)
+            add("Dudan", "\nStopped by the user before finishing: ${current.take(200)}")
+            task = Task()
+            goal = ""
+            corrections.clear()
+            operator = "Idle"
+        }
+        revision++
+    }
 
     /** Records a visited window/page onto the bounded navigation stack, deduplicating top repeats. */
     @Synchronized fun recordLocation(location: VisitedLocation) {
@@ -136,12 +197,29 @@ internal class LiveMemory {
     @Synchronized fun recordOpenTask(task: String) = addBoundedUnique(openTasks, task)
 
     @Synchronized fun completeOpenTask(task: String) {
-        val needle = task.trim()
+        val needle = task.trim().take(160)
         if (needle.isEmpty()) return
         openTasks.removeAll { it.equals(needle, ignoreCase = true) }
     }
 
     @Synchronized fun recordReference(reference: String) = addBoundedUnique(references, reference)
+
+    /** Historical context only. Resolve any target again against a current frame and current controls. */
+    @Synchronized fun recordAnchor(owner: Task, frame: HelperFrame, box: HelperRect, element: String = "") {
+        if (owner !== task || !box.fits(frame.imageWidth, frame.imageHeight)) return
+        val window = frame.activeWindow.ifBlank { frame.activeProcess }.take(40)
+        val name = element.trim().take(44)
+        val region = "M${frame.monitorIndex} ${box.x},${box.y} ${box.width}x${box.height} of ${frame.imageWidth}x${frame.imageHeight}"
+        val detail = listOf(window, name, region).filter { it.isNotBlank() }.joinToString(" / ").take(160)
+        val anchor = ScreenAnchor(frame.foregroundHwnd, frame.activeWindow, detail)
+        screenAnchors.remove(anchor)
+        screenAnchors.addLast(anchor)
+        while (screenAnchors.size > MAX_SUMMARY_ITEMS) screenAnchors.removeFirst()
+    }
+
+    @Synchronized fun rememberQuestion(question: String) {
+        task.openQuestion = question.trim().take(160)
+    }
 
     @Synchronized fun recordActiveThread(id: String, title: String) {
         val cleanId = id.trim().take(80)
@@ -159,28 +237,37 @@ internal class LiveMemory {
         activeThreads.remove(id.trim())
     }
 
-    /** Compact working summary of decisions, open tasks, references, active Clark threads, and recent places. */
-    @Synchronized fun workingSummary(): String = buildString {
-        if (decisions.isNotEmpty()) {
-            append("Decisions: ").append(decisions.joinToString("; "))
+    /** Keep room for each kind of reference even after a long run of corrections. */
+    @Synchronized fun workingSummary(includeLocations: Boolean = true, frame: HelperFrame? = null): String = buildList {
+        fun section(name: String, items: List<String>, budget: Int) {
+            if (items.isEmpty()) return
+            val newest = buildString {
+                for (raw in items.asReversed()) {
+                    if (isNotEmpty() && length + raw.length + 2 > budget) break
+                    if (isNotEmpty()) append("; ")
+                    append(raw.take(budget).filterNot(Char::isISOControl))
+                }
+            }
+            add("$name: $newest")
         }
-        if (openTasks.isNotEmpty()) {
-            if (isNotEmpty()) append(" | ")
-            append("Open tasks: ").append(openTasks.joinToString("; "))
+        section("Decisions", decisions, 160)
+        section("Open tasks", openTasks, 160)
+        if (task.openQuestion.isNotEmpty()) section("Awaiting answer", listOf(task.openQuestion), 160)
+        section("Refs", references, 120)
+        val relevant = screenAnchors.filter {
+            frame == null || (it.hwnd != 0L && it.hwnd == frame.foregroundHwnd && it.title == frame.activeWindow)
         }
-        if (references.isNotEmpty()) {
-            if (isNotEmpty()) append(" | ")
-            append("Refs: ").append(references.joinToString("; "))
+        section("Earlier views", relevant.map { it.detail }, 200)
+        section("Clark threads", activeThreads.entries.map { "${it.key}:${it.value}" }, 220)
+        if (includeLocations) {
+            section("Places", locations.takeLast(4).map { it.windowTitle.take(40) }, 120)
+        } else {
+            // Only the top of the navigation stack can describe the current view.
+            locations.lastOrNull()?.takeIf {
+                frame == null || (it.hwnd != 0L && it.hwnd == frame.foregroundHwnd && it.windowTitle == frame.activeWindow)
+            }?.let { section("Current window", listOf(it.windowTitle.take(40)), 40) }
         }
-        if (activeThreads.isNotEmpty()) {
-            if (isNotEmpty()) append(" | ")
-            append("Clark threads: ").append(activeThreads.entries.joinToString("; ") { "${it.key}:${it.value}" })
-        }
-        if (locations.isNotEmpty()) {
-            if (isNotEmpty()) append(" | ")
-            append("Places: ").append(locations.takeLast(4).joinToString(" -> ") { it.windowTitle.take(40) })
-        }
-    }.take(600)
+    }.joinToString(" | ")
 
     /**
      * Clears screen-derived memory (recalled screen frames, active screen goal/corrections,
@@ -193,8 +280,10 @@ internal class LiveMemory {
         boundRecall?.clear()
         goal = ""
         corrections.clear()
+        paused = ""
         operator = "Idle"
         locations.clear()
+        screenAnchors.clear()
         revision++
     }
 
@@ -204,6 +293,8 @@ internal class LiveMemory {
      */
     @Synchronized fun clearConversation() {
         turns.clear()
+        task.openQuestion = ""
+        goalStart = 0
         decisions.clear()
         openTasks.clear()
         references.clear()
@@ -214,10 +305,13 @@ internal class LiveMemory {
     @Synchronized fun clear() {
         task = Task()
         turns.clear()
+        goalStart = 0
         goal = ""
         corrections.clear()
+        paused = ""
         operator = "Idle"
         locations.clear()
+        screenAnchors.clear()
         decisions.clear()
         openTasks.clear()
         references.clear()
@@ -226,17 +320,22 @@ internal class LiveMemory {
         revision++
     }
 
-    @Synchronized fun context() = buildJsonObject {
+    @Synchronized fun context(includeLocations: Boolean = true) = buildJsonObject {
         put("revision", revision)
         put("goal", goal)
         put("correction", corrections.joinToString("\n"))
         put("operator", operator)
+        if (paused.isNotEmpty()) put("paused_goal", paused)
         if (decisions.isNotEmpty()) {
             put("decisions", buildJsonArray { decisions.forEach { add(JsonPrimitive(it)) } })
         }
         if (openTasks.isNotEmpty()) {
             put("open_tasks", buildJsonArray { openTasks.forEach { add(JsonPrimitive(it)) } })
         }
+        if (task.openQuestion.isNotEmpty()) put("awaiting_answer", task.openQuestion)
+        if (includeLocations && screenAnchors.isNotEmpty()) put("earlier_views", buildJsonArray {
+            screenAnchors.takeLast(2).forEach { add(JsonPrimitive(it.detail)) }
+        })
         if (references.isNotEmpty()) {
             put("references", buildJsonArray { references.forEach { add(JsonPrimitive(it)) } })
         }
@@ -246,7 +345,7 @@ internal class LiveMemory {
                 buildJsonObject { activeThreads.forEach { (id, title) -> put(id, title) } },
             )
         }
-        if (locations.isNotEmpty()) {
+        if (includeLocations && locations.isNotEmpty()) {
             put(
                 "recent_locations",
                 buildJsonArray { locations.takeLast(5).forEach { add(JsonPrimitive(it.windowTitle)) } },
@@ -254,10 +353,22 @@ internal class LiveMemory {
         }
     }.toString()
 
-    @Synchronized fun plannerContext(summary: String): String {
+    /** Decisions already receive the goal, latest correction and open question separately.
+     * Leave out earlier locations, private thread IDs and the full correction log. */
+    @Synchronized fun decisionSummary() = buildList {
+        if (operator != "Idle") add("Operator: ${operator.take(140)}")
+        if (paused.isNotEmpty()) add("Stopped goal (context only): ${paused.take(200)}")
+        if (decisions.isNotEmpty()) add("Prior decisions: ${decisions.takeLast(2).joinToString(" | ")}")
+        if (openTasks.isNotEmpty()) add("Open tasks: ${openTasks.takeLast(2).joinToString(" | ")}")
+        if (references.isNotEmpty()) add("Reference: ${references.last()}")
+    }.joinToString("\n")
+
+    @Synchronized fun plannerContext(summary: String, frame: HelperFrame? = null): String {
         val base = "Prior steps (context only): ${operator.take(140)} | ${summary.takeLast(120)}"
-        val working = workingSummary()
-        return if (working.isBlank()) base else "$base | $working"
+        val working = workingSummary(includeLocations = false, frame = frame)
+        val stopped = if (paused.isEmpty()) "" else
+            " | Stopped by the user before finishing (not the current goal, resume only if asked): ${paused.take(300)}"
+        return (if (working.isBlank()) base else "$base | $working") + stopped
     }
 
     /** Consume a revision only for a task change. Replayed calls cannot act twice. */
@@ -279,20 +390,30 @@ internal class LiveMemory {
         val instruction = when (kind) {
             "start", "handoff" -> text
             "correct" -> {
+                task.plannerProgress.answerInputQuestion(text)
+                task.openQuestion = ""
+                // Corrections change how the original outcomes are checked. The verifier
+                // sees them in the effective goal, never as separate physical results.
+                if (goal.isNotBlank()) task.plannerProgress.outcomes.begin(goal)
                 // Keep whole refinements in order. Never truncate the middle of a constraint.
                 corrections.addLast(text)
                 while (corrections.size > 8) corrections.removeFirst()
                 val changes = corrections.joinToString("\nCorrection: ")
-                if (goal.isEmpty()) changes else "Keep unfinished parts of: $goal\nCorrection: $changes\nAlready done: $operator"
+                val progress = task.inputHistory().ifBlank { operator }
+                if (goal.isEmpty()) changes else "Keep unfinished parts of: $goal\nCorrection: $changes\nAlready done: $progress"
             }
             "cancel" -> ""
             else -> return null
         }
         if (kind == "start" || kind == "cancel") {
+            // Carry forward the last short user refinement as context, never as an active instruction.
+            if (kind == "start") corrections.lastOrNull()?.takeIf { it.length <= 160 }?.let { recordDecision(it) }
             task = Task()
             operator = "Idle"
             corrections.clear()
             goal(instruction)
+            goalStart = turns.size
+            if (kind == "cancel") paused = ""
         }
         revision++
         return Steering(kind, instruction)
@@ -319,6 +440,10 @@ class RecalledFrame private constructor(val capturedMs: Long, private val image:
     private class Image(val bytes: ByteArray)
 
     constructor(capturedMs: Long, jpeg: ByteArray) : this(capturedMs, Image(jpeg.copyOf()))
+    internal companion object {
+        // Only the observer owns this decoded array. All outward reads still make a defensive copy.
+        fun owned(time: Long, jpeg: ByteArray) = RecalledFrame(time, Image(jpeg))
+    }
     val jpeg get() = image.bytes.copyOf()
 
     internal val size get() = image.bytes.size
@@ -337,11 +462,21 @@ internal class ScreenRecall(private val now: () -> Long = { System.nanoTime() / 
     private val samples = ArrayDeque<Sample>()
     private var bytes = 0
     private var images = 0
+    private var maxImages = 300
+    private var maxBytes = 24 * 1024 * 1024
+    private var retentionMs = 300_000L
+
+    @Synchronized fun limitTo(config: VisualObserverConfig) {
+        maxImages = config.maxLocalRecallImages
+        maxBytes = config.maxLocalRecallBytes
+        retentionMs = config.retentionMs
+        trim(now())
+    }
 
     private fun trim(time: Long) {
         // Consecutive repeats share an image. Allow two samples per second plus the initial one.
-        while (samples.isNotEmpty() && (samples.size > 601 || images > 300 || bytes > 24 * 1024 * 1024 ||
-                time - samples.first().frame.capturedMs > 300_000)) {
+        while (samples.isNotEmpty() && (samples.size > 601 || images > maxImages || bytes > maxBytes ||
+                time - samples.first().frame.capturedMs > retentionMs)) {
             val removed = samples.removeFirst().frame
             if (!removed.sharesImage(samples.firstOrNull()?.frame)) {
                 bytes -= removed.size
@@ -350,8 +485,9 @@ internal class ScreenRecall(private val now: () -> Long = { System.nanoTime() / 
         }
     }
 
-    @Synchronized fun changed(jpeg: ByteArray): Boolean {
-        val time = now()
+    @Synchronized fun changed(jpeg: ByteArray): Boolean = recordOwned(jpeg.copyOf(), now())
+
+    @Synchronized fun recordOwned(jpeg: ByteArray, time: Long): Boolean {
         trim(time)
         val previous = samples.lastOrNull()
         if (jpeg.isEmpty() || jpeg.size > 2_000_000) {
@@ -359,7 +495,7 @@ internal class ScreenRecall(private val now: () -> Long = { System.nanoTime() / 
             return false
         }
         val repeated = previous?.takeIf { it.covers(time) && it.frame.matches(jpeg) }
-        val frame = repeated?.frame?.repeatAt(time) ?: RecalledFrame(time, jpeg).also {
+        val frame = repeated?.frame?.repeatAt(time) ?: RecalledFrame.owned(time, jpeg).also {
             bytes += it.size
             images++
         }
@@ -369,10 +505,12 @@ internal class ScreenRecall(private val now: () -> Long = { System.nanoTime() / 
     }
 
     @Synchronized fun at(secondsAgo: Int): RecalledFrame? {
-        val current = now()
-        trim(current)
         if (secondsAgo !in 0..300) return null
-        val time = current - secondsAgo * 1000L
+        return atTime(now() - secondsAgo * 1000L)
+    }
+
+    @Synchronized fun atTime(time: Long): RecalledFrame? {
+        trim(now())
         val sample = samples.lastOrNull { it.frame.capturedMs <= time } ?: return null
         return sample.frame.takeIf { sample.covers(time) }
     }

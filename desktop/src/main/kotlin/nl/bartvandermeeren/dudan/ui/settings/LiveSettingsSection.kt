@@ -53,15 +53,17 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.desktop.live.BudgetAlertLevel
 import nl.bartvandermeeren.dudan.desktop.live.CursorSpeed
+import nl.bartvandermeeren.dudan.desktop.live.ConversationProvider
 import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
 import nl.bartvandermeeren.dudan.desktop.live.LiveAudioDevices
 import nl.bartvandermeeren.dudan.desktop.live.LivePhase
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveRule
-import nl.bartvandermeeren.dudan.desktop.live.LiveRuleKind
 import nl.bartvandermeeren.dudan.desktop.live.SttProvider
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
 import nl.bartvandermeeren.dudan.desktop.liveText
@@ -92,6 +94,8 @@ fun LiveSettingsSection(vm: MainViewModel) {
     val scope = rememberCoroutineScope()
 
     var openAiKey by rememberSaveable(live.openAiApiKey) { mutableStateOf(live.openAiApiKey) }
+    var typeSafeKey by remember(live.typeSafeApiKey) { mutableStateOf(live.typeSafeApiKey) }
+    var openRouterKey by remember(live.openRouterApiKey) { mutableStateOf(live.openRouterApiKey) }
     var decisionUrl by rememberSaveable(live.decisionEndpoint) { mutableStateOf(live.decisionEndpoint) }
     var decisionKey by rememberSaveable(live.decisionApiKey) { mutableStateOf(live.decisionApiKey) }
     var sttKey by rememberSaveable(live.sttApiKey) { mutableStateOf(live.sttApiKey) }
@@ -104,6 +108,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
     var keyStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     val keysDirty = openAiKey != live.openAiApiKey ||
+        typeSafeKey != live.typeSafeApiKey || openRouterKey != live.openRouterApiKey ||
         decisionUrl != live.decisionEndpoint ||
         decisionKey != live.decisionApiKey ||
         sttKey != live.sttApiKey ||
@@ -115,6 +120,8 @@ fun LiveSettingsSection(vm: MainViewModel) {
             setLivePrefs {
                 it.copy(
                     openAiApiKey = openAiKey.trim(),
+                    typeSafeApiKey = typeSafeKey.trim(),
+                    openRouterApiKey = openRouterKey.trim(),
                     decisionEndpoint = decisionUrl.trim(),
                     decisionApiKey = decisionKey.trim(),
                     sttApiKey = sttKey.trim(),
@@ -125,7 +132,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
         }
     }
 
-    // Card 1: Dudan Live (unified switch + inline screen access + Start/Stop + status + try command)
+    // Card 1: Dudan Live (unified switch + inline screen access + session controls + status + try command)
     Section {
         Text(
             stringResource(Res.string.desktop_live_intro),
@@ -144,11 +151,52 @@ fun LiveSettingsSection(vm: MainViewModel) {
         Toggle(
             liveText("Demo mode for OBS", "Demomodus voor OBS"),
             liveText(
-                "Show the Live bar, speech and cursor in screen recordings. Applies to all recording apps until Dudan closes.",
-                "Toon de Live-balk, spraaktekst en cursor in schermopnames. Geldt voor alle opname-apps tot je Dudan afsluit.",
+                "Show the Live bar, cursor and annotations in screen recordings. Applies to all recording apps until Dudan closes.",
+                "Toon de Live-balk, cursor en markeringen in schermopnames. Geldt voor alle opname-apps tot je Dudan afsluit.",
             ),
             demoMode,
         ) { vm.live.setDemoMode(it) }
+
+        vm.live.debugTrace?.let { trace ->
+            val recording by vm.live.debugEnabled.collectAsState()
+            val failed by trace.failed.collectAsState()
+            val latest by trace.latest.collectAsState()
+            var openFailed by remember { mutableStateOf(false) }
+            Toggle(
+                liveText("Debug logging", "Debuglogboek"),
+                liveText(
+                    "Save speech transcripts, prompts, replies, screenshots and actions locally. While sharing, also log mouse input and key counts. Logs stay after you quit.",
+                    "Bewaar transcripties, prompts, antwoorden, screenshots en acties lokaal. Bij schermdelen ook muisinvoer en het aantal toetsaanslagen. De logs blijven na afsluiten staan.",
+                ),
+                recording,
+            ) { vm.live.setDebugEnabled(it) }
+            if (failed || openFailed) {
+                Text(
+                    if (openFailed) liveText("Could not open the log folder.", "Kon de logmap niet openen.")
+                    else liveText("The log is incomplete. Check free disk space.", "Het logboek is onvolledig. Controleer de vrije schijfruimte."),
+                    color = Palette.SparkAmber, style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = {
+                    scope.launch {
+                        openFailed = withContext(Dispatchers.IO) {
+                            runCatching {
+                                trace.directory.mkdirs()
+                                java.awt.Desktop.getDesktop().open(trace.directory)
+                            }.isFailure
+                        }
+                    }
+                }) { Text(liveText("Open log folder", "Logmap openen"), color = LocalAccent.current.soft) }
+                if (recording && latest != null && session.active) {
+                    val markers by trace.markers.collectAsState()
+                    TextButton(onClick = trace::mark) {
+                        Text(liveText("Mark moment", "Markeer moment") + if (markers == 0) "" else " ($markers)",
+                            color = LocalAccent.current.soft)
+                    }
+                }
+            }
+        }
 
         LiveSessionControls(
             session = session,
@@ -159,7 +207,6 @@ fun LiveSettingsSection(vm: MainViewModel) {
             onShareImmediatelyChange = { allow ->
                 vm.update { setLivePrefs { it.copy(shareScreenOnStart = allow) } }
             },
-            onStart = { allowApi, share -> vm.live.startConversation(allowApi, share) },
             onStop = vm.live::stopConversation,
             onTogglePause = vm.live::toggleAlwaysOnPaused,
             onShareScreen = vm.live.conversation::share,
@@ -223,8 +270,8 @@ fun LiveSettingsSection(vm: MainViewModel) {
         }
     }
 
-    // Card 2: OpenAI connection (API key primary + optional ChatGPT sign-in secondary)
-    Section(title = stringResource(Res.string.desktop_live_openai_title)) {
+    // API keys and optional ChatGPT sign-in.
+    Section(title = stringResource(Res.string.desktop_live_api_keys)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(Icons.Outlined.Lock, contentDescription = null, tint = Palette.TextTertiary, modifier = Modifier.size(14.dp))
             Text(stringResource(Res.string.desktop_live_keys_detail), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
@@ -249,6 +296,49 @@ fun LiveSettingsSection(vm: MainViewModel) {
                 modifier = Modifier.padding(start = 2.dp),
             )
         }
+
+        FormField(
+            value = typeSafeKey,
+            onChange = {
+                typeSafeKey = it
+                keyStatus = null
+            },
+            label = stringResource(Res.string.desktop_live_typesafe_key),
+            password = true,
+            onSubmit = { saveAllFields() },
+        )
+        FormField(
+            value = openRouterKey,
+            onChange = {
+                openRouterKey = it
+                keyStatus = null
+            },
+            label = stringResource(Res.string.desktop_live_openrouter_key),
+            password = true,
+            onSubmit = { saveAllFields() },
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(stringResource(Res.string.desktop_live_conversation_provider), style = MaterialTheme.typography.labelMedium, color = Palette.TextSecondary)
+            if (live.decisionProvider != DecisionProvider.LocalOnly) Segmented(
+                options = listOf(
+                    ConversationProvider.Automatic to stringResource(Res.string.desktop_live_conversation_auto),
+                    ConversationProvider.OpenRouter to stringResource(Res.string.desktop_live_conversation_router),
+                    ConversationProvider.OpenAi to "OpenAI",
+                ),
+                selected = live.conversationProvider,
+                onSelect = { provider -> vm.update { setLivePrefs { it.copy(conversationProvider = provider) } } },
+            )
+        }
+        Text(
+            stringResource(when {
+                live.decisionProvider == DecisionProvider.LocalOnly -> Res.string.desktop_live_routing_local_detail
+                live.conversationProvider == ConversationProvider.OpenRouter -> Res.string.desktop_live_routing_router_detail
+                live.conversationProvider == ConversationProvider.OpenAi -> Res.string.desktop_live_routing_openai_detail
+                else -> Res.string.desktop_live_routing_keys_detail
+            }),
+            style = MaterialTheme.typography.bodySmall,
+            color = Palette.TextSecondary,
+        )
 
         keyStatus?.let { (ok, msg) ->
             Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
@@ -303,9 +393,9 @@ fun LiveSettingsSection(vm: MainViewModel) {
                 },
             )
         }
+    }
 
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.Hairline))
-
+    Section(title = stringResource(Res.string.desktop_live_openai_title)) {
         if (live.chatGpt.isConnected) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -480,6 +570,27 @@ fun LiveSettingsSection(vm: MainViewModel) {
                     }
                 }
 
+                if (plannerModel.trim().equals("gpt-6.3-astra", true)) {
+                    Toggle(
+                        liveText("Start with Terra", "Begin met Terra"),
+                        liveText(
+                            "Use Astra when Terra can’t find the next step.",
+                            "Gebruik Astra als Terra geen volgende stap vindt.",
+                        ),
+                        live.fastFirst,
+                    ) { on -> vm.update { setLivePrefs { it.copy(fastFirst = on) } } }
+                }
+                if (vm.live.hasLocalSpeechModel) {
+                    Toggle(
+                        liveText("Recognize speech on this PC", "Spraak herkennen op deze pc"),
+                        liveText(
+                            "Catch interruptions and keep local commands working if OpenAI reaches its spending limit. Applies from the next session.",
+                            "Herken onderbrekingen en blijf lokale opdrachten uitvoeren als de uitgavenlimiet bij OpenAI is bereikt. Geldt vanaf de volgende sessie.",
+                        ),
+                        live.localSpeechCues,
+                    ) { on -> vm.update { setLivePrefs { it.copy(localSpeechCues = on) } } }
+                }
+
                 // Reasoning effort
                 val normalizedEffort = live.plannerReasoningEffort.trim().lowercase()
                     .takeIf { it in setOf("auto", "none", "low", "medium") }
@@ -628,6 +739,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         color = if (liveState.sessionUsage.alertLevel != BudgetAlertLevel.Normal) Palette.SparkAmber else Palette.TextSecondary,
                     )
+                    LiveEgressSummary(vm.live.budget.egress)
                 }
 
                 if (liveState.recentLogs.isNotEmpty()) {
@@ -679,10 +791,13 @@ internal fun LiveActiveRulesCard(
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            liveRuleTriggerLabel(rule),
+                            "${index + 1}. ${rule.label()}",
                             style = MaterialTheme.typography.labelMedium,
                             color = Palette.TextSecondary,
                         )
+                        if (rule.condition.isNotBlank()) {
+                            Text(rule.condition, style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
+                        }
                         Text(
                             rule.action,
                             style = MaterialTheme.typography.bodyMedium,
@@ -703,13 +818,6 @@ internal fun LiveActiveRulesCard(
             }
         }
     }
-}
-
-internal fun liveRuleTriggerLabel(rule: LiveRule): String = when (rule.kind) {
-    LiveRuleKind.VoiceTrigger -> liveText("When I say “${rule.trigger}”", "Wanneer ik “${rule.trigger}” zeg")
-    LiveRuleKind.SessionContext -> liveText("Session rule", "Sessieregel")
-    LiveRuleKind.ClarkBehavior -> liveText("When Clark replies", "Als Clark antwoordt")
-    LiveRuleKind.EventTrigger -> liveText("When I ${rule.trigger}", "Wanneer ik ${rule.trigger}")
 }
 
 @Composable

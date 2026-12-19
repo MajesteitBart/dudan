@@ -47,6 +47,7 @@ import dev.chrisbanes.haze.rememberHazeState
 import nl.bartvandermeeren.dudan.desktop.chatTitle
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
+import nl.bartvandermeeren.dudan.chat.SidebarPreviews
 import nl.bartvandermeeren.dudan.ui.chat.Sidebar
 import nl.bartvandermeeren.dudan.ui.components.GlassBackdrop
 import nl.bartvandermeeren.dudan.ui.components.LocalHazeState
@@ -204,13 +205,14 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
         }
 
         Column(Modifier.fillMaxSize()) {
+            val previews = remember(settings.server) { SidebarPreviews(vm.api.forServer(settings.server)) }
             val chatList: @Composable () -> Unit = {
                 pages.SaveableStateProvider("inbox") {
                     Sidebar(
+                        previews = previews,
                         docked = wide,
                         vm = vm,
                         onNewChat = ::today,
-                        onChats = ::inbox,
                         onActivity = { vm.screen = Screen.Activity },
                         onSearch = { vm.screen = Screen.Search },
                         navigate = { vm.screen = it },

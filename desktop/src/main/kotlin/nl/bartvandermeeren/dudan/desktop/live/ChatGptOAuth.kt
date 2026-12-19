@@ -68,6 +68,7 @@ class ChatGptOAuth(
     private val issuer: String = DEFAULT_ISSUER,
     private val resource: String = DEFAULT_RESOURCE,
     private val appName: String = "Dudan Live",
+    private val egress: EgressGate = EgressGate(),
     private val browserOpener: (String) -> Unit = ::openSystemBrowser,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -302,7 +303,7 @@ class ChatGptOAuth(
                 .add("client_id", current.clientId)
                 .build()
             val req = Request.Builder().url(endpoint).post(form).build()
-            client.newCall(req).execute().use { it.code == 200 }
+            egress.call(client, req, EgressPurpose.Connection).execute().use { it.code == 200 }
         }.getOrDefault(false)
     }
 
@@ -314,7 +315,7 @@ class ChatGptOAuth(
             .header("Accept", "application/json")
             .get()
             .build()
-        val obj = client.newCall(req).execute().use { resp ->
+        val obj = egress.call(client, req, EgressPurpose.Connection).execute().use { resp ->
             if (!resp.isSuccessful) error("Couldn't verify ChatGPT sign-in configuration (HTTP ${resp.code}).")
             json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
         }
@@ -337,7 +338,7 @@ class ChatGptOAuth(
             .header("Accept", "application/json")
             .post(form)
             .build()
-        client.newCall(req).execute().use { resp ->
+        egress.call(client, req, EgressPurpose.Connection).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             val parsed = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
             if (!resp.isSuccessful) {
@@ -436,7 +437,7 @@ class ChatGptOAuth(
         if (kid == null && cachedJwks.size == 1) return cachedJwks.values.first()
 
         val req = Request.Builder().url(jwksUri).header("Accept", "application/json").get().build()
-        val obj = client.newCall(req).execute().use { resp ->
+        val obj = egress.call(client, req, EgressPurpose.Connection).execute().use { resp ->
             if (!resp.isSuccessful) return null
             json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
         }

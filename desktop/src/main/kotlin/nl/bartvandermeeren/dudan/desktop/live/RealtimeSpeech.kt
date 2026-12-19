@@ -3,6 +3,7 @@ package nl.bartvandermeeren.dudan.desktop.live
 import java.net.InetAddress
 import java.net.Socket
 import java.util.Base64
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
@@ -49,7 +50,7 @@ sealed interface SpeechEvent {
         val itemId: String = "",
         /** Word-boundary-settled prefix of [text]; never splits an in-flight word. */
         val stableText: String = "",
-        /** Completed early clause prefix when a clean EN/NL boundary or settling pause is reached. */
+        /** Stable prefix on the revision that proposes it. See [clauseUpdate] for identity and span. */
         val stableClause: String = "",
         /** Monotonic per-item partial revision (`1, 2, ...`; `0` on reset). */
         val revision: Int = 0,
@@ -59,10 +60,13 @@ sealed interface SpeechEvent {
         val isSettling: Boolean = false,
         /** Local timing measurements for telemetry and synthetic/loopback benchmarking. */
         val timing: SpeechTiming = SpeechTiming.EMPTY,
-        /** Non-null only when [stableClause] is safe and ready for provisional early execution. */
+        /** Compatibility input for non-streaming sources. Never authorizes an action. */
         val earlyActionableClause: String? = null,
         /** True when the utterance touches sensitive/irreversible boundaries (send, delete, buy, publish, merge). */
         val isLikelySensitive: Boolean = false,
+        val clauseUpdate: SpeechClause? = null,
+        /** A committed turn missed its deadline, distinct from a clear or empty completion. */
+        val expired: Boolean = false,
     ) : SpeechEvent
 
     data class Final(
@@ -73,10 +77,15 @@ sealed interface SpeechEvent {
         val turnSeq: Long = 0L,
         /** Local timing measurements for telemetry and synthetic/loopback benchmarking. */
         val timing: SpeechTiming = SpeechTiming.EMPTY,
+        /** Resolution of the earlier provisional revision, if any. [text] is authoritative. */
+        val clauseUpdate: SpeechClause? = null,
+        val recovered: Boolean = false,
     ) : SpeechEvent
 
-    data class Error(val message: String) : SpeechEvent
+    data class Error(val message: String, val failure: SpeechFailure = SpeechFailure.Unknown) : SpeechEvent
 }
+
+internal class SpeechFault(val failure: SpeechFailure) : Exception()
 
 /** Ensures TCP_NODELAY so small WebSocket frames (`commit`, 20 ms `append`) never hit Nagle / Delayed-ACK stalls. */
 internal object NoDelaySocketFactory : SocketFactory() {
@@ -101,6 +110,8 @@ class OpenAiRealtimeSpeech internal constructor(
     private val sound: () -> RealtimeMicrophone,
     private val now: () -> Long,
     private val config: RealtimeSpeechConfig = RealtimeSpeechConfig(),
+    private val releaseExecutor: Executor = Executor { it.run() },
+    private val egress: EgressGate = EgressGate(),
 ) : RealtimeSpeech {
     constructor(apiKey: String, onEvent: (SpeechEvent) -> Unit) : this(
         apiKey, onEvent, RealtimeSpeechConfig(),
@@ -110,6 +121,7 @@ class OpenAiRealtimeSpeech internal constructor(
         apiKey: String,
         onEvent: (SpeechEvent) -> Unit,
         config: RealtimeSpeechConfig,
+        egress: EgressGate = EgressGate(),
     ) : this(
         apiKey = apiKey,
         onEvent = onEvent,
@@ -122,6 +134,11 @@ class OpenAiRealtimeSpeech internal constructor(
         },
         now = { System.nanoTime() / 1_000_000 },
         config = config,
+        egress = egress,
+        // Closing a native capture line can block the Windows UI while the driver drains.
+        releaseExecutor = Executor { task ->
+            Thread(task, "Release realtime microphone").apply { isDaemon = true }.start()
+        },
     )
 
     private enum class OptionalSessionParam {
@@ -159,6 +176,8 @@ class OpenAiRealtimeSpeech internal constructor(
     }
     private var socket: WebSocket? = null
     private var microphone: RealtimeMicrophone? = null
+    private var openingMicrophone = false
+    private var firstFrame = true
     private var closed = false
     private var lastActivity = 0L
     private val transcripts = RealtimeTranscripts()
@@ -180,31 +199,27 @@ class OpenAiRealtimeSpeech internal constructor(
     private val detector = RealtimeVoiceDetector(
         append = { pcm ->
             val audio = Base64.getEncoder().encodeToString(pcm)
-            send("""{"type":"input_audio_buffer.append","audio":"$audio"}""")
+            val payload = """{"type":"input_audio_buffer.append","audio":"$audio"}"""
+            send(payload, payload.length.toLong(), pcm.size) // Base64 and the envelope are ASCII.
         },
         commit = { timing ->
             transcripts.committedLocally(now(), timing)
             send("""{"type":"input_audio_buffer.commit"}""")
+            stage(SpeechStage.Committed)
         },
         clear = { notifyReset ->
             send("""{"type":"input_audio_buffer.clear"}""")
-            val hadPartial = transcripts.hasActivePartial()
-            transcripts.clearUncommitted()
-            if (notifyReset || hadPartial) {
-                onEvent(SpeechEvent.Partial(""))
-            }
+            val reset = transcripts.clearUncommitted()
+            if (reset != null) onEvent(reset) else if (notifyReset) onEvent(SpeechEvent.Partial(""))
         },
         onSettling = { timing ->
-            val event = transcripts.onSettling(now(), timing)
-            if (event != null) {
-                val batch = generation
-                if (!closed && batch == generation) onEvent(event)
-            }
+            transcripts.onAudioFrame(now(), timing, settling = true)?.let(onEvent)
         },
         onLevel = { level ->
             audioLevelListener?.let { cb -> runCatching { cb(level) } }
         },
         endpointHint = transcripts::activeEndpointHint,
+        stableEndpoint = { transcripts.stableEndpoint(now()) },
         hasPartialText = transcripts::hasActivePartial,
         config = config.endpointing,
         coalescePreRoll = config.coalescePreRoll,
@@ -216,21 +231,20 @@ class OpenAiRealtimeSpeech internal constructor(
         require(apiKey.isNotBlank())
         val request = Request.Builder().url(ENDPOINT).header("Authorization", "Bearer $apiKey").build()
         lastActivity = now()
-        socket = factory.newWebSocket(request, Listener())
-        watchdog.scheduleWithFixedDelay(::checkTimeout, 1, 1, TimeUnit.SECONDS)
+        socket = egress.socket(factory, request, Listener())
+        watchdog.scheduleWithFixedDelay(::checkTimeout, 200, 200, TimeUnit.MILLISECONDS)
+        stage(SpeechStage.Connecting)
     }
 
-    override fun discardPending() {
-        synchronized(lock) {
-            if (closed) return
-            generation++
-            val hadUncommitted = detector.hasUncommittedAudio
-            if (hadUncommitted && socket != null && microphone != null) {
-                runCatching { send("""{"type":"input_audio_buffer.clear"}""") }
-            }
-            detector.resetForDiscard()
-            transcripts.discardPending(clearedUncommitted = hadUncommitted)
+    override fun discardPending() = guarded {
+        generation++
+        val hadUncommitted = detector.hasUncommittedAudio
+        if (hadUncommitted && socket != null && microphone != null) {
+            // Continuing after a failed clear would join abandoned audio to the next command.
+            send("""{"type":"input_audio_buffer.clear"}""")
         }
+        detector.resetForDiscard()
+        transcripts.discardPending(clearedUncommitted = hadUncommitted)
     }
 
     override fun commitNow() = guarded {
@@ -253,7 +267,7 @@ class OpenAiRealtimeSpeech internal constructor(
         currentKeywords = cleanKeywords
         pendingKeywords = null
         if (!isBusyTranscribing()) {
-            send(buildSessionUpdate())
+            sendSessionUpdate()
         } else {
             pendingKeywords = cleanKeywords
         }
@@ -281,7 +295,7 @@ class OpenAiRealtimeSpeech internal constructor(
         lastKeywordUpdateMs = currentTime
         currentKeywords = merged
         pendingKeywords = null
-        send(buildSessionUpdate())
+        sendSessionUpdate()
     }
 
     private fun isBusyTranscribing(): Boolean =
@@ -290,7 +304,7 @@ class OpenAiRealtimeSpeech internal constructor(
     private fun mergeSessionKeywords(windowTitles: List<String>, extraKeywords: List<String>): List<String> {
         val dynamic = buildList {
             for (extra in extraKeywords) add(extra)
-            // Keep core app & command keywords first so open browser tabs never evict Notepad/Excel/Word/Clark!
+            // Keep product and OS terms ahead of window titles.
             addAll(baseKeywords)
             for (title in windowTitles) {
                 for (segment in title.split(TITLE_SEPARATORS)) {
@@ -321,18 +335,40 @@ class OpenAiRealtimeSpeech internal constructor(
         return result
     }
 
-    internal fun checkTimeout() = guarded(::checkDeadlines)
+    internal fun checkTimeout() = guarded { checkDeadlines() }
 
-    private fun checkDeadlines() {
-        val time = now()
-        check(time - lastActivity < if (microphone == null) 15_000 else 3_000)
-        transcripts.checkTimeout(time)
+    private fun stage(value: SpeechStage) {
+        config.onStage?.let { runCatching { it(value) } }
     }
 
-    private fun send(payload: String) {
+    private fun checkDeadlines(time: Long = now()) {
+        if (microphone == null) {
+            if (time - lastActivity >= 15_000) throw SpeechFault(SpeechFailure.SetupTimeout)
+            return
+        }
+        if (time - lastActivity >= 3_000) throw SpeechFault(SpeechFailure.CaptureTimeout)
+        val batch = generation
+        for (event in transcripts.expire(time)) {
+            if (closed || generation != batch) return
+            if (event is SpeechEvent.Partial && event.expired) stage(SpeechStage.TranscriptExpired)
+            onEvent(event)
+        }
+        // Capture frames only prove the microphone is alive. Revoke stale partials
+        // before closing this single-use socket and reporting one retryable failure.
+        if (transcripts.finalsStalled) throw SpeechFault(SpeechFailure.TranscriptTimeout)
+    }
+
+    private fun sendSessionUpdate() {
+        val update = buildSessionUpdate()
+        send(update)
+        config.onSessionUpdate?.invoke(update)
+    }
+
+    private fun send(payload: String, byteLength: Long = utf8ByteLength(payload), pcmBytes: Int = 0) {
         val ws = checkNotNull(socket)
         // Abort instead of delivering a backlog of old commands.
-        check(ws.queueSize() + utf8ByteLength(payload) <= 64 * 1024 && ws.send(payload))
+        if (ws.queueSize() + byteLength > 64 * 1024) throw SpeechFault(SpeechFailure.Backpressure)
+        if (!egress.speech(ws, payload, pcmBytes)) throw SpeechFault(SpeechFailure.Connection)
     }
 
     private fun utf8ByteLength(text: String): Long {
@@ -435,69 +471,125 @@ class OpenAiRealtimeSpeech internal constructor(
         check((input["turn_detection"] ?: JsonNull) == JsonNull)
     }
 
-    private fun startCapture(session: JsonObject) {
-        check(microphone == null)
-        verifySession(session)
-        val device = sound()
-        microphone = device
-        lastActivity = now()
-        device.start(
-            capture = { frame ->
-                guarded {
-                    lastActivity = now()
-                    detector.capture(frame)
-                }
-            },
-            failed = ::fail,
-        )
+    /** Runs on the socket reader, outside the session lock so Stop can always take over. */
+    private fun startCapture() {
+        val device = try {
+            sound()
+        } catch (_: Exception) {
+            return fail(SpeechFailure.Microphone)
+        }
+        var installed = false
+        try {
+            if (synchronized(lock) { closed }) return
+            device.start(
+                capture = capture@{ frame ->
+                    if (frame.size != FRAME_BYTES) return@capture fail(SpeechFailure.Microphone)
+                    val rms = frameRms(frame)
+                    guarded {
+                        if (microphone !== device) return@guarded
+                        lastActivity = now()
+                        if (firstFrame) {
+                            firstFrame = false
+                            stage(SpeechStage.FirstFrame)
+                        }
+                        config.onPcmFrame?.let { runCatching { it(frame) } }
+                        config.onMeasuredFrame?.let { runCatching { it(frame, rms) } }
+                        detector.capture(frame, rms)
+                        if (!closed && (detector.speaking || transcripts.hasPendingCommits())) {
+                            transcripts.onAudioFrame(
+                                lastActivity, detector.currentTiming(), idle = !detector.speaking,
+                            )?.let(onEvent)
+                        }
+                    }
+                },
+                failed = { fail(SpeechFailure.Microphone) },
+            )
+            guarded {
+                checkDeadlines()
+                microphone = device
+                installed = true
+                openingMicrophone = false
+                // Driver discovery and format negotiation do not count as missed audio frames.
+                lastActivity = now()
+                stage(SpeechStage.Listening)
+                if (!closed) onEvent(SpeechEvent.Ready)
+            }
+        } catch (_: Exception) {
+            fail(SpeechFailure.Microphone)
+        } finally {
+            if (!installed) runCatching { device.close() }
+        }
     }
 
     private inner class Listener : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) = guarded {
-            send(buildSessionUpdate())
+            stage(SpeechStage.Configuring)
+            sendSessionUpdate()
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            // Parsing does not need session state. Keep it off the microphone's lock.
+            val message = try {
+                require(text.length <= 128 * 1024)
+                Json.parseToJsonElement(text).jsonObject
+            } catch (_: Exception) {
+                return fail(SpeechFailure.Protocol)
+            }
+            var openDevice = false
             guarded {
                 val events: List<SpeechEvent>
-                require(text.length <= 128 * 1024)
-                val message = Json.parseToJsonElement(text).jsonObject
-                if ("error" in message) {
+                val type = message.requiredText("type")
+                if (type == "error" || type == "input_audio_buffer.committed" || type.endsWith(".completed") || type.endsWith(".failed")) {
+                    config.onServerStatus?.invoke(type, (message["item_id"] as? JsonPrimitive)?.contentOrNull,
+                        ((message["error"] as? JsonObject)?.get("code") as? JsonPrimitive)?.contentOrNull)
+                }
+                if (type == "error") {
+                    val error = message["error"] as? JsonObject
+                    // A spent budget is distinct from a bad key or transient connection failure.
+                    if (error?.get("code")?.jsonPrimitive?.contentOrNull in setOf(
+                            "organization_spend_limit_exceeded", "insufficient_quota", "billing_hard_limit_reached",
+                        ) || error?.get("type")?.jsonPrimitive?.contentOrNull == "insufficient_quota"
+                    ) throw SpeechFault(SpeechFailure.Quota)
                     if (microphone == null && setupRetries < MAX_SETUP_RETRIES && enabledOptionalParams.isNotEmpty()) {
                         val specific = identifyRejectedOptionalParams(message).filter { it in enabledOptionalParams }
                         if (specific.isNotEmpty()) {
                             enabledOptionalParams.removeAll(specific.toSet())
                             setupRetries++
-                            send(buildSessionUpdate())
+                            sendSessionUpdate()
                             return@guarded
                         }
                         if (isGenericSetupParameterError(message)) {
                             enabledOptionalParams.clear()
                             setupRetries++
-                            send(buildSessionUpdate())
+                            sendSessionUpdate()
                             return@guarded
                         }
                     }
-                    error("Realtime error")
+                    throw SpeechFault(SpeechFailure.Provider)
                 }
-                when (message.requiredText("type")) {
+                when (type) {
                     "session.created" -> { check(microphone == null); return@guarded }
                     "session.updated" -> {
-                        if (microphone == null) {
-                            startCapture(message.getValue("session").jsonObject)
-                            events = listOf(SpeechEvent.Ready)
-                        } else {
-                            verifySession(message.getValue("session").jsonObject)
-                            events = emptyList()
+                        verifySession(message.getValue("session").jsonObject)
+                        if (microphone == null && !openingMicrophone) {
+                            checkDeadlines()
+                            openingMicrophone = true
+                            openDevice = true
+                            lastActivity = now()
+                            stage(SpeechStage.OpeningMicrophone)
                         }
+                        return@guarded
                     }
                     else -> {
                         check(microphone != null)
-                        checkDeadlines()
+                        val before = generation
+                        val received = now()
+                        checkDeadlines(received)
+                        if (closed || before != generation) return@guarded
                         events = transcripts.receive(
                             event = message,
                             speaking = detector.speaking,
-                            now = now(),
+                            now = received,
                             currentAudioTiming = detector.currentTiming(),
                         )
                     }
@@ -513,43 +605,50 @@ class OpenAiRealtimeSpeech internal constructor(
                     detector.onTranscriptUpdated()
                 }
             }
+            if (openDevice) startCapture()
         }
 
-        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = fail()
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = fail()
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = fail()
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = fail()
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = fail(SpeechFailure.Protocol)
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = fail(closeFailure(code))
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = fail(closeFailure(code))
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+            fail(if (response != null && response.code in 400..499) SpeechFailure.Provider else SpeechFailure.Connection)
+
+        private fun closeFailure(code: Int): SpeechFailure = when (code) {
+            1002, 1003, 1007, 1009 -> SpeechFailure.Protocol
+            1008, in 4000..4999 -> SpeechFailure.Provider
+            else -> SpeechFailure.Connection
+        }
     }
 
-    private fun fail() = guarded { error(FAILURE) }
+    private fun fail(reason: SpeechFailure) = guarded { throw SpeechFault(reason) }
 
     private fun guarded(action: () -> Unit) {
-        synchronized(lock) {
+        val failure = synchronized(lock) {
             if (closed) return
             try {
                 action()
                 return
-            } catch (_: Exception) {
+            } catch (error: Exception) {
                 close()
+                (error as? SpeechFault)?.failure ?: SpeechFailure.Protocol
             }
         }
         // Provider errors, close reasons and exceptions may contain credentials.
-        runCatching { onEvent(SpeechEvent.Error(FAILURE)) }
+        runCatching { onEvent(SpeechEvent.Error(FAILURE, failure)) }
     }
 
     override fun close() {
-        val hadMic: Boolean
-        synchronized(lock) {
+        val device = synchronized(lock) {
             if (closed) return
             closed = true
-            hadMic = microphone != null
             watchdog.shutdownNow()
             runCatching { socket?.cancel() }
-            runCatching { microphone?.close() }
             socket = null
-            microphone = null
+            microphone.also { microphone = null }
         }
-        if (hadMic) {
+        if (device != null) {
+            releaseExecutor.execute { runCatching { device.close() } }
             audioLevelListener?.let { cb -> runCatching { cb(0f) } }
         }
     }

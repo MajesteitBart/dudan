@@ -23,6 +23,7 @@ import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.data.ReasoningEffort
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
 import nl.bartvandermeeren.dudan.desktop.live.CursorSpeed
+import nl.bartvandermeeren.dudan.desktop.live.ConversationProvider
 import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
 import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
@@ -105,6 +106,9 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val chatGpt: StoredChatGpt = StoredChatGpt(),
         /** DPAPI-encrypted, Base64. */
         val openAiApiKey: String = "",
+        val typeSafeApiKey: String = "",
+        val openRouterApiKey: String = "",
+        val conversationProvider: String = ConversationProvider.Automatic.id,
         /** DPAPI-encrypted, Base64. */
         val geminiApiKey: String = "",
         val decisionProvider: String = DecisionProvider.OpenAiDecisions.id,
@@ -127,6 +131,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val rollingContextDir: String = "",
         val microphoneDevice: String = "",
         val shareScreenOnStart: Boolean = true,
+        val fastFirst: Boolean = true,
+        val localSpeechCues: Boolean = true,
     )
 
     @Serializable
@@ -314,6 +320,9 @@ class DesktopSettings(val dir: File = defaultDir()) {
             scopes = chatGpt.scopes,
         ),
         openAiApiKey = unprotect(openAiApiKey),
+        typeSafeApiKey = unprotect(typeSafeApiKey),
+        openRouterApiKey = unprotect(openRouterApiKey),
+        conversationProvider = ConversationProvider.fromId(conversationProvider),
         geminiApiKey = unprotect(geminiApiKey),
         decisionProvider = DecisionProvider.fromId(decisionProvider),
         decisionEndpoint = decisionEndpoint,
@@ -333,6 +342,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         rollingContextDir = rollingContextDir,
         microphoneDevice = microphoneDevice.trim(),
         shareScreenOnStart = shareScreenOnStart,
+        fastFirst = fastFirst,
+        localSpeechCues = localSpeechCues,
     )
 
     private fun LivePrefs.toStored() = StoredLive(
@@ -350,6 +361,9 @@ class DesktopSettings(val dir: File = defaultDir()) {
             scopes = chatGpt.scopes,
         ),
         openAiApiKey = protect(openAiApiKey.trim()),
+        typeSafeApiKey = protect(typeSafeApiKey.trim()),
+        openRouterApiKey = protect(openRouterApiKey.trim()),
+        conversationProvider = conversationProvider.id,
         geminiApiKey = protect(geminiApiKey.trim()),
         decisionProvider = decisionProvider.id,
         decisionEndpoint = decisionEndpoint.trim(),
@@ -369,6 +383,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         rollingContextDir = rollingContextDir.trim(),
         microphoneDevice = microphoneDevice.trim(),
         shareScreenOnStart = shareScreenOnStart,
+        fastFirst = fastFirst,
+        localSpeechCues = localSpeechCues,
     )
 
     private fun StoredModel.toChoice(defaultEffort: ReasoningEffort?) = ModelChoice(

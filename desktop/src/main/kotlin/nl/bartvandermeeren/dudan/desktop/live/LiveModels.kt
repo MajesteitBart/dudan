@@ -24,7 +24,18 @@ enum class CursorSpeed(val id: String) {
     }
 }
 
-/** Fast decision model backend used for utterance routing, risk checks, and staleness. */
+/** Provider preference for the continuous conversation, independent of push-to-talk. */
+enum class ConversationProvider(val id: String) {
+    Automatic("automatic"),
+    OpenRouter("openrouter"),
+    OpenAi("openai");
+
+    companion object {
+        fun fromId(id: String): ConversationProvider = entries.firstOrNull { it.id == id } ?: Automatic
+    }
+}
+
+/** Fast decision model backend for standalone commands. */
 enum class DecisionProvider(val id: String) {
     OpenAiDecisions("openai_decisions"),
     JevClef("jev_clef"),
@@ -68,7 +79,7 @@ data class UiElementSummary(
  * Default live screen planner: Terra (`gpt-6.1-terra`) with Fast (`service_tier: "priority"`)
  * over a persistent WebSocket (`wss://api.openai.com/v1/responses`), while Astra 6.3
  * (`gpt-6.3-astra`) remains supported when selected. Decisions API and voice transcription use
- * the OpenAI API key.
+ * the OpenAI API key unless separate keys are set for conversation decisions.
  */
 data class LivePrefs(
     val enabled: Boolean = false,
@@ -96,7 +107,18 @@ data class LivePrefs(
     val plannerReasoningEffort: String = DEFAULT_PLANNER_REASONING_EFFORT,
     val microphoneDevice: String = "",
     val shareScreenOnStart: Boolean = true,
+    val fastFirst: Boolean = true,
+    val localSpeechCues: Boolean = true,
+    val typeSafeApiKey: String = "",
+    val openRouterApiKey: String = "",
+    val conversationProvider: ConversationProvider = ConversationProvider.Automatic,
 ) {
+    /** Preserve the chosen exception model. Never opt a Terra user into Astra charges. */
+    internal fun forLiveStep(stalled: Boolean): LivePrefs =
+        if (fastFirst && !stalled && plannerModel.trim().equals("gpt-6.3-astra", true) &&
+            StreamingPlanner.isOfficialOpenAiOrigin(plannerBaseUrl)
+        ) copy(plannerModel = DEFAULT_PLANNER_MODEL, plannerReasoningEffort = "none") else this
+
     val hasPlannerCredentials: Boolean
         get() = (chatGpt.hasDirectTokenSharing && StreamingPlanner.isOfficialOpenAiOrigin(plannerBaseUrl)) ||
             openAiApiKey.isNotBlank()
@@ -155,6 +177,8 @@ sealed interface LiveCommand {
         val button: String = "left",
     ) : LiveCommand
 
+    data class Stroke(val points: List<Pair<Int, Int>>) : LiveCommand
+
     data class Scroll(
         val dx: Int = 0,
         val dy: Int = 0,
@@ -191,8 +215,12 @@ sealed interface LiveCommand {
         val h: Int = 0,
         val label: String = "",
         val colorHex: String = "",
+        val elementId: Int? = null,
+        val group: String? = null,
+        val ttlMs: Long? = 15_000L,
     ) : LiveCommand
 
+    data class ClearMarks(val kind: String? = null, val group: String? = null, val last: Boolean = false) : LiveCommand
     data object ClearAnnotations : LiveCommand
 
     data class ArrangeWindow(
@@ -217,7 +245,6 @@ sealed interface LiveCommand {
     data object Stop : LiveCommand
     data object PauseAlwaysOn : LiveCommand
     data class SetSpeed(val speed: CursorSpeed) : LiveCommand
-    data class LearnMacro(val trigger: String, val commandLine: String) : LiveCommand
 }
 
 /** Six-clock timing breakdown for a single Dudan Live turn (never stores screenshots or raw audio). */

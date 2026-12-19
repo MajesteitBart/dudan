@@ -20,6 +20,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -48,6 +49,7 @@ import nl.bartvandermeeren.dudan.desktop.live.LiveRuleKind
 import nl.bartvandermeeren.dudan.desktop.live.LiveUiState
 import nl.bartvandermeeren.dudan.desktop.live.RecalledFrame
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
+import nl.bartvandermeeren.dudan.ui.chat.LiveAction
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.components.GlassBackdrop
@@ -82,6 +84,9 @@ class LiveControlsTest {
         val signal = LiveSessionController.Overlay("acting", "Summarize the page", null)
         assertEquals(BarMode.Listening, agentBarState(session, null, null)?.mode)
         assertEquals(BarMode.Working, agentBarState(session, null, signal)?.mode)
+        assertFalse(agentBarState(session, null, signal)!!.pointing)
+        assertFalse(agentBarState(session, null, signal.copy(state = "working"))!!.pointing)
+        assertTrue(agentBarState(session, null, signal, pointing = true)!!.pointing)
         val long = "A very long report. ".repeat(120)
         val clark = LiveClarkNotification("one", "job", "chat", "Report", LiveClarkNotificationKind.Reply, long, 1)
         val arrival = session.copy(clarkNotifications = listOf(clark))
@@ -89,14 +94,78 @@ class LiveControlsTest {
         val asking = arrival.copy(reply = long, replyKind = ConversationState.ReplyKind.Question)
         assertEquals(AgentBarState(BarMode.Question, long), agentBarState(asking, null, signal))
         val hearing = asking.copy(transcript = "Actually, wait")
-        assertEquals(BarMode.Hearing, agentBarState(hearing, null, null)?.mode)
-        assertEquals(BarMode.Working, agentBarState(session.copy(transcript = "Hmm"), null, signal)?.mode)
+        assertEquals(AgentBarState(BarMode.Hearing), agentBarState(hearing, null, null))
+        assertEquals(AgentBarState(BarMode.Working, signal.caption), agentBarState(session.copy(transcript = "Hmm"), null, signal))
         assertEquals(BarMode.Working, agentBarState(session.copy(thinking = 1), null, signal)?.mode)
         assertEquals(BarMode.Thinking, agentBarState(session.copy(thinking = 1), null, null)?.mode)
         val approval = LiveApproval(42, "Send to Sam", null)
         assertEquals(approval, agentBarState(hearing, approval, signal)?.approval)
         assertEquals(BarMode.Done, agentBarState(session.copy(reply = "Typed", replyKind = ConversationState.ReplyKind.Completed), null, signal)?.mode)
         assertNull(agentBarState(ConversationState(), null, null))
+    }
+
+    @Test
+    fun decisionFeedbackExpiresIndependentlyOfWorkQuestionsAndApprovals() {
+        val original = Locale.getDefault()
+        try {
+            for (nl in listOf(false, true)) {
+                Locale.setDefault(if (nl) Locale.forLanguageTag("nl-NL") else Locale.US)
+                runDesktopComposeUiTest(width = 464, height = 260) {
+                    mainClock.autoAdvance = false
+                    val title = if (nl) "Titels vergelijken" else "Compare titles"
+                    val audio = MutableStateFlow(0f)
+                    var bar by mutableStateOf(AgentBarState(BarMode.Working, title))
+                    var feedback by mutableStateOf(ConversationState.Feedback(1, ConversationState.Outcome.Repeat))
+                    val prompt = if (nl) "Ik weet niet zeker" else "Not sure that was for me"
+                    val sent = mutableListOf<Long>()
+                    setContent {
+                        Box(Modifier.fillMaxSize().padding(top = 16.dp), contentAlignment = Alignment.TopCenter) {
+                            AgentBar(bar, audio, { sent += it }, feedback = feedback) {}
+                        }
+                    }
+                    mainClock.advanceTimeBy(600)
+                    onNodeWithText(title).assertIsDisplayed()
+                    onNodeWithText(prompt, substring = true).assertIsDisplayed()
+                    onAllNodes(hasClickAction()).assertCountEquals(0)
+                    shot("live-repeat-" + Locale.getDefault().language)
+                    val question = if (nl) "Welke rij?" else "Which row?"
+                    runOnIdle { bar = AgentBarState(BarMode.Question, question) }
+                    mainClock.advanceTimeBy(4600)
+                    onNodeWithText(prompt, substring = true).assertDoesNotExist()
+                    onNodeWithText(question).assertIsDisplayed()
+                    val missed = if (nl) "Dat verstond ik niet, zeg het nog eens." else "I didn't catch that, please say it again."
+                    runOnIdle { feedback = feedback.copy(repeatReason = ConversationState.RepeatReason.TranscriptExpired) }
+                    mainClock.advanceTimeBy(300)
+                    onNodeWithText(missed).assertIsDisplayed()
+                    onNodeWithText(question).assertIsDisplayed()
+                    shot("live-expired-" + Locale.getDefault().language)
+                    val detail = if (nl) "Wijziging toestaan?" else "Allow this change?"
+                    runOnIdle {
+                        bar = AgentBarState(BarMode.Confirm, detail, LiveApproval(7, detail, null, code = 1234))
+                        feedback = feedback.copy(repeatReason = ConversationState.RepeatReason.FreshSpeechRequired)
+                    }
+                    mainClock.advanceTimeBy(300)
+                    onNodeWithText(missed).assertDoesNotExist()
+                    onNodeWithText(detail, substring = true).assertIsDisplayed()
+                    onNodeWithText(if (nl) "Dat kwam te laat. Zeg het nog eens ter bevestiging."
+                        else "That came in late. Say it again to confirm.").assertIsDisplayed()
+                    shot("live-recovered-approval-" + Locale.getDefault().language)
+                    runOnIdle {
+                        val approval = LiveApproval(8, "Sam", null, sendMessage = true)
+                        bar = AgentBarState(BarMode.Confirm, approval.detail, approval)
+                    }
+                    mainClock.advanceTimeBy(3000)
+                    runOnIdle { feedback = ConversationState.Feedback(2, ConversationState.Outcome.Aside) }
+                    mainClock.advanceTimeBy(500)
+                    onNodeWithText(if (nl) "Geen opdracht gehoord" else "Heard as an aside").assertIsDisplayed()
+                    assertTrue(sent.isEmpty())
+                    mainClock.advanceTimeBy(2400)
+                    runOnIdle { assertEquals(listOf(8L), sent) }
+                }
+            }
+        } finally {
+            Locale.setDefault(original)
+        }
     }
 
     @Test
@@ -141,7 +210,8 @@ class LiveControlsTest {
                 val jpeg = syntheticJpeg(if (nl) "Eerder scherm" else "Earlier screen")
                 runDesktopComposeUiTest(width = 464, height = 220) {
                     mainClock.autoAdvance = false
-                    var bar by mutableStateOf(agentBarState(ConversationState(active = true, connected = true), null, null)!!)
+                    val listening = ConversationState(active = true, connected = true)
+                    var bar by mutableStateOf(agentBarState(listening, null, null)!!)
                     val audio = MutableStateFlow(.5f)
                     var closed = false
                     setContent {
@@ -156,9 +226,22 @@ class LiveControlsTest {
                         onAllNodes(hasClickAction()).assertCountEquals(0)
                     }
                     show(bar)
-                    show(AgentBarState(BarMode.Hearing, "Open Obsidian and write a summary of the report on Meadow Ferry"))
+                    val meter = if (nl) "Luisteren" else "Listening"
+                    onNodeWithContentDescription(meter).assertIsDisplayed()
+                    val rule = LiveRule("1", LiveRuleKind.Snap, "", "", "Zoom", "")
+                    val withRule = listening.copy(activeRules = listOf(rule))
+                    show(agentBarState(withRule, null, null)!!)
+                    onNodeWithText(if (nl) "1 regel" else "1 rule").assertIsDisplayed()
+                    onNodeWithContentDescription(meter).assertIsDisplayed()
+                    val hearing = listening.copy(transcript = if (nl) "Open de map" else "Open the folder")
+                    show(agentBarState(hearing, null, null)!!)
+                    onNodeWithContentDescription(meter).assertIsDisplayed()
+                    onNodeWithText(hearing.transcript).assertDoesNotExist()
                     show(agentBarState(ConversationState(active = true, connected = true, thinking = 1), null, null)!!)
-                    show(AgentBarState(BarMode.Working, if (nl) "Verslag samenvatten" else "Summarize report"))
+                    val title = if (nl) "Verslag samenvatten" else "Summarize report"
+                    show(agentBarState(hearing, null, LiveSessionController.Overlay("working", title, null))!!)
+                    onNodeWithText(title).assertIsDisplayed()
+                    onNodeWithText(hearing.transcript).assertDoesNotExist()
                     val detail = if (nl) "Verstuur het verslag\nNaar Sam\nPostvak" else "Send the report\nTo Sam\nMailbox"
                     val longDetail = detail + if (nl) "\nRapport\nReis\nVeerboot\nVrijdag" else "\nReport\nTrip\nFerry\nFriday"
                     show(AgentBarState(BarMode.Confirm, longDetail, LiveApproval(5L, longDetail, null, code = 1234)), 9000L)
@@ -240,8 +323,8 @@ class LiveControlsTest {
                         LiveRule(
                             id = "rule_1",
                             kind = LiveRuleKind.VoiceTrigger,
-                            trigger = "next",
-                            normalizedTrigger = "next",
+                            trigger = if (nl) "volgende" else "next",
+                            normalizedTrigger = if (nl) "volgende" else "next",
                             action = if (nl) "Open het volgende ongelezen gesprek" else "Open the next unread conversation",
                             rawUtterance = "Whenever I say next, open the next unread conversation",
                         ),
@@ -252,6 +335,15 @@ class LiveControlsTest {
                             normalizedTrigger = "session",
                             action = if (nl) "Negeer alles ouder dan vorige maand" else "Ignore anything older than last month",
                             rawUtterance = "While we're doing this, ignore anything older than last month",
+                        ),
+                        LiveRule(
+                            id = "rule_3",
+                            kind = LiveRuleKind.Snap,
+                            trigger = "",
+                            normalizedTrigger = "",
+                            action = if (nl) "Verstuur het concept" else "Send the draft",
+                            condition = if (nl) "Als de ontvanger klopt" else "If the recipient matches",
+                            rawUtterance = "",
                             requiresApproval = true,
                         ),
                     )
@@ -259,6 +351,15 @@ class LiveControlsTest {
                         DudanTheme {
                             GlassBackdrop(Modifier.fillMaxSize())
                             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                                LiveAction(
+                                    LivePrefs(enabled = true, openAiApiKey = if (keyDirty) "" else "sk-synthetic", shareScreenOnStart = shareImmediately),
+                                    session, LivePhase.Idle, compact = false,
+                                    onSetup = { keyDirty = false }, onStop = { session = ConversationState() },
+                                ) { share ->
+                                    startCalls++
+                                    lastShareFlag = share
+                                    session = ConversationState(active = true, connected = true, sharing = share)
+                                }
                                 LiveSessionControls(
                                     session = session,
                                     prefs = LivePrefs(enabled = true, openAiApiKey = "sk-synthetic"),
@@ -266,11 +367,6 @@ class LiveControlsTest {
                                     keyChanged = keyDirty,
                                     shareImmediately = shareImmediately,
                                     onShareImmediatelyChange = { shareImmediately = it },
-                                    onStart = { _, share ->
-                                        startCalls++
-                                        lastShareFlag = share
-                                        session = ConversationState(active = true, connected = true, sharing = share)
-                                    },
                                     onStop = { session = ConversationState() },
                                     onTogglePause = {
                                         pauseToggled++
@@ -288,9 +384,11 @@ class LiveControlsTest {
                     }
                     val allowScreen = if (nl) "Schermbesturing toestaan" else "Allow screen control"
                     onNodeWithText(allowScreen).assertIsDisplayed()
-                    onNodeWithText("Start Live").assertIsNotEnabled()
-                    runOnIdle { keyDirty = false }
-                    onNodeWithText("Start Live").assertIsEnabled().performClick()
+                    onNodeWithText("Start Live").assertDoesNotExist()
+                    onNodeWithText(if (nl) "Live instellen" else "Set up Live").performClick()
+                    assertEquals(0, startCalls)
+                    onNodeWithText("Start Live").assertDoesNotExist()
+                    onNodeWithContentDescription("Start Live").assertIsEnabled().performClick()
                     assertEquals(1, startCalls)
                     assertEquals(true, lastShareFlag)
                     onNodeWithText("Stop Live").assertIsDisplayed()
@@ -301,14 +399,17 @@ class LiveControlsTest {
                     onNodeWithText(if (nl) "Microfoon pauzeren" else "Pause mic").performClick()
                     assertEquals(1, pauseToggled)
                     onNodeWithText(if (nl) "Microfoon hervatten" else "Resume mic").assertIsDisplayed()
+                    onNodeWithText(if (nl) "3. Vingerknip" else "3. Finger snap").performScrollTo().assertIsDisplayed()
+                    onNodeWithText(rules.last().condition).performScrollTo().assertIsDisplayed()
+                    onNodeWithText(rules.last().action).performScrollTo().assertIsDisplayed()
                     shot("live-controls-rules-$tag")
 
                     val removeLabel = if (nl) "Verwijder" else "Remove"
                     onAllNodes(hasText(removeLabel))[0].performClick()
                     assertEquals("rule_1", removedRuleId)
 
-                    onNodeWithText("Stop Live").performClick()
-                    onNodeWithText("Start Live").assertIsDisplayed()
+                    onNodeWithContentDescription("Stop Live").performClick()
+                    onNodeWithContentDescription("Start Live").assertIsDisplayed()
                 }
 
                 // Full LiveSettingsSection: no competing listening modes, one unified Live card, Advanced collapsed
@@ -327,6 +428,7 @@ class LiveControlsTest {
                         val openAiTitle = if (nl) "OpenAI-verbinding" else "OpenAI connection"
                         val advancedTitle = if (nl) "Geavanceerd" else "Advanced"
                         waitForText(enableLabel)
+                        onNodeWithText("Start Live").assertDoesNotExist()
                         onNodeWithText(openAiTitle).performScrollTo().assertIsDisplayed()
                         onNodeWithText(if (nl) "Microfoon" else "Microphone").performScrollTo().assertIsDisplayed()
                         onNodeWithText(if (nl) "Standaard microfoon" else "System default").performScrollTo().assertIsDisplayed()

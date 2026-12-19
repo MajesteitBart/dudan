@@ -1,9 +1,11 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import java.io.File
 import java.net.InetAddress
@@ -166,7 +168,7 @@ internal class FakeLiveHelper(
                 ?: (0x10000L + ((picked.monitorIndex.toString() + "|" + picked.activeWindow).hashCode().toLong() and 0xFFFFL)),
             windows = if (includeWindows) (allWindows ?: picked.windows) else null,
             monitors = if (includeWindows) monitors.ifEmpty { picked.monitors } else null,
-        )
+        ).asMaskedFixture()
     }
 
     override suspend fun ringList(limit: Int): List<HelperRingMeta> = emptyList()
@@ -183,6 +185,7 @@ internal class FakeLiveHelper(
         maxSteps: Int,
         ttlMs: Long,
         allowHwndChange: Boolean,
+        sourceFrame: Long?,
     ): TurnLease {
         checkHelperGen(gen)
         turnLeaseCount.incrementAndGet()
@@ -253,6 +256,8 @@ internal class FakeLiveHelper(
         activeWindowMonitor = frame.monitorIndex,
         activeWindow = frame.activeWindow,
         activeProcess = frame.activeProcess,
+        foregroundHwnd = frame.foregroundHwnd.takeIf { it != 0L }
+            ?: (0x10000L + ((frame.monitorIndex.toString() + "|" + frame.activeWindow).hashCode().toLong() and 0xFFFFL)),
         monitors = monitors,
     )
 
@@ -282,6 +287,12 @@ internal class FakeLiveHelper(
     override suspend fun drag(x1: Int, y1: Int, x2: Int, y2: Int, button: String, speed: CursorSpeed, gen: Long?) {
         checkHelperGen(gen)
         actions.add("drag:$x1,$y1->$x2,$y2")
+    }
+
+    override suspend fun stroke(points: List<Pair<Int, Int>>, speed: CursorSpeed, gen: Long?) {
+        checkHelperGen(gen)
+        check("stroke" in capabilities)
+        actions.add("stroke:" + points.joinToString(" ") { (x, y) -> "$x,$y" })
     }
 
     override suspend fun scroll(dx: Int, dy: Int, x: Int?, y: Int?, gen: Long?) {
@@ -330,7 +341,7 @@ internal class FakeLiveHelper(
         val q = query.lowercase()
         return pool.firstOrNull {
             it.title.lowercase().contains(q) || it.process.lowercase().contains(q)
-        } ?: error("no window matching \"$query\"")
+        }?.copy(focused = true) ?: error("no window matching \"$query\"")
     }
 
     override suspend fun focusWindowByHwnd(hwnd: Long, gen: Long?): HelperWindow {
@@ -355,6 +366,11 @@ internal class FakeLiveHelper(
         checkHelperGen(gen)
         actions.add("launch:$target")
         return LaunchAppResult(launched = true, target = target, resolved = target, kind = if (target.startsWith("http")) "url" else "app")
+    }
+
+    override suspend fun presentAnnotation(mark: LiveOverlayAnnotation): Long {
+        overlayAnnotations(listOf(mark), "upsert")
+        return 0L
     }
 
     override suspend fun overlayAnnotations(annotations: List<LiveOverlayAnnotation>, mode: String) {
@@ -437,6 +453,19 @@ internal class FakeLiveHelper(
     override fun close() { isRunning = false }
 }
 
+private fun RecordedRequest.verification(): MockResponse? {
+    val request = body.clone().readUtf8()
+    if (!request.contains("\"instructions\":\"Check the previous")) return null
+    if ("Check the previous input only" in request) return MockResponse().setBody(
+        """data: {"type":"response.output_text.delta","delta":"progress \"Effect visible | Check remaining work\""}""" +
+            "\n\ndata: {\"type\":\"response.completed\"}\n\n",
+    )
+    return MockResponse().setBody(
+        """data: {"type":"response.output_text.delta","delta":"outcomes [[\"verified\",\"Result visible\"]]"}""" +
+            "\n\ndata: {\"type\":\"response.completed\"}\n\n",
+    )
+}
+
 @OptIn(ExperimentalTestApi::class)
 class DudanLiveTest {
     @Test
@@ -465,6 +494,9 @@ class DudanLiveTest {
                         scopes = listOf("openid", ChatGptOAuth.SHARING_SCOPE),
                     ),
                     openAiApiKey = "sk-live-secret-openai-999",
+                    typeSafeApiKey = "  fixture-typesafe-46 ",
+                    openRouterApiKey = " fixture-router-47 ",
+                    conversationProvider = ConversationProvider.OpenRouter,
                     geminiApiKey = "test-stored-key",
                     rollingContextDir = "demo-folder",
                     decisionProvider = DecisionProvider.JevClef,
@@ -480,6 +512,7 @@ class DudanLiveTest {
             assertFalse("ChatGPT access token leaked", "oauth-access-secret-111" in raw)
             assertFalse("ChatGPT refresh token leaked", "oauth-refresh-secret-222" in raw)
             assertFalse("OpenAI key leaked in plaintext", "sk-live-secret-openai-999" in raw)
+            assertFalse("fixture-typesafe-46" in raw || "fixture-router-47" in raw)
             assertFalse("test-stored-key" in raw)
             assertFalse("Decision key leaked in plaintext", "clef-secret-444" in raw)
             assertFalse("Mistral key leaked in plaintext", "mistral-secret-333" in raw)
@@ -495,6 +528,9 @@ class DudanLiveTest {
             assertEquals("oauth-access-secret-111", reloaded.chatGpt.accessToken)
             assertEquals("oauth-refresh-secret-222", reloaded.chatGpt.refreshToken)
             assertEquals("sk-live-secret-openai-999", reloaded.openAiApiKey)
+            assertEquals("fixture-typesafe-46", reloaded.typeSafeApiKey)
+            assertEquals("fixture-router-47", reloaded.openRouterApiKey)
+            assertEquals(ConversationProvider.OpenRouter, reloaded.conversationProvider)
             assertEquals("test-stored-key", reloaded.geminiApiKey)
             assertEquals("demo-folder", reloaded.rollingContextDir)
             assertEquals(DecisionProvider.JevClef, reloaded.decisionProvider)
@@ -707,7 +743,7 @@ class DudanLiveTest {
             )
             val req = PlannerRequest(
                 goal = "click search",
-                frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 2560, screenHeight = 1440, jpegB64 = "AA=="),
+                frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 2560, screenHeight = 1440, jpegB64 = "AA==").asMaskedFixture(),
                 windows = emptyList(),
                 history = emptyList(),
                 iteration = 1,
@@ -739,22 +775,18 @@ class DudanLiveTest {
     }
 
     @Test
-    fun localGrammarMatchesEnglishDutchAndLearnedMacrosInSubMillisecond() {
+    fun localGrammarAcceptsLiteralEnglishAndDutchCommandsOnly() {
         val grammar = LocalCommandGrammar()
         assertEquals(listOf(LiveCommand.Scroll(dy = -5)), grammar.match("scroll down"))
         assertEquals(listOf(LiveCommand.Scroll(dy = -5)), grammar.match("scroll naar beneden"))
-        assertEquals(listOf(LiveCommand.Press("ctrl+tab")), grammar.match("volgende tab"))
-        assertEquals(listOf(LiveCommand.Press("alt+left")), grammar.match("ga terug"))
+        assertNull(grammar.match("volgende tab"))
+        assertNull(grammar.match("ga terug"))
         assertEquals(listOf(LiveCommand.TypeText("Hello Alex")), grammar.match("type Hello Alex"))
         assertEquals(listOf(LiveCommand.Press("ctrl+shift+t")), grammar.match("press ctrl+shift+t"))
-        assertEquals(listOf(LiveCommand.FocusWindow("zen")), grammar.match("switch to zen"))
+        assertNull(grammar.match("switch to zen"))
         assertEquals(listOf(LiveCommand.Stop), grammar.match("annuleer"))
 
-        val teach = grammar.match("when I say archive do press e")
-        assertEquals(listOf(LiveCommand.LearnMacro("archive", "press e")), teach)
-        grammar.learnMacro("archive", "press e")
-        assertEquals(listOf(LiveCommand.Press("e")), grammar.match("archive"))
-
+        assertNull(grammar.match("when I say archive do press e"))
         assertNull(grammar.match("click the settings button in the top right"))
     }
 
@@ -794,6 +826,7 @@ class DudanLiveTest {
         val seenRequests = CopyOnWriteArrayList<Pair<String, String>>()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 val path = request.requestUrl!!.encodedPath
                 val body = request.body.readUtf8()
                 seenAuthByPath.add(path to request.getHeader("Authorization").orEmpty())
@@ -804,12 +837,15 @@ class DudanLiveTest {
                     )
                     "/v1/responses" -> {
                         // Return SSE directly (no WS upgrade) to verify transparent WebSocket -> SSE fallback!
+                        val next = when {
+                            "Previous input to verify: " !in body -> """click 640 360 \"Search\"\ntype \"wrong field\"\n"""
+                            "Previous input to verify: \\\"click" in body -> """type \"freefall\"\n"""
+                            "Previous input to verify: \\\"type" in body -> """press enter\n"""
+                            else -> """done \"Searched\"\n"""
+                        }
                         val sse = buildString {
                             append("event: response.output_text.delta\n")
-                            append("""data: {"type":"response.output_text.delta","delta":"click 640 360 \"Search\"\n"}""")
-                            append("\n\n")
-                            append("event: response.output_text.delta\n")
-                            append("""data: {"type":"response.output_text.delta","delta":"type \"freefall\"\npress enter\ndone \"Searched\"\n"}""")
+                            append("""data: {"type":"response.output_text.delta","delta":"$next"}""")
                             append("\n\n")
                             append("data: [DONE]\n\n")
                         }
@@ -865,7 +901,7 @@ class DudanLiveTest {
             assertEquals("Bearer sk-decisions-api-key", seenAuthByPath.first { it.first == "/v1/decisions" }.second)
             assertEquals("Bearer chatgpt-oauth-token", seenAuthByPath.last { it.first == "/v1/responses" }.second)
 
-            val respBody = seenRequests.last { it.first == "/v1/responses" }.second
+            val respBody = seenRequests.last { it.first == "/v1/responses" && it.second.isNotEmpty() }.second
             val respJson = Json.parseToJsonElement(respBody).jsonObject
             assertEquals("gpt-6.3-astra", respJson["model"]!!.jsonPrimitive.content)
             assertEquals("priority", respJson["service_tier"]!!.jsonPrimitive.content)
@@ -919,8 +955,9 @@ class DudanLiveTest {
         assertEquals(LiveRoute.ChatAgent, parsed.route)
         assertTrue(parsed.attachScreenForAgent)
 
-        assertTrue(SpeechTranscriber.whisperVocab("Nova").contains("vraag Nova"))
-        assertTrue(SpeechTranscriber.whisperVocab("").contains("vraag assistent"))
+        assertEquals("Dudan, Nova, Clark, Windows", SpeechTranscriber.whisperVocab("Nova"))
+        assertEquals("Dudan, Clark, Windows", SpeechTranscriber.whisperVocab(""))
+        assertEquals(listOf("Dudan", "Clark", "Windows"), SpeechTranscriber.mistralBias("Clark"))
         assertTrue(SpeechTranscriber.mistralBias("Nova").contains("Nova"))
     }
 
@@ -1018,6 +1055,17 @@ class DudanLiveTest {
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
                 waitForText("Sign in with ChatGPT")
+                onNodeWithContentDescription("TypeSafe API key").performScrollTo().performTextInput("fixture-direct")
+                onNodeWithContentDescription("OpenRouter API key").performScrollTo().performTextInput("fixture-proxy")
+                onNodeWithText("Jev via OpenRouter").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.conversationProvider == ConversationProvider.OpenRouter }
+                onNodeWithText("Save").performScrollTo().performClick()
+                waitUntil(5_000) {
+                    store.prefs.value.live.typeSafeApiKey == "fixture-direct" &&
+                        store.prefs.value.live.openRouterApiKey == "fixture-proxy"
+                }
+                onNodeWithText("Save").performScrollTo()
+                shot("dudan-live-routing-en")
                 onNodeWithText("OpenAI connection").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-en")
@@ -1025,11 +1073,24 @@ class DudanLiveTest {
                 waitForText("Reset context")
                 onNodeWithText("Reset context").performScrollTo()
                 shot("dudan-live-settings-en-advanced")
+                waitForText("No outgoing data recorded.")
+                sampleOutgoingData(vm.live.budget.egress)
+                waitForText("Images (2)")
+                onNodeWithText("Counts include", substring = true).performScrollTo()
+                shot("dudan-live-egress-en")
+                onNodeWithText("Reset context").performScrollTo().performClick()
+                waitForText("No outgoing data recorded.")
+                onNodeWithText("Local only").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.decisionProvider == DecisionProvider.LocalOnly }
+                onNodeWithText("OpenAI can still transcribe your speech.", substring = true).performScrollTo()
+                onNodeWithText("Jev via OpenRouter").assertDoesNotExist()
+                shot("dudan-live-local-routing-en")
             }
 
             runBlocking {
                 store.setLivePrefs {
                     it.copy(
+                        decisionProvider = DecisionProvider.OpenAiDecisions,
                         chatGpt = ChatGptAuth(
                             clientId = "app_demo",
                             subject = "sub-1",
@@ -1050,15 +1111,40 @@ class DudanLiveTest {
                 }
                 setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
                 waitForText("Ingelogd als user@example.test")
+                onNodeWithContentDescription("TypeSafe API-sleutel").performScrollTo()
+                onNodeWithContentDescription("OpenRouter API-sleutel").performScrollTo()
+                onNodeWithText("Automatisch").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.conversationProvider == ConversationProvider.Automatic }
+                onNodeWithText("Opslaan").performScrollTo()
+                shot("dudan-live-routing-nl")
                 onNodeWithText("OpenAI-verbinding").performScrollTo()
                 waitForText("Dudan Live")
                 shot("dudan-live-settings-nl")
+                onNodeWithText("Geavanceerd").performScrollTo().performClick()
+                waitForText("Geen uitgaande gegevens geregistreerd.")
+                sampleOutgoingData(vm.live.budget.egress)
+                waitForText("Afbeeldingen (2)")
+                onNodeWithText("Ook herhaalde", substring = true).performScrollTo()
+                shot("dudan-live-egress-nl")
+                onNodeWithText("Alleen lokaal").performScrollTo().performClick()
+                waitUntil(5_000) { store.prefs.value.live.decisionProvider == DecisionProvider.LocalOnly }
+                onNodeWithText("OpenAI kan je spraak nog steeds omzetten in tekst.", substring = true).performScrollTo()
+                onNodeWithText("Jev via OpenRouter").assertDoesNotExist()
+                shot("dudan-live-local-routing-nl")
             }
         } finally {
             scope.cancel()
             root.deleteRecursively()
             Locale.setDefault(locale)
         }
+    }
+
+    private fun sampleOutgoingData(gate: EgressGate) = runBlocking {
+        val jpeg = FakeLiveHelper().snapshot(includeWindows = false).jpegB64
+        val screen = nl.bartvandermeeren.dudan.chat.PreparedImage(
+            Base64.getDecoder().decode(jpeg), "data:image/jpeg;base64,$jpeg",
+        )
+        repeat(2) { gate.handoff("https://chat.example.test", "Synthetic", screen) {} }
     }
 
     @Test
@@ -1132,7 +1218,7 @@ class DudanLiveTest {
     @Test
     fun taskDistillerStripsFillersAndNeverShowsRawTranscript() {
         assertEquals(
-            "Build a Minecraft house",
+            "Build a minecraft house",
             TaskDistiller.distill("uhh hey can you please build a minecraft house for me"),
         )
         assertEquals(
@@ -1140,7 +1226,7 @@ class DudanLiveTest {
             TaskDistiller.distill("kun je heel even explore captcha examples alsjeblieft"),
         )
         assertEquals(
-            "Open mijn GitHub",
+            "Open mijn github",
             TaskDistiller.distill("eh zou je even open mijn github voor mij"),
         )
         assertEquals(
@@ -1378,13 +1464,15 @@ class DudanLiveTest {
         val callNo = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 val body = request.body.readUtf8()
                 seenPromptBodies.add(body)
                 val delta = when (callNo.incrementAndGet()) {
                     // Turn 1: initial vague command starts on Monitor 0.
                     1 -> """click 400 300 \"Wrong tab\"\ndone \"Tried\"\n"""
-                    // Turn 2: after user correction, controller sends Monitor 1 (left portrait) with original goal!
-                    else -> """click 360 640 \"Dudan thread\"\ndone \"Dudan-thread geopend\"\n"""
+                    2 -> """done \"Tried\"\n"""
+                    3 -> """click 360 640 \"Dudan thread\"\n"""
+                    else -> """done \"Dudan-thread geopend\"\n"""
                 }
                 val sse = "event: response.output_text.delta\n" +
                     """data: {"type":"response.output_text.delta","delta":"$delta"}""" +
@@ -1420,7 +1508,7 @@ class DudanLiveTest {
 
             // 1. Initial command without app name lands on active Monitor 0.
             controller.runCommandPipeline("open de Dudan thread", sttMs = 20)
-            assertEquals(listOf<Int?>(0), helper.snapshotMonitors.toList())
+            assertEquals(listOf<Int?>(0, 0), helper.snapshotMonitors.toList())
 
             helper.actions.clear()
             helper.snapshotMonitors.clear()
@@ -1429,12 +1517,12 @@ class DudanLiveTest {
             controller.runCommandPipeline("je zit op het verkeerde scherm, er is nog een scherm", sttMs = 30)
 
             assertTrue("Must call helper.cancel() immediately on wrong-screen correction", helper.actions.contains("cancel"))
-            assertEquals("Must immediately inspect Monitor 1 (left screen), never Monitor 0", listOf<Int?>(1), helper.snapshotMonitors.toList())
+            assertEquals("Act and verify on Monitor 1 only", listOf<Int?>(1, 1), helper.snapshotMonitors.toList())
             assertFalse("Must NEVER click on Monitor 0 (x >= 0) after correction", helper.actions.any { it.startsWith("click:") && !it.startsWith("click:-") })
             assertTrue("Must click inside left monitor's negative X coordinate (-720, 855)", helper.actions.contains("click:-720,855:left:1"))
 
             // Verify planner received the carried-over goal AND excluded Monitor 0 notice.
-            val secondPrompt = seenPromptBodies[1]
+            val secondPrompt = seenPromptBodies[2]
             assertTrue("Original goal must carry over after wrong-screen correction", secondPrompt.contains("open de Dudan thread"))
             assertTrue("Excluded monitor must be clearly flagged", secondPrompt.contains("EXCLUDED BY USER - DO NOT CLICK"))
             assertTrue("Overlay must move to Monitor 1", helper.overlays.any { it.contains("|mon=1") })
@@ -1469,11 +1557,13 @@ class DudanLiveTest {
         val turn = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 val delta = when (turn.incrementAndGet()) {
                     // Iteration 1 (on Monitor 0): model recklessly emits focus + stale click in same turn!
                     1 -> """focus \"T3 Code\"\nclick 100 100 \"Stale wrong-screen click\"\n"""
                     // Iteration 2 (verified fresh screenshot on Monitor 1): safe click inside Monitor 1!
-                    else -> """click 360 640 \"Dudan thread\"\ndone \"Opened Dudan thread\"\n"""
+                    2 -> """click 360 640 \"Dudan thread\"\n"""
+                    else -> """done \"Opened Dudan thread\"\n"""
                 }
                 val sse = "event: response.output_text.delta\n" +
                     """data: {"type":"response.output_text.delta","delta":"$delta"}""" +
@@ -1510,7 +1600,7 @@ class DudanLiveTest {
             // Generic prompt starts on Monitor 0, planner calls focus "T3 Code" + stale click.
             controller.runCommandPipeline("open mijn huidige thread", sttMs = 15)
 
-            assertEquals("Iteration 1 captures Monitor 0, Iteration 2 must capture Monitor 1", listOf<Int?>(0, 1), helper.snapshotMonitors.toList())
+            assertEquals("Focus, click and verify", listOf<Int?>(0, 1, 1), helper.snapshotMonitors.toList())
             assertTrue("Focus must have been executed", helper.actions.contains("focus:T3 Code"))
             assertFalse("Stale click on Monitor 0 (200,200) must be DISCARDED", helper.actions.contains("click:200,200:left:1"))
             assertTrue("Verified click on Monitor 1 (-720,855) must execute after fresh screenshot", helper.actions.contains("click:-720,855:left:1"))
@@ -1521,9 +1611,11 @@ class DudanLiveTest {
             turn.set(0)
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
+                    request.verification()?.let { return it }
                     val delta = when (turn.incrementAndGet()) {
                         1 -> """monitor 1\nclick 120 120 \"Stale pre-switch click\"\n"""
-                        else -> """click 360 640 \"Verified target\"\ndone \"Done\"\n"""
+                        2 -> """click 360 640 \"Verified target\"\n"""
+                        else -> """done \"Done\"\n"""
                     }
                     val sse = "event: response.output_text.delta\n" +
                         """data: {"type":"response.output_text.delta","delta":"$delta"}""" +
@@ -1532,7 +1624,7 @@ class DudanLiveTest {
                 }
             }
             controller.runCommandPipeline("zoek het venster op het scherm", sttMs = 15)
-            assertEquals(listOf<Int?>(0, 1), helper.snapshotMonitors.toList())
+            assertEquals(listOf<Int?>(0, 1, 1), helper.snapshotMonitors.toList())
             assertFalse("Stale click after monitor switch must be DISCARDED", helper.actions.contains("click:240,240:left:1"))
             assertTrue("Verified click on Monitor 1 must execute", helper.actions.contains("click:-720,855:left:1"))
 
@@ -1541,6 +1633,7 @@ class DudanLiveTest {
             helper.snapshotMonitors.clear()
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
+                    request.verification()?.let { return it }
                     val delta = """focus \"MissingApp\"\nclick 120 120 \"Stale\"\n"""
                     val sse = "event: response.output_text.delta\n" +
                         """data: {"type":"response.output_text.delta","delta":"$delta"}""" +
@@ -1578,8 +1671,10 @@ class DudanLiveTest {
         val plannerCall = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 val delta = when (plannerCall.incrementAndGet()) {
                     1 -> """click 360 640 \"Note\"\ndone \"Opened note\"\n"""
+                    2 -> """done \"Opened note\"\n"""
                     else -> """ask \"Welk scherm bedoel je?\"\nclick 100 100 \"Must not run after ask\"\n"""
                 }
                 val sse = "event: response.output_text.delta\n" +
@@ -1621,7 +1716,7 @@ class DudanLiveTest {
 
             // User answers "links" -> immediately resumes original goal on Monitor 1!
             controller.runCommandPipeline("links", sttMs = 10)
-            assertEquals(listOf<Int?>(1), helper.snapshotMonitors.toList())
+            assertEquals(listOf<Int?>(1, 1), helper.snapshotMonitors.toList())
             assertTrue("Must click on left monitor after user chose 'links'", helper.actions.contains("click:-720,855:left:1"))
 
             // Scenario B: 3 monitors — wrong-screen correction from Monitor 0 leaves 2 candidates (Monitor 1 & Monitor 2) -> must ask!
@@ -1738,6 +1833,7 @@ class DudanLiveTest {
         val plannerTurn = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 val path = request.requestUrl!!.encodedPath
                 val body = request.body.readUtf8()
                 return when (path) {
@@ -1746,7 +1842,8 @@ class DudanLiveTest {
                         plannerBodies.add(body)
                         val delta = when (plannerTurn.incrementAndGet()) {
                             1 -> """click 400 300 \"Wrong screen tab\"\ndone \"Clicked wrong\"\n"""
-                            else -> """click 360 640 \"Dudan thread\"\ndone \"Dudan-thread geopend\"\n"""
+                            2 -> """click 360 640 \"Dudan thread\"\n"""
+                            else -> """done \"Dudan-thread geopend\"\n"""
                         }
                         val sse = "event: response.output_text.delta\n" +
                             """data: {"type":"response.output_text.delta","delta":"$delta"}""" +
@@ -1805,7 +1902,8 @@ class DudanLiveTest {
             assertTrue("Barge-in must have fired during Monitor 0 delayed click", bargedIn.get())
             assertTrue("Helper must be cancelled immediately on speech start", helper.actions.contains("cancel"))
             assertFalse("Delayed click on wrong Monitor 0 (800,600) must NEVER execute!", helper.actions.any { it.startsWith("click:800,600") })
-            assertEquals("Monitor 0 first, then Monitor 1 after correction", listOf<Int?>(0, 1), helper.snapshotMonitors.toList())
+            waitUntil { plannerBodies.size == 3 }
+            assertEquals("Monitor 0 first, then act and verify on Monitor 1", listOf<Int?>(0, 1, 1), helper.snapshotMonitors.toList())
             assertTrue("Original goal must be preserved after barge-in", plannerBodies.size >= 2 && plannerBodies[1].contains("open de Dudan thread"))
             assertTrue("Monitor 0 must be marked excluded", plannerBodies[1].contains("EXCLUDED BY USER - DO NOT CLICK"))
             assertTrue("Always-on mic must remain running continuously (full-duplex)", alwaysOn.isRunning())
@@ -1828,6 +1926,7 @@ class DudanLiveTest {
         val plannerCalls = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 return when (request.requestUrl!!.encodedPath) {
                     "/v1/audio/transcriptions" -> MockResponse().setBody("""{"text":"uh"}""")
                     "/v1/responses" -> {
@@ -1835,7 +1934,7 @@ class DudanLiveTest {
                         val delta = if (turn == 1) {
                             """click 640 360 \"Search box\"\ndone \"Clicked\"\n"""
                         } else {
-                            """click 640 360 \"Search box\"\ndone \"Resumed and clicked\"\n"""
+                            """done \"Resumed and clicked\"\n"""
                         }
                         val sse = "event: response.output_text.delta\n" +
                             """data: {"type":"response.output_text.delta","delta":"$delta"}""" +
@@ -1881,11 +1980,11 @@ class DudanLiveTest {
             controller.applyPrefs(prefs)
             waitUntil { alwaysOn.isRunning() && helper.isRunning }
 
-            // 1. Short noise spike must NOT freeze or cancel an active click (plan.md: voice activity alone never pauses work!).
+            // 1. A short noise spike must leave the click in progress. See `GOAL.md`.
             val job1 = controller.submitTextCommand("click the search box")
             job1.join()
             assertFalse("Short noise must NOT trigger cancel", helper.actions.contains("cancel"))
-            assertEquals("Task must complete in a single planner turn without noise interruption", 1, plannerCalls.get())
+            assertEquals("Click and verify despite noise", 2, plannerCalls.get())
             assertTrue("Task must complete click seamlessly despite short noise", helper.actions.contains("click:-1280,720:left:1"))
 
             // 2. Ambient filler ("uh") passes VAD -> STT -> DecisionGate Ignore -> NEVER cancels or pauses task!
@@ -1903,7 +2002,7 @@ class DudanLiveTest {
             job2.join()
             assertFalse("Ignored ambient filler must NOT cancel active click", helper.actions.contains("cancel"))
             assertTrue("Ambient filler must let click complete uninterrupted", helper.actions.contains("click:-1280,720:left:1"))
-            assertEquals("No redundant planner retry after ignored ambient filler", 1, plannerCalls.get())
+            assertEquals("No redundant planner retry after ignored ambient filler", 2, plannerCalls.get())
         } finally {
             alwaysOn.stop()
             scope.cancel()
@@ -2091,7 +2190,7 @@ class DudanLiveTest {
             )
             val req = PlannerRequest(
                 goal = "scroll",
-                frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 1920, screenHeight = 1080, jpegB64 = "AA=="),
+                frame = HelperFrame(imageWidth = 1280, imageHeight = 720, screenWidth = 1920, screenHeight = 1080, jpegB64 = "AA==").asMaskedFixture(),
                 windows = emptyList(),
                 history = emptyList(),
                 iteration = 1,
@@ -2487,12 +2586,13 @@ class DudanLiveTest {
     }
 
     @Test
-    fun uiaLunaTargetSelectionSkipsVlmAndMultiStepBatchExecutesWithoutSingleActionCap() = runBlocking {
+    fun uiaLunaTargetSelectionSkipsVlmAndPlannerChecksEachInputOnAFreshScreen() = runBlocking {
         val server = MockWebServer()
         val plannerCalls = AtomicInteger(0)
         val decisionCalls = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 return when (request.requestUrl!!.encodedPath) {
                     "/v1/decisions" -> {
                         decisionCalls.incrementAndGet()
@@ -2501,10 +2601,15 @@ class DudanLiveTest {
                         )
                     }
                     "/v1/responses" -> {
-                        plannerCalls.incrementAndGet()
+                        val next = when (plannerCalls.incrementAndGet()) {
+                            1 -> """click_el 1\ntype \"stale\"\npress enter\n"""
+                            2 -> """type \"laptop\"\n"""
+                            3 -> """press enter\n"""
+                            else -> """annotate box 100 100 200 80 \"Results\"\ndone \"Searched\"\n"""
+                        }
                         val sse = buildString {
                             append("event: response.output_text.delta\n")
-                            append("""data: {"type":"response.output_text.delta","delta":"click_el 1\ntype \"laptop\"\npress enter\nannotate box 100 100 200 80 \"Results\"\ndone \"Searched\"\n"}""")
+                            append("""data: {"type":"response.output_text.delta","delta":"$next"}""")
                             append("\n\n")
                             append("""data: {"type":"response.completed","response":{"status":"completed","service_tier":"priority","usage":{"input_tokens":500,"output_tokens":40,"input_tokens_details":{"cached_tokens":300}}}}""")
                             append("\n\n")
@@ -2546,7 +2651,7 @@ class DudanLiveTest {
             )
 
             // 1. UIA + Luna target selection clicks "Favorieten" at (560, 98) with ZERO VLM call and ZERO screenshot!
-            controller.runCommandPipeline("open mijn opgeslagen advertenties", sttMs = 10)
+            controller.runCommandPipeline("klik op mijn opgeslagen advertenties", sttMs = 10)
             assertEquals("UIA + Luna must skip VLM completely", 0, plannerCalls.get())
             assertEquals("Luna target selector must have been called", 1, decisionCalls.get())
             assertTrue("Must click validated UIA control center", helper.actions.contains("click:560,98:left:1"))
@@ -2554,12 +2659,14 @@ class DudanLiveTest {
             assertEquals("uia_luna", controller.state.value.lastTelemetry?.route)
             assertTrue("Decision call must be metered in budget", controller.budget.snapshot().decisionCalls >= 1)
 
-            // 2. Multi-step chain (`click_el 1` -> `type` -> `press enter` -> `annotate`) runs in ONE turn with ZERO 1-cmd cap!
+            // 2. Ignore the first response's stale tail and choose again on each fresh view.
             helper.actions.clear()
             helper.snapshotMonitors.clear()
             controller.runCommandPipeline("type laptop in the search box and highlight results", sttMs = 5)
-            assertEquals("Entire deterministic chain must run in ONE planner turn", 1, plannerCalls.get())
-            assertEquals("Only ONE snapshot needed for the whole chain", 1, helper.snapshotMonitors.size)
+            assertEquals(4, plannerCalls.get())
+            assertEquals(4, helper.snapshotMonitors.size)
+            assertFalse(helper.actions.contains("type:stale"))
+            assertEquals(1, helper.actions.count { it == "press:enter" })
             assertTrue(helper.actions.contains("click:270,98:left:1"))
             assertTrue(helper.actions.contains("type:laptop"))
             assertTrue(helper.actions.contains("press:enter"))

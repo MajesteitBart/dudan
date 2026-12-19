@@ -1101,6 +1101,364 @@ class LiveVisualObserverTest {
         observer.close()
     }
 
+    private fun lease(hwnd: Long = 7L, source: Long = 10L) = TurnLease(
+        leaseId = 90, gen = 4, foregroundHwnd = hwnd, activeWindow = "Editor", activeProcess = "code.exe",
+        maxSteps = 1, streamSource = source, streamAgeMs = 15, streamCursorX = -40, streamCursorY = 36,
+    )
+
+    @Test
+    fun completedInputFencesQuestionsWindowsAndDelayedStreamPackets() = runTest {
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L)) { 100L }
+        assertTrue(observer.start(consent = true))
+        val before = syntheticFrame(10, tsMs = 90, includeWindows = true, payload = byteArrayOf(1))
+            .copy(foregroundHwnd = 10, maskedRegions = 0)
+        helper.emit(HelperEvent.FrameChanged(FramePrivacy.acceptNative(before, false)))
+        runCurrent()
+        val pending = checkNotNull(observer.planningCandidate(0))
+        assertNotNull(observer.planningFrame(pending, lease(hwnd = 10), 4))
+        assertTrue(observer.decisionContext(includeWindows = true).timing.usedCachedStreamFrame)
+
+        observer.inputCompleted(atMs = 100)
+        // The helper finished encoding this packet after the key was released.
+        helper.emit(HelperEvent.FrameChanged(before.copy(frameId = 11, tsMs = 99)))
+        runCurrent()
+        assertNull(observer.ingestFrame(before.copy(frameId = 11, tsMs = 100)))
+        assertNull(observer.latestObservation())
+        assertNull(observer.freshFrameIfRecent())
+        assertNull(observer.planningCandidate(0))
+        assertNull(observer.planningFrame(pending, lease(hwnd = 10), 4))
+        assertNull(observer.decisionContext(VisualFreshnessPolicy.CachedOnly, includeImage = true).helperFrame)
+
+        helper.snapshotHandler = { call ->
+            syntheticFrame(12, tsMs = 101, activeWindow = "Preferences", payload = byteArrayOf(2),
+                includeWindows = call.includeWindows)
+        }
+        val answer = observer.decisionContext(includeImage = true, includeWindows = true)
+        assertFalse(answer.timing.usedCachedStreamFrame)
+        assertEquals("Preferences", answer.helperFrame?.activeWindow)
+        assertEquals("Preferences", answer.observation?.windows?.single()?.title)
+        assertEquals(1, helper.snapshotCalls.size)
+        observer.stop()
+    }
+
+    @Test
+    fun aSnapshotStartedBeforeInputCannotBecomeTheCurrentAnswer() = runTest {
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L)) { 100L }
+        assertTrue(observer.start(consent = true))
+        helper.snapshotHandler = {
+            observer.inputCompleted(100)
+            syntheticFrame(9, tsMs = 90, payload = byteArrayOf(1))
+        }
+        assertNull(observer.decisionContext(includeImage = true).helperFrame)
+        assertNull(observer.latestObservation())
+        observer.stop()
+    }
+
+    @Test
+    fun planningUsesTheMaskInventoryAndRequiresAConfirmedImageAndMatchingLease() = runTest {
+        var time = 0L
+        val base = SyntheticLiveHelper()
+        val helper = object : LiveHelper by base {
+            override suspend fun listWindows(): List<HelperWindow> = error("Unexpected second inventory")
+        }
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L)) { time }
+        assertTrue(observer.start(consent = true))
+        val editor = HelperWindow(7L, "Editor", "code.exe", monitorIndex = 0, focused = true)
+        val first = syntheticFrame(10L, captureMs = 165, payload = "masked stream".toByteArray())
+            .copy(foregroundHwnd = 7L, windows = listOf(editor), maskedRegions = 2, completedMs = System.currentTimeMillis())
+        base.emit(HelperEvent.FrameChanged(FramePrivacy.acceptNative(first, false)))
+        runCurrent()
+        assertNotNull(observer.freshFrameIfRecent())
+        assertNull(observer.planningCandidate(targetMonitor = 1))
+        time = 1_200
+        assertNull(observer.freshFrameIfRecent())
+        val candidate = checkNotNull(observer.planningCandidate(0))
+        val frame = checkNotNull(observer.planningFrame(candidate, lease(), 4))
+        assertEquals(first.tsMs, frame.tsMs)
+        assertEquals(first.frameId, frame.frameId)
+        assertEquals(-40, frame.cursorX)
+        assertEquals(listOf(editor), frame.windows)
+        assertTrue(base.snapshotCalls.isEmpty() && base.inputCalls.isEmpty())
+        assertNull(observer.planningFrame(candidate, lease(8), 4))
+        assertNull(observer.planningFrame(candidate, lease(), 5))
+        assertNull(observer.planningFrame(candidate, lease(source = 9), 4))
+        assertNull(observer.planningFrame(candidate, lease().copy(streamAgeMs = null), 4))
+        assertNull(observer.planningFrame(candidate, lease().copy(streamAgeMs = 121), 4))
+        assertNull(observer.planningFrame(candidate, lease().copy(allowHwndChange = true), 4))
+        time += 106
+        assertNull(observer.planningFrame(candidate, lease(), 4))
+
+        val earlier = checkNotNull(observer.planningCandidate(0))
+        observer.invalidateActions("steering", recheckIdleStream = true)
+        assertNull(observer.planningFrame(earlier, lease(), 4))
+        assertNull(observer.freshFrameIfRecent())
+        val recheck = checkNotNull(observer.planningCandidate(0))
+        assertNotNull(observer.planningFrame(recheck, lease().copy(gen = 5), 5))
+        observer.invalidateActions()
+        assertNull(observer.planningFrame(recheck, lease().copy(gen = 5), 5))
+        assertNull(observer.planningCandidate(0))
+        observer.close()
+    }
+
+    @Test
+    fun noPlanningAcrossMissingProofWindowDriftOrAnInterveningFrame() = runTest {
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L))
+        assertTrue(observer.start(true))
+        val editor = HelperWindow(7L, "Editor", "code.exe", focused = true)
+        val raw = syntheticFrame(1, payload = "no proof for these bytes".toByteArray())
+            .copy(foregroundHwnd = 7, maskedRegions = 0, windows = listOf(editor))
+        helper.emit(HelperEvent.FrameChanged(raw))
+        runCurrent()
+        assertNull(observer.planningCandidate(0))
+        val proven = FramePrivacy.acceptNative(raw.copy(frameId = 2, jpegB64 = "bWFza2Vk"), false)
+        helper.emit(HelperEvent.FrameChanged(proven))
+        runCurrent()
+        val candidate = checkNotNull(observer.planningCandidate(0))
+        helper.emit(HelperEvent.FrameChanged(proven.copy(frameId = 3, windows = listOf(editor.copy(hwnd = 8)))))
+        runCurrent()
+        assertNull(observer.planningFrame(candidate, lease(source = 2), 4))
+        assertNull(observer.planningCandidate(0))
+        helper.emit(HelperEvent.FrameChanged(proven.copy(frameId = 4, windows = null)))
+        runCurrent()
+        assertNull(observer.planningCandidate(0))
+        helper.emit(HelperEvent.FrameChanged(proven.copy(frameId = 5)))
+        runCurrent()
+        observer.ingestCursorInfo(HelperCursorInfo(activeWindow = "Editor", activeProcess = "code.exe", foregroundHwnd = 8L))
+        assertNull(observer.planningCandidate(0))
+        helper.emit(HelperEvent.CaptureTransient("stream"))
+        runCurrent()
+        assertNull(observer.planningCandidate(0))
+        observer.close()
+    }
+
+    @Test
+    fun laterPlannerStepsReuseOnlyNewPostInputFramesAndRecentCursorProbes() = runTest {
+        var time = 0L
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0)) { time }
+        val display = HelperMonitor(0, width = 1920, height = 1080)
+        val left = display.copy(index = 1, x = -1920)
+        val frame = syntheticFrame(10, tsMs = 90, cursorX = -33, monitors = listOf(display, left))
+            .copy(foregroundHwnd = 8, maskedRegions = 0, windows = listOf(HelperWindow(8, "Editor", "code.exe", focused = true)))
+        FramePrivacy.acceptNative(frame, false)
+        assertTrue(observer.start(true))
+        helper.emit(HelperEvent.FrameChanged(frame))
+        runCurrent()
+        val cursor = checkNotNull(observer.freshCursorIfRecent())
+        assertEquals(1, cursor.monitorIndex)
+        assertEquals(0, cursor.activeWindowMonitor)
+        assertEquals(-33, cursor.x)
+        assertNull(observer.planningCandidate(0, afterFrameId = 10))
+        assertNull(observer.planningCandidate(0, afterFrameId = 9, afterInputMs = 90))
+        time = 10
+        helper.emit(HelperEvent.FrameChanged(frame.copy(frameId = 11, tsMs = 91)))
+        runCurrent()
+        val candidate = checkNotNull(observer.planningCandidate(0, afterFrameId = 10, afterInputMs = 90))
+        assertEquals(11L, observer.planningFrame(candidate, lease(8, 11), 4)?.frameId)
+        time += 121
+        assertNull(observer.freshCursorIfRecent())
+        assertNull(observer.planningFrame(candidate, lease(8, 11), 4))
+        observer.ingestCursorInfo(cursor.copy(x = -99))
+        assertEquals(-99, observer.freshCursorIfRecent()?.x)
+        assertNull(observer.planningFrame(checkNotNull(observer.planningCandidate(0)), lease(8, 11).copy(streamAgeMs = null), 4))
+        observer.invalidateActions()
+        assertNull(observer.freshCursorIfRecent())
+        assertTrue(helper.cursorInfoCalls.isEmpty() && helper.snapshotCalls.isEmpty())
+        observer.close()
+    }
+
+    @Test
+    fun queuedFramesCoalesceWithoutHidingTakeoverAndDelayedImagesCannotBecomeFresh() = runTest {
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L))
+        assertTrue(observer.start(consent = true))
+        for (id in 1L..40L) helper.emit(HelperEvent.FrameChanged(syntheticFrame(id)))
+        runCurrent()
+        assertEquals(40L, observer.latestObservation()?.frameId)
+        assertEquals(1L, observer.state.value.framesObserved)
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(39L)))
+        runCurrent()
+        assertEquals(40L, observer.latestObservation()?.frameId)
+
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(41L)))
+        helper.emit(HelperEvent.UserTakeover("keyboard", 0L))
+        runCurrent()
+        assertNull(observer.freshFrameIfRecent())
+
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(42L, tsMs = System.currentTimeMillis() - 1_000L)))
+        runCurrent()
+        assertNull(observer.freshFrameIfRecent())
+        val stale = observer.validateForAction(checkNotNull(observer.latestObservation()))
+        assertEquals(StaleVisualReason.TooOld, (stale as ActionVisualValidation.Stale).reason)
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(43L, captureMs = 130L)))
+        runCurrent()
+        assertNull(observer.freshFrameIfRecent(maxAgeMs = 120L))
+        helper.emit(HelperEvent.FrameChanged(syntheticFrame(44L, captureMs = 180L)))
+        runCurrent()
+        val decision = observer.decisionContext()
+        assertFalse(decision.timing.usedCachedStreamFrame)
+        assertEquals(1, helper.snapshotCalls.size)
+        observer.close()
+    }
+
+    @Test
+    fun controlsReadDuringSpeechExpiresOnTheSameWindowWhenTheScreenChanges() = runTest {
+        val base = SyntheticLiveHelper()
+        var reads = 0
+        val gate = CompletableDeferred<Unit>()
+        val helper = object : LiveHelper by base {
+            override val capabilities = setOf("uia")
+            override suspend fun listUiElements(hwnd: Long?, maxElements: Int, timeoutMs: Long): UiElementListResult {
+                val n = ++reads
+                gate.await()
+                return UiElementListResult(hwnd = 7L, elements = listOf(HelperUiElement(n, "Reports")))
+            }
+        }
+        val lookup = LiveControlsLookup(helper) { testScheduler.currentTime }
+        lookup.prepare(this, "Click Reports")
+        lookup.prepare(this, "Click Reports")
+        runCurrent()
+        assertEquals(1, reads)
+        val pending = async { lookup.take(7L) }
+        runCurrent()
+        lookup.invalidateScreen()
+        gate.complete(Unit)
+        val result = checkNotNull(pending.await())
+        assertEquals(2, result.elements.single().id)
+        assertTrue(lookup.isCurrent(result))
+        lookup.invalidateScreen()
+        assertFalse(lookup.isCurrent(result))
+        val next = lookup.take(7L)
+        assertTrue(lookup.isCurrent(next))
+        advanceTimeBy(451L)
+        assertFalse(lookup.isCurrent(next))
+    }
+
+    @Test
+    fun lastLookComparesTheRequestedEndpointsAndTracksCaptureAndGeneration() = runTest {
+        var time = 0L
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0)) { time }
+        fun sample(id: Long, tile: Int) = syntheticFrame(id, cursorX = -80, cursorY = 37, tsMs = time).copy(
+            imageWidth = 97, imageHeight = 65, originX = -145, screenWidth = 145, screenHeight = 98,
+            tileHashes = List(6) { if (it == tile) 4_294_967_295L else 0L },
+        )
+        assertTrue(observer.start(true))
+        val first = checkNotNull(observer.ingestFrame(sample(1, -1)))
+        assertEquals(first.observationId, observer.observationGeneration)
+        observer.markLook()
+        repeat(125) { index ->
+            time += 80
+            observer.ingestFrame(sample(index + 2L, if (index == 124) 5 else index % 5))
+        }
+        val latest = checkNotNull(observer.latestObservation())
+        assertEquals(10_000L, latest.helperTsMs)
+        assertEquals(-80 to 37, latest.cursorX to latest.cursorY)
+        assertTrue(checkNotNull(observer.observationGeneration) > first.observationId)
+        assertEquals(first.frameId, (observer.recallSecondsAgo(10) as VisualRecallResult.Found).observation?.frameId)
+        assertEquals(2, observer.recentChanges(limit = 1).single().regions.size)
+        val result = observer.compareSinceLastLook() as VisualComparison.Compared
+        assertEquals(first.frameId, result.before.frameId)
+        assertEquals(latest.frameId, result.after.frameId)
+        assertEquals(listOf(HelperRect(96, 48, 1, 17)), result.regions)
+        assertFalse(result.hasGap)
+        assertFalse(result.before.actionable || result.after.actionable)
+        assertFalse((observer.compareSinceLastLook() as VisualComparison.Compared).pixelsChanged)
+        observer.invalidateActions()
+        assertNull(observer.observationGeneration)
+        observer.recordGap("capture_lost")
+        assertEquals(VisualComparison.Missing(MissingRecallReason.CaptureGap), observer.compareSinceLastLook())
+        time += 250
+        observer.ingestFrame(sample(127, 2))
+        assertTrue((observer.compareSinceLastLook() as VisualComparison.Compared).hasGap)
+        observer.stop()
+        assertNull(observer.observationGeneration)
+        assertTrue(observer.start(true))
+        time += 100
+        observer.ingestFrame(sample(128, 0))
+        assertTrue(observer.compareSinceLastLook() is VisualComparison.Missing)
+        assertTrue(observer.recallSecondsAgo(1) is VisualRecallResult.Missing)
+        assertTrue(helper.inputCalls.isEmpty())
+        observer.close()
+    }
+
+    @Test
+    fun aLookAtAQuietViewUsesTheRequestedTimeEvenWhenItsKeyframeIsOlderThanTheLimit() = runTest {
+        var time = 0L
+        val observer = LiveVisualObserver(SyntheticLiveHelper(), backgroundScope,
+            VisualObserverConfig(heartbeatIntervalMs = 0, retentionMs = 1_000)) { time }
+        assertTrue(observer.start(true))
+        val still = syntheticFrame(1)
+        observer.ingestFrame(still)
+        time = 900
+        observer.ingestFrame(still.copy(frameId = 2))
+        time = 1_200
+        observer.ingestFrame(syntheticFrame(3))
+        val look = observer.recallAt(800) as VisualRecallResult.Found
+        assertEquals(1L, look.observation?.frameId)
+        observer.markLook(look.observation, look.requestedAtMs)
+        val comparison = observer.compareSinceLastLook() as VisualComparison.Compared
+        assertTrue(comparison.pixelsChanged)
+        assertEquals(1L, comparison.before.frameId)
+        observer.close()
+    }
+
+    @Test
+    fun historicalCropIsLocalAndNeverFallsBackToAFullOrNewerImage() = runTest {
+        var time = 0L
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0)) { time }
+        assertTrue(observer.start(true))
+        val image = java.awt.image.BufferedImage(135, 223, java.awt.image.BufferedImage.TYPE_INT_RGB)
+        image.createGraphics().apply {
+            color = java.awt.Color.ORANGE
+            fillRect(89, 180, 46, 43)
+            dispose()
+        }
+        val bytes = java.io.ByteArrayOutputStream().also { javax.imageio.ImageIO.write(image, "jpg", it) }
+        observer.ingestFrame(syntheticFrame(1, payload = bytes.toByteArray()).copy(imageWidth = 135, imageHeight = 223))
+        time = 50
+        observer.ingestFrame(syntheticFrame(2))
+        time = 1_100
+        val box = HelperRect(89, 180, 46, 43)
+        val found = observer.recallRegionAt(20, box) as VisualRecallResult.Found
+        assertEquals(box, found.region)
+        assertFalse(checkNotNull(found.observation).actionable)
+        val crop = javax.imageio.ImageIO.read(found.frame.jpeg.inputStream())
+        assertEquals(46 to 43, crop.width to crop.height)
+        assertTrue(java.awt.Color(crop.getRGB(22, 21)).red > 200)
+        assertEquals(1L, (observer.recallSecondsAgo(1, 80) as VisualRecallResult.Found).observation?.frameId)
+        assertTrue(observer.recallRegionAt(20, box.copy(width = 47)) is VisualRecallResult.Missing)
+        assertTrue(observer.recallRegionAt(55, box) is VisualRecallResult.Missing)
+        assertTrue(helper.snapshotCalls.isEmpty())
+        observer.stop()
+        assertTrue(observer.recallRegionAt(20, box) is VisualRecallResult.Missing)
+    }
+
+    @Test
+    fun byteAndTimeEvictionAlsoInvalidateLastLookAndEarlierPreviews() = runTest {
+        var time = 0L
+        val recall = ScreenRecall { time }
+        val observer = LiveVisualObserver(SyntheticLiveHelper(), backgroundScope, recall,
+            VisualObserverConfig(heartbeatIntervalMs = 0, maxLocalRecallBytes = 7, retentionMs = 1_000)) { time }
+        assertTrue(observer.start(true))
+        observer.ingestFrame(syntheticFrame(1))
+        val preview = checkNotNull(recall.at(0))
+        observer.markLook()
+        time = 1_000
+        observer.ingestFrame(syntheticFrame(2))
+        assertFalse(recall.contains(preview))
+        assertEquals(VisualComparison.Missing(MissingRecallReason.EvictedOrUnavailable), observer.compareSinceLastLook())
+        assertTrue(observer.recallSecondsAgo(1) is VisualRecallResult.Missing)
+        time += 1_001
+        assertTrue(observer.recallFrameById(2) is VisualRecallResult.Missing)
+        assertEquals(MissingRecallReason.OutOfRange, (observer.recallAt(1_000) as VisualRecallResult.Missing).reason)
+        observer.close()
+    }
+
     @Test
     fun describeWhatChangedReportsObservedChangesAndHonestMissingIntervals() = runTest {
         var time = 20_000L

@@ -8,6 +8,8 @@ import kotlinx.serialization.json.jsonPrimitive
 internal fun JsonObject.requiredText(key: String): String =
     getValue(key).jsonPrimitive.also { require(it.isString) }.content
 
+internal const val LATE_FINAL_GRACE_MS = 2_000L
+
 /**
  * Tracks ordered Realtime transcription commits, streaming partials, stable item IDs,
  * and non-blocking cancellation/discard state over one WebSocket.
@@ -15,12 +17,17 @@ internal fun JsonObject.requiredText(key: String): String =
  * Key properties:
  * - Commits travel in order over one socket; deltas and completions can precede their ack.
  * - Discarded acknowledged turns retire immediately into tombstones so they never head-of-line
- *   block a subsequent correction's partials or finals and never trigger bogus 30 s timeouts.
+ *   block a subsequent correction's partials or finals.
  * - Unacknowledged discarded turns remain in the ack queue only long enough to validate
  *   `previous_item_id`, while live correction deltas are buffered safely if ambiguous and
  *   released immediately once the discarded ack arrives.
  */
 internal class RealtimeTranscripts {
+    private companion object {
+        const val RESULT_DEADLINE_MS = 3_000L
+        const val MISSING_FINAL_LIMIT = 3
+    }
+
     private class PendingCommit(
         val committedAtMs: Long,
         val timing: TurnAudioTiming,
@@ -35,6 +42,9 @@ internal class RealtimeTranscripts {
         var turnSeq: Long,
         val partial: StringBuilder = StringBuilder(),
         val deltaEvents: MutableSet<String> = mutableSetOf(),
+        val clauses: SpeechClauseTracker = SpeechClauseTracker(),
+        var analysis: PartialAnalysis? = null,
+        var pauseObserved: Boolean = false,
         var revision: Int = 0,
         var lastEmittedSettling: Boolean = false,
         var final: String? = null,
@@ -49,6 +59,14 @@ internal class RealtimeTranscripts {
     private var activeUncommittedId: String? = null
     private var activeTurnSeq: Long = 0L
     private var nextTurnSeq: Long = 0L
+    private var consecutiveMissingFinals = 0
+    private var missingAck = false
+    private var latestCompletion = 0L
+    // Keep only the identity and timing of the latest eligible commit, never its audio or deltas.
+    private var grace: PendingCommit? = null
+    private var speechSinceCommit = false
+
+    val finalsStalled: Boolean get() = missingAck || consecutiveMissingFinals >= MISSING_FINAL_LIMIT
 
     fun hasActivePartial(): Boolean =
         activeUncommittedId?.let { turns[it]?.partial?.isNotEmpty() == true } == true
@@ -59,8 +77,11 @@ internal class RealtimeTranscripts {
         val id = activeUncommittedId ?: return EndpointHint.None
         val turn = turns[id] ?: return EndpointHint.None
         if (turn.partial.isEmpty() || turn.heldPartial) return EndpointHint.None
-        return BilingualClauseAnalyzer.analyze(turn.partial.toString(), isSettling = false).endpointHint
+        return turn.analysis?.endpointHint ?: EndpointHint.None
     }
+
+    fun stableEndpoint(now: Long): Boolean =
+        activeUncommittedId?.let { turns[it]?.clauses?.settled(now) } == true
 
     /**
      * Marks all currently pending and uncommitted turns discarded without blocking future turns.
@@ -68,12 +89,8 @@ internal class RealtimeTranscripts {
      * intact for `previous_item_id` chain verification on the next live turn.
      */
     fun discardPending(clearedUncommitted: Boolean = false) {
-        activeUncommittedId?.let { id ->
-            turns.remove(id)
-            addTombstone(id)
-        }
-        activeUncommittedId = null
-        activeTurnSeq = 0L
+        grace = null
+        if (clearedUncommitted || activeUncommittedId != null) clearUncommitted()
 
         val remaining = ArrayList<PendingCommit>(pending.size)
         while (pending.isNotEmpty()) {
@@ -98,19 +115,17 @@ internal class RealtimeTranscripts {
         // Suppress any remaining unmatched turns: tombstone immediately only if no unacked commits
         // remain; otherwise hold in discardedKnownIds so an arriving ack still advances `previous`.
         val hasUnacked = pending.any { it.acknowledgedId == null }
-        if (clearedUncommitted || !hasUnacked) {
-            val staleIds = turns.keys.filter { id -> pending.none { it.acknowledgedId == id } }
-            for (id in staleIds) {
-                turns.remove(id)
-                if (hasUnacked) discardedKnownIds.add(id) else addTombstone(id)
-            }
+        for (id in turns.keys) {
+            if (hasUnacked) discardedKnownIds.add(id) else addTombstone(id)
         }
+        turns.clear()
     }
 
-    fun clearUncommitted() {
-        activeUncommittedId?.let { id ->
-            turns.remove(id)
+    fun clearUncommitted(): SpeechEvent.Partial? {
+        val reset = activeUncommittedId?.let { id ->
+            val turn = turns.remove(id)
             addTombstone(id)
+            SpeechEvent.Partial("", itemId = id, turnSeq = activeTurnSeq, clauseUpdate = turn?.clauses?.resolve(""))
         }
         activeUncommittedId = null
         activeTurnSeq = 0L
@@ -121,10 +136,13 @@ internal class RealtimeTranscripts {
                 addTombstone(id)
             }
         }
+        return reset
     }
 
     fun committedLocally(now: Long, timing: TurnAudioTiming = TurnAudioTiming()) {
-        check(pending.size < 8)
+        if (pending.size >= 8) throw SpeechFault(SpeechFailure.Backpressure)
+        grace = null
+        speechSinceCommit = false
         val seq = if (activeTurnSeq != 0L) activeTurnSeq else ++nextTurnSeq
         pending.addLast(
             PendingCommit(
@@ -138,40 +156,56 @@ internal class RealtimeTranscripts {
         activeTurnSeq = 0L
     }
 
-    fun checkTimeout(now: Long) {
-        pending.firstOrNull()?.let { check(now - it.committedAtMs < 30_000) }
+    /** A missing ack breaks the chain. An isolated missing final only expires that turn. */
+    fun expire(now: Long): List<SpeechEvent> {
+        if (grace?.withinGrace(now) == false) grace = null
+        val first = pending.firstOrNull() ?: return emptyList()
+        if (now - first.committedAtMs < RESULT_DEADLINE_MS) return emptyList()
+        return drainReadyFinals(now)
     }
 
-    /**
-     * Emits a settling [SpeechEvent.Partial] once trailing silence confirms the current phrase has
-     * paused, allowing complete commands to become actionable before the commit round-trip.
-     */
-    fun onSettling(now: Long, timing: TurnAudioTiming): SpeechEvent.Partial? {
-        val id = activeUncommittedId ?: return null
+    /** The audio clock advances between provider deltas, including during uninterrupted speech. */
+    fun onAudioFrame(
+        now: Long, timing: TurnAudioTiming, settling: Boolean = false, idle: Boolean = false,
+    ): SpeechEvent.Partial? {
+        if (!idle) newSpeech()
+        // Some providers only stream after commit. Never speculate about the owner of buffered
+        // deltas or bring back a prior turn after a new capture has started.
+        val slot = if (idle) pending.singleOrNull()?.takeIf {
+            !it.discarded && it.turnSeq == nextTurnSeq && now - it.committedAtMs < RESULT_DEADLINE_MS
+        } else null
+        val id = activeUncommittedId ?: slot?.acknowledgedId ?: return null
         val turn = turns[id] ?: return null
-        if (turn.final != null || turn.partial.isEmpty() || turn.heldPartial || turn.lastEmittedSettling) {
-            return null
-        }
+        if (turn.final != null || turn.partial.isEmpty() || turn.heldPartial) return null
+        if (settling) turn.pauseObserved = true
+        if (!idle && timing.speechEndMs == 0L) turn.pauseObserved = false
+        val paused = (slot != null || turn.pauseObserved) && !turn.lastEmittedSettling &&
+            turn.clauses.tailQuiet(now)
+        if (!paused && !turn.clauses.due(now)) return null
         val raw = turn.partial.toString()
-        val analysis = BilingualClauseAnalyzer.analyze(raw, isSettling = true)
-        turn.lastEmittedSettling = true
+        val analysis = if (paused) BilingualClauseAnalyzer.analyze(raw, isSettling = true)
+            else turn.analysis ?: return null
+        val update = turn.clauses.propose(
+            id, turn.turnSeq, turn.revision + 1, raw, now, if (paused) analysis.stableClause else "",
+        )
+        if (!paused && update == null) return null
+        if (paused) turn.lastEmittedSettling = true
         turn.revision++
         return SpeechEvent.Partial(
             text = raw,
             itemId = id,
             stableText = analysis.stableText,
-            stableClause = analysis.stableClause,
+            stableClause = update?.text.orEmpty(),
             revision = turn.revision,
             turnSeq = turn.turnSeq,
-            isSettling = true,
-            timing = SpeechTiming(
+            isSettling = paused,
+            timing = slot?.timingAt(now) ?: SpeechTiming(
                 speechStartMs = timing.speechStartMs,
                 speechEndMs = timing.speechEndMs,
                 committedMs = 0L,
                 emittedMs = now,
             ),
-            earlyActionableClause = analysis.earlyActionableClause,
-            isLikelySensitive = analysis.isLikelySensitive,
+            clauseUpdate = update,
         )
     }
 
@@ -181,15 +215,16 @@ internal class RealtimeTranscripts {
         now: Long = 0L,
         currentAudioTiming: TurnAudioTiming = TurnAudioTiming(),
     ): List<SpeechEvent> {
+        if (speaking) newSpeech()
         val type = event.requiredText("type")
         when (type) {
-            "error" -> error("Transcription failed")
+            "error" -> throw SpeechFault(SpeechFailure.Provider)
             "conversation.item.input_audio_transcription.failed" -> {
                 val failedId = (event["item_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                 if (failedId != null && (failedId in finished || failedId in discardedKnownIds)) {
                     return emptyList()
                 }
-                error("Transcription failed")
+                throw SpeechFault(SpeechFailure.Provider)
             }
             "input_audio_buffer.committed",
             "conversation.item.input_audio_transcription.delta",
@@ -198,7 +233,7 @@ internal class RealtimeTranscripts {
         }
 
         val id = event.requiredText("item_id").also { require(it.isNotBlank() && it.length <= 256) }
-        if (id in finished) return emptyList()
+        if (id in finished) return recoverFinal(event, id, type, now)
 
         if (type == "input_audio_buffer.committed") {
             return handleCommitted(event, id, speaking, now, currentAudioTiming)
@@ -210,36 +245,31 @@ internal class RealtimeTranscripts {
         if (isDelta && "delta" !in event) return emptyList()
         check(event["content_index"] == JsonPrimitive(0) || (isDelta && "content_index" !in event))
 
-        val matchedSlot = pending.firstOrNull { it.acknowledgedId == id || it.knownId == id }
+        var matchedSlot = pending.firstOrNull { it.knownId == id }
         if (matchedSlot != null && matchedSlot.discarded) return emptyList()
+        if (matchedSlot != null && now - matchedSlot.committedAtMs >= RESULT_DEADLINE_MS) {
+            // The final itself may be the first event to observe the deadline.
+            return expire(now) + recoverFinal(event, id, type, now)
+        }
 
-        val awaitingAck = pending.any { it.acknowledgedId == null }
-        if (matchedSlot == null && !awaitingAck && !(isDelta && speaking)) return emptyList()
-
-        val hasAmbiguousDiscarded = hasAmbiguousUnackedDiscarded()
-        val hasLiveUnacked = pending.any { !it.discarded && it.acknowledgedId == null }
-        if (isDelta && matchedSlot == null && hasAmbiguousDiscarded && !speaking && !hasLiveUnacked) {
+        // A late delta can belong to an older commit even while the next phrase is audible.
+        // Never attach that delta to the new microphone turn until its identity is unambiguous.
+        val unknown = pending.singleOrNull { it.knownId == null }
+        if (matchedSlot == null && !speaking && unknown != null) {
+            matchedSlot = unknown
+            if (matchedSlot.discarded) return emptyList()
+            matchedSlot.knownId = id
+        }
+        val ambiguous = matchedSlot == null && pending.any { it.knownId == null }
+        if (matchedSlot == null && !ambiguous && !(isDelta && speaking)) return emptyList()
+        if (matchedSlot == null && !ambiguous && activeUncommittedId != null && activeUncommittedId != id) {
             return emptyList()
         }
 
         val turn = turns.getOrPut(id) {
             check(turns.size < 9)
-            val seq = when {
-                matchedSlot != null -> matchedSlot.turnSeq
-                isDelta && speaking && !hasAmbiguousDiscarded -> {
-                    if (activeTurnSeq == 0L) activeTurnSeq = ++nextTurnSeq
-                    if (activeUncommittedId == null) activeUncommittedId = id
-                    activeTurnSeq
-                }
-                else -> ++nextTurnSeq
-            }
-            Turn(id = id, turnSeq = seq)
+            Turn(id = id, turnSeq = matchedSlot?.turnSeq ?: 0L)
         }
-        if (isDelta && matchedSlot == null && speaking && !hasAmbiguousDiscarded && activeUncommittedId == null) {
-            activeUncommittedId = id
-            if (activeTurnSeq == 0L) activeTurnSeq = turn.turnSeq else turn.turnSeq = activeTurnSeq
-        }
-
         if (turn.final != null) return emptyList()
 
         if (isDelta) {
@@ -255,10 +285,11 @@ internal class RealtimeTranscripts {
             turn.partial.append(delta)
             turn.lastEmittedSettling = false
 
-            if (matchedSlot == null && hasAmbiguousDiscarded) {
+            if (ambiguous) {
                 turn.heldPartial = true
                 return emptyList()
             }
+            if (matchedSlot != null) turn.turnSeq = matchedSlot.turnSeq else activate(turn)
             turn.heldPartial = false
             return listOf(emitPartial(turn, matchedSlot, now, currentAudioTiming))
         }
@@ -280,6 +311,7 @@ internal class RealtimeTranscripts {
         if (pending.any { it.acknowledgedId == id }) return emptyList()
         val slot = pending.firstOrNull { it.acknowledgedId == null }
         check(slot != null)
+        check(slot.knownId == null || slot.knownId == id)
         event["previous_item_id"]?.let { check(it == (previous?.let(::JsonPrimitive) ?: JsonNull)) }
         previous = id
 
@@ -291,8 +323,9 @@ internal class RealtimeTranscripts {
             turns.remove(id)
             if (activeUncommittedId == id) activeUncommittedId = null
             addTombstone(id)
-            if (!hasAmbiguousUnackedDiscarded()) {
-                flushHeldPartials(out, speaking, now, currentAudioTiming)
+            if (pending.none { it.discarded }) {
+                discardedKnownIds.forEach(::addTombstone)
+                discardedKnownIds.clear()
             }
         } else {
             slot.acknowledgedId = id
@@ -300,33 +333,28 @@ internal class RealtimeTranscripts {
             if (activeUncommittedId == id) activeUncommittedId = null
             turns[id]?.let { turn ->
                 turn.turnSeq = slot.turnSeq
-                if (turn.heldPartial && !hasAmbiguousUnackedDiscarded() && turn.final == null && turn.partial.isNotEmpty()) {
+                if (turn.heldPartial && turn.final == null && turn.partial.isNotEmpty()) {
                     turn.heldPartial = false
                     out.add(emitPartial(turn, slot, now, currentAudioTiming))
                 }
             }
         }
         out.addAll(drainReadyFinals(now))
+        if (pending.none { it.knownId == null } && speaking && activeUncommittedId == null) {
+            val active = turns.values.singleOrNull { it.heldPartial }
+            if (active != null) {
+                activate(active)
+                active.heldPartial = false
+                out.add(emitPartial(active, null, now, currentAudioTiming))
+            }
+        }
         return out
     }
 
-    private fun flushHeldPartials(
-        out: MutableList<SpeechEvent>,
-        speaking: Boolean,
-        now: Long,
-        currentAudioTiming: TurnAudioTiming,
-    ) {
-        for (turn in turns.values) {
-            if (!turn.heldPartial || turn.final != null || turn.partial.isEmpty()) continue
-            val matchedSlot = pending.firstOrNull { it.acknowledgedId == turn.id || it.knownId == turn.id }
-            if (matchedSlot != null && matchedSlot.discarded) continue
-            turn.heldPartial = false
-            if (matchedSlot == null && speaking && activeUncommittedId == null) {
-                activeUncommittedId = turn.id
-                if (activeTurnSeq == 0L) activeTurnSeq = turn.turnSeq else turn.turnSeq = activeTurnSeq
-            }
-            out.add(emitPartial(turn, matchedSlot, now, currentAudioTiming))
-        }
+    private fun activate(turn: Turn) {
+        activeUncommittedId = turn.id
+        if (activeTurnSeq == 0L) activeTurnSeq = ++nextTurnSeq
+        turn.turnSeq = activeTurnSeq
     }
 
     private fun emitPartial(
@@ -338,6 +366,11 @@ internal class RealtimeTranscripts {
         turn.revision++
         val raw = turn.partial.toString()
         val analysis = BilingualClauseAnalyzer.analyze(raw, isSettling = false)
+        turn.analysis = analysis
+        val revision = turn.clauses.observe(raw, analysis.stableClause, now)
+        val update = revision ?: if (matchedSlot == null) {
+            turn.clauses.propose(turn.id, turn.turnSeq, turn.revision, raw, now)
+        } else null
         val timing = if (matchedSlot != null) {
             SpeechTiming(
                 speechStartMs = matchedSlot.timing.speechStartMs,
@@ -357,50 +390,107 @@ internal class RealtimeTranscripts {
             text = raw,
             itemId = turn.id,
             stableText = analysis.stableText,
-            stableClause = analysis.stableClause,
+            stableClause = update?.takeIf { it.state == SpeechClause.State.Provisional }?.text.orEmpty(),
             revision = turn.revision,
             turnSeq = turn.turnSeq,
             isSettling = false,
             timing = timing,
-            earlyActionableClause = analysis.earlyActionableClause,
-            isLikelySensitive = analysis.isLikelySensitive,
+            clauseUpdate = update,
         )
     }
 
     private fun drainReadyFinals(now: Long): List<SpeechEvent> = buildList {
+        // Ack order is the source of truth. A stop may arrive before its ack, or after
+        // newer replies. Retire the older work only once the stop's position is known.
+        val stop = pending.lastOrNull { slot ->
+            slot.acknowledgedId?.let { turns[it]?.final }?.let(BilingualClauseAnalyzer::isHardStop) == true
+        }
+        if (stop != null) {
+            while (pending.first() !== stop) {
+                val old = pending.removeFirst()
+                val reset = reset(old, now)
+                if (reset.clauseUpdate != null) add(reset)
+                retire(old)
+            }
+        }
+
+        // Empty completions revoke provisional text immediately, even behind a missing final.
+        for (slot in pending.filter { it.acknowledgedId?.let { id -> turns[id]?.final } == "" }) {
+            pending.remove(slot)
+            completed(slot)
+            add(reset(slot, now))
+            retire(slot)
+        }
         while (pending.isNotEmpty()) {
             val head = pending.first()
-            val headId = head.acknowledgedId ?: break
-            if (head.discarded) {
-                pending.removeFirst()
-                turns.remove(headId)
-                addTombstone(headId)
-                continue
+            val expired = now - head.committedAtMs >= RESULT_DEADLINE_MS
+            val id = head.acknowledgedId
+            if (id == null) {
+                // The socket must close, but deliver the expiry receipts before disconnecting.
+                if (expired && !missingAck) {
+                    missingAck = true
+                    if (!head.discarded) add(SpeechEvent.Partial(
+                        "", itemId = head.knownId.orEmpty(), turnSeq = head.turnSeq,
+                        timing = head.timingAt(now), expired = true,
+                    ))
+                }
+                break
             }
-            val text = turns[headId]?.final ?: break
-            pending.removeFirst()
-            turns.remove(headId)
-            addTombstone(headId)
-            if (text.isNotEmpty()) {
-                add(
-                    SpeechEvent.Final(
-                        text = text,
-                        itemId = headId,
-                        turnSeq = head.turnSeq,
-                        timing = SpeechTiming(
-                            speechStartMs = head.timing.speechStartMs,
-                            speechEndMs = head.timing.speechEndMs,
-                            committedMs = head.committedAtMs,
-                            emittedMs = now,
-                        ),
-                    ),
-                )
+            val text = turns[id]?.final
+            if (text == null) {
+                if (!expired) break
+                // An empty completion can already have retired out of order. An older
+                // timeout cannot start a new streak after that proof of progress.
+                if (head.turnSeq > latestCompletion) consecutiveMissingFinals++
+                if (!speechSinceCommit && head.turnSeq == nextTurnSeq && head.withinGrace(now)) grace = head
+                add(reset(head, now).copy(expired = true))
+            } else {
+                completed(head)
+                add(SpeechEvent.Final(text, id, head.turnSeq, head.timingAt(now), turns[id]?.clauses?.resolve(text)))
             }
+            retire(pending.removeFirst())
         }
     }
 
-    private fun hasAmbiguousUnackedDiscarded(): Boolean =
-        pending.any { it.discarded && it.acknowledgedId == null && it.knownId == null }
+    private fun newSpeech() {
+        // A new phrase blocks recovery even before it produces its first delta or commit.
+        speechSinceCommit = true
+        grace = null
+    }
+
+    private fun PendingCommit.withinGrace(now: Long) =
+        now - committedAtMs in RESULT_DEADLINE_MS..(RESULT_DEADLINE_MS + LATE_FINAL_GRACE_MS)
+
+    private fun recoverFinal(event: JsonObject, id: String, type: String, now: Long): List<SpeechEvent> {
+        val slot = grace ?: return emptyList()
+        if (slot.acknowledgedId != id || type != "conversation.item.input_audio_transcription.completed") return emptyList()
+        grace = null
+        if (!slot.withinGrace(now) || event["content_index"] != JsonPrimitive(0)) return emptyList()
+        val text = (event["transcript"] as? JsonPrimitive)
+            ?.takeIf { it.isString && it.content.length <= 32_768 }?.content?.trim() ?: return emptyList()
+        if (text.isEmpty()) return emptyList()
+        completed(slot)
+        return listOf(SpeechEvent.Final(text, id, slot.turnSeq, slot.timingAt(now), recovered = true))
+    }
+
+    private fun completed(slot: PendingCommit) {
+        latestCompletion = maxOf(latestCompletion, slot.turnSeq)
+        consecutiveMissingFinals = 0
+    }
+
+    private fun PendingCommit.timingAt(now: Long) =
+        SpeechTiming(timing.speechStartMs, timing.speechEndMs, committedAtMs, now)
+
+    private fun reset(slot: PendingCommit, now: Long) = SpeechEvent.Partial(
+        text = "", itemId = checkNotNull(slot.acknowledgedId), turnSeq = slot.turnSeq, timing = slot.timingAt(now),
+        clauseUpdate = turns[slot.acknowledgedId]?.clauses?.resolve(""),
+    )
+
+    private fun retire(slot: PendingCommit) {
+        val id = checkNotNull(slot.acknowledgedId)
+        turns.remove(id)
+        addTombstone(id)
+    }
 
     private fun addTombstone(id: String) {
         if (id in finished) return

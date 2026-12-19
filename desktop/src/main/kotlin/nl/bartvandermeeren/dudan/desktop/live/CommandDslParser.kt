@@ -5,7 +5,7 @@ package nl.bartvandermeeren.dudan.desktop.live
  * Each line is parsed and executed the millisecond its newline arrives over SSE.
  */
 object CommandDslParser {
-    private val quotedPayload = Regex("""(?i)^(?:(?:[-*•]|\d+[.)])\s+)?(?:confirm\s+)?(?:type|write|remember)\s+(["'])""")
+    private val quotedPayload = Regex("""(?i)^(?:(?:[-*•]|\d+[.)])\s+)?(?:confirm\s+)?(?:type|write|remember|progress)\s+(["'])""")
 
     /** A literal line break inside a payload is text, even when the next line resembles a command. */
     internal fun awaitingClosingQuote(line: String): Boolean {
@@ -71,6 +71,8 @@ object CommandDslParser {
         val rest = line.substringAfter(' ', "").trim()
 
         return when (verb) {
+            "reflex_el" -> if (forcedRisky) null else ReflexCommand.parse(rest)
+            "replan" -> RequestReplan
             "click", "left_click" -> parseClick(rest, button = "left", count = 1, forcedRisky = forcedRisky)
             "double_click", "dclick", "doubleclick" -> parseClick(rest, button = "left", count = 2, forcedRisky = forcedRisky)
             "triple_click", "tclick" -> parseClick(rest, button = "left", count = 3, forcedRisky = forcedRisky)
@@ -80,8 +82,8 @@ object CommandDslParser {
             "double_click_el", "dclick_el", "double_click_element" -> parseClickElement(rest, defaultButton = "left", count = 2, forcedRisky = forcedRisky)
             "right_click_el", "rclick_el", "right_click_element" -> parseClickElement(rest, defaultButton = "right", count = 1, forcedRisky = forcedRisky)
             "middle_click_el", "mclick_el" -> parseClickElement(rest, defaultButton = "middle", count = 1, forcedRisky = forcedRisky)
-            "annotate" -> parseAnnotate(rest)
-            "clear_annotations", "clear_annotation", "unannotate" -> LiveCommand.ClearAnnotations
+            "annotate" -> AnnotationDsl.parse(rest)
+            "clear_annotations", "clear_annotation", "unannotate" -> AnnotationDsl.clear(rest)
             "tile", "arrange", "arrange_window" -> parseArrangeWindow(rest)
             "launch", "open_app", "open_url" -> {
                 val target = unquote(rest).trim()
@@ -95,22 +97,33 @@ object CommandDslParser {
                 val nums = extractInts(rest, 4) ?: return null
                 LiveCommand.Drag(nums[0], nums[1], nums[2], nums[3])
             }
+            "stroke" -> {
+                val coords = rest.split(Regex("""\s+"""), limit = 129)
+                if (coords.size !in 4..128 || coords.size % 2 != 0) return null
+                val values = coords.map { it.toIntOrNull() ?: return null }
+                LiveCommand.Stroke(values.chunked(2) { (x, y) -> x to y })
+            }
             "scroll" -> parseScroll(rest)
+            "parts" -> if (forcedRisky) null else RequestedParts.parse(rest)
+            "outcomes" -> if (forcedRisky) null else OutcomeReview.parse(rest)
+            "progress" -> if (forcedRisky) null else ProgressReport.parse(unquote(rest))
             "remember" -> unquote(rest).takeIf { it.isNotBlank() }?.let { LiveCommand.Remember(it) }
             "type", "write" -> {
                 val text = unquote(rest)
                 if (text.isEmpty()) null else LiveCommand.TypeText(text)
             }
             "press", "key", "hotkey" -> {
-                if (rest.isEmpty()) return null
-                val (chord, label) = splitFirstTokenAndLabel(rest)
-                if (chord.isEmpty()) null
-                else LiveCommand.Press(chord, label = label, risky = forcedRisky || isRiskyLabel(label))
+                val (key, label) = splitFirstTokenAndLabel(rest)
+                // Preserve an invalid proposal for structured feedback. Never silently execute
+                // just its first word (e.g. "press page down" or "press enter enter").
+                val chord = LiveKeys.normalize(key) ?: key
+                LiveCommand.Press(chord, label = label, risky = forcedRisky || isRiskyLabel(label) || LiveKeys.sidedRisk(chord))
             }
             "focus", "window", "focus_window" -> {
                 val query = unquote(rest).trim()
                 if (query.isEmpty()) null else LiveCommand.FocusWindow(query)
             }
+            "inspect" -> if (forcedRisky) null else InspectRegion.parse(rest)
             "monitor", "switch_monitor", "inspect_monitor", "screen" -> {
                 val nums = extractInts(rest, 1) ?: return null
                 val idx = nums[0]
@@ -177,55 +190,6 @@ object CommandDslParser {
         )
     }
 
-    private fun parseAnnotate(rest: String): LiveCommand.Annotate? {
-        if (rest.isEmpty()) return null
-        val rawKind = rest.substringBefore(' ').lowercase()
-        val kind = when (rawKind) {
-            "circle", "ring", "oval" -> "circle"
-            "box", "rect", "rectangle" -> "box"
-            "arrow", "point", "pointer" -> "arrow"
-            "callout", "note", "badge", "label" -> "callout"
-            else -> return null
-        }
-        val body = rest.substringAfter(' ', "").trim()
-        if (body.isEmpty()) return null
-        val colorHex = COLOR_HEX_REGEX.find(stripQuotedSegments(body))?.value.orEmpty()
-        val label = extractQuotedTail(body)
-        val head = body.substringBefore('"')
-        val nums = Regex("""-?\d+""").findAll(head.replace(COLOR_HEX_REGEX, " "))
-            .mapNotNull { it.value.toIntOrNull() }
-            .toList()
-        return when (kind) {
-            "circle", "box" -> {
-                if (nums.size < 4) return null
-                LiveCommand.Annotate(
-                    kind = kind,
-                    x = nums[0],
-                    y = nums[1],
-                    w = nums[2].coerceAtLeast(1),
-                    h = nums[3].coerceAtLeast(1),
-                    label = label,
-                    colorHex = colorHex,
-                )
-            }
-            "arrow", "callout" -> {
-                if (nums.size < 2) return null
-                val w = if (nums.size >= 4) nums[2] else 0
-                val h = if (nums.size >= 4) nums[3] else 0
-                LiveCommand.Annotate(
-                    kind = kind,
-                    x = nums[0],
-                    y = nums[1],
-                    w = w,
-                    h = h,
-                    label = label,
-                    colorHex = colorHex,
-                )
-            }
-            else -> null
-        }
-    }
-
     private fun parseArrangeWindow(rest: String): LiveCommand.ArrangeWindow? {
         if (rest.isEmpty()) return null
         val rawLayout = rest.substringBefore(' ').lowercase()
@@ -256,8 +220,6 @@ object CommandDslParser {
 
     private fun stripQuotedSegments(text: String): String =
         text.replace(Regex(""""(?:\\.|[^"\\])*""""), " ")
-
-    private val COLOR_HEX_REGEX = Regex("""#[0-9A-Fa-f]{6}\b""")
 
     private fun parseScroll(rest: String): LiveCommand.Scroll? {
         val lower = rest.lowercase()
@@ -304,12 +266,10 @@ object CommandDslParser {
 
     private fun splitFirstTokenAndLabel(text: String): Pair<String, String> {
         val firstQuote = text.indexOf('"')
-        return if (firstQuote >= 0) {
+        return if (firstQuote > 0) {
             text.substring(0, firstQuote).trim() to unquote(text.substring(firstQuote)).trim()
         } else {
-            val token = text.substringBefore(' ').trim()
-            val tail = text.substringAfter(' ', "").trim()
-            token to tail
+            unquote(text) to ""
         }
     }
 

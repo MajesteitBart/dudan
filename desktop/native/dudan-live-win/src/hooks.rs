@@ -6,16 +6,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::json;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED,
     MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONUP,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONUP,
 };
 
-use crate::input::{parse_vk, InputGuard, DUDAN_EXTRA_INFO};
+use crate::input::{is_own_injection, parse_vk, InputGuard};
 
 pub type EventEmitter = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
@@ -292,7 +293,12 @@ impl SendKey {
     }
 }
 
+thread_local! {
+    static MOTION: std::cell::RefCell<crate::motion::Motion> = Default::default();
+}
+
 struct HookContext {
+    activity: crate::motion::Activity,
     send_key: SendKey,
     guard: Arc<InputGuard>,
     emit: EventEmitter,
@@ -319,6 +325,7 @@ impl HookHandle {
         let ctx = CTX
             .get_or_init(|| {
                 Arc::new(HookContext {
+                    activity: Default::default(),
                     guard,
                     emit,
                     hotkey: HotkeyState::new(default_spec),
@@ -368,6 +375,10 @@ impl HookHandle {
         }
     }
 
+    pub fn activity(&self, session: u64) -> serde_json::Value {
+        self.ctx.activity.take(session, now_ms())
+    }
+
     pub fn send_key(&self, request: u64, enabled: bool) -> bool {
         if enabled && (!self.ctx.guard.hooks_ready.load(Ordering::Acquire) || unsafe { is_down(0x0D) }) {
             return false;
@@ -405,6 +416,31 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+// Both hook timestamps and GetTickCount use the wrapping Windows uptime clock.
+// Measure before serialization and IPC, including the delay reaching the hook.
+fn halt_timing(event_tick: u32, halt_tick: u32, halt_ms: u64) -> (u64, u32) {
+    let elapsed = halt_tick.wrapping_sub(event_tick);
+    // Keep a genuine rollover, but never backdate takeover by a whole tick
+    // cycle if a hook timestamp is slightly ahead or otherwise implausible.
+    let elapsed = if elapsed <= 5_000 { elapsed } else { 0 };
+    (halt_ms.saturating_sub(u64::from(elapsed)), elapsed)
+}
+
+impl HookContext {
+    fn takeover(&self, reason: &str, event_tick: u32, detail: impl serde::Serialize) {
+        self.guard.abort();
+        let halted = unsafe { GetTickCount() };
+        let halted_ms = now_ms();
+        let (event_ms, elapsed) = halt_timing(event_tick, halted, halted_ms);
+        let mut detail = json!(detail);
+        detail["haltedMs"] = json!(halted_ms);
+        detail["haltLatencyMs"] = json!(elapsed);
+        (self.emit)(json!({
+            "event": "user_takeover", "reason": reason, "ts_ms": event_ms, "detail": detail
+        }));
+    }
+}
+
 unsafe fn is_down(vk: i32) -> bool {
     (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
 }
@@ -413,12 +449,13 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     if code >= 0 {
         if let Some(ctx) = CTX.get() {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let injected = kb.dwExtraInfo == DUDAN_EXTRA_INFO && (kb.flags & LLKHF_INJECTED).0 != 0;
+            let injected = is_own_injection(kb.dwExtraInfo, (kb.flags & LLKHF_INJECTED).0 != 0);
             if injected
                 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
                 && !ctx.guard.injection_live()
             {
-                ctx.guard.abort();
+                // This may be a delayed event from an already revoked generation.
+                // Suppress it without cancelling a replacement command.
                 return LRESULT(1);
             }
             if !injected {
@@ -475,15 +512,13 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 }
                 let matched_hotkey = outcome.matched_hotkey;
 
+                if is_key_down && !matched_hotkey {
+                    ctx.activity.key_down(ts);
+                }
                 // 3. Any other physical key while Dudan is actively operating yields control immediately.
                 if is_key_down && !matched_hotkey && ctx.guard.acting.load(Ordering::Acquire) {
-                    ctx.guard.abort();
-                    (ctx.emit)(json!({
-                        "event": "user_takeover",
-                        "reason": "keyboard",
-                        "vk": vk,
-                        "ts_ms": ts
-                    }));
+                    let source = if (kb.flags & LLKHF_INJECTED).0 != 0 { "other_injected" } else { "unmarked" };
+                    ctx.takeover("keyboard", kb.time, json!({"kind":"key_down", "source":source}));
                 }
             }
         }
@@ -495,7 +530,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code >= 0 {
         if let Some(ctx) = CTX.get() {
             let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            let injected = ms.dwExtraInfo == DUDAN_EXTRA_INFO && (ms.flags & LLMHF_INJECTED) != 0;
+            let injected = is_own_injection(ms.dwExtraInfo, (ms.flags & LLMHF_INJECTED) != 0);
             if injected
                 && !matches!(
                     wparam.0 as u32,
@@ -503,22 +538,27 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 )
                 && !ctx.guard.injection_live()
             {
-                ctx.guard.abort();
                 return LRESULT(1);
             }
-            if !injected {
-                if ctx.guard.acting.load(Ordering::Acquire) {
-                    // Even a small physical movement or a wheel event invalidates ownership.
-                    ctx.guard.abort();
-                    (ctx.emit)(json!({
-                        "event": "user_takeover",
-                        "reason": "mouse",
-                        "x": ms.pt.x,
-                        "y": ms.pt.y,
-                        "ts_ms": now_ms()
-                    }));
+            let generation = ctx.guard.acting.load(Ordering::Acquire).then(|| ctx.guard.current_gen());
+            let ts = now_ms();
+            MOTION.with(|state| {
+                let mut motion = state.borrow_mut();
+                if generation.is_none() && !ctx.activity.enabled(ts) {
+                    *motion = Default::default();
+                    return;
                 }
-            }
+                motion.seed();
+                let Some(sample) = motion.observe(generation, injected, wparam.0 as u32, ms, ts) else {
+                    return;
+                };
+                if sample.interrupts() {
+                    // A shake qualifies on recognition, not at the first movement.
+                    let tick = if wparam.0 as u32 == WM_MOUSEMOVE { GetTickCount() } else { ms.time };
+                    ctx.takeover("mouse", tick, &sample);
+                }
+                ctx.activity.record(sample);
+            });
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -527,6 +567,20 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn halt_latency_includes_hook_queue_delay_and_handles_tick_wrap() {
+        assert_eq!(halt_timing(10, 65, 900), (845, 55));
+        assert_eq!(halt_timing(u32::MAX - 2, 1, 900), (896, 4));
+        assert_eq!(halt_timing(72, 72, 900), (900, 0));
+    }
+
+    #[test]
+    fn inverted_or_implausible_hook_ticks_do_not_backdate_takeover() {
+        assert_eq!(halt_timing(73, 72, 9_000), (9_000, 0));
+        assert_eq!(halt_timing(1, 5_002, 9_000), (9_000, 0));
+        assert_eq!(halt_timing(1, 5_001, 9_000), (4_000, 5_000));
+    }
 
     #[test]
     fn enter_does_not_leak_or_repeat_across_send_prompts() {

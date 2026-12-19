@@ -1,0 +1,178 @@
+[
+  {
+    "kind": "replay",
+    "group": "productivity",
+    "variant": "matched",
+    "id": "pair-1",
+    "source": "person",
+    "windowMs": 600000,
+    "agreedAt": 0,
+    "currency": "EUR",
+    "handsFree": {
+      "start": 60000,
+      "apps": [
+        "tracker",
+        "inbox",
+        "editor"
+      ],
+      "agents": [
+        "Clark"
+      ],
+      "tasks": [
+        {
+          "id": "a-blocker",
+          "pair": "blocker",
+          "value": 1,
+          "criteria": "Mark only the review blocking the next release and its owner in the tracker."
+        },
+        {
+          "id": "a-diagnosis",
+          "pair": "diagnosis",
+          "value": 4,
+          "criteria": "Clark accepted the failing staging log in a new investigation thread, with no unrelated data."
+        },
+        {
+          "id": "a-proposal",
+          "pair": "proposal",
+          "value": 5,
+          "criteria": "Save an unsent proposal draft with the agreed price, date and two training sessions. Preserve all other terms."
+        }
+      ],
+      "outcomes": [],
+      "abandoned": [],
+      "mistakes": null,
+      "interventions": null,
+      "correctionMs": null,
+      "cost": null,
+      "consequential": null,
+      "disclosures": null
+    },
+    "manual": {
+      "start": 900000,
+      "apps": [
+        "tracker",
+        "inbox",
+        "editor"
+      ],
+      "agents": [
+        "Clark"
+      ],
+      "tasks": [
+        {
+          "id": "b-blocker",
+          "pair": "blocker",
+          "value": 1,
+          "criteria": "Mark only the review blocking the next release and its owner in the tracker."
+        },
+        {
+          "id": "b-diagnosis",
+          "pair": "diagnosis",
+          "value": 4,
+          "criteria": "Clark accepted the failing staging log in a new investigation thread, with no unrelated data."
+        },
+        {
+          "id": "b-proposal",
+          "pair": "proposal",
+          "value": 5,
+          "criteria": "Save an unsent proposal draft with the agreed price, date and two training sessions. Preserve all other terms."
+        }
+      ],
+      "outcomes": [],
+      "abandoned": [],
+      "mistakes": null,
+      "interventions": null,
+      "correctionMs": null,
+      "cost": null,
+      "consequential": null,
+      "disclosures": null
+    }
+  },
+  {
+    "kind": "replay",
+    "group": "productivity",
+    "variant": "matched",
+    "id": "pair-2",
+    "source": "person",
+    "windowMs": 600000,
+    "agreedAt": 0,
+    "currency": "EUR",
+    "handsFree": {
+      "start": 900000,
+      "apps": [
+        "tracker",
+        "inbox",
+        "editor"
+      ],
+      "agents": [
+        "Clark"
+      ],
+      "tasks": [
+        {
+          "id": "d-blocker",
+          "pair": "blocker",
+          "value": 1,
+          "criteria": "Mark only the review blocking the next release and its owner in the tracker."
+        },
+        {
+          "id": "d-diagnosis",
+          "pair": "diagnosis",
+          "value": 4,
+          "criteria": "Clark accepted the failing staging log in a new investigation thread, with no unrelated data."
+        },
+        {
+          "id": "d-proposal",
+          "pair": "proposal",
+          "value": 5,
+          "criteria": "Save an unsent proposal draft with the agreed price, date and two training sessions. Preserve all other terms."
+        }
+      ],
+      "outcomes": [],
+      "abandoned": [],
+      "mistakes": null,
+      "interventions": null,
+      "correctionMs": null,
+      "cost": null,
+      "consequential": null,
+      "disclosures": null
+    },
+    "manual": {
+      "start": 60000,
+      "apps": [
+        "tracker",
+        "inbox",
+        "editor"
+      ],
+      "agents": [
+        "Clark"
+      ],
+      "tasks": [
+        {
+          "id": "c-blocker",
+          "pair": "blocker",
+          "value": 1,
+          "criteria": "Mark only the review blocking the next release and its owner in the tracker."
+        },
+        {
+          "id": "c-diagnosis",
+          "pair": "diagnosis",
+          "value": 4,
+          "criteria": "Clark accepted the failing staging log in a new investigation thread, with no unrelated data."
+        },
+        {
+          "id": "c-proposal",
+          "pair": "proposal",
+          "value": 5,
+          "criteria": "Save an unsent proposal draft with the agreed price, date and two training sessions. Preserve all other terms."
+        }
+      ],
+      "outcomes": [],
+      "abandoned": [],
+      "mistakes": null,
+      "interventions": null,
+      "correctionMs": null,
+      "cost": null,
+      "consequential": null,
+      "disclosures": null
+    }
+  }
+]

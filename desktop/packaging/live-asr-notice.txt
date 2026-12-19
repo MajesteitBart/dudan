@@ -1,0 +1,9 @@
+Parakeet TDT 0.6B v3 by NVIDIA
+https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+
+Licensed under Creative Commons Attribution 4.0 International
+https://creativecommons.org/licenses/by/4.0/
+
+This copy uses the ONNX export and INT8 quantization from the sherpa-onnx
+project. Dudan uses the converted weights unchanged for speech recognition.
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models

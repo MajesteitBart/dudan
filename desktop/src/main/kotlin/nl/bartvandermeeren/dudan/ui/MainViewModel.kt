@@ -78,9 +78,13 @@ import nl.bartvandermeeren.dudan.desktop.SnoozeOption
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptOAuth
 import nl.bartvandermeeren.dudan.desktop.live.DecisionGate
+import nl.bartvandermeeren.dudan.desktop.live.EgressPurpose
+import nl.bartvandermeeren.dudan.desktop.live.LiveTokenBudget
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
+import nl.bartvandermeeren.dudan.desktop.liveText
+import nl.bartvandermeeren.dudan.desktop.live.LunaTargetSelector
 import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
 import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
@@ -244,11 +248,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         val id = engine.startNew(ModelProfile.Assistant)
         val origin = TurnOrigin(TurnOrigin.Surface.Assistant, screenshot = true, device = TurnOrigin.Device.Desktop)
         if (!engine.send(id, prompt, listOf(image), origin = origin)) return false
-        val previous = _currentId.value
-        if (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous)) {
-            parked[previous] = ParkedDraft(composerText, attachments.toList())
-            attachments.clear() // Keep uploaded files owned by the parked draft.
-        }
+        parkDraft()
         closeSearch()
         chatFilter = null
         followThreadLink(id)
@@ -257,9 +257,22 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         return true
     }
 
+    private fun parkDraft() {
+        val previous = _currentId.value
+        if (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous)) {
+            parked[previous] = ParkedDraft(composerText, attachments.toList())
+            attachments.clear() // Keep uploaded files owned by the parked draft.
+        }
+    }
+
     internal var onLiveBringToFront: (() -> Unit)? = null
 
-    internal val liveHandoff = LiveHandoffBinding(engine, scope) {
+    private val liveBudget = LiveTokenBudget()
+    internal val liveHandoff = LiveHandoffBinding(engine, scope, liveBudget.egress, { settings.value.server.baseUrl }, uploaderFor = { account ->
+        settings.value.takeIf { it.server.placementAccount() == account }?.let { config ->
+            UploadClient(http.newBuilder().followRedirects(false).followSslRedirects(false).build()) { config.uploads }
+        }
+    }) {
         val config = settings.value
         if (config.isConfigured && config.harness == Harness.Booper)
             followUps.account?.takeIf { it == config.server.placementAccount() }
@@ -274,13 +287,20 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     fun openLiveClarkThread(sessionId: String) {
         if (sessionId.isBlank()) return
+        if (preparingSend || uploadJobs.isNotEmpty()) {
+            live.conversation.reply(liveText("Finish the upload first.", "Rond eerst de upload af."))
+            return
+        }
         closeSearch()
         chatFilter = null
-        openSession(sessionId)
+        if (_currentId.value == sessionId) showThread(sessionId) else {
+            parkDraft()
+            followThreadLink(sessionId)
+        }
         onLiveBringToFront?.invoke()
     }
 
-    val chatGptOAuth = ChatGptOAuth(http)
+    val chatGptOAuth = ChatGptOAuth(http, egress = liveBudget.egress)
     var chatGptSigningIn by mutableStateOf(false)
         private set
     var chatGptError by mutableStateOf<String?>(null)
@@ -337,9 +357,13 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     val live: LiveSessionController = LiveSessionController(
         scope = scope,
         helper = NativeHelperClient(),
-        decisionGate = DecisionGate(http),
+        diagnosticsDir = store.dir,
+        budget = liveBudget,
+        decisionGate = DecisionGate(http, egress = liveBudget.egress),
+        targetSelector = LunaTargetSelector(http, liveBudget.egress),
         planner = StreamingPlanner(
             http = http,
+            egress = liveBudget.egress,
             tokenResolver = { livePrefs ->
                 val latest = prefs.value.live
                 val base = livePrefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }
@@ -370,7 +394,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
                 }
             },
         ),
-        transcriber = SpeechTranscriber(http),
+        transcriber = SpeechTranscriber(http, liveBudget.egress),
         prefsProvider = { prefs.value.live },
         assistantNameProvider = { store.current().assistantName },
         onUpdateSpeed = { speed -> update { setLivePrefs { it.copy(cursorSpeed = speed) } } },
@@ -387,7 +411,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
                 .header("Authorization", "Bearer $cleanKey")
                 .get()
                 .build()
-            http.newCall(req).execute().use { resp ->
+            liveBudget.egress.call(http, req, EgressPurpose.Connection).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
                 "Connected"
             }
@@ -420,6 +444,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     /** Set to move the keyboard focus to the prompt bar, for instance after New chat or Cite. */
     var focusComposer by mutableStateOf(false)
+    internal var composerSelection = false
 
     /** True while pictures are being encoded or uploads are being finalized for send. */
     val preparingSend: Boolean get() = encoding > 0 || sendingPending
@@ -442,7 +467,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     fun visibleGroups(query: String): Set<ChatGroup> = when {
         chatFilter != null -> setOfNotNull(chatFilter)
         query.isNotBlank() -> ChatGroup.entries.toSet()
-        else -> setOfNotNull(ChatGroup.Active, expandedFolder)
+        else -> setOfNotNull(ChatGroup.Active, ChatGroup.Working, expandedFolder)
     }
 
     fun closeSearch(): Boolean {

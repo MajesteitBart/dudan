@@ -11,6 +11,12 @@ import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Test
 
+/** Test doubles emulate the same mask attestation as the packaged native helper. */
+internal fun HelperFrame.asMaskedFixture(): HelperFrame {
+    FramePrivacy.acceptNative(copy(maskedRegions = 0, foregroundHwnd = 1), expectedWholeScreen = false)
+    return this
+}
+
 class NativeGuardTest {
     private val json = Json { ignoreUnknownKeys = true }
     private val payload = buildJsonObject {
@@ -21,6 +27,7 @@ class NativeGuardTest {
         put("active_window", "Zen Browser")
         put("active_process", "zen.exe")
         put("jpeg_b64", "synthetic")
+        put("masked_regions", 2)
         put("hash", "a".repeat(16))
     }
 
@@ -43,6 +50,23 @@ class NativeGuardTest {
                 json.decodeNativeFrame(JsonObject(payload + (key to value)))
             }
         }
+    }
+
+    @Test fun missingMaskProofBlocksLiveFramesAndRecall() {
+        for (history in listOf(false, true)) {
+            assertThrows(HelperCaptureBlockedException::class.java) {
+                json.decodeNativeFrame(JsonObject(payload - "masked_regions"), history)
+            }
+            assertThrows(HelperCaptureBlockedException::class.java) {
+                json.decodeNativeFrame(JsonObject(payload + ("masked_regions" to JsonPrimitive(-1))), history)
+            }
+            assertThrows(HelperCaptureBlockedException::class.java) {
+                json.decodeNativeFrame(JsonObject(payload + ("whole_screen" to JsonPrimitive(true))), history)
+            }
+        }
+        val safe = json.decodeNativeFrame(payload)
+        assertEquals(2, FramePrivacy.requireMasked(safe.jpegB64).maskedRegions)
+        assertThrows(HelperCaptureBlockedException::class.java) { FramePrivacy.requireMasked(safe.jpegB64 + "changed") }
     }
 
     @Test fun smallClockSkewIsAcceptedAndLargeFutureSkewRejected() {

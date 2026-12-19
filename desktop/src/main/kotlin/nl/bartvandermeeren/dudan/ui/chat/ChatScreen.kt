@@ -71,7 +71,6 @@ import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.data.DesktopState
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SkillInfo
-import nl.bartvandermeeren.dudan.desktop.WorkState
 import nl.bartvandermeeren.dudan.desktop.chatTitle
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
@@ -120,7 +119,6 @@ fun ChatPane(
 
     val sessions by vm.sessions.collectAsState()
     val allChats by vm.allChats.collectAsState()
-    val work by vm.work.collectAsState()
     val speakingId by vm.speaker.speakingId.collectAsState()
     val catalog by vm.modelCatalog.collectAsState()
     val skillState by vm.skillCatalog.state.collectAsState()
@@ -172,8 +170,9 @@ fun ChatPane(
         if (empty) {
             today(Modifier.weight(1f).fillMaxWidth(), chooseModel)
         } else {
-            val hasUpdates = allChats.active.any { it.unread && it.session.id != conversation.sessionId } ||
-                work.any { (id, task) -> id != conversation.sessionId && task.state == WorkState.Approval }
+            val hasUpdates = dockedPanel != true && (allChats.active.asSequence() + allChats.working).any {
+                it.unread && it.session.id != conversation.sessionId
+            }
             TopBar(
                 dockedPanel = dockedPanel,
                 hasUpdates = hasUpdates,
@@ -182,6 +181,7 @@ fun ChatPane(
                 onMenu = onMenu,
                 title = session?.chatTitle?.takeIf { it.isNotBlank() } ?: settings.assistantName,
             ) {
+                if (dockedPanel != true) LiveAction(vm, compact = true)
                 if (dockedPanel == false) {
                     PlainIconButton(DudanIcons.NewChat, stringResource(Res.string.new_chat), onClick = { vm.newChat() }, size = 44.dp, iconSize = 23.dp)
                 }
@@ -261,20 +261,16 @@ fun ChatPane(
                 quote = quote?.let { selected -> { QuoteChip(selected) { showQuote = true } } },
                 iris = LocalDark.current && LocalAccent.current == Accent.Blue,
                 onTextChange = { vm.composerText = it },
+                onSelection = { vm.composerSelection = it },
                 placeholder = if (conversation.isBusy) stringResource(Res.string.chat_followup_hint)
                 else stringResource(Res.string.chat_draft_hint, settings.assistantName),
                 attachments = vm.attachments,
                 onRemoveAttachment = vm::removeAttachment,
-                listening = false,
-                voiceLevel = 0f,
                 busy = conversation.isBusy || vm.preparingSend,
                 queueEnabled = conversation.isBusy || !conversation.followUps.isEmpty,
                 onAddClick = { showAddMenu = true },
-                onMicClick = null,
-                onStopListening = {},
                 onSend = vm::send,
                 onStop = { if (conversation.isBusy) confirmStop = true else vm.stop() },
-                onLiveClick = null,
                 modifier = Modifier
                     .align(Alignment.CenterHorizontally)
                     .widthIn(max = 760.dp)

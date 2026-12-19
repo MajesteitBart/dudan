@@ -73,7 +73,7 @@ class MarkdownReaderTest {
             waitForText("Project plan")
             shot("reader-open")
             fun cite(text: String) {
-                onNodeWithText(text).performMouseInput {
+                onNode(hasText(text) and !isSelectable()).performMouseInput {
                     moveTo(Offset(1f, centerY))
                     press()
                     moveTo(Offset(width - 1f, centerY), delayMillis = 200)

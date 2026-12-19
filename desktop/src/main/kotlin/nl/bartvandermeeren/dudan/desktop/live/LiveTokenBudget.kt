@@ -51,6 +51,7 @@ class LiveTokenBudget(
     val config: LiveSessionBudgetConfig = LiveSessionBudgetConfig(),
     private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
+    internal val egress = EgressGate(clockMs)
     private val lock = Any()
     private var lastActivityMs: Long = clockMs()
 
@@ -94,7 +95,7 @@ class LiveTokenBudget(
         sessionInputTokens += inTok
         sessionCachedInputTokens += cachedTok
         sessionOutputTokens += outTok
-        estimatedCostUsd += estimateTurnCostUsd(
+        val cost = estimateTurnCostUsd(
             inputTokens = inTok,
             outputTokens = outTok,
             framesSent = framesSent,
@@ -104,6 +105,10 @@ class LiveTokenBudget(
             model = model,
         )
 
+        estimatedCostUsd += cost
+        LiveTrace.current()?.event("usage.planner", "model" to model, "inputTokens" to inTok,
+            "outputTokens" to outTok, "cachedTokens" to cachedTok, "images" to framesSent,
+            "estimatedUsd" to cost, "providerInput" to actualInputTokens, "providerOutput" to actualOutputTokens)
         val title = distilledTask.trim().take(60)
         if (title.isNotEmpty() && recentTasks.lastOrNull() != title) {
             recentTasks.addLast(title)
@@ -123,8 +128,11 @@ class LiveTokenBudget(
         decisionTotalLatencyMs += latencyMs.coerceAtLeast(0L)
         sessionInputTokens += inTok
         sessionOutputTokens += outTok
-        estimatedCostUsd += (inTok / 1_000_000.0) * LUNA_INPUT_USD_PER_M +
+        val cost = (inTok / 1_000_000.0) * LUNA_INPUT_USD_PER_M +
             (outTok / 1_000_000.0) * LUNA_OUTPUT_USD_PER_M
+        estimatedCostUsd += cost
+        LiveTrace.current()?.event("usage.decision", "estimatedInputTokens" to inTok,
+            "estimatedOutputTokens" to outTok, "estimatedUsd" to cost, "latencyMs" to latencyMs)
         lastActivityMs = clockMs()
     }
 
@@ -206,6 +214,7 @@ class LiveTokenBudget(
         decisionTotalLatencyMs = 0L
         estimatedCostUsd = 0.0
         recentTasks.clear()
+        egress.reset()
     }
 
     /** Legacy Gemini Live setup payload helper retained for existing budget tests. */

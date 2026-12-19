@@ -277,21 +277,17 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit) {
             }
         }
         Composer(
+            compact = true,
             text = quick.text,
             onTextChange = { quick.text = it },
             placeholder = stringResource(Res.string.desktop_quick_hint, settings.assistantName),
             attachments = if (quick.attachScreen && shot != null) listOf(Attachment(0, image = shot, preview = shotPreview)) else emptyList(),
             onRemoveAttachment = { quick.attachScreen = false },
-            listening = false,
-            voiceLevel = 0f,
             busy = conversation.isBusy,
             // The screen is the one thing to add here, and its chip does that.
             onAddClick = null,
-            onMicClick = null,
-            onStopListening = {},
             onSend = quick::send,
             onStop = quick::stop,
-            onLiveClick = null,
             focusRequester = focus,
             modelPicker = {
                 if (shot != null) ScreenChip(attached = quick.attachScreen, onClick = { quick.attachScreen = !quick.attachScreen })
