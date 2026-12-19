@@ -69,7 +69,19 @@ data class PlannerRequest(
     val previousInput: String = "",
     val actionError: JsonObject? = null,
     val checkpoint: String = "",
+    val compareGesture: Boolean = false,
 )
+
+internal class MissingGestureView : IllegalStateException("Missing the view before the gesture")
+
+// A privacy refusal may rebuild an ordinary request without a reference. A gesture
+// comparison needs two different, approved views on the actual dispatch attempt.
+private fun PlannerRequest.requireGestureViews() {
+    if (compareGesture && (sourceJpeg.isNullOrBlank() || frame.jpegB64.isBlank() || sourceJpeg == frame.jpegB64)) {
+        LiveTrace.current()?.event("executor.verification", "verdict" to "gesture_reference_missing")
+        throw MissingGestureView()
+    }
+}
 
 internal class PlannerDeadline(val reason: String) : java.io.IOException("Planner deadline: $reason")
 
@@ -306,6 +318,7 @@ class StreamingPlanner(
         try {
             clock.progress?.reserve()
             val (payload, sent, frames) = FramePrivacy.submitPlan(request) { plan ->
+                plan.requireGestureViews()
                 val body = buildJsonObject {
                     put("type", "response.create")
                     buildResponsesFields(plan, prefs, includeStream = false).forEach { (k, v) -> put(k, v) }
@@ -514,6 +527,7 @@ class StreamingPlanner(
 
         clock.progress?.reserve()
         val (payload, call, frames) = FramePrivacy.submitPlan(request) { plan ->
+            plan.requireGestureViews()
             val body = if (useChatCompletions) buildChatCompletionsBody(plan, prefs)
                 else buildResponsesFields(plan, prefs, includeStream = true)
             Triple(body, egress.modelCall(streamClient, httpReq, EgressPurpose.Planner, body, plan.readOnly), plan.imageCount)
@@ -840,6 +854,8 @@ class StreamingPlanner(
             val box = req.inspectedRegion
             appendLine("Image 2 is a native close-up of ${box.x} ${box.y} ${box.width} ${box.height} on image 1. " +
                 "Use ONLY image 1 for coordinates. If the images disagree, request another view.")
+        } else if (req.compareGesture && req.sourceJpeg != null) {
+            appendLine("Image 1 is before the gesture. Compare actual positions and features with the current view.")
         } else if (req.sourceJpeg != null) {
             appendLine("Image 1 is the original source for reference ONLY. Never act on image 1. The last image is CURRENT.")
         }

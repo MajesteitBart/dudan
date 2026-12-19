@@ -2618,6 +2618,12 @@ class LiveSessionController(
                 run.actedOnFrame = false
                 try {
                     runSinglePlannerIteration(run, iteration, plannerPrefs)
+                } catch (_: MissingGestureView) {
+                    run.askedQuestion = liveText(
+                        "I lost the previous view and couldn't verify the movement. Can you check the result?",
+                        "Ik heb het vorige beeld niet meer en kon de beweging niet controleren. Kun je het resultaat nakijken?",
+                    )
+                    break
                 } catch (_: PlannerCallLimit) {
                     checkpoint("call_limit")
                     break

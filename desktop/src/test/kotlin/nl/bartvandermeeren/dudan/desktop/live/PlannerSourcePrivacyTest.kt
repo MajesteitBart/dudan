@@ -39,13 +39,33 @@ class PlannerSourcePrivacyTest {
         assertThrows(HelperCaptureBlockedException::class.java) { FramePrivacy.requireMasked(original.jpegB64) }
         assertNull(task.sourceFor(current))
         script.responses.add("ask \"Which recipient?\"")
-        val events = planner.streamPlan(request, prefs).toList()
+        val progress = PlannerProgress(limit = 1)
+        val events = planner.streamPlan(request, prefs, progress).toList()
+        assertEquals(1, progress.calls)
         assertEquals(1, (events.last() as PlannerEvent.Complete).framesSent)
         assertEquals(listOf(listOf("current")), script.images)
         assertTrue(task.notes in script.plans.single())
         assertFalse("original source" in script.plans.single())
         assertNull(task.sourceFor(current.copy(frameId = 9001)))
         assertEquals(1, gate.entries().count { it.kind == EgressKind.Image })
+    }
+
+    @Test fun anExpiredOrIdenticalBeforeViewCannotProveAGesture() = runBlocking {
+        val current = HelperFrame(jpegB64 = "fresh-gesture-view").asMaskedFixture()
+        val request = PlannerRequest("Move the object", current, emptyList(), emptyList(), 3,
+            sourceJpeg = "expired-gesture-view", compareGesture = true, stage = PlannerStage.Verify)
+        assertFalse("before the gesture" in planner.buildUserContext(request.copy(sourceJpeg = null)))
+        for (reference in listOf(request.sourceJpeg, current.jpegB64, null)) {
+            val progress = PlannerProgress(limit = 1)
+            progress.input("drag 10 20 30 40", LiveCommand.Drag(10, 20, 30, 40), 1)
+            val failure = runCatching { planner.streamPlan(request.copy(sourceJpeg = reference), prefs, progress).toList() }
+            assertTrue(failure.exceptionOrNull() is MissingGestureView)
+            assertEquals(1, progress.calls)
+            assertEquals(0, progress.confirmed)
+            assertTrue(progress.unverified.isNotEmpty())
+        }
+        assertTrue(script.checks.isEmpty())
+        assertTrue(gate.entries().isEmpty())
     }
 
     @Test fun missingProofForTheCurrentViewStillBlocksBeforeAnySubmission() {
@@ -82,7 +102,9 @@ class PlannerSourcePrivacyTest {
             )
             try {
                 val local = prefs.copy(plannerBaseUrl = server.url("/v1").toString())
-                val events = withTimeout(5_000) { socket.streamPlan(request, local).toList() }
+                val progress = PlannerProgress(limit = 1)
+                val events = withTimeout(5_000) { socket.streamPlan(request, local, progress).toList() }
+                assertEquals(1, progress.calls)
                 assertEquals("ws", (events.last() as PlannerEvent.Complete).transport)
                 val payload = sent.single()
                 assertTrue("fresh-view" in payload && request.taskNotes in payload)

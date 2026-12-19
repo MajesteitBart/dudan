@@ -215,7 +215,7 @@ internal class LiveExecutor(
         literalAppeared = evidence?.literalAppeared(screen) == true
         if (proof != null) verified(proof)
         else if (literalAppeared && !planner.reusePlan) verified("Typed ${lastKey?.second}")
-        val before = gesture?.before
+        val before = gesture?.takeUnless { it.command is LiveCommand.Move }?.before
         if (gesture?.gestureVisible(screen.frame) == false) {
             LiveTrace.current()?.event("executor.verification", "verdict" to "gesture_unobserved")
             if (!waitedForGesture) {
@@ -256,9 +256,8 @@ internal class LiveExecutor(
         }
         fun verificationRequest(base: PlannerRequest): PlannerRequest {
             val verify = base.copy(stage = PlannerStage.Verify, imageDetail = "high", checkpoint = progress.checkpoint())
-            if (before == null || before.jpegB64.isBlank()) return verify
-            return verify.copy(sourceJpeg = before.jpegB64, inspectedRegion = null,
-                history = verify.history + "Image 1 is before the gesture. Compare actual positions and features with the current view.")
+            if (before == null) return verify
+            return verify.copy(sourceJpeg = before.jpegB64, inspectedRegion = null, compareGesture = true)
         }
         if (proof != null || (literalAppeared && !planner.reusePlan)) pending = ""
         if (!planner.reusePlan) {
@@ -312,7 +311,7 @@ internal class LiveExecutor(
                             continue
                         }
                         val finish = !missedAnnotation && (command is LiveCommand.Done || command == LiveCommand.Stop)
-                        val checkStep = pending.isNotEmpty() && (before != null ||
+                        val checkStep = pending.isNotEmpty() && (gesture != null ||
                             ((reported || needsProof) && progress.inputView != observation)) &&
                             command !is LiveCommand.AskUser && command !is LiveCommand.TaskTitle &&
                             command !is LiveCommand.Say && command !is LiveCommand.Remember &&
