@@ -70,6 +70,10 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
             router.isNotEmpty() || openAi.isNotEmpty())
             ?: jev("https://openrouter.ai/api/v1/decisions", router, "typesafe/jev-1.16", "openrouter",
                 openAi.isNotEmpty())
+        // A refresh or a second opinion must never turn a late authorization into routine work.
+        if (ctx.recovered && first?.authorizationDetected == true) {
+            return first.copy(forMe = false, route = LiveRoute.Ignore, intent = ConversationIntent.Ignore, needsRepeat = true)
+        }
         if (!ctx.questionCurrent()) return ctx.expiredQuestion()
         if (first != null && !first.needsRepeat) return first
 

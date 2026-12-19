@@ -145,6 +145,8 @@ data class DecisionOutput(
     val secondOpinionConfidence: Double? = null,
     val secondOpinionIntent: ConversationIntent? = null,
     val missingDetail: MissingDetail? = null,
+    /** A high authorization score is a reason to reject late speech, never a grant of permission. */
+    val authorizationDetected: Boolean = false,
 )
 
 interface DecisionBackend {

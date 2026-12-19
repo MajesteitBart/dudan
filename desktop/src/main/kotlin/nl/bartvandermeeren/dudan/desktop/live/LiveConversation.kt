@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import nl.bartvandermeeren.dudan.desktop.liveText
 import nl.bartvandermeeren.dudan.desktop.live.ConversationState.Outcome
+import nl.bartvandermeeren.dudan.desktop.live.ConversationState.RepeatReason
 
 data class ConversationState(
     val active: Boolean = false,
@@ -29,7 +30,8 @@ data class ConversationState(
     val activeRules: List<LiveRule> = emptyList(),
     val feedback: Feedback? = null,
 ) {
-    data class Feedback(val turn: Long, val outcome: Outcome, val transcriptExpired: Boolean = false)
+    data class Feedback(val turn: Long, val outcome: Outcome, val repeatReason: RepeatReason? = null)
+    enum class RepeatReason { TranscriptExpired, FreshSpeechRequired }
     enum class Outcome { Acted, Asked, Aside, Repeat, Skipped }
     enum class ReplyKind { Message, Question, Completed }
     enum class Notice {
@@ -192,6 +194,7 @@ internal class LiveConversation(
         val span: TraceSpan?,
     ) {
         val clark = ClarkReference()
+        var recovered = false
         var omitSpeech = approval?.sendMessage == false
         var revision = 0
         var latest = ""
@@ -540,7 +543,7 @@ internal class LiveConversation(
                 if (lostTranscript) {
                     lostTranscript = false
                     // The reconnect message replaces the expiry prompt in the bar.
-                    mutable.update { if (it.feedback?.transcriptExpired == true) it.copy(feedback = null) else it }
+                    mutable.update { if (it.feedback?.repeatReason == RepeatReason.TranscriptExpired) it.copy(feedback = null) else it }
                     reply(liveText(
                         "I’m listening again. Please repeat what I missed.",
                         "Ik luister weer. Herhaal wat ik heb gemist.",
@@ -640,7 +643,7 @@ internal class LiveConversation(
                 if (expiredTurn?.second === turn) expiredTurn = null
             }
         }
-        acknowledge(turn, Outcome.Repeat, transcriptExpired = true)
+        acknowledge(turn, Outcome.Repeat, RepeatReason.TranscriptExpired)
     }
 
     private fun restoreExpiredTurn(event: SpeechEvent.Final): Boolean {
@@ -648,9 +651,12 @@ internal class LiveConversation(
         if (event.itemId != id || speechOrder(event.turnSeq) != turn.number || turn.number != sequence) return false
         expiredTurn = null
         if (turn.earlyGeneration != null && turn.executedPrefix == null) return false
+        turn.recovered = true
         unfinished[id] = turn
         mutable.update {
-            if (it.feedback?.turn == turn.number && it.feedback.transcriptExpired) it.copy(feedback = null) else it
+            if (it.feedback?.turn == turn.number && it.feedback.repeatReason == RepeatReason.TranscriptExpired) {
+                it.copy(feedback = null)
+            } else it
         }
         turn.span?.event("speech.recovered", "itemId" to id, "commitToEmitMs" to event.timing.commitToEmitMs)
         return true
@@ -808,12 +814,34 @@ internal class LiveConversation(
         LiveTrace.current()?.event("route.skipped", "reason" to reason)
     }
 
-    private fun acknowledge(turn: Utterance, outcome: Outcome, transcriptExpired: Boolean = false) {
-        turn.span?.event("decision.ack", "outcome" to outcome.name, "transcriptExpired" to transcriptExpired)
+    private fun acknowledge(turn: Utterance, outcome: Outcome, reason: RepeatReason? = null) {
+        turn.span?.event("decision.ack", "outcome" to outcome.name,
+            "transcriptExpired" to (reason == RepeatReason.TranscriptExpired), "repeatReason" to reason?.name)
         // A slow decision may finish after a later turn. Keep the latest receipt visible.
         mutable.update {
             if (!it.active || (it.feedback?.turn ?: 0L) > turn.number) it
-            else it.copy(feedback = ConversationState.Feedback(turn.number, outcome, transcriptExpired))
+            else it.copy(feedback = ConversationState.Feedback(turn.number, outcome, reason))
+        }
+    }
+
+    private fun requireFreshSpeech(turn: Utterance) =
+        acknowledge(turn, Outcome.Repeat, RepeatReason.FreshSpeechRequired)
+
+    // Once we have asked for a repeat, only a new utterance may decide a pending
+    // approval or start consequential work. Check before acknowledging or dispatching.
+    private fun Utterance.requiresFreshSpeech(decision: DecisionOutput, text: String): Boolean {
+        if (!recovered) return false
+        if (decision.authorizationDetected || decision.risk == ActionRisk.Irreversible) return true
+        return when (decision.intent) {
+            ConversationIntent.ApprovalAllow, ConversationIntent.ApprovalDeny, ConversationIntent.Decline,
+            ConversationIntent.SendMessage, ConversationIntent.Consequential, ConversationIntent.Retarget -> true
+            // Jev also uses Cancel for refusing a pending approval. Explicit stops and
+            // holds are handled locally, and a timed send must always remain stoppable.
+            ConversationIntent.Cancel -> (approval ?: approvals.pending.value)?.sendMessage == false
+            ConversationIntent.Correct -> currentRisk == ActionRisk.Irreversible || isConsequentialUtterance(text)
+            ConversationIntent.Start -> (acting() && currentRisk == ActionRisk.Irreversible) || isConsequentialUtterance(text)
+            ConversationIntent.Replace, ConversationIntent.Dictate, ConversationIntent.Both -> isConsequentialUtterance(text)
+            else -> false
         }
     }
 
@@ -895,6 +923,7 @@ internal class LiveConversation(
 
         // Voice screen-sharing consent (with OR without 4-digit code).
         shareResponseWithCode.matchEntire(text)?.let {
+            if (turn.recovered) return requireFreshSpeech(turn)
             val matched = state.value.shareCode == it.groupValues[1].filter(Char::isDigit).toInt()
             turn.span?.event("route.share_code", "matched" to matched)
             acknowledge(turn, if (matched) Outcome.Acted else Outcome.Skipped)
@@ -902,6 +931,7 @@ internal class LiveConversation(
             return
         }
         if (!state.value.sharing && shareResponseBare.matches(text)) {
+            if (turn.recovered) return requireFreshSpeech(turn)
             acknowledge(turn, Outcome.Acted)
             share()
             return
@@ -909,6 +939,7 @@ internal class LiveConversation(
 
         spokenApprovalCode(text)?.let { code ->
             pendingClarkLead = null
+            if (turn.recovered) return requireFreshSpeech(turn)
             val matched = turn.approval?.takeIf { !it.sendMessage && approvals.pending.value === it && it.code == code }
             turn.span?.event("route.approval", "matched" to (matched != null))
             acknowledge(turn, if (matched != null) Outcome.Acted else Outcome.Skipped)
@@ -971,8 +1002,11 @@ internal class LiveConversation(
                     return@launchRoute
                 }
                 ruleEngine.matchTrigger(remaining)?.let { rule ->
+                    val decision = rule.decision()
+                    val instruction = rule.instruction()
+                    if (turn.requiresFreshSpeech(decision, instruction)) return@launchRoute requireFreshSpeech(turn)
                     acknowledge(turn, Outcome.Acted)
-                    desktop(turn, rule.instruction(), rule.decision(), rule)
+                    desktop(turn, instruction, decision, rule)
                     return@launchRoute
                 }
             }
@@ -989,6 +1023,7 @@ internal class LiveConversation(
                 }
                 ensureActive()
                 if (turn.number < accepted) return@launchRoute skipFinal("superseded")
+                if (turn.requiresFreshSpeech(decision, remaining)) return@launchRoute requireFreshSpeech(turn)
                 if (decision.intent != ConversationIntent.Rule) acknowledge(turn, decision.outcome())
                 if (protected && decision.intent == null) return@launchRoute withdraw(turn, unavailable = true)
                 if (decision.intent == ConversationIntent.Rule) return@launchRoute editRules(turn, remaining)
@@ -1142,6 +1177,7 @@ internal class LiveConversation(
                     val decision = decide(text, turn, allowRule = false)
                     currentCoroutineContext().ensureActive()
                     if (!active || state.value.paused || turn.number < accepted) return
+                    if (turn.requiresFreshSpeech(decision, text)) return requireFreshSpeech(turn)
                     acknowledge(turn, decision.outcome())
                     return apply(turn, text, decision)
                 }
@@ -1204,6 +1240,7 @@ internal class LiveConversation(
                 currentRisk == ActionRisk.Safe && !memory.task.sendingMessage
         }?.second.orEmpty()
         val ctx = ConversationContext(
+            recovered = turn.recovered,
             clarifiedRequest = clarifiedRequest,
             questionCurrent = { question == null || (question.isActive && nowMs() < deadline) },
             decisionDeadlineNanos = deadlineNanos,
@@ -1263,13 +1300,13 @@ internal class LiveConversation(
                 val ctx = checkNotNull(input.conversation)
                 val result = gate.evaluate(input, checkNotNull(prefs))
                 ensureActive()
-                if (ctx.questionCurrent()) return@withTimeoutOrNull result
+                if (ctx.questionCurrent() || turn.requiresFreshSpeech(result, text)) return@withTimeoutOrNull result
 
                 // Two finals may overlap. Once the first answers the question, judge
                 // the later sentence once against the newly accepted goal and turns.
                 val retired = ctx.expiredQuestion()
                 uncertain = retired
-                if (ctx.partial || turn.number < accepted || turn.takenOver) return@withTimeoutOrNull retired
+                if (ctx.partial || turn.recovered || turn.number < accepted || turn.takenOver) return@withTimeoutOrNull retired
                 input = snapshot(acting())
                 if (checkNotNull(input.conversation).pendingQuestion.isNotBlank()) return@withTimeoutOrNull retired
                 LiveTrace.current()?.event("decision.refreshed", "reason" to "question_retired")
@@ -1293,6 +1330,7 @@ internal class LiveConversation(
         )
         trace("decision." + (output.intent?.name ?: "unknown") + "." + elapsed)
         if (output.resumeFromObservation && output.intent == ConversationIntent.Replace) {
+            if (turn.requiresFreshSpeech(output, text)) return output
             // Work or an approval may have started while Jev was answering.
             if (acting() || approvals.pending.value != null || currentRisk != ActionRisk.Safe ||
                 memory.task.sendingMessage || output.risk != ActionRisk.Safe || output.missingDetail?.concernsAuthority == true ||

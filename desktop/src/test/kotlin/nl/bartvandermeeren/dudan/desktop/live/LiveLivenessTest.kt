@@ -15,6 +15,7 @@ import org.junit.rules.TemporaryFolder
 class LiveLivenessTest {
     @get:Rule val folder = TemporaryFolder()
     private val callbacks = mutableListOf<(SpeechEvent) -> Unit>()
+    private val approvals = LiveApprovals()
     private val stages = mutableListOf<String>()
     private var closes = 0
     private lateinit var trace: LiveTrace
@@ -25,6 +26,8 @@ class LiveLivenessTest {
         unlocked: suspend () -> Boolean? = { true },
         windows: suspend () -> List<HelperWindow> = { emptyList() },
         speech: (((SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
+        rules: LiveRuleEngine = LiveRuleEngine(),
+        execute: (String, DecisionOutput) -> Unit = { _, _ -> error("Unexpected action") },
         decide: suspend (DecisionInput) -> DecisionOutput = { error("No speech should be routed") },
     ): LiveConversation {
         val native = FakeLiveHelper().apply { start() }
@@ -47,8 +50,8 @@ class LiveLivenessTest {
             gate = object : DecisionBackend {
                 override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) = decide(input)
             },
-            approvals = LiveApprovals(), acting = { false }, release = {},
-            execute = { _, _ -> error("Unexpected action") }, answer = { _, _ -> "" },
+            approvals = approvals, acting = { false }, release = {}, ruleEngine = rules,
+            execute = execute, answer = { _, _ -> "" },
             trace = { stages += it }, debugTrace = trace, nowMs = { testScheduler.currentTime },
         )
         session.start(prefs, shareImmediately = sharing)
@@ -203,7 +206,7 @@ class LiveLivenessTest {
         socket.feed(ByteArray(FRAME_BYTES), 160)
         socket.client.checkTimeout()
         runCurrent()
-        assertEquals(ConversationState.Feedback(1, ConversationState.Outcome.Repeat, transcriptExpired = true),
+        assertEquals(ConversationState.Feedback(1, ConversationState.Outcome.Repeat, ConversationState.RepeatReason.TranscriptExpired),
             session.state.value.feedback)
         assertTrue(decisions.isEmpty())
         assertTrue(session.state.value.connected)
@@ -226,6 +229,123 @@ class LiveLivenessTest {
         assertTrue(acks.all { it.getValue("turn").jsonPrimitive.long == 1L })
         assertTrue(acks.first().getValue("transcriptExpired").jsonPrimitive.boolean)
         assertEquals(1, events.count { it.requiredText("event") == "speech.recovered" })
+    }
+
+    private fun TestScope.recover(text: String, order: Long = 1) {
+        val send = callbacks.single()
+        val id = "turn$order"
+        send(SpeechEvent.Partial("", id, turnSeq = order, expired = true))
+        send(SpeechEvent.Final(text, id, order, recovered = true))
+        runCurrent()
+    }
+
+    private fun assertFreshSpeechRequired(session: LiveConversation, order: Long = 1) {
+        assertEquals(ConversationState.Feedback(order, ConversationState.Outcome.Repeat,
+            ConversationState.RepeatReason.FreshSpeechRequired), session.state.value.feedback)
+    }
+
+    @Test fun recoveredCodeLeavesTheOriginalApprovalPendingUntilSpokenAgain() = runTest {
+        val session = begin(sharing = true)
+        val result = async { approvals.ask("Change access", null, 60_000) }
+        runCurrent()
+        val pending = checkNotNull(approvals.pending.value)
+        val response = "Approve ${pending.code}"
+        val send = callbacks.single()
+        // The partial captures the exact approval that would otherwise accept the late code.
+        send(SpeechEvent.Partial("Approve", "turn1", turnSeq = 1))
+        recover(response)
+        assertSame(pending, approvals.pending.value)
+        assertFalse(result.isCompleted)
+        assertFreshSpeechRequired(session)
+        send(SpeechEvent.Final(response, "fresh", 2))
+        runCurrent()
+        assertEquals(ApprovalResult.Allowed, result.await())
+        session.stop()
+        val events = recordedEvents()
+        val ack = events.last { it.requiredText("event") == "decision.ack" && it.getValue("turn").jsonPrimitive.long == 1L }
+        assertEquals("Repeat", ack.requiredText("outcome"))
+        assertEquals("FreshSpeechRequired", ack.requiredText("repeatReason"))
+        assertTrue(events.filter { it.requiredText("event") == "speech.final" }.all { it.getValue("redacted").jsonPrimitive.boolean })
+    }
+
+    @Test fun recoveredSendCannotStartWorkOrArmTheCountdown() = runTest {
+        val actions = mutableListOf<ConversationIntent?>()
+        val session = begin(sharing = true, execute = { _, decision -> actions += decision.intent }) {
+            DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Irreversible, intent = ConversationIntent.SendMessage)
+        }
+        recover("Send it.")
+        advanceTimeBy(6_000)
+        assertTrue(actions.isEmpty())
+        assertNull(approvals.pending.value)
+        assertFreshSpeechRequired(session)
+        callbacks.single()(SpeechEvent.Final("Send it.", "fresh", 2))
+        runCurrent()
+        assertEquals(listOf(ConversationIntent.SendMessage), actions)
+        session.stop()
+        trace.stop("test")!!.join()
+    }
+
+    @Test fun recoveredSafeInstructionStillExecutesOnce() = runTest {
+        val actions = mutableListOf<String>()
+        val session = begin(sharing = true, execute = { text, _ -> actions += text }) {
+            assertTrue(it.conversation!!.recovered)
+            DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = ConversationIntent.Start)
+        }
+        recover("Show the next page.")
+        callbacks.single()(SpeechEvent.Final("Show the next page.", "turn1", 1, recovered = true))
+        runCurrent()
+        assertEquals(listOf("Show the next page."), actions)
+        assertEquals(ConversationState.Outcome.Acted, session.state.value.feedback?.outcome)
+        session.stop()
+        trace.stop("test")!!.join()
+    }
+
+    @Test fun recoveredDecisionsCannotResolveAnApprovalOrActOnAnAuthorizationScore() = runTest {
+        val decisions = listOf(ConversationIntent.ApprovalAllow, ConversationIntent.ApprovalDeny,
+            ConversationIntent.Decline, ConversationIntent.Cancel, ConversationIntent.Consequential, ConversationIntent.SendMessage,
+            ConversationIntent.Start)
+        var index = 0
+        val session = begin(sharing = true) {
+            val intent = decisions[index++]
+            DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe, intent = intent,
+                authorizationDetected = intent == ConversationIntent.Start)
+        }
+        val result = async { approvals.ask("Change access", null, 60_000) }
+        runCurrent()
+        val pending = checkNotNull(approvals.pending.value)
+        decisions.indices.forEach {
+            val order = it + 1L
+            callbacks.single()(SpeechEvent.Partial("My", "turn$order", turnSeq = order))
+            recover("My decision.", order)
+            assertFreshSpeechRequired(session, order)
+            assertSame(pending, approvals.pending.value)
+        }
+        assertEquals(decisions.size, index)
+        session.stop()
+        assertEquals(ApprovalResult.Invalidated, result.await())
+        trace.stop("test")!!.join()
+    }
+
+    @Test fun recoveredConsentCannotGrantScreenAccess() = runTest {
+        val session = begin()
+        recover("Share screen.")
+        assertFalse(session.state.value.sharing)
+        assertFreshSpeechRequired(session)
+        session.stop()
+        trace.stop("test")!!.join()
+    }
+
+    @Test fun recoveredTriggerCannotStartASensitiveRule() = runTest {
+        val definition = "When I say ready, finalize the change."
+        val rules = fakeRuleEngine(mapOf(definition to ruleJson("voice", "finalize the change", "ready", sensitive = true)))
+        val session = begin(sharing = true, rules = rules)
+        rules.edit(definition, LivePrefs())
+        assertTrue(checkNotNull(rules.matchTrigger("Ready.")).requiresApproval)
+        recover("Ready.")
+        assertFreshSpeechRequired(session)
+        assertNull(rules.invocation)
+        session.stop()
+        trace.stop("test")!!.join()
     }
 
     @Test fun ordinaryResetsStayQuietAndTakeoverInvalidatesAnExpiredTurn() = runTest {

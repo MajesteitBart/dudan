@@ -88,6 +88,8 @@ data class ConversationContext(
     val decisionDeadlineNanos: Long? = null,
     /** Original request behind the preceding turn's still-open, routine clarification. */
     val clarifiedRequest: String = "",
+    /** A final that arrived after the speaker was already asked to repeat it. */
+    val recovered: Boolean = false,
 )
 
 internal fun ConversationContext.expiredQuestion() =
@@ -308,6 +310,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     pauseAssignment = intent == ConversationIntent.PauseAssignment,
                     ruleUtterance = input.utterance.trim().takeIf { intent == ConversationIntent.Rule },
                     isAside = ignore,
+                    authorizationDetected = provider != "openai-decisions" && answer["authorizationDetected"] == JsonPrimitive(true),
                     needsRepeat = provider != "openai-decisions" && answer["needsRepeat"] == JsonPrimitive(true),
                     confidence = confidence,
                     returnGoalId = returning,
