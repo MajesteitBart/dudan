@@ -229,6 +229,17 @@ class LiveInputTargetTest {
         stale { inspect() }
     }
 
+    @Test fun foregroundFocusAndInventoryMayObserveTheSameControlAcrossReflow() = runTest {
+        val listed = chart.copy(focused = true, runtimeId = 43)
+        val moved = observed.copy(rect = chart.rect.copy(x = 6, y = 1, width = 24), runtimeId = 43)
+        val plan = observation.copy(focus = moved)
+        suspend fun inspect(el: HelperUiElement) =
+            helper.plannedInputTarget(LiveCommand.Press("home"), frame, listOf(el), null, 31, plan)
+        assertEquals(moved, inspect(listed))
+        stale { inspect(listed.copy(runtimeId = 44)) }
+        stale { inspect(listed.copy(runtimeId = null)) }
+    }
+
     @Test fun anIdenticalScreenCannotReplaceTheKeyboardFocusSeenWhilePlanning() = runTest {
         val key = LiveCommand.Press("enter", label = "Tides")
         val plan = observation.copy(focus = helper.planningFocus(31))

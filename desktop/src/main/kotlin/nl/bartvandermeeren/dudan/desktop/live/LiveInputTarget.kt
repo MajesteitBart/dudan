@@ -44,7 +44,7 @@ data class LiveInputTarget(
         // The inventory clips to the window and document. A point probe
         // returns the full rectangle. Only a native ID can vouch for a shift.
         return rect == element.rect || rect.encloses(element.rect) ||
-            point != null && element.runtimeId != null
+            (point != null || element.focused) && element.runtimeId != null
     }
 
     internal fun acceptsPlainText(): Boolean = when (role) {

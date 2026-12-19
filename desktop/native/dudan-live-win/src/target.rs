@@ -207,6 +207,8 @@ impl<E> Saved<E> {
             Some(Reason::ReadOnly)
         } else if before.path.is_empty() || after.path.is_empty() {
             Some(Reason::PathLen)
+        } else if before.point.is_none() && (!before.path[0].focused || !after.path[0].focused) {
+            Some(Reason::Focus)
         } else {
             None
         };
@@ -260,12 +262,12 @@ impl<E> Saved<E> {
             if !same_element(&self.observation.elements[i], &current.elements[j]) {
                 return Err(Reason::SameElement.at(anchor));
             }
-            // A hover may resize a button. It must still own the exact
-            // pixel, and keyboard focus must stay on the original field.
+            // Only pointer input has a destination pixel. A focused control
+            // may reflow while remaining the same native keyboard target.
             if i == old_control
-                && !before
+                && before
                     .point
-                    .map_or(old.rect == new.rect, |p| old.contains(p) && new.contains(p))
+                    .is_some_and(|p| !old.contains(p) || !new.contains(p))
             {
                 return Err(Reason::Rect.at(anchor));
             }
@@ -392,14 +394,27 @@ impl Inspector {
     }
 }
 
+pub(crate) enum Input {
+    Press,
+    Typing,
+    Down((i32, i32), Option<Approach>),
+}
+
+impl Input {
+    fn needs_region(&self, control: &Node) -> bool {
+        // A key goes to the verified focus even if a reflow changed every
+        // pixel around it. Preserve the crop for weak IDs and text entry.
+        !matches!(self, Self::Press) || control.runtime.is_none()
+    }
+}
+
 struct Job {
     gen: u64,
     point: Point,
     prior: Option<u64>,
     expected_role: Option<String>,
-    check: bool,
+    input: Option<Input>,
     view: Option<Arc<View>>,
-    approach: Option<Approach>,
     deadline: Instant,
     reply: mpsc::Sender<Result<Value, String>>,
 }
@@ -461,6 +476,7 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 } else {
                     job.expected_role
                 };
+                let rebind = job.input.is_none();
                 let observe = || -> Result<Observation, String> {
                     let current =
                         unsafe { inspector.observe(job.point, role.clone(), job.deadline) }?;
@@ -473,17 +489,17 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                     if previous.gen <= INVALID_THROUGH.load(Ordering::Acquire) {
                         return Err(Reason::Gen.into());
                     }
-                    previous.compare(prior, job.gen, !job.check, &current, |a, b| {
+                    previous.compare(prior, job.gen, rebind, &current, |a, b| {
                         unsafe { inspector.auto.CompareElements(a, b) }
                             .is_ok_and(|same| same.as_bool())
                     })?;
                     Ok(current)
                 };
                 let current = observe()?;
-                if job.check {
-                    if let Some(view) = job.view {
-                        let control = &current.target.path[current.target.control()];
-                        if let Some(approach) = job.approach {
+                if let Some(input) = job.input {
+                    let control = &current.target.path[current.target.control()];
+                    if let Some(view) = job.view.filter(|_| input.needs_region(control)) {
+                        if let Input::Down(_, Some(approach)) = input {
                             view.after_move(approach, control, || {
                                 // Keep the original token and watchdog deadline. This
                                 // second hit is a read, never another pointer move.
@@ -530,9 +546,8 @@ fn request(
     point: Point,
     prior: Option<u64>,
     expected_role: Option<String>,
-    check: bool,
+    input: Option<Input>,
     view: Option<Arc<View>>,
-    approach: Option<Approach>,
 ) -> Result<Value, String> {
     INSPECTOR.get().ok_or(Reason::Inspector)?.request(
         gen,
@@ -542,9 +557,8 @@ fn request(
             point,
             prior,
             expected_role,
-            check,
+            input,
             view,
-            approach,
             deadline,
             reply,
         },
@@ -561,24 +575,26 @@ pub fn inspect_as(
     prior: Option<u64>,
     role: Option<String>,
 ) -> Result<Value, String> {
-    request(gen, point, prior, role, false, None, None)
+    request(gen, point, prior, role, None, None)
 }
 
 pub fn verify(
     gen: u64,
-    point: Point,
+    input: Input,
     token: Option<u64>,
     view: Option<Arc<View>>,
-    approach: Option<Approach>,
 ) -> Result<(), String> {
+    let point = match &input {
+        Input::Down(p, _) => Some(*p),
+        Input::Press | Input::Typing => None,
+    };
     request(
         gen,
         point,
         Some(token.ok_or(Reason::Token)?),
         None,
-        true,
+        Some(input),
         view,
-        approach,
     )
     .map(|_| ())
 }
@@ -617,9 +633,8 @@ mod tests {
                 point: None,
                 prior: None,
                 expected_role: None,
-                check: false,
+                input: None,
                 view: None,
-                approach: None,
                 deadline,
                 reply,
             })
@@ -844,9 +859,105 @@ mod tests {
     }
 
     #[test]
+    fn focused_button_can_reflow_without_retargeting_a_key() {
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: focused_button(),
+        };
+        let mut next = focused_button();
+        let rect = &mut next.target.path[0].rect;
+        rect.x += 1;
+        rect.y -= 2;
+        rect.width += 8;
+        assert_eq!(saved.compare(7, 42, false, &next, PartialEq::eq), Ok(()));
+        assert!(!Input::Press.needs_region(&next.target.path[0]));
+        assert!(Input::Typing.needs_region(&next.target.path[0]));
+        assert!(Input::Down((-40, 12), None).needs_region(&next.target.path[0]));
+        next.target.path[0].runtime = None;
+        assert!(Input::Press.needs_region(&next.target.path[0]));
+    }
+
+    fn focused_button() -> Observation<u32> {
+        let mut focus = chart();
+        focus.target.point = None;
+        focus.target.path.remove(0);
+        focus.elements.remove(0);
+        focus.target.path[0].focused = true;
+        focus.target.path[0].runtime = Some(2);
+        focus.target.path[2].runtime = Some(4);
+        focus
+    }
+
+    #[test]
+    fn a_key_requires_the_focused_element_and_every_document_and_dialog() {
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: focused_button(),
+        };
+        let failure =
+            |now: &Observation<u32>| saved.compare(7, 42, false, now, PartialEq::eq).unwrap_err();
+        let mut next = focused_button();
+        next.target.path[0].focused = false;
+        assert_eq!(failure(&next).target_reason, Reason::Focus);
+        next.target.path[0].focused = true;
+        next.elements[0] += 1;
+        assert_eq!(failure(&next), Reason::SameElement.at(Anchor::Control));
+        next = focused_button();
+        next.target.path[0].runtime = Some(9);
+        assert_eq!(failure(&next), Reason::AnchorRuntime.at(Anchor::Control));
+        next = focused_button();
+        next.target.path[2].runtime = Some(9);
+        assert_eq!(failure(&next), Reason::AnchorRuntime.at(Anchor::Document));
+        next = focused_button();
+        next.elements[2] += 1;
+        assert_eq!(failure(&next), Reason::SameElement.at(Anchor::Document));
+        next = focused_button();
+        next.elements[1] += 1;
+        assert_eq!(failure(&next), Reason::SameElement.at(Anchor::Dialog));
+        next = focused_button();
+        next.target.foreground += 1;
+        assert_eq!(failure(&next).target_reason, Reason::Foreground);
+    }
+
+    #[test]
+    fn capture_advances_the_frame_counter_only_a_new_instruction_revokes_focus() {
+        let capture = crate::capture::CaptureService::new();
+        let guard = input::InputGuard::new();
+        guard.hooks_ready.store(true, Ordering::Release);
+        guard.begin_acting_for_generation(true, Some(42)).unwrap();
+        let saved = Saved {
+            token: 7,
+            gen: guard.current_gen(),
+            observation: focused_button(),
+        };
+        let ticket = crate::capture::Ticket::single_use(capture.next_frame_id(), saved.gen);
+        let next_frame = capture.next_frame_id();
+        assert!(next_frame > ticket.id);
+        assert!(ticket
+            .validate(Some(ticket.id), Some(guard.current_gen()))
+            .is_ok());
+        let check = || {
+            saved.compare(
+                7,
+                guard.current_gen(),
+                false,
+                &focused_button(),
+                PartialEq::eq,
+            )
+        };
+        assert_eq!(check(), Ok(()));
+        guard.begin_acting_for_generation(true, Some(43)).unwrap();
+        assert_eq!(check().unwrap_err().target_reason, Reason::Gen);
+        assert!(guard.check_action_allowed(Some(ticket.gen)).is_err());
+    }
+
+    #[test]
     fn key_input_requires_the_same_focus_and_generation() {
         let mut before = chart();
         before.target.point = None;
+        before.target.path[0].focused = true;
         let saved = Saved {
             token: 7,
             gen: 42,
@@ -854,6 +965,7 @@ mod tests {
         };
         let mut next = chart();
         next.target.point = None;
+        next.target.path[0].focused = true;
         assert!(saved.compare(7, 42, false, &next, PartialEq::eq).is_ok());
         assert!(saved.compare(8, 42, false, &next, PartialEq::eq).is_err());
         assert!(saved.compare(7, 43, false, &next, PartialEq::eq).is_err());
