@@ -138,6 +138,102 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun chosenMonitorSurvivesStreamUpdatesConflictingPlansAndFollowUpQuestions() {
+        val monitors = listOf(HelperMonitor(0, primary = true), HelperMonitor(1, x = 1920))
+        val window = HelperWindow(7, "Sketch", "editor", 0, 0, 1200, 800, focused = true)
+        val chosen = HelperFrame(
+            frameId = 1, monitorIndex = 0, foregroundHwnd = 7, activeWindow = window.title,
+            activeProcess = window.process, windows = listOf(window), monitors = monitors, jpegB64 = "page",
+        )
+        val other = chosen.copy(
+            monitorIndex = 1, originX = 1920, cursorX = 2000, jpegB64 = "note", maskedRegions = 0,
+            windows = listOf(window.copy(x = 1920, monitorIndex = 1)),
+        )
+        val base = FakeLiveHelper(frame = other, monitors = monitors, capabilities = setOf("authorize_turn"))
+        val reads = java.util.concurrent.CopyOnWriteArrayList<Int?>()
+        val leases = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        var seq = 10L
+        val helper = object : LiveHelper by base {
+            override suspend fun authorizeTurn(
+                gen: Long, maxSteps: Int, ttlMs: Long, allowHwndChange: Boolean, sourceFrame: Long?,
+            ): TurnLease {
+                sourceFrame?.let(leases::add)
+                return base.authorizeTurn(gen, maxSteps, ttlMs, allowHwndChange, sourceFrame).copy(
+                    streamSource = sourceFrame, streamAgeMs = 5, streamCursorX = 2000, streamCursorY = 500,
+                )
+            }
+
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ): HelperFrame {
+                reads.add(monitor)
+                base._events.emit(HelperEvent.FrameChanged(
+                    other.copy(frameId = ++seq, tsMs = System.currentTimeMillis()).asMaskedFixture(),
+                ))
+                // Simulate the helper falling back to the foreground once.
+                val image = if (monitor == 0 && reads.count { it == 0 } > 1) chosen else other
+                return image.copy(frameId = ++seq, tsMs = System.currentTimeMillis()).asMaskedFixture()
+            }
+        }
+        val gate = object : DecisionBackend {
+            override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) = DecisionOutput(
+                true, LiveRoute.ScreenAction, ActionRisk.Safe,
+                intent = if (input.utterance == "Find the outline") ConversationIntent.Start else ConversationIntent.Correct,
+            )
+        }
+        journey(helper, gate = gate) { live, script, speech ->
+            script.responses.add("ask \"Which screen?\"")
+            speech.finish("Find the outline")
+            until { live.conversation.state.value.pendingQuestion == "Which screen?" }
+            reads.clear()
+            leases.clear()
+            script.responses.addAll(listOf("monitor 1", "wait 50", "ask \"Which edge?\""))
+            speech.finish("Use monitor 0")
+            until { live.conversation.state.value.pendingQuestion == "Which edge?" }
+            script.responses.addAll(listOf("press right", "done \"Selected edge\""))
+            speech.finish("The outer edge")
+            until { live.conversation.state.value.reply == "Selected edge" }
+            assertTrue(reads.size >= 6)
+            assertTrue(reads.toString(), reads.all { it == 0 })
+            assertTrue(leases.toString(), leases.isEmpty())
+            assertTrue(script.images.drop(1).all { it == listOf("page") })
+            assertTrue(script.stepChecks.isNotEmpty() && script.checks.isNotEmpty())
+            assertTrue((script.plans.drop(1) + script.stepChecks + script.checks).all {
+                "Current screenshot monitor: Monitor 0" in it && "NOT YET INSPECTED" !in it
+            })
+        }
+    }
+
+    @Test fun aMovedWindowGetsOneFreshCaptureOnItsNewDisplay() {
+        val monitors = listOf(HelperMonitor(0, primary = true), HelperMonitor(1, x = -1920))
+        val base = FakeLiveHelper(monitors = monitors)
+        val reads = java.util.concurrent.CopyOnWriteArrayList<Int?>()
+        val helper = object : LiveHelper by base {
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ): HelperFrame {
+                reads.add(monitor)
+                val display = if (reads.size == 2 || reads.size == 3) 1 else 0
+                val win = HelperWindow(7, "Editor", "editor", monitors[display].x, 0, 1200, 800,
+                    monitorIndex = display, focused = true)
+                return HelperFrame(
+                    frameId = reads.size.toLong(), monitorIndex = monitor ?: 0, foregroundHwnd = 7,
+                    activeWindow = win.title, activeProcess = win.process, windows = listOf(win), monitors = monitors,
+                    jpegB64 = if (monitor == 0) "page" else "note",
+                ).asMaskedFixture()
+            }
+        }
+        journey(helper) { live, script, speech ->
+            script.responses.addAll(listOf("wait 50", "wait 50", "ask \"Which label?\""))
+            speech.finish("Inspect the labels on monitor 0")
+            until { live.conversation.state.value.pendingQuestion == "Which label?" }
+            assertEquals(listOf(0, 0, 1, 1), reads)
+            assertEquals(listOf("page", "note", "note"), script.images.map { it.last() })
+        }
+    }
+
     @Test fun systemPanelHasItsOwnNoticeAndKeepsListeningWithoutSendingAnImage() {
         val base = FakeLiveHelper()
         val helper = object : LiveHelper by base {
@@ -1273,7 +1369,11 @@ class LiveFlowTest {
     }
 
     @Test fun drawingUsesMappedNativeStrokesThenInspectsTheResult() {
-        val base = FakeLiveHelper(capabilities = setOf("stroke", "authorize_turn"))
+        val monitors = listOf(
+            HelperMonitor(0, x = -2560, width = 2560, height = 1440),
+            HelperMonitor(1, primary = true),
+        )
+        val base = FakeLiveHelper(monitors = monitors, capabilities = setOf("stroke", "authorize_turn"))
         val frames = (0..2).map { strokes ->
             val canvas = java.awt.image.BufferedImage(1280, 720, java.awt.image.BufferedImage.TYPE_INT_RGB)
             val brush = canvas.createGraphics()
@@ -1299,7 +1399,7 @@ class LiveFlowTest {
             script.responses.add("stroke 100 100 110 120 90 140\nstroke 90 140 100 100\ndone \"Premature\"")
             script.responses.add("stroke 90 140 100 100")
             script.responses.add("done \"Banaan getekend\"")
-            speech.finish("Teken een banaan op het canvas")
+            speech.finish("Teken een banaan op het canvas op monitor 0")
             until { live.conversation.state.value.reply == "Banaan getekend" }
             assertEquals(listOf("stroke:-2360,200 -2340,240 -2380,280", "stroke:-2380,280 -2360,200"),
                 base.actions.filter { it.startsWith("stroke:") })
@@ -1307,6 +1407,7 @@ class LiveFlowTest {
             assertEquals(2, script.stepChecks.size)
             assertEquals(1, script.checks.size)
             assertTrue((script.stepChecks + script.checks).all { "Image 1 is before the gesture" in it })
+            assertTrue((script.plans + script.stepChecks + script.checks).all { "Current screenshot monitor: Monitor 0" in it })
             assertEquals(3, script.plans.size)
             assertFalse(base.actions.any { it.startsWith("type:") })
         }

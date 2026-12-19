@@ -18,6 +18,26 @@ class PerceptionTest {
     private fun resolve(vararg windows: HelperWindow) =
         MonitorNavigator.resolveInitialMonitor("Bring up the coral survey", monitors, windows.toList(), 0, 0)
 
+    @Test fun aTaskMonitorOnlyFollowsTheSameVisibleWindowOnAGuardedRead() {
+        val choice = PlannerMonitor(0, PlannerMonitor.Basis.User, studio.hwnd)
+        val moved = studio.copy(focused = true, minimized = false)
+        fun frame(window: HelperWindow) = HelperFrame(
+            foregroundHwnd = window.hwnd, monitors = monitors, windows = listOf(window),
+            monitorIndex = 0, cursorX = moved.x,
+        )
+        assertEquals(choice, choice.focused(moved))
+        assertEquals(choice, choice.observe(frame(moved), guarded = false, excluded = emptySet()))
+        assertEquals(choice, choice.observe(frame(moved), guarded = true, excluded = setOf(1)))
+        for (window in listOf(moved.copy(hwnd = 44), moved.copy(minimized = true), moved.copy(x = 75))) {
+            assertEquals(choice, choice.observe(frame(window), guarded = true, excluded = emptySet()))
+        }
+        val relocated = choice.observe(frame(moved), guarded = true, excluded = emptySet())
+        assertEquals(1, relocated.index)
+        assertTrue(relocated.moved)
+        val oldLocation = frame(moved.copy(x = 80, monitorIndex = 0)).copy(monitorIndex = 1)
+        assertEquals(relocated, relocated.observe(oldLocation, guarded = true, excluded = emptySet()))
+    }
+
     @Test fun incidentalWordsAndRepeatedBackdropProcessesKeepTheActiveDisplay() {
         val page = studio.copy(title = "The Verge - Google Chrome", process = "chrome.exe", minimized = true)
         val backdrop = studio.copy(title = "The blue backdrop", process = "stagecraft.exe", minimized = false)

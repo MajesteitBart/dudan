@@ -464,8 +464,19 @@ class PlannerProgressTest {
     }
 
     @Test fun continueCanVerifyALateResultWithoutSendingTheInputAgain() {
-        val surface = Surface().apply { frozen = true }
+        // The planner finds its target on 0, while the cursor and foreground
+        // fallback stay on 1. A checkpoint must keep the resolved task view.
+        val monitors = listOf(HelperMonitor(0, primary = true), HelperMonitor(1, x = 1920))
+        val surface = Surface(FakeLiveHelper(
+            frame = HelperFrame(frameId = 2, foregroundHwnd = 7, activeWindow = "Desk", jpegB64 = "page"),
+            monitors = monitors,
+            cursorState = HelperCursorInfo(monitorIndex = 1, activeWindowMonitor = 1,
+                activeWindow = "Desk", foregroundHwnd = 7, monitors = monitors),
+            framesByMonitor = mapOf(1 to HelperFrame(frameId = 1, monitorIndex = 1,
+                foregroundHwnd = 7, activeWindow = "Desk", jpegB64 = "note")),
+        )).apply { frozen = true }
         journey(surface) { live, script, speech ->
+            script.responses.add("monitor 0")
             script.responses.add("press right")
             repeat(15) { script.responses.add("wait 50") }
             speech.finish("Advance to the next item")
@@ -483,6 +494,8 @@ class PlannerProgressTest {
             assertTrue(prompt, "\"confirmedCount\":0" in prompt && "\"recentResults\":\"\"" in prompt)
             assertTrue(prompt, "\"deliveredButUnverified\":\"press right\"" in prompt)
             assertTrue(prompt, "Item 1 initial" in prompt)
+            assertTrue(prompt, "Current screenshot monitor: Monitor 0" in prompt)
+            assertTrue(script.plans.drop(1).all { "Current screenshot monitor: Monitor 0" in it })
             assertEquals(1, surface.base.actions.count { it == "press:right" })
             assertEquals(ConversationState.ReplyKind.Completed, live.conversation.state.value.replyKind)
         }
