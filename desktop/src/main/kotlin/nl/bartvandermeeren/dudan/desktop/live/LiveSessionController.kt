@@ -372,6 +372,7 @@ class LiveSessionController(
         }
         // Pre-warm Terra/Astra persistent WebSocket in parallel with realtime STT connection.
         plannerWarmup?.cancel()
+        planner.resetCacheSession()
         plannerWarmup = scope.launch { planner.prewarm(effectivePrefs.forLiveStep(stalled = false)) }
         lastConversationPrefs = effectivePrefs
         lastConversationAllowApi = allowApiPlanning
@@ -957,7 +958,7 @@ class LiveSessionController(
             while (isActive) {
                 delay(30_000L)
                 if (activeJob?.isActive != true && budget.shouldDisconnectIdle()) {
-                    planner.close()
+                    planner.disconnect()
                 }
             }
         }
@@ -1536,7 +1537,7 @@ class LiveSessionController(
         var askedQuestion: String? = null
         var consecutiveFocusErrors = 0
         var sawAnyActionInTurn = false
-        val stalled get() = retryEmpty || consecutiveNoteUpdates > 1 || executor.issue != null
+        val stalled get() = retryEmpty || consecutiveNoteUpdates > 1 || executor.needsReasoning
         var retryEmpty = false
         val sendingMessage = task.sendingMessage
         var messageSent = false
@@ -2898,7 +2899,7 @@ class LiveSessionController(
             inspectedRegion = detail?.box,
             stalled = run.stalled,
             imageDetail = if (run.currentUiElements.isEmpty() || run.executor.lastWasCoordinateClick ||
-                run.stalled || run.sendingMessage ||
+                run.stalled || run.executor.issue != null || run.sendingMessage ||
                 run.decisionRisk == ActionRisk.Irreversible) "high" else "low",
             taskNotes = run.task.notes,
             retryEmpty = run.retryEmpty,

@@ -5,6 +5,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import nl.bartvandermeeren.dudan.desktop.liveText
 
+// Only known planning mistakes justify more reasoning. A helper failure needs a fresh
+// observation or a user check, even when its outcome is unknown.
+internal fun String?.isPlanningFailure() = when (this) {
+    "verification_failed", "incomplete", "invalid_plan", "unknown_key" -> true
+    else -> false
+}
+
 /** Only known refusals may lead to another input. A timeout can follow successful delivery. */
 internal data class ExecutionIssue(
     val reason: String,

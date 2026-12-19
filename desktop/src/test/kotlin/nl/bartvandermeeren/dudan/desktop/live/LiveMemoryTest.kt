@@ -574,18 +574,20 @@ class LiveMemoryTest {
             assertEquals("none", p1["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
             assertEquals("priority", p1["service_tier"]!!.jsonPrimitive.content)
             val content1 = p1["input"]!!.jsonArray[0].jsonObject["content"]!!.jsonArray
+            assertEquals(listOf("input_text", "input_text", "input_image"),
+                content1.map { it.jsonObject.getValue("type").jsonPrimitive.content })
             val text1 = content1[0].jsonObject["text"]!!.jsonPrimitive.content
-            val latest = content1.last().jsonObject["text"]!!.jsonPrimitive.content
+            val latest = content1[1].jsonObject["text"]!!.jsonPrimitive.content
             assertFalse(text1.contains("Address bar"))
             assertTrue(latest.contains("[4] Edit \"Address bar\""))
             assertTrue(latest.contains("2s gap missing"))
             assertTrue(text1.contains("Whenever I say next"))
-            assertEquals("low", content1[1].jsonObject["detail"]!!.jsonPrimitive.content)
+            assertEquals("low", content1.last().jsonObject["detail"]!!.jsonPrimitive.content)
 
             val p2 = createPayloads[1]
             assertEquals("none", p2["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
             val content2 = p2["input"]!!.jsonArray[0].jsonObject["content"]!!.jsonArray
-            assertEquals("auto", content2[1].jsonObject["detail"]!!.jsonPrimitive.content)
+            assertEquals("auto", content2.last().jsonObject["detail"]!!.jsonPrimitive.content)
 
             val cmds2 = turn2Events.filterIsInstance<PlannerEvent.Command>().map { it.command }
             assertEquals(listOf(LiveCommand.LaunchApp("https://github.com"), LiveCommand.Done("Opened")), cmds2)

@@ -101,7 +101,7 @@ internal class TraceSpan(private val session: TraceSession, private val turn: Lo
         TraceCall(this, session.nextCall.incrementAndGet(), kind).also { it.event("model.request", "payload" to payload) }
 }
 
-internal class TraceCall(private val span: TraceSpan, private val callId: Long, private val kind: String) {
+internal class TraceCall(private val span: TraceSpan, val callId: Long, private val kind: String) {
     private val start = System.nanoTime()
     fun event(name: String, vararg fields: Pair<String, Any?>) =
         span.event(name, "callId" to callId, "kind" to kind, *fields)

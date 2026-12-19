@@ -18,6 +18,7 @@ class LiveExecutorTest {
         private val reuse: Boolean,
         private val inspectFrame: (String?) -> Unit,
         private val inspectDetail: (String?) -> Unit,
+        private val inspectEffort: (String) -> Unit,
         private val answer: (PlannerStage, String) -> String,
     ) : Interceptor {
         val calls = CopyOnWriteArrayList<PlannerStage>()
@@ -37,6 +38,7 @@ class LiveExecutorTest {
             val content = body.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray
             val current = content.lastOrNull { "image_url" in it.jsonObject }?.jsonObject
             if (!step) {
+                inspectEffort(body.getValue("reasoning").jsonObject.getValue("effort").jsonPrimitive.content)
                 inspectFrame(current?.getValue("image_url")?.jsonPrimitive?.content?.substringAfter(','))
                 inspectDetail(current?.getValue("detail")?.jsonPrimitive?.content)
             }
@@ -66,9 +68,10 @@ class LiveExecutorTest {
         expected: List<Int>,
         inspectFrame: (String?) -> Unit = {},
         inspectDetail: (String?) -> Unit = {},
+        inspectEffort: (String) -> Unit = {},
         answer: (PlannerStage, String) -> String,
     ): LiveUiState = runBlocking {
-        val models = Models(reuse, inspectFrame, inspectDetail, answer)
+        val models = Models(reuse, inspectFrame, inspectDetail, inspectEffort, answer)
         val http = OkHttpClient.Builder().addInterceptor(models).build()
         val planner = StreamingPlanner(http, preferWebSocket = false, reusePlan = reuse)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -373,13 +376,30 @@ class LiveExecutorTest {
         assertEquals("Four selected", state.statusText)
     }
 
+    @Test fun repeatedFailureOfTheSameActionEscalatesOnlyAfterTheSecondMiss() {
+        val base = FakeLiveHelper().apply { strictGenerations = true }
+        val efforts = mutableListOf<String>()
+        val state = exercise("Select the marked row", base, false, listOf(4, 0, 0, 0),
+            inspectEffort = { efforts.add(it) }) { _, _ ->
+            when (efforts.size) {
+                1 -> "click_el 403"
+                2, 3 -> "click_el 404"
+                else -> "ask \"Which row?\""
+            }
+        }
+        assertEquals(listOf("none", "none", "none", "low"), efforts)
+        assertEquals("Which row?", state.statusText)
+        assertFalse(base.actions.any { it.startsWith("click:") })
+    }
+
     @Test fun directPlannerRecoversFromUnknownKeyAndMissingTargetOnUnfamiliarSurface() {
         val base = FakeLiveHelper().apply { strictGenerations = true }
         base.uiElements.add(HelperUiElement(7, "Next folio", "button", centerX = -206, centerY = 18))
         base.onClickStarted = { base.uiElements.add(HelperUiElement(8, "Sheet 2 illuminated", "text")) }
         var turn = 0
+        val efforts = mutableListOf<String>()
         val state = exercise("In Folio Loom, schuif het volgende blad onder de leeslamp",
-            base, false, listOf(4, 0, 0, 2)) { _, text ->
+            base, false, listOf(4, 0, 0, 2), inspectEffort = { efforts.add(it) }) { _, text ->
             when (++turn) {
                 1 -> "press folio_next\npress enter\ndone \"Wrong\""
                 2 -> {
@@ -397,6 +417,7 @@ class LiveExecutorTest {
             }
         }
         assertEquals("Volgend blad", state.statusText)
+        assertEquals(listOf("none", "low", "none", "none", "none"), efforts)
         assertEquals(1, base.actions.count { it.startsWith("click:") })
         assertFalse(base.actions.any { it.startsWith("press:") })
     }
