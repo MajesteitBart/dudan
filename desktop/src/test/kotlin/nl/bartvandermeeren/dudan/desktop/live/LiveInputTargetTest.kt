@@ -90,6 +90,36 @@ class LiveInputTargetTest {
         assertFalse(hit.matches(listed.copy(layer = 0, dialog = ""), 8 to 8))
     }
 
+    @Test fun anOpaqueHitNeedsTheSameSurfaceAndPinnedPixels() = runTest {
+        val guarded = object : LiveHelper by helper {
+            override val capabilities = setOf("target_guard", "target_region")
+        }
+        val canvas = chart.copy(controlType = "custom", name = "Sketch", rect = HelperRect(0, 0, 80, 60))
+        observed = observed.copy(role = "unknown", rect = canvas.rect, name = "", dialog = "")
+        val drag = LiveCommand.Drag(8, 8, 35, 40)
+        suspend fun inspect(el: HelperUiElement, desktop: LiveHelper = guarded) =
+            desktop.plannedInputTarget(drag, frame, listOf(el), null, 31, observation)
+        assertEquals(observed, inspect(canvas))
+        val page = canvas.copy(controlType = "document", runtimeId = 51)
+        stale { guarded.plannedInputTarget(drag, frame, listOf(page, canvas), null, 31, observation) }
+        observed = observed.copy(documents = listOf(51))
+        assertEquals(observed, guarded.plannedInputTarget(drag, frame, listOf(page, canvas), null, 31, observation))
+        stale { inspect(canvas, helper) }
+        stale { inspect(canvas.copy(runtimeId = 24)) }
+        stale { inspect(canvas.copy(hwnd = 21)) }
+        stale { inspect(canvas.copy(layer = 1)) }
+        stale { inspect(canvas.copy(rect = chart.rect)) }
+        stale { inspect(canvas.copy(name = "Delete")) }
+        stale { inspect(chart) }
+        val button = canvas.copy(controlType = "button")
+        observed = observed.copy(name = button.name)
+        assertEquals(observed, guarded.plannedInputTarget(
+            LiveCommand.ClickElement(button.id), frame, listOf(button), 8 to 8, 31, observation,
+        ))
+        observed = observed.copy(inDialog = true)
+        stale { inspect(canvas) }
+    }
+
     @Test fun aLookalikePageOrNewDialogCannotRedeemAPlannedCoordinate() = runTest {
         val page = chart.copy(id = 100, controlType = "document", runtimeId = 100)
         observed = observed.copy(dialog = "", documents = listOf(100))

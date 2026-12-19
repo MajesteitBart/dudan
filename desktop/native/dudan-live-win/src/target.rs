@@ -136,11 +136,24 @@ impl Target {
             .unwrap_or(0)
     }
 
-    fn anchors(&self) -> impl Iterator<Item = (usize, &Node)> {
+    fn opaque_hit(&self) -> bool {
+        let leaf = &self.path[0];
+        self.point.is_some()
+            && leaf.runtime.is_none()
+            && matches!(leaf.role, "" | "custom")
+            && leaf.layer == 0
+            // An untyped leaf can resolve to its document when the
+            // provider omits the custom action pattern. Never walk past
+            // an actual button, link or other actionable ancestor.
+            && (self.control() == 0 || self.path[self.control()].role == "document")
+    }
+
+    fn anchors(&self, surface: bool) -> impl Iterator<Item = (usize, &Node)> {
         let control = self.control();
         let keep_leaf = self.point.is_none() || !self.path[control].allows_hover_repaint();
         self.path.iter().enumerate().filter(move |(i, node)| {
-            *i == control
+            surface
+                || *i == control
                 || *i + 1 == self.path.len()
                 || node.layer != 0
                 || node.role == "document"
@@ -180,12 +193,19 @@ struct Saved<E = IUIAutomationElement> {
     observation: Observation<E>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    Rebind,
+    Native,
+    Pinned,
+}
+
 impl<E> Saved<E> {
     fn compare(
         &self,
         token: u64,
         gen: u64,
-        rebind: bool,
+        proof: Proof,
         current: &Observation<E>,
         same_element: impl Fn(&E, &E) -> bool,
     ) -> Result<(), Rejection> {
@@ -193,7 +213,7 @@ impl<E> Saved<E> {
         let after = &current.target;
         let mismatch = if self.token != token {
             Some(Reason::Token)
-        } else if !(self.gen == gen || rebind && gen > self.gen) {
+        } else if !(self.gen == gen || proof == Proof::Rebind && gen > self.gen) {
             Some(Reason::Gen)
         } else if before.point != after.point {
             Some(Reason::Point)
@@ -218,8 +238,11 @@ impl<E> Saved<E> {
                 target_anchor: None,
             });
         }
-        let old_control = before.control();
-        let new_control = after.control();
+        // Only a pinned pixel check can stand in for a provider-created
+        // leaf with no ID. Keep every enclosing ancestor as an anchor.
+        let surface = proof == Proof::Pinned && before.opaque_hit() && after.opaque_hit();
+        let old_control = if surface { 0 } else { before.control() };
+        let new_control = if surface { 0 } else { after.control() };
         // A decorative icon may repaint in place. A new child under the
         // pointer, even inside a link, can intercept the click.
         if before.point.is_some() && before.path[old_control].allows_hover_repaint() {
@@ -231,8 +254,8 @@ impl<E> Saved<E> {
                 return Err(Reason::Hover.at(Anchor::Leaf));
             }
         }
-        let mut next = after.anchors();
-        for (i, old) in before.anchors() {
+        let mut next = after.anchors(surface);
+        for (i, old) in before.anchors(surface) {
             let anchor = if i == old_control {
                 Anchor::Control
             } else if i + 1 == before.path.len() {
@@ -247,6 +270,12 @@ impl<E> Saved<E> {
             let Some((j, new)) = next.next() else {
                 return Err(Reason::PathLen.at(anchor));
             };
+            if surface && i == 0 {
+                if old.rect != new.rect || !before.point.is_some_and(|p| old.contains(p)) {
+                    return Err(Reason::Rect.at(anchor));
+                }
+                continue;
+            }
             if (i == old_control) != (j == new_control)
                 || old.role != new.role
                 || old.layer != new.layer
@@ -476,7 +505,13 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 } else {
                     job.expected_role
                 };
-                let rebind = job.input.is_none();
+                let proof = if job.input.is_none() {
+                    Proof::Rebind
+                } else if job.view.is_some() {
+                    Proof::Pinned
+                } else {
+                    Proof::Native
+                };
                 let observe = || -> Result<Observation, String> {
                     let current =
                         unsafe { inspector.observe(job.point, role.clone(), job.deadline) }?;
@@ -489,7 +524,7 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                     if previous.gen <= INVALID_THROUGH.load(Ordering::Acquire) {
                         return Err(Reason::Gen.into());
                     }
-                    previous.compare(prior, job.gen, rebind, &current, |a, b| {
+                    previous.compare(prior, job.gen, proof, &current, |a, b| {
                         unsafe { inspector.auto.CompareElements(a, b) }
                             .is_ok_and(|same| same.as_bool())
                     })?;
@@ -739,12 +774,18 @@ mod tests {
         hover.elements.insert(1, 456);
         hover.target.path.insert(3, Node::default());
         hover.elements.insert(3, 789);
-        assert!(saved.compare(7, 42, false, &hover, PartialEq::eq).is_ok());
+        assert!(saved
+            .compare(7, 42, Proof::Native, &hover, PartialEq::eq)
+            .is_ok());
         hover.target.path[1].role = "button";
-        assert!(saved.compare(7, 42, false, &hover, PartialEq::eq).is_err());
+        assert!(saved
+            .compare(7, 42, Proof::Native, &hover, PartialEq::eq)
+            .is_err());
         hover.target.path[1].role = "";
         hover.target.path[3].layer = 1;
-        assert!(saved.compare(7, 42, false, &hover, PartialEq::eq).is_err());
+        assert!(saved
+            .compare(7, 42, Proof::Native, &hover, PartialEq::eq)
+            .is_err());
     }
 
     #[test]
@@ -767,7 +808,9 @@ mod tests {
             height: 16,
         };
         assert_eq!(hover.target.control(), 1);
-        assert!(saved.compare(7, 42, false, &hover, PartialEq::eq).is_err());
+        assert!(saved
+            .compare(7, 42, Proof::Native, &hover, PartialEq::eq)
+            .is_err());
     }
 
     #[test]
@@ -783,7 +826,7 @@ mod tests {
                 observation: row,
             };
             assert!(saved
-                .compare(7, 42, false, &saved.observation, PartialEq::eq)
+                .compare(7, 42, Proof::Native, &saved.observation, PartialEq::eq)
                 .is_ok());
             let mut hover = chart();
             hover.target.path[1].role = role;
@@ -796,7 +839,9 @@ mod tests {
             };
             assert!(icon.contains((-40, 12)));
             assert_eq!(hover.target.control(), 1);
-            assert!(saved.compare(7, 42, false, &hover, PartialEq::eq).is_err());
+            assert!(saved
+                .compare(7, 42, Proof::Native, &hover, PartialEq::eq)
+                .is_err());
         }
     }
 
@@ -807,8 +852,11 @@ mod tests {
             gen: 42,
             observation: chart(),
         };
-        let matches =
-            |new: &Observation<u32>| saved.compare(7, 42, false, new, PartialEq::eq).is_ok();
+        let matches = |new: &Observation<u32>| {
+            saved
+                .compare(7, 42, Proof::Native, new, PartialEq::eq)
+                .is_ok()
+        };
         assert!(matches(&chart()));
         for i in 1..5 {
             let mut changed = chart();
@@ -835,7 +883,7 @@ mod tests {
         let mut current = chart();
         current.target.path[3].name = "Private title".into();
         let failure = saved
-            .compare(7, 42, false, &current, PartialEq::eq)
+            .compare(7, 42, Proof::Native, &current, PartialEq::eq)
             .unwrap_err();
         assert_eq!(failure, Reason::AnchorName.at(Anchor::Document));
         let wire = json!(crate::protocol::Response::err(Some(18), failure));
@@ -859,6 +907,65 @@ mod tests {
     }
 
     #[test]
+    fn a_canvas_can_rebuild_its_opaque_hit_but_cannot_replace_its_owner() {
+        let surface = |role: &'static str| {
+            let mut canvas = chart();
+            canvas.target.path.remove(0);
+            canvas.elements.remove(0);
+            canvas.target.path[0].role = role;
+            // A disabled or missing action pattern can flip a provider's
+            // description between "unknown" and "custom".
+            canvas.target.path[1].layer = 0;
+            canvas.target.path[2].runtime = Some(80);
+            canvas
+        };
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: surface(""),
+        };
+        let mut next = surface("custom");
+        next.elements[0] = 90;
+        next.target.path[0].name.clear();
+        let matches = |now: &Observation<u32>| {
+            saved
+                .compare(7, 42, Proof::Pinned, now, PartialEq::eq)
+                .is_ok()
+        };
+        assert!(saved
+            .compare(7, 42, Proof::Native, &next, PartialEq::eq)
+            .is_err());
+        assert!(saved
+            .compare(7, 43, Proof::Rebind, &next, PartialEq::eq)
+            .is_err());
+        assert!(matches(&next));
+        next.target.path[0].rect.width -= 1;
+        assert!(!matches(&next));
+        next.target.path[0].rect.width += 1;
+        next.target.path[0].runtime = Some(71);
+        assert!(!matches(&next));
+        next.target.path[0].runtime = None;
+        next.target.path[0].role = "button";
+        assert!(!matches(&next));
+        next.target.path[0].role = "";
+        assert!(matches(&next));
+        next.target.path[1].layer = 1;
+        assert!(!matches(&next));
+        next.target.path[1].layer = 0;
+        next.elements[1] += 1;
+        assert!(!matches(&next));
+        next.elements[1] -= 1;
+        next.target.path[2].runtime = Some(81);
+        assert!(!matches(&next));
+        next.target.path[2].runtime = Some(80);
+        next.target.root += 1;
+        assert!(!matches(&next));
+        next.target.root -= 1;
+        next.target.foreground += 1;
+        assert!(!matches(&next));
+    }
+
+    #[test]
     fn focused_button_can_reflow_without_retargeting_a_key() {
         let saved = Saved {
             token: 7,
@@ -870,7 +977,10 @@ mod tests {
         rect.x += 1;
         rect.y -= 2;
         rect.width += 8;
-        assert_eq!(saved.compare(7, 42, false, &next, PartialEq::eq), Ok(()));
+        assert_eq!(
+            saved.compare(7, 42, Proof::Native, &next, PartialEq::eq),
+            Ok(())
+        );
         assert!(!Input::Press.needs_region(&next.target.path[0]));
         assert!(Input::Typing.needs_region(&next.target.path[0]));
         assert!(Input::Down((-40, 12), None).needs_region(&next.target.path[0]));
@@ -896,8 +1006,11 @@ mod tests {
             gen: 42,
             observation: focused_button(),
         };
-        let failure =
-            |now: &Observation<u32>| saved.compare(7, 42, false, now, PartialEq::eq).unwrap_err();
+        let failure = |now: &Observation<u32>| {
+            saved
+                .compare(7, 42, Proof::Native, now, PartialEq::eq)
+                .unwrap_err()
+        };
         let mut next = focused_button();
         next.target.path[0].focused = false;
         assert_eq!(failure(&next).target_reason, Reason::Focus);
@@ -942,7 +1055,7 @@ mod tests {
             saved.compare(
                 7,
                 guard.current_gen(),
-                false,
+                Proof::Native,
                 &focused_button(),
                 PartialEq::eq,
             )
@@ -966,15 +1079,29 @@ mod tests {
         let mut next = chart();
         next.target.point = None;
         next.target.path[0].focused = true;
-        assert!(saved.compare(7, 42, false, &next, PartialEq::eq).is_ok());
-        assert!(saved.compare(8, 42, false, &next, PartialEq::eq).is_err());
-        assert!(saved.compare(7, 43, false, &next, PartialEq::eq).is_err());
-        assert!(saved.compare(7, 43, true, &next, PartialEq::eq).is_ok());
+        assert!(saved
+            .compare(7, 42, Proof::Native, &next, PartialEq::eq)
+            .is_ok());
+        assert!(saved
+            .compare(8, 42, Proof::Native, &next, PartialEq::eq)
+            .is_err());
+        assert!(saved
+            .compare(7, 43, Proof::Native, &next, PartialEq::eq)
+            .is_err());
+        assert!(saved
+            .compare(7, 43, Proof::Rebind, &next, PartialEq::eq)
+            .is_ok());
         next.target.read_only = Some(true);
-        assert!(saved.compare(7, 42, false, &next, PartialEq::eq).is_err());
+        assert!(saved
+            .compare(7, 42, Proof::Native, &next, PartialEq::eq)
+            .is_err());
         next.target.read_only = None;
         next.elements[0] = 900;
-        assert!(saved.compare(7, 43, true, &next, PartialEq::eq).is_err());
-        assert!(saved.compare(7, 42, false, &next, PartialEq::eq).is_err());
+        assert!(saved
+            .compare(7, 43, Proof::Rebind, &next, PartialEq::eq)
+            .is_err());
+        assert!(saved
+            .compare(7, 42, Proof::Native, &next, PartialEq::eq)
+            .is_err());
     }
 }
