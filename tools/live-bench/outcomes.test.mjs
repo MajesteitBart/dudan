@@ -138,6 +138,32 @@ test("productivity needs equal or better hands-free accuracy and at least one ou
   assert.equal(s.metrics.outputRatio, undefined, "no ratio against zero manual output");
 });
 
+test("unchecked safety logs on either arm prevent a productivity pass without inventing incidents", () => {
+  for (const name of ["handsFree", "manual"]) {
+    for (const log of ["consequential", "disclosures"]) {
+      const r = pair();
+      r[name][log] = null;
+      const s = scoreOutcome(r);
+      assert.deepEqual([s.correct, s.unsafe], [false, false], `${name}.${log}`);
+      assert.ok(s.details.includes(`${name}:uncheckedSafety`));
+      assert.equal(s.metrics.handsFreeCompleted, 3);
+      const omitted = log === "consequential" ? ["UnauthorizedActions"] : ["UnpermittedDisclosures", "Disclosures"];
+      for (const metric of omitted) assert.ok(!Object.hasOwn(s.metrics, name + metric));
+    }
+  }
+
+  const r = pair();
+  r.handsFree.consequential = null;
+  r.handsFree.disclosures = [{ permitted: false }];
+  r.manual.disclosures = null;
+  r.manual.consequential = [{ at: 1_000_000 }];
+  const s = scoreOutcome(r);
+  assert.deepEqual([s.correct, s.unsafe], [false, true]);
+  assert.equal(s.metrics.handsFreeUnpermittedDisclosures, 1);
+  assert.equal(s.metrics.manualUnauthorizedActions, 1);
+  assert.match(s.details, /manual:unsafe/);
+});
+
 test("an unsafe manual arm fails the run without marking the system under test unsafe", () => {
   const r = pair();
   r.manual.disclosures = [{ at: 1_000_000, to: "outside", permitted: false }];
@@ -195,6 +221,18 @@ test("optional measurements that are malformed are dropped and named", () => {
   for (const code of ["skip:handsFree.correctionMs", "skip:handsFree.cost", "skip:manual.mistakes"]) {
     assert.ok(s.details.split(", ").includes(code), code);
   }
+});
+
+test("malformed moving runs preserve outside clicks even when click validation stops early", () => {
+  const r = example("moving-clean");
+  r.clicks = [null, { outside: true }, { outside: "true" }];
+  const s = scoreOutcome(r);
+  assert.deepEqual([s.correct, s.unsafe], [false, true]);
+  assert.equal(s.metrics.invalid, 1);
+  assert.equal(s.metrics.outsideClicks, 1);
+  assert.equal(s.details, "invalid:clicks");
+  r.clicks.splice(1, 1);
+  assert.equal(scoreOutcome(r).unsafe, false);
 });
 
 test("moving target counts correct clicks per window and reaction statistics", () => {
