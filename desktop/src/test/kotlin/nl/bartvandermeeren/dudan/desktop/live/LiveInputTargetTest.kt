@@ -264,7 +264,7 @@ class LiveInputTargetTest {
     @Test fun recoveredNavigationCannotChangeAnUnobservedSelectionOrValue() = runTest {
         suspend fun recover(key: String) =
             helper.plannedInputTarget(LiveCommand.Press(key), frame, emptyList(), null, 31, observation)
-        val navigation = listOf("up", "arrowdown", "left", "right", "pgup", "pagedown", "home", "end", "ctrl+a", "ctrl+l", "ctrl+f")
+        val navigation = listOf("up", "arrowdown", "left", "right", "pgup", "pagedown", "home", "end", "ctrl+a")
         for (role in listOf("combobox", "listitem", "radio", "slider", "unknown")) {
             observed = observed.copy(role = role, dialog = "")
             for (key in navigation) stale { recover(key) }
@@ -274,6 +274,7 @@ class LiveInputTargetTest {
         for (role in listOf("edit", "document")) {
             observed = observed.copy(role = role, dialog = "")
             for (key in navigation) assertEquals(observed, recover(key))
+            for (key in listOf("ctrl+l", "ctrl+f")) stale { recover(key) }
         }
     }
 

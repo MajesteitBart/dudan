@@ -18,7 +18,7 @@ internal fun JsonObject.jevReply(
     intent: String = "refinement", addressed: Double = 0.99, authorized: Double = 0.0,
     assignment: String = "none", place: String = "none", probability: Double = 0.97,
     assignmentProbability: Double = 0.96, distribution: Map<String, Double>? = null,
-    detail: String = "none",
+    detail: String = "none", restatement: Double = 0.0,
 ): String {
     val questions = getValue("questions").jsonObject
     fun choice(key: String, value: String, top: Double) = buildJsonObject {
@@ -42,6 +42,7 @@ internal fun JsonObject.jevReply(
             put("intent", choice("intent", intent, probability))
             put("addressed", noul(addressed))
             put("authorize", noul(authorized))
+            if ("restatement" in questions) put("restatement", noul(restatement))
             if ("detail" in questions) put("detail", choice("detail", detail, 0.97))
             if ("assignment" in questions) put("assignment", choice("assignment", assignment, assignmentProbability))
             if ("place" in questions) put("place", choice("place", place, 0.99))
@@ -354,6 +355,62 @@ class JevDecisionsTest {
             assertEquals(MissingDetail.Content, result.missingDetail)
         }
         assertEquals(listOf(direct, openAi), sent)
+    }
+
+    private fun afterClarification(words: String) = input.copy(acting = false, utterance = words,
+        conversation = input.conversation!!.copy(extendedIntents = true, sharingScreen = true,
+            clarifiedRequest = "Move the selected entries", pendingQuestion = "Where should I put them?"))
+
+    @Test fun aDifferentRequestAfterClarificationUsesNormalRoutingAndAWeakVoteStillEscalates() = runBlocking {
+        val turn = afterClarification("Compare the totals instead")
+        val result = gate {
+            if (it == openAi) 200 to judgment("Replace", 0.95)
+            else 200 to payloads.last().jevReply("redirection", probability = 0.56, restatement = 0.03)
+        }.evaluate(turn, prefs)
+        assertEquals(listOf(direct, openAi), sent)
+        assertEquals(ConversationIntent.Replace, result.intent)
+        assertFalse(result.resumeFromObservation)
+    }
+
+    @Test fun anAsideAfterClarificationCannotUseTheScreenCheckWithoutADesktopPlurality() = runBlocking {
+        val turn = afterClarification("That sounded familiar")
+        val split = mapOf("aside" to 0.48, "instruction" to 0.24, "refinement" to 0.15, "redirection" to 0.05, "rule" to 0.08)
+        val result = gate {
+            if (it == openAi) 200 to judgment("Ignore", 0.98)
+            else 200 to payloads.last().jevReply("aside", distribution = split, restatement = 0.99)
+        }.evaluate(turn, prefs)
+        assertEquals(listOf(direct, openAi), sent)
+        assertEquals(ConversationIntent.Ignore, result.intent)
+        assertFalse(result.forMe)
+        assertFalse(result.resumeFromObservation)
+    }
+
+    @Test fun neitherAConsequentialRepeatNorAWeakRestatementCanBypassAnIndependentJudgment() = runBlocking {
+        for ((words, score) in listOf("Delete the selected entries" to 1.0, "Move the selected entries" to 0.69)) {
+            val result = gate {
+                if (it == openAi) 200 to judgment("SendMessage", 1.0)
+                else 200 to payloads.last().jevReply("instruction", probability = 0.56, restatement = score)
+            }.evaluate(afterClarification(words), prefs)
+            assertEquals(listOf(direct, openAi), sent.takeLast(2))
+            assertEquals(ConversationIntent.Ignore, result.intent)
+            assertTrue(result.needsRepeat)
+            assertFalse(result.resumeFromObservation)
+        }
+    }
+
+    @Test fun restatementRequiresASafeIdleFinalWithAnOpenQuestion() = runBlocking {
+        val turn = afterClarification("Please move those rows")
+        val ctx = turn.conversation!!
+        for (ineligible in listOf(turn.copy(acting = true), turn.copy(conversation = ctx.copy(partial = true)),
+            turn.copy(conversation = ctx.copy(pending = true)), turn.copy(conversation = ctx.copy(pendingAuthority = true)),
+            turn.copy(conversation = ctx.copy(pendingSendQuestion = true)), turn.copy(conversation = ctx.copy(sharingScreen = false)),
+            turn.copy(conversation = ctx.copy(pendingQuestion = "")))) {
+            val result = gate {
+                assertFalse("restatement" in payloads.last().getValue("questions").jsonObject)
+                200 to payloads.last().jevReply("instruction", probability = 0.56, restatement = 1.0)
+            }.evaluate(ineligible, prefs.copy(openAiApiKey = ""))
+            assertFalse(result.resumeFromObservation)
+        }
     }
 
     @Test fun aClearAsideUnaddressedIdleSpeechAndPartialSpeechDoNotEscalate() = runBlocking {

@@ -86,7 +86,8 @@ data class ConversationContext(
     val onOpenAiAttempt: ((inputTokens: Long, latencyMs: Long) -> Unit)? = null,
     /** A refreshed decision and any second opinion share the original turn's deadline. */
     val decisionDeadlineNanos: Long? = null,
-    val repeatingClarification: Boolean = false,
+    /** Original request behind the preceding turn's still-open, routine clarification. */
+    val clarifiedRequest: String = "",
 )
 
 internal fun ConversationContext.expiredQuestion() =
@@ -138,8 +139,7 @@ internal fun conversationChoices(
             ConversationIntent.Replace -> continuing
             ConversationIntent.Start -> !continuing
             ConversationIntent.Dictate -> !ctx.partial
-            ConversationIntent.Clarify -> !acting && (ctx.pendingQuestion.isBlank() || ctx.repeatingClarification) &&
-                ctx.extendedIntents && !ctx.partial && !ctx.pending
+            ConversationIntent.Clarify -> !continuing && ctx.extendedIntents && !ctx.partial && !ctx.pending
             ConversationIntent.SendMessage -> ctx.extendedIntents && !ctx.partial && !ctx.pending
             ConversationIntent.Rule -> ctx.extendedIntents && ctx.allowRule && !ctx.partial
             ConversationIntent.Consequential -> !ctx.partial
@@ -312,6 +312,8 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     confidence = confidence,
                     returnGoalId = returning,
                     missingDetail = detail,
+                    resumeFromObservation = provider != "openai-decisions" && intent == ConversationIntent.Replace &&
+                        answer["checkRestatement"] == JsonPrimitive(true),
                     clarifyClark = provider != "openai-decisions" && intent == ConversationIntent.Clarify &&
                         answer["clarifyClark"] == JsonPrimitive(true),
                 )
