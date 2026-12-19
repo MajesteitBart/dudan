@@ -144,6 +144,7 @@ data class DecisionOutput(
     /** Keep the original confidence even when an independent judgment changes the route. */
     val secondOpinionConfidence: Double? = null,
     val secondOpinionIntent: ConversationIntent? = null,
+    val missingDetail: MissingDetail? = null,
 )
 
 interface DecisionBackend {

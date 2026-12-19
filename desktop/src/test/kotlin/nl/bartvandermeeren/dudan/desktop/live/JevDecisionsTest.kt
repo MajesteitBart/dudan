@@ -17,7 +17,8 @@ import org.junit.rules.TemporaryFolder
 internal fun JsonObject.jevReply(
     intent: String = "refinement", addressed: Double = 0.99, authorized: Double = 0.0,
     assignment: String = "none", place: String = "none", probability: Double = 0.97,
-    assignmentProbability: Double = 0.96,
+    assignmentProbability: Double = 0.96, distribution: Map<String, Double>? = null,
+    detail: String = "none",
 ): String {
     val questions = getValue("questions").jsonObject
     fun choice(key: String, value: String, top: Double) = buildJsonObject {
@@ -26,7 +27,13 @@ internal fun JsonObject.jevReply(
         put("choice", value)
         put("confidence", 0.91)
         putJsonObject("probabilities") {
-            options.forEach { put(it, if (it == value) top else (1.0 - top) / (options.size - 1)) }
+            options.forEach {
+                put(it, when {
+                    key == "intent" && distribution != null -> distribution[it] ?: 0.0
+                    it == value -> top
+                    else -> (1.0 - top) / (options.size - 1)
+                })
+            }
         }
     }
     fun noul(p: Double) = buildJsonObject { put("type", "noul"); put("noul", p) }
@@ -35,6 +42,7 @@ internal fun JsonObject.jevReply(
             put("intent", choice("intent", intent, probability))
             put("addressed", noul(addressed))
             put("authorize", noul(authorized))
+            if ("detail" in questions) put("detail", choice("detail", detail, 0.97))
             if ("assignment" in questions) put("assignment", choice("assignment", assignment, assignmentProbability))
             if ("place" in questions) put("place", choice("place", place, 0.99))
         }
@@ -223,7 +231,8 @@ class JevDecisionsTest {
         )) {
             val result = gate {
                 if (it == openAi) 200 to judgment("Correct", 0.94)
-                else 200 to jev(intent, addressed = addressed, probability = probability)
+                else 200 to payloads.last().jevReply(intent, addressed = addressed,
+                    distribution = mapOf(intent to probability, "aside" to (1.0 - probability)))
             }.evaluate(input, prefs)
             assertEquals(ConversationIntent.Correct, result.intent)
             assertEquals(listOf(direct, openAi), sent.takeLast(2))
@@ -232,6 +241,119 @@ class JevDecisionsTest {
         assertEquals(ConversationIntent.SideTalk, aside.intent)
         assertFalse(aside.needsRepeat)
         assertEquals(9, sent.size)
+    }
+
+    @Test fun anIdleImperativeCanStartEvenWhenTheDesktopChoicesSplitTheVote() = runBlocking {
+        val idle = input.copy(acting = false, utterance = "Dudan make a rectangle in the center of this empty canvas")
+        val result = gate {
+            200 to payloads.last().jevReply("instruction", addressed = 0.70,
+                distribution = mapOf("instruction" to 0.40, "refinement" to 0.20, "redirection" to 0.10, "aside" to 0.30))
+        }.evaluate(idle, prefs)
+        assertEquals(ConversationIntent.Start, result.intent)
+        assertEquals(0.40, result.confidence!!, 0.0001)
+        assertEquals(listOf(direct), sent)
+    }
+
+    @Test fun theTopDesktopChoiceStillDeterminesWhetherToKeepOrFenceTheOldGoal() = runBlocking {
+        val turn = input.copy(acting = false, conversation = input.conversation!!.copy(pendingQuestion = "Which part?"))
+        for ((winner, expected) in listOf("refinement" to ConversationIntent.Correct,
+            "instruction" to ConversationIntent.Replace, "redirection" to ConversationIntent.Replace)) {
+            val other = if (winner == "instruction") "refinement" else "instruction"
+            val result = gate {
+                200 to payloads.last().jevReply(winner, distribution = mapOf(winner to 0.45, other to 0.40, "aside" to 0.15))
+            }.evaluate(turn, prefs)
+            assertEquals(expected, result.intent)
+            assertEquals(ActionRisk.Safe, result.risk)
+            assertEquals(ConversationState.Outcome.Acted, result.outcome())
+        }
+        assertEquals(List(3) { direct }, sent)
+    }
+
+    @Test fun aLeadingAsideCanOnlyBeOutweighedOnAnIdleFinalWithoutAnAuthorizationConflict() = runBlocking {
+        val local = prefs.copy(openAiApiKey = "")
+        val idle = input.copy(acting = false)
+        for (winner in listOf("aside", "no_match")) {
+            val split = mapOf(winner to 0.28, "instruction" to 0.27, "refinement" to 0.24, "redirection" to 0.21)
+            val backend = gate { 200 to payloads.last().jevReply(winner, distribution = split) }
+            val acting = backend.evaluate(input, local)
+            assertEquals(ConversationIntent.Ignore, acting.intent)
+            assertEquals(ConversationState.Outcome.Repeat, acting.outcome())
+            assertEquals(ConversationIntent.Start, backend.evaluate(idle, local).intent)
+            val partial = idle.copy(conversation = idle.conversation!!.copy(partial = true))
+            assertEquals(ConversationIntent.Ignore, backend.evaluate(partial, local).intent)
+            assertTrue(backend.evaluate(idle.copy(utterance = "Delete both copies"), local).needsRepeat)
+            val conflict = gate { 200 to payloads.last().jevReply(winner, authorized = 1.0, distribution = split) }
+            assertTrue(conflict.evaluate(idle, local).needsRepeat)
+        }
+    }
+
+    @Test fun aSplitRedirectionWaitsUntilTheFinalBeforeFencingWork() = runBlocking {
+        val backend = gate {
+            200 to payloads.last().jevReply("redirection",
+                distribution = mapOf("redirection" to 0.45, "instruction" to 0.40, "aside" to 0.15))
+        }
+        val partial = input.copy(conversation = input.conversation!!.copy(partial = true))
+        val interim = backend.evaluate(partial, prefs)
+        assertEquals(StableClausePolicy.Effect.Wait, StableClausePolicy.effect(interim, acting = true))
+        assertFalse(interim.needsRepeat)
+        assertEquals(ConversationIntent.Replace, backend.evaluate(input, prefs).intent)
+        assertEquals(listOf(direct, direct), sent)
+    }
+
+    @Test fun aSplitDesktopVoteOnlyWithdrawsPendingAuthority() = runBlocking {
+        val ctx = input.conversation!!
+        val backend = gate {
+            200 to payloads.last().jevReply("refinement",
+                distribution = mapOf("refinement" to 0.45, "instruction" to 0.40, "aside" to 0.15))
+        }
+        for (pending in listOf(ctx.copy(pending = true), ctx.copy(pendingSendQuestion = true), ctx.copy(pendingAuthority = true))) {
+            val result = backend.evaluate(input.copy(conversation = pending), prefs)
+            assertEquals(ConversationIntent.Cancel, result.intent)
+            assertEquals(StableClausePolicy.Effect.Withdraw, StableClausePolicy.effect(result, acting = true))
+        }
+        assertEquals(List(3) { direct }, sent)
+    }
+
+    @Test fun unrelatedChoicesCannotContributeToDesktopActionOrBorrowItsProbability() = runBlocking {
+        val turn = input.copy(conversation = input.conversation!!.copy(extendedIntents = true, pendingQuestion = "Which part?"))
+        val local = prefs.copy(openAiApiKey = "")
+        for (excluded in listOf("send", "consequential", "return", "rule", "clark", "both", "pause_assignment", "dictation")) {
+            for ((winner, other) in listOf(excluded to "instruction", "instruction" to excluded)) {
+                val result = gate {
+                    200 to payloads.last().jevReply(winner, authorized = if (winner == "send") 1.0 else 0.0, place = "p0",
+                        distribution = mapOf(winner to 0.50, other to 0.40, "aside" to 0.10))
+                }.evaluate(turn, local)
+                assertTrue("$winner and $other", result.intent in setOf(ConversationIntent.Ignore, ConversationIntent.Clarify))
+                assertNull(result.returnGoalId)
+                assertNull(result.assignmentId)
+                assertNull(result.ruleUtterance)
+            }
+        }
+    }
+
+    @Test fun anIdleRequestWithoutAMissingDetailGetsAnIndependentJudgmentInsteadOfAGenericQuestion() = runBlocking {
+        val idle = input.copy(acting = false, conversation = input.conversation!!.copy(extendedIntents = true))
+        val result = gate {
+            if (it == openAi) 200 to judgment("Start", 0.96)
+            else 200 to payloads.last().jevReply("instruction", probability = 0.55, detail = "none")
+        }.evaluate(idle, prefs)
+        assertEquals(ConversationIntent.Start, result.intent)
+        assertEquals(listOf(direct, openAi), sent)
+        assertNull(result.missingDetail)
+    }
+
+    @Test fun bothProvidersNameTheSameSpecificGapInAnIncompleteRequest() = runBlocking {
+        val idle = input.copy(acting = false, conversation = input.conversation!!.copy(extendedIntents = true))
+        val backend = gate {
+            if (it == openAi) 200 to judgment("ClarifyContent", 0.96)
+            else 200 to payloads.last().jevReply("dictation", probability = 0.58, detail = "Content")
+        }
+        for (provider in listOf(ConversationProvider.Automatic, ConversationProvider.OpenAi)) {
+            val result = backend.evaluate(idle, prefs.copy(conversationProvider = provider))
+            assertEquals(ConversationIntent.Clarify, result.intent)
+            assertEquals(MissingDetail.Content, result.missingDetail)
+        }
+        assertEquals(listOf(direct, openAi), sent)
     }
 
     @Test fun aClearAsideUnaddressedIdleSpeechAndPartialSpeechDoNotEscalate() = runBlocking {
@@ -439,7 +561,8 @@ class JevDecisionsTest {
     }
 
     @Test fun weakRefinementsLeaveWorkAndPendingQuestionsAloneAndOnlyClarifyWhenIdle() = runBlocking {
-        val weak = gate { if (it == openAi) 200 to judgment("Correct", 0.53) else 200 to jev("refinement", probability = 0.6) }
+        val weak = gate { if (it == openAi) 200 to judgment("Correct", 0.53)
+            else 200 to payloads.last().jevReply("refinement", probability = 0.6, detail = "Target") }
         val ctx = input.conversation!!
         val clause = input.copy(conversation = ctx.copy(partial = true, stableClause = input.utterance))
         for (turn in listOf(input, clause, clause.copy(acting = false),

@@ -14,7 +14,7 @@ enum class ConversationIntent(val description: String) {
     Retarget("The intended recipient or content of a pending action changed. Withdraw the old target immediately, even during partial speech. Never send."),
     ReadOnly("View, search or inspect existing information without modifying or submitting anything. Sensitive terms describe the subject of the request."),
     Ignore("Aside, acknowledgement, venting, thinking aloud, incomplete or ambiguous speech. Never pause active work for an aside."),
-    Clarify("The speaker is clearly asking Dudan to act but the request is incomplete or the target is unclear. Never for background speech."),
+    Clarify("An essential detail is missing from a clear request to Dudan."),
     SendMessage("The speaker explicitly instructs Dudan to send one chat message or email now. Never choose for drafting, typing, quoting, talking about sending, scheduled sends, payments, posting, or any other operation."),
     Start("A new desktop instruction while idle, including navigation."),
     Replace("Stop the ongoing desktop goal and switch to a different task. No special words are required."),
@@ -35,6 +35,24 @@ enum class ConversationIntent(val description: String) {
     Rule("Define, finish, list, change or remove temporary rules, filters or shortcuts, including incomplete rule introductions, approval events, Clark replies and finger snaps. Never execute the action being defined. Exclude dictation, asides and examples."),
     ApprovalAllow("User explicitly confirms or approves the pending consequential action."),
     ApprovalDeny("User explicitly refuses or denies the pending consequential action."),
+}
+
+/** Providers identify a missing detail. Only local, bilingual copy can become a question. */
+enum class MissingDetail(val description: String, val en: String, val nl: String) {
+    Target("Which item or window the speaker means is unclear.",
+        "Which item or window do you mean?", "Welk item of venster bedoel je?"),
+    Destination("A destination or position is missing.", "Where should I put it?", "Waar moet ik het plaatsen?"),
+    Content("The text to enter is missing.", "What text should I enter?", "Welke tekst moet ik invullen?"),
+    Scope("It is unclear which parts to include.", "Which parts should I include?", "Welke onderdelen moet ik meenemen?"),
+    Operation("The target is clear but the change is missing.",
+        "Which part should change, and how?", "Welk onderdeel moet ik veranderen en hoe?"),
+    Delivery("It is unclear whether to draft or send a message.",
+        "Should I draft the message or send it now?", "Wil je een concept of wil je het bericht nu versturen?"),
+    Permission("It is unclear whether to perform an external action or just explain it.",
+        "Should I make the change or just show you how?", "Zal ik de wijziging uitvoeren of alleen laten zien hoe het moet?");
+
+    val choice get() = if (this == Target) "Clarify" else "Clarify$name"
+    val concernsAuthority get() = this == Delivery || this == Permission
 }
 
 data class ConversationContext(
@@ -68,6 +86,7 @@ data class ConversationContext(
     val onOpenAiAttempt: ((inputTokens: Long, latencyMs: Long) -> Unit)? = null,
     /** A refreshed decision and any second opinion share the original turn's deadline. */
     val decisionDeadlineNanos: Long? = null,
+    val repeatingClarification: Boolean = false,
 )
 
 internal fun ConversationContext.expiredQuestion() =
@@ -119,7 +138,8 @@ internal fun conversationChoices(
             ConversationIntent.Replace -> continuing
             ConversationIntent.Start -> !continuing
             ConversationIntent.Dictate -> !ctx.partial
-            ConversationIntent.Clarify -> !continuing && ctx.extendedIntents && !ctx.partial && !ctx.pending
+            ConversationIntent.Clarify -> !acting && (ctx.pendingQuestion.isBlank() || ctx.repeatingClarification) &&
+                ctx.extendedIntents && !ctx.partial && !ctx.pending
             ConversationIntent.SendMessage -> ctx.extendedIntents && !ctx.partial && !ctx.pending
             ConversationIntent.Rule -> ctx.extendedIntents && ctx.allowRule && !ctx.partial
             ConversationIntent.Consequential -> !ctx.partial
@@ -130,7 +150,9 @@ internal fun conversationChoices(
             ConversationIntent.WholeScreenQuestion -> ctx.sharingScreen && !continuing && !ctx.partial && !ctx.pending
             else -> !ctx.partial
         }
-        if (allowed) put(intent.name, intent.description)
+        if (allowed && intent == ConversationIntent.Clarify) {
+            MissingDetail.entries.forEach { put(it.choice, it.description) }
+        } else if (allowed) put(intent.name, intent.description)
     }
 
     if (!named && !ctx.partial) {
@@ -214,7 +236,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                 if ("SendMessage" in choices) {
                     appendLine("A recipient or content change must be Retarget. Use SendMessage only for a clear request from the speaker to send a message now. An explicit send request takes precedence over Consequential. Background speech and unclear addressees are Ignore.")
                     if (ctx.pendingSendQuestion) appendLine("The speaker already requested one immediate send. Use SendMessage also for an answer that clearly fills in missing details and keeps that send request. If the speaker withdraws or questions sending, choose Cancel, Correct or Replace instead.")
-                    if ("Clarify" in choices) appendLine("For an unclear request directed to you choose Clarify.")
+                    if ("Clarify" in choices) appendLine("Only choose a Clarify option if you can identify a required missing detail. If the screen can resolve it, choose the desktop action. Never clarify background speech.")
                 }
                 if (ctx.pendingQuestion.isNotBlank()) {
                     appendLine("Pending desktop question (context only): ${JsonPrimitive(ctx.pendingQuestion.take(500))}")
@@ -255,7 +277,12 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     ?: answer["confidence"]?.jsonPrimitive?.doubleOrNull
                 require(confidence == null || confidence in 0.0..1.0)
                 val returning = if (value.startsWith("Return")) ctx.previousGoals[value.removePrefix("Return").toInt()].first else null
-                val choice = if (returning != null) ClarkChoice(ConversationIntent.Replace) else clarkChoice(value, ctx)
+                val detail = MissingDetail.entries.firstOrNull { it.choice == value }
+                val choice = when {
+                    returning != null -> ClarkChoice(ConversationIntent.Replace)
+                    detail != null -> ClarkChoice(ConversationIntent.Clarify)
+                    else -> clarkChoice(value, ctx)
+                }
                 val intent = choice.intent
                 val clarkPart = when (intent) {
                     ConversationIntent.Both -> split?.first
@@ -284,6 +311,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     needsRepeat = provider != "openai-decisions" && answer["needsRepeat"] == JsonPrimitive(true),
                     confidence = confidence,
                     returnGoalId = returning,
+                    missingDetail = detail,
                     clarifyClark = provider != "openai-decisions" && intent == ConversationIntent.Clarify &&
                         answer["clarifyClark"] == JsonPrimitive(true),
                 )
