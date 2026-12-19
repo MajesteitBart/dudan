@@ -302,7 +302,7 @@ class LiveLivenessTest {
 
     @Test fun recoveredDecisionsCannotResolveAnApprovalOrActOnAnAuthorizationScore() = runTest {
         val decisions = listOf(ConversationIntent.ApprovalAllow, ConversationIntent.ApprovalDeny,
-            ConversationIntent.Decline, ConversationIntent.Cancel, ConversationIntent.Consequential, ConversationIntent.SendMessage,
+            ConversationIntent.Decline, ConversationIntent.Cancel, ConversationIntent.Hold, ConversationIntent.Consequential, ConversationIntent.SendMessage,
             ConversationIntent.Start)
         var index = 0
         val session = begin(sharing = true) {

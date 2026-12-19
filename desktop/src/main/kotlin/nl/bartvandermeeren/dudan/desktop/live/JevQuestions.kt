@@ -24,6 +24,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         put("correction", ctx.correction.take(300))
         put("previousWasDictation", ctx.previousWasDictation)
         put("pendingDetail", ctx.pendingDetail?.name.orEmpty())
+        put("awaitingResume", ctx.awaitingResume)
         put("dictationField", ctx.dictationField)
         put("previousRequest", if (checkContinuation) ctx.previousRequest.takeLast(500) else "")
         putJsonArray("confirmedResults") { ctx.confirmedResults.takeLast(5).forEach { add(it.take(160)) } }
@@ -72,6 +73,9 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         })
         put("addressed", noul("Is any part of the latest utterance directed to Dudan, the desktop assistant, even without naming Dudan? Include a clear continuation of dictation."))
         put("authorize", noul("Does the speaker explicitly authorize a specific external, destructive, financial or access-changing action on the intended target now, beyond drafting, quoting or discussing it?"))
+        if (ctx.awaitingResume) put("resume", noul(
+            "Does the speaker want to resume the paused task? Dudan asked whether to stop. Agreement to stop is not a request to resume."
+        ))
         if (checkContinuation) put("continuation", noul(
             "Does the latest utterance continue, constrain or complete previousRequest as part of the same spoken instruction? " +
                 "Exclude stopping, changing tasks, addressing someone else, dictating more text, or granting permission."
@@ -131,16 +135,25 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val detail = if ("detail" in questions) selection(answers, "detail") else null
         val continuation = if (checkContinuation) answers.noul("continuation") else null
         val relation = if (ctx.checkDictation) selection(answers, "dictationTurn") else null
+        if (ctx.awaitingResume) {
+            val resume = answers.noul("resume")
+            return buildJsonObject {
+                put("choice", if (resume >= MIN_INTENT) "Correct" else "Cancel")
+                put("probability", resume)
+                if (authorization >= MIN_AUTHORIZATION) put("authorizationDetected", true)
+            }
+        }
         val weakWithdrawal = intent.name == "withdraw" && intent.probability < MIN_INTENT
         if (relation != null && !weakWithdrawal) dictationReply(intent, relation, allowed, authorization)?.let { return it }
         val active = "Replace" in allowed || ctx.pending
         val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
         val background = intent.name == "aside" || intent.name == "no_match"
         val pendingAuthority = ctx.pending || ctx.pendingSendQuestion || ctx.pendingAuthority
-        val continuesRequest = continuation != null && continuation >= MIN_INTENT && "Correct" in allowed &&
+        val continuationCandidate = continuation != null && continuation >= MIN_INTENT && "Correct" in allowed &&
             (intent.name in DESKTOP_INTENTS || background || (weakWithdrawal && !ctx.partial)) &&
-            !(intent.name == "redirection" && intent.probability >= MIN_INTENT) &&
             authorization < MIN_AUTHORIZATION && !isConsequentialUtterance(input.utterance)
+        val conflictingContinuation = continuationCandidate && intent.probability >= MIN_INTENT && intent.name != "refinement"
+        val continuesRequest = continuationCandidate && !conflictingContinuation
         // A split vote cannot interrupt mid-sentence or preserve pending authority.
         // Only an idle desktop can reconsider a leading aside as a new task.
         val desktopProbability = DESKTOP_INTENTS.sumOf { intent.probabilities.getValue(it) }
@@ -150,7 +163,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             "Correct" in allowed && !isConsequentialUtterance(input.utterance)
         val desktopIntent = when {
             // Agreement to act does not establish that unfinished work can be discarded.
-            combinedDesktop && (input.acting || ctx.recentTask) -> "refinement"
+            combinedDesktop && input.acting -> "refinement"
             combinedDesktop && background -> DESKTOP_INTENTS.maxBy { intent.probabilities.getValue(it) }
             else -> intent.name
         }
@@ -176,6 +189,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             else -> missing.choice.takeIf { it in allowed } ?: "Clarify"
         }
         val route = when {
+            conflictingContinuation -> "Ignore"
             continuesRequest -> "Correct"
             weakWithdrawal -> "Hold"
             intent.name == "withdraw" -> "Cancel"
@@ -236,6 +250,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
             if (authorization >= MIN_AUTHORIZATION) put("authorizationDetected", true)
+            if (conflictingContinuation && !ctx.partial) put("needsRepeat", true)
             if (continuesRequest) put("continuesRequest", true)
             if (combinedDesktop) put("combinedDesktop", true)
             if (inspectScreen) put("checkRestatement", true)
@@ -259,11 +274,13 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val clear = intent.name.takeIf { intent.probability >= MIN_INTENT }
         val route = when {
             intent.name == "withdraw" || kind == "withdraw" -> "Cancel"
+            kind == "other" || kind == "instruction" -> return null
+            ctx.awaitingText && kind == null ->
+                if (clear == null || clear == "dictation" || clear == "refinement") "Dictate" else "Ignore"
             kind == "other_person" || clear == "other_person" -> "SideTalk"
             kind == "aside" -> "Ignore"
-            kind == "instruction" || clear in setOf("redirection", "hide", "end") -> return null
+            clear in setOf("redirection", "hide", "end") -> return null
             kind in setOf("content", "paragraph", "line") -> "Dictate"
-            ctx.awaitingText -> "Dictate"
             // A weak vote for more text conflicts with an apparent aside or command.
             // Let the independent provider hear it before typing, delegating or ignoring.
             kind == null && relation.name in setOf("content", "paragraph", "line") -> "Ignore"

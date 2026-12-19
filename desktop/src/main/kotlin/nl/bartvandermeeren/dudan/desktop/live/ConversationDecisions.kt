@@ -92,6 +92,8 @@ data class ConversationContext(
     /** A final that arrived after the speaker was already asked to repeat it. */
     val recovered: Boolean = false,
     val pendingDetail: MissingDetail? = null,
+    /** The open question asks whether to stop. Only an explicit wish to resume keeps the task. */
+    val awaitingResume: Boolean = false,
     /** Coarse focus evidence only. Field names, values and native IDs stay local. */
     val dictationField: String = "",
     /** Immediately preceding, unfinished desktop request within the speech onset gap. */
@@ -100,7 +102,7 @@ data class ConversationContext(
     val awaitingText get() = pendingQuestion.isNotBlank() && pendingDetail == MissingDetail.Content
     // The planner can also ask for missing text, without a structured detail.
     // Only the specific semantic question may establish that for an untyped reply.
-    val checkDictation get() = !partial && !pending && !pendingAuthority && !pendingSendQuestion &&
+    val checkDictation get() = !partial && !awaitingResume && !pending && !pendingAuthority && !pendingSendQuestion &&
         (previousWasDictation || awaitingText || (pendingQuestion.isNotBlank() && pendingDetail == null))
 }
 
@@ -135,6 +137,11 @@ internal fun isConsequentialUtterance(text: String): Boolean {
 internal fun conversationChoices(
     text: String, ctx: ConversationContext, acting: Boolean = false, focusedTitle: String = "", focusedProcess: String = "",
 ): Map<String, String> = buildMap {
+    if (ctx.awaitingResume) {
+        put("Cancel", "Stop the paused task, including agreement to stop or an unclear answer.")
+        put("Correct", "The speaker clearly wants to resume the paused task.")
+        return@buildMap
+    }
     val continuing = acting || ctx.pendingQuestion.isNotBlank()
     val named = addressed.containsMatchIn(text)
     val split = named && splitAssignment(text) != null
@@ -253,7 +260,8 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                 }
                 if (ctx.pendingQuestion.isNotBlank()) {
                     appendLine("Pending desktop question (context only): ${JsonPrimitive(ctx.pendingQuestion.take(500))}")
-                    appendLine("Choose Dictate for the requested text, Correct for other answers, Replace for a different task. An answer never grants approval.")
+                    if (ctx.awaitingResume) appendLine("Dudan asked whether to stop. Agreement means Cancel. Only choose Correct for an explicit wish to resume.")
+                    else appendLine("Choose Dictate for the requested text, Correct for other answers, Replace for a different task. An answer never grants approval.")
                 }
                 if (ctx.partial) {
                     appendLine("Still speaking. Choose Ignore if uncertain. Cancel only for a clear withdrawal, Retarget if recipient or content changes.")
@@ -292,8 +300,9 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
             decisions.route(prefs, input, split, ::openAiPayload, jevChoices) { answer, provider ->
                 val value = answer.requiredText("choice")
                 require(value in if (provider == "openai-decisions") choices.keys else jevChoices)
+                // Distribution confidence alone cannot decide whether to discard or resume work.
                 val confidence = answer["probability"]?.jsonPrimitive?.doubleOrNull
-                    ?: answer["confidence"]?.jsonPrimitive?.doubleOrNull
+                    ?: answer["confidence"]?.jsonPrimitive?.doubleOrNull?.takeUnless { value == "Cancel" || ctx.awaitingResume }
                 require(confidence == null || confidence in 0.0..1.0)
                 val returning = if (value.startsWith("Return")) ctx.previousGoals[value.removePrefix("Return").toInt()].first else null
                 val detail = MissingDetail.entries.firstOrNull { it.choice == value }
