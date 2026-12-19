@@ -351,6 +351,9 @@ class OpenAiRealtimeSpeech internal constructor(
             if (event is SpeechEvent.Partial) stage(SpeechStage.TranscriptExpired)
             onEvent(event)
         }
+        // Capture frames only prove the microphone is alive. Revoke stale partials
+        // before closing this single-use socket and reporting one retryable failure.
+        if (transcripts.finalsStalled) throw SpeechFault(SpeechFailure.TranscriptTimeout)
     }
 
     private fun sendSessionUpdate() {

@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,7 +23,11 @@ import kotlinx.serialization.json.*
 import nl.bartvandermeeren.dudan.desktop.DesktopInfo
 
 /** Opt-in. One writer and one queue per recording. A late reply can only target its original queue. */
-internal class LiveTrace(private val scope: CoroutineScope, folder: File) {
+internal class LiveTrace(
+    private val scope: CoroutineScope,
+    folder: File,
+    val pulseDispatcher: CoroutineDispatcher = Dispatchers.Default,
+) {
     val directory = folder.resolve("live-traces")
     val failed = MutableStateFlow(false)
     val markers = MutableStateFlow(0)
@@ -177,6 +182,9 @@ internal class TraceSession(
             "command.proposed", "planner.unparsed" -> field("line")
             "command.skipped", "command.replan", "execution.cancel", "route.skipped" -> field("reason")
             "session.stop" -> "${field("reason")}, dropped=${field("dropped")}"
+            "watchdog.restart", "context.refresh.restart", "session.pulse.restart" -> field("cause")
+            "speech.socket.restart" -> field("connection")
+            "helper.reader.restart" -> ""
             "planner.end" -> field("question") ?: field("caption")
             "helper.request" -> (line["payload"] as? JsonObject)?.get("cmd")?.jsonPrimitive?.content
             "helper.response" -> field("error") ?: "ok=${field("ok")}"

@@ -590,6 +590,7 @@ class NativeHelperClient(
     private val exeResolver: () -> File? = ::resolveHelperExe,
 ) : LiveHelper {
     internal var frameTrace: LiveTrace? = null
+    internal var onReaderRestart: (() -> Unit)? = null
 
     private class ActiveInputToken(
         val owner: Any,
@@ -665,6 +666,7 @@ class NativeHelperClient(
         }
 
         val ready = CompletableDeferred<Boolean>()
+        val restarting = readerThread != null
         readerThread = Thread({
             try {
                 while (true) {
@@ -705,6 +707,7 @@ class NativeHelperClient(
             isDaemon = true
             start()
         }
+        if (restarting) onReaderRestart?.invoke()
 
         val ok = runCatching { withTimeout(4_000L) { ready.await() } }.getOrDefault(false)
         if (!ok && process === proc) close()

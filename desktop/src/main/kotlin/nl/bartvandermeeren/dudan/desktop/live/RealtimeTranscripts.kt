@@ -23,6 +23,7 @@ internal fun JsonObject.requiredText(key: String): String =
 internal class RealtimeTranscripts {
     private companion object {
         const val RESULT_DEADLINE_MS = 3_000L
+        const val MISSING_FINAL_LIMIT = 3
     }
 
     private class PendingCommit(
@@ -56,6 +57,10 @@ internal class RealtimeTranscripts {
     private var activeUncommittedId: String? = null
     private var activeTurnSeq: Long = 0L
     private var nextTurnSeq: Long = 0L
+    private var consecutiveMissingFinals = 0
+    private var latestCompletion = 0L
+
+    val finalsStalled: Boolean get() = consecutiveMissingFinals >= MISSING_FINAL_LIMIT
 
     fun hasActivePartial(): Boolean =
         activeUncommittedId?.let { turns[it]?.partial?.isNotEmpty() == true } == true
@@ -142,7 +147,7 @@ internal class RealtimeTranscripts {
         activeTurnSeq = 0L
     }
 
-    /** A missing ack breaks the commit chain. Missing text for an acknowledged turn is local to that turn. */
+    /** A missing ack breaks the chain. An isolated missing final only expires that turn. */
     fun expire(now: Long): List<SpeechEvent> {
         val first = pending.firstOrNull() ?: return emptyList()
         if (now - first.committedAtMs < RESULT_DEADLINE_MS) return emptyList()
@@ -397,6 +402,7 @@ internal class RealtimeTranscripts {
         // Empty completions revoke provisional text immediately, even behind a missing final.
         for (slot in pending.filter { it.acknowledgedId?.let { id -> turns[id]?.final } == "" }) {
             pending.remove(slot)
+            completed(slot)
             add(reset(slot, now))
             retire(slot)
         }
@@ -411,12 +417,21 @@ internal class RealtimeTranscripts {
             val text = turns[id]?.final
             if (text == null) {
                 if (!expired) break
+                // An empty completion can already have retired out of order. An older
+                // timeout cannot start a new streak after that proof of progress.
+                if (head.turnSeq > latestCompletion) consecutiveMissingFinals++
                 add(reset(head, now))
             } else {
+                completed(head)
                 add(SpeechEvent.Final(text, id, head.turnSeq, head.timingAt(now), turns[id]?.clauses?.resolve(text)))
             }
             retire(pending.removeFirst())
         }
+    }
+
+    private fun completed(slot: PendingCommit) {
+        latestCompletion = maxOf(latestCompletion, slot.turnSeq)
+        consecutiveMissingFinals = 0
     }
 
     private fun PendingCommit.timingAt(now: Long) =

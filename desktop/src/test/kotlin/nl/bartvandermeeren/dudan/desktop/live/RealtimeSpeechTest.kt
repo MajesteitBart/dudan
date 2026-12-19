@@ -34,7 +34,7 @@ class RealtimeSpeechTest {
             """{"type":"conversation.item.input_audio_transcription.completed","item_id":"$id","content_index":0,"transcript":"$text"}"""
     }
 
-    private class Sound : RealtimeMicrophone {
+    internal class Sound : RealtimeMicrophone {
         var opening: () -> Unit = {}
         lateinit var capture: (ByteArray) -> Unit
         lateinit var failure: () -> Unit
@@ -55,7 +55,7 @@ class RealtimeSpeechTest {
         override fun close() { closed = true }
     }
 
-    private class Session(
+    internal class Session(
         config: RealtimeSpeechConfig = RealtimeSpeechConfig(delay = TranscriptionDelay.Low),
         initialTime: Long = 1_000L,
     ) : WebSocket, WebSocket.Factory, AutoCloseable {
