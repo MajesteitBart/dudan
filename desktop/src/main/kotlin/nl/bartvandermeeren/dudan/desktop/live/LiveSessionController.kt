@@ -3606,6 +3606,9 @@ class LiveSessionController(
             if (run.askedQuestion == null) {
                 conversation.taskFinished()
                 memory.operator(result)
+            } else {
+                // A verifier can ask a question before the stall budget is exhausted.
+                run.task.plannerProgress.requirePendingCheck()
             }
             memory.add("Dudan", result, question = run.askedQuestion != null)
         }

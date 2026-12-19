@@ -145,8 +145,7 @@ internal class LiveExecutor(
         val verdict = result?.command
         val review = (verdict as? OutcomeReview)?.takeIf { progress.outcomes.accept(it) }
         val complete = review?.rows?.all { it.status == "verified" } == true
-        val partial = review != null || verdict is ProgressReport ||
-            (verdict is LiveCommand.Done && verdict.summary == "verified")
+        val partial = review != null || verdict is ProgressReport
         LiveTrace.current()?.event("executor.verification", "finishProposed" to (finish != null),
             "verdict" to when {
                 complete -> "complete"
@@ -168,16 +167,15 @@ internal class LiveExecutor(
                 pending = ""
                 gesture = null
             }
-            recordFailure(ExecutionIssue.rejected("verification_failed", last))
+            val reason = if (finish != null && verdict is LiveCommand.Done) "incomplete" else "verification_failed"
+            recordFailure(ExecutionIssue.rejected(reason, last))
             return Check.Retry
         }
         val report = verdict as? ProgressReport
-        val observed = if (review != null) progress.outcomes.newEvidence else null
-        if (last.isNotEmpty() && (review == null || observed != null) &&
+        val observed = report?.observed ?: review?.let { progress.outcomes.newEvidence }
+        if (last.isNotEmpty() && observed != null &&
             (progress.inputView != observation || gesture?.command is LiveCommand.Move)) {
-            // A proposed label can claim more than the action did. Keep only the verifier's
-            // description, or a neutral reference to the checked input if none was given.
-            verified(report?.observed ?: observed ?: "Effect of input #${progress.delivered}", report?.remaining.orEmpty())
+            verified(observed, report?.remaining.orEmpty())
         }
         pending = ""
         gesture = null
@@ -297,7 +295,9 @@ internal class LiveExecutor(
         if (proof != null && finalFocus && issue == null && !screen.sendingMessage) {
             return verify(PlannerEvent.Command(LiveCommand.Done(proof), "done", 0)) == Check.Retry
         }
-        val stepCheck = if (pending.isNotEmpty() && issue == null)
+        // An invalid verifier reply leaves the prior effect unresolved. The error sent
+        // to the next planner must never bypass the check on that next round.
+        val stepCheck = if (pending.isNotEmpty() && issue?.uncertain != true)
             verificationRequest(request).copy(stepCheck = true, plan = plan) else null
         // Spend the last call on the result, never on a speculative selection.
         if (stepCheck != null && progress.calls == progress.limit - 1) return verify(null) != Check.Handled
@@ -317,6 +317,7 @@ internal class LiveExecutor(
         }
 
         suspend fun resolve(checks: List<PlannerEvent>?, finish: PlannerEvent.Command?): Check {
+            if (checks != null && issue?.reason == "verification_failed") issue = null
             if (finish != null && (issue == null || issue?.reason == "incomplete")) return verify(finish)
             if (checks == null) return Check.Proceed
             if (stepVerdict(checks) is LiveCommand.Done) return verify(completion(0))
@@ -366,7 +367,7 @@ internal class LiveExecutor(
                         }
                         if (command is OutcomeReview || command is ProgressReport) continue
                         val finish = !missedAnnotation && (command is LiveCommand.Done || command == LiveCommand.Stop)
-                        if (command is LiveCommand.TaskTitle || command is LiveCommand.Remember) {
+                        if (command is LiveCommand.TaskTitle || command is LiveCommand.Remember || command is LiveCommand.Say) {
                             execute(event)
                             continue
                         }

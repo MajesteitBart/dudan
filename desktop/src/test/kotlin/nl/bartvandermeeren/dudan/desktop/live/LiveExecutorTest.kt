@@ -706,7 +706,7 @@ class LiveExecutorTest {
 
     @Test fun incompleteFinalCheckDiscardsSuccessAndAllowsClarification() {
         val base = FakeLiveHelper()
-        val state = exercise("Place both pages on the light table", base, true, listOf(0, 1, 3, 2)) { role, prompt ->
+        val state = exercise("Place both pages on the light table", base, true, listOf(0, 1, 3, 3)) { role, prompt ->
             when (role) {
                 PlannerStage.Plan -> "remember \"Check both pages on the light table.\""
                 PlannerStage.Verify -> "done \"verified\""

@@ -572,6 +572,27 @@ class PlannerProgressTest {
         }
     }
 
+    @Test fun malformedStepCheckCannotAuthorizeTheNextProposalOrTheFollowingRound() {
+        val surface = Surface()
+        journey(surface) { live, script, speech ->
+            script.responses.add("press right")
+            repeat(2) { script.responses.add("press enter") }
+            script.stepVerdicts.add("press down")
+            script.stepVerdicts.add("ask \"Which item is selected?\"")
+            speech.finish("Choose the next item and confirm")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            assertEquals("Which item is selected?", live.conversation.state.value.pendingQuestion)
+            assertEquals(2, script.stepChecks.size)
+            assertEquals(listOf("press:right"), surface.base.actions.filter { it.startsWith("press:") })
+            script.stepVerdicts.add("ask \"Can you show the selected item?\"")
+            speech.finish("Continue")
+            while (live.conversation.state.value.pendingQuestion != "Can you show the selected item?") delay(5)
+            assertEquals(3, script.stepChecks.size)
+            assertEquals(3, script.plans.size)
+            assertTrue("\"confirmedCount\":0" in script.stepChecks.last())
+        }
+    }
+
     @Test fun anOmittedProgressLineTriggersVerificationBeforeAnotherInput() {
         val surface = Surface()
         journey(surface) { live, script, speech ->

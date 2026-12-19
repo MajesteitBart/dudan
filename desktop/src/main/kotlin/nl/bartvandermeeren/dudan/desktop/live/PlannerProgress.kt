@@ -99,6 +99,10 @@ internal class PlannerProgress(val limit: Int = 512) {
         }.toString()
     }
 
+    @Synchronized fun requirePendingCheck() {
+        needsResumeCheck = unverified.isNotEmpty()
+    }
+
     @Synchronized fun resume() {
         if (paused) LiveTrace.current()?.event("executor.resume", "confirmed" to confirmed, "calls" to calls)
         paused = false
@@ -111,7 +115,7 @@ internal class PlannerProgress(val limit: Int = 512) {
             ?: outcomes.missing().takeIf { it.isNotBlank() }
         if (remaining.isBlank()) remaining = plan.take(600)
         paused = true
-        needsResumeCheck = unverified.isNotEmpty()
+        requirePendingCheck()
         LiveTrace.current()?.event("executor.checkpoint", "reason" to reason, "confirmed" to confirmed,
             "delivered" to delivered, "calls" to calls, "limit" to limit)
         val count = when (delivered) {
