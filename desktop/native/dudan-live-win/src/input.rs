@@ -441,7 +441,10 @@ pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Re
 // proof. The crop is never used for ordinary pointer motion or scrolling.
 fn approach_target(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<Input, String> {
     let mut approach = guard.ticket.planning_view()?
-        .map(|view| view.before_move((x, y)))
+        .map(|view| {
+            let rect = crate::target::pointer_bounds(guard.target_token, guard.ticket.gen, (x, y))?;
+            view.before_move((x, y), rect)
+        })
         .transpose()?;
     let moved = approach_cursor(x, y, speed, guard)?;
     if let Some(proof) = &mut approach {

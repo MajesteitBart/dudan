@@ -1,11 +1,12 @@
 //! Short-lived UI Automation evidence, owned by a single MTA thread. Never
 //! retain a COM pointer on the input thread or wait for UIA in the hooks.
+use crate::protocol::RectDto;
 use crate::target_view::{Approach, View};
 use crate::uia::Node;
 use crate::{hooks::EventEmitter, input, privacy, uia, watchdog::Watchdog};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -457,6 +458,37 @@ struct Job {
 static INSPECTOR: OnceLock<Watchdog<Job>> = OnceLock::new();
 static INVALID_THROUGH: AtomicU64 = AtomicU64::new(0);
 
+// Mirror only the saved point's geometry so the input thread can check the
+// row before moving, without another provider call. The apartment still
+// owns the elements and must redeem this exact token before button-down.
+struct PointerBounds {
+    token: u64,
+    gen: u64,
+    point: (i32, i32),
+    rect: RectDto,
+}
+
+static POINTER: Mutex<Option<PointerBounds>> = Mutex::new(None);
+
+pub(crate) fn pointer_bounds(
+    token: Option<u64>,
+    gen: u64,
+    point: (i32, i32),
+) -> Result<RectDto, String> {
+    let saved = POINTER.lock().map_err(|_| Reason::Inspector)?;
+    let hit = saved
+        .as_ref()
+        .filter(|hit| Some(hit.token) == token)
+        .ok_or(Reason::Token)?;
+    if hit.gen != gen {
+        return Err(Reason::Gen.into());
+    }
+    if hit.point != point {
+        return Err(Reason::Point.into());
+    }
+    Ok(hit.rect)
+}
+
 pub fn invalidate_through(gen: u64) {
     INVALID_THROUGH.fetch_max(gen, Ordering::AcqRel);
 }
@@ -580,6 +612,27 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 }
                 let token = next_token();
                 let response = current.target.describe(token, job.gen)?;
+                let bounds = if let Some(point) = job.point {
+                    let hit = current.target.region_control();
+                    if !hit.contains(point) {
+                        return Err(Reason::Rect.into());
+                    }
+                    Some(PointerBounds {
+                        token,
+                        gen: job.gen,
+                        point,
+                        rect: hit.rect,
+                    })
+                } else {
+                    None
+                };
+                {
+                    let mut pointer = POINTER.lock().map_err(|_| Reason::Inspector)?;
+                    if Instant::now() >= job.deadline {
+                        return Err(Reason::Deadline.into());
+                    }
+                    *pointer = bounds;
+                }
                 saved = Some(Saved {
                     token,
                     gen: job.gen,
@@ -730,6 +783,29 @@ mod tests {
             },
             elements: vec![1, 2, 3, 4, 5],
         }
+    }
+
+    #[test]
+    fn a_pointer_cannot_borrow_the_row_from_another_token_generation_or_point() {
+        let point = (-40, 12);
+        let rect = chart().target.region_control().rect;
+        *POINTER.lock().unwrap() = Some(PointerBounds {
+            token: 7,
+            gen: 42,
+            point,
+            rect,
+        });
+        assert_eq!(pointer_bounds(Some(7), 42, point), Ok(rect));
+        assert_eq!(
+            pointer_bounds(Some(8), 42, point),
+            Err(Reason::Token.into())
+        );
+        assert_eq!(pointer_bounds(Some(7), 43, point), Err(Reason::Gen.into()));
+        assert_eq!(
+            pointer_bounds(Some(7), 42, (-41, 12)),
+            Err(Reason::Point.into())
+        );
+        *POINTER.lock().unwrap() = None;
     }
 
     #[test]
