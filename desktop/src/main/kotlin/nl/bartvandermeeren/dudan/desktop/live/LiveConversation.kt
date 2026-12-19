@@ -41,24 +41,6 @@ private val continuation = Regex("""(?i)^[,.;:\s]*(?:(?:and|en)\s+(?:then|dan|al
 private val redirectPrefix = Regex("""(?i)^(?:actually|instead|no(?:[,.:!\s]+wait)?|nee(?:[,.:!\s]+(?:toch|wacht(?: even)?))?|toch|laat maar)[,.:!\s]+""")
 private val spokenBoundary = Regex("""[.,;!?]\s+""")
 private val holdTask = Regex("""(?i)^(?:(?:hey )?dudan[,.:!\s]+)?(?:(?:no[,.:!\s]+)?(?:hold on|wait)|never mind|nevermind|(?:nee[,.:!\s]+)?wacht(?: even)?|laat maar)[.!]?$""")
-private val approvalResponse = Regex("""(?i)(?:(?:yes|ja)[,\s]+)?(?:approve|bevestig)[,\s]+(.+?)[.!]?""")
-private val spokenSeparators = Regex("""[,\s]+""")
-
-/** Speech can render the same four digits as "4821", "4, 8, 2, 1" or "vier acht twee één". */
-internal fun spokenApprovalCode(text: String): Int? {
-    val spoken = approvalResponse.matchEntire(text)?.groupValues?.get(1) ?: return null
-    val digits = buildString {
-        for (part in spoken.lowercase().split(spokenSeparators)) {
-            when {
-                part == "zero" || part == "nul" -> append('0')
-                part.isNotEmpty() && part.all { it in '0'..'9' } -> append(part)
-                else -> append(countWords[part]?.takeIf { it <= 9 } ?: return null)
-            }
-        }
-    }
-    return digits.takeIf { it.length == 4 }?.toInt()
-}
-
 private val shareResponseWithCode = Regex("""(?i)(?:share screen|deel scherm|scherm delen)[,\s]+(\d(?:\s*\d){3})[.!]?""")
 private val codeResponsePrefix = Regex(
     """(?i)^(?:(?:yes|ja)[,\s]+)?(?:approve|bevestig|share screen|deel scherm|scherm delen)[,\s]+[\p{L}\d]""",
@@ -190,6 +172,7 @@ internal class LiveConversation(
         var focusing: Job? = null
         // Spoken across a physical takeover. Only its complete final may act.
         var takenOver = false
+        var inputStartedNanos = 0L
     }
 
     fun matches(value: LivePrefs) = prefs?.let {
@@ -257,6 +240,7 @@ internal class LiveConversation(
                         val forward: (SpeechEvent) -> Unit = { event ->
                             val current = generation
                             val queued = System.nanoTime()
+                            val request = approvals.pending.value
                             scope.launch {
                                 if (id == epoch && socket == connection) {
                                     val stale = current != generation && event !is SpeechEvent.Error && event != SpeechEvent.Ready
@@ -264,7 +248,7 @@ internal class LiveConversation(
                                     if (stale || waitMs >= 100) debugTrace?.span()?.event(
                                         "speech.dispatch", "waitMs" to waitMs, "stale" to stale,
                                     )
-                                    if (!stale) receive(event)
+                                    if (!stale) receive(event, request)
                                 }
                             }
                         }
@@ -404,7 +388,7 @@ internal class LiveConversation(
         onOverlaySync(state.value)
     }
 
-    private fun receive(event: SpeechEvent) {
+    private fun receive(event: SpeechEvent, request: LiveApproval?) {
         when (event) {
             SpeechEvent.Ready -> {
                 trace("speech.ready")
@@ -437,7 +421,7 @@ internal class LiveConversation(
                     earlyActionableClause = event.earlyActionableClause,
                     isLikelySensitive = event.isLikelySensitive,
                     timing = event.timing,
-                    settling = event.isSettling,
+                    settling = event.isSettling, request = request,
                 )
             }
             is SpeechEvent.Final -> {
@@ -447,7 +431,7 @@ internal class LiveConversation(
                         trace("speech.final.${speechOrder(event.turnSeq)}.${endpointWaitMs ?: 0}.${commitToEmitMs ?: 0}")
                     }
                 }
-                speech(event.text, true, event.itemId, order = speechOrder(event.turnSeq), timing = event.timing)
+                speech(event.text, true, event.itemId, order = speechOrder(event.turnSeq), timing = event.timing, request = request)
             }
             is SpeechEvent.Error -> {
                 trace("speech.error." + event.failure.name)
@@ -545,6 +529,8 @@ internal class LiveConversation(
         order: Long = 0L, revision: Int = 0, stable: String = raw,
         earlyActionableClause: String? = null, isLikelySensitive: Boolean = false,
         timing: SpeechTiming = SpeechTiming.EMPTY, settling: Boolean = false,
+        request: LiveApproval? = approvals.pending.value,
+        inputStartedNanos: Long = timing.speechStartMs * 1_000_000L,
     ) {
         if (!state.value.connected) return
         if (id in completed) {
@@ -571,13 +557,18 @@ internal class LiveConversation(
             val number = if (order > 0) order else sequence + 1
             sequence = maxOf(sequence, number)
             trace("turn.$number.begin")
-            Utterance(number, approvals.pending.value, nowMs(), debugTrace?.span(number)).apply {
+            Utterance(number, request, nowMs(), debugTrace?.span(number)).apply {
                 // Speech that began before a takeover can surface its first words after it.
                 takenOver = timing.speechStartMs in 1..takeoverAtMonoMs
             }
         }
+        // Some final transcripts omit timing. Keep the earliest known onset from
+        // this utterance and fail closed if none of its events identified one.
+        if (inputStartedNanos > 0 && (turn.inputStartedNanos == 0L || inputStartedNanos < turn.inputStartedNanos)) {
+            turn.inputStartedNanos = inputStartedNanos
+        }
         turn.span?.let { span ->
-            // A code can arrive in fragments. Keep the whole reply private even if
+            // Keep the whole reply private even if
             // the approval expires before its final transcript or a later revision.
             if (approvals.pending.value?.sendMessage == false || codeResponsePrefix.containsMatchIn(text)) {
                 turn.omitSpeech = true
@@ -684,11 +675,15 @@ internal class LiveConversation(
             return
         }
 
-        spokenApprovalCode(text)?.let { code ->
+        if (isApprovalReply(text)) {
+            // Reserve this word locally, even if the request has expired. Never let a
+            // model, rule, or a follow-up to "Hey Clark" turn it into authorization.
+            val standalone = !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn)
             pendingClarkLead = null
-            val matched = turn.approval?.takeIf { !it.sendMessage && approvals.pending.value === it && it.code == code }
-            turn.span?.event("route.approval", "matched" to (matched != null))
-            if (matched != null) approvals.respond(matched.id, true)
+            pendingRuleLead = null
+            val matched = standalone && !turn.takenOver && turn.approval != null &&
+                turn.inputStartedNanos > turn.approval.startedNanos && approvals.confirm(turn.approval.id, text)
+            turn.span?.event("route.approval", "matched" to matched)
             return
         }
 
@@ -1328,8 +1323,7 @@ internal class LiveConversation(
             ConversationIntent.Decline, ConversationIntent.ApprovalDeny ->
                 turn.approval?.let { approvals.respond(it.id, false) }
             ConversationIntent.ApprovalAllow -> {
-                // Voice approval of sensitive actions strictly requires the spoken 4-digit code
-                // (handled above via `approvalResponse`).
+                // Only an explicit local reply can approve an action.
                 notice(ConversationState.Notice.Routing)
             }
             ConversationIntent.Rule -> {

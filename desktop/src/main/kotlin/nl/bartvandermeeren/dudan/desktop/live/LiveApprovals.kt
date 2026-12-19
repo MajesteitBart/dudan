@@ -17,7 +17,6 @@ data class LiveApproval(
     val detail: String,
     val frame: HelperFrame?,
     val target: Pair<Int, Int>? = null,
-    val code: Int = java.security.SecureRandom().nextInt(9000) + 1000,
     val recipientOrContent: String = "",
     val timeoutMs: Long = 60_000,
     val startedNanos: Long = System.nanoTime(),
@@ -48,7 +47,21 @@ typealias LiveApprovalRequest = LiveApproval
 
 internal enum class ApprovalResult { Allowed, Declined, TimedOut, TargetChanged, Invalidated }
 
+// Both the text field and a completed transcript submit the entire reply. A question
+// or a quoted word is not consent. Speech recognizers often add a full stop.
+internal fun isApprovalReply(text: String): Boolean {
+    return when (text.trim().lowercase()) {
+        "bevestig", "bevestig.", "bevestig!" -> true
+        else -> false
+    }
+}
+
 internal class LiveApprovals {
+    // The editor temporarily takes keyboard focus. Only its own HWND may interrupt
+    // foreground tracking, and the original target is still rechecked before input.
+    class Editor(val requestId: Long, val hwnd: Long, val restoreFocus: (Long) -> Boolean)
+    @Volatile var editor: Editor? = null
+
     private var nextId = 0L
     private val state = MutableStateFlow<LiveApproval?>(null)
     val pending = state.asStateFlow()
@@ -64,7 +77,7 @@ internal class LiveApprovals {
     ): ApprovalResult {
         val result = CompletableDeferred<ApprovalResult>()
         val previous = synchronized(this) {
-            val old = answer
+            val old = detach()?.first
             answer = result
             state.value = LiveApproval(++nextId, detail, frame, target, recipientOrContent = recipientOrContent, timeoutMs = timeout, sendMessage = sendMessage)
             old
@@ -77,23 +90,47 @@ internal class LiveApprovals {
         }
     }
 
-    // Completing a deferred can immediately resume a caller that asks for another approval.
-    private fun detach(): CompletableDeferred<ApprovalResult>? {
-        val old = answer
+    private fun releaseEditor(): Boolean {
+        val request = state.value ?: return true
+        val field = editor?.takeIf { it.requestId == request.id } ?: return true
+        editor = null
+        // The bar is excluded from capture. Never leave it in front of the next task,
+        // including after a refusal, correction, replacement or timeout.
+        return field.restoreFocus(request.frame?.foregroundHwnd ?: 0L)
+    }
+
+    // Complete outside the lock. The caller may immediately ask for another approval.
+    private fun detach(): Pair<CompletableDeferred<ApprovalResult>, Boolean>? {
+        val old = answer ?: return null
+        val restored = releaseEditor()
         answer = null
         state.value = null
-        return old
+        return old to restored
+    }
+
+    fun confirm(id: Long, text: String): Boolean {
+        if (!isApprovalReply(text)) return false
+        if (state.value?.let { it.id == id && !it.sendMessage } != true) return false
+        return finish(id, ApprovalResult.Allowed)
     }
 
     fun respond(id: Long, allow: Boolean) {
-        synchronized(this) {
-            if (state.value?.id != id) return
-            detach()
-        }?.complete(if (allow) ApprovalResult.Allowed else ApprovalResult.Declined)
+        // Only the separate timed Send control can allow a request without a reply.
+        if (allow && state.value?.let { it.id == id && it.sendMessage } != true) return
+        finish(id, if (allow) ApprovalResult.Allowed else ApprovalResult.Declined)
+    }
+
+    private fun finish(id: Long, result: ApprovalResult): Boolean {
+        val (deferred, restored) = synchronized(this) {
+            if (state.value?.id != id) return false
+            detach() ?: return false
+        }
+        val outcome = if (!restored && result == ApprovalResult.Allowed) ApprovalResult.TargetChanged else result
+        return deferred.complete(outcome) && outcome == result
     }
 
     fun invalidate() {
-        synchronized(this) { detach() }?.complete(ApprovalResult.Invalidated)
+        synchronized(this) { detach() }?.first?.complete(ApprovalResult.Invalidated)
     }
 
     /** Immediately invalidates any pending approval if the target window, scene, or recipient changed. */
@@ -103,12 +140,14 @@ internal class LiveApprovals {
     ): Boolean {
         val stale = synchronized(this) {
             val current = state.value ?: return false
+            val field = editor
+            if (field?.requestId == current.id && currentFrame.foregroundHwnd == field.hwnd) return false
             val matches = current.matchesTarget(
                 currentFrame = currentFrame,
                 currentRecipientOrContent = currentRecipientOrContent ?: current.recipientOrContent,
             )
             if (matches) return false
-            detach()
+            detach()?.first
         }
         stale?.complete(ApprovalResult.TargetChanged)
         return stale != null
