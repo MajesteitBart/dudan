@@ -72,6 +72,7 @@ unsafe fn runtime_id(element: &IUIAutomationElement, hwnd: i64) -> Option<u32> {
 #[derive(Default)]
 pub(crate) struct Node {
     pub role: &'static str,
+    pub structural_row: bool,
     pub name: String,
     pub rect: RectDto,
     pub runtime: Option<u32>,
@@ -113,6 +114,9 @@ impl Node {
     pub unsafe fn read(el: &IUIAutomationElement, hwnd: i64, surface_layer: u8) -> Self {
         let ct = el.CachedControlType().unwrap_or_default();
         let aria = el.CachedAriaRole().unwrap_or_default().to_string();
+        // Keep structural rows as identity evidence without promoting a
+        // non-actionable container to a new planner target.
+        let structural_row = ct == UIA_DataItemControlTypeId || aria == "row";
         let mut role = control_type_label(ct).unwrap_or("");
         if role.is_empty() {
             role = match aria.as_str() {
@@ -165,6 +169,7 @@ impl Node {
         };
         Self {
             role,
+            structural_row,
             name,
             layer,
             password,
@@ -174,7 +179,7 @@ impl Node {
                 width: r.right.saturating_sub(r.left),
                 height: r.bottom.saturating_sub(r.top),
             },
-            runtime: if role.is_empty() && layer == 0 {
+            runtime: if role.is_empty() && layer == 0 && !structural_row {
                 None
             } else {
                 runtime_id(el, hwnd)

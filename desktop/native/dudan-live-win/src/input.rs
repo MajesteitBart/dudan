@@ -1934,7 +1934,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activation_aliases_and_modified_activation_keys_require_a_fresh_region() {
+    fn only_navigation_and_zoom_chords_can_follow_focus_through_reflow() {
         let button = crate::uia::Node {
             role: "button",
             runtime: Some(12),
@@ -1948,10 +1948,17 @@ mod tests {
         };
         for chord in [
             "enter", "return", "ret", "space", "spacebar", "ctrl+enter", "shift+space",
+            "delete", "backspace", "a", "ctrl+x", "shift+delete", "ctrl+tab", "alt+left",
+            "ctrl+shift+0", "shift+home", "0", "minus",
         ] {
             assert!(checks_region(chord), "{chord}");
         }
-        assert!(!checks_region("ctrl+plus"));
+        for chord in [
+            "tab", "shift+tab", "left", "right", "up", "down", "home", "end", "pageup",
+            "pagedown", "esc", "ctrl+plus", "ctrl++", "ctrl+minus", "ctrl+0",
+        ] {
+            assert!(!checks_region(chord), "{chord}");
+        }
     }
 
     #[test]

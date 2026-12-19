@@ -52,6 +52,7 @@ pub(crate) enum Reason {
 pub(crate) enum Anchor {
     Leaf,
     Control,
+    Row,
     Dialog,
     Document,
     Root,
@@ -107,6 +108,10 @@ impl Rejection {
 type Point = Option<(i32, i32)>;
 
 impl Node {
+    fn is_row(&self) -> bool {
+        self.structural_row || matches!(self.role, "listitem" | "treeitem")
+    }
+
     // A row can reveal a different action under the pointer on hover.
     // Only compact named controls can replace their decorative children.
     pub(crate) fn allows_hover_repaint(&self) -> bool {
@@ -155,10 +160,17 @@ impl Target {
 
     fn anchors(&self, surface: bool) -> impl Iterator<Item = (usize, &Node)> {
         let control = self.control();
+        let row = self
+            .path
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, node)| node.is_row().then_some(i));
         let keep_leaf = self.point.is_none() || !self.path[control].allows_hover_repaint();
         self.path.iter().enumerate().filter(move |(i, node)| {
             surface
                 || *i == control
+                || Some(*i) == row
                 || *i + 1 == self.path.len()
                 || node.layer != 0
                 || node.role == "document"
@@ -269,6 +281,8 @@ impl<E> Saved<E> {
                 Anchor::Dialog
             } else if old.role == "document" {
                 Anchor::Document
+            } else if old.is_row() {
+                Anchor::Row
             } else {
                 Anchor::Leaf
             };
@@ -276,7 +290,7 @@ impl<E> Saved<E> {
                 return Err(Reason::PathLen.at(anchor));
             };
             if surface && i == 0 {
-                if !old.name.is_empty() && !new.name.is_empty() && old.name != new.name {
+                if !new.name.is_empty() && old.name != new.name {
                     return Err(Reason::AnchorName.at(anchor));
                 }
                 if old.rect != new.rect || !before.point.is_some_and(|p| old.contains(p)) {
@@ -286,6 +300,7 @@ impl<E> Saved<E> {
             }
             if (i == old_control) != (j == new_control)
                 || old.role != new.role
+                || old.is_row() != new.is_row()
                 || old.layer != new.layer
             {
                 return Err(Reason::AnchorRole.at(anchor));
@@ -431,25 +446,49 @@ impl Inspector {
 }
 
 pub(crate) enum Input {
-    Press { activates: bool },
+    Press { navigation_or_zoom: bool },
     Typing,
     Down((i32, i32), Option<Approach>),
 }
 
 impl Input {
     pub(crate) fn press(keys: &[(u16, bool)]) -> Self {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE};
-        let activates = keys
-            .last()
-            .is_some_and(|&(vk, _)| vk == VK_RETURN.0 || vk == VK_SPACE.0);
-        Self::Press { activates }
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        // Match the entire parsed chord. Extra modifiers can turn a
+        // navigation key into a shortcut that changes the selected item.
+        let navigation_or_zoom = match keys {
+            [(key, _)] => matches!(
+                VIRTUAL_KEY(*key),
+                VK_TAB
+                    | VK_LEFT
+                    | VK_RIGHT
+                    | VK_UP
+                    | VK_DOWN
+                    | VK_HOME
+                    | VK_END
+                    | VK_PRIOR
+                    | VK_NEXT
+                    | VK_ESCAPE
+            ),
+            [(modifier, _), (key, _)] => match VIRTUAL_KEY(*modifier) {
+                VK_LSHIFT | VK_RSHIFT => *key == VK_TAB.0,
+                VK_LCONTROL | VK_RCONTROL => {
+                    matches!(VIRTUAL_KEY(*key), VK_OEM_PLUS | VK_OEM_MINUS | VK_0)
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        Self::Press { navigation_or_zoom }
     }
 
     pub(crate) fn needs_region(&self, control: &Node, leaf: &Node) -> bool {
-        // A shortcut can follow verified focus through reflow. Activation
-        // can act on a recycled row even when both native IDs still match.
-        !matches!(self, Self::Press { activates: false })
-            || control.runtime.is_none()
+        !matches!(
+            self,
+            Self::Press {
+                navigation_or_zoom: true
+            }
+        ) || control.runtime.is_none()
             || leaf.runtime.is_none()
     }
 }
@@ -907,6 +946,47 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_checkbox_must_still_belong_to_the_same_row() {
+        for (role, structural_row) in [
+            ("listitem", false),
+            ("treeitem", false),
+            ("", true),
+            ("custom", true),
+        ] {
+            for point in [Some((-40, 12)), None] {
+                let checkbox = || {
+                    let mut item = focused_button();
+                    item.target.point = point;
+                    item.target.path[0].role = "checkbox";
+                    item.target.path[1].layer = 0;
+                    item.target.path[1].role = role;
+                    item.target.path[1].structural_row = structural_row;
+                    item.target.path[1].runtime = point.map(|_| 3);
+                    item
+                };
+                let saved = Saved {
+                    token: 7,
+                    gen: 42,
+                    observation: checkbox(),
+                };
+                let verify = |next: &Observation<u32>| {
+                    saved.compare(7, 42, Proof::Pinned, next, PartialEq::eq)
+                };
+                let mut next = checkbox();
+                assert_eq!(verify(&next), Ok(()));
+                next.target.path[1].name = "Another item".into();
+                assert_eq!(verify(&next), Err(Reason::AnchorName.at(Anchor::Row)));
+                next = checkbox();
+                next.target.path[1].runtime = Some(31);
+                assert_eq!(verify(&next), Err(Reason::AnchorRuntime.at(Anchor::Row)));
+                next = checkbox();
+                next.elements[1] += 10;
+                assert_eq!(verify(&next), Err(Reason::SameElement.at(Anchor::Row)));
+            }
+        }
+    }
+
+    #[test]
     fn hover_can_repaint_the_icon_and_insert_wrappers_but_not_change_the_action() {
         let saved = Saved {
             token: 7,
@@ -1133,6 +1213,14 @@ mod tests {
         assert_eq!(compare(""), Ok(()));
         assert_eq!(
             compare("Unfollow"),
+            Err(Reason::AnchorName.at(Anchor::Control))
+        );
+        let blank = Saved {
+            observation: surface(""),
+            ..saved
+        };
+        assert_eq!(
+            blank.compare(7, 42, Proof::Pinned, &surface("Follow"), PartialEq::eq),
             Err(Reason::AnchorName.at(Anchor::Control))
         );
     }
