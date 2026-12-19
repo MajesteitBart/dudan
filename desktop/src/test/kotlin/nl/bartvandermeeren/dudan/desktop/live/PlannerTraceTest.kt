@@ -24,6 +24,15 @@ import org.junit.rules.TemporaryFolder
 class PlannerTraceTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun discardingUnsavedChangesRequiresAnExplicitChoiceOfTheVisibleOption() {
+        val instructions = StreamingPlanner.SYSTEM_INSTRUCTIONS
+        assertTrue("Discard unsaved changes only when the user explicitly chooses that visible option. " +
+            "Then select it once and continue the task." in instructions)
+        assertFalse(instructions.lineSequence().any {
+            it.contains("discard", ignoreCase = true) && "reversible local work" in it
+        })
+    }
+
     @Test fun failedSocketFallbackAndCompactedRetryTraceTheActualWireBodies() = runBlocking {
         val creates = CopyOnWriteArrayList<String>()
         fun socket(vararg frames: String) = MockResponse().withWebSocketUpgrade(object : WebSocketListener() {

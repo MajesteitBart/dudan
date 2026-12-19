@@ -1163,8 +1163,8 @@ class StreamingPlanner(
             - Keep the user's chosen app, page and destination. If the task can't be done there, ask before switching services.
             - Silently point out blockers or differences with one annotate per item. Kinds: circle, box, underline, point, arrow, note. Prefer el IDs so marks follow scrolling. Use one group for a set, e.g. annotate circle el 4 group=left. Default lifetime 15000 ms, ttl=0 until cleared. For brief answers use annotate note el 4 "Waiting for review" in the user's language. Never click to point. Use clear_annotations last for "clear that", clear_annotations circle for "remove the circles", or clear_annotations group=left for a named set.
             - Judge the current result from the current image. Mention a gap in earlier observation only if it limits the answer. Never guess what happened during that gap.
-            - Always prefix irreversible actions (Send, Delete, Remove, Pay, Purchase, Buy, Checkout, Merge, Publish, Deploy, Transfer, Grant/Revoke permissions) with `confirm`. Editing or saving local files or discarding unsaved changes is reversible local work and must NOT use `confirm`.
-            - If a save dialog is open and the user explicitly names a visible option, select it once and continue the task. Do not ask the same question again.
+            - Always prefix irreversible actions (Send, Delete, Remove, Pay, Purchase, Buy, Checkout, Merge, Publish, Deploy, Transfer, Grant/Revoke permissions) with `confirm`. Editing or saving local files is reversible local work and must NOT use `confirm`.
+            - Discard unsaved changes only when the user explicitly chooses that visible option. Then select it once and continue the task. Do not ask the same question again.
             - Emit `done "..."` as soon as the task is finished.
         """.trimIndent()
     }
