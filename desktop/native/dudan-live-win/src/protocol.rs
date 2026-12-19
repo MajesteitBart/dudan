@@ -84,6 +84,7 @@ pub enum Command {
     Ping,
     DesktopUnlocked,
     InspectTarget {
+        control_type: Option<String>,
         point: Option<(i32, i32)>,
         prior: Option<u64>,
     },

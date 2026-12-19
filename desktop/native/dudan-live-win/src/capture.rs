@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use crate::hooks::EventEmitter;
+use crate::target_view::{View, Views};
 use crate::input::{active_window_info, cursor_pos, list_windows};
 use crate::privacy::{self, frame::UNAVAILABLE, BLOCKED};
 use crate::protocol::{FramePayload, MonitorInfo, RectDto, RingMeta};
@@ -192,6 +193,8 @@ pub struct Ticket {
     pub remaining_steps: u32,
     pub bound_hwnd: Option<u64>,
     pub allow_hwnd_change: bool,
+    pub(crate) view: Option<std::sync::Weak<View>>,
+    pub(crate) fence: Option<Arc<AtomicU64>>,
 }
 
 impl Ticket {
@@ -201,6 +204,8 @@ impl Ticket {
             gen,
             started: Instant::now(),
             ttl: Duration::from_secs(15),
+            view: None,
+            fence: None,
             remaining_steps: 1,
             bound_hwnd: None,
             allow_hwnd_change: true,
@@ -220,6 +225,8 @@ impl Ticket {
             gen,
             started: Instant::now(),
             ttl,
+            view: None,
+            fence: None,
             remaining_steps: max_steps.clamp(1, 64),
             bound_hwnd: if allow_hwnd_change || fg_hwnd == 0 {
                 None
@@ -232,6 +239,14 @@ impl Ticket {
 
     pub fn fresh(&self) -> bool {
         self.remaining_steps > 0 && self.started.elapsed() <= self.ttl
+            && self.fence.as_ref().is_none_or(|floor| self.id >= floor.load(Ordering::Acquire))
+            && self.view.as_ref().is_none_or(|v| v.strong_count() > 0)
+    }
+
+    pub(crate) fn planning_view(&self) -> Result<Option<Arc<View>>, String> {
+        self.view.as_ref()
+            .map(|view| view.upgrade().ok_or_else(|| crate::target::STALE.to_string()))
+            .transpose()
     }
 
     pub fn validate(&self, id: Option<u64>, gen: Option<u64>) -> Result<(), String> {
@@ -601,7 +616,7 @@ pub fn clamp_crop_to_monitor(mon: &MonitorInfo, crop: &RectDto) -> (i32, i32, u3
 
 /// Downscales a sub-region `(reg_x, reg_y, reg_w, reg_h)` of a BGRA top-down image to RGB
 /// (longest edge <= max_dim).
-fn downscale_bgra_region_to_rgb(
+pub(crate) fn downscale_bgra_region_to_rgb(
     bgra: &[u8],
     src_w: u32,
     src_h: u32,
@@ -784,7 +799,8 @@ impl CaptureFailures {
 
 pub struct CaptureService {
     frame_seq: AtomicU64,
-    first_valid_ticket: AtomicU64,
+    first_valid_ticket: Arc<AtomicU64>,
+    views: Mutex<Views>,
     ring: Mutex<VecDeque<RingEntry>>,
     ring_bytes: Mutex<usize>,
     dxgi: Mutex<HashMap<usize, DxgiSlot>>,
@@ -798,7 +814,8 @@ impl CaptureService {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             frame_seq: AtomicU64::new(1),
-            first_valid_ticket: AtomicU64::new(1),
+            first_valid_ticket: Arc::new(AtomicU64::new(1)),
+            views: Mutex::new(Views::default()),
             ring: Mutex::new(VecDeque::new()),
             ring_bytes: Mutex::new(0),
             dxgi: Mutex::new(HashMap::new()),
@@ -835,6 +852,12 @@ impl CaptureService {
         error
     }
 
+    pub(crate) fn pin_source(&self, ticket: &mut Ticket, frame: u64) -> Result<(), String> {
+        ticket.view = Some(self.views.lock().unwrap().pin_source(frame)?);
+        ticket.fence = Some(self.first_valid_ticket.clone());
+        Ok(())
+    }
+
     pub fn check_ticket(&self, ticket: &Ticket) -> Result<(), String> {
         if ticket.id < self.first_valid_ticket.load(Ordering::Acquire) {
             return Err("stale frame".into());
@@ -867,6 +890,8 @@ impl CaptureService {
     }
 
     pub fn clear_ring(&self) {
+        self.first_valid_ticket.fetch_max(self.frame_seq.load(Ordering::Acquire), Ordering::Release);
+        *self.views.lock().unwrap() = Views::default();
         let mut ring = self.ring.lock().unwrap();
         ring.clear();
         *self.ring_bytes.lock().unwrap() = 0;
@@ -1013,7 +1038,7 @@ impl CaptureService {
         hwnd: u64,
         whole: bool,
         pixels: &mut Vec<u8>,
-    ) -> Result<(RectDto, usize, u64, (i32, i32)), String> {
+    ) -> Result<(RectDto, Vec<RectDto>, u64, (i32, i32)), String> {
         let mask = privacy::frame::Mask::observe(area, hwnd, whole)?;
         let crop = mask.crop();
         let ts_ms = now_ms();
@@ -1034,7 +1059,7 @@ impl CaptureService {
         hwnd: u64,
         whole: bool,
         max_width: u32,
-    ) -> Result<(RectDto, Vec<u8>, u32, u32, usize, u64, u64, (i32, i32)), String> {
+    ) -> Result<(RectDto, Vec<u8>, u32, u32, Vec<RectDto>, u64, u64, (i32, i32)), String> {
         let mut pixels = self.gdi_scratch.lock().unwrap();
         let (crop, masked, ts_ms, cursor) = self.masked_bgra(area, hwnd, whole, &mut pixels)?;
         let frame_id = self.next_frame_id();
@@ -1104,7 +1129,7 @@ impl CaptureService {
             origin_y: region.y,
             screen_width: region.width,
             screen_height: region.height,
-            masked_regions,
+            masked_regions: masked_regions.len(),
             whole_screen,
             image_width: out_w,
             image_height: out_h,
@@ -1123,7 +1148,7 @@ impl CaptureService {
                 None
             },
         };
-        let ticket = match lease_steps {
+        let mut ticket = match lease_steps {
             Some(steps) if steps > 1 => Ticket::lease(
                 frame_id,
                 gen.unwrap_or(0),
@@ -1134,6 +1159,16 @@ impl CaptureService {
             ),
             _ => Ticket::single_use(frame_id, gen.unwrap_or(0)),
         };
+        if gen.is_some() || !whole_screen && crop.is_none() {
+            let view = View::new(&payload, rgb, masked_regions, !self.demo_mode.load(Ordering::Acquire));
+            let mut views = self.views.lock().unwrap();
+            if gen.is_some() {
+                ticket.view = Some(views.pin_snapshot(view));
+                ticket.fence = Some(self.first_valid_ticket.clone());
+            } else {
+                views.remember(view);
+            }
+        }
         Ok((payload, ticket))
     }
 
@@ -1183,7 +1218,7 @@ impl CaptureService {
             origin_y: region.y,
             screen_width: region.width,
             screen_height: region.height,
-            masked_regions,
+            masked_regions: masked_regions.len(),
             whole_screen: false,
             image_width: out_w,
             image_height: out_h,
@@ -1198,6 +1233,8 @@ impl CaptureService {
             windows: None,
             monitors: Some(monitors.clone()),
         };
+        let view = View::new(&payload, rgb, masked_regions, !self.demo_mode.load(Ordering::Acquire));
+        self.views.lock().unwrap().remember(view);
         changes.emitted(mon, active_hwnd, &payload.active_window);
         Ok(Some(payload))
     }
@@ -1370,6 +1407,16 @@ mod tests {
             capture.stream_error(error, &mut StreamChanges::default(), &emit);
             assert!(!capture.stream_running.load(Ordering::Acquire));
         }
+    }
+
+    #[test]
+    fn a_capture_failure_during_inspection_still_fences_the_final_dispatch() {
+        let capture = CaptureService::new();
+        let mut ticket = Ticket::single_use(capture.next_frame_id(), 42);
+        ticket.fence = Some(capture.first_valid_ticket.clone());
+        assert!(ticket.fresh());
+        capture.capture_error(privacy::frame::TRANSIENT, &mut CaptureFailures::default());
+        assert!(!ticket.fresh());
     }
 
     #[test]

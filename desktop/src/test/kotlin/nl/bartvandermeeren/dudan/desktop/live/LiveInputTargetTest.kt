@@ -43,7 +43,7 @@ class LiveInputTargetTest {
     private var screen = frame
     private val requests = mutableListOf<Triple<Long, Pair<Int, Int>?, Long?>>()
     private val helper = object : LiveHelper by FakeLiveHelper(capabilities = setOf("target_guard")) {
-        override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?): LiveInputTarget {
+        override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?, controlType: String?): LiveInputTarget {
             requests += Triple(gen, point, prior)
             return observed
         }
@@ -76,6 +76,34 @@ class LiveInputTargetTest {
         stale { helper.plannedInputTarget(click, frame, listOf(chart), null, 31, observation.copy(generation = 30)) }
         screen = frame.copy(frameId = 18, jpegB64 = page(0xffffff))
         stale { inspect() }
+    }
+
+    @Test fun clippedOrRepaintedControlsNeedTheSameNativeIdentityAndCheckedPixel() {
+        val listed = chart.copy(runtimeId = 92, dialog = "Chart settings", layer = 1)
+        val hit = observed.copy(runtimeId = 92, inDialog = true, rect = HelperRect(-5, 0, 40, 30))
+        assertTrue(hit.matches(listed, 8 to 8))
+        assertTrue(hit.copy(rect = chart.rect.copy(x = 6)).matches(listed, 8 to 8))
+        assertFalse(hit.matches(listed, 2 to 8))
+        assertFalse(hit.copy(runtimeId = 91).matches(listed, 8 to 8))
+        assertFalse(hit.copy(runtimeId = null).matches(listed, 8 to 8))
+        assertFalse(hit.copy(dialog = "New chart").matches(listed, 8 to 8))
+        assertFalse(hit.matches(listed.copy(layer = 0, dialog = ""), 8 to 8))
+    }
+
+    @Test fun aLookalikePageOrNewDialogCannotRedeemAPlannedCoordinate() = runTest {
+        val page = chart.copy(id = 100, controlType = "document", runtimeId = 100)
+        observed = observed.copy(dialog = "", documents = listOf(100))
+        val before = observed
+        suspend fun inspect() = helper.plannedInputTarget(click, frame, listOf(page, chart), null, 31, observation)
+        assertEquals(before, inspect())
+        observed = before.copy(documents = listOf(101))
+        stale { inspect() }
+        observed = before.copy(dialog = "Range", inDialog = true, dialogId = 42)
+        stale { helper.plannedInputTarget(click, frame, emptyList(), null, 31, observation) }
+        val inDialog = observation.copy(focus = observed)
+        assertEquals(observed, helper.plannedInputTarget(click, frame, emptyList(), null, 31, inDialog))
+        observed = observed.copy(dialogId = 43)
+        stale { helper.plannedInputTarget(click, frame, emptyList(), null, 31, inDialog) }
     }
 
     @Test fun allowingWaitsForEveryQueuedFrameButTakeoverNeverWaitsForDecoding() = runTest {
@@ -116,7 +144,7 @@ class LiveInputTargetTest {
         val next = frame.copy(frameId = 18, jpegB64 = page(0xffffff))
         val generations = mutableListOf<Long>()
         val desktop = object : LiveHelper by native {
-            override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?): LiveInputTarget {
+            override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?, controlType: String?): LiveInputTarget {
                 if (point != null) generations.add(gen)
                 return observed.copy(gen = gen)
             }
@@ -141,6 +169,45 @@ class LiveInputTargetTest {
             assertEquals(listOf("click:24,12:left:1"), native.actions.filter {
                 it.startsWith("click:") || it.startsWith("press:")
             })
+        } finally {
+            controller.stopService()
+            scope.cancel()
+        }
+    }
+
+    @Test fun plannerElementUsesOneInspectionWithoutASecondFrameOrValidationRpc() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val native = FakeLiveHelper(frame, capabilities = setOf("target_guard", "target_region", "uia")).apply {
+            uiElements += chart.copy(centerX = 14, centerY = 12, runtimeId = 92)
+            validateUiHandler = { _, _, _, _, _ -> error("Duplicate point validation") }
+            start()
+        }
+        val points = mutableListOf<Pair<Int, Int>>()
+        val desktop = object : LiveHelper by native {
+            override suspend fun inspectTarget(
+                gen: Long, point: Pair<Int, Int>?, prior: Long?, controlType: String?,
+            ): LiveInputTarget {
+                if (point != null) {
+                    points += point
+                    assertEquals("button", controlType)
+                }
+                return observed.copy(gen = gen, runtimeId = 92, dialog = "")
+            }
+
+            override suspend fun snapshot(maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?) =
+                error("Unexpected full-frame check")
+        }
+        val script = LiveMorningJourneyTest.Script()
+        script.responses.add("click_el 4\ndone \"Opened\"")
+        val http = OkHttpClient.Builder().addInterceptor(script).build()
+        val controller = LiveSessionController(
+            scope, desktop, LocalHeuristicDecisionBackend(), StreamingPlanner(http, preferWebSocket = false),
+            SpeechTranscriber(http), prefsProvider = { LivePrefs(enabled = true, openAiApiKey = "fixture") },
+        )
+        try {
+            controller.runCommandPipeline("Bring the tide chart in Pelagic Atlas into view.", sttMs = 0L)
+            assertEquals(listOf(14 to 12), points)
+            assertEquals(listOf("click:14,12:left:1"), native.actions.filter { it.startsWith("click:") })
         } finally {
             controller.stopService()
             scope.cancel()
@@ -173,6 +240,60 @@ class LiveInputTargetTest {
         stale { helper.plannedInputTarget(key, frame, emptyList(), null, 32, plan) }
     }
 
+    @Test fun aMissedPlanningProbeCanRecoverPlainTypingInTheForegroundEditor() = runTest {
+        val field = chart.copy(focused = true, controlType = "edit", runtimeId = 42)
+        observed = observed.copy(role = "edit", dialog = "", runtimeId = 42)
+        suspend fun recover(command: LiveCommand = LiveCommand.TypeText("north")) =
+            helper.plannedInputTarget(command, frame, listOf(field), null, 31, observation)
+        val target = recover()
+        assertEquals(Triple(31L, null, null), requests.single())
+        val payload = Json.parseToJsonElement("""{"cmd":"type_text","text":"north","gen":31}""").jsonObject
+        withInputTarget(target) { assertEquals(observed.token, helper.inputTargetToken(payload)) }
+        assertEquals(observed, recover(LiveCommand.Press("tab")))
+        val valid = observed
+        for (invalid in listOf(
+            valid.copy(foreground = 23), valid.copy(hwnd = 23), valid.copy(inDialog = true),
+            valid.copy(dialog = "New chart"), valid.copy(runtimeId = 91), valid.copy(readOnly = true), valid.copy(role = "button"),
+        )) {
+            observed = invalid
+            stale { recover() }
+        }
+        stale { helper.plannedInputTarget(LiveCommand.TypeText("x"), frame, emptyList(), null, 31, observation) }
+    }
+
+    @Test fun recoveredNavigationCannotChangeAnUnobservedSelectionOrValue() = runTest {
+        suspend fun recover(key: String) =
+            helper.plannedInputTarget(LiveCommand.Press(key), frame, emptyList(), null, 31, observation)
+        val navigation = listOf("up", "arrowdown", "left", "right", "pgup", "pagedown", "home", "end", "ctrl+a", "ctrl+l", "ctrl+f")
+        for (role in listOf("combobox", "listitem", "radio", "slider", "unknown")) {
+            observed = observed.copy(role = role, dialog = "")
+            for (key in navigation) stale { recover(key) }
+            assertEquals(observed, recover("tab"))
+            assertEquals(observed, recover("shift+tab"))
+        }
+        for (role in listOf("edit", "document")) {
+            observed = observed.copy(role = role, dialog = "")
+            for (key in navigation) assertEquals(observed, recover(key))
+        }
+    }
+
+    @Test fun aGenericDocumentNeedsPositiveEvidenceThatItCanAcceptText() = runTest {
+        observed = observed.copy(role = "document", dialog = "")
+        suspend fun type() = helper.plannedInputTarget(LiveCommand.TypeText("north"), frame, emptyList(), null, 31, observation)
+        stale { type() }
+        observed = observed.copy(readOnly = false)
+        assertEquals(observed, type())
+    }
+
+    @Test fun aMissedPlanningProbeNeverAuthorizesASubmitOrDestructiveKey() = runTest {
+        observed = observed.copy(role = "edit", inDialog = true, dialog = "Publish now")
+        for (key in listOf("enter", "ctrl+return", "space", "alt+f4", "shift+delete", "ctrl+s")) {
+            stale { helper.plannedInputTarget(LiveCommand.Press(key), frame, emptyList(), null, 31, observation) }
+        }
+        stale { helper.plannedInputTarget(LiveCommand.TypeText("x\n"), frame, emptyList(), null, 31, observation) }
+        assertTrue(requests.isEmpty())
+    }
+
     @Test fun oneAuthorizedStringCompletesWhenTheEditorGrowsAndMarksTheTitleDirty() = runTest {
         val original = frame.copy(activeWindow = "Untitled")
         val field = chart.copy(name = "Draft", controlType = "edit", focused = true)
@@ -201,6 +322,19 @@ class LiveInputTargetTest {
         assertNotEquals(original.activeWindow, screen.activeWindow)
         // A separate command still needs a fresh plan.
         stale { editor.plannedInputTarget(command, original, listOf(field), null, 31, plan) }
+    }
+
+    @Test fun directSelectionAlsoUsesTheSameSingleNativeHit() = runTest {
+        val direct = object : LiveHelper by helper {
+            override val capabilities = setOf("target_guard", "target_region")
+            override suspend fun validateUiElement(
+                hwnd: Long?, x: Int?, y: Int?, name: String?, controlType: String?, timeoutMs: Long,
+            ): ValidateUiElementResult = error("Redundant validation")
+        }
+        val selection = chart.copy(centerX = 8, centerY = 8)
+        val checked = direct.checkControl(UiElementListResult(hwnd = 12, elements = listOf(selection)), selection, 31)
+        assertEquals(observed, checked.inspected)
+        assertEquals(Triple(31L, 8 to 8, null), requests.single())
     }
 
     @Test fun directClickMustStillMatchTheOriginallySelectedControl() = runTest {

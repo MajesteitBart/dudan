@@ -396,7 +396,9 @@ interface LiveHelper {
     suspend fun cursorInfo(): HelperCursorInfo
     suspend fun listWindows(): List<HelperWindow>
     suspend fun focusedUiElement(hwnd: Long): HelperUiElement? = null
-    suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long? = null): LiveInputTarget =
+    suspend fun inspectTarget(
+        gen: Long, point: Pair<Int, Int>?, prior: Long? = null, controlType: String? = null,
+    ): LiveInputTarget =
         error("Input target inspection unavailable")
     suspend fun listUiElements(
         hwnd: Long? = null,
@@ -1250,12 +1252,15 @@ class NativeHelperClient internal constructor(
         return json.decodeFromJsonElement(data)
     }
 
-    override suspend fun inspectTarget(gen: Long, point: Pair<Int, Int>?, prior: Long?): LiveInputTarget =
+    override suspend fun inspectTarget(
+        gen: Long, point: Pair<Int, Int>?, prior: Long?, controlType: String?,
+    ): LiveInputTarget =
         json.decodeFromJsonElement(call(buildJsonObject {
             put("cmd", "inspect_target")
             put("gen", gen)
             if (point != null) put("point", JsonArray(listOf(JsonPrimitive(point.first), JsonPrimitive(point.second))))
             if (prior != null) put("prior", prior)
+            if (controlType != null) put("control_type", controlType)
         }))
 
     override suspend fun validateUiElement(
@@ -1543,7 +1548,7 @@ class NativeHelperClient internal constructor(
 
     companion object {
         private const val EXE_NAME = "dudan-live-helper.exe"
-        private val TRACE_OBSERVATIONS = setOf("list_ui_elements", "find_ui_element", "validate_ui_element", "list_windows")
+        private val TRACE_OBSERVATIONS = setOf("list_ui_elements", "find_ui_element", "validate_ui_element", "inspect_target", "list_windows")
         private val GUARDED_INPUT_COMMANDS = setOf(
             "reflex_el",
             "click", "move", "drag", "stroke", "scroll", "type_text", "press",

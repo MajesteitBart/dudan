@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tree::{Node, Scope};
+pub(crate) use tree::Node;
+use tree::Scope;
 
 use serde::Serialize;
 use windows::core::Interface;
@@ -30,7 +31,7 @@ const CHECK_BUDGET_MS: u64 = 65;
 const MIN_BUDGET_MS: u64 = 20;
 const MAX_BUDGET_MS: u64 = 250;
 const MAX_VISITED_NODES: usize = 16384;
-const MAX_TREE_DEPTH: u8 = 96;
+pub(crate) const MAX_TREE_DEPTH: u8 = 96;
 const MAX_NAME_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Serialize)]
@@ -511,7 +512,7 @@ impl Automation {
         surface_type
             .SetAutomationElementMode(AutomationElementMode_None)
             .ok()?;
-        let single = build_cache_request(&client).ok()?;
+        let single = point_cache_request(&client).ok()?;
         let subtree = build_cache_request(&client).ok()?;
         subtree.SetTreeScope(TreeScope_Subtree).ok()?;
         // Filter offscreen rows before marshalling names and IDs across processes.
@@ -846,6 +847,61 @@ fn matches_enclosing_control(
         && (rect.y..rect.y.saturating_add(rect.height)).contains(&y)
 }
 
+// Query action patterns only for point/focus probes. Fetching them for every
+// element in a large subtree would penalize the planner's control inventory.
+const ACTION_PATTERNS: [UIA_PROPERTY_ID; 4] = [
+    UIA_IsInvokePatternAvailablePropertyId,
+    UIA_IsTogglePatternAvailablePropertyId,
+    UIA_IsSelectionItemPatternAvailablePropertyId,
+    UIA_IsExpandCollapsePatternAvailablePropertyId,
+];
+
+pub(crate) unsafe fn point_cache_request(
+    auto: &IUIAutomation,
+) -> windows::core::Result<IUIAutomationCacheRequest> {
+    let request = build_cache_request(auto)?;
+    for id in ACTION_PATTERNS {
+        request.AddProperty(id)?;
+    }
+    Ok(request)
+}
+
+// Some providers lose the hit while building the cache. Retry the read
+// once, separating lookup from population. The caller still checks ownership,
+// identity, visibility and the deadline before accepting either result.
+pub(crate) unsafe fn element_at(
+    client: &IUIAutomation,
+    pos: POINT,
+    request: &IUIAutomationCacheRequest,
+    deadline: Instant,
+) -> windows::core::Result<IUIAutomationElement> {
+    match client.ElementFromPointBuildCache(pos, request) {
+        Err(_) if Instant::now() < deadline => client.ElementFromPoint(pos)?.BuildUpdatedCache(request),
+        result => result,
+    }
+}
+
+impl Node {
+    pub(crate) unsafe fn read_hit(element: &IUIAutomationElement, hwnd: i64) -> Self {
+        let mut node = Self::read(element, hwnd);
+        if node.role.is_empty() && ACTION_PATTERNS.iter().any(|id| {
+            element.GetCachedPropertyValue(*id)
+                .is_ok_and(|value| bool::try_from(&value) == Ok(true))
+        }) {
+            node.role = "custom";
+        }
+        node
+    }
+
+    pub(crate) fn contains(&self, point: (i32, i32)) -> bool {
+        tree::contains(self.rect, point)
+    }
+
+    pub(crate) fn actionable(&self, expected: Option<&str>) -> bool {
+        !matches!(self.role, "" | "heading") && !self.is_composite_part(expected)
+    }
+}
+
 // A text run or icon is not a target. Never walk through a different
 // actionable control, except the native editor/arrow of a composite.
 fn resolve_hit(
@@ -928,10 +984,7 @@ unsafe fn point_target(
     }
     let (_, _, _, viewport) =
         resolve_and_guard_target_hwnd(Some(surface.0 as i64)).map_err(|_| "window_changed")?;
-    let hit = auto
-        .client
-        .ElementFromPointBuildCache(pos, &auto.single)
-        .map_err(|_| "not_found")?;
+    let hit = element_at(&auto.client, pos, &auto.single, deadline).map_err(|_| "not_found")?;
     let walker = auto.client.RawViewWalker().map_err(|_| "uia_unavailable")?;
     let mut current = Some(hit);
     let mut wrong_window = false;
@@ -945,17 +998,15 @@ unsafe fn point_target(
             wrong_window = true;
             return None;
         }
-        let node = Node::read(&element, surface.0 as i64);
-        if native != surface
-            && (matches!(node.role, "" | "heading") || node.is_composite_part(role))
-        {
+        let node = Node::read_hit(&element, surface.0 as i64);
+        if native != surface && !node.actionable(role) {
             current = walker
                 .GetParentElementBuildCache(&element, &auto.single)
                 .ok();
         }
         Some(node)
     })
-    .take(24);
+    .take(MAX_TREE_DEPTH as usize);
     let result = resolve_hit(chain, surface.0 as i64, point, name, role, viewport);
     if wrong_window || !owns_pixel() {
         return Err("window_changed");

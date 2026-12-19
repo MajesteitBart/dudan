@@ -9,6 +9,7 @@ mod protocol;
 mod reflex;
 mod synthetic_smoke;
 mod target;
+mod target_view;
 mod uia;
 mod watchdog;
 mod window_catalog;
@@ -514,6 +515,7 @@ fn main() {
             "high_res_timer",
             "input_activity",
             "target_guard",
+            "target_region",
             "dxgi_multi_monitor_cache",
             "snapshot_crop",
             "frame_privacy",
@@ -774,7 +776,7 @@ fn main() {
 
 fn independent_observation(cmd: &Command, gen: Option<u64>) -> bool {
     (gen.is_none() && matches!(cmd, Command::Snapshot { .. }))
-        || matches!(cmd, Command::InspectTarget { point: None, prior: None })
+        || matches!(cmd, Command::InspectTarget { point: None, prior: None, .. })
 }
 
 fn worker_command(
@@ -794,9 +796,9 @@ fn worker_command(
         ..
     } = env;
 
-    if let Command::InspectTarget { point, prior } = cmd {
+    if let Command::InspectTarget { point, prior, control_type } = cmd {
         guard.check_action_allowed(gen)?;
-        let result = target::inspect(gen.ok_or("missing instruction")?, point, prior)?;
+        let result = target::inspect_as(gen.ok_or("missing instruction")?, point, prior, control_type)?;
         guard.check_action_allowed(gen)?;
         return Ok(result);
     }
@@ -822,7 +824,11 @@ fn worker_command(
         let ttl = Duration::from_millis(ttl_ms.unwrap_or(8_000).clamp(500, 15_000));
         let allow_change = allow_hwnd_change.unwrap_or(false);
         let id = capture.authorize_id(source_frame)?;
-        *latest = Some(Ticket::lease(id, g, steps, ttl, fg_hwnd, allow_change));
+        let mut ticket = Ticket::lease(id, g, steps, ttl, fg_hwnd, allow_change);
+        if let Some(frame) = source_frame {
+            capture.pin_source(&mut ticket, frame)?;
+        }
+        *latest = Some(ticket);
         return Ok(json!({
             "lease_id": id,
             "frame_id": id,
@@ -885,7 +891,7 @@ fn worker_command(
     if !privacy::unlocked() {
         return Err(privacy::BLOCKED.into());
     }
-    let (fg_hwnd, _, fg_process) = active_window_info();
+    let (fg_hwnd, fg_title, fg_process) = active_window_info();
     if privacy::is_protected_process(&fg_process) {
         return Err(privacy::BLOCKED.into());
     }
@@ -906,6 +912,20 @@ fn worker_command(
         return Err("stale frame: input target required".into());
     }
 
+    if let Some(view) = ticket.planning_view()? {
+        if target_token.is_some() && !view.same_window(fg_hwnd, &fg_title, &fg_process) {
+            return Err(target::STALE.into());
+        }
+        let point = match &cmd {
+            Command::Click { x, y, .. } => Some((*x, *y)),
+            Command::Drag { x1, y1, .. } => Some((*x1, *y1)),
+            Command::Stroke { points, .. } => points.first().copied(),
+            _ => None,
+        };
+        if point.is_some() {
+            view.check(point, None)?;
+        }
+    }
     let action = Action {
         guard,
         ticket: &ticket,
@@ -968,9 +988,8 @@ fn worker_command(
         Command::TypeText { text } => {
             // After typing starts, a failure may mean partial delivery. Never classify it as a
             // stale planning frame that the caller can retry from the beginning.
-            action.verify_target(None)?;
             type_text(&text, &action, fg_hwnd).map_err(|err| {
-                if err == privacy::BLOCKED || err == input::TYPING_UNVERIFIED {
+                if err == privacy::BLOCKED || err == input::TYPING_UNVERIFIED || err == target::STALE {
                     err
                 } else {
                     "typing_interrupted".to_string()

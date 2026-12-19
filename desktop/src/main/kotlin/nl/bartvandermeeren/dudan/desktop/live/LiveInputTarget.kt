@@ -5,10 +5,14 @@ import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
 private const val STALE_TARGET = "stale frame: input target changed"
+
+internal val LiveHelper.supportsTargetRegion: Boolean
+    get() = "target_guard" in capabilities && "target_region" in capabilities
 
 internal suspend fun HelperFrame.sameTargetOffMain(other: HelperFrame): Boolean =
     withContext(Dispatchers.Default) { sameApprovalTarget(other) }
@@ -25,10 +29,29 @@ data class LiveInputTarget(
     val role: String,
     val dialog: String,
     val rect: HelperRect,
+    @SerialName("runtime_id") val runtimeId: Int? = null,
+    @SerialName("in_dialog") val inDialog: Boolean = false,
+    @SerialName("dialog_id") val dialogId: Int? = null,
+    val documents: List<Int> = emptyList(),
+    @SerialName("read_only") val readOnly: Boolean? = null,
 ) {
-    internal fun matches(element: HelperUiElement): Boolean =
-        (element.hwnd == 0L || hwnd == element.hwnd) &&
-            name.equals(element.name, true) && role.equals(element.controlType, true) && rect == element.rect
+    internal fun matches(element: HelperUiElement, point: Pair<Int, Int>? = null): Boolean {
+        if (element.hwnd != 0L && hwnd != element.hwnd) return false
+        if (element.runtimeId != null && element.runtimeId != runtimeId) return false
+        if (element.dialog.isNotBlank() && element.dialog != dialog || inDialog && element.layer == 0) return false
+        if (!name.equals(element.name, true) || !role.equals(element.controlType, true)) return false
+        if (point != null && (!rect.contains(point) || !element.rect.contains(point))) return false
+        // The inventory clips to the window and document. A point probe
+        // returns the full rectangle. Only a native ID can vouch for a shift.
+        return rect == element.rect || rect.encloses(element.rect) ||
+            point != null && element.runtimeId != null
+    }
+
+    internal fun acceptsPlainText(): Boolean = when (role) {
+        "edit" -> readOnly != true
+        "document", "combobox" -> readOnly == false
+        else -> false
+    }
 
     internal fun activationRisk(chord: String? = null): Boolean {
         if (chord != null && chord.substringAfterLast('+').lowercase() !in
@@ -65,10 +88,14 @@ internal suspend fun <T> withInputTarget(target: LiveInputTarget?, approved: Boo
 private fun HelperRect.contains(point: Pair<Int, Int>) =
     point.first.toLong() - x in 0L until width && point.second.toLong() - y in 0L until height
 
+private fun HelperRect.encloses(other: HelperRect) =
+    other.width > 0 && other.height > 0 && x <= other.x && y <= other.y &&
+        x.toLong() + width >= other.x.toLong() + other.width &&
+        y.toLong() + height >= other.y.toLong() + other.height
+
 internal data class InputObservation(val frameId: Long, val generation: Long, val focus: LiveInputTarget?)
 
-/** Observe focus alongside the planner frame. A missing focus need not prevent
- * a click, but it can never authorize typing into a field found only later. */
+/** Probe alongside the planner frame. A timeout grants no input. */
 internal suspend fun LiveHelper.planningFocus(generation: Long): LiveInputTarget? {
     if ("target_guard" !in capabilities) return null
     return try {
@@ -78,6 +105,22 @@ internal suspend fun LiveHelper.planningFocus(generation: Long): LiveInputTarget
         null
     }
 }
+
+// Only navigation and plain text can recover from a missed planning probe.
+// Activation, shortcuts with unknown effects and control characters require
+// the original focus token, even if the late probe would find an editor.
+private fun LiveCommand.canRecoverFocus(): Boolean = when (this) {
+    is LiveCommand.TypeText -> text.none { it.isISOControl() }
+    is LiveCommand.Press -> !risky && !CommandDslParser.isRiskyLabel(label) &&
+        LiveKeys.normalize(chord) in focusNavigation
+    else -> false
+}
+
+private val focusTraversal = setOf("tab", "shift+tab")
+private val focusNavigation = focusTraversal + setOf(
+    "up", "down", "left", "right", "pageup", "pagedown", "home", "end",
+    "ctrl+a", "ctrl+l", "ctrl+f",
+)
 
 /** Compare against both observations that went to the planner. A page may
  * change inside a window without changing the title or focused browser chrome. */
@@ -95,7 +138,24 @@ internal suspend fun LiveHelper.plannedInputTarget(
         else -> return null
     }
     check(observation != null && observation.frameId == frame.frameId && observation.generation == generation) { STALE_TARGET }
-    val target = if (point == null) checkNotNull(observation.focus) { STALE_TARGET } else inspectTarget(generation, point)
+    val selected = if (command is LiveCommand.ClickElement) {
+        checkNotNull(elements.singleOrNull { it.id == command.elementId }) { STALE_TARGET }
+    } else null
+    val target = when {
+        point != null -> inspectTarget(generation, point, controlType = selected?.controlType)
+        observation.focus != null -> observation.focus
+        else -> {
+            check(command.canRecoverFocus() && frame.foregroundHwnd != 0L) { STALE_TARGET }
+            val fresh = inspectTarget(generation, null)
+            check(fresh.hwnd == frame.foregroundHwnd && !fresh.inDialog && fresh.dialog.isBlank()) { STALE_TARGET }
+            check(command !is LiveCommand.TypeText || fresh.acceptsPlainText()) { STALE_TARGET }
+            // Arrows and paging can change the value of a selector or slider.
+            if (command is LiveCommand.Press && LiveKeys.normalize(command.chord) !in focusTraversal) {
+                check(fresh.role == "edit" || fresh.role == "document") { STALE_TARGET }
+            }
+            fresh
+        }
+    }
     check(target.gen == generation && target.foreground == frame.foregroundHwnd && target.hwnd != 0L) { STALE_TARGET }
     if (target.hwnd != frame.foregroundHwnd) {
         check(point != null && frame.windows.orEmpty().any { window ->
@@ -104,15 +164,43 @@ internal suspend fun LiveHelper.plannedInputTarget(
         }) { STALE_TARGET }
     }
     val expected = when {
-        command is LiveCommand.ClickElement -> checkNotNull(elements.singleOrNull { it.id == command.elementId }) { STALE_TARGET }
+        selected != null -> selected
         point == null -> elements.filter { it.focused }.also { check(it.size <= 1) { STALE_TARGET } }.singleOrNull()
-        else -> elements.filter { it.rect.contains(point) && (it.controlType != "document" || target.role == "document") }
+        else -> elements.filter {
+            it.controlType != "heading" && it.rect.contains(point) &&
+                (it.controlType != "document" || target.role == "document")
+        }
             .minByOrNull { it.rect.width.toLong() * it.rect.height }
     }
-    if (expected != null) check(target.matches(expected)) { STALE_TARGET }
+    if (expected != null) check(target.matches(expected, point)) { STALE_TARGET }
+    if (point != null) {
+        // A visually identical replacement document can reuse the same
+        // window and labels. Compare its ancestry with the planner inventory.
+        val documents = elements.filter {
+            it.controlType == "document" && it.hwnd == target.hwnd && it.rect.contains(point)
+        }.mapNotNull { it.runtimeId }
+        if (documents.isNotEmpty() && target.documents.isNotEmpty()) {
+            check(documents.any { it in target.documents }) { STALE_TARGET }
+        }
+        // A coordinate-only hit inside a dialog needs evidence that the
+        // same dialog was already open when planning began.
+        if (target.inDialog && expected == null) {
+            val focus = observation.focus
+            check(focus != null && focus.inDialog && focus.hwnd == target.hwnd &&
+                focus.dialogId != null && focus.dialogId == target.dialogId && focus.dialog == target.dialog) { STALE_TARGET }
+        }
+    } else if (observation.focus == null) {
+        LiveTrace.current()?.event("target.focus_recovered", "frame" to frame.frameId)
+    }
+    // Older helpers have no ticket-bound visual evidence. Keep their full
+    // comparison until both ends of the protocol have been upgraded.
+    if (!supportsTargetRegion) checkFullTarget(frame)
+    return target
+}
+
+internal suspend fun LiveHelper.checkFullTarget(frame: HelperFrame) {
     val fresh = snapshot(LIVE_FRAME_WIDTH, LIVE_FRAME_QUALITY, includeWindows = false, monitor = frame.monitorIndex)
     check(frame.sameTargetOffMain(fresh)) { STALE_TARGET }
-    return target
 }
 
 internal suspend fun LiveHelper.validatedClickTarget(
@@ -120,9 +208,9 @@ internal suspend fun LiveHelper.validatedClickTarget(
 ): LiveInputTarget? {
     if ("target_guard" !in capabilities) return null
     val expected = checkNotNull(before.elements.singleOrNull { it.name.equals(label, true) }) { STALE_TARGET }
-    return inspectTarget(gen, x to y).also {
+    return inspectTarget(gen, x to y, controlType = expected.controlType).also {
         check(it.gen == gen && it.hwnd == before.hwnd && it.foreground == before.hwnd &&
-            it.matches(expected) && !it.activationRisk()) { STALE_TARGET }
+            it.matches(expected, x to y) && !it.activationRisk()) { STALE_TARGET }
     }
 }
 

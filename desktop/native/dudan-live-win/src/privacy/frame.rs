@@ -341,7 +341,7 @@ impl Mask {
         self.crop.rect()
     }
 
-    pub fn apply(&self, after: &Self, bgra: &mut [u8], strict: bool) -> Result<usize, String> {
+    pub fn apply(&self, after: &Self, bgra: &mut [u8], strict: bool) -> Result<Vec<RectDto>, String> {
         if self.crop != after.crop || (strict && self != after) {
             return Err(TRANSIENT.into());
         }
@@ -349,23 +349,34 @@ impl Mask {
         if bgra.len() != area.width as usize * area.height as usize * 4 {
             return Err(UNAVAILABLE.into());
         }
-        let mut count = 0;
+        let mut hidden = Vec::new();
         for mask in self
             .hidden
             .iter()
             .chain(after.hidden.iter().filter(|r| !self.hidden.contains(r)))
         {
-            let Some(Bounds(l, t, r, b)) = mask.intersect(self.crop) else {
-                continue;
-            };
-            for y in t..b {
-                let offset = (y - area.y) as usize * area.width as usize;
-                bgra[(offset + (l - area.x) as usize) * 4..(offset + (r - area.x) as usize) * 4]
-                    .fill(0);
+            if let Some(bounds) = mask.intersect(self.crop) {
+                hidden.push(bounds.rect());
             }
-            count += 1;
         }
-        Ok(count)
+        mask_region(area, &hidden, bgra);
+        Ok(hidden)
+    }
+}
+
+// Apply the same exclusions to a smaller local validation crop. Only the
+// count of masked rectangles crosses the helper boundary.
+pub(crate) fn mask_region(area: RectDto, hidden: &[RectDto], bgra: &mut [u8]) {
+    let bounds = |r: RectDto| Bounds(r.x, r.y, r.x.saturating_add(r.width), r.y.saturating_add(r.height));
+    for mask in hidden {
+        let Some(Bounds(l, t, r, b)) = bounds(*mask).intersect(bounds(area)) else {
+            continue;
+        };
+        for y in t..b {
+            let offset = (y - area.y) as usize * area.width as usize;
+            bgra[(offset + (l - area.x) as usize) * 4..(offset + (r - area.x) as usize) * 4]
+                .fill(0);
+        }
     }
 }
 

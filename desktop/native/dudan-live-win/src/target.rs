@@ -1,15 +1,14 @@
 //! Short-lived UI Automation evidence, owned by a single MTA thread. Never
 //! retain a COM pointer on the input thread or wait for UIA in the hooks.
+use crate::target_view::View;
+use crate::uia::Node;
 use crate::{hooks::EventEmitter, input, privacy, uia, watchdog::Watchdog};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::Interface;
 use windows::Win32::Foundation::POINT;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetWindow, WindowFromPoint, GA_ROOT, GW_OWNER,
@@ -17,62 +16,67 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub(crate) const STALE: &str = "stale frame: input target changed";
 type Point = Option<(i32, i32)>;
-const ACTION_PATTERNS: [UIA_PROPERTY_ID; 4] = [
-    UIA_IsInvokePatternAvailablePropertyId,
-    UIA_IsTogglePatternAvailablePropertyId,
-    UIA_IsSelectionItemPatternAvailablePropertyId,
-    UIA_IsExpandCollapsePatternAvailablePropertyId,
-];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Node {
-    role: i32,
-    name: String,
-    bounds: (i32, i32, i32, i32),
-    dialog: bool,
-    custom_action: bool,
-}
 
 impl Node {
-    fn action(&self) -> Option<&'static str> {
-        uia::control_type_label(UIA_CONTROLTYPE_ID(self.role))
-            .or(self.custom_action.then_some("custom"))
-    }
-
-    fn contains(&self, point: Point) -> bool {
-        let (l, t, r, b) = self.bounds;
-        point.is_none_or(|(x, y)| (l..r).contains(&x) && (t..b).contains(&y))
+    // A row can reveal a different action under the pointer on hover.
+    // Only compact named controls can replace their decorative children.
+    pub(crate) fn allows_hover_repaint(&self) -> bool {
+        !self.name.is_empty()
+            && matches!(
+                self.role,
+                "button" | "link" | "checkbox" | "radio" | "menuitem"
+            )
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
     point: Point,
     foreground: u64,
     root: u64,
-    // Leaf first. Keep intermediate controls too, including nested dialogs
-    // and document ancestors which can change without a new Win32 window.
+    // Leaf first. For composite widgets only, the planner can identify the
+    // enclosing control instead of its native arrow/editor.
+    expected_role: Option<String>,
+    read_only: Option<bool>,
     path: Vec<Node>,
 }
 
 impl Target {
+    fn control(&self) -> usize {
+        self.path
+            .iter()
+            .position(|node| node.actionable(self.expected_role.as_deref()))
+            .unwrap_or(0)
+    }
+
+    fn anchors(&self) -> impl Iterator<Item = (usize, &Node)> {
+        let control = self.control();
+        let keep_leaf = self.point.is_none() || !self.path[control].allows_hover_repaint();
+        self.path.iter().enumerate().filter(move |(i, node)| {
+            *i == control
+                || *i + 1 == self.path.len()
+                || node.layer != 0
+                || node.role == "document"
+                || *i == 0 && keep_leaf
+        })
+    }
+
     fn describe(&self, token: u64, gen: u64) -> Result<Value, String> {
         let leaf = self.path.first().ok_or(STALE)?;
-        let control = self
-            .path
-            .iter()
-            .find(|node| node.action().is_some())
-            .unwrap_or(leaf);
-        if !control.contains(self.point) || !leaf.contains(self.point) {
+        let control = &self.path[self.control()];
+        if self.point.is_some_and(|p| !control.contains(p)) {
             return Err(STALE.into());
         }
-        let dialog = self.path.iter().find(|n| n.dialog).map(|n| n.name.as_str());
-        let (x, y, right, bottom) = control.bounds;
+        let dialog = self.path.iter().find(|n| n.layer != 0);
         Ok(json!({
             "token": token, "gen": gen, "hwnd": self.root, "foreground": self.foreground,
-            "leaf": leaf.name, "name": control.name, "role": control.action().unwrap_or("unknown"),
-            "rect": {"x": x, "y": y, "width": right.saturating_sub(x), "height": bottom.saturating_sub(y)},
-            "dialog": dialog.unwrap_or_default(),
+            "leaf": leaf.name, "name": control.name,
+            "role": if control.role.is_empty() { "unknown" } else { control.role },
+            "rect": control.rect, "runtime_id": control.runtime,
+            "dialog": dialog.map(|n| n.name.as_str()).unwrap_or_default(),
+            "in_dialog": dialog.is_some(), "dialog_id": dialog.and_then(|n| n.runtime),
+            "documents": self.path.iter().filter(|n| n.role == "document")
+                .filter_map(|n| n.runtime).collect::<Vec<_>>(),
+            "read_only": self.read_only,
         }))
     }
 }
@@ -97,16 +101,47 @@ impl<E> Saved<E> {
         current: &Observation<E>,
         same_element: impl Fn(&E, &E) -> bool,
     ) -> bool {
-        self.token == token
-            && (self.gen == gen || rebind && gen > self.gen)
-            && self.observation.target == current.target
-            && self.observation.elements.len() == current.elements.len()
-            && self
-                .observation
-                .elements
-                .iter()
-                .zip(&current.elements)
-                .all(|(a, b)| same_element(a, b))
+        let before = &self.observation.target;
+        let after = &current.target;
+        if self.token != token
+            || !(self.gen == gen || rebind && gen > self.gen)
+            || before.point != after.point
+            || before.foreground != after.foreground
+            || before.root != after.root
+            || before.expected_role != after.expected_role
+            || before.read_only != after.read_only
+            || before.path.is_empty()
+            || after.path.is_empty()
+        {
+            return false;
+        }
+        let old_control = before.control();
+        let new_control = after.control();
+        let mut next = after.anchors();
+        for (i, old) in before.anchors() {
+            let Some((j, new)) = next.next() else {
+                return false;
+            };
+            if (i == old_control) != (j == new_control)
+                || old.role != new.role
+                || old.name != new.name
+                || old.layer != new.layer
+                || old.runtime != new.runtime
+                || !same_element(&self.observation.elements[i], &current.elements[j])
+            {
+                return false;
+            }
+            // A hover may resize a button. It must still own the exact
+            // pixel, and keyboard focus must stay on the original field.
+            if i == old_control
+                && !before
+                    .point
+                    .map_or(old.rect == new.rect, |p| old.contains(p) && new.contains(p))
+            {
+                return false;
+            }
+        }
+        next.next().is_none()
     }
 }
 
@@ -118,28 +153,10 @@ struct Inspector {
 
 impl Inspector {
     unsafe fn new() -> windows::core::Result<Self> {
-        let auto: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-        auto.SetConnectionTimeout(50)?;
-        auto.SetTransactionTimeout(60)?;
-        let auto: IUIAutomation = auto.cast()?;
-        let request = auto.CreateCacheRequest()?;
-        for id in [
-            UIA_NamePropertyId,
-            UIA_ControlTypePropertyId,
-            UIA_BoundingRectanglePropertyId,
-            UIA_IsEnabledPropertyId,
-            UIA_IsOffscreenPropertyId,
-            UIA_NativeWindowHandlePropertyId,
-            UIA_IsDialogPropertyId,
-            UIA_HasKeyboardFocusPropertyId,
-        ] {
-            request.AddProperty(id)?;
-        }
-        for id in ACTION_PATTERNS {
-            request.AddProperty(id)?;
-        }
-        request.SetTreeScope(TreeScope_Element)?;
-        let walker = auto.ControlViewWalker()?;
+        let auto = uia::create_automation().ok_or_else(windows::core::Error::empty)?;
+        let request = uia::point_cache_request(&auto)?;
+        request.AddProperty(UIA_ValueIsReadOnlyPropertyId)?;
+        let walker = auto.RawViewWalker()?;
         Ok(Self {
             auto,
             request,
@@ -147,7 +164,12 @@ impl Inspector {
         })
     }
 
-    unsafe fn observe(&self, point: Point, deadline: Instant) -> Result<Observation, String> {
+    unsafe fn observe(
+        &self,
+        point: Point,
+        expected_role: Option<String>,
+        deadline: Instant,
+    ) -> Result<Observation, String> {
         if !privacy::unlocked_cached() {
             return Err(privacy::BLOCKED.into());
         }
@@ -169,62 +191,60 @@ impl Inspector {
             return Err(privacy::BLOCKED.into());
         }
         let mut elem = match point {
-            Some((x, y)) => self
-                .auto
-                .ElementFromPointBuildCache(POINT { x, y }, &self.request),
+            Some((x, y)) => uia::element_at(&self.auto, POINT { x, y }, &self.request, deadline),
             None => self.auto.GetFocusedElementBuildCache(&self.request),
         }
         .map_err(|_| STALE)?;
         if point.is_none() && !elem.CachedHasKeyboardFocus().is_ok_and(|v| v.as_bool()) {
             return Err(STALE.into());
         }
+        // Ignore UIA's default false for providers without a value pattern.
+        // Query only the read-only flag, never the contents of the field.
+        let read_only = if point.is_none() {
+            elem.GetCachedPropertyValueEx(UIA_ValueIsReadOnlyPropertyId, true)
+                .ok()
+                .and_then(|v| bool::try_from(&v).ok())
+        } else {
+            None
+        };
         let mut path = vec![];
         let mut elements = vec![];
-        for _ in 0..32 {
-            if Instant::now() >= deadline || !elem.CachedIsEnabled().is_ok_and(|v| v.as_bool()) {
+        for _ in 0..uia::MAX_TREE_DEPTH {
+            if Instant::now() >= deadline {
                 return Err(STALE.into());
             }
             let hwnd = elem.CachedNativeWindowHandle().map_err(|_| STALE)?;
             if !hwnd.0.is_null() && GetAncestor(hwnd, GA_ROOT) != root {
                 return Err(STALE.into());
             }
-            let role = elem.CachedControlType().map_err(|_| STALE)?;
-            let r = elem.CachedBoundingRectangle().map_err(|_| STALE)?;
-            let dialog = elem
-                .cast::<IUIAutomationElement9>()
-                .and_then(|e| e.CachedIsDialog())
-                .is_ok_and(|v| v.as_bool())
-                || role == UIA_WindowControlTypeId
-                    && (hwnd != root || GetWindow(root, GW_OWNER).is_ok());
-            // Providers can expose actionable panes or custom controls. Read
-            // pattern availability only. Never invoke a pattern to click.
-            let custom_action = uia::control_type_label(role).is_none()
-                && ACTION_PATTERNS.iter().any(|id| {
-                    elem.GetCachedPropertyValue(*id)
-                        .is_ok_and(|value| bool::try_from(&value) == Ok(true))
-                });
-            let node = Node {
-                role: role.0,
-                name: uia::clean_element_name(&elem.CachedName().map_err(|_| STALE)?.to_string()),
-                bounds: (r.left, r.top, r.right, r.bottom),
-                dialog,
-                custom_action,
-            };
-            if (path.is_empty() || node.action().is_some())
-                && elem.CachedIsOffscreen().map_err(|_| STALE)?.as_bool()
+            let mut node = Node::read_hit(&elem, root.0 as i64);
+            if elem.CachedControlType().map_err(|_| STALE)? == UIA_WindowControlTypeId
+                && (hwnd != root || GetWindow(root, GW_OWNER).is_ok())
+            {
+                node.layer = node.layer.max(1);
+            }
+            if node.password
+                || node.disabled
+                || node.hidden && (path.is_empty() || node.actionable(None))
             {
                 return Err(STALE.into());
             }
             path.push(node);
             elements.push(elem.clone());
             if hwnd == root {
-                if GetForegroundWindow() != foreground {
+                if GetForegroundWindow() != foreground
+                    || point.is_some_and(|(x, y)| {
+                        GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != root
+                    })
+                {
                     return Err(STALE.into());
                 }
                 let target = Target {
                     point,
                     foreground: foreground.0 as usize as u64,
                     root: root.0 as usize as u64,
+                    expected_role,
+                    read_only,
                     path,
                 };
                 return Ok(Observation { target, elements });
@@ -242,7 +262,9 @@ struct Job {
     gen: u64,
     point: Point,
     prior: Option<u64>,
+    expected_role: Option<String>,
     check: bool,
+    view: Option<Arc<View>>,
     deadline: Instant,
     reply: mpsc::Sender<Result<Value, String>>,
 }
@@ -262,12 +284,14 @@ pub fn initialize(guard: Arc<input::InputGuard>, emit: EventEmitter) {
 // restart the counter at one when replacing the inspector or helper.
 fn next_token() -> u64 {
     static TOKEN: OnceLock<AtomicU64> = OnceLock::new();
-    TOKEN.get_or_init(|| {
-        let start = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        AtomicU64::new(start.as_nanos() as u64)
-    }).fetch_add(1, Ordering::Relaxed)
+    TOKEN
+        .get_or_init(|| {
+            let start = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            AtomicU64::new(start.as_nanos() as u64)
+        })
+        .fetch_add(1, Ordering::Relaxed)
 }
 
 fn worker(receiver: mpsc::Receiver<Job>) {
@@ -291,7 +315,18 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 if Instant::now() >= job.deadline {
                     return Err(STALE.into());
                 }
-                let current = unsafe { inspector.observe(job.point, job.deadline) }?;
+                let role = if job.prior.is_some() {
+                    saved
+                        .as_ref()
+                        .ok_or(STALE)?
+                        .observation
+                        .target
+                        .expected_role
+                        .clone()
+                } else {
+                    job.expected_role
+                };
+                let current = unsafe { inspector.observe(job.point, role, job.deadline) }?;
                 if let Some(prior) = job.prior {
                     let previous = saved.as_ref().ok_or(STALE)?;
                     // Rebinding across a normal approval pause is allowed.
@@ -307,6 +342,21 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                     }
                 }
                 if job.check {
+                    if let Some(view) = job.view {
+                        let control = &current.target.path[current.target.control()];
+                        view.check(job.point, Some(control))?;
+                    }
+                    // A provider call or screen read may have yielded to a
+                    // popup. Recheck the native owner after the last wait.
+                    let root = unsafe { GetForegroundWindow() };
+                    if root.0 as usize as u64 != current.target.foreground
+                        || job.point.is_some_and(|(x, y)| unsafe {
+                            GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT).0 as usize as u64
+                                != current.target.root
+                        })
+                    {
+                        return Err(STALE.into());
+                    }
                     return Ok(Value::Null);
                 }
                 let token = next_token();
@@ -324,18 +374,49 @@ fn worker(receiver: mpsc::Receiver<Job>) {
     unsafe { CoUninitialize() };
 }
 
-fn request(gen: u64, point: Point, prior: Option<u64>, check: bool) -> Result<Value, String> {
-    INSPECTOR.get().ok_or(STALE)?.request(gen, crate::watchdog::Work::Inspect, |deadline, reply| {
-        Job { gen, point, prior, check, deadline, reply }
-    })
+fn request(
+    gen: u64,
+    point: Point,
+    prior: Option<u64>,
+    expected_role: Option<String>,
+    check: bool,
+    view: Option<Arc<View>>,
+) -> Result<Value, String> {
+    INSPECTOR
+        .get()
+        .ok_or(STALE)?
+        .request(gen, crate::watchdog::Work::Inspect, |deadline, reply| Job {
+            gen,
+            point,
+            prior,
+            expected_role,
+            check,
+            view,
+            deadline,
+            reply,
+        })
 }
 
 pub fn inspect(gen: u64, point: Point, prior: Option<u64>) -> Result<Value, String> {
-    request(gen, point, prior, false)
+    inspect_as(gen, point, prior, None)
 }
 
-pub fn verify(gen: u64, point: Point, token: Option<u64>) -> Result<(), String> {
-    request(gen, point, Some(token.ok_or(STALE)?), true).map(|_| ())
+pub fn inspect_as(
+    gen: u64,
+    point: Point,
+    prior: Option<u64>,
+    role: Option<String>,
+) -> Result<Value, String> {
+    request(gen, point, prior, role, false, None)
+}
+
+pub fn verify(
+    gen: u64,
+    point: Point,
+    token: Option<u64>,
+    view: Option<Arc<View>>,
+) -> Result<(), String> {
+    request(gen, point, Some(token.ok_or(STALE)?), None, true, view).map(|_| ())
 }
 
 #[cfg(test)]
@@ -348,20 +429,36 @@ mod tests {
         guard.hooks_ready.store(true, Ordering::Release);
         guard.begin_acting_for_generation(true, Some(11)).unwrap();
         let old_token = next_token();
-        let inspector = Watchdog::new("target", guard.clone(), Arc::new(|event| {
-            assert_eq!(event["reason"], "disconnected");
-            assert_eq!(event["worker"], "target");
-        }), |jobs: mpsc::Receiver<Job>| {
-            for job in jobs {
-                if job.gen == 11 {
-                    return; // lost COM apartment before a reply
+        let inspector = Watchdog::new(
+            "target",
+            guard.clone(),
+            Arc::new(|event| {
+                assert_eq!(event["reason"], "disconnected");
+                assert_eq!(event["worker"], "target");
+            }),
+            |jobs: mpsc::Receiver<Job>| {
+                for job in jobs {
+                    if job.gen == 11 {
+                        return; // lost COM apartment before a reply
+                    }
+                    let _ = job
+                        .reply
+                        .send(chart().target.describe(next_token(), job.gen));
                 }
-                let _ = job.reply.send(chart().target.describe(next_token(), job.gen));
-            }
-        });
-        let inspect = |gen| inspector.request(gen, crate::watchdog::Work::Inspect, |deadline, reply| {
-            Job { gen, point: None, prior: None, check: false, deadline, reply }
-        });
+            },
+        );
+        let inspect = |gen| {
+            inspector.request(gen, crate::watchdog::Work::Inspect, |deadline, reply| Job {
+                gen,
+                point: None,
+                prior: None,
+                expected_role: None,
+                check: false,
+                view: None,
+                deadline,
+                reply,
+            })
+        };
         assert!(inspect(11).is_err());
         assert!(guard.is_aborted());
         assert!(inspect(11).is_err());
@@ -372,18 +469,25 @@ mod tests {
     }
 
     fn chart() -> Observation<u32> {
-        let node = |role: UIA_CONTROLTYPE_ID, name: &str, dialog| Node {
-            role: role.0,
+        let node = |role: UIA_CONTROLTYPE_ID, name: &str, dialog: bool| Node {
+            role: uia::control_type_label(role).unwrap_or(""),
             name: name.into(),
-            bounds: (-90, 0, 40, 100),
-            dialog,
-            custom_action: false,
+            rect: crate::protocol::RectDto {
+                x: -90,
+                y: 0,
+                width: 130,
+                height: 100,
+            },
+            layer: u8::from(dialog),
+            ..Default::default()
         };
         Observation {
             target: Target {
                 point: Some((-40, 12)),
                 foreground: 66,
                 root: 66,
+                expected_role: None,
+                read_only: None,
                 path: vec![
                     node(UIA_ImageControlTypeId, "Wave", false),
                     node(UIA_ButtonControlTypeId, "Tides", false),
@@ -406,23 +510,93 @@ mod tests {
         assert_eq!(description["dialog"], "Chart settings");
         assert_eq!(description["rect"]["x"], -90);
         assert_eq!(description["rect"]["width"], 130);
-        target.path[1].bounds.0 = 0;
+        target.path[1].rect.x = 0;
         assert!(target.describe(7, 42).is_err());
+    }
+
+    #[test]
+    fn deep_composite_hits_resolve_the_same_control_as_the_inventory() {
+        let mut target = chart().target;
+        target.path[0].role = "edit";
+        target.path[1].role = "combobox";
+        target.path[1].runtime = Some(43);
+        for _ in 0..48 {
+            target.path.insert(1, Node::default());
+        }
+        assert_eq!(target.describe(7, 42).unwrap()["role"], "edit");
+        target.expected_role = Some("combobox".into());
+        let hit = target.describe(7, 42).unwrap();
+        assert_eq!(hit["role"], "combobox");
+        assert_eq!(hit["runtime_id"], 43);
+        target.path[20].role = "link";
+        assert!(target.describe(7, 42).is_err());
+        target.path[20].rect = target.path[0].rect;
+        assert_eq!(target.describe(7, 42).unwrap()["role"], "link");
     }
 
     #[test]
     fn a_custom_action_is_closer_than_an_enclosing_list_item() {
         let mut target = chart().target;
-        target.path[1].role = UIA_CustomControlTypeId.0;
-        target.path[1].custom_action = true;
-        target.path[2].role = UIA_ListItemControlTypeId.0;
+        target.path[1].role = "custom";
+        target.path[2].role = "listitem";
         let description = target.describe(7, 42).unwrap();
         assert_eq!(description["name"], "Tides");
         assert_eq!(description["role"], "custom");
     }
 
     #[test]
-    fn a_replaced_child_button_dialog_or_document_invalidates_the_hit() {
+    fn hover_can_repaint_the_icon_and_insert_wrappers_but_not_change_the_action() {
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: chart(),
+        };
+        let mut hover = chart();
+        hover.elements[0] = 123;
+        hover.target.path[0].name = "Highlighted wave".into();
+        hover.target.path[1].rect.width -= 8;
+        hover.target.path.insert(1, Node::default());
+        hover.elements.insert(1, 456);
+        hover.target.path.insert(3, Node::default());
+        hover.elements.insert(3, 789);
+        assert!(saved.matches(7, 42, false, &hover, PartialEq::eq));
+        hover.target.path[1].role = "button";
+        assert!(!saved.matches(7, 42, false, &hover, PartialEq::eq));
+        hover.target.path[1].role = "";
+        hover.target.path[3].layer = 1;
+        assert!(!saved.matches(7, 42, false, &hover, PartialEq::eq));
+    }
+
+    #[test]
+    fn hovering_a_named_row_cannot_redirect_the_click_to_a_new_small_icon() {
+        for role in ["listitem", "treeitem"] {
+            let mut row = chart();
+            row.target.path.remove(0);
+            row.elements.remove(0);
+            row.target.path[0].role = role;
+            let saved = Saved {
+                token: 7,
+                gen: 42,
+                observation: row,
+            };
+            assert!(saved.matches(7, 42, false, &saved.observation, PartialEq::eq));
+            let mut hover = chart();
+            hover.target.path[1].role = role;
+            let icon = &mut hover.target.path[0];
+            icon.rect = crate::protocol::RectDto {
+                x: -48,
+                y: 4,
+                width: 16,
+                height: 16,
+            };
+            assert!(icon.contains((-40, 12)));
+            assert_eq!(hover.target.control(), 1);
+            assert!(!saved.matches(7, 42, false, &hover, PartialEq::eq));
+        }
+    }
+
+    #[test]
+    fn a_replaced_button_dialog_or_document_invalidates_the_hit() {
         let saved = Saved {
             token: 7,
             gen: 42,
@@ -430,7 +604,7 @@ mod tests {
         };
         let matches = |new: &Observation<u32>| saved.matches(7, 42, false, new, PartialEq::eq);
         assert!(matches(&chart()));
-        for i in 0..5 {
+        for i in 1..5 {
             let mut changed = chart();
             changed.elements[i] += 20;
             assert!(!matches(&changed), "new runtime identity at {i}");
@@ -460,6 +634,9 @@ mod tests {
         assert!(!saved.matches(8, 42, false, &next, PartialEq::eq));
         assert!(!saved.matches(7, 43, false, &next, PartialEq::eq));
         assert!(saved.matches(7, 43, true, &next, PartialEq::eq));
+        next.target.read_only = Some(true);
+        assert!(!saved.matches(7, 42, false, &next, PartialEq::eq));
+        next.target.read_only = None;
         next.elements[0] = 900;
         assert!(!saved.matches(7, 43, true, &next, PartialEq::eq));
         assert!(!saved.matches(7, 42, false, &next, PartialEq::eq));

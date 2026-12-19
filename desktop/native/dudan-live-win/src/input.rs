@@ -329,7 +329,7 @@ impl Action<'_> {
         self.check_step()?;
         // Never hold dispatch across provider calls. commit re-checks ownership
         // and ticket freshness after UIA returns, immediately before SendInput.
-        crate::target::verify(self.ticket.gen, point, self.target_token)
+        crate::target::verify(self.ticket.gen, point, self.target_token, self.ticket.planning_view()?)
     }
 
     fn send(
