@@ -16,6 +16,7 @@ internal class LiveMemory {
     // A redirect can overlap teardown of the old run. Replace the object on a new goal so
     // a late result cannot put old screen contents into the next task.
     class Task {
+        val plannerProgress = PlannerProgress()
         @Volatile var sendingMessage = false
         @Volatile var dictating = false
         @Volatile var source: HelperFrame? = null
@@ -38,6 +39,12 @@ internal class LiveMemory {
         }
 
         @Synchronized fun progress(): String = inputs.joinToString(" → ")
+
+        fun inputHistory(): String {
+            val actions = progress()
+            if (plannerProgress.delivered == 0) return actions
+            return "${plannerProgress.confirmed} verified actions. Input history (check outcomes separately): $actions"
+        }
 
         fun remember(update: String) {
             val next = update.trim()
@@ -107,7 +114,7 @@ internal class LiveMemory {
     @Synchronized fun pause() {
         val current = (listOf(goal) + corrections).filter { it.isNotBlank() }.joinToString("\nCorrection: ")
         if (current.isNotEmpty()) {
-            val done = task.progress()
+            val done = task.inputHistory()
             paused = (if (done.isBlank()) current else "$current\nAlready done: $done").take(800)
             add("Dudan", "\nStopped by the user before finishing: ${current.take(200)}")
             task = Task()
@@ -381,12 +388,16 @@ internal class LiveMemory {
         val instruction = when (kind) {
             "start", "handoff" -> text
             "correct" -> {
+                task.plannerProgress.answerInputQuestion(text)
                 task.openQuestion = ""
+                // Corrections change how the original outcomes are checked. The verifier
+                // sees them in the effective goal, never as separate physical results.
+                if (goal.isNotBlank()) task.plannerProgress.outcomes.begin(goal)
                 // Keep whole refinements in order. Never truncate the middle of a constraint.
                 corrections.addLast(text)
                 while (corrections.size > 8) corrections.removeFirst()
                 val changes = corrections.joinToString("\nCorrection: ")
-                val progress = task.progress().ifBlank { operator }
+                val progress = task.inputHistory().ifBlank { operator }
                 if (goal.isEmpty()) changes else "Keep unfinished parts of: $goal\nCorrection: $changes\nAlready done: $progress"
             }
             "cancel" -> ""

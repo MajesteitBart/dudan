@@ -1,0 +1,171 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import java.net.InetAddress
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.toList
+import okhttp3.OkHttpClient
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.*
+import org.junit.Test
+
+class PlannerDeadlineTest {
+    private val request = PlannerRequest("Look", HelperFrame(jpegB64 = ""), emptyList(), emptyList(), 1)
+    private val completed = """{"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":8}}}"""
+    private val delta = """{"type":"response.output_text.delta","delta":"press right\n"}"""
+
+    // QueueDispatcher also throttles the upload of the entire prompt. Only delay the reply.
+    private fun MockWebServer.stream(response: MockResponse) {
+        dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = response
+        }
+    }
+
+    private fun streaming(prefix: String) = MockResponse()
+        .setBody(prefix + ": heartbeat\n\n".repeat(1_000))
+        .throttleBody(maxOf(16, prefix.length).toLong(), 50, TimeUnit.MILLISECONDS)
+
+    private fun exercise(
+        planner: StreamingPlanner,
+        block: suspend (MockWebServer, LivePrefs) -> Unit,
+    ) = runBlocking {
+        MockWebServer().use { server ->
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            try {
+                withTimeout(5_000) {
+                    block(server, LivePrefs(openAiApiKey = "fixture", plannerBaseUrl = server.url("/v1").toString()))
+                }
+            } finally {
+                planner.close()
+            }
+        }
+    }
+
+    @Test fun terminalEventFlushesTheLastCommandWithoutWaitingForEof() {
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false)
+        exercise(planner) { server, prefs ->
+            server.stream(streaming("data: " + delta.replace("\\n", "") + "\n\ndata: $completed\n\n"))
+            val events = withTimeout(1_500) { planner.streamPlan(request, prefs).toList() }
+            assertEquals("press right", events.filterIsInstance<PlannerEvent.Command>().single().rawLine)
+            assertEquals(8L, events.filterIsInstance<PlannerEvent.Complete>().single().outputTokens)
+        }
+    }
+
+    @Test fun heartbeatsCannotExtendTokenDeadline() {
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false, progressTimeoutMs = 300)
+        exercise(planner) { server, prefs ->
+            server.stream(streaming("data: $delta\n\n"))
+            val failure = runCatching { planner.streamPlan(request, prefs).toList() }.exceptionOrNull()
+            assertEquals("no_tokens", (failure as PlannerDeadline).reason)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun queueingBeforeTheFirstTokenUsesTheAbsoluteBudget() {
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false,
+            progressTimeoutMs = 150, requestTimeoutMs = 2_500)
+        exercise(planner) { server, prefs ->
+            server.stream(MockResponse().setBody("data: $delta\n\ndata: $completed\n\n")
+                .setBodyDelay(400, TimeUnit.MILLISECONDS))
+            val events = planner.streamPlan(request, prefs).toList()
+            assertEquals("press right", events.filterIsInstance<PlannerEvent.Command>().single().rawLine)
+        }
+    }
+
+    @Test fun heartbeatsWithoutAnyTextStillHitTheAbsoluteDeadline() {
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false,
+            progressTimeoutMs = 100, requestTimeoutMs = 450)
+        exercise(planner) { server, prefs ->
+            server.stream(streaming("data: {\"type\":\"response.created\"}\n\n"))
+            val failure = runCatching { planner.streamPlan(request, prefs).toList() }.exceptionOrNull()
+            assertEquals("absolute", (failure as PlannerDeadline).reason)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun tokensCannotExtendAbsoluteDeadline() {
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false,
+            progressTimeoutMs = 400, requestTimeoutMs = 650)
+        exercise(planner) { server, prefs ->
+            val tokens = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n"
+            server.stream(MockResponse().setBody(tokens.repeat(200))
+                .throttleBody(tokens.length.toLong(), 50, TimeUnit.MILLISECONDS))
+            val failure = runCatching { planner.streamPlan(request, prefs).toList() }.exceptionOrNull()
+            assertEquals("absolute", (failure as PlannerDeadline).reason)
+        }
+    }
+
+    @Test fun inputDoesNotWaitForStalledStreamOrReplayOnTheOldFrame() {
+        val planner = StreamingPlanner(OkHttpClient(), preferWebSocket = false, reusePlan = false)
+        exercise(planner) { server, prefs ->
+            server.stream(streaming("data: $delta\n\n"))
+            val executor = LiveExecutor(planner)
+            val sent = mutableListOf<String>()
+            withTimeout(1_500) {
+                executor.step(request, prefs, null, { _, _, _ -> }) {
+                    sent.add(it.rawLine)
+                    executor.recordInput(it, request.frame, emptyList(), null, null)
+                }
+            }
+            assertEquals(listOf("press right"), sent)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    private fun socket(reply: (WebSocket, String) -> Unit) =
+        MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) = reply(webSocket, text)
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+        })
+
+    @Test fun anUndrainedSocketIsRetiredAndTheTurnAfterTheRedirectUsesANewSocket() {
+        val planner = StreamingPlanner(OkHttpClient())
+        exercise(planner) { server, prefs ->
+            val started = CompletableDeferred<Unit>()
+            server.enqueue(socket { _, _ -> started.complete(Unit) })
+            server.enqueue(MockResponse().setBody("data: $completed\n\n"))
+            server.enqueue(socket { ws, _ -> ws.send(delta); ws.send(completed) })
+            coroutineScope {
+                val old = launch { planner.streamPlan(request, prefs).collect {} }
+                started.await()
+                old.cancelAndJoin()
+            }
+            val redirect = planner.streamPlan(request, prefs).toList()
+            assertEquals("sse", redirect.filterIsInstance<PlannerEvent.Complete>().single().transport)
+            val next = planner.streamPlan(request, prefs).toList()
+            assertEquals("ws", next.filterIsInstance<PlannerEvent.Complete>().single().transport)
+            assertEquals("press right", next.filterIsInstance<PlannerEvent.Command>().single().rawLine)
+            assertEquals(3, server.requestCount)
+        }
+    }
+
+    @Test fun socketNoiseAfterACommandCannotPreventTimeoutOrTriggerReplay() {
+        val planner = StreamingPlanner(OkHttpClient(), progressTimeoutMs = 500)
+        exercise(planner) { server, prefs ->
+            server.enqueue(socket { ws, text ->
+                if ("response.create" in text) {
+                    ws.send(delta)
+                    repeat(40) {
+                        if (ws.send("""{"type":"response.in_progress"}""")) Thread.sleep(25)
+                    }
+                }
+            })
+            val sent = mutableListOf<String>()
+            val failure = runCatching {
+                planner.streamPlan(request, prefs).collect {
+                    if (it is PlannerEvent.Command) sent.add(it.rawLine)
+                }
+            }.exceptionOrNull()
+            assertEquals("no_tokens", (failure as PlannerDeadline).reason)
+            assertEquals(listOf("press right"), sent)
+            assertEquals(1, server.requestCount)
+        }
+    }
+}

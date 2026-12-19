@@ -1541,7 +1541,6 @@ class LiveSessionController(
         val sendingMessage = task.sendingMessage
         var messageSent = false
         var drewAnnotation = false
-        var missedAnnotation = false
         var consecutiveNoteUpdates = 0
         var actedOnFrame = false
         var discardRemainingInTurn = false
@@ -1726,7 +1725,9 @@ class LiveSessionController(
         }
 
         val fromRule = precomputedDecision?.provider == "rule_engine"
-        val needsPlanner = fromRule || handsFree && conversation.ruleEngine.activeContextRules().isNotEmpty()
+        val resumingTask = handsFree && !fromRule && memory.task.plannerProgress.paused
+        if (resumingTask) controls.clear()
+        val needsPlanner = fromRule || resumingTask || handsFree && conversation.ruleEngine.activeContextRules().isNotEmpty()
         val step = if (fromRule) CorrectionStepResult(effectiveGoal = utterance)
             else resolveCorrectionStep(utterance, taskTitle, sttMs, turnStarted)
         if (step.handled) return
@@ -2543,9 +2544,12 @@ class LiveSessionController(
         prefetchedUia: UiElementListResult? = null,
         initialIssue: ExecutionIssue? = null,
     ) {
+        checkExecutionCurrent(execGen)
         lastActiveGoal = effectiveGoal
+        val task = if (conversation.active && decision.provider != "rule_engine") memory.task else LiveMemory.Task()
+        val progress = task.plannerProgress
         val run = PlannerRunState(
-            executor = LiveExecutor(planner),
+            executor = LiveExecutor(planner, progress),
             execGen = execGen,
             actionGen = actionGeneration.incrementAndGet(),
             taskTitle = initialTaskTitle,
@@ -2555,12 +2559,26 @@ class LiveSessionController(
             decisionRisk = decision.risk,
             turnStarted = turnStarted,
             prefetchedUia = prefetchedUia,
-            task = if (conversation.active && decision.provider != "rule_engine") memory.task else LiveMemory.Task(),
+            task = task,
         )
+        if (progress.paused) {
+            progress.resume()
+            // The previous view, controls and approvals have all expired.
+            run.lastInputCompletedMs = System.currentTimeMillis()
+        }
         initialIssue?.let(run.executor::recordFailure)
         decision.pendingLaunch?.let { launch ->
             run.history.add("Windows already accepted \"$launch\". Wait for or focus that window before continuing. Do not launch it again.")
         }
+        fun checkpoint(reason: String) {
+            checkExecutionCurrent(execGen)
+            run.task.sendingMessage = false
+            run.lastMessageText = null
+            run.askedQuestion = if (run.messageSent) {
+                liveText("Did that send the message?", "Is het bericht daarmee verstuurd?")
+            } else run.executor.pause(effectiveGoal, reason, conversation.active && task === memory.task)
+        }
+
         var telemetryRecorded = false
 
         fun emitTelemetryOnce() {
@@ -2593,32 +2611,48 @@ class LiveSessionController(
             while (scope.isActive && isExecutionCurrent(execGen)) {
                 iteration++
                 val previousNotes = run.task.notes
+                val previousEmpty = run.retryEmpty
                 val plannerPrefs = prefs.forLiveStep(run.stalled)
                 trace("planner.step.$iteration." + when (plannerPrefs.plannerModel) {
                     LivePrefs.DEFAULT_PLANNER_MODEL -> "terra"
                     "gpt-6.3-astra" -> "astra"
                     else -> "custom"
                 })
-                runSinglePlannerIteration(run, iteration, plannerPrefs)
+                if (run.actedOnFrame) run.lastMessageText = null
+                run.actedOnFrame = false
+                try {
+                    runSinglePlannerIteration(run, iteration, plannerPrefs)
+                } catch (_: MissingGestureView) {
+                    run.askedQuestion = liveText(
+                        "I lost the previous view and couldn't verify the movement. Can you check the result?",
+                        "Ik heb het vorige beeld niet meer en kon de beweging niet controleren. Kun je het resultaat nakijken?",
+                    )
+                    break
+                } catch (_: PlannerCallLimit) {
+                    checkpoint("call_limit")
+                    break
+                } catch (_: PlannerDeadline) {
+                    if (run.executor.issue?.uncertain != true) checkpoint("deadline")
+                    break
+                }
                 if (run.finished || run.escalatedToAgent) break
-                if (run.executor.exhausted(iteration)) break
+                if (run.executor.issue?.uncertain == true && !run.sawAnyActionInTurn) break
+                if (run.executor.atCallLimit || run.executor.finishRound(run.actedOnFrame)) {
+                    checkpoint(if (run.executor.atCallLimit) "call_limit" else "no_progress")
+                    break
+                }
                 // Close-ups and notes share a limited number of read-only turns.
                 if (run.sawAnyActionInTurn) run.consecutiveNoteUpdates = 0
                 else if ((run.inspection.hasPending || run.task.notes != previousNotes) && ++run.consecutiveNoteUpdates <= 2) {
                     run.sawAnyActionInTurn = true
                 }
-                if (!run.sawAnyActionInTurn && (!conversation.active || run.retryEmpty)) {
+                if (!run.sawAnyActionInTurn && previousEmpty && !run.executor.hasPendingCheck) {
                     if (run.inspection.hasInspected) {
                         run.askedQuestion = liveText(
                             "I couldn't read that. Can you show me the detail you mean?",
                             "Ik kon dat niet lezen. Kun je laten zien welk detail je bedoelt?",
                         )
-                    } else if (conversation.active && run.executor.issue == null) {
-                        run.askedQuestion = liveText(
-                            "I couldn't find the next step. What should I do next?",
-                            "Ik kon de volgende stap niet bepalen. Wat moet ik nu doen?",
-                        )
-                    }
+                    } else checkpoint("no_command")
                     break
                 }
                 run.retryEmpty = !run.sawAnyActionInTurn
@@ -2881,11 +2915,7 @@ class LiveSessionController(
             "monitor" to frame.monitorIndex, "captureMs" to frame.captureMs, "process" to frame.activeProcess,
             "title" to frame.activeWindow, "uiaTimeout" to uiaResult?.timedOut, "uia" to Json.encodeToJsonElement(req.uiElements),
             "retryEmpty" to run.retryEmpty, "model" to prefs.plannerModel)
-        // A status produced before the previous input describes the old screen.
-        // The next view can confirm a different outcome or supply an updated answer.
-        if (run.actedOnFrame) run.lastMessageText = null
         run.sawAnyActionInTurn = false
-        run.actedOnFrame = false
         run.discardRemainingInTurn = false
 
         trace("planner.request")
@@ -2912,7 +2942,7 @@ class LiveSessionController(
                 }
                 is PlannerEvent.Command -> Unit
             }
-        }) { event ->
+        }, discarded = { run.discardRemainingInTurn }) { event ->
             checkExecutionCurrent(run.execGen)
             LiveTrace.current()?.event("command.proposed", "line" to event.rawLine,
                 "iteration" to iteration, "elapsedMs" to event.elapsedMs)
@@ -2922,6 +2952,12 @@ class LiveSessionController(
                     if (event.command is LiveCommand.Done) run.needsNavigationSettle = true
                 }
                 LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
+            } else if ((run.executor.needsProof || run.executor.atCallLimit) &&
+                event.command !is LiveCommand.Done && event.command !is LiveCommand.AskUser &&
+                event.command !is LiveCommand.Say && event.command !is LiveCommand.TaskTitle
+            ) {
+                run.discardRemainingInTurn = true
+                LiveTrace.current()?.event("command.skipped", "reason" to "verification_only")
             } else if (event.command is ReflexCommand) {
                 if (run.executor.issue == null) reflex = event.command
                 run.discardRemainingInTurn = true
@@ -2932,7 +2968,10 @@ class LiveSessionController(
                 conversation.goals.propose(null)
             }
         }
-        if (retry) run.sawAnyActionInTurn = true
+        if (retry) {
+            run.sawAnyActionInTurn = true
+            run.lastMessageText = null
+        }
         // Consume the planner stream before review. No follow-up plan or replay after a rule.
         val command = reflex ?: return
         run.finished = true
@@ -2976,7 +3015,8 @@ class LiveSessionController(
             if (cmd is LiveCommand.Press && LiveKeys.normalize(cmd.chord) == null) throw UnknownLiveKey()
             handleStreamedCommand(run, event, frame, prefs)
             if (run.actedOnFrame) {
-                run.executor.recordInput(event, frame, run.currentUiElements, run.focusedWindow, run.inputObservation?.focus)
+                run.executor.recordInput(event, frame, run.currentUiElements, run.focusedWindow,
+                    run.inputObservation?.focus, run.inputKey(cmd, frame))
                 run.focusedWindow = null
                 run.discardRemainingInTurn = true
             }
@@ -3047,15 +3087,21 @@ class LiveSessionController(
             }
             val previous = run.lastInput
             // Caret movement is invisible at this tolerance. Enter and Space can submit a form.
-            val repeatedInput = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement ||
-                cmd is LiveCommand.TypeText || (cmd is LiveCommand.Press &&
-                    !NAVIGATION_CHORD.matches(cmd.chord) && !run.executor.literalAppeared)) &&
-                previous != null &&
-                previous.first == run.inputKey(cmd, frame) &&
-                previous.second !== frame &&
+            val navigation = cmd is LiveCommand.Press && NAVIGATION_CHORD.matches(cmd.chord)
+            val repeatedInput = if (previous == null) run.executor.repeatsCheckpoint(run.inputKey(cmd, frame), navigation)
+            else (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement || cmd is LiveCommand.TypeText ||
+                (cmd is LiveCommand.Press && !navigation && !run.executor.literalAppeared)) &&
+                previous.first == run.inputKey(cmd, frame) && previous.second !== frame &&
                 previous.second.sameTargetOffMain(frame)
             if (repeatedInput) {
                 LiveTrace.current()?.event("command.skipped", "reason" to "repeated_input")
+                if (previous == null && run.task.plannerProgress.guardAnsweredInput) {
+                    run.discardRemainingInTurn = true
+                    run.lastMessageText = null
+                    run.history.add("Skipped a repeat of the unverified input. Use the user's reply and " +
+                        "the current view to choose a different action or ask for help.")
+                    return
+                }
                 run.finished = true
                 run.discardRemainingInTurn = true
                 run.askedQuestion = if (cmd is LiveCommand.TypeText) liveText(
@@ -3068,11 +3114,25 @@ class LiveSessionController(
                 return
             }
         }
-        if (conversation.active && (cmd is LiveCommand.Done || cmd == LiveCommand.Stop) &&
-            run.lastInput == null && run.lastMessageText.isNullOrBlank() && !run.drewAnnotation
-        ) {
+        if (run.executor.missedAnnotation && (cmd is LiveCommand.Done || cmd == LiveCommand.Stop)) {
+            run.finished = true
+            run.discardRemainingInTurn = true
+            run.askedQuestion = liveText("I couldn't verify the mark because its target or overlay wasn't visible. Which item should I mark?",
+                "Ik kon de markering niet controleren omdat het doel of de overlay niet zichtbaar was. Welk onderdeel moet ik markeren?")
+            return
+        }
+        val uncheckedFinish = cmd is LiveCommand.Done && run.task.plannerProgress.delivered > 0 &&
+            !run.executor.completionVerified
+        val bareFinish = conversation.active && (cmd is LiveCommand.Done || cmd == LiveCommand.Stop) &&
+            run.lastInput == null && !run.executor.completionVerified && run.lastMessageText.isNullOrBlank() && !run.drewAnnotation
+        if (uncheckedFinish || bareFinish) {
             LiveTrace.current()?.event("command.skipped", "reason" to "unverified_completion")
             // A bare completion cannot establish that a requested action happened.
+            if (cmd == LiveCommand.Stop) {
+                run.finished = true
+                run.askedQuestion = liveText("I couldn't verify the result. What should I check?",
+                    "Ik kon het resultaat niet controleren. Wat moet ik nakijken?")
+            }
             run.discardRemainingInTurn = true
             return
         }
@@ -3105,7 +3165,9 @@ class LiveSessionController(
                 }
                 run.finished = true
                 run.finalCaption = cmd.summary
-                if (conversation.active && run.lastInput != null) conversation.goals.confirm(cmd.summary)
+                if (conversation.active && (run.lastInput != null || run.executor.completionVerified)) {
+                    conversation.goals.confirm(cmd.summary)
+                }
                 run.discardRemainingInTurn = true
             }
             is LiveCommand.AskUser -> {
@@ -3162,6 +3224,7 @@ class LiveSessionController(
             }
             LiveCommand.Stop -> {
                 run.finished = true
+                run.lastMessageText = null
                 run.finalCaption = liveText("Stopped before I could verify the result.", "Gestopt voordat ik het resultaat kon controleren.")
                 run.discardRemainingInTurn = true
             }
@@ -3424,8 +3487,9 @@ class LiveSessionController(
                 return
             }
             if (cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight) {
-                run.missedAnnotation = false
+                run.executor.missedAnnotation = false
                 run.drewAnnotation = true
+                run.task.plannerProgress.markVisible(rawLine)
             } else if (cmd is LiveCommand.ClearMarks || cmd == LiveCommand.ClearAnnotations) {
                 run.drewAnnotation = true
             }
@@ -3456,7 +3520,23 @@ class LiveSessionController(
             run.history.add(rawLine)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            if (t is MissingAnnotationTarget && run.missedAnnotation) {
+            if (isForegroundOrLeaseRevoked(t)) {
+                replanAfterTargetChange(run, rawLine)
+                return
+            }
+            if (isHelperAbortError(t)) throw t
+            if ((cmd is LiveCommand.Annotate || cmd is LiveCommand.Highlight) &&
+                t is IllegalStateException && t.message == "Annotation frames unavailable"
+            ) {
+                LiveTrace.current()?.event("annotation.failed", "reason" to "overlay_unavailable")
+                run.askedQuestion = liveText("I couldn't show the mark because the overlay didn't confirm it. Which item should I try?",
+                    "De overlay bevestigde de markering niet. Welk onderdeel moet ik proberen?")
+                run.finished = true
+                run.discardRemainingInTurn = true
+                return
+            }
+            if (t is MissingAnnotationTarget) LiveTrace.current()?.event("annotation.failed", "reason" to "not_visible")
+            if (t is MissingAnnotationTarget && run.executor.missedAnnotation) {
                 run.askedQuestion = liveText("I lost the target. Which item should I mark?", "Ik zie het doel niet meer. Welk onderdeel zal ik markeren?")
                 run.finished = true
                 run.discardRemainingInTurn = true
@@ -3464,13 +3544,9 @@ class LiveSessionController(
             }
             if (t is MissingAnnotationTarget) {
                 // There was no desktop input to verify. Resolve the mark on a new view.
-                run.missedAnnotation = true
+                run.executor.missedAnnotation = true
                 run.history.add("Annotation target missing. Check the latest controls before marking.")
                 run.discardRemainingInTurn = true
-                return
-            }
-            if (isForegroundOrLeaseRevoked(t)) {
-                replanAfterTargetChange(run, rawLine)
                 return
             }
             throw t
@@ -3551,12 +3627,16 @@ class LiveSessionController(
             if (run.askedQuestion == null) {
                 conversation.taskFinished()
                 memory.operator(result)
+            } else {
+                // A verifier can ask a question before the stall budget is exhausted.
+                run.task.plannerProgress.askedAboutInput()
             }
             memory.add("Dudan", result, question = run.askedQuestion != null)
         }
         val kind = when {
             run.askedQuestion != null -> ConversationState.ReplyKind.Question
-            run.lastMessageText != null || run.escalatedToAgent || !run.finished || run.lastInput == null ->
+            run.lastMessageText != null || run.escalatedToAgent || !run.finished ||
+                (run.lastInput == null && !run.executor.completionVerified) ->
                 ConversationState.ReplyKind.Message
             else -> ConversationState.ReplyKind.Completed
         }
@@ -3835,7 +3915,7 @@ class LiveSessionController(
             }
             is LiveCommand.Annotate -> helper.showAnnotation(
                 cmd, "ann_${annotationSeq.incrementAndGet()}", frame, run?.currentUiElements.orEmpty(), run?.currentWindowRect,
-            )?.let { trace("annotation.visible.${it}ms") }
+            )?.let { trace("annotation.visible.${it}ms") } ?: throw MissingAnnotationTarget()
             is LiveCommand.ClearMarks -> helper.clearMarks(cmd)
             LiveCommand.ClearAnnotations -> {
                 helper.overlayAnnotations(emptyList(), mode = "clear")
@@ -3846,7 +3926,7 @@ class LiveSessionController(
             }
             is LiveCommand.Highlight -> helper.showAnnotation(
                 cmd.asTemporaryMark(), "ann_${annotationSeq.incrementAndGet()}", frame, emptyList(), run?.currentWindowRect,
-            )?.let { trace("annotation.visible.${it}ms") }
+            )?.let { trace("annotation.visible.${it}ms") } ?: throw MissingAnnotationTarget()
             else -> Unit
         }
         return null

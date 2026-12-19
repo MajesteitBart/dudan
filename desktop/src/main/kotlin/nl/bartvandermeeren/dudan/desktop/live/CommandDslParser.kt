@@ -5,7 +5,7 @@ package nl.bartvandermeeren.dudan.desktop.live
  * Each line is parsed and executed the millisecond its newline arrives over SSE.
  */
 object CommandDslParser {
-    private val quotedPayload = Regex("""(?i)^(?:(?:[-*•]|\d+[.)])\s+)?(?:confirm\s+)?(?:type|write|remember)\s+(["'])""")
+    private val quotedPayload = Regex("""(?i)^(?:(?:[-*•]|\d+[.)])\s+)?(?:confirm\s+)?(?:type|write|remember|progress)\s+(["'])""")
 
     /** A literal line break inside a payload is text, even when the next line resembles a command. */
     internal fun awaitingClosingQuote(line: String): Boolean {
@@ -104,6 +104,9 @@ object CommandDslParser {
                 LiveCommand.Stroke(values.chunked(2) { (x, y) -> x to y })
             }
             "scroll" -> parseScroll(rest)
+            "parts" -> if (forcedRisky) null else RequestedParts.parse(rest)
+            "outcomes" -> if (forcedRisky) null else OutcomeReview.parse(rest)
+            "progress" -> if (forcedRisky) null else ProgressReport.parse(unquote(rest))
             "remember" -> unquote(rest).takeIf { it.isNotBlank() }?.let { LiveCommand.Remember(it) }
             "type", "write" -> {
                 val text = unquote(rest)

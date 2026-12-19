@@ -15,6 +15,7 @@ import org.junit.Test
 /** Full controller and Responses streaming parser, with in-process models and a synthetic helper. */
 class LiveExecutorTest {
     private class Models(
+        private val reuse: Boolean,
         private val inspectFrame: (String?) -> Unit,
         private val inspectDetail: (String?) -> Unit,
         private val answer: (PlannerStage, String) -> String,
@@ -30,15 +31,28 @@ class LiveExecutorTest {
                 "Select one step" in instructions -> PlannerStage.Select
                 else -> PlannerStage.Direct
             }
-            val fast = stage == PlannerStage.Select || stage == PlannerStage.Verify
+            val step = instructions.startsWith("Check the previous input only")
+            val fast = step || stage == PlannerStage.Select
             assertEquals(if (fast) "gpt-6-luna" else "gpt-6.1-terra", body.getValue("model").jsonPrimitive.content)
             val content = body.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray
             val current = content.lastOrNull { "image_url" in it.jsonObject }?.jsonObject
-            inspectFrame(current?.getValue("image_url")?.jsonPrimitive?.content?.substringAfter(','))
-            inspectDetail(current?.getValue("detail")?.jsonPrimitive?.content)
+            if (!step) {
+                inspectFrame(current?.getValue("image_url")?.jsonPrimitive?.content?.substringAfter(','))
+                inspectDetail(current?.getValue("detail")?.jsonPrimitive?.content)
+            }
             val text = content.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
             calls += stage
-            val commands = answer(stage, text)
+            val commands = when {
+                !reuse && step -> "progress \"Effect visible | Check remaining work\""
+                !reuse && stage == PlannerStage.Verify -> "outcomes [[\"verified\",\"Result visible\"]]"
+                else -> answer(stage, text).let { line ->
+                    when {
+                        step && line.startsWith("outcomes ") -> "done \"complete\""
+                        step && line == "done \"verified\"" -> "progress \"Effect visible | Check remaining work\""
+                        else -> line
+                    }
+                }
+            }
             val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
             return Response.Builder().request(request).code(200).message("OK").protocol(Protocol.HTTP_1_1)
                 .body("data: $delta\n\ndata: {\"type\":\"response.completed\"}\n\n".toResponseBody()).build()
@@ -54,7 +68,7 @@ class LiveExecutorTest {
         inspectDetail: (String?) -> Unit = {},
         answer: (PlannerStage, String) -> String,
     ): LiveUiState = runBlocking {
-        val models = Models(inspectFrame, inspectDetail, answer)
+        val models = Models(reuse, inspectFrame, inspectDetail, answer)
         val http = OkHttpClient.Builder().addInterceptor(models).build()
         val planner = StreamingPlanner(http, preferWebSocket = false, reusePlan = reuse)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -111,7 +125,7 @@ class LiveExecutorTest {
         }
         val proposed = CountDownLatch(1)
         val state = exercise("In Windows Calculator, scientific mode, square root of 144 times 3",
-            helper, true, listOf(0, 1, 12, 10)) { role, prompt ->
+            helper, true, listOf(0, 1, 12, 11)) { role, prompt ->
             assertTrue(prompt, "[1] text \"$display\"" in prompt)
             when (role) {
                 PlannerStage.Plan -> "remember \"Select scientific mode. Take the square root of 144. Multiply 12 by 3. Verify 36.\""
@@ -123,7 +137,7 @@ class LiveExecutorTest {
                             base.actions.filter { it.startsWith("press:") })
                         "say \"failed\""
                     }
-                    "36" -> "done \"complete\""
+                    "36" -> "outcomes [[\"verified\",\"Result visible\"]]"
                     else -> "done \"verified\""
                 }
                 else -> when (display) {
@@ -155,7 +169,7 @@ class LiveExecutorTest {
     @Test fun noEchoDoesNotAllowAnotherIdenticalKeyOnAnUnchangedScreen() {
         val base = FakeLiveHelper().apply { strictGenerations = true }
         base.uiElements.add(HelperUiElement(1, "14", "text"))
-        val state = exercise("Set the projector to slide 144", base, false, listOf(2, 0, 0, 0)) { _, _ ->
+        val state = exercise("Set the projector to slide 144", base, false, listOf(2, 0, 0, 1)) { _, _ ->
             "press 4\ndone \"144\""
         }
         assertEquals(1, base.actions.count { it == "press:4" })
@@ -216,7 +230,7 @@ class LiveExecutorTest {
             }
         }
         val result = exercise("In Calculator, switch to scientific mode, square root of 144 times 3",
-            helper, false, listOf(7, 0, 0, 0), inspectFrame = { frame ->
+            helper, false, listOf(7, 0, 0, 6), inspectFrame = { frame ->
                 observed = images.entries.single { it.value == frame }.key
             }) { _, text ->
             assertTrue("\"action\":\"list_controls\"" in text)
@@ -263,13 +277,13 @@ class LiveExecutorTest {
                     presses++
                 }
             }
-            val calls = if (reuse) listOf(0, 1, 4, 3) else listOf(4, 0, 0, 0)
+            val calls = if (reuse) listOf(0, 1, 4, 4) else listOf(4, 0, 0, 4)
             exercise("Open the Dictionaries section and zoom in twice", helper, reuse, calls) { role, prompt ->
                 if (opened) assertTrue(prompt, "Dictionaries at " + levels[presses] + "%" in prompt)
                 if (presses > 0) assertTrue(prompt, "Consecutive inputs delivered: ctrl+plus x$presses" in prompt)
                 when {
                     role == PlannerStage.Plan -> "remember \"Open Dictionaries. Increase zoom exactly twice.\""
-                    role == PlannerStage.Verify -> if (presses == 2) "done \"complete\"" else "done \"verified\""
+                    role == PlannerStage.Verify -> if (presses == 2) "outcomes [[\"verified\",\"Result visible\"]]" else "done \"verified\""
                     !opened -> "click_el 7"
                     presses == 0 -> "press Ctrl+plus\npress Ctrl+plus\npress Ctrl+plus\ndone \"Zoomed twice\""
                     presses == 1 -> "press ctrl++"
@@ -327,13 +341,13 @@ class LiveExecutorTest {
             }
         }
         val state = exercise("Select the March invoices from Acme, Birch, Cobalt and Delta. Nothing else.",
-            helper, reuse, if (reuse) listOf(0, 1, 8, 4) else listOf(7, 0, 0, 0)) { role, prompt ->
+            helper, reuse, if (reuse) listOf(0, 1, 8, 5) else listOf(7, 0, 0, 5)) { role, prompt ->
             val rows = prompt.lines().filter { it.startsWith("[") && " checkbox " in it }
             val all = wanted.all { item -> rows.any { "$item March checked" in it } }
             when (role) {
                 PlannerStage.Plan -> "remember \"Select only March invoices for Acme, Birch, Cobalt and Delta.\""
                 PlannerStage.Verify -> when {
-                    all -> "done \"complete\""
+                    all -> "outcomes [[\"verified\",\"Result visible\"]]"
                     clicked.size == 1 -> "say \"failed\""
                     else -> "done \"verified\""
                 }
@@ -365,7 +379,7 @@ class LiveExecutorTest {
         base.onClickStarted = { base.uiElements.add(HelperUiElement(8, "Sheet 2 illuminated", "text")) }
         var turn = 0
         val state = exercise("In Folio Loom, schuif het volgende blad onder de leeslamp",
-            base, false, listOf(4, 0, 0, 0)) { _, text ->
+            base, false, listOf(4, 0, 0, 2)) { _, text ->
             when (++turn) {
                 1 -> "press folio_next\npress enter\ndone \"Wrong\""
                 2 -> {
@@ -415,13 +429,13 @@ class LiveExecutorTest {
                 turns++
             }
         }
-        val state = exercise(goal, helper, true, listOf(0, 1, 6, 4)) { role, prompt ->
+        val state = exercise(goal, helper, true, listOf(0, 1, 6, 5)) { role, prompt ->
             assertTrue(goal in prompt && "Spindle Atlas · windingen $turns" in prompt)
             when {
                 role == PlannerStage.Plan -> "remember \"Benoem de getijdenklos, wikkel drie slagen en controleer de stand.\""
                 role == PlannerStage.Verify -> {
                     assertTrue("edit \"$name\"" in prompt)
-                    if (turns == 3) "done \"complete\"" else "done \"verified\""
+                    if (turns == 3) "outcomes [[\"verified\",\"Result visible\"]]" else "done \"verified\""
                 }
                 "edit \"Klosnaam\"" in prompt -> if ("\"reason\":\"unknown_key\"" in prompt) {
                     assertTrue("draadslag" in prompt && "validKeys" in prompt)
@@ -468,7 +482,7 @@ class LiveExecutorTest {
                 base.uiElements.add(HelperUiElement(8, "Set pivot", "button", centerX = -400, centerY = 180))
             }
         }
-        exercise("In Reedwheel, centre the motif around its pivot", helper, false, listOf(4, 0, 0, 0),
+        exercise("In Reedwheel, centre the motif around its pivot", helper, false, listOf(4, 0, 0, 4),
             inspectDetail = { details.add(it) }) { _, _ ->
             when (details.size) {
                 1 -> "press VK_F21"
@@ -477,7 +491,7 @@ class LiveExecutorTest {
                 else -> "done \"Pivot set\""
             }
         }
-        assertEquals(listOf("high", "low", "high", "low"), details)
+        assertEquals(listOf("high", "low", "high", "low", "high"), details)
     }
 
     @Test fun autocompleteAfterFullDeliveryReportsUnverifiedAndNeverRepeatsTheText() {
@@ -557,7 +571,7 @@ class LiveExecutorTest {
                 return base.snapshot(maxWidth, quality, includeWindows, monitor)
             }
         }
-        val state = exercise("Advance the projector by one slide", helper, false, listOf(2, 0, 0, 0)) { _, text ->
+        val state = exercise("Advance the projector by one slide", helper, false, listOf(2, 0, 0, 1)) { _, text ->
             if (frames == 1) "press page down\npress enter" else {
                 assertTrue(text, "\"reason\":\"timeout\"" in text && "\"action\":\"snapshot\"" in text)
                 assertTrue(text, "Previous input to verify: \"press page down\"" in text)
@@ -615,7 +629,7 @@ class LiveExecutorTest {
         val field = HelperUiElement(7, "Folio", "edit", centerX = -206, centerY = 18)
         base.uiElements.add(field)
         base.onClickStarted = { base.uiElements[0] = field.copy(focused = true) }
-        val state = exercise("Put the caret inside the Folio field", base, false, listOf(1, 0, 0, 0)) { _, _ ->
+        val state = exercise("Put the caret inside the Folio field", base, false, listOf(1, 0, 0, 1)) { _, _ ->
             "click_el 7\ndone \"Untrusted summary\""
         }
         assertEquals(2, base.snapshotMonitors.size)
@@ -669,6 +683,9 @@ class LiveExecutorTest {
         assertNotNull(evidence.changedRegion(after))
         assertNull(evidence.confirmedFocus(PlannerRequest("Show titles", after, emptyList(), emptyList(), 2)))
         assertNull(evidence.changedRegion(after.copy(foregroundHwnd = 2)))
+        val drag = LiveActionEvidence(before, LiveCommand.Drag(60, 110, 120, 110), null, null)
+        assertFalse(drag.gestureVisible(before.copy(jpegB64 = image(480), cursorX = 120, cursorY = 110)))
+        assertTrue(drag.gestureVisible(after))
     }
 
     @Test fun selectorCanRequestANewPlanAndAskBeforeActing() {
@@ -689,7 +706,7 @@ class LiveExecutorTest {
 
     @Test fun incompleteFinalCheckDiscardsSuccessAndAllowsClarification() {
         val base = FakeLiveHelper()
-        val state = exercise("Place both pages on the light table", base, true, listOf(0, 1, 3, 1)) { role, prompt ->
+        val state = exercise("Place both pages on the light table", base, true, listOf(0, 1, 3, 3)) { role, prompt ->
             when (role) {
                 PlannerStage.Plan -> "remember \"Check both pages on the light table.\""
                 PlannerStage.Verify -> "done \"verified\""

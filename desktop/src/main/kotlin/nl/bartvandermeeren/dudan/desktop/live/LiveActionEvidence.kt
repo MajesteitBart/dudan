@@ -11,8 +11,8 @@ import nl.bartvandermeeren.dudan.desktop.liveText
 
 /** Only a target-specific transition establishes success. Pixel change alone can be a hover. */
 internal class LiveActionEvidence(
-    private val before: HelperFrame,
-    private val command: LiveCommand,
+    val before: HelperFrame,
+    val command: LiveCommand,
     private val control: HelperUiElement?,
     private val window: HelperWindow?,
     private val controls: List<HelperUiElement> = emptyList(),
@@ -67,13 +67,17 @@ internal class LiveActionEvidence(
             command is LiveCommand.Click -> command.x to command.y
             else -> return null
         }
-        val region = Rectangle(x - 160, y - 96, 320, 192).intersection(Rectangle(after.imageWidth, after.imageHeight))
+        return changedRegion(after, Rectangle(x - 160, y - 96, 320, 192), stride = 2)
+    }
+
+    suspend fun changedRegion(after: HelperFrame, bounds: Rectangle, stride: Int): Rectangle? {
+        val region = bounds.intersection(Rectangle(after.imageWidth, after.imageHeight))
         if (region.isEmpty) return null
         return withContext(Dispatchers.Default) {
             runCatching {
                 val previous = readRegion(before, region)
                 val current = readRegion(after, region)
-                region.takeIf { changed(previous, current) }
+                region.takeIf { changed(previous, current, stride) }
             }.getOrNull()
         }
     }
@@ -91,9 +95,9 @@ internal class LiveActionEvidence(
         }
     }
 
-    private fun changed(previous: BufferedImage, current: BufferedImage): Boolean {
+    private fun changed(previous: BufferedImage, current: BufferedImage, stride: Int): Boolean {
         var count = 0
-        for (y in 0 until current.height step 2) for (x in 0 until current.width step 2) {
+        for (y in 0 until current.height step stride) for (x in 0 until current.width step stride) {
             val a = previous.getRGB(x, y)
             val b = current.getRGB(x, y)
             fun delta(shift: Int) = kotlin.math.abs(((a shr shift) and 255) - ((b shr shift) and 255))

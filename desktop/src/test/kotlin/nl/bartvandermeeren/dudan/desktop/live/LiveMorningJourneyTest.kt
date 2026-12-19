@@ -44,6 +44,10 @@ class LiveMorningJourneyTest {
         val plans = CopyOnWriteArrayList<String>()
         val images = CopyOnWriteArrayList<List<String>>()
         val responses = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val stepChecks = CopyOnWriteArrayList<String>()
+        val stepVerdicts = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val checks = CopyOnWriteArrayList<String>()
+        val verdicts = java.util.concurrent.ConcurrentLinkedQueue<String>()
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
             val body = Json.parseToJsonElement(Buffer().apply { req.body!!.writeTo(this) }.readUtf8()).jsonObject
@@ -81,9 +85,24 @@ class LiveMorningJourneyTest {
                 "/v1/responses" -> {
                     val prompt = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray
                     check(prompt.any { it.jsonObject["type"] == JsonPrimitive("input_image") })
-                    images.add(prompt.mapNotNull { it.jsonObject["image_url"]?.jsonPrimitive?.content?.substringAfter(',') })
-                    plans += prompt.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
-                    val commands = checkNotNull(responses.poll()) { "Unexpected planner call" }
+                    val text = prompt.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
+                    val instructions = body.getValue("instructions").jsonPrimitive.content
+                    val commands = if (instructions.startsWith("Check the previous input only")) {
+                        check(body.getValue("model").jsonPrimitive.content == LivePrefs.DEFAULT_DECISION_MODEL)
+                        stepChecks += text
+                        stepVerdicts.poll() ?: "progress \"Effect visible | Check remaining work\""
+                    } else if (instructions.startsWith("Check the previous")) {
+                        checks += text
+                        verdicts.poll() ?: run {
+                            val checkpoint = text.lineSequence().first { it.startsWith("Task checkpoint (") }.substringAfter("): ")
+                            val parts = Json.parseToJsonElement(checkpoint).jsonObject.getValue("requestedParts").jsonArray
+                            parts.joinToString(prefix = "outcomes [", postfix = "]") { "[\"verified\",\"Result visible\"]" }
+                        }
+                    } else {
+                        images.add(prompt.mapNotNull { it.jsonObject["image_url"]?.jsonPrimitive?.content?.substringAfter(',') })
+                        plans += text
+                        checkNotNull(responses.poll()) { "Unexpected planner call" }
+                    }
                     if (commands == "<full>") return Response.Builder().request(req).code(400).message("Full")
                         .protocol(Protocol.HTTP_1_1).body("""{"error":{"code":"context_length_exceeded"}}""".toResponseBody()).build()
                     val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
@@ -428,8 +447,8 @@ class LiveMorningJourneyTest {
             assertFalse(script.plans.last().contains("April opening"))
             assertEquals(1, script.images.last().size)
 
-            script.responses.add("done \"Already finished\"")
-            script.responses.add("stop")
+            script.responses.add("unusable line")
+            script.responses.add("still unusable")
             speech.finish("Find a different proposal")
             until { script.plans.size == 8 && live.conversation.state.value.pendingQuestion.isNotBlank() }
             assertTrue("No usable command" in script.plans.last())
