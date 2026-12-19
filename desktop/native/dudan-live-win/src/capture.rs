@@ -602,7 +602,9 @@ fn with_surface<R>(
     })
 }
 
-// Only the native target check uses this local, unencoded patch.
+// Only the native target check uses this local, unencoded patch. The caller
+// masks its copy, never this surface, so the surface must not outlive the call.
+// Patch sizes change on every check, so a cached surface would gain nothing.
 pub(crate) fn capture_gdi_rect(
     x: i32,
     y: i32,
@@ -611,12 +613,11 @@ pub(crate) fn capture_gdi_rect(
     out_bgra: &mut Vec<u8>,
     layered: bool,
 ) -> Result<(), String> {
-    with_surface(width, height, |surface| {
-        let (_, pixels) = surface.read_screen(x, y, layered)?;
-        out_bgra.clear();
-        out_bgra.extend_from_slice(pixels);
-        Ok(())
-    })
+    let mut surface = GdiSurface::new(width, height)?;
+    let (_, pixels) = surface.read_screen(x, y, layered)?;
+    out_bgra.clear();
+    out_bgra.extend_from_slice(pixels);
+    Ok(())
 }
 
 /// Compare against the last emission, so small changes can accumulate. At 1080p
@@ -742,7 +743,8 @@ impl StreamChanges {
 
     fn interval(&self, step: Duration) -> Duration {
         if self.idle_polls >= 4 {
-            Duration::from_millis(100)
+            // Slow down when idle, but never poll faster than the caller asked.
+            step.max(Duration::from_millis(100))
         } else {
             step
         }
