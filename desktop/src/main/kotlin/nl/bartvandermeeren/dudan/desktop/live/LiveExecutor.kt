@@ -2,7 +2,10 @@ package nl.bartvandermeeren.dudan.desktop.live
 
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeoutOrNull
 import nl.bartvandermeeren.dudan.desktop.liveText
 
 enum class PlannerStage { Direct, Plan, Select, Verify }
@@ -125,8 +128,29 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         if (!planner.reusePlan) {
             count(PlannerStage.Direct)
             pending = ""
-            planner.streamPlan(request, prefs).collect { event ->
-                if (event is PlannerEvent.Command) execute(event) else observe(request, prefs, event)
+            supervisorScope {
+                val events = planner.streamPlan(request, prefs).produceIn(this)
+                try {
+                    for (event in events) {
+                        if (event is PlannerEvent.Command) execute(event) else observe(request, prefs, event)
+                        if (evidence != null) {
+                            // The old frame can no longer authorize input. Collect only trailing hints
+                            // and usage, then move on to fresh evidence even if the provider hangs.
+                            val drained = withTimeoutOrNull(250L) {
+                                while (true) {
+                                    val tail = events.receiveCatching().getOrNull() ?: break
+                                    if (tail is PlannerEvent.Command) execute(tail) else observe(request, prefs, tail)
+                                }
+                                true
+                            }
+                            if (drained == null) LiveTrace.current()?.event("planner.deadline",
+                                "reason" to "input_sent", "iteration" to request.iteration)
+                            break
+                        }
+                    }
+                } finally {
+                    events.cancel()
+                }
             }
             return false
         }

@@ -11,12 +11,15 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -67,6 +70,8 @@ data class PlannerRequest(
     val actionError: JsonObject? = null,
 )
 
+internal class PlannerDeadline(val reason: String) : java.io.IOException("Planner deadline: $reason")
+
 internal class PlannerContextFull : IllegalStateException("Planner context full")
 
 sealed interface PlannerEvent {
@@ -105,6 +110,8 @@ class StreamingPlanner(
     private val preferWebSocket: Boolean = true,
     private val egress: EgressGate = EgressGate(),
     internal val reusePlan: Boolean = System.getenv("DUDAN_LIVE_EXECUTOR") == "reuse",
+    private val progressTimeoutMs: Long = 15_000,
+    private val requestTimeoutMs: Long = 60_000,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val streamClient = http.newBuilder()
@@ -143,7 +150,7 @@ class StreamingPlanner(
             val wsUrl = toResponsesWebSocketUrl(base)
             val key = wsUrl to bearer
             val existing = activeSocket
-            if (existing != null && existing.isOpen && activeWsKey == key) {
+            if (existing != null && existing.isOpen && !existing.isAwaitingCancelDrain && activeWsKey == key) {
                 return@withLock true
             }
             existing?.close()
@@ -165,12 +172,47 @@ class StreamingPlanner(
         sock?.close()
     }
 
+    // One clock spans the handshake, transport fallback and compact retry. Cancelling this
+    // scope interrupts both channel receives and blocked HTTP reads via the reader job.
+    private inner class RequestClock {
+        private val started = System.nanoTime()
+        @Volatile private var lastToken = started
+
+        fun token() { lastToken = System.nanoTime() }
+
+        suspend fun watch(iteration: Int) {
+            while (true) {
+                val remaining = requestTimeoutMs - elapsedMs(started)
+                val idle = progressTimeoutMs - elapsedMs(lastToken)
+                if (minOf(remaining, idle) <= 0) {
+                    val reason = if (remaining <= 0) "absolute" else "no_tokens"
+                    LiveTrace.current()?.event("planner.deadline", "reason" to reason,
+                        "iteration" to iteration, "elapsedMs" to elapsedMs(started))
+                    throw PlannerDeadline(reason)
+                }
+                delay(minOf(remaining, idle))
+            }
+        }
+    }
+
     fun streamPlan(request: PlannerRequest, prefs: LivePrefs): Flow<PlannerEvent> = flow {
+        coroutineScope {
+            val clock = RequestClock()
+            val watchdog = launch(Dispatchers.Default) { clock.watch(request.iteration) }
+            try {
+                streamWithRetry(request, prefs, clock).collect { emit(it) }
+            } finally {
+                watchdog.cancel()
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private fun streamWithRetry(request: PlannerRequest, prefs: LivePrefs, clock: RequestClock): Flow<PlannerEvent> = flow {
         val execution = currentCoroutineContext()[GoalExecution]
         execution?.checkCurrent()
         var emitted = false
         try {
-            streamOnce(request, prefs).collect {
+            streamOnce(request, prefs, clock).collect {
                 execution?.checkCurrent()
                 if (it is PlannerEvent.Command) emitted = true
                 emit(it)
@@ -184,11 +226,11 @@ class StreamingPlanner(
                 visualSummary = "", uiElements = request.uiElements.take(12), sourceJpeg = null,
             )
             execution?.checkCurrent()
-            streamOnce(compact, prefs).collect { execution?.checkCurrent(); emit(it) }
+            streamOnce(compact, prefs, clock).collect { execution?.checkCurrent(); emit(it) }
         }
-    }.flowOn(Dispatchers.IO)
+    }
 
-    private fun streamOnce(request: PlannerRequest, prefs: LivePrefs): Flow<PlannerEvent> = flow {
+    private fun streamOnce(request: PlannerRequest, prefs: LivePrefs, clock: RequestClock): Flow<PlannerEvent> = flow {
         val started = System.nanoTime()
         val bearer = tokenResolver(prefs).trim()
         require(bearer.isNotBlank()) { "Sign in with ChatGPT or add an OpenAI API key in Settings > Dudan Live." }
@@ -203,7 +245,7 @@ class StreamingPlanner(
             var emittedCommand = false
             val wsResult = try {
                 runCatching {
-                    streamViaWebSocket(base, bearer, request, prefs, started) { ev ->
+                    streamViaWebSocket(base, bearer, request, prefs, started, clock) { ev ->
                         if (ev is PlannerEvent.Command) emittedCommand = true
                         emit(ev)
                     }
@@ -220,7 +262,7 @@ class StreamingPlanner(
             LiveTrace.current()?.event("planner.fallback", "reason" to err.reason, "afterMs" to elapsedMs(started))
         }
 
-        streamViaSse(base, bearer, useChatCompletions, request, prefs, started) { emit(it) }
+        streamViaSse(base, bearer, useChatCompletions, request, prefs, started, clock) { emit(it) }
     }
 
     private suspend fun streamViaWebSocket(
@@ -229,13 +271,19 @@ class StreamingPlanner(
         request: PlannerRequest,
         prefs: LivePrefs,
         started: Long,
+        clock: RequestClock,
         emitEvent: suspend (PlannerEvent) -> Unit,
     ) {
         val wsUrl = toResponsesWebSocketUrl(base)
         val key = wsUrl to bearer
         var sock = activeSocket
         if (sock != null && sock.isOpen && activeWsKey == key && sock.isAwaitingCancelDrain) {
-            // No request has been sent for this goal. Use SSE while the previous socket drains.
+            // A terminal frame may already have been queued when the reader was cancelled.
+            // Retire this socket now. One redirect takes SSE, the following turn reconnects.
+            sock.close()
+            activeSocket = null
+            activeWsKey = null
+            LiveTrace.current()?.event("planner.socket_retired", "reason" to "cancel_not_drained")
             throw WebSocketFallbackException("draining", "A cancelled response is still draining")
         }
         if (sock == null || !sock.isOpen || activeWsKey != key) {
@@ -272,18 +320,7 @@ class StreamingPlanner(
             val lineBuf = StringBuilder()
 
             while (currentCoroutineContext().isActive) {
-                val frameResult = withTimeoutOrNull(15_000L) { turnChannel.receiveCatching() }
-                if (frameResult == null) {
-                    trace?.event("planner.timeout", "commands" to commandCount)
-                    sock.close()
-                    activeSocket = null
-                    activeWsKey = null
-                    if (commandCount == 0) {
-                        throw WebSocketFallbackException("timeout", "WebSocket response timed out before emitting any commands")
-                    }
-                    throw java.io.IOException("WebSocket response timed out after emitting $commandCount command(s)")
-                }
-                val frame = frameResult.getOrNull()
+                val frame = turnChannel.receiveCatching().getOrNull()
                     ?: if (commandCount == 0) {
                         sock.close()
                         activeSocket = null
@@ -316,6 +353,7 @@ class StreamingPlanner(
                     "response.output_text.delta" -> {
                         val delta = obj["delta"]?.jsonPrimitive?.contentOrNull.orEmpty()
                         if (delta.isNotEmpty()) {
+                            clock.token()
                             if (!sawFirstToken) {
                                 sawFirstToken = true
                                 emitEvent(PlannerEvent.FirstToken(elapsedMs(started)))
@@ -444,6 +482,7 @@ class StreamingPlanner(
         request: PlannerRequest,
         prefs: LivePrefs,
         started: Long,
+        clock: RequestClock,
         emitEvent: suspend (PlannerEvent) -> Unit,
     ) {
         val url = when {
@@ -534,8 +573,9 @@ class StreamingPlanner(
                             outTok = usage?.get("output_tokens")?.jsonPrimitive?.longOrNull
                             cachedTok = extractCachedInputTokens(usage)
                             completedSuccessfully = true
-                            continue
+                            break
                         }
+                        "response.cancelled" -> throw PlannerCancelled()
                         "response.failed", "response.incomplete", "error" -> {
                             error("Planner stream error ($type): ${extractErrorMessage(root, data)}")
                         }
@@ -555,14 +595,17 @@ class StreamingPlanner(
                         }
                     }
 
-                    val delta = extractDelta(root, type, data) ?: continue
-                    if (delta.isEmpty()) continue
-
-                    if (!sawFirstToken) {
-                        sawFirstToken = true
-                        emitEvent(PlannerEvent.FirstToken(elapsedMs(started)))
+                    val delta = extractDelta(root, type, data)
+                    if (!delta.isNullOrEmpty()) {
+                        clock.token()
+                        if (!sawFirstToken) {
+                            sawFirstToken = true
+                            emitEvent(PlannerEvent.FirstToken(elapsedMs(started)))
+                        }
+                        commandCount += drainLines(delta, lineBuf, started, trace, emitEvent)
                     }
-                    commandCount += drainLines(delta, lineBuf, started, trace, emitEvent)
+                    // A chat completion may carry the last tokens and stop in the same frame.
+                    if (completedSuccessfully) break
                 }
                 if (!completedSuccessfully) {
                     throw java.io.IOException("Planner SSE stream ended before completion")
