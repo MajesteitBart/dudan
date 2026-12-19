@@ -104,6 +104,8 @@ object CommandDslParser {
                 LiveCommand.Stroke(values.chunked(2) { (x, y) -> x to y })
             }
             "scroll" -> parseScroll(rest)
+            "parts" -> if (forcedRisky) null else RequestedParts.parse(rest)
+            "outcomes" -> if (forcedRisky) null else OutcomeReview.parse(rest)
             "progress" -> if (forcedRisky) null else ProgressReport.parse(unquote(rest))
             "remember" -> unquote(rest).takeIf { it.isNotBlank() }?.let { LiveCommand.Remember(it) }
             "type", "write" -> {

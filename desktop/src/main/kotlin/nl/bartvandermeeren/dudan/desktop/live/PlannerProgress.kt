@@ -20,6 +20,8 @@ internal class PlannerCallLimit : IllegalStateException("Task planner call limit
 
 /** Lives exactly as long as LiveMemory.Task. Stores no screenshots, leases or approvals. */
 internal class PlannerProgress(val limit: Int = 512) {
+    val outcomes = TaskOutcomes()
+    private val rendered = linkedSetOf<String>()
     @Volatile var calls = 0
         private set
     @Volatile var confirmed = 0
@@ -67,10 +69,21 @@ internal class PlannerProgress(val limit: Int = 512) {
         LiveTrace.current()?.event("executor.progress", "confirmed" to confirmed, "delivered" to delivered)
     }
 
+    @Synchronized fun markVisible(description: String) {
+        if (!rendered.add(description.take(180))) return
+        delivered++
+        confirmed++
+        results.addLast("Visible mark: " + description.take(140))
+        while (results.size > 16) results.removeFirst()
+        LiveTrace.current()?.event("executor.progress", "confirmed" to confirmed, "delivered" to delivered)
+    }
+
     @Synchronized fun checkpoint(): String {
-        if (confirmed == 0 && goal.isBlank()) return ""
+        val parts = outcomes.snapshot()
+        if (confirmed == 0 && goal.isBlank() && parts.isEmpty()) return ""
         return buildJsonObject {
             if (goal.isNotBlank()) put("goal", goal)
+            put("requestedParts", parts)
             put("confirmedCount", confirmed)
             put("recentResults", results.joinToString(" → "))
             if (unverified.isNotEmpty()) put("deliveredButUnverified", unverified)
@@ -85,7 +98,9 @@ internal class PlannerProgress(val limit: Int = 512) {
 
     @Synchronized fun pause(instruction: String, plan: String, reason: String, canResume: Boolean): String {
         goal = instruction.take(1_200)
-        val missing = remaining.takeIf { unverified.isEmpty() && it.isNotBlank() }?.take(120)
+        val missing = outcomes.missing().takeIf { it.isNotBlank() && outcomes.hasReview() }
+            ?: remaining.takeIf { unverified.isEmpty() && it.isNotBlank() }?.take(180)
+            ?: outcomes.missing().takeIf { it.isNotBlank() }
         if (remaining.isBlank()) remaining = plan.take(600)
         paused = true
         LiveTrace.current()?.event("executor.checkpoint", "reason" to reason, "confirmed" to confirmed,

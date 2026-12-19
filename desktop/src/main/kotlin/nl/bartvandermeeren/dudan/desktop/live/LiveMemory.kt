@@ -389,6 +389,7 @@ internal class LiveMemory {
             "start", "handoff" -> text
             "correct" -> {
                 task.openQuestion = ""
+                task.plannerProgress.outcomes.refine(text)
                 // Keep whole refinements in order. Never truncate the middle of a constraint.
                 corrections.addLast(text)
                 while (corrections.size > 8) corrections.removeFirst()
