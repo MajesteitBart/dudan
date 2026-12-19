@@ -1030,15 +1030,60 @@ class LiveFlowTest {
         }
     }
 
-    @Test fun singleLineFieldsCannotReceiveAParagraphOrLineBreak() {
+    @Test fun aBreakAndItsWordsStayTogetherThroughEitherDecisionProvider() {
         for (format in listOf("paragraph", "line")) {
+            val second = format == "line"
+            val base = FakeLiveHelper(capabilities = setOf("target_guard"))
+            var opinions = 0
+            val gate = scriptedJev { body ->
+                if ("input" in body) {
+                    assertTrue("start a new $format" in body.requiredText("input"))
+                    opinions++
+                    """{"answers":[{"name":"route","type":"choice","choice":"Dictate","probability":0.95}]}"""
+                } else body.jevReply("dictation", dictationTurn = format, dictationProbability = if (second) 0.52 else 0.99)
+            }
+            journey(base.withField("document"), gate = gate) { live, script, speech ->
+                speech.finish("Type marigold")
+                until { base.actions.contains("type:marigold") && !base.isHelperActing }
+                val words = "The seeds go in the top drawer."
+                val text = (if (format == "paragraph") "\n\n" else "\n") + words
+                script.responses.add("type ${JsonPrimitive(text)}")
+                script.responses.add("done \"Added the note\"")
+                speech.finish("Start a new $format, $words")
+                until { live.conversation.state.value.reply == "Added the note" }
+                assertEquals(if (second) 1 else 0, opinions)
+                assertTrue(script.plans.first().contains(words))
+                assertEquals(listOf("type:marigold", "type:$text"),
+                    base.actions.filter { it.startsWith("type:") || it.startsWith("press:") })
+            }
+        }
+    }
+
+    @Test fun singleLineFieldsCannotReceiveAParagraphOrLineBreak() {
+        for (format in listOf("paragraph", "line")) for (words in listOf("", "The seeds go in the top drawer.")) {
             val base = FakeLiveHelper(capabilities = setOf("target_guard"))
             val gate = scriptedJev { body -> body.jevReply("dictation", dictationTurn = format) }
             journey(base.withField("edit"), gate = gate) { live, script, speech ->
                 speech.finish("Type marigold")
                 until { base.actions.contains("type:marigold") && !base.isHelperActing }
-                script.responses.add(if (format == "paragraph") "type \"\\n\\n\"" else "type \"\\n\"")
-                speech.finish("Start a new $format.")
+                val text = (if (format == "paragraph") "\n\n" else "\n") + words
+                script.responses.add("type ${JsonPrimitive(text)}")
+                speech.finish("Start a new $format. $words")
+                until { live.conversation.state.value.pendingQuestion.isNotEmpty() }
+                assertEquals(listOf("type:marigold"), base.actions.filter { it.startsWith("type:") || it.startsWith("press:") })
+            }
+        }
+    }
+
+    @Test fun aBreakCannotSmuggleAdditionalControlsIntoADocument() {
+        for (text in listOf("\n\nextra", "\ntext\n", "\ntext\t")) {
+            val base = FakeLiveHelper(capabilities = setOf("target_guard"))
+            val gate = scriptedJev { body -> body.jevReply("dictation", dictationTurn = "line") }
+            journey(base.withField("document"), gate = gate) { live, script, speech ->
+                speech.finish("Type marigold")
+                until { base.actions.contains("type:marigold") && !base.isHelperActing }
+                script.responses.add("type ${JsonPrimitive(text)}")
+                speech.finish("On a new line, text.")
                 until { live.conversation.state.value.pendingQuestion.isNotEmpty() }
                 assertEquals(listOf("type:marigold"), base.actions.filter { it.startsWith("type:") || it.startsWith("press:") })
             }
