@@ -185,6 +185,36 @@ class LiveInputTargetTest {
         stale { helper.plannedInputTarget(key, frame, emptyList(), null, 32, plan) }
     }
 
+    @Test fun aMissedPlanningProbeCanRecoverPlainTypingInTheForegroundEditor() = runTest {
+        val field = chart.copy(focused = true, controlType = "edit", runtimeId = 42)
+        observed = observed.copy(role = "edit", dialog = "", runtimeId = 42)
+        suspend fun recover(command: LiveCommand = LiveCommand.TypeText("north")) =
+            helper.plannedInputTarget(command, frame, listOf(field), null, 31, observation)
+        val target = recover()
+        assertEquals(Triple(31L, null, null), requests.single())
+        val payload = Json.parseToJsonElement("""{"cmd":"type_text","text":"north","gen":31}""").jsonObject
+        withInputTarget(target) { assertEquals(observed.token, helper.inputTargetToken(payload)) }
+        assertEquals(observed, recover(LiveCommand.Press("tab")))
+        val valid = observed
+        for (invalid in listOf(
+            valid.copy(foreground = 23), valid.copy(hwnd = 23), valid.copy(inDialog = true),
+            valid.copy(dialog = "New chart"), valid.copy(runtimeId = 91), valid.copy(role = "button"),
+        )) {
+            observed = invalid
+            stale { recover() }
+        }
+        stale { helper.plannedInputTarget(LiveCommand.TypeText("x"), frame, emptyList(), null, 31, observation) }
+    }
+
+    @Test fun aMissedPlanningProbeNeverAuthorizesASubmitOrDestructiveKey() = runTest {
+        observed = observed.copy(role = "edit", inDialog = true, dialog = "Publish now")
+        for (key in listOf("enter", "ctrl+return", "space", "alt+f4", "shift+delete", "ctrl+s")) {
+            stale { helper.plannedInputTarget(LiveCommand.Press(key), frame, emptyList(), null, 31, observation) }
+        }
+        stale { helper.plannedInputTarget(LiveCommand.TypeText("x\n"), frame, emptyList(), null, 31, observation) }
+        assertTrue(requests.isEmpty())
+    }
+
     @Test fun oneAuthorizedStringCompletesWhenTheEditorGrowsAndMarksTheTitleDirty() = runTest {
         val original = frame.copy(activeWindow = "Untitled")
         val field = chart.copy(name = "Draft", controlType = "edit", focused = true)

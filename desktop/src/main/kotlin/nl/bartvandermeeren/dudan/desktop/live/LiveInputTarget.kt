@@ -83,8 +83,7 @@ private fun HelperRect.encloses(other: HelperRect) =
 
 internal data class InputObservation(val frameId: Long, val generation: Long, val focus: LiveInputTarget?)
 
-/** Observe focus alongside the planner frame. A missing focus need not prevent
- * a click, but it can never authorize typing into a field found only later. */
+/** Probe alongside the planner frame. A timeout grants no input. */
 internal suspend fun LiveHelper.planningFocus(generation: Long): LiveInputTarget? {
     if ("target_guard" !in capabilities) return null
     return try {
@@ -94,6 +93,21 @@ internal suspend fun LiveHelper.planningFocus(generation: Long): LiveInputTarget
         null
     }
 }
+
+// Only navigation and plain text can recover from a missed planning probe.
+// Activation, shortcuts with unknown effects and control characters require
+// the original focus token, even if the late probe would find an editor.
+private fun LiveCommand.canRecoverFocus(): Boolean = when (this) {
+    is LiveCommand.TypeText -> text.none { it.isISOControl() }
+    is LiveCommand.Press -> !risky && !CommandDslParser.isRiskyLabel(label) &&
+        LiveKeys.normalize(chord) in focusNavigation
+    else -> false
+}
+
+private val focusNavigation = setOf(
+    "tab", "shift+tab", "up", "down", "left", "right", "pageup", "pagedown", "home", "end",
+    "ctrl+a", "ctrl+l", "ctrl+f",
+)
 
 /** Compare against both observations that went to the planner. A page may
  * change inside a window without changing the title or focused browser chrome. */
@@ -114,8 +128,18 @@ internal suspend fun LiveHelper.plannedInputTarget(
     val selected = if (command is LiveCommand.ClickElement) {
         checkNotNull(elements.singleOrNull { it.id == command.elementId }) { STALE_TARGET }
     } else null
-    val target = if (point == null) checkNotNull(observation.focus) { STALE_TARGET }
-        else inspectTarget(generation, point, controlType = selected?.controlType)
+    val target = when {
+        point != null -> inspectTarget(generation, point, controlType = selected?.controlType)
+        observation.focus != null -> observation.focus
+        else -> {
+            check(command.canRecoverFocus() && frame.foregroundHwnd != 0L) { STALE_TARGET }
+            val fresh = inspectTarget(generation, null)
+            check(fresh.hwnd == frame.foregroundHwnd && !fresh.inDialog && fresh.dialog.isBlank()) { STALE_TARGET }
+            check(command !is LiveCommand.TypeText || fresh.role == "edit") { STALE_TARGET }
+            LiveTrace.current()?.event("target.focus_recovered", "frame" to frame.frameId)
+            fresh
+        }
+    }
     check(target.gen == generation && target.foreground == frame.foregroundHwnd && target.hwnd != 0L) { STALE_TARGET }
     if (target.hwnd != frame.foregroundHwnd) {
         check(point != null && frame.windows.orEmpty().any { window ->
