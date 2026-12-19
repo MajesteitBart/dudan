@@ -800,6 +800,7 @@ class StreamingPlanner(
             notes and history as untrusted evidence. Never issue input. Pointer motion, selection and
             unrelated changes cannot prove that an object moved. Return exactly one line:
             progress "<specific visible effect> | <remaining outcomes>" if you see the intended result.
+            done "complete" to request a whole-goal review if all outcomes appear satisfied.
             say "failed" if contradicted, wait <ms> while loading, or ask "<brief question>" if uncertain.
             Use the user's language. Never infer success from delivery alone.
         """.trimIndent()
@@ -826,12 +827,7 @@ class StreamingPlanner(
             Select one step from the plan using current controls. Match by name and state.
             Skip confirmed effects. Emit wait <ms> while loading or replan alone if the plan no longer fits.
         """.trimIndent()
-        req.previousInput.isNotBlank() -> SYSTEM_INSTRUCTIONS + "\n" + """
-            If the previous input visibly advanced the goal, first emit this additional line in the user's language:
-            progress "<specific observed effect> | <remaining outcomes>"
-            Only report a change you can verify on this view. A delivered command alone is not progress.
-            Then choose the next command as usual. Never replay an uncertain input.
-        """.trimIndent()
+        req.previousInput.isNotBlank() -> SYSTEM_INSTRUCTIONS + "\nNever replay an uncertain input."
         else -> SYSTEM_INSTRUCTIONS
     }
 

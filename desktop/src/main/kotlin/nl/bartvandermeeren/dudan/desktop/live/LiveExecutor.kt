@@ -284,6 +284,7 @@ internal class LiveExecutor(
                     checkResult(events, null, execute)
                     return true // select from a fresh screen and the updated checkpoint
                 }
+                result?.command == LiveCommand.Done("complete") -> return verify(completion(0)) == Check.Retry
                 result?.command is LiveCommand.Wait || result?.command is LiveCommand.AskUser -> execute(result)
                 else -> {
                     val question = liveText("I couldn't verify the previous input. Did it take effect?",
@@ -293,17 +294,41 @@ internal class LiveExecutor(
             }
             return false
         }
+        if (proof != null && finalFocus && issue == null && !screen.sendingMessage) {
+            return verify(PlannerEvent.Command(LiveCommand.Done(proof), "done", 0)) == Check.Retry
+        }
+        val stepCheck = if (pending.isNotEmpty() && issue == null)
+            verificationRequest(request).copy(stepCheck = true, plan = plan) else null
+        // Spend the last call on the result, never on a speculative selection.
+        if (stepCheck != null && progress.calls == progress.limit - 1) return verify(null) != Check.Handled
+
+        // A fast check can veto the next input or request a full review. It can never
+        // approve completion. Defer credit until we know if a full review is needed.
+        fun stepVerdict(events: List<PlannerEvent>) =
+            events.filterIsInstance<PlannerEvent.Command>().singleOrNull()?.command
+
+        suspend fun veto(events: List<PlannerEvent>): Check {
+            val verdict = stepVerdict(events)
+            if (verdict is ProgressReport || (verdict is LiveCommand.Done && verdict.summary == "complete")) {
+                return Check.Proceed
+            }
+            return checkResult(if (verdict is LiveCommand.Wait || verdict is LiveCommand.AskUser ||
+                verdict is LiveCommand.Say) events else emptyList(), null, execute)
+        }
+
+        suspend fun resolve(checks: List<PlannerEvent>?, finish: PlannerEvent.Command?): Check {
+            if (finish != null && (issue == null || issue?.reason == "incomplete")) return verify(finish)
+            if (checks == null) return Check.Proceed
+            if (stepVerdict(checks) is LiveCommand.Done) return verify(completion(0))
+            return checkResult(checks, null, execute)
+        }
+
         if (!planner.reusePlan) {
-            if (proof != null && finalFocus && issue == null && !screen.sendingMessage) {
-                return verify(PlannerEvent.Command(LiveCommand.Done(proof), "done", 0)) == Check.Retry
-            }
-            if (progress.calls == progress.limit - 1 && pending.isNotEmpty() && issue == null) {
-                return verify(null) != Check.Handled
-            }
             count(PlannerStage.Direct)
             var retry = false
-            var reported = false
             supervisorScope {
+                // Both requests use this observation. Buffer proposals until the fast check
+                // returns. No controller callbacks run concurrently.
                 val events = planner.streamPlan(request, prefs, progress).produceIn(this)
                 // Never wait on a stale plan for the next observation. Only the controller
                 // can consume trailing hints, with input disabled for the rest of the turn.
@@ -320,6 +345,15 @@ internal class LiveExecutor(
                         "reason" to if (evidence != null) "input_sent" else "turn_ended", "iteration" to request.iteration)
                 }
                 try {
+                    var checks = stepCheck?.let { check(it, fast) }
+                    if (checks != null) {
+                        val outcome = veto(checks)
+                        if (outcome != Check.Proceed) {
+                            retry = outcome == Check.Retry
+                            drain()
+                            return@supervisorScope
+                        }
+                    }
                     for (event in events) {
                         if (event !is PlannerEvent.Command) {
                             observe(request, prefs, event)
@@ -330,26 +364,18 @@ internal class LiveExecutor(
                             progress.outcomes.split(command)
                             continue
                         }
-                        if (command is OutcomeReview) continue
-                        if (command is ProgressReport) {
-                            // A self-report requests a check. Its text never enters the checkpoint.
-                            reported = true
+                        if (command is OutcomeReview || command is ProgressReport) continue
+                        val finish = !missedAnnotation && (command is LiveCommand.Done || command == LiveCommand.Stop)
+                        if (command is LiveCommand.TaskTitle || command is LiveCommand.Remember) {
+                            execute(event)
                             continue
                         }
-                        val finish = !missedAnnotation && (command is LiveCommand.Done || command == LiveCommand.Stop)
-                        val checkStep = pending.isNotEmpty() && (gesture != null ||
-                            ((reported || needsProof) && progress.inputView != observation)) &&
-                            command !is LiveCommand.AskUser && command !is LiveCommand.TaskTitle &&
-                            command !is LiveCommand.Say && command !is LiveCommand.Remember &&
-                            command != LiveCommand.Stop && command != LiveCommand.PauseAlwaysOn
-                        if ((issue == null && (finish || checkStep)) || (finish && issue?.reason == "incomplete")) {
-                            val discard = needsProof && !reported
-                            val outcome = verify(event.takeIf { finish })
-                            if (outcome != Check.Proceed || discard) {
-                                retry = outcome != Check.Handled
-                                drain()
-                                break
-                            }
+                        val outcome = resolve(checks, event.takeIf { finish })
+                        checks = null
+                        if (outcome != Check.Proceed) {
+                            retry = outcome == Check.Retry
+                            drain()
+                            break
                         }
                         execute(event)
                         if (evidence != null || discarded()) {
@@ -357,6 +383,7 @@ internal class LiveExecutor(
                             break
                         }
                     }
+                    if (checks != null) retry = resolve(checks, null) == Check.Retry
                 } finally {
                     events.cancel()
                 }
@@ -385,16 +412,11 @@ internal class LiveExecutor(
 
         val select = request.copy(stage = PlannerStage.Select, plan = plan,
             sourceJpeg = request.sourceJpeg.takeIf { request.inspectedRegion != null })
-        val verify = verificationRequest(select)
-        val checkLast = pending.isNotEmpty()
-        // Spend the last call checking the previous effect, never on a speculative selection.
-        val verifyOnly = checkLast && progress.calls == progress.limit - 1
-        if (!verifyOnly) count(select.stage)
-        if (checkLast) count(verify.stage)
+        count(select.stage)
         val (choices, checks) = coroutineScope {
-            val check = if (checkLast) async { planner.streamPlan(verify, fast, progress).toList() } else null
-            val proposal = if (verifyOnly) emptyList() else planner.streamPlan(select, fast, progress).toList()
-            proposal to check?.await()
+            val proposal = async { planner.streamPlan(select, fast, progress).toList() }
+            val checks = stepCheck?.let { check(it, fast) }
+            proposal.await() to checks
         }
         choices.forEach { if (it !is PlannerEvent.Command) observe(select, fast, it) }
         val commands = choices.filterIsInstance<PlannerEvent.Command>().filterNot {
@@ -406,18 +428,14 @@ internal class LiveExecutor(
             it.command !is LiveCommand.TaskTitle && it.command !is LiveCommand.Remember && it.command !is LiveCommand.Say
         }
             ?.takeIf { it.command is LiveCommand.Done || it.command == LiveCommand.Stop }
-        // A wait or replan can separate the final selection from the last input.
-        val verification = checks ?: if (finish != null && issue == null) {
-            count(verify.stage)
-            planner.streamPlan(verificationRequest(select), fast, progress).toList()
-        } else null
-        if (verification != null) {
-            verification.forEach { if (it !is PlannerEvent.Command) observe(verify, fast, it) }
-            when (checkResult(verification, finish, execute)) {
-                Check.Retry -> return true
-                Check.Handled -> return false
-                Check.Proceed -> Unit
-            }
+        if (checks != null) {
+            val outcome = veto(checks)
+            if (outcome != Check.Proceed) return outcome == Check.Retry
+        }
+        when (resolve(checks, finish)) {
+            Check.Retry -> return true
+            Check.Handled -> return false
+            Check.Proceed -> Unit
         }
         if (commands.singleOrNull()?.command == RequestReplan) {
             plan = ""

@@ -121,7 +121,7 @@ class PlannerProgressTest {
             repeat(3) { script.responses.add("click_el 999") }
             script.responses.add("press right")
             for (index in 1..120) {
-                script.verdicts.add(if (index < 120) "progress \"Item $index checked | Check the rest\"" else "outcomes [[\"verified\",\"Result visible\"]]")
+                script.stepVerdicts.add("progress \"Item $index checked | Check the rest\"")
                 val next = if (index < 120) "press right" else "done \"Checked all items\""
                 script.responses.add("progress \"Item $index checked | Check the rest\"\n$next")
             }
@@ -130,10 +130,54 @@ class PlannerProgressTest {
             assertEquals("Checked all items", live.conversation.state.value.reply)
             assertEquals(120, surface.index)
             assertEquals(124, script.plans.size)
-            assertEquals(120, script.checks.size)
+            assertEquals(120, script.stepChecks.size)
+            assertEquals(1, script.checks.size)
             assertTrue("Item 120 initial" in script.plans.last())
             assertTrue("\"confirmedCount\":119" in script.plans.last())
             assertTrue("Item 48 initial" in script.plans[51])
+        }
+    }
+
+    @Test fun directProposalAndFastVerificationOverlapButInputWaitsForTheVerdict() = runBlocking {
+        for (allow in listOf(false, true)) {
+            val started = java.util.concurrent.CountDownLatch(2)
+            val released = java.util.concurrent.atomic.AtomicBoolean()
+            val http = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                val body = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
+                val check = body.getValue("instructions").jsonPrimitive.content.startsWith("Check the previous input only")
+                val model = if (check) LivePrefs.DEFAULT_DECISION_MODEL else LivePrefs.DEFAULT_PLANNER_MODEL
+                assertEquals(model, body.getValue("model").jsonPrimitive.content)
+                started.countDown()
+                assertTrue("Both requests must start before either returns",
+                    started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                val line = if (check) {
+                    released.set(true)
+                    if (allow) "progress \"Next page visible | Choose a row\"" else "say \"failed\""
+                } else "press down"
+                val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", line) }
+                Response.Builder().request(request).code(200).message("OK").protocol(Protocol.HTTP_1_1)
+                    .body("data: $delta\n\ndata: {\"type\":\"response.completed\"}\n\n".toResponseBody()).build()
+            }.build()
+            val planner = StreamingPlanner(http, preferWebSocket = false, reusePlan = false)
+            val progress = PlannerProgress()
+            val executor = LiveExecutor(planner, progress)
+            val frame = HelperFrame(activeWindow = "Before", jpegB64 = "AA==").asMaskedFixture()
+            val first = PlannerEvent.Command(LiveCommand.Press("right"), "press right", 0)
+            executor.recordInput(first, frame, emptyList(), null, null)
+            val after = frame.copy(activeWindow = "After")
+            val request = PlannerRequest("Choose a row on the next page", after, emptyList(), emptyList(), 2)
+            val actions = mutableListOf<LiveCommand>()
+            try {
+                val retry = executor.step(request, prefs, null, { _, _, _ -> }) { event ->
+                    assertTrue(released.get())
+                    actions.add(event.command)
+                }
+                assertEquals(!allow, retry)
+                assertEquals(if (allow) listOf(LiveCommand.Press("down")) else emptyList<LiveCommand>(), actions)
+                assertEquals(if (allow) 1 else 0, progress.confirmed)
+                assertEquals(2, progress.calls)
+            } finally { planner.close() }
         }
     }
 
@@ -145,7 +189,8 @@ class PlannerProgressTest {
             val instructions = body.getValue("instructions").jsonPrimitive.content
             val line = when {
                 instructions.startsWith("Plan the requested") -> "remember \"Check each item in order\""
-                instructions.startsWith("Check the previous") -> if (index == 120) "outcomes [[\"verified\",\"Result visible\"]]" else "done \"verified\""
+                instructions.startsWith("Check the previous input only") -> "progress \"Item checked | Check the rest\""
+                instructions.startsWith("Check the previous") -> "outcomes [[\"verified\",\"Result visible\"]]"
                 index == 120 -> "done \"Finished\""
                 else -> "press right"
             }
@@ -179,7 +224,7 @@ class PlannerProgressTest {
             }
             assertTrue(finished)
             assertEquals(120, progress.confirmed)
-            assertEquals(242, progress.calls)
+            assertEquals(243, progress.calls)
         } finally {
             planner.close()
         }
@@ -391,7 +436,7 @@ class PlannerProgressTest {
         val surface = Surface()
         journey(surface) { live, script, speech ->
             script.responses.add("press right")
-            script.verdicts.add("progress \"First item checked | Check the second item\"")
+            script.stepVerdicts.add("progress \"First item checked | Check the second item\"")
             script.responses.add("progress \"First item checked | Check the second item\"\nwait 50")
             repeat(20) { script.responses.add("wait 50") }
             speech.finish("Check both items in order")
@@ -499,7 +544,7 @@ class PlannerProgressTest {
         val surface = Surface()
         journey(surface) { live, script, speech ->
             script.responses.add("press a")
-            script.verdicts.add("progress \"First marker placed | Place the next marker\"")
+            script.stepVerdicts.add("progress \"First marker placed | Place the next marker\"")
             script.responses.add("progress \"First marker placed | Place the next marker\"\nwait 50")
             repeat(12) { script.responses.add("wait 50") }
             speech.finish("Mark the two positions")
@@ -532,14 +577,15 @@ class PlannerProgressTest {
         journey(surface) { live, script, speech ->
             repeat(8) { script.responses.add("press right") }
             script.responses.add("press enter")
-            script.verdicts.add("done \"verified\"")
+            repeat(7) { script.stepVerdicts.add("progress \"Item advanced | Check the rest\"") }
+            script.stepVerdicts.add("say \"failed\"")
             script.responses.add("press down")
             script.responses.add("done \"Sequence complete\"")
             speech.finish("Follow the sequence to the last item")
             while (live.conversation.state.value.reply.isEmpty()) delay(5)
             assertEquals("Sequence complete", live.conversation.state.value.reply)
             assertEquals(List(8) { "press:right" } + "press:down", surface.base.actions.filter { it.startsWith("press:") })
-            assertTrue("Previous input to verify: \"press right\"" in script.checks.first())
+            assertTrue("Previous input to verify: \"press right\"" in script.stepChecks.first())
             assertTrue("Item 8 initial" in script.plans[9])
         }
     }
@@ -549,7 +595,7 @@ class PlannerProgressTest {
         journey(surface) { live, script, speech ->
             repeat(7) { script.responses.add("wait 50") }
             script.responses.add("press right")
-            script.verdicts.add("progress \"Moved one item | Go down\"")
+            script.stepVerdicts.add("progress \"Moved one item | Go down\"")
             script.responses.add("progress \"Moved one item | Go down\"\npress down")
             script.responses.add("done \"Reached the destination\"")
             speech.finish("Move to the destination when it appears")

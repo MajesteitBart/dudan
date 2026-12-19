@@ -916,7 +916,6 @@ class LiveFlowTest {
                 .copy(jpegB64 = frames[base.actions.count { it.startsWith("stroke:") }]).asMaskedFixture()
         }
         journey(helper) { live, script, speech ->
-            script.verdicts.add("done \"verified\"")
             script.verdicts.add("outcomes [[\"verified\",\"Result visible\"]]")
             script.responses.add("stroke 100 100 110 120 90 140\nstroke 90 140 100 100\ndone \"Premature\"")
             script.responses.add("stroke 90 140 100 100")
@@ -926,8 +925,9 @@ class LiveFlowTest {
             assertEquals(listOf("stroke:-2360,200 -2340,240 -2380,280", "stroke:-2380,280 -2360,200"),
                 base.actions.filter { it.startsWith("stroke:") })
             assertTrue("stroke x1" in script.plans.first())
-            assertEquals(2, script.checks.size)
-            assertTrue(script.checks.all { "Image 1 is before the gesture" in it })
+            assertEquals(2, script.stepChecks.size)
+            assertEquals(1, script.checks.size)
+            assertTrue((script.stepChecks + script.checks).all { "Image 1 is before the gesture" in it })
             assertEquals(3, script.plans.size)
             assertFalse(base.actions.any { it.startsWith("type:") })
         }

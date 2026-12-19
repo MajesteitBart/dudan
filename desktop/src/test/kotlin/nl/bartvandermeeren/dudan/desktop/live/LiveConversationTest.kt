@@ -1098,8 +1098,10 @@ class LiveConversationTest {
         }
         var plannerTurn = 0
         val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
-            plannerTurn++
-            val dsl = when (plannerTurn) {
+            val request = okio.Buffer().apply { chain.request().body!!.writeTo(this) }.readUtf8()
+            val dsl = if ("Check the previous input only" in request) {
+                "progress \"Bar visible | Verify the chart\""
+            } else when (++plannerTurn) {
                 1 -> "click 120 80 \"Chart\"\nclick 140 120 \"Bar\"\n"
                 2 -> "click 140 120 \"Bar\"\ndone \"Premature\"\n"
                 3 -> "done \"Inserted chart\"\n"

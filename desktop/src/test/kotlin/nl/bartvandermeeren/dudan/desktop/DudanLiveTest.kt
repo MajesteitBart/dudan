@@ -454,7 +454,12 @@ internal class FakeLiveHelper(
 }
 
 private fun RecordedRequest.verification(): MockResponse? {
-    if (!body.clone().readUtf8().contains("\"instructions\":\"Check the previous")) return null
+    val request = body.clone().readUtf8()
+    if (!request.contains("\"instructions\":\"Check the previous")) return null
+    if ("Check the previous input only" in request) return MockResponse().setBody(
+        """data: {"type":"response.output_text.delta","delta":"progress \"Effect visible | Check remaining work\""}""" +
+            "\n\ndata: {\"type\":\"response.completed\"}\n\n",
+    )
     return MockResponse().setBody(
         """data: {"type":"response.output_text.delta","delta":"outcomes [[\"verified\",\"Result visible\"]]"}""" +
             "\n\ndata: {\"type\":\"response.completed\"}\n\n",

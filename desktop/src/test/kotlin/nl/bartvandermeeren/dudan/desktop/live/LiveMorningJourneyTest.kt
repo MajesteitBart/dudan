@@ -90,7 +90,7 @@ class LiveMorningJourneyTest {
                     val commands = if (instructions.startsWith("Check the previous input only")) {
                         check(body.getValue("model").jsonPrimitive.content == LivePrefs.DEFAULT_DECISION_MODEL)
                         stepChecks += text
-                        stepVerdicts.poll() ?: "done \"verified\""
+                        stepVerdicts.poll() ?: "progress \"Effect visible | Check remaining work\""
                     } else if (instructions.startsWith("Check the previous")) {
                         checks += text
                         verdicts.poll() ?: run {
