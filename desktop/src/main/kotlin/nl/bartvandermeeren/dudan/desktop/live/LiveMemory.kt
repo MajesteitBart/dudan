@@ -16,6 +16,7 @@ internal class LiveMemory {
     // A redirect can overlap teardown of the old run. Replace the object on a new goal so
     // a late result cannot put old screen contents into the next task.
     class Task {
+        val plannerProgress = PlannerProgress()
         @Volatile var sendingMessage = false
         @Volatile var dictating = false
         @Volatile var source: HelperFrame? = null

@@ -1,0 +1,107 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import nl.bartvandermeeren.dudan.desktop.liveText
+
+/** Advisory evidence from the direct planner on the view *after* input. Never grants input. */
+internal data class ProgressReport(val observed: String, val remaining: String) : LiveCommand {
+    companion object {
+        fun parse(text: String): ProgressReport? {
+            val result = text.substringBefore('|').trim()
+            val remaining = text.substringAfter('|', "").trim()
+            if (result.isEmpty() || remaining.isEmpty()) return null
+            return ProgressReport(result.take(160), remaining.take(600))
+        }
+    }
+}
+
+internal class PlannerCallLimit : IllegalStateException("Task planner call limit reached")
+
+/** Lives exactly as long as LiveMemory.Task. Stores no screenshots, leases or approvals. */
+internal class PlannerProgress(val limit: Int = 512) {
+    @Volatile var calls = 0
+        private set
+    @Volatile var confirmed = 0
+        private set
+    @Volatile var delivered = 0
+        private set
+    @Volatile var paused = false
+        private set
+    private var goal = ""
+    private var remaining = ""
+    private val results = ArrayDeque<String>()
+    @Volatile var unverified = ""
+        private set
+    @Volatile var inputView: Int? = null
+        private set
+    private var lastInputKey: Int? = null
+    private var resultView: Int? = null
+
+    // Selector and verifier can race. Reserve at dispatch so fallback and compact retries count too.
+    @Synchronized fun reserve() {
+        if (calls >= limit) throw PlannerCallLimit()
+        calls++
+    }
+
+    // Fingerprints can veto a replay on resume. They never identify a target or authorize input.
+    @Synchronized fun wouldRepeat(key: LiveCommand, view: Int) =
+        key.hashCode() == lastInputKey && (view == inputView || view == resultView)
+
+    @Synchronized fun input(description: String, key: LiveCommand, view: Int) {
+        lastInputKey = key.hashCode()
+        inputView = view
+        resultView = null
+        delivered++
+        unverified = description.take(240)
+    }
+
+    @Synchronized fun verify(result: String, view: Int, next: String = "") {
+        if (unverified.isBlank()) return
+        resultView = view
+        confirmed++
+        results.addLast(result.take(160))
+        while (results.size > 16) results.removeFirst()
+        unverified = ""
+        remaining = next.take(600)
+        LiveTrace.current()?.event("executor.progress", "confirmed" to confirmed, "delivered" to delivered)
+    }
+
+    @Synchronized fun checkpoint(): String {
+        if (confirmed == 0 && goal.isBlank()) return ""
+        return buildJsonObject {
+            if (goal.isNotBlank()) put("goal", goal)
+            put("confirmedCount", confirmed)
+            put("recentResults", results.joinToString(" → "))
+            if (unverified.isNotEmpty()) put("deliveredButUnverified", unverified)
+            put("remaining", remaining.ifEmpty { "Unfinished parts of the current goal" })
+        }.toString()
+    }
+
+    @Synchronized fun resume() {
+        if (paused) LiveTrace.current()?.event("executor.resume", "confirmed" to confirmed, "calls" to calls)
+        paused = false
+    }
+
+    @Synchronized fun pause(instruction: String, plan: String, reason: String, canResume: Boolean): String {
+        goal = instruction.take(1_200)
+        if (remaining.isBlank()) remaining = plan.take(600)
+        paused = true
+        LiveTrace.current()?.event("executor.checkpoint", "reason" to reason, "confirmed" to confirmed,
+            "delivered" to delivered, "calls" to calls, "limit" to limit)
+        val count = when (delivered) {
+            0 -> liveText("I haven't verified a step yet.", "Ik heb nog geen stap kunnen bevestigen.")
+            1 -> if (confirmed == 1) liveText("I verified one action.", "Ik heb één actie bevestigd.")
+                 else liveText("I couldn't verify the action.", "Ik kon de actie niet bevestigen.")
+            else -> liveText("I verified $confirmed of $delivered actions.", "Ik heb $confirmed van de $delivered acties bevestigd.")
+        }
+        val why = when (reason) {
+            "call_limit" -> liveText("I reached the limit of $limit planner calls.", "Ik heb de limiet van $limit planneraanvragen bereikt.")
+            "deadline" -> liveText("The planner timed out.", "De planner reageerde te laat.")
+            else -> liveText("I couldn't verify further progress.", "Ik kon geen verdere voortgang vaststellen.")
+        }
+        val next = if (canResume && reason != "call_limit") liveText("Say “continue” to keep going.", "Zeg “ga door” om verder te gaan.")
+            else liveText("Start a new task for the remaining work.", "Start een nieuwe taak voor het resterende werk.")
+        return "$count $why $next"
+    }
+}

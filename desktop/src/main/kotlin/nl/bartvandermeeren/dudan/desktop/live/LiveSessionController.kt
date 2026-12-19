@@ -1726,7 +1726,9 @@ class LiveSessionController(
         }
 
         val fromRule = precomputedDecision?.provider == "rule_engine"
-        val needsPlanner = fromRule || handsFree && conversation.ruleEngine.activeContextRules().isNotEmpty()
+        val resumingTask = handsFree && !fromRule && memory.task.plannerProgress.paused
+        if (resumingTask) controls.clear()
+        val needsPlanner = fromRule || resumingTask || handsFree && conversation.ruleEngine.activeContextRules().isNotEmpty()
         val step = if (fromRule) CorrectionStepResult(effectiveGoal = utterance)
             else resolveCorrectionStep(utterance, taskTitle, sttMs, turnStarted)
         if (step.handled) return
@@ -2541,8 +2543,10 @@ class LiveSessionController(
         initialIssue: ExecutionIssue? = null,
     ) {
         lastActiveGoal = effectiveGoal
+        val task = if (conversation.active && decision.provider != "rule_engine") memory.task else LiveMemory.Task()
+        val progress = task.plannerProgress
         val run = PlannerRunState(
-            executor = LiveExecutor(planner),
+            executor = LiveExecutor(planner, progress),
             execGen = execGen,
             actionGen = actionGeneration.incrementAndGet(),
             taskTitle = initialTaskTitle,
@@ -2552,12 +2556,26 @@ class LiveSessionController(
             decisionRisk = decision.risk,
             turnStarted = turnStarted,
             prefetchedUia = prefetchedUia,
-            task = if (conversation.active && decision.provider != "rule_engine") memory.task else LiveMemory.Task(),
+            task = task,
         )
+        if (progress.paused) {
+            progress.resume()
+            // The previous view, controls and approvals have all expired.
+            run.lastInputCompletedMs = System.currentTimeMillis()
+        }
         initialIssue?.let(run.executor::recordFailure)
         decision.pendingLaunch?.let { launch ->
             run.history.add("Windows already accepted \"$launch\". Wait for or focus that window before continuing. Do not launch it again.")
         }
+        fun checkpoint(reason: String) {
+            checkExecutionCurrent(execGen)
+            run.task.sendingMessage = false
+            run.lastMessageText = null
+            run.askedQuestion = if (run.messageSent) {
+                liveText("Did that send the message?", "Is het bericht daarmee verstuurd?")
+            } else run.executor.pause(effectiveGoal, reason, conversation.active && task === memory.task)
+        }
+
         var telemetryRecorded = false
 
         fun emitTelemetryOnce() {
@@ -2596,26 +2614,33 @@ class LiveSessionController(
                     "gpt-6.3-astra" -> "astra"
                     else -> "custom"
                 })
-                runSinglePlannerIteration(run, iteration, plannerPrefs)
+                if (run.actedOnFrame) run.lastMessageText = null
+                run.actedOnFrame = false
+                try {
+                    runSinglePlannerIteration(run, iteration, plannerPrefs)
+                } catch (_: PlannerCallLimit) {
+                    checkpoint("call_limit")
+                    break
+                } catch (_: PlannerDeadline) {
+                    if (run.executor.issue?.uncertain != true) checkpoint("deadline")
+                    break
+                }
                 if (run.finished || run.escalatedToAgent) break
-                if (run.executor.exhausted(iteration)) break
+                if (run.executor.issue?.uncertain == true && !run.sawAnyActionInTurn) break
+                if (run.executor.atCallLimit || run.executor.finishRound(run.actedOnFrame)) {
+                    checkpoint(if (run.executor.atCallLimit) "call_limit" else "no_progress")
+                    break
+                }
                 // Close-ups and notes share a limited number of read-only turns.
                 if (run.sawAnyActionInTurn) run.consecutiveNoteUpdates = 0
                 else if ((run.inspection.hasPending || run.task.notes != previousNotes) && ++run.consecutiveNoteUpdates <= 2) {
                     run.sawAnyActionInTurn = true
                 }
-                if (!run.sawAnyActionInTurn && (!conversation.active || run.retryEmpty)) {
-                    if (run.inspection.hasInspected) {
-                        run.askedQuestion = liveText(
-                            "I couldn't read that. Can you show me the detail you mean?",
-                            "Ik kon dat niet lezen. Kun je laten zien welk detail je bedoelt?",
-                        )
-                    } else if (conversation.active && run.executor.issue == null) {
-                        run.askedQuestion = liveText(
-                            "I couldn't find the next step. What should I do next?",
-                            "Ik kon de volgende stap niet bepalen. Wat moet ik nu doen?",
-                        )
-                    }
+                if (!run.sawAnyActionInTurn && run.retryEmpty && run.inspection.hasInspected) {
+                    run.askedQuestion = liveText(
+                        "I couldn't read that. Can you show me the detail you mean?",
+                        "Ik kon dat niet lezen. Kun je laten zien welk detail je bedoelt?",
+                    )
                     break
                 }
                 run.retryEmpty = !run.sawAnyActionInTurn
@@ -2878,11 +2903,7 @@ class LiveSessionController(
             "monitor" to frame.monitorIndex, "captureMs" to frame.captureMs, "process" to frame.activeProcess,
             "title" to frame.activeWindow, "uiaTimeout" to uiaResult?.timedOut, "uia" to Json.encodeToJsonElement(req.uiElements),
             "retryEmpty" to run.retryEmpty, "model" to prefs.plannerModel)
-        // A status produced before the previous input describes the old screen.
-        // The next view can confirm a different outcome or supply an updated answer.
-        if (run.actedOnFrame) run.lastMessageText = null
         run.sawAnyActionInTurn = false
-        run.actedOnFrame = false
         run.discardRemainingInTurn = false
 
         trace("planner.request")
@@ -2919,6 +2940,12 @@ class LiveSessionController(
                     if (event.command is LiveCommand.Done) run.needsNavigationSettle = true
                 }
                 LiveTrace.current()?.event("command.skipped", "reason" to "plan_ended_or_needs_new_frame")
+            } else if ((run.executor.needsProof || run.executor.atCallLimit) &&
+                event.command !is LiveCommand.Done && event.command !is LiveCommand.AskUser &&
+                event.command !is LiveCommand.Say && event.command !is LiveCommand.TaskTitle
+            ) {
+                run.discardRemainingInTurn = true
+                LiveTrace.current()?.event("command.skipped", "reason" to "verification_only")
             } else if (event.command is ReflexCommand) {
                 if (run.executor.issue == null) reflex = event.command
                 run.discardRemainingInTurn = true
@@ -2973,7 +3000,8 @@ class LiveSessionController(
             if (cmd is LiveCommand.Press && LiveKeys.normalize(cmd.chord) == null) throw UnknownLiveKey()
             handleStreamedCommand(run, event, frame, prefs)
             if (run.actedOnFrame) {
-                run.executor.recordInput(event, frame, run.currentUiElements, run.focusedWindow, run.inputObservation?.focus)
+                run.executor.recordInput(event, frame, run.currentUiElements, run.focusedWindow,
+                    run.inputObservation?.focus, run.inputKey(cmd, frame))
                 run.focusedWindow = null
                 run.discardRemainingInTurn = true
             }
@@ -3047,10 +3075,9 @@ class LiveSessionController(
             val repeatedInput = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement ||
                 cmd is LiveCommand.TypeText || (cmd is LiveCommand.Press &&
                     !NAVIGATION_CHORD.matches(cmd.chord) && !run.executor.literalAppeared)) &&
-                previous != null &&
-                previous.first == run.inputKey(cmd, frame) &&
-                previous.second !== frame &&
-                previous.second.sameTargetOffMain(frame)
+                if (previous == null) run.executor.repeatsCheckpoint(run.inputKey(cmd, frame))
+                else previous.first == run.inputKey(cmd, frame) && previous.second !== frame &&
+                    previous.second.sameTargetOffMain(frame)
             if (repeatedInput) {
                 LiveTrace.current()?.event("command.skipped", "reason" to "repeated_input")
                 run.finished = true

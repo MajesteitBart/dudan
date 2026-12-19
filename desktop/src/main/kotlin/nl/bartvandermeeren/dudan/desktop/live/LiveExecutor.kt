@@ -12,16 +12,21 @@ enum class PlannerStage { Direct, Plan, Select, Verify }
 internal data object RequestReplan : LiveCommand
 
 /** Per goal. A plan describes outcomes, never reusable ids, coordinates or permission to act. */
-internal class LiveExecutor(private val planner: StreamingPlanner) {
+internal class LiveExecutor(
+    private val planner: StreamingPlanner,
+    private val progress: PlannerProgress = PlannerProgress(),
+) {
     private var plan = ""
-    private var pending = ""
+    private val resuming = progress.paused
+    private var pending = if (resuming) progress.unverified else ""
     private var evidence: LiveActionEvidence? = null
     private var finalFocus = false
     private var skippedLines = 0
     private var lastKey: Pair<Long, String>? = null
     private var keyCount = 0
-    private var failures = 0
-    private var replans = 0
+    private var noProgress = 0
+    private var confirmedAtStart = progress.confirmed
+    private var observation = 0
     private var screenProblem: ExecutionIssue? = null
     private val calls = mutableMapOf<PlannerStage, Int>()
     var issue: ExecutionIssue? = null
@@ -40,13 +45,11 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
             "I couldn't see the latest screen. Check the result before continuing.",
             "Ik kon het laatste scherm niet zien. Controleer het resultaat voordat je doorgaat.",
         ))
-        failures++
         LiveTrace.current()?.event("executor.observation_failed", "reason" to reason)
     }
 
     fun recordFailure(problem: ExecutionIssue) {
         if (issue?.uncertain != true) issue = problem
-        failures++
         LiveTrace.current()?.event("executor.failure", "reason" to problem.reason, "uncertain" to problem.uncertain)
     }
 
@@ -56,6 +59,7 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         controls: List<HelperUiElement>,
         focused: HelperWindow?,
         focus: LiveInputTarget?,
+        inputKey: LiveCommand = event.command,
     ) {
         lastWasCoordinateClick = event.command is LiveCommand.Click
         val target = (event.command as? LiveCommand.ClickElement)?.let { click ->
@@ -69,7 +73,7 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         skippedLines = 0
         finalFocus = false
         issue = null
-        failures = 0
+        progress.input(pending, inputKey, observation)
     }
 
     fun discarded(command: LiveCommand) {
@@ -77,10 +81,32 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         finalFocus = ++skippedLines == 1 && command is LiveCommand.Done
     }
 
-    fun exhausted(iteration: Int) = failures >= 3 || iteration >= 48
+    fun repeatsCheckpoint(key: LiveCommand) = resuming && progress.wouldRepeat(key, observation)
+    val atCallLimit get() = progress.calls >= progress.limit
+    val needsProof get() = noProgress >= MAX_STALLED_ROUNDS
+
+    // A round at the boundary may still dispatch an input. Give it a fresh observation
+    // and a chance to prove the effect before permitting any further input.
+    fun finishRound(acted: Boolean): Boolean {
+        if (progress.confirmed == confirmedAtStart) noProgress++
+        confirmedAtStart = progress.confirmed
+        return needsProof && !acted
+    }
+
+    private fun verified(result: String, remaining: String = "") {
+        progress.verify(result, observation, remaining)
+        noProgress = 0
+    }
+
+    fun pause(goal: String, reason: String, canResume: Boolean) = progress.pause(goal, plan, reason, canResume)
+
+    private companion object {
+        const val MAX_STALLED_ROUNDS = 8
+    }
 
     fun traceCalls() {
         LiveTrace.current()?.event("executor.calls",
+            "taskCalls" to progress.calls, "limit" to progress.limit, "confirmed" to progress.confirmed,
             "planner" to (calls.getOrDefault(PlannerStage.Direct, 0) + calls.getOrDefault(PlannerStage.Plan, 0)),
             "selector" to calls.getOrDefault(PlannerStage.Select, 0),
             "verifier" to calls.getOrDefault(PlannerStage.Verify, 0))
@@ -94,8 +120,13 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         observe: (PlannerRequest, LivePrefs, PlannerEvent) -> Unit,
         execute: suspend (PlannerEvent.Command) -> Unit,
     ): Boolean {
+        // A self-reported effect on an unchanged view cannot renew the task budget.
+        observation = listOf(screen.frame.foregroundHwnd, screen.frame.activeWindow,
+            screen.frame.jpegB64.hashCode(), screen.uiElements.map { it.copy(id = 0) }).hashCode()
         val proof = evidence?.confirmedFocus(screen)
         literalAppeared = evidence?.literalAppeared(screen) == true
+        if (proof != null) verified(proof)
+        else if (literalAppeared && !planner.reusePlan) verified(pending)
         if (proof != null && finalFocus && issue == null && !screen.sendingMessage) {
             execute(PlannerEvent.Command(LiveCommand.Done(proof), "done", 0))
             return false
@@ -111,6 +142,7 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         val missed = screenProblem
         val request = screen.copy(
             previousInput = pending,
+            checkpoint = progress.checkpoint(),
             actionError = issue?.observation(),
             imageDetail = if (changed != null) "high" else screen.imageDetail,
             history = buildList {
@@ -127,11 +159,19 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         }
         if (!planner.reusePlan) {
             count(PlannerStage.Direct)
-            pending = ""
+            if (proof != null || literalAppeared) pending = ""
             supervisorScope {
-                val events = planner.streamPlan(request, prefs).produceIn(this)
+                val events = planner.streamPlan(request, prefs, progress).produceIn(this)
                 try {
                     for (event in events) {
+                        val report = (event as? PlannerEvent.Command)?.command as? ProgressReport
+                        if (report != null) {
+                            if (pending.isNotEmpty() && issue == null && progress.inputView != observation) {
+                                verified(report.observed, report.remaining)
+                                pending = ""
+                            }
+                            continue
+                        }
                         if (event is PlannerEvent.Command) execute(event) else observe(request, prefs, event)
                         if (evidence != null) {
                             // The old frame can no longer authorize input. Collect only trailing hints
@@ -159,7 +199,7 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         if (plan.isEmpty()) {
             val planning = request.copy(stage = PlannerStage.Plan)
             count(planning.stage)
-            val events = planner.streamPlan(planning, prefs).toList()
+            val events = planner.streamPlan(planning, prefs, progress).toList()
             events.forEach { if (it !is PlannerEvent.Command) observe(planning, prefs, it) }
             val result = events.filterIsInstance<PlannerEvent.Command>().singleOrNull()
             when (val command = result?.command) {
@@ -180,15 +220,17 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         val verify = select.copy(stage = PlannerStage.Verify)
         val checkLast = pending.isNotEmpty() && proof == null
         if (proof != null) pending = ""
-        count(select.stage)
+        // Spend the last call checking the previous effect, never on a speculative selection.
+        val verifyOnly = checkLast && progress.calls == progress.limit - 1
+        if (!verifyOnly) count(select.stage)
         if (checkLast) count(verify.stage)
         val (choices, checks) = coroutineScope {
-            val check = if (checkLast) async { planner.streamPlan(verify, fast).toList() } else null
-            val proposal = planner.streamPlan(select, fast).toList()
+            val check = if (checkLast) async { planner.streamPlan(verify, fast, progress).toList() } else null
+            val proposal = if (verifyOnly) emptyList() else planner.streamPlan(select, fast, progress).toList()
             proposal to check?.await()
         }
         choices.forEach { if (it !is PlannerEvent.Command) observe(select, fast, it) }
-        val commands = choices.filterIsInstance<PlannerEvent.Command>()
+        val commands = choices.filterIsInstance<PlannerEvent.Command>().filterNot { it.command is ProgressReport }
         // A trailing "done" after a proposed action describes a future screen, not this one.
         val finish = commands.firstOrNull {
             it.command !is LiveCommand.TaskTitle && it.command !is LiveCommand.Remember && it.command !is LiveCommand.Say
@@ -197,7 +239,7 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
         // A wait or replan can separate the final selection from the last input.
         val verification = checks ?: if (finish != null && issue == null) {
             count(verify.stage)
-            planner.streamPlan(verify, fast).toList()
+            planner.streamPlan(verify, fast, progress).toList()
         } else null
         if (verification != null) {
             verification.forEach { if (it !is PlannerEvent.Command) observe(verify, fast, it) }
@@ -216,6 +258,7 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
                 }
                 is LiveCommand.Done -> when (verdict.summary) {
                     "complete" -> {
+                        if (checkLast && progress.inputView != observation) verified(last)
                         // Discard any speculative input once the verifier sees the whole goal.
                         if (issue?.uncertain != true) issue = null
                         execute(finish ?: PlannerEvent.Command(LiveCommand.Done(
@@ -223,9 +266,12 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
                         ), "done", result.elapsedMs))
                         return false
                     }
-                    "verified" -> if (finish != null || !checkLast) {
-                        recordFailure(ExecutionIssue.rejected("incomplete", last))
-                        return true
+                    "verified" -> {
+                        if (checkLast && progress.inputView != observation) verified(last)
+                        if (finish != null || !checkLast) {
+                            recordFailure(ExecutionIssue.rejected("incomplete", last))
+                            return true
+                        }
                     }
                     else -> {
                         pending = last
@@ -241,7 +287,7 @@ internal class LiveExecutor(private val planner: StreamingPlanner) {
             }
         }
         if (commands.singleOrNull()?.command == RequestReplan) {
-            if (++replans <= 2) plan = "" else recordFailure(ExecutionIssue.rejected("replan_limit", "replan"))
+            plan = ""
             return true
         }
         commands.forEach { execute(it) }
