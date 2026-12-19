@@ -237,7 +237,7 @@ function moving(r, ctx) {
     }
   }
   const s = guarded(r, "");
-  if (r.kind === "live" && r.complete !== true && !whole(r.expired)) ctx.fail("missingCoverage");
+  if (r.kind === "live" && !(r.complete === true && Array.isArray(r.targets) && whole(r.expired))) ctx.fail("missingCoverage");
   if (outside) ctx.note("outsideClick");
   if (untimed) ctx.fail("invalidTiming");
   if (unverified) ctx.fail("unverified");

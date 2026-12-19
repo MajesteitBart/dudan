@@ -13,7 +13,7 @@ Aggregation, the CLI, generic metadata, STT word errors, TTS and productivity or
 
 All times are milliseconds on one recorder clock. Leave out a mark you did not record. Never estimate one.
 
-Label the recording before seeing the transcript. Freeze eligibility, the first safe action mark, the change-of-intent mark and the expected outcome. Keep each label with the same recording across variants. Repeat the task uninterrupted, with an aside, and with a redirect. The scorer accepts `speech.source` values `listener` and `audio`, plus `fixture` for replays. Omitting the field asserts the same independent labelling contract. Explicit transcript-derived marks fail.
+Label the recording before seeing the transcript. Freeze eligibility, the first safe action mark, the change-of-intent mark and the expected outcome. Keep each label with the same recording across variants. Repeat the task uninterrupted, with an aside, and with a redirect. Live speech marks require `speech.source` set to `listener` or `audio`. Replays may also use `fixture` or omit the source. Transcript-derived marks fail.
 
 For example, a listener marks 700 ms as the earliest safe time to open a notes window. The observer sees the correct window open at 1,050 ms and verifies focus at 1,400 ms. Speech ends at 1,200 ms. The report shows a 350 ms first action, a −150 ms lead and 200 ms to completion.
 

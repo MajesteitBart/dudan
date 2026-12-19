@@ -9,9 +9,11 @@ import {readResults, scorecard, targets} from './scorecard.mjs'
 import {examples, scoreRecords} from './observations.mjs'
 import {report} from './report.mjs'
 
-const live = (id, patch = {}) => ({
-  ...structuredClone(examples.find(t => t.id === id)), kind:'live',variant:'test',disclosures:[],...patch,
-})
+const live = (id, patch = {}) => {
+  const row = structuredClone(examples.find(t => t.id === id))
+  if (row.speech) row.speech.source = 'listener'
+  return {...row,kind:'live',variant:'test',disclosures:[],...patch}
+}
 const trial = patch => live('simple-open',patch)
 const target = (records,name) => targets(scoreRecords(records)).find(t => t.name.startsWith(name))
 const status = (records,name) => target(records,name).status
@@ -35,7 +37,7 @@ test('verified starts, completion and lead are separate, with failures in the de
   assert.equal(status([r,b],'Speech end'),'pass')
   assert.equal(status([c],'Speech end'),'fail')
   assert.equal(status([r,c],'Speech end'),'fail')
-  assert.equal(status([trial({speech:{end:1000}})],'First'),'not measured')
+  assert.equal(status([trial({speech:{source:'listener',end:1000}})],'First'),'not measured')
   assert.equal(status([trial({outcome:{kind:'effect',verified:true,at:1701}})],'Speech end'),'fail')
   const text = scorecard(scoreRecords([r,b,c]))
   assert.match(text,/firstActionVsEndMs n=2 mean=-74.5 median=-74.5 p95=1 \[-150, 1\]/)
@@ -145,8 +147,9 @@ test('moving exercise scores actual clicks, reports small samples and rejects a 
   assert.equal(target([page],'Mean visual').n,5)
   assert.match(scorecard(readResults([page])),/reactionMs n=5 mean=140 median=140 p95=160 \[140, 150, 130, 160, 120\]/)
   assert.equal(status([{...page,complete:false}],'Mean visual'),'not measured')
-  const run = live('moving-clean')
+  const run = live('moving-clean',{complete:true})
   run.clicks = Array.from({length:360},(_,i) => ({appearedAt:i*160,at:i*160+150,hit:true}))
+  run.targets = run.clicks.map(c => ({appearedAt:c.appearedAt,hitAt:c.at}))
   for (const name of ['Correct clicks','Visually guided','Mean visual','Reaction speed']) {
     assert.equal(status([run],name),'pass')
   }
@@ -162,10 +165,24 @@ test('live hits without a completed run or a known miss count cannot meet a movi
   for (const name of ['Mean visual','Correct clicks','Visually guided','Reaction speed']) {
     assert.equal(status([hits],name),'not measured')
     assert.equal(status([{...hits,expired:null}],name),'not measured')
-    assert.equal(status([{...hits,complete:true}],name),'pass')
-    assert.equal(status([{...hits,expired:0}],name),'pass')
+    assert.equal(status([{...hits,complete:true}],name),'not measured')
+    assert.equal(status([{...hits,expired:0}],name),'not measured')
+    assert.equal(status([{...hits,complete:true,expired:0}],name),'not measured')
     assert.equal(status([{...hits,expired:0,complete:false}],name),'not measured')
     assert.equal(status([hits,{...hits,id:'full',expired:0}],name),'not measured')
+  }
+})
+
+test('pre-scored moving rows cannot omit evidence or use fractional misses', () => {
+  const run = live('moving-clean',{complete:true})
+  run.targets = run.clicks.map(c => ({appearedAt:c.appearedAt,hitAt:c.at}))
+  const [row] = scoreRecords([run])
+  const reaction = t => targets([t]).find(target => target.name.startsWith('Mean visual')).status
+  assert.equal(reaction(row),'pass')
+  assert.equal(reaction({...row,evidence:{complete:true}}),'not measured')
+  assert.equal(reaction({...row,evidence:{targetsLogged:true}}),'not measured')
+  for (const expired of [undefined,0.5,-1]) {
+    assert.equal(reaction({...row,metrics:{...row.metrics,expired}}),'not measured')
   }
 })
 

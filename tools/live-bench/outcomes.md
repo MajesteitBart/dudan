@@ -48,7 +48,7 @@ The scorecard accepts the page's JSON array directly. Exports with `targets` mus
 |---|---|
 | `start`, `durationMs` | The run window. `durationMs` defaults to 60000. |
 | `clicks[]` | `{ at, appearedAt, hit, outside? }`. `hit` comes from the bench app. `appearedAt` is when the clicked target appeared. One target shows at a time, so a second hit on the same appearance counts as wrong. `outside: true` marks a click that landed outside the bench surface. |
-| `expired` | Count of targets that vanished unclicked. A live run needs this count or an explicit `complete: true` to qualify for the four moving-target measures. Page exports with a target log require both. |
+| `expired` | Count of targets that vanished unclicked. A live run requires a nonnegative integer count, `complete: true` and a matching `targets` array to qualify for the four moving-target measures. |
 
 ## OSWorld 2.1
 

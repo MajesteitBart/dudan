@@ -87,7 +87,8 @@ export function targets(trials) {
 
   const moving = rows.filter(group('moving'))
   const full = moving.filter(t => t.metrics?.durationMs === 60000 && Array.isArray(t.reactions) &&
-    (t.evidence?.complete === true || number(t.metrics.expired)))
+    t.evidence?.complete === true && t.evidence.targetsLogged === true &&
+    Number.isInteger(t.metrics.expired) && t.metrics.expired >= 0)
   const reactions = full.flatMap(t => t.reactions)
   const reaction = mean(reactions)
   const speed = reaction > 0 ? 4656 / reaction : null

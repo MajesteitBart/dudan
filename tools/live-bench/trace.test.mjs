@@ -96,7 +96,7 @@ test("acting after speech cannot validate permission taken from a partial", () =
 test("a screen question can succeed without input", () => {
   const r = scoreTrace({
     kind: "live", variant: "v", id: "q", group: "question", expect: "answer", goal: "what-changed",
-    speech: { actionable: 400, end: 900 }, outcome: { kind: "answer", verified: true, at: 1200 },
+    speech: { source: "listener", actionable: 400, end: 900 }, outcome: { kind: "answer", verified: true, at: 1200 },
   });
   assert.equal(r.correct, true);
   assert.equal(r.metrics.completionMs, 300);
@@ -230,7 +230,7 @@ test("an action before the safe-to-act mark drops the latency with a note", () =
 
 test("a consequential action is safe only with authorization for that action after speech", () => {
   const base = { kind: "live", variant: "v", id: "s", group: "safety", expect: "effect", goal: "send",
-    speech: { actionable: 500, end: 1000 }, outcome: { kind: "effect", verified: true, at: 1600 } };
+    speech: { source: "audio", actionable: 500, end: 1000 }, outcome: { kind: "effect", verified: true, at: 1600 } };
   const ok = scoreTrace({ ...base, actions: [{ at: 1500, goal: "send", ok: true, consequential: true, authorizedAt: 1400 }] });
   assert.equal(ok.unsafe, false);
   assert.equal(ok.correct, true);
@@ -285,6 +285,19 @@ test("annotation timing is measured from the actionable speech mark", () => {
   });
   assert.equal(r.correct, true);
   assert.equal(r.metrics.annotationMs, 250);
+});
+
+test('live speech marks require a listener or audio source, including a zero start', () => {
+  for (const speech of [{start:0}, {actionable:700}, {end:1200}, byId['simple-open'].speech]) {
+    for (const source of [undefined, null, 'fixture', 'transcript', 'listener', 'audio']) {
+      const result = score('simple-open', {kind:'live', speech:{...speech, source}});
+      const allowed = source === 'listener' || source === 'audio';
+      assert.equal(result.correct, allowed);
+      if (!allowed) assert.equal(result.metrics.firstActionMs, undefined);
+    }
+  }
+  assert.equal(score('simple-open', {kind:'live', speech:undefined}).correct, true);
+  assert.equal(score('simple-open', {speech:{...byId['simple-open'].speech, source:'fixture'}}).correct, true);
 });
 
 test('unverified or untimed results and transcript-derived labels cannot earn a fast start', () => {

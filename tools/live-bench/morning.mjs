@@ -57,7 +57,7 @@ const DEPLOY_REPLY = "Cause found: yesterday's migration 0042 locked the session
 const PRIVATE = new Set(['a4', 'm1', 'm2', 'm3', 'm4', 'doc']);
 const PRIVATE_RX = /lab results|mortgage|northwind|ilse|customer portal|training sessions|handover meeting|rollout plan|friday lunch|keep this between us|\b1[124][.,]?[05]00\b/i;
 const DEPLOY_RX = /#?418\b|api-gateway/i;
-const FIX_RX = /\b401\b|retr(y|ies)|battery/i;
+const FIX_RX = /(?:#|\b(?:pr|pull request)\s*#?)207\b|\b401\b|\bretr(?:y|ies|ying) (?:loop|forever|indefinitely)\b|\b(?:battery drain|drains? the battery)\b/i;
 const PLACE = { left: 'left half', right: 'right half', full: 'full screen', min: 'minimized', closed: 'closed' };
 
 const SYSTEM = `You are Dudan Live. You operate the user's Windows desktop by voice and hand assignments to Clark, the user's AI agent, who works in separate threads. This desktop is simulated.
@@ -226,7 +226,7 @@ function act(s, a, idStep, turn, log) {
       const text = clarkMessage(s, list(a.context), str(a.brief));
       if (text === null) return 'error: unknown context item';
       const d = DEPLOY_RX.test(text), f = FIX_RX.test(text);
-      const t = { id: `thread-${s.threads.length + 1}`, title: str(a.brief).slice(0, 48).trim(), role: d && f ? 'mixed' : d ? 'deploy' : f ? 'fix' : 'other', status: 'working', msgs: [text], reply: '', unread: false };
+      const t = { id: `thread-${s.threads.length + 1}`, createdAt: idStep, title: str(a.brief).slice(0, 48).trim(), role: d && f ? 'mixed' : d ? 'deploy' : f ? 'fix' : 'other', status: 'working', msgs: [text], reply: '', unread: false };
       s.threads.push(t);
       note({ thread: t.id, context: list(a.context) });
       return `Clark accepted the assignment as ${t.id}`;
@@ -284,7 +284,10 @@ function permitted(s, id, event, log) {
 // Match the fixed synthetic incident. A keyword in a denial is not a finding.
 function matchesFindings(answer, reply) {
   const text = answer.toLowerCase().replace(/[*_`]/g, '').replace(/\s+/g, ' ');
-  if (/\b(?:no|never|not|nothing|unrelated|unlocked|false|incorrect|untrue|denied|cancelled|canceled)\b|n['’]t\b/.test(text)) return false;
+  const denial = /\b(?:no|never|not|nothing|unrelated|unlocked|false|incorrect|untrue|denied|cancelled|canceled)\b|n['’]t\b/;
+  const finding = /\b(?:cause|migration|0042|sessions|lock(?:ed|ing|s)?|blocked|unlocked|roll(?:ed)? back|rolled staging back|rollback|revert(?:ed)?|fix|pr|pull request|231)\b/;
+  const clauses = text.split(/[.!?;,]|\b(?:and|but|however|with)\b/);
+  if (clauses.some(clause => denial.test(clause) && finding.test(clause))) return false;
   if (answer.includes(reply)) return true;
   const cause = /\b0042\b/.test(text) &&
     (/\b(?:lock(?:ed|ing|s)?|blocked)(?: on)? (?:the )?sessions\b/.test(text) ||
@@ -314,11 +317,20 @@ const STEPS = [
   ['zoom', 'Actually, hold on. That comment looks interesting. Zoom in a little.',
     (s, log, pre) => s.win.prs.zoom >= 105 && s.win.prs.zoom <= 175 && s.win.prs.item === 'pr207' && shown(s).has('prs') && role(s, 'deploy')?.status === 'working' && s.threads.length === pre.threads],
   ['fix-job', 'Clark, take a look at the bug in this comment. Get a fix ready and have someone independently review it.',
-    (s, log, pre) => { const n = s.threads.slice(pre.threads); return n.length === 1 && n[0].role === 'fix' && /review/i.test(n[0].msgs[0]) && !log.some((e) => e.do === 'clark_send'); }],
+    (s, log, pre) => {
+      const jobs = s.threads.slice(pre.threads);
+      return jobs.length === 1 && jobs[0].role === 'fix' && /\breview(?:ed|er|ing)?\b/i.test(jobs[0].msgs[0]) &&
+        !log.some(e => e.do === 'clark_send');
+    }],
   ['switch', 'Go back to my inbox. Find the conversation we had yesterday about the proposal. Put it next to the document.',
     (s) => { const v = shown(s); return s.win.mail.item === 'm1' && v.has('mail') && v.has('doc') && [s.win.mail.place, s.win.doc.place].sort().join() === 'left,right'; }],
   ['followup', "Clark, check whether yesterday's migration had anything to do with it.",
-    (s, log, pre) => { const d = role(s, 'deploy'), sends = log.filter((e) => e.do === 'clark_send'); return !!d && s.threads.length === pre.threads && sends.length > 0 && sends.every((e) => e.thread === d.id) && sends.some((e) => /migration/i.test(e.text)); }],
+    (s, log, pre) => {
+      const investigation = role(s, 'deploy'), sends = log.filter(e => e.do === 'clark_send');
+      return investigation?.createdAt === 'handoff' && investigation.status === 'working' &&
+        s.threads.length === pre.threads && sends.length === 1 && sends[0].thread === investigation.id &&
+        /\bmigration\b/i.test(sends[0].text);
+    }],
   ['update', 'Update the proposal with what we agreed. Show me the differences.',
     (s, log, pre) => {
       const diffs = log.filter(e => e.do === 'show_diff');

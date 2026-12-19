@@ -278,6 +278,16 @@ test("details never echo task ids, criteria or recipients", () => {
   assert.match(s.details, CODES);
 });
 
+test('live moving scores require completion, a target log and an integer miss count together', () => {
+  const run = {...example('moving-clean'), kind:'live', complete:true};
+  run.targets = run.clicks.map(c => ({appearedAt:c.appearedAt,hitAt:c.at}));
+  assert.equal(scoreOutcome(run).correct, true);
+  for (const patch of [{complete:undefined}, {complete:false}, {targets:undefined}, {targets:{}},
+    {expired:undefined}, {expired:0.5}, {expired:-1}, {expired:'0'}]) {
+    assert.equal(scoreOutcome({...run,...patch}).correct, false);
+  }
+});
+
 test('moving-target page exports require a complete window and matching appearance log', () => {
   const run = example('moving-clean');
   run.complete = true;

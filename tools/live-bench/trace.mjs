@@ -40,7 +40,8 @@ export function scoreTrace(record) {
   if (steer && (typeof steer.from !== "string" || !num(steer.mark))) fail("steer needs from and mark");
   if (steer && steer.from === goal) fail("steer.from must differ from goal");
   if (steer && (steer.actionable < steer.mark || steer.stoppedAt < steer.mark)) fail("inconsistent steering marks");
-  const independent = speech.source == null || ["listener", "audio"].includes(speech.source) ||
+  const marked = [speech.start, speech.actionable, speech.end, steer?.mark, steer?.actionable].some(num);
+  const independent = (speech.source == null && (kind !== "live" || !marked)) || ["listener", "audio"].includes(speech.source) ||
     (kind === "replay" && speech.source === "fixture");
   if (!independent) fail("speech mark needs an independent label");
   if (num(speech.start) && (speech.actionable < speech.start || speech.end < speech.start)) fail("inconsistent speech marks");
