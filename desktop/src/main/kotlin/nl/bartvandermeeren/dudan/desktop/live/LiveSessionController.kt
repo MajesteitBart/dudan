@@ -3893,6 +3893,10 @@ class LiveSessionController(
                             "Select a cell on an editable Excel sheet.",
                             "Selecteer een cel op een bewerkbaar Excel-werkblad.",
                         )
+                        "excel_table_inserted_no_chart" -> liveText(
+                            "I added the table. Check the space to its right before asking for the chart.",
+                            "De tabel staat er. Controleer de ruimte rechts ervan voordat je om de grafiek vraagt.",
+                        )
                         "excel_clear_space_required", "excel_empty_range_required", "excel_visible_cells_required",
                         "excel_chart_space_required" -> liveText(
                             "Select a blank area in Excel with room for the table and chart.",

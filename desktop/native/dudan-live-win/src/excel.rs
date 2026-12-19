@@ -320,37 +320,51 @@ pub fn insert_table(
                 .object("WorksheetFunction", &mut [])?;
             let lists = sheet.object("ListObjects", &mut [])?;
             let shapes = sheet.object("Shapes", &mut [])?;
-            let chart = bar_title
-                .map(|title| {
-                    let (w, h) = chart_space(&cell, height, &functions, &lists, &shapes)?;
-                    Ok::<_, String>((title, w, h))
-                })
-                .transpose()?;
-            let values = table_values(headers, rows)?;
-            check_space(&area, &functions, &lists, &shapes, true)?;
-            // Column widths affect the whole sheet. Leave widths alone for columns
-            // that already contain data outside the new table.
-            let empty_columns =
-                functions.invoke("CountA", DISPATCH_METHOD, &mut [columns.reference()])?;
-            let fit = f64::try_from(&empty_columns) == Ok(0.0);
-            // Empty cells can still have date, text or custom display formats.
-            area.put("NumberFormat", "General".into())?;
-            area.put("Value2", values)?;
-            // xlSrcRange, Source, omitted LinkSource, xlYes (use the first row as headers).
-            lists.dispatch(
-                "Add",
-                DISPATCH_METHOD,
-                &mut [1.into(), area.reference(), omitted(), 1.into()],
-            )?;
-            if fit {
-                columns.invoke("AutoFit", DISPATCH_METHOD, &mut [])?;
-            }
-            if let Some((title, w, h)) = chart {
+            let write_table = || {
+                let values = table_values(headers, rows)?;
+                check_space(&area, &functions, &lists, &shapes, true)?;
+                // Column widths affect the whole sheet. Leave widths alone for columns
+                // that already contain data outside the new table.
+                let empty_columns =
+                    functions.invoke("CountA", DISPATCH_METHOD, &mut [columns.reference()])?;
+                let fit = f64::try_from(&empty_columns) == Ok(0.0);
+                // Empty cells can still have date, text or custom display formats.
+                area.put("NumberFormat", "General".into())?;
+                area.put("Value2", values)?;
+                // xlSrcRange, Source, omitted LinkSource, xlYes (use the first row as headers).
+                lists.dispatch(
+                    "Add",
+                    DISPATCH_METHOD,
+                    &mut [1.into(), area.reference(), omitted(), 1.into()],
+                )?;
+                if fit {
+                    columns.invoke("AutoFit", DISPATCH_METHOD, &mut [])?;
+                }
+                Ok(())
+            };
+            if let Some(title) = bar_title {
+                let (w, h) = write_with_chart_space(
+                    || chart_space(&cell, height, &functions, &lists, &shapes),
+                    write_table,
+                )?;
                 bar_chart(&sheet, &area, title, w, h)?;
+            } else {
+                write_table()?;
             }
             Ok(())
         },
     )
+}
+
+/// Reject occupied space before editing. Both ListObjects.Add and AutoFit can then
+/// move the chart slot over a fixed shape, so only use the final measurement.
+fn write_with_chart_space(
+    mut measure: impl FnMut() -> Result<(f64, f64), String>,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<(f64, f64), String> {
+    measure()?;
+    write()?;
+    measure().map_err(|_| "excel_table_inserted_no_chart".into())
 }
 
 /// A later utterance may ask for a chart. Resolve it from Excel's current
@@ -524,6 +538,36 @@ mod tests {
     use serde_json::json;
     use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetUBound};
     use windows::Win32::System::Variant::{VT_BSTR, VT_R8};
+
+    #[test]
+    fn chart_uses_only_the_space_after_the_table_has_resized() {
+        let occupied = Err("excel_clear_space_required".to_string());
+        assert_eq!(
+            write_with_chart_space(|| occupied.clone(), || panic!("must not edit")),
+            occupied
+        );
+        let initial = Ok((400.0, 240.0));
+        for (after, expected) in [
+            (occupied, Err("excel_table_inserted_no_chart".to_string())),
+            (Ok((360.0, 220.0)), Ok((360.0, 220.0))),
+        ] {
+            let written = std::cell::Cell::new(false);
+            let result = write_with_chart_space(
+                || {
+                    if written.get() {
+                        after.clone()
+                    } else {
+                        initial.clone()
+                    }
+                },
+                || {
+                    written.set(true);
+                    Ok(())
+                },
+            );
+            assert_eq!(result, expected);
+        }
+    }
 
     #[test]
     fn non_square_array_has_one_based_rows_then_columns_and_typed_values() {
