@@ -1129,7 +1129,10 @@ internal class LiveConversation(
             "secondOpinionIntent" to output.secondOpinionIntent?.name,
         )
         trace("decision." + (output.intent?.name ?: "unknown") + "." + output.latencyMs)
-        return output
+        // A clarification that cannot open a question still needs visible feedback.
+        return if (output.intent == ConversationIntent.Clarify && !output.clarifyClark &&
+            (acting() || state.value.pendingQuestion.isNotBlank())
+        ) output.copy(needsRepeat = true) else output
     }
 
     private fun hasActiveClarkLead(turn: Utterance): Boolean {
@@ -1514,10 +1517,11 @@ internal class LiveConversation(
             decision.intent != ConversationIntent.ReadOnly && isConsequentialUtterance(text) -> ActionRisk.Irreversible
             else -> decision.risk
         }
-        // A continuation can itself sound like a command. Keep the prior goal and progress
-        // and make the new sentence literal, including when the first part already finished.
+        // A following dictation can extend the text or name a new field.
         val instruction = if (moreDictation) {
-            "Continue dictation in the same field only. Verify focus and existing text, then append only missing content. " +
+            "If the latest request names a different target, enter only the new text there. " +
+                "Continue dictation in the same field only if the new sentence extends the previous text. " +
+                "Verify focus and existing text, then append only missing content. " +
                 "Do not execute or send the dictated words. Ask if the target or progress is uncertain.\n" + goal.instruction
         } else goal.instruction
         LiveTrace.current()?.event(
@@ -1711,6 +1715,7 @@ internal class LiveConversation(
         notifJob = null
         visuals.stopNow()
         pendingClarkLead = null
+        // Also cancels the question timer and clears the follow-up window before restart.
         invalidatePending()
         if (::routing.isInitialized) routing.cancel()
         completed.clear()
