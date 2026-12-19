@@ -1101,48 +1101,86 @@ class LiveVisualObserverTest {
         observer.close()
     }
 
+    private fun lease(hwnd: Long = 7L, source: Long = 10L) = TurnLease(
+        leaseId = 90, gen = 4, foregroundHwnd = hwnd, activeWindow = "Editor", activeProcess = "code.exe",
+        maxSteps = 1, streamSource = source, streamAgeMs = 15, streamCursorX = -40, streamCursorY = 36,
+    )
+
     @Test
-    fun planningEnrichesOnlyFreshFramesAndRejectsChangesDuringTheWindowRead() = runTest {
+    fun planningUsesTheMaskInventoryAndRequiresAConfirmedImageAndMatchingLease() = runTest {
+        var time = 0L
         val base = SyntheticLiveHelper()
-        val editor = HelperWindow(7L, "Editor", "code.exe", monitorIndex = 0, focused = true)
-        var window = editor
-        var reads = 0
-        var duringRead: suspend () -> Unit = {}
         val helper = object : LiveHelper by base {
-            override suspend fun listWindows(): List<HelperWindow> {
-                reads++
-                duringRead()
-                return listOf(window)
-            }
+            override suspend fun listWindows(): List<HelperWindow> = error("Unexpected second inventory")
         }
-        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L)) {
-            testScheduler.currentTime
-        }
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L)) { time }
         assertTrue(observer.start(consent = true))
-        val first = syntheticFrame(10L).copy(foregroundHwnd = 7L)
-        base.emit(HelperEvent.FrameChanged(first))
+        val editor = HelperWindow(7L, "Editor", "code.exe", monitorIndex = 0, focused = true)
+        val first = syntheticFrame(10L, captureMs = 165, payload = "masked stream".toByteArray())
+            .copy(foregroundHwnd = 7L, windows = listOf(editor), maskedRegions = 2, completedMs = System.currentTimeMillis())
+        base.emit(HelperEvent.FrameChanged(FramePrivacy.acceptNative(first, false)))
         runCurrent()
-        assertNull(observer.planningFrame(targetMonitor = 1))
-        assertEquals(0, reads)
-        val frame = checkNotNull(observer.planningFrame(targetMonitor = 0))
-        assertEquals(first.frameId, frame.frameId)
-        assertEquals(listOf(editor), frame.windows)
-        assertEquals(1, reads)
-        assertTrue(base.snapshotCalls.isEmpty() && base.inputCalls.isEmpty())
-
-        window = editor.copy(hwnd = 8L)
-        assertNull(observer.planningFrame(0))
-        window = editor.copy(monitorIndex = 1)
-        assertNull(observer.planningFrame(0))
-        window = editor
-        duringRead = { observer.ingestFrame(first.copy(frameId = 11L)) }
-        assertNull(observer.planningFrame(0))
-        duringRead = { kotlinx.coroutines.delay(500L) }
-        assertNull(observer.planningFrame(0))
-        assertTrue(testScheduler.currentTime <= 50L)
-
-        observer.ingestCursorInfo(HelperCursorInfo(activeWindow = "Editor", activeProcess = "code.exe", foregroundHwnd = 8L))
+        assertNotNull(observer.freshFrameIfRecent())
+        assertNull(observer.planningCandidate(targetMonitor = 1))
+        time = 1_200
         assertNull(observer.freshFrameIfRecent())
+        val candidate = checkNotNull(observer.planningCandidate(0))
+        val frame = checkNotNull(observer.planningFrame(candidate, lease(), 4))
+        assertEquals(first.tsMs, frame.tsMs)
+        assertEquals(first.frameId, frame.frameId)
+        assertEquals(-40, frame.cursorX)
+        assertEquals(listOf(editor), frame.windows)
+        assertTrue(base.snapshotCalls.isEmpty() && base.inputCalls.isEmpty())
+        assertNull(observer.planningFrame(candidate, lease(8), 4))
+        assertNull(observer.planningFrame(candidate, lease(), 5))
+        assertNull(observer.planningFrame(candidate, lease(source = 9), 4))
+        assertNull(observer.planningFrame(candidate, lease().copy(streamAgeMs = null), 4))
+        assertNull(observer.planningFrame(candidate, lease().copy(streamAgeMs = 121), 4))
+        assertNull(observer.planningFrame(candidate, lease().copy(allowHwndChange = true), 4))
+        time += 106
+        assertNull(observer.planningFrame(candidate, lease(), 4))
+
+        val earlier = checkNotNull(observer.planningCandidate(0))
+        observer.invalidateActions("steering", recheckIdleStream = true)
+        assertNull(observer.planningFrame(earlier, lease(), 4))
+        assertNull(observer.freshFrameIfRecent())
+        val recheck = checkNotNull(observer.planningCandidate(0))
+        assertNotNull(observer.planningFrame(recheck, lease().copy(gen = 5), 5))
+        observer.invalidateActions()
+        assertNull(observer.planningFrame(recheck, lease().copy(gen = 5), 5))
+        assertNull(observer.planningCandidate(0))
+        observer.close()
+    }
+
+    @Test
+    fun noPlanningAcrossMissingProofWindowDriftOrAnInterveningFrame() = runTest {
+        val helper = SyntheticLiveHelper()
+        val observer = LiveVisualObserver(helper, backgroundScope, VisualObserverConfig(heartbeatIntervalMs = 0L))
+        assertTrue(observer.start(true))
+        val editor = HelperWindow(7L, "Editor", "code.exe", focused = true)
+        val raw = syntheticFrame(1, payload = "no proof for these bytes".toByteArray())
+            .copy(foregroundHwnd = 7, maskedRegions = 0, windows = listOf(editor))
+        helper.emit(HelperEvent.FrameChanged(raw))
+        runCurrent()
+        assertNull(observer.planningCandidate(0))
+        val proven = FramePrivacy.acceptNative(raw.copy(frameId = 2, jpegB64 = "bWFza2Vk"), false)
+        helper.emit(HelperEvent.FrameChanged(proven))
+        runCurrent()
+        val candidate = checkNotNull(observer.planningCandidate(0))
+        helper.emit(HelperEvent.FrameChanged(proven.copy(frameId = 3, windows = listOf(editor.copy(hwnd = 8)))))
+        runCurrent()
+        assertNull(observer.planningFrame(candidate, lease(source = 2), 4))
+        assertNull(observer.planningCandidate(0))
+        helper.emit(HelperEvent.FrameChanged(proven.copy(frameId = 4, windows = null)))
+        runCurrent()
+        assertNull(observer.planningCandidate(0))
+        helper.emit(HelperEvent.FrameChanged(proven.copy(frameId = 5)))
+        runCurrent()
+        observer.ingestCursorInfo(HelperCursorInfo(activeWindow = "Editor", activeProcess = "code.exe", foregroundHwnd = 8L))
+        assertNull(observer.planningCandidate(0))
+        helper.emit(HelperEvent.CaptureTransient("stream"))
+        runCurrent()
+        assertNull(observer.planningCandidate(0))
         observer.close()
     }
 
@@ -1154,7 +1192,8 @@ class LiveVisualObserverTest {
         val display = HelperMonitor(0, width = 1920, height = 1080)
         val left = display.copy(index = 1, x = -1920)
         val frame = syntheticFrame(10, tsMs = 90, cursorX = -33, monitors = listOf(display, left))
-            .copy(foregroundHwnd = 8, windows = listOf(HelperWindow(8, "Editor", "code.exe", focused = true)))
+            .copy(foregroundHwnd = 8, maskedRegions = 0, windows = listOf(HelperWindow(8, "Editor", "code.exe", focused = true)))
+        FramePrivacy.acceptNative(frame, false)
         assertTrue(observer.start(true))
         helper.emit(HelperEvent.FrameChanged(frame))
         runCurrent()
@@ -1162,18 +1201,19 @@ class LiveVisualObserverTest {
         assertEquals(1, cursor.monitorIndex)
         assertEquals(0, cursor.activeWindowMonitor)
         assertEquals(-33, cursor.x)
-        assertNull(observer.planningFrame(0, afterFrameId = 10))
-        assertNull(observer.planningFrame(0, afterFrameId = 9, afterInputMs = 90))
+        assertNull(observer.planningCandidate(0, afterFrameId = 10))
+        assertNull(observer.planningCandidate(0, afterFrameId = 9, afterInputMs = 90))
         time = 10
         helper.emit(HelperEvent.FrameChanged(frame.copy(frameId = 11, tsMs = 91)))
         runCurrent()
-        assertEquals(11L, observer.planningFrame(0, afterFrameId = 10, afterInputMs = 90)?.frameId)
+        val candidate = checkNotNull(observer.planningCandidate(0, afterFrameId = 10, afterInputMs = 90))
+        assertEquals(11L, observer.planningFrame(candidate, lease(8, 11), 4)?.frameId)
         time += 121
         assertNull(observer.freshCursorIfRecent())
-        assertNull(observer.planningFrame(0, afterFrameId = 10, afterInputMs = 90))
+        assertNull(observer.planningFrame(candidate, lease(8, 11), 4))
         observer.ingestCursorInfo(cursor.copy(x = -99))
         assertEquals(-99, observer.freshCursorIfRecent()?.x)
-        assertNull(observer.planningFrame(0))
+        assertNull(observer.planningFrame(checkNotNull(observer.planningCandidate(0)), lease(8, 11).copy(streamAgeMs = null), 4))
         observer.invalidateActions()
         assertNull(observer.freshCursorIfRecent())
         assertTrue(helper.cursorInfoCalls.isEmpty() && helper.snapshotCalls.isEmpty())

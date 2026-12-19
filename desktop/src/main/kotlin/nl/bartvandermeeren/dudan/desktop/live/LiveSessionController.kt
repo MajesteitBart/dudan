@@ -2735,23 +2735,17 @@ class LiveSessionController(
             run.controlReads.observe(controls) {
                 val visuals = conversation.visuals
                 val candidate = if (allowStream && conversation.active && helper.supportsLease) {
-                    visuals.planningFrame(run.targetMonitor, afterFrameId = run.lastPlanningFrameId, afterInputMs = run.lastInputCompletedMs)
+                    visuals.planningCandidate(run.targetMonitor, afterFrameId = run.lastPlanningFrameId, afterInputMs = run.lastInputCompletedMs)
                 } else null
-                val reused = candidate?.takeIf { frame ->
+                val reused = candidate?.let { pending ->
                     val lease = helper.authorizeTurn(
                         gen = frameGen,
                         maxSteps = 1,
                         ttlMs = 12_000L,
                         allowHwndChange = false,
-                        sourceFrame = frame.frameId,
+                        sourceFrame = pending.frame.frameId,
                     )
-                    val matches = lease.foregroundHwnd != 0L && lease.foregroundHwnd == frame.foregroundHwnd &&
-                        lease.activeWindow == frame.activeWindow && lease.activeProcess.equals(frame.activeProcess, true) &&
-                        visuals.freshFrameIfRecent(targetMonitor = run.targetMonitor)?.frameId == frame.frameId
-                    if (matches) {
-                        run.activeTurnLease = lease
-                    }
-                    matches
+                    visuals.planningFrame(pending, lease, frameGen)?.also { run.activeTurnLease = lease }
                 }
                 reused ?: run {
                     val snap = helper.guardedSnapshot(
@@ -2793,6 +2787,7 @@ class LiveSessionController(
         iteration: Int,
         prefs: LivePrefs,
     ) {
+        val readStarted = System.nanoTime()
         val (frame, uiaResult) = try {
             readStableScreen(run)
         } catch (e: Exception) {
@@ -2805,6 +2800,7 @@ class LiveSessionController(
             return
         }
 
+        val screenReadMs = (System.nanoTime() - readStarted) / 1_000_000L
         run.lastPlanningFrameId = frame.frameId
         run.unusedPlanningFrame = frame
         run.unusedPlanningGen = run.actionGen
@@ -2875,6 +2871,8 @@ class LiveSessionController(
 
         LiveTrace.current()?.event("planner.screen", "iteration" to iteration, "frame" to frame.frameId,
             "monitor" to frame.monitorIndex, "captureMs" to frame.captureMs, "process" to frame.activeProcess,
+            "screenReadMs" to screenReadMs, "reusedStream" to (run.activeTurnLease != null),
+            "streamAgeMs" to run.activeTurnLease?.streamAgeMs,
             "title" to frame.activeWindow, "uiaTimeout" to uiaResult?.timedOut, "uia" to Json.encodeToJsonElement(req.uiElements),
             "retryEmpty" to run.retryEmpty, "model" to prefs.plannerModel)
         // A status produced before the previous input describes the old screen.
