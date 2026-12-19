@@ -312,6 +312,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     confidence = confidence,
                     returnGoalId = returning,
                     missingDetail = detail,
+                    combinedDesktop = provider != "openai-decisions" && answer["combinedDesktop"] == JsonPrimitive(true),
                     resumeFromObservation = provider != "openai-decisions" && intent == ConversationIntent.Replace &&
                         answer["checkRestatement"] == JsonPrimitive(true),
                     clarifyClark = provider != "openai-decisions" && intent == ConversationIntent.Clarify &&

@@ -145,6 +145,7 @@ data class DecisionOutput(
     val secondOpinionConfidence: Double? = null,
     val secondOpinionIntent: ConversationIntent? = null,
     val missingDetail: MissingDetail? = null,
+    val combinedDesktop: Boolean = false,
 )
 
 interface DecisionBackend {

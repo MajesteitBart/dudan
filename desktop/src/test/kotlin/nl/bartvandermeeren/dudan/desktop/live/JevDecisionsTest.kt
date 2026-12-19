@@ -288,17 +288,21 @@ class JevDecisionsTest {
         }
     }
 
-    @Test fun aSplitRedirectionWaitsUntilTheFinalBeforeFencingWork() = runBlocking {
+    @Test fun aSplitRedirectionKeepsActiveAndRecentWorkButAClearRedirectionReplacesIt() = runBlocking {
         val backend = gate {
-            200 to payloads.last().jevReply("redirection",
-                distribution = mapOf("redirection" to 0.45, "instruction" to 0.40, "aside" to 0.15))
+            200 to payloads.last().jevReply("redirection", addressed = 0.8,
+                distribution = mapOf("redirection" to 0.45, "refinement" to 0.35, "aside" to 0.20))
         }
         val partial = input.copy(conversation = input.conversation!!.copy(partial = true))
         val interim = backend.evaluate(partial, prefs)
         assertEquals(StableClausePolicy.Effect.Wait, StableClausePolicy.effect(interim, acting = true))
         assertFalse(interim.needsRepeat)
-        assertEquals(ConversationIntent.Replace, backend.evaluate(input, prefs).intent)
-        assertEquals(listOf(direct, direct), sent)
+        assertEquals(ConversationIntent.Correct, backend.evaluate(input, prefs).intent)
+        val recent = input.copy(acting = false, conversation = input.conversation.copy(recentTask = true))
+        assertEquals(ConversationIntent.Correct, backend.evaluate(recent, prefs).intent)
+        val clear = gate { 200 to jev("redirection", probability = 0.70) }
+        assertEquals(ConversationIntent.Replace, clear.evaluate(input, prefs).intent)
+        assertEquals(List(4) { direct }, sent)
     }
 
     @Test fun aSplitDesktopVoteOnlyWithdrawsPendingAuthority() = runBlocking {

@@ -1674,7 +1674,8 @@ internal class LiveConversation(
             decision.intent == ConversationIntent.SendMessage -> currentlyActing || state.value.pendingQuestion.isNotBlank()
             // After a stop there is nothing left to correct. Start fresh so the stopped work stays context only.
             decision.intent == ConversationIntent.Correct ->
-                state.value.pendingQuestion.isNotBlank() || currentlyActing || (!standaloneLocal && memory.hasGoal())
+                state.value.pendingQuestion.isNotBlank() || currentlyActing ||
+                    ((decision.combinedDesktop || !standaloneLocal) && memory.hasGoal())
             currentlyActing && decision.intent == ConversationIntent.Start && !standaloneLocal -> true
             else -> false
         }

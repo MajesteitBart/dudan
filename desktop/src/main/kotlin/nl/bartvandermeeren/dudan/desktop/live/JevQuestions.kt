@@ -115,9 +115,12 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             (intent.name in DESKTOP_INTENTS || (background && !input.acting)) &&
             desktopProbability >= MIN_INTENT && addressed >= MIN_ADDRESSED && authorization < MIN_AUTHORIZATION &&
             "Correct" in allowed && !isConsequentialUtterance(input.utterance)
-        val desktopIntent = if (combinedDesktop && background) {
-            DESKTOP_INTENTS.maxBy { intent.probabilities.getValue(it) }
-        } else intent.name
+        val desktopIntent = when {
+            // Agreement to act does not establish that unfinished work can be discarded.
+            combinedDesktop && (input.acting || ctx.recentTask) -> "refinement"
+            combinedDesktop && background -> DESKTOP_INTENTS.maxBy { intent.probabilities.getValue(it) }
+            else -> intent.name
+        }
         // A confirmed restatement can settle a weak desktop vote, but a stronger
         // competing explanation still takes the ordinary route and second opinion.
         val inspectScreen = restatement != null && restatement >= MIN_INTENT &&
@@ -198,6 +201,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             "redirection" to intent.probabilities["redirection"])
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
+            if (combinedDesktop) put("combinedDesktop", true)
             if (inspectScreen) put("checkRestatement", true)
             // A low addressee score agrees with a clear aside. For a command it
             // conflicts with the intent, so give the speaker a second hearing.
