@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetWindow, WindowFromPoint, GA_ROOT, GW_OWNER,
 };
 
-const STALE: &str = "stale frame: input target changed";
+pub(crate) const STALE: &str = "stale frame: input target changed";
 type Point = Option<(i32, i32)>;
 const ACTION_PATTERNS: [UIA_PROPERTY_ID; 4] = [
     UIA_IsInvokePatternAvailablePropertyId,
@@ -322,7 +322,7 @@ fn worker(receiver: mpsc::Receiver<Job>) {
 }
 
 fn request(gen: u64, point: Point, prior: Option<u64>, check: bool) -> Result<Value, String> {
-    INSPECTOR.get().ok_or(STALE)?.request(gen, Duration::from_millis(200), |deadline, reply| {
+    INSPECTOR.get().ok_or(STALE)?.request(gen, crate::watchdog::Work::Inspect, |deadline, reply| {
         Job { gen, point, prior, check, deadline, reply }
     })
 }
@@ -356,7 +356,7 @@ mod tests {
                 let _ = job.reply.send(chart().target.describe(next_token(), job.gen));
             }
         });
-        let inspect = |gen| inspector.request(gen, Duration::from_secs(2), |deadline, reply| {
+        let inspect = |gen| inspector.request(gen, crate::watchdog::Work::Inspect, |deadline, reply| {
             Job { gen, point: None, prior: None, check: false, deadline, reply }
         });
         assert!(inspect(11).is_err());

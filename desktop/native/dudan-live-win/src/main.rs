@@ -36,7 +36,7 @@ use crate::input::{
 use crate::overlay::{OverlayHandle, OverlaySpec, OverlayTheme};
 use crate::protocol::{Command, Envelope, Response};
 use crate::uia::UiaService;
-use crate::watchdog::Watchdog;
+use crate::watchdog::{Watchdog, WindowCall, Work};
 
 type WindowOperation = Box<dyn FnOnce() + Send>;
 
@@ -384,9 +384,16 @@ fn main() {
                         let guard = guard.clone();
                         let capture = capture.clone();
                         let mut owned = ticket.take();
-                        windows.request(generation, Duration::from_millis(1500), |_, reply| {
+                        let progress = Arc::new(WindowCall::default());
+                        let work = match &env.cmd {
+                            Command::LaunchApp { .. } => Work::Launch(&progress),
+                            Command::FocusWindow { .. } => Work::Focus(&progress),
+                            _ => Work::Arrange,
+                        };
+                        let dispatched = progress.clone();
+                        windows.request(generation, work, |_, reply| {
                             Box::new(move || {
-                                let result = worker_command(env, &guard, &capture, &mut owned);
+                                let result = worker_command(env, &guard, &capture, &mut owned, Some(&dispatched));
                                 let _ = reply.send(result.map(|data| (data, owned)));
                             })
                         }).map(|(data, next)| {
@@ -394,7 +401,7 @@ fn main() {
                             data
                         })
                     } else {
-                        worker_command(env, &guard, &capture, &mut ticket)
+                        worker_command(env, &guard, &capture, &mut ticket, None)
                     };
                     if ticket.as_ref().is_some_and(|t| guard.check_action_allowed(Some(t.gen)).is_err()) {
                         ticket = None;
@@ -769,6 +776,7 @@ fn worker_command(
     guard: &InputGuard,
     capture: &CaptureService,
     latest: &mut Option<Ticket>,
+    window_call: Option<&WindowCall>,
 ) -> Result<serde_json::Value, String> {
     let Envelope {
         gen,
@@ -969,7 +977,7 @@ fn worker_command(
             json!({})
         }
         Command::FocusWindow { query, hwnd } => {
-            let win = focus_window(query.as_deref(), hwnd, &action)?;
+            let win = focus_window(query.as_deref(), hwnd, &action, window_call.ok_or("missing focus watchdog")?)?;
             if win.focused {
                 focused_hwnd_update = Some(win.hwnd);
             }
@@ -982,7 +990,7 @@ fn worker_command(
         } => arrange_window(hwnd, &layout, monitor_index, &action)?,
         Command::LaunchApp { target } => {
             is_launch = true;
-            launch_app(&target, &action)?
+            launch_app(&target, &action, window_call.ok_or("missing launch watchdog")?)?
         }
         _ => return Err("unsupported input".into()),
     };
@@ -1054,7 +1062,7 @@ mod tests {
             json!({"cmd":"snapshot","gen":2}),
         ] {
             let env: Envelope = serde_json::from_value(cmd).unwrap();
-            assert!(worker_command(env, &guard, &capture, &mut None).is_err());
+            assert!(worker_command(env, &guard, &capture, &mut None, None).is_err());
         }
         assert!(
             serde_json::from_value::<Envelope>(json!({"cmd":"mouse_down","x":0,"y":0})).is_err()
@@ -1087,7 +1095,7 @@ mod tests {
             "chord": "a"
         }))
         .unwrap();
-        let err = worker_command(press_env, &guard, &capture, &mut latest).unwrap_err();
+        let err = worker_command(press_env, &guard, &capture, &mut latest, None).unwrap_err();
         assert!(
             err == "foreground_changed" || err == privacy::BLOCKED,
             "unexpected error: {err}"
@@ -1104,7 +1112,7 @@ mod tests {
             "chord": "a"
         }))
         .unwrap();
-        assert!(worker_command(press_env2, &guard, &capture, &mut latest2).is_err());
+        assert!(worker_command(press_env2, &guard, &capture, &mut latest2, None).is_err());
     }
 
     struct BlockingWriter {

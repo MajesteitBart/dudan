@@ -36,6 +36,7 @@ use crate::capture::{
     enumerate_monitor_layouts, enumerate_monitors, monitor_for_rect, Ticket, WorkRect,
 };
 use crate::privacy;
+use crate::watchdog::WindowCall;
 use crate::protocol::{MonitorInfo, RectDto, WindowInfo};
 
 mod apps_folder;
@@ -1384,9 +1385,27 @@ fn window_info_from_hwnd(hwnd: HWND) -> Result<WindowInfo, String> {
     })
 }
 
+// While attached, a hung foreign GUI thread can also block the user's keyboard.
+// Mark the whole interval including attach/detach so a timeout during any of
+// these calls recycles the helper immediately. Drop also covers early errors.
+struct AttachedInput<'a> {
+    current: u32,
+    threads: [u32; 2],
+    progress: &'a WindowCall,
+}
+
+impl Drop for AttachedInput<'_> {
+    fn drop(&mut self) {
+        for tid in self.threads.into_iter().rev().filter(|&tid| tid != 0) {
+            unsafe { let _ = AttachThreadInput(self.current, tid, false); }
+        }
+        self.progress.detached();
+    }
+}
+
 /// Brings `hwnd` reliably to the foreground, falling back to `AttachThreadInput` +
 /// `BringWindowToTop` + `SetForegroundWindow` when Windows' foreground lock resists.
-unsafe fn force_foreground_window(hwnd: HWND, guard: &Action<'_>) -> Result<bool, String> {
+unsafe fn force_foreground_window(hwnd: HWND, guard: &Action<'_>, progress: &WindowCall) -> Result<bool, String> {
     if IsIconic(hwnd).as_bool() {
         guard.check_step()?;
         let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -1407,43 +1426,37 @@ unsafe fn force_foreground_window(hwnd: HWND, guard: &Action<'_>) -> Result<bool
     let target_tid = GetWindowThreadProcessId(hwnd, None);
 
     guard.check_step()?;
-    let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-    let attached_target = target_tid != 0
-        && target_tid != cur_tid
-        && target_tid != fg_tid
-        && guard.check_step().is_ok()
-        && AttachThreadInput(cur_tid, target_tid, true).as_bool();
-
-    // Always detach, including after a takeover or a late return from a hung
-    // window. No subsequent operation may inherit that earlier permission.
-    let result = (|| {
-        guard.check_step()?;
-        let _ = BringWindowToTop(hwnd);
-        if !IsIconic(hwnd).as_bool() {
+    progress.enter()?;
+    let mut attached = AttachedInput { current: cur_tid, threads: [0; 2], progress };
+    for (index, tid) in [fg_tid, target_tid].into_iter().enumerate() {
+        if tid != 0 && tid != cur_tid && !attached.threads.contains(&tid) {
             guard.check_step()?;
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            if AttachThreadInput(cur_tid, tid, true).as_bool() {
+                attached.threads[index] = tid;
+            }
         }
-        guard.check_step()?;
-        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        guard.check_step()?;
-        let _ = SetForegroundWindow(hwnd);
-        Ok(GetForegroundWindow() == hwnd)
-    })();
-
-    if attached_target {
-        let _ = AttachThreadInput(cur_tid, target_tid, false);
     }
-    if attached_fg {
-        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+    if attached.threads == [0; 2] {
+        progress.detached();
     }
-
-    result
+    guard.check_step()?;
+    let _ = BringWindowToTop(hwnd);
+    if !IsIconic(hwnd).as_bool() {
+        guard.check_step()?;
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    guard.check_step()?;
+    let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    guard.check_step()?;
+    let _ = SetForegroundWindow(hwnd);
+    Ok(GetForegroundWindow() == hwnd)
 }
 
 pub fn focus_window(
     query: Option<&str>,
     hwnd_opt: Option<i64>,
     guard: &Action<'_>,
+    progress: &WindowCall,
 ) -> Result<WindowInfo, String> {
     guard.check_start()?;
     let target_hwnd = if let Some(h) = hwnd_opt.filter(|&h| h > 0) {
@@ -1471,7 +1484,7 @@ pub fn focus_window(
         return Err("hwnd or query required".into());
     };
 
-    let focused = unsafe { force_foreground_window(target_hwnd, guard) }?;
+    let focused = unsafe { force_foreground_window(target_hwnd, guard, progress) }?;
     let mut info = window_info_from_hwnd(target_hwnd)?;
     info.focused = focused || unsafe { GetForegroundWindow() == target_hwnd };
     Ok(info)
@@ -1858,19 +1871,19 @@ fn validate_launch_target(raw: &str, roots: &[PathBuf]) -> Result<ValidatedLaunc
     })
 }
 
-pub fn launch_app(target: &str, guard: &Action<'_>) -> Result<serde_json::Value, String> {
+pub fn launch_app(target: &str, guard: &Action<'_>, progress: &WindowCall) -> Result<serde_json::Value, String> {
     guard.check_start()?;
     let roots = start_menu_roots();
     let spec = match validate_launch_target(target, &roots) {
         Ok(spec) => spec,
-        Err(e) if e == APP_NOT_FOUND => return apps_folder::launch(target.trim(), &roots, guard),
+        Err(e) if e == APP_NOT_FOUND => return apps_folder::launch(target.trim(), &roots, guard, progress),
         Err(e) if e == APP_AMBIGUOUS => return apps_folder::suggestions(target.trim()),
         Err(e) => return Err(e),
     };
-    launch_shell_target(spec, guard)
+    launch_shell_target(spec, guard, progress)
 }
 
-fn launch_shell_target(spec: ValidatedLaunch, guard: &Action<'_>) -> Result<serde_json::Value, String> {
+fn launch_shell_target(spec: ValidatedLaunch, guard: &Action<'_>, progress: &WindowCall) -> Result<serde_json::Value, String> {
     let wide_target: Vec<u16> = spec
         .shell_target
         .encode_utf16()
@@ -1878,6 +1891,7 @@ fn launch_shell_target(spec: ValidatedLaunch, guard: &Action<'_>) -> Result<serd
         .collect();
 
     guard.commit(|| unsafe {
+        progress.enter()?;
         let res = ShellExecuteW(
             None,
             w!("open"),
