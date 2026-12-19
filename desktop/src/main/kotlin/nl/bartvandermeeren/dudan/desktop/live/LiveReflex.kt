@@ -11,10 +11,12 @@ import kotlinx.serialization.json.put
 import nl.bartvandermeeren.dudan.desktop.liveText
 
 internal const val REFLEX_SELECTION = "Select only a single immediate click. Choose replan for repeated or future clicks."
-internal const val REFLEX_GUIDANCE = """
-For an explicit standing request to repeatedly click one harmless visual item whenever it appears, emit just one command. This requires review. Never use for a single click, typing, sending, links, command buttons, purchases, approvals or destructive actions.
-reflex_el <id> <seconds> <maxClicks> "<label>" for one visible named listitem, treeitem, tab, checkbox or radio control.
+private const val VISUAL_REFLEX_GUIDANCE = """
 reflex <centerX> <centerY> <width> <height> <seconds> <maxClicks> "<label>" for a distinct, solid-color shape on a drawing surface with no matching accessible control. Give the tight box in current screenshot pixels.
+"""
+internal fun reflexGuidance(visual: Boolean) = """
+For an explicit standing request to repeatedly click one harmless item whenever it appears, emit just one command. This requires review. Never use for a single click, typing, sending, links, command buttons, purchases, approvals or destructive actions.
+reflex_el <id> <seconds> <maxClicks> "<label>" for one visible named listitem, treeitem, tab, checkbox or radio control.${if (visual) VISUAL_REFLEX_GUIDANCE else ""}
 Use 1-65 seconds and 1-1200 clicks. Respect shorter requested limits, default 60 seconds and 1200 clicks. The first example must be visible and unique. Ask if it is missing, ambiguous or unsafe.
 """
 

@@ -190,7 +190,7 @@
     <string name="desktop_live_key_rejected">OpenAI rejected this key. Check that you pasted the full key and try again.</string>
     <string name="desktop_live_key_unreachable">Couldn\'t reach OpenAI. Check your internet connection or server URL and try again.</string>
     <string name="desktop_live_rules_title">Active rules &amp; shortcuts</string>
-    <string name="desktop_live_rules_detail">Say “Forget rule one” to remove a rule. All rules end when you stop Live. Sensitive actions still need approval.</string>
+    <string name="desktop_live_rules_detail">Say “Forget rule one” to remove a rule. All rules end when you stop Live. Sensitive actions still need approval. Finger-snap triggers are experimental and tuned on synthetic audio.</string>
     <string name="desktop_live_rule_remove">Remove</string>
     <string name="desktop_live_rule_needs_approval">Asks approval first</string>
     <string name="desktop_live_controls_title">Controls and safety</string>

@@ -59,7 +59,7 @@ class LiveReflexTest {
         while (!condition()) delay(10)
     }
 
-    private enum class Exit { Complete, Decline, Redirect, Takeover }
+    private enum class Exit { Complete, Decline, Redirect, Takeover, Disabled }
 
     private fun journey(exit: Exit) = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
@@ -85,6 +85,7 @@ class LiveReflexTest {
             scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
             prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http),
             speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+            experimentalReflex = exit != Exit.Disabled,
         )
         try {
             live.applyPrefs(prefs)
@@ -93,7 +94,18 @@ class LiveReflexTest {
             until { live.conversation.state.value.sharing }
             script.responses.add("$line\ntype \"ignored\"\npress enter")
             speech.finish(if (exit == Exit.Takeover) "Click the red target whenever it appears" else "Keep clicking the item that lights up")
+            if (exit == Exit.Disabled) {
+                until { live.conversation.state.value.reply.orEmpty().startsWith("Experiment") || live.approval.value != null }
+                val plan = script.plans.single()
+                assertTrue("reflex_el" in plan)
+                assertFalse("reflex " in plan || "solid-color" in plan)
+                assertNull(live.approval.value)
+                assertFalse(started.isCompleted)
+                assertTrue(base.actions.none { it.startsWith("press") || it.startsWith("type") || it.startsWith("click") })
+                return@runBlocking
+            }
             until { live.approval.value != null }
+            assertTrue("reflex <centerX>" in script.plans.single())
             val request = live.approval.value!!
             assertFalse(request.sendMessage)
             assertTrue(request.detail.contains("750"))
@@ -122,6 +134,7 @@ class LiveReflexTest {
     }
 
     @Test fun onePlanAndOneApprovalCoverTheWholeRule() = journey(Exit.Complete)
+    @Test fun disabledVisualReflexIsOmittedAndRefusedBeforeApproval() = journey(Exit.Disabled)
     @Test fun decliningNeverArmsInput() = journey(Exit.Decline)
     @Test fun spokenStopCancelsRunningRule() = journey(Exit.Redirect)
     @Test fun takeoverEventCancelsRunningRule() = journey(Exit.Takeover)

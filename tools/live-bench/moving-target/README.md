@@ -1,5 +1,7 @@
 # Moving target
 
+Dudan Live’s experimental local visual matcher only recognizes solid-color shapes. It is off by default. Set `DUDAN_LIVE_EXPERIMENTAL_REFLEX=1` before starting Dudan to try it. Scores on this exercise measure the specialized matcher and do not establish general visual reaction speed.
+
 Open [index.html](index.html) directly in a browser on a disposable Windows desktop. No server, extensions or network access are needed for the page. A run uses a random seed. For a matched comparison, open the file with the same query string, for example `?seed=17`, and keep the window size, zoom, scaling and display refresh rate fixed.
 
 1. Give the canvas at least 400 × 240 CSS pixels. Leave the tab visible and the window stationary. The first circle stays still until clicked.

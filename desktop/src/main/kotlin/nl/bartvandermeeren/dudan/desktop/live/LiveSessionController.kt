@@ -62,6 +62,7 @@ class LiveSessionController(
     targetSelector: LunaTargetSelector? = null,
     diagnosticsDir: File? = null,
     private val cueModelDir: File? = System.getProperty("jpackage.app-path")?.let { File(File(it).parentFile, "app/live-asr") },
+    private val experimentalReflex: Boolean = System.getenv("DUDAN_LIVE_EXPERIMENTAL_REFLEX") == "1",
 ) {
     private val diagnostics = diagnosticsDir?.let { LiveDiagnostics(scope, it) }
     internal val debugTrace = diagnosticsDir?.let { LiveTrace(scope, it) }
@@ -2812,7 +2813,7 @@ class LiveSessionController(
             sessionSummary = if (conversation.active) {
                 "Hands-free conversation. " + memory.plannerContext(budget.boundedContextSummary(), frame) +
                     "\nRecent conversation for reference only: " + memory.recentForGoal().takeLast(5).joinToString("\n") +
-                    if (allowReflex) REFLEX_GUIDANCE else ""
+                    if (allowReflex) reflexGuidance(experimentalReflex) else ""
             } else budget.boundedContextSummary(),
             monitors = knownMonitors,
             excludedMonitors = rejectedMonitors,
@@ -2896,6 +2897,13 @@ class LiveSessionController(
         val command = reflex ?: return
         run.finished = true
         run.lastMessageText = null
+        if (command.elementId == null && !experimentalReflex) {
+            run.finalCaption = liveText(
+                "Experimental visual clicking is off. Only named controls can be clicked repeatedly.",
+                "Experimenteel visueel klikken staat uit. Alleen bedieningselementen met een naam kunnen herhaaldelijk worden aangeklikt.",
+            )
+            return
+        }
         val target = command.takeIf { allowReflex && !run.actedOnFrame && run.lastInput == null }
             ?.ground(frame, run.currentUiElements)
         if (target == null) {

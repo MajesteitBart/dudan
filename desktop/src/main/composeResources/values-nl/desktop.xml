@@ -189,7 +189,7 @@
     <string name="desktop_live_key_rejected">OpenAI weigerde deze sleutel. Controleer of je de volledige sleutel plakte en probeer opnieuw.</string>
     <string name="desktop_live_key_unreachable">Kan OpenAI niet bereiken. Controleer je internetverbinding of server-URL en probeer opnieuw.</string>
     <string name="desktop_live_rules_title">Actieve regels en snelcommando\'s</string>
-    <string name="desktop_live_rules_detail">Zeg “Vergeet regel één” om een regel te verwijderen. Alle regels vervallen als je Live stopt. Gevoelige acties vragen nog steeds om bevestiging.</string>
+    <string name="desktop_live_rules_detail">Zeg “Vergeet regel één” om een regel te verwijderen. Alle regels vervallen als je Live stopt. Gevoelige acties vragen nog steeds om bevestiging. De herkenning van vingerknippen is experimenteel en afgestemd op synthetische audio.</string>
     <string name="desktop_live_rule_remove">Verwijder</string>
     <string name="desktop_live_rule_needs_approval">Vraagt eerst bevestiging</string>
     <string name="desktop_live_controls_title">Bediening en veiligheid</string>
