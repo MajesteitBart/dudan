@@ -846,6 +846,48 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun aSplitClarkAssignmentKeepsTheTaskPausedUntilANewRequestReplacesIt() {
+        val helper = FakeLiveHelper().apply { clickDelayMs = 10_000 }
+        val started = CompletableDeferred<Unit>()
+        helper.onClickStarted = { started.complete(Unit) }
+        val briefs = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val handoff = object : LiveHandoff {
+            override fun assignments() = emptyList<LiveAssignment>()
+            override fun submit(request: LiveAssignmentRequest, onReceipt: (LiveReceipt) -> Unit): LiveReceipt {
+                briefs += request.brief
+                return LiveReceipt(LiveStatus.Queued)
+            }
+        }
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val gate = scriptedJev { body ->
+            requests += body
+            body.jevReply(if (requests.size == 2) "clark" else "instruction")
+        }
+        journey(helper, gate = gate, handoff = handoff) { live, script, speech ->
+            val session = live.conversation
+            script.responses.add("click 120 140 \"Ledger\"")
+            speech.finish("Compare the ledgers")
+            withTimeout(4_000) { started.await() }
+            speech.finish("Wait")
+            until { session.state.value.pendingQuestion.isNotBlank() }
+            val paused = session.goals.current
+            speech.finish("Clark,")
+            until { session.state.value.feedback?.turn == 3L }
+            speech.finish("review the annotations")
+            until { briefs.isNotEmpty() }
+            assertEquals(listOf("Clark, review the annotations"), briefs.toList())
+            assertSame(paused, session.goals.current)
+            assertTrue(session.state.value.pendingQuestion.isNotBlank())
+            assertEquals(1, script.plans.size)
+            script.responses.add("ask \"Which drawer?\"")
+            speech.finish("Find the spare pencils")
+            until { session.state.value.pendingQuestion == "Which drawer?" }
+            assertTrue(requests.drop(1).all { "resume" in it.getValue("questions").jsonObject })
+            assertEquals("Find the spare pencils", session.goals.current?.instruction)
+            assertEquals(2, script.plans.size)
+        }
+    }
+
     @Test fun voiceRulesWorkAsSoonAsDictationFinishes() {
         val request = "When I say lantern, show the next illustration"
         val rules = mapOf(request to ruleJson("voice", "show the next illustration", "lantern"))

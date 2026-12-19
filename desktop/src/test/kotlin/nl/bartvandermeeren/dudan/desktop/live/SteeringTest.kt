@@ -390,9 +390,28 @@ class SteeringTest {
         live.stop()
     }
 
-    @Test fun localAudioHoldsResumeSafeWorkOnIndependentFinalsAndAskBeforeReturningElsewhere() = runTest {
+    @Test fun waitingAfterCompletionCannotReplayTheFinishedInstruction() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.decide = { ConversationIntent.Dictate }
+        live.speech("Type crocus", true, "type")
+        runCurrent()
+        live.taskFinished()
+        assertNotNull(live.goals.current)
+        live.speech("Wait", true, "wait")
+        runCurrent()
+        assertTrue(live.state.value.pendingQuestion.isBlank())
+        fixture.decide = { if (it.conversation!!.awaitingResume) ConversationIntent.Correct else ConversationIntent.Ignore }
+        live.speech("No", true, "no")
+        runCurrent()
+        assertEquals(listOf("Type crocus"), fixture.dispatched)
+        live.stop()
+    }
+
+    @Test fun localAudioHoldsResumeOnlyForAsidesAndSpeechToSomeoneElse() = runTest {
         for (intent in listOf(ConversationIntent.Question, ConversationIntent.Assign, ConversationIntent.FollowUp,
-                ConversationIntent.SideTalk, ConversationIntent.Replace)) {
+                ConversationIntent.Result, ConversationIntent.MissingScreen, ConversationIntent.PauseAssignment,
+                ConversationIntent.Ignore, ConversationIntent.SideTalk, ConversationIntent.Replace)) {
             val fixture = Fixture()
             val live = fixture.start(this)
             fixture.decide = { ConversationIntent.Start }
@@ -409,9 +428,9 @@ class SteeringTest {
             live.speech("Clark, check the notes", true, "next")
             runCurrent()
             assertSame(task, fixture.memory.task)
-            if (intent == ConversationIntent.Replace) {
+            if (intent != ConversationIntent.Ignore && intent != ConversationIntent.SideTalk) {
                 assertEquals(listOf(original), fixture.dispatched)
-                assertTrue(live.state.value.pendingQuestion.isNotBlank())
+                assertTrue(intent.name, live.state.value.pendingQuestion.isNotBlank())
             } else assertEquals(intent.name, listOf(original, original), fixture.dispatched)
             live.stop()
         }

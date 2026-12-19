@@ -985,8 +985,8 @@ internal class LiveConversation(
         }
 
         val nowAtFinal = nowMs()
-        if (!awaitingResume && isClarkLead(text)) {
-            resumeHeldGoal(turn)
+        if (isClarkLead(text)) {
+            keepHeldTaskPaused(turn)
             acknowledge(turn, Outcome.Asked)
             LiveTrace.current()?.event("route.wait", "reason" to "clark_lead")
             pendingRuleLead = null
@@ -1622,8 +1622,12 @@ internal class LiveConversation(
         execute(held.instruction, localDecision(ConversationIntent.Correct).copy(resumeFromObservation = true))
     }
 
-    private fun canHold(turn: Utterance) = acting() || goals.current != null || turn.held ||
+    private fun canHold(turn: Utterance) = acting() || (goals.current != null && lastInstruction.isNotBlank()) || turn.held ||
         heldGoal?.order == turn.number || approvals.pending.value != null || turn.focusing?.isActive == true
+
+    private fun keepHeldTaskPaused(turn: Utterance) {
+        if (turn.held || heldGoal?.order == turn.number) hold(turn, final = true)
+    }
 
     /** Stop input and revoke approval without retiring the goal, checkpoint or replay guard. */
     private fun hold(turn: Utterance, final: Boolean) {
@@ -1686,9 +1690,10 @@ internal class LiveConversation(
             return
         }
         when (decision.intent) {
-            ConversationIntent.Ignore, ConversationIntent.SideTalk, ConversationIntent.Question,
+            ConversationIntent.Ignore, ConversationIntent.SideTalk -> resumeHeldGoal(turn)
+            ConversationIntent.Question, ConversationIntent.WholeScreenQuestion,
             ConversationIntent.Assign, ConversationIntent.FollowUp, ConversationIntent.PauseAssignment,
-            ConversationIntent.Result, ConversationIntent.MissingScreen -> resumeHeldGoal(turn)
+            ConversationIntent.Result, ConversationIntent.MissingScreen -> keepHeldTaskPaused(turn)
             else -> Unit
         }
         when (val intent = decision.intent) {
@@ -1737,7 +1742,7 @@ internal class LiveConversation(
             ConversationIntent.Hold -> hold(turn, final = true)
             ConversationIntent.WholeScreenQuestion -> {
                 if (!state.value.sharing) return notice(ConversationState.Notice.ShareFirst)
-                clearPendingQuestion()
+                if (!awaitingResume) clearPendingQuestion()
                 val consent = visuals.consentEpoch
                 replies?.cancel()
                 replies = launchRoute(thinking = true) {
@@ -1749,7 +1754,7 @@ internal class LiveConversation(
                 }
             }
             ConversationIntent.Question -> {
-                clearPendingQuestion()
+                if (!awaitingResume) clearPendingQuestion()
                 val timed = text.split(' ').joinToString(" ") { countWords[it.lowercase()]?.toString() ?: it }
                 if (whatChangedPhrase.containsMatchIn(text)) {
                     val secs = windowSecondsPhrase.find(timed)?.groupValues?.get(1)?.toIntOrNull()
@@ -1811,7 +1816,7 @@ internal class LiveConversation(
             context = screen?.context, screen = screen,
         )
         val context = LiveTrace.context()
-        clearPendingQuestion()
+        if (!awaitingResume) clearPendingQuestion()
         LiveTrace.current()?.event("route.clark", "brief" to brief, "context" to request.context, "followUp" to followUp)
         val initial = delivery.submit(request) { receipt ->
             scope.launch(context) {
@@ -1922,6 +1927,7 @@ internal class LiveConversation(
     }
 
     internal fun taskFinished() {
+        lastInstruction = ""
         previousRequest = null
         recentTaskUntilMs = nowMs() + FOLLOW_UP_TIMEOUT_MS
         clearPendingQuestion()

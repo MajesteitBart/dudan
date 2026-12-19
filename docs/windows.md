@@ -63,7 +63,7 @@ If a detail is missing, Dudan asks for it, such as where to move a selection. If
 
 When Dudan asks what to type, say the text directly. You can mention Clark in the text or continue with another sentence. Dudan inserts line and paragraph breaks only when Windows identifies the field as a document. In other fields the same keystroke could submit a form, so Dudan asks which document to use. To give Clark a separate assignment, address him with a new request.
 
-If a pause splits your instruction, Dudan can keep the next clause with the original task. If it sounds like you might want to stop, Dudan pauses input and asks whether to stop. Say “yes” to cancel or “continue” to resume.
+If a pause splits your instruction, Dudan can keep the next clause with the original task. If it sounds like you might want to stop, Dudan pauses input and asks whether to stop. Say “yes” to cancel or “continue” to resume. You can ask a question or give Clark an assignment while the desktop stays paused. A new desktop request replaces the paused task.
 
 You can change direction while Dudan works. “No, that’s fine” or a remark to someone else lets the task continue. “No, the other window” changes the target. Dudan can stop the old task and take a reversible step, such as switching windows, while you finish speaking. If you change the recipient during a send countdown, Dudan cancels the old countdown. The new recipient needs a fresh send request.
 
