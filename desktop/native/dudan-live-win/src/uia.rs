@@ -14,8 +14,9 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
     IUIAutomationElement, TreeScope_Children, TreeScope_Element,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
     UIA_ImageControlTypeId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
     UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
     UIA_NativeWindowHandlePropertyId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
@@ -878,6 +879,35 @@ unsafe fn run_find_element(
     })
 }
 
+fn should_resolve_enclosing_control(
+    hit_ct: UIA_CONTROLTYPE_ID,
+    hit_name: &str,
+    expected_name: &str,
+    expected_role: &str,
+) -> bool {
+    let role = expected_role.trim();
+    if role.is_empty() {
+        return false;
+    }
+    if hit_ct == UIA_TextControlTypeId || hit_ct == UIA_ImageControlTypeId {
+        return true;
+    }
+    if hit_ct == UIA_GroupControlTypeId || hit_ct == UIA_CustomControlTypeId {
+        let trimmed = hit_name.trim();
+        return trimmed.is_empty() || trimmed.eq_ignore_ascii_case(expected_name.trim());
+    }
+    if hit_ct == UIA_EditControlTypeId && role.eq_ignore_ascii_case("combobox") {
+        return true;
+    }
+    if hit_ct == UIA_ButtonControlTypeId
+        && hit_name.trim().is_empty()
+        && (role.eq_ignore_ascii_case("combobox") || role.eq_ignore_ascii_case("button"))
+    {
+        return true;
+    }
+    false
+}
+
 fn matches_enclosing_control(
     element: &UiElementDto,
     name: &str,
@@ -952,51 +982,56 @@ unsafe fn run_validate_element(
         let ct = elem
             .CachedControlType()
             .unwrap_or(UIA_CONTROLTYPE_ID(0));
-        // A button's center often hits its text or icon. Resolve only the first
-        // interactive ancestor, within the original time budget and hit bounds.
-        if enabled && !offscreen && (ct == UIA_TextControlTypeId || ct == UIA_ImageControlTypeId) {
-            if let (Some(expected), Some(role), Ok(walker)) = (name, control_type, auto.ControlViewWalker()) {
-                let mut child = elem.clone();
-                for _ in 0..4 {
-                    if started.elapsed() >= budget {
-                        break;
-                    }
-                    let Ok(parent) = walker.GetParentElementBuildCache(&child, &req) else {
-                        break;
-                    };
-                    if let Ok(native) = parent.CachedNativeWindowHandle() {
-                        if !native.0.is_null() && GetAncestor(native, GA_ROOT) != hwnd {
-                            break;
-                        }
-                    }
-                    if parent.CachedControlType().ok().and_then(control_type_label).is_some() {
-                        if let Some((mut control, _)) = extract_cached_element(&parent, hwnd_val, desk) {
-                            if matches_enclosing_control(&control, expected.trim(), role.trim(), x, y) {
-                                let ms = started.elapsed().as_millis() as u64;
-                                control.id = 1;
-                                return Ok(ValidateUiElementResult {
-                                    valid: true,
-                                    hwnd: hwnd_val,
-                                    element: Some(control),
-                                    reason: None,
-                                    uia_ms: ms,
-                                    capture_ms: ms,
-                                });
-                            }
-                        }
-                        break;
-                    }
-                    child = parent;
-                }
-            }
-        }
-        let ct_label = control_type_label(ct).unwrap_or("unknown").to_string();
         let clean_name = clean_element_name(
             &elem
                 .CachedName()
                 .map(|b| b.to_string())
                 .unwrap_or_default(),
         );
+        // A control's center often hits its text, icon, decorative wrapper, or an inner
+        // part of a composite control (such as an edit box or arrow inside a combobox).
+        // Resolve only the first interactive ancestor, within the original time budget and hit bounds.
+        if enabled && !offscreen {
+            if let (Some(expected), Some(role)) = (name, control_type) {
+                if should_resolve_enclosing_control(ct, &clean_name, expected, role) {
+                    if let Ok(walker) = auto.ControlViewWalker() {
+                        let mut child = elem.clone();
+                        for _ in 0..4 {
+                            if started.elapsed() >= budget {
+                                break;
+                            }
+                            let Ok(parent) = walker.GetParentElementBuildCache(&child, &req) else {
+                                break;
+                            };
+                            if let Ok(native) = parent.CachedNativeWindowHandle() {
+                                if !native.0.is_null() && GetAncestor(native, GA_ROOT) != hwnd {
+                                    break;
+                                }
+                            }
+                            if parent.CachedControlType().ok().and_then(control_type_label).is_some() {
+                                if let Some((mut control, _)) = extract_cached_element(&parent, hwnd_val, desk) {
+                                    if matches_enclosing_control(&control, expected.trim(), role.trim(), x, y) {
+                                        let ms = started.elapsed().as_millis() as u64;
+                                        control.id = 1;
+                                        return Ok(ValidateUiElementResult {
+                                            valid: true,
+                                            hwnd: hwnd_val,
+                                            element: Some(control),
+                                            reason: None,
+                                            uia_ms: ms,
+                                            capture_ms: ms,
+                                        });
+                                    }
+                                }
+                                break;
+                            }
+                            child = parent;
+                        }
+                    }
+                }
+            }
+        }
+        let ct_label = control_type_label(ct).unwrap_or("unknown").to_string();
         let r = elem.CachedBoundingRectangle().unwrap_or_default();
         let rect = RectDto {
             x: r.left,
@@ -1192,6 +1227,26 @@ mod tests {
         assert!(!matches_enclosing_control(&parent, "Open", "button", -10, 22));
         assert!(!matches_enclosing_control(&parent, "Open report", "link", -10, 22));
         assert!(!matches_enclosing_control(&parent, "Open report", "button", 40, 22));
+    }
+
+    #[test]
+    fn composite_part_predicate_allows_expected_children_and_blocks_other_controls() {
+        assert!(should_resolve_enclosing_control(UIA_TextControlTypeId, "Save", "Save", "button"));
+        assert!(should_resolve_enclosing_control(UIA_ImageControlTypeId, "", "Save", "button"));
+        assert!(should_resolve_enclosing_control(UIA_GroupControlTypeId, "", "Save", "button"));
+        assert!(should_resolve_enclosing_control(UIA_CustomControlTypeId, "", "Save", "button"));
+        assert!(should_resolve_enclosing_control(UIA_CustomControlTypeId, "Save", "Save", "button"));
+        assert!(!should_resolve_enclosing_control(UIA_CustomControlTypeId, "Delete", "Save", "button"));
+        assert!(!should_resolve_enclosing_control(UIA_GroupControlTypeId, "Delete", "Save", "button"));
+        assert!(should_resolve_enclosing_control(UIA_EditControlTypeId, "Naamvak", "Naamvak", "combobox"));
+        assert!(should_resolve_enclosing_control(UIA_EditControlTypeId, "", "Naamvak", "combobox"));
+        assert!(should_resolve_enclosing_control(UIA_ButtonControlTypeId, "", "Naamvak", "combobox"));
+        assert!(should_resolve_enclosing_control(UIA_ButtonControlTypeId, "", "Paste", "button"));
+        assert!(!should_resolve_enclosing_control(UIA_ButtonControlTypeId, "Cancel", "Naamvak", "combobox"));
+        assert!(!should_resolve_enclosing_control(UIA_HyperlinkControlTypeId, "Open", "Naamvak", "combobox"));
+        assert!(!should_resolve_enclosing_control(UIA_EditControlTypeId, "Search", "Search", "button"));
+        assert!(!should_resolve_enclosing_control(UIA_ComboBoxControlTypeId, "Naamvak", "Naamvak", "combobox"));
+        assert!(!should_resolve_enclosing_control(UIA_TextControlTypeId, "Save", "Save", ""));
     }
 
     #[test]
