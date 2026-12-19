@@ -92,6 +92,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         val place = if (places.isEmpty()) null else selection(answers, "place")
         val active = "Replace" in allowed || ctx.pending
         val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
+        val background = intent.name == "aside" || intent.name == "no_match"
         val pendingAuthority = ctx.pending || ctx.pendingSendQuestion || ctx.pendingAuthority
         val uncertain = when {
             pendingAuthority -> "Cancel"
@@ -103,7 +104,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
             intent.name == "withdraw" -> "Cancel"
             intent.name == "retarget" -> if (addressed >= MIN_ADDRESSED && intent.probability >= MIN_INTENT &&
                 "Retarget" in allowed) "Retarget" else "Cancel"
-            intent.name == "aside" || intent.name == "no_match" -> "Ignore"
+            background -> "Ignore"
             intent.name == "other_person" -> "SideTalk"
             clarkIntent -> {
                 val combined = intent.name == "both"
@@ -152,7 +153,10 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         }
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
-            if (!ctx.partial && intent.name in setOf("aside", "no_match") && intent.probability < MIN_INTENT &&
+            // A low addressee score agrees with a clear aside. For a command it
+            // conflicts with the intent, so give the speaker a second hearing.
+            if (!ctx.partial && route == "Ignore" && !clarkIntent && intent.name != "other_person" &&
+                (intent.probability < MIN_INTENT || (!background && addressed < MIN_ADDRESSED)) &&
                 (addressed >= MIN_ADDRESSED || hasTask)
             ) put("needsRepeat", true)
             if (clarkIntent && route == "Clarify") put("clarifyClark", true)

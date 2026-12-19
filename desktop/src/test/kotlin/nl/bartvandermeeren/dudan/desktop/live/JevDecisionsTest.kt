@@ -208,10 +208,30 @@ class JevDecisionsTest {
             val result = backend.evaluate(turn, prefs)
             assertEquals(ConversationIntent.Correct, result.intent)
             assertEquals("openai-decisions", result.provider)
+            assertEquals(0.63, result.confidence!!, 0.0001)
+            assertEquals(0.97, result.secondOpinionConfidence!!, 0.0001)
             assertFalse(result.needsRepeat)
             assertEquals(listOf(direct, openAi), sent.takeLast(2))
         }
         assertEquals(8, sent.size)
+    }
+
+    @Test fun uncertainCommandsAndConflictingAddresseeScoresGetASecondOpinionDuringWork() = runBlocking {
+        for ((intent, probability, addressed) in listOf(
+            Triple("refinement", 0.50, 0.99), Triple("instruction", 0.69, 0.93),
+            Triple("dictation", 0.62, 0.98), Triple("refinement", 0.96, 0.48),
+        )) {
+            val result = gate {
+                if (it == openAi) 200 to judgment("Correct", 0.94)
+                else 200 to jev(intent, addressed = addressed, probability = probability)
+            }.evaluate(input, prefs)
+            assertEquals(ConversationIntent.Correct, result.intent)
+            assertEquals(listOf(direct, openAi), sent.takeLast(2))
+        }
+        val aside = gate { 200 to jev("other_person", probability = 0.55) }.evaluate(input, prefs)
+        assertEquals(ConversationIntent.SideTalk, aside.intent)
+        assertFalse(aside.needsRepeat)
+        assertEquals(9, sent.size)
     }
 
     @Test fun aClearAsideUnaddressedIdleSpeechAndPartialSpeechDoNotEscalate() = runBlocking {
@@ -254,7 +274,7 @@ class JevDecisionsTest {
         val turn = input.copy(conversation = input.conversation!!.copy(extendedIntents = true))
         for (reply in listOf(200 to judgment("Cancel", 0.49), 200 to judgment("Correct", 0.63),
             200 to judgment("SendMessage", 1.0), 200 to judgment("Consequential", 1.0),
-            200 to judgment("Rule", 1.0), 200 to luna, 200 to "{}", 503 to "{}")) {
+            200 to judgment("Return0", 1.0), 200 to judgment("Rule", 1.0), 200 to luna, 200 to "{}", 503 to "{}")) {
             val result = gate {
                 if (it == openAi) reply else 200 to jev("no_match", probability = 0.50)
             }.evaluate(turn, prefs)
@@ -262,6 +282,8 @@ class JevDecisionsTest {
             assertFalse(result.forMe)
             assertTrue(result.needsRepeat)
             assertNull(result.assignmentId)
+            assertNull(result.returnGoalId)
+            assertEquals(0.50, result.confidence!!, 0.0001)
             assertEquals(ActionRisk.Safe, result.risk)
             assertEquals(listOf(direct, openAi), sent.takeLast(2))
         }
@@ -275,6 +297,7 @@ class JevDecisionsTest {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val trace = LiveTrace(this, folder.root)
         val memory = LiveMemory()
+        val budget = LiveTokenBudget()
         val jobs = mutableListOf<String>()
         var releases = 0
         val helper = FakeLiveHelper().apply { start() }
@@ -303,7 +326,7 @@ class JevDecisionsTest {
                 override fun start() = callback(SpeechEvent.Ready)
                 override fun close() {}
             } },
-            gate = backend, debugTrace = trace, approvals = LiveApprovals(), acting = { jobs.isNotEmpty() },
+            gate = backend, debugTrace = trace, budget = budget, approvals = LiveApprovals(), acting = { jobs.isNotEmpty() },
             release = { releases++ }, execute = { goal, _ -> jobs += goal }, answer = { _, _ -> "" })
         suspend fun speak(number: Long, text: String, expected: ConversationState.Outcome) {
             session.speech(text, true, "turn$number")
@@ -339,6 +362,7 @@ class JevDecisionsTest {
             assertEquals(2, jobs.size)
             assertTrue("Compare these samples" in jobs.last() && "Use only those at the top" in jobs.last())
             assertEquals(listOf(direct, direct, direct, openAi, direct, openAi, direct, openAi), sent)
+            assertEquals(3, budget.snapshot().decisionCalls)
         } finally {
             session.stop()
             scope.cancel()
@@ -347,6 +371,10 @@ class JevDecisionsTest {
         val events = folder.root.walkTopDown().single { it.name == "events.jsonl" }.readLines()
             .map { Json.parseToJsonElement(it).jsonObject }
         assertEquals(3, events.count { it.requiredText("event") == "decision.escalated" })
+        assertEquals(3, events.count { it.requiredText("event") == "usage.decision" })
+        val routes = events.filter { it.requiredText("event") == "route.decision" }.takeLast(3)
+        assertEquals(List(3) { 0.63 }, routes.map { it.getValue("confidence").jsonPrimitive.double })
+        assertEquals(listOf(0.55, null, 0.96), routes.map { it["secondOpinionConfidence"]?.jsonPrimitive?.doubleOrNull })
         assertEquals(listOf("Acted", "Aside", "Repeat", "Repeat", "Acted"),
             events.filter { it.requiredText("event") == "decision.ack" }.map { it.requiredText("outcome") })
     }
@@ -389,20 +417,25 @@ class JevDecisionsTest {
         assertEquals(ConversationIntent.Cancel, approve.evaluate(complete.copy(conversation = ctx.copy(pending = true)), prefs).intent)
         assertEquals(ConversationIntent.SendMessage, approve.evaluate(complete, prefs).intent)
         assertEquals(ConversationIntent.Ignore, gate { 200 to jev("send", authorized = 0.94) }.evaluate(complete, prefs).intent)
-        assertFalse(gate { 200 to jev("send", addressed = 0.4, authorized = 1.0) }.evaluate(complete, prefs).forMe)
-        assertEquals(ConversationIntent.Ignore, gate { 200 to jev("instruction", probability = 0.55) }.evaluate(complete, prefs).intent)
+        val ambiguous = gate {
+            if (it == openAi) 200 to judgment("SendMessage", 1.0)
+            else 200 to jev("send", addressed = 0.4, authorized = 1.0)
+        }.evaluate(complete, prefs)
+        assertFalse(ambiguous.forMe)
+        assertTrue(ambiguous.needsRepeat)
         assertEquals(ConversationIntent.Replace, gate { 200 to jev("instruction", authorized = 0.9) }.evaluate(complete, prefs).intent)
-        assertEquals(List(7) { direct }, sent)
+        assertEquals(List(5) { direct } + listOf(openAi, direct), sent)
     }
 
     @Test fun weakRefinementsLeaveWorkAndPendingQuestionsAloneAndOnlyClarifyWhenIdle() = runBlocking {
-        val weak = gate { 200 to jev("refinement", probability = 0.6) }
+        val weak = gate { if (it == openAi) 200 to judgment("Correct", 0.53) else 200 to jev("refinement", probability = 0.6) }
         val ctx = input.conversation!!
         val clause = input.copy(conversation = ctx.copy(partial = true, stableClause = input.utterance))
         for (turn in listOf(input, clause, clause.copy(acting = false),
             input.copy(acting = false, conversation = ctx.copy(pendingQuestion = "Which row?")))) {
             val decision = weak.evaluate(turn, prefs)
             assertEquals(ConversationIntent.Ignore, decision.intent)
+            assertEquals(!turn.conversation!!.partial, decision.needsRepeat)
             assertEquals(StableClausePolicy.Effect.Wait, StableClausePolicy.effect(decision, turn.acting))
         }
         assertEquals(ConversationIntent.Clarify, weak.evaluate(input.copy(acting = false), prefs).intent)

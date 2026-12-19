@@ -65,6 +65,7 @@ data class ConversationContext(
     val questionCurrent: () -> Boolean = { true },
     /** Preserve a valid, uncertain Jev response if the active-work deadline cancels the second call. */
     val onUncertain: ((DecisionOutput) -> Unit)? = null,
+    val onOpenAiAttempt: ((inputTokens: Long, latencyMs: Long) -> Unit)? = null,
 )
 
 private val EXTRA_CONSEQUENTIAL_UTTERANCE_REGEX = Regex(

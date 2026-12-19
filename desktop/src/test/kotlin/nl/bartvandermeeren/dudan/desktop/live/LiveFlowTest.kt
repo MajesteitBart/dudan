@@ -488,13 +488,18 @@ class LiveFlowTest {
         val decisions = java.util.concurrent.CopyOnWriteArrayList<ConversationIntent?>()
         val backend = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
-            assertEquals("api.typesafe.ai", request.url.host)
             val body = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
-            val choice = answers[turns.size]
-            turns += body.getValue("state").jsonObject.getValue("partial").jsonPrimitive.boolean
+            val reply = if (body["questions"] is JsonArray) {
+                """{"answers":[{"name":"route","type":"choice","choice":"Correct","probability":0.55}]}"""
+            } else {
+                assertEquals("api.typesafe.ai", request.url.host)
+                val choice = answers[turns.size]
+                turns += body.getValue("state").jsonObject.getValue("partial").jsonPrimitive.boolean
+                body.jevReply(choice, addressed = if (choice == "other_person") 0.02 else 0.98,
+                    probability = if (choice == "refinement") 0.6 else 0.97)
+            }
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
-                .body(body.jevReply(choice, addressed = if (choice == "other_person") 0.02 else 0.98,
-                    probability = if (choice == "refinement") 0.6 else 0.97).toResponseBody()).build()
+                .body(reply.toResponseBody()).build()
         }.build())
         val gate = object : DecisionBackend {
             override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) =
@@ -516,6 +521,7 @@ class LiveFlowTest {
             session.speech(refinement, true, "refine")
             until { decisions.size == 4 && session.state.value.thinking == 0 }
             assertEquals(ConversationIntent.Ignore, decisions.last())
+            assertEquals(ConversationState.Outcome.Repeat, session.state.value.feedback?.outcome)
             assertTrue(base.isHelperActing)
             val change = "Set that aside and compare the two curves."
             val start = System.nanoTime()

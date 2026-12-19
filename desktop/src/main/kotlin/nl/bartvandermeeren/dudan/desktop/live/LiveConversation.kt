@@ -1076,6 +1076,7 @@ internal class LiveConversation(
         val ctx = ConversationContext(
             questionCurrent = { question == null || (question.isActive && nowMs() < deadline) },
             onUncertain = if (protectWork) { decision -> uncertain = decision } else null,
+            onOpenAiAttempt = budget?.let { meter -> { tokens, latency -> meter.recordDecisionCall(tokens, latency) } },
             goal = goal?.instruction.orEmpty(),
             recentTask = recentTask,
             correction = goal?.correction.orEmpty(),
@@ -1124,12 +1125,10 @@ internal class LiveConversation(
             "route.decision", "intent" to output.intent?.name, "route" to output.route.name,
             "risk" to output.risk.name, "provider" to output.provider, "latencyMs" to output.latencyMs,
             "confidence" to output.confidence, "aside" to output.isAside, "acting" to input.acting,
+            "secondOpinionConfidence" to output.secondOpinionConfidence,
+            "secondOpinionIntent" to output.secondOpinionIntent?.name,
         )
         trace("decision." + (output.intent?.name ?: "unknown") + "." + output.latencyMs)
-        if (output.provider == "openai-decisions") {
-            val estTokens = ((text.length + ctx.memory.length + 220) / 4L).coerceAtLeast(64L)
-            budget?.recordDecisionCall(inputTokens = estTokens, latencyMs = output.latencyMs)
-        }
         return output
     }
 

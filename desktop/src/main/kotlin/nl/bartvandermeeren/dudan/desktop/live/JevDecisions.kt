@@ -80,7 +80,8 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
             check(openAi.isNotEmpty()) { "No available conversation decision service" }
             val base = prefs.plannerBaseUrl.ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL }.trimEnd('/')
             val payload = openAiPayload()
-            return lastAttempt.decisionResponse(egress, "decision.conversation", request("$base/decisions", openAi), payload, "openai-decisions") { raw ->
+            return lastAttempt.decisionResponse(egress, "decision.conversation", request("$base/decisions", openAi),
+                payload, "openai-decisions", ctx.onOpenAiAttempt) { raw ->
                 val answer = Json.parseToJsonElement(raw).jsonObject.getValue("answers").jsonArray.single().jsonObject
                 require(answer.requiredText("name") == "route" && answer.requiredText("type") == "choice")
                 if (first != null) {
@@ -100,7 +101,7 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
         ctx.onUncertain?.invoke(first)
         val remaining = lastAttempt.callTimeoutMillis - (System.nanoTime() - started) / 1_000_000L -
             if (active) RETURN_BUDGET_MS else 0L
-        if (openAi.isEmpty() || remaining <= 0) return first
+        if (openAi.isEmpty() || remaining < MIN_SECOND_OPINION_MS) return first
         LiveTrace.current()?.event("decision.escalated", "from" to first.provider, "to" to "openai-decisions",
             "confidence" to first.confidence, "remainingMs" to remaining)
         val second = try {
@@ -115,17 +116,22 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
         // A second opinion can identify a routine instruction but cannot grant authority,
         // delegate work, install a rule, or authorize an external action.
         val confident = (second.confidence ?: 0.0) >= JevQuestions.MIN_INTENT
-        if (confident && second.intent == ConversationIntent.Retarget) {
-            // Withdraw the old target without treating the new one as authorized.
-            return second.copy(intent = ConversationIntent.Cancel, risk = ActionRisk.Safe)
+        val result = when {
+            // A Return maps to Replace, but only Jev checked a separate place probability.
+            !confident || second.returnGoalId != null -> first
+            second.intent == ConversationIntent.Retarget ->
+                second.copy(intent = ConversationIntent.Cancel, risk = ActionRisk.Safe)
+            second.risk == ActionRisk.Safe && second.intent in routineIntents -> second
+            else -> first
         }
-        return if (confident && second.risk == ActionRisk.Safe && second.intent in routineIntents) second
-        else first.copy(provider = second.provider, confidence = second.confidence, latencyMs = second.latencyMs)
+        return result.copy(confidence = first.confidence, secondOpinionConfidence = second.confidence,
+            secondOpinionIntent = second.intent, latencyMs = second.latencyMs)
     }
 
     private companion object {
         // The one-second limit includes cancelling the HTTP reader and returning to the UI.
         const val RETURN_BUDGET_MS = 100L
+        const val MIN_SECOND_OPINION_MS = 150L
         val routineIntents = setOf(
             ConversationIntent.Start, ConversationIntent.Correct, ConversationIntent.Replace,
             ConversationIntent.Question, ConversationIntent.ReadOnly, ConversationIntent.Dictate,
