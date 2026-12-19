@@ -186,18 +186,42 @@ class SteeringTest {
         live.reply("Reviewed", ConversationState.ReplyKind.Completed)
         assertCleared()
         live.reply("Third?", ConversationState.ReplyKind.Question)
-        advanceTimeBy(QUESTION_TIMEOUT_MS / 2)
+        advanceTimeBy(FOLLOW_UP_TIMEOUT_MS / 2)
         live.reply("Fourth?", ConversationState.ReplyKind.Question)
-        advanceTimeBy(QUESTION_TIMEOUT_MS / 2 + 1)
+        fixture.memory.task.sendingMessage = true
+        advanceTimeBy(FOLLOW_UP_TIMEOUT_MS / 2 + 1)
         assertEquals("Fourth?", fixture.memory.task.openQuestion)
-        advanceTimeBy(QUESTION_TIMEOUT_MS / 2)
+        advanceTimeBy(FOLLOW_UP_TIMEOUT_MS / 2)
         assertCleared()
+        assertFalse(fixture.memory.task.sendingMessage)
         assertEquals("", live.state.value.reply)
         live.speech("Check the totals", true, "after-expiry")
         runCurrent()
         val ctx = fixture.inputs.last().conversation!!
         assertEquals("", ctx.pendingQuestion)
         assertFalse("Fourth?" in ctx.memory)
+        live.stop()
+    }
+
+    @Test fun cancellingClearsTheGoalButKeepsABoundedOpportunityToHearTheNextRequest() = runTest {
+        val fixture = Fixture()
+        val live = fixture.start(this)
+        fixture.decide = { ConversationIntent.Dictate }
+        live.speech("Enter a note about the forecast", true, "dictate")
+        runCurrent()
+        live.speech("Stop", true, "stop")
+        runCurrent()
+        fixture.decide = { ConversationIntent.Ignore }
+        live.speech("The other one", true, "immediate")
+        runCurrent()
+        val afterStop = fixture.inputs.last().conversation!!
+        assertTrue(afterStop.recentTask)
+        assertEquals("", afterStop.goal)
+        assertFalse(afterStop.previousWasDictation)
+        advanceTimeBy(FOLLOW_UP_TIMEOUT_MS + 1)
+        live.speech("A side conversation", true, "later")
+        runCurrent()
+        assertFalse(fixture.inputs.last().conversation!!.recentTask)
         live.stop()
     }
 

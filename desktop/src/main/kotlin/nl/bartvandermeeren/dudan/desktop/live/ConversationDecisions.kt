@@ -56,10 +56,13 @@ data class ConversationContext(
     val pendingAuthority: Boolean = false,
     /** The current desktop goal stays available for refinements until suspended or replaced. */
     val goal: String = "",
+    val recentTask: Boolean = goal.isNotBlank(),
     val correction: String = "",
     val confirmedResults: List<String> = emptyList(),
     val pendingSteps: List<String> = emptyList(),
     val previousWasDictation: Boolean = false,
+    /** A slow service must not carry a retired question into a fallback or revive its authority. */
+    val questionCurrent: () -> Boolean = { true },
     /** Preserve a valid, uncertain Jev response if the active-work deadline cancels the second call. */
     val onUncertain: ((DecisionOutput) -> Unit)? = null,
 )

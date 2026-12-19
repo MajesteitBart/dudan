@@ -40,12 +40,15 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
         val openAi = prefs.openAiApiKey.trim()
         val started = System.nanoTime()
         val ctx = requireNotNull(input.conversation)
+        fun expiredQuestion() = DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, provider = "expired",
+            intent = ConversationIntent.Ignore, needsRepeat = !ctx.partial)
         val active = input.acting || ctx.pending || ctx.onUncertain != null
         val lastAttempt = if (active) activeClient else client
         val questions by lazy(LazyThreadSafetyMode.NONE) { JevQuestions(input, split) }
         suspend fun jev(url: String, key: String, model: String, provider: String, hasFallback: Boolean): DecisionOutput? {
             if (key.isEmpty()) return null
             currentCoroutineContext().ensureActive()
+            if (!ctx.questionCurrent()) return expiredQuestion()
             val body = questions.request(model)
             var received = false
             return try {
@@ -69,6 +72,7 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
             router.isNotEmpty() || openAi.isNotEmpty())
             ?: jev("https://openrouter.ai/api/v1/decisions", router, "typesafe/jev-1.16", "openrouter",
                 openAi.isNotEmpty())
+        if (!ctx.questionCurrent()) return expiredQuestion()
         if (first != null && !first.needsRepeat) return first
 
         currentCoroutineContext().ensureActive()
@@ -86,7 +90,10 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
                 read(answer, "openai-decisions")
             }
         }
-        if (first == null) return askOpenAi()
+        if (first == null) {
+            val answer = askOpenAi()
+            return if (ctx.questionCurrent()) answer else expiredQuestion()
+        }
 
         // A second Jev endpoint would just repeat the same model. Keep the uncertain
         // response as the safe outcome if the independent decision is late or unavailable.
@@ -104,9 +111,14 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
             currentCoroutineContext().ensureActive()
             null
         } ?: return first
+        if (!ctx.questionCurrent()) return expiredQuestion()
         // A second opinion can identify a routine instruction but cannot grant authority,
         // delegate work, install a rule, or authorize an external action.
         val confident = (second.confidence ?: 0.0) >= JevQuestions.MIN_INTENT
+        if (confident && second.intent == ConversationIntent.Retarget) {
+            // Withdraw the old target without treating the new one as authorized.
+            return second.copy(intent = ConversationIntent.Cancel, risk = ActionRisk.Safe)
+        }
         return if (confident && second.risk == ActionRisk.Safe && second.intent in routineIntents) second
         else first.copy(provider = second.provider, confidence = second.confidence, latencyMs = second.latencyMs)
     }
@@ -118,6 +130,7 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
             ConversationIntent.Start, ConversationIntent.Correct, ConversationIntent.Replace,
             ConversationIntent.Question, ConversationIntent.ReadOnly, ConversationIntent.Dictate,
             ConversationIntent.Ignore, ConversationIntent.SideTalk, ConversationIntent.Clarify,
+            ConversationIntent.ApprovalDeny, ConversationIntent.Decline,
             ConversationIntent.Cancel, ConversationIntent.Hide, ConversationIntent.End,
         )
     }

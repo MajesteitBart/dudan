@@ -71,7 +71,7 @@ private val explicitDesktopAddress = Regex(
 private const val PENDING_LEAD_ONSET_GAP_MS = 4_500L
 private const val PENDING_RULE_LEAD_MAX_MS = 15_000L
 private const val PENDING_CLARK_LEAD_MAX_MS = 20_000L
-internal const val QUESTION_TIMEOUT_MS = 60_000L
+internal const val FOLLOW_UP_TIMEOUT_MS = 60_000L
 
 private val SAFE_EARLY_PRESS_CHORDS = setOf(
     "win+left", "win+right", "win+up", "win+down",
@@ -128,6 +128,7 @@ internal class LiveConversation(
     private var replies: Job? = null
     private var questionExpiry: Job? = null
     private var questionDeadlineMs = 0L
+    private var recentTaskUntilMs = 0L
     private var autoShareOnReady = false
     private val recall = ScreenRecall()
     internal val visuals = LiveVisualObserver(
@@ -187,6 +188,7 @@ internal class LiveConversation(
         var omitSpeech = approval?.sendMessage == false
         var revision = 0
         var latest = ""
+        var dictationGoal: Long? = null
         var focusUncertain = false
         var focusedHwnd: Long? = null
         var executedPrefix: String? = null
@@ -561,6 +563,7 @@ internal class LiveConversation(
         pendingClarkLead = null
         approvals.invalidate()
         goals.suspendCurrent()
+        recentTaskUntilMs = 0L
         clearPendingQuestion()
         memory.pause()
         mutable.update {
@@ -1059,20 +1062,27 @@ internal class LiveConversation(
         text: String, turn: Utterance, stableClause: String? = null, hadApproval: Boolean = false, working: Boolean = acting(),
         protectWork: Boolean = working, allowRule: Boolean = true,
     ): DecisionOutput {
-        if (questionExpiry != null && nowMs() >= questionDeadlineMs) clearPendingQuestion()
+        if (questionExpiry != null && nowMs() >= questionDeadlineMs) expireQuestion()
         val obs = if (addressed.containsMatchIn(text)) turn.clark.focusedWindow(visuals) else visuals.latestObservation()
         val recentVisuals = visuals.taskChanges(obs, 5).map { it.detail }.filter { it.isNotBlank() }
         val activeRules = ruleEngine.allRules().map { it.summary() }
         val goal = goals.current ?: heldGoal?.takeIf { it.order == turn.number }?.goal
+        val recentTask = working || nowMs() < recentTaskUntilMs
+        val previousWasDictation = recentTask && goal != null && memory.task.dictating
+        if (stableClause == null) turn.dictationGoal = goal?.id.takeIf { previousWasDictation }
+        val question = questionExpiry
+        val deadline = questionDeadlineMs
         var uncertain: DecisionOutput? = null
         val ctx = ConversationContext(
+            questionCurrent = { question == null || (question.isActive && nowMs() < deadline) },
             onUncertain = if (protectWork) { decision -> uncertain = decision } else null,
             goal = goal?.instruction.orEmpty(),
+            recentTask = recentTask,
             correction = goal?.correction.orEmpty(),
             confirmedResults = goal?.confirmed.orEmpty(),
             pendingSteps = listOfNotNull(goal?.pending),
-            previousWasDictation = goal != null && memory.task.dictating,
-            memory = memory.context(includeLocations = false),
+            previousWasDictation = previousWasDictation,
+            memory = memory.decisionSummary(),
             partial = stableClause != null,
             stableClause = stableClause,
             previousGoals = if (state.value.sharing) goals.choices() else emptyList(),
@@ -1299,6 +1309,7 @@ internal class LiveConversation(
     }
 
     private fun withdraw(turn: Utterance, unavailable: Boolean = false) {
+        if (acting() || goals.current != null) recentTaskUntilMs = nowMs() + FOLLOW_UP_TIMEOUT_MS
         accepted = maxOf(accepted, turn.number)
         heldGoal = null
         lastInstruction = ""
@@ -1469,8 +1480,8 @@ internal class LiveConversation(
         val replaced = heldGoal?.takeIf { it.order == turn.number }?.replaced == true
         heldGoal = null
         val standaloneLocal = grammar.matchAction(text) != null
-        val moreDictation = decision.intent == ConversationIntent.Dictate && memory.task.dictating &&
-            goals.current != null && !replaced
+        val moreDictation = decision.intent == ConversationIntent.Dictate && turn.dictationGoal != null &&
+            goals.current?.id == turn.dictationGoal && !replaced
         val correction = when {
             returning != null || replaced -> false
             moreDictation -> true
@@ -1491,6 +1502,7 @@ internal class LiveConversation(
         // can keep the countdown on a clarification, never the previous risk level alone.
         memory.task.sendingMessage = decision.intent == ConversationIntent.SendMessage && turn.approval == null
         memory.task.dictating = decision.intent == ConversationIntent.Dictate
+        recentTaskUntilMs = nowMs() + FOLLOW_UP_TIMEOUT_MS
         accepted = turn.number
         clearPendingQuestion()
         mutable.update { it.copy(reply = "", notice = null) }
@@ -1519,7 +1531,18 @@ internal class LiveConversation(
             resumeFromObservation = moreDictation || decision.resumeFromObservation))
     }
 
-    internal fun clearPendingQuestion() {
+    internal fun taskFinished() {
+        recentTaskUntilMs = nowMs() + FOLLOW_UP_TIMEOUT_MS
+        clearPendingQuestion()
+    }
+
+    private fun expireQuestion() {
+        // An answer after expiry cannot inherit a previous request to send.
+        memory.task.sendingMessage = false
+        clearPendingQuestion()
+    }
+
+    private fun clearPendingQuestion() {
         questionExpiry?.cancel()
         questionExpiry = null
         memory.rememberQuestion("")
@@ -1533,14 +1556,14 @@ internal class LiveConversation(
 
     fun reply(text: String, kind: ConversationState.ReplyKind = ConversationState.ReplyKind.Message) {
         LiveTrace.current()?.event("route.reply", "kind" to kind.name, "text" to text)
-        if (kind == ConversationState.ReplyKind.Completed) clearPendingQuestion()
+        if (active && kind == ConversationState.ReplyKind.Completed) taskFinished()
         if (active && kind == ConversationState.ReplyKind.Question) {
             questionExpiry?.cancel()
             memory.rememberQuestion(text)
-            questionDeadlineMs = nowMs() + QUESTION_TIMEOUT_MS
+            questionDeadlineMs = nowMs() + FOLLOW_UP_TIMEOUT_MS
             questionExpiry = scope.launch {
-                delay(QUESTION_TIMEOUT_MS)
-                clearPendingQuestion()
+                delay(FOLLOW_UP_TIMEOUT_MS)
+                expireQuestion()
             }
         }
         mutable.update {

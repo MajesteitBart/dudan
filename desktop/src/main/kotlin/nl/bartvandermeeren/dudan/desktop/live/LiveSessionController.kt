@@ -3498,7 +3498,7 @@ class LiveSessionController(
         val result = run.askedQuestion ?: run.lastMessageText ?: run.finalCaption
         if (conversation.active) {
             if (run.askedQuestion == null) {
-                conversation.clearPendingQuestion()
+                conversation.taskFinished()
                 memory.operator(result)
             }
             memory.add("Dudan", result, question = run.askedQuestion != null)

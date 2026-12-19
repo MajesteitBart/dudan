@@ -199,7 +199,7 @@ class JevDecisionsTest {
             input to 0.99,
             input to 0.1,
             input.copy(acting = false) to 0.99,
-            input.copy(acting = false, conversation = ctx.copy(goal = "Make an index")) to 0.2,
+            input.copy(acting = false, conversation = ctx.copy(goal = "Make an index", recentTask = true)) to 0.2,
         )) {
             val backend = gate {
                 if (it == openAi) 200 to judgment("Correct", 0.97)
@@ -222,6 +222,32 @@ class JevDecisionsTest {
             assertFalse(result.needsRepeat)
         }
         assertEquals(List(4) { direct }, sent)
+    }
+
+    @Test fun expiryDuringARequestCannotLeakTheQuestionToAnotherProviderOrReviveASend() = runBlocking {
+        for (retry in listOf(false, true)) {
+            var open = true
+            val ctx = input.conversation!!.copy(pendingQuestion = "Which address?", pendingSendQuestion = true,
+                extendedIntents = true, questionCurrent = { open })
+            val result = gate {
+                open = false
+                if (retry) 503 to "{}" else 200 to jev("send", authorized = 1.0)
+            }.evaluate(input.copy(conversation = ctx), prefs)
+            assertEquals(ConversationIntent.Ignore, result.intent)
+            assertTrue(result.needsRepeat)
+            assertFalse(result.forMe)
+        }
+        assertEquals(listOf(direct, direct), sent)
+    }
+
+    @Test fun aConfidentChangeOfRecipientCanOnlyWithdrawThePreviousTarget() = runBlocking {
+        val turn = input.copy(conversation = input.conversation!!.copy(pending = true))
+        val result = gate {
+            if (it == openAi) 200 to judgment("Retarget", 0.98)
+            else 200 to jev("no_match", probability = 0.59)
+        }.evaluate(turn, prefs)
+        assertEquals(ConversationIntent.Cancel, result.intent)
+        assertEquals(listOf(direct, openAi), sent)
     }
 
     @Test fun weakInvalidMissingAndAuthorityGrantingSecondOpinionsCanOnlyAskForRepetition() = runBlocking {

@@ -7,7 +7,7 @@ import kotlin.math.abs
  * the wire as choices. A reply can neither invent a thread ID nor change the user's words. */
 internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) {
     private val ctx = requireNotNull(input.conversation)
-    private val hasTask = input.acting || ctx.pending || ctx.pendingQuestion.isNotBlank() || ctx.goal.isNotBlank()
+    private val hasTask = input.acting || ctx.pending || ctx.pendingQuestion.isNotBlank() || ctx.recentTask
     private val assignments = ctx.assignments.takeIf { !ctx.partial }.orEmpty()
     private val places = ctx.previousGoals.takeIf { !ctx.partial && !addressed.containsMatchIn(input.utterance) }.orEmpty()
     private val state = buildJsonObject {
@@ -15,6 +15,7 @@ internal class JevQuestions(input: DecisionInput, split: Pair<String, String>?) 
         put("partial", ctx.partial)
         put("stableClause", ctx.stableClause.orEmpty())
         put("acting", input.acting)
+        put("recentTask", ctx.recentTask)
         put("goal", ctx.goal.take(300))
         put("correction", ctx.correction.take(300))
         put("previousWasDictation", ctx.previousWasDictation)

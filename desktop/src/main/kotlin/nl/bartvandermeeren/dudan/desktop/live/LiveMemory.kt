@@ -344,6 +344,16 @@ internal class LiveMemory {
         }
     }.toString()
 
+    /** Decisions already receive the goal, latest correction and open question separately.
+     * Leave out earlier locations, private thread IDs and the full correction log. */
+    @Synchronized fun decisionSummary() = buildList {
+        if (operator != "Idle") add("Operator: ${operator.take(140)}")
+        if (paused.isNotEmpty()) add("Stopped goal (context only): ${paused.take(200)}")
+        if (decisions.isNotEmpty()) add("Prior decisions: ${decisions.takeLast(2).joinToString(" | ")}")
+        if (openTasks.isNotEmpty()) add("Open tasks: ${openTasks.takeLast(2).joinToString(" | ")}")
+        if (references.isNotEmpty()) add("Reference: ${references.last()}")
+    }.joinToString("\n")
+
     @Synchronized fun plannerContext(summary: String, frame: HelperFrame? = null): String {
         val base = "Prior steps (context only): ${operator.take(140)} | ${summary.takeLast(120)}"
         val working = workingSummary(includeLocations = false, frame = frame)
