@@ -274,11 +274,13 @@ internal class MistralRealtimeTranscripts {
 /**
  * Mistral Realtime transcription socket (`voxtral-mini-transcribe-realtime-3`).
  *
- * Uses client-side VAD (`RealtimeVoiceDetector`) over 24 kHz PCM16-LE audio, commits utterances
- * via `input_audio.flush` on one persistent WebSocket, and pins `language` to English (`"en"`)
- * by default because Mistral Realtime 3 rejects multi-language lists (`languages`). Omits
- * `context_bias` by default because large mixed-language bias lists degrade low-delay (240 ms)
- * utterance onset on Mistral Realtime 3.
+ * Uses client-side VAD (`RealtimeVoiceDetector`) over 24 kHz PCM16-LE audio and commits utterances
+ * via `input_audio.flush` on one persistent WebSocket. When [RealtimeSpeechConfig.languages] spans
+ * multiple languages, omits `language` so Mistral auto-detects per utterance (Mistral Realtime 3
+ * rejects multi-language `languages` arrays). For the default Dutch/English pair (`nl` + `en`),
+ * sends a single concise `context_bias` hint so short commands stay in Latin Dutch/English without
+ * clipping 240 ms utterance onset. When a single language is configured, pins `session.language`
+ * directly.
  */
 class MistralRealtimeSpeech internal constructor(
     private val apiKey: String,
@@ -287,9 +289,9 @@ class MistralRealtimeSpeech internal constructor(
     private val sound: () -> RealtimeMicrophone,
     private val now: () -> Long,
     private val config: RealtimeSpeechConfig = RealtimeSpeechConfig(),
-    private val language: String? = DEFAULT_LANGUAGE,
+    private val language: String? = resolveSessionLanguage(config.languages),
     private val targetStreamingDelayMs: Int = DEFAULT_STREAMING_DELAY_MS,
-    private val contextBiasTerms: List<String> = emptyList(),
+    private val contextBiasTerms: List<String> = defaultContextBias(config.languages),
     private val releaseExecutor: Executor = Executor { it.run() },
 ) : RealtimeSpeech {
     constructor(apiKey: String, onEvent: (SpeechEvent) -> Unit) : this(
@@ -324,12 +326,21 @@ class MistralRealtimeSpeech internal constructor(
 
     companion object {
         const val MODEL = "voxtral-mini-transcribe-realtime-3"
-        const val DEFAULT_LANGUAGE = "en"
+        const val BILINGUAL_NL_EN_BIAS = "Transcribe strictly in Dutch (Nederlands) or English only"
         const val DEFAULT_STREAMING_DELAY_MS = 240
         private const val ENDPOINT = "wss://api.mistral.ai/v1/audio/transcriptions/realtime?model=$MODEL"
         private const val FAILURE = "Transcription stopped. Check your Mistral key, connection and microphone."
         private const val MAX_SETUP_RETRIES = 3
         private const val MAX_CONTEXT_BIAS_ITEMS = 100
+
+        private fun normalizedLanguages(languages: List<String>): List<String> =
+            languages.mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }.distinct()
+
+        internal fun resolveSessionLanguage(languages: List<String>): String? =
+            normalizedLanguages(languages).singleOrNull()
+
+        internal fun defaultContextBias(languages: List<String>): List<String> =
+            if (normalizedLanguages(languages).toSet() == setOf("nl", "en")) listOf(BILINGUAL_NL_EN_BIAS) else emptyList()
         private val sockets by lazy {
             OkHttpClient.Builder()
                 .socketFactory(NoDelaySocketFactory)

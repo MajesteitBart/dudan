@@ -27,7 +27,7 @@ class MistralRealtimeSpeechTest {
         val speech = ByteArray(960) { if (it % 2 == 0) 0 else -8 }
         val silence = ByteArray(960)
         const val CREATED = """{"type":"session.created","session":{"request_id":"ws-1","model":"voxtral-mini-transcribe-realtime-3-0-4","audio_format":{"encoding":"pcm_s16le","sample_rate":16000}}}"""
-        const val UPDATED = """{"type":"session.updated","session":{"request_id":"ws-1","model":"voxtral-mini-transcribe-realtime-3-0-4","audio_format":{"encoding":"pcm_s16le","sample_rate":24000},"target_streaming_delay_ms":240,"language":"en"}}"""
+        const val UPDATED = """{"type":"session.updated","session":{"request_id":"ws-1","model":"voxtral-mini-transcribe-realtime-3-0-4","audio_format":{"encoding":"pcm_s16le","sample_rate":24000},"target_streaming_delay_ms":240,"language":null,"context_bias":["Transcribe strictly in Dutch (Nederlands) or English only"]}}"""
         fun delta(text: String) = """{"type":"transcription.text.delta","text":"$text"}"""
         fun done(text: String) = """{"type":"transcription.done","text":"$text"}"""
     }
@@ -47,9 +47,9 @@ class MistralRealtimeSpeechTest {
 
     private class Session(
         config: RealtimeSpeechConfig = RealtimeSpeechConfig(),
-        language: String? = MistralRealtimeSpeech.DEFAULT_LANGUAGE,
+        language: String? = MistralRealtimeSpeech.resolveSessionLanguage(config.languages),
         delayMs: Int = MistralRealtimeSpeech.DEFAULT_STREAMING_DELAY_MS,
-        contextBiasTerms: List<String> = emptyList(),
+        contextBiasTerms: List<String> = MistralRealtimeSpeech.defaultContextBias(config.languages),
         initialTime: Long = 1_000L,
     ) : WebSocket, WebSocket.Factory, AutoCloseable {
         val sound = Sound()
@@ -107,7 +107,7 @@ class MistralRealtimeSpeechTest {
         }
     }
 
-    @Test fun handshakePinsEnglish24kPcmAndContextBias() = Session().use { s ->
+    @Test fun handshakeConfiguresBilingualNlEn24kPcmByDefault() = Session().use { s ->
         assertEquals(
             "https://api.mistral.ai/v1/audio/transcriptions/realtime?model=voxtral-mini-transcribe-realtime-3",
             s.req.url.toString(),
@@ -124,9 +124,12 @@ class MistralRealtimeSpeechTest {
         assertEquals("pcm_s16le", format.requiredText("encoding"))
         assertEquals(24_000, format.getValue("sample_rate").jsonPrimitive.int)
         assertEquals(240, session.getValue("target_streaming_delay_ms").jsonPrimitive.int)
-        assertEquals("en", session.requiredText("language"))
+        assertFalse("Bilingual nl+en omits pinned language so Mistral auto-detects per utterance", "language" in session)
         assertFalse("Must never send unsupported multi-language array", "languages" in session)
-        assertFalse("Omits context_bias by default to preserve 240 ms onset accuracy", "context_bias" in session)
+        assertEquals(
+            listOf(MistralRealtimeSpeech.BILINGUAL_NL_EN_BIAS),
+            session.getValue("context_bias").jsonArray.map { it.jsonPrimitive.content },
+        )
 
         s.receive(UPDATED)
         assertTrue(s.sound.opened)
@@ -136,6 +139,30 @@ class MistralRealtimeSpeechTest {
         s.client.updateSessionKeywords(listOf("Chrome - GitHub"), listOf("Extra"))
         s.client.updateContext("prompt", listOf("Other"))
         assertEquals(1, s.sent.size)
+    }
+
+    @Test fun languageResolutionSupportsBilingualNlEnAndSingleLanguagePinning() {
+        Session(config = RealtimeSpeechConfig(languages = listOf("nl", "en"))).use { s ->
+            s.receive(CREATED)
+            val session = s.sent.single().getValue("session").jsonObject
+            assertFalse("language" in session)
+            assertEquals(
+                listOf(MistralRealtimeSpeech.BILINGUAL_NL_EN_BIAS),
+                session.getValue("context_bias").jsonArray.map { it.jsonPrimitive.content },
+            )
+        }
+        Session(config = RealtimeSpeechConfig(languages = listOf("nl"))).use { s ->
+            s.receive(CREATED)
+            val session = s.sent.single().getValue("session").jsonObject
+            assertEquals("nl", session.requiredText("language"))
+            assertFalse("context_bias" in session)
+        }
+        Session(config = RealtimeSpeechConfig(languages = listOf("en"))).use { s ->
+            s.receive(CREATED)
+            val session = s.sent.single().getValue("session").jsonObject
+            assertEquals("en", session.requiredText("language"))
+            assertFalse("context_bias" in session)
+        }
     }
 
     @Test fun streamsPartialsFlushesAndHandlesMultipleUtterancesOnOneSocket() = Session().use { s ->
@@ -224,14 +251,14 @@ class MistralRealtimeSpeechTest {
         assertEquals(itemId, reset.itemId)
     }
 
-    @Test fun setupRetriesWithoutRejectedOptionalParamAndReportsTimeout() = Session(contextBiasTerms = listOf("Dudan")).use { s ->
+    @Test fun setupRetriesWithoutRejectedOptionalParamAndReportsTimeout() = Session().use { s ->
         s.receive(CREATED)
         assertEquals(1, s.sent.size)
         s.receive("""{"type":"error","error":{"code":3051,"message":"Invalid context_bias length"}}""")
         assertEquals(2, s.sent.size)
         val retrySession = s.sent[1].getValue("session").jsonObject
         assertFalse("context_bias" in retrySession)
-        assertEquals("en", retrySession.requiredText("language"))
+        assertFalse("language" in retrySession)
 
         s.receive(UPDATED)
         assertTrue(s.sound.opened)
