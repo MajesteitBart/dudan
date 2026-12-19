@@ -38,6 +38,25 @@ class PerceptionTest {
         assertEquals(relocated, relocated.observe(oldLocation, guarded = true, excluded = emptySet()))
     }
 
+    @Test fun onlyTheCurrentInstructionCanClaimAUserMonitorChoice() {
+        val user = PlannerMonitor(0, PlannerMonitor.Basis.User)
+        assertEquals(PlannerMonitor(0, PlannerMonitor.Basis.Target), user.resumed())
+        val continued = MonitorNavigator.resolveInitialMonitor(
+            "Use the second monitor\nCorrection: Continue\nAlready done: inspected monitor 2",
+            monitors, emptyList(), 0, 0,
+        )
+        assertEquals(MonitorNavigator.InitialMonitorResolution.Selected(0, "active_or_cursor_fallback"), continued)
+    }
+
+    @Test fun plannerChoiceSurvivesResumeFocusAndWindowInventoryChanges() {
+        val planner = PlannerMonitor(0, PlannerMonitor.Basis.Planner, studio.hwnd)
+        val window = studio.copy(focused = true, minimized = false)
+        val frame = HelperFrame(foregroundHwnd = studio.hwnd, monitors = monitors, windows = listOf(window))
+        assertEquals(planner, planner.resumed())
+        assertEquals(planner, planner.focused(window.copy(hwnd = 44)))
+        assertEquals(planner, planner.observe(frame, guarded = true, excluded = emptySet()))
+    }
+
     @Test fun incidentalWordsAndRepeatedBackdropProcessesKeepTheActiveDisplay() {
         val page = studio.copy(title = "The Verge - Google Chrome", process = "chrome.exe", minimized = true)
         val backdrop = studio.copy(title = "The blue backdrop", process = "stagecraft.exe", minimized = false)
@@ -55,7 +74,10 @@ class PerceptionTest {
 
     @Test fun restoredWindowIsDiscoverableByTitleAcrossDisplays() {
         val inventory = List(25) { studio.copy(title = "Other $it", hwnd = it + 1L) } + studio
-        assertEquals(1, (resolve(*inventory.toTypedArray()) as MonitorNavigator.InitialMonitorResolution.Selected).monitorIndex)
+        val selected = resolve(*inventory.toTypedArray()) as MonitorNavigator.InitialMonitorResolution.Selected
+        assertEquals(1, selected.monitorIndex)
+        assertEquals(studio.hwnd, selected.hwnd)
+        assertFalse(selected.explicit)
         assertEquals(studio, MonitorNavigator.forPlanner("Coral survey", inventory).first())
         assertTrue(resolve(studio, studio.copy(hwnd = 33, monitorIndex = 0)) is MonitorNavigator.InitialMonitorResolution.Ambiguous)
     }

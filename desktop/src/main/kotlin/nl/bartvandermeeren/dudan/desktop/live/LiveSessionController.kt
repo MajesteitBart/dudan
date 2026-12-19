@@ -1516,6 +1516,7 @@ class LiveSessionController(
         prefetchedUia: UiElementListResult? = null,
         val task: LiveMemory.Task,
     ) {
+        val userMonitor = task.monitor?.takeIf { it.basis == PlannerMonitor.Basis.User }?.index
         val targetMonitor get() = task.monitor?.index
         val controlReads = TurnControlReads(prefetchedUia)
         val history = mutableListOf<String>()
@@ -1747,7 +1748,7 @@ class LiveSessionController(
         if (step.handled) return
         checkExecutionCurrent(execGen)
 
-        val priorMonitor = if (handsFree && !fromRule) memory.task.monitor else null
+        val priorMonitor = if (handsFree && !fromRule) memory.task.monitor?.resumed() else null
         val effectiveGoal = step.effectiveGoal
         if (step.bypassLocalAndDecision) {
             taskTitle = TaskDistiller.distill(effectiveGoal)
@@ -1898,7 +1899,8 @@ class LiveSessionController(
                 }
                 is MonitorNavigator.InitialMonitorResolution.Selected -> {
                     monitorChoice = when {
-                        resolved.explicit -> PlannerMonitor(resolved.monitorIndex, PlannerMonitor.Basis.User)
+                        resolved.explicit -> PlannerMonitor(resolved.monitorIndex,
+                            if (fromRule || dictating) PlannerMonitor.Basis.Target else PlannerMonitor.Basis.User)
                         resolved.hwnd != null -> PlannerMonitor(resolved.monitorIndex, PlannerMonitor.Basis.Target, resolved.hwnd)
                         else -> PlannerMonitor(resolved.monitorIndex, PlannerMonitor.Basis.Fallback)
                     }
@@ -2199,8 +2201,7 @@ class LiveSessionController(
         turnStarted: Long,
     ): CorrectionStepResult {
         val awaitingClarification = pendingClarificationGoal != null
-        // Earlier goals and completed actions can refer to a different display.
-        val latest = utterance.substringBefore("\nAlready done:").substringAfterLast("\nCorrection: ")
+        val latest = MonitorNavigator.latestInstruction(utterance)
         if (!awaitingClarification && !MonitorNavigator.looksLikeMonitorUtterance(latest)) {
             rejectedMonitors = emptySet()
             return CorrectionStepResult(effectiveGoal = utterance)
@@ -2595,7 +2596,7 @@ class LiveSessionController(
         lastActiveGoal = effectiveGoal
         val task = if (conversation.active && decision.provider != "rule_engine") memory.task else LiveMemory.Task()
         val progress = task.plannerProgress
-        task.monitor = initialTargetMonitor
+        task.monitor = initialTargetMonitor ?: task.monitor?.resumed()
         val run = PlannerRunState(
             executor = LiveExecutor(planner, progress),
             execGen = execGen,
@@ -2972,7 +2973,9 @@ class LiveSessionController(
             monitors = knownMonitors,
             excludedMonitors = rejectedMonitors,
             checkedMonitors = run.checkedMonitors.toSet(),
-            correctionNote = run.correctionNote.takeUnless { run.task.monitor?.moved == true }.orEmpty(),
+            correctionNote = run.correctionNote.takeUnless {
+                run.task.monitor?.moved == true || (run.userMonitor != null && run.userMonitor != run.targetMonitor)
+            }.orEmpty(),
             monitorResolved = run.task.monitor?.resolved == true,
             uiElements = run.currentUiElements.forPlanner(run.effectiveGoal),
             visualSummary = listOfNotNull(
@@ -3188,7 +3191,7 @@ class LiveSessionController(
                     "I couldn't confirm Start has focus. Should I try again?",
                     "Ik kon niet vaststellen of Start actief is. Zal ik het opnieuw proberen?",
                 )
-                pendingClarificationGoal = run.effectiveGoal
+                pendingClarificationGoal = null
                 return
             }
         }
@@ -3288,7 +3291,7 @@ class LiveSessionController(
             }
             is LiveCommand.AskUser -> {
                 run.askedQuestion = cmd.question
-                pendingClarificationGoal = run.effectiveGoal
+                pendingClarificationGoal = run.effectiveGoal.takeIf { MonitorNavigator.looksLikeMonitorUtterance(cmd.question) }
                 run.finished = true
                 run.discardRemainingInTurn = true
                 run.commandsRun++
@@ -3303,18 +3306,13 @@ class LiveSessionController(
             }
             is LiveCommand.InspectMonitor -> {
                 val valid = knownMonitors.isEmpty() || knownMonitors.any { it.index == cmd.monitorIndex }
-                val choice = run.task.monitor
-                val conflicting = choice?.resolved == true && choice.index != cmd.monitorIndex
-                if (conflicting || cmd.monitorIndex in rejectedMonitors) {
-                    run.sawAnyActionInTurn = true
-                    run.discardRemainingInTurn = true
-                    run.history.add("Stay on Monitor ${frame.monitorIndex}. The task monitor is already selected.")
-                    LiveTrace.current()?.event("command.skipped", "reason" to "task_monitor",
-                        "monitor" to frame.monitorIndex, "requested" to cmd.monitorIndex)
-                } else if (valid) {
-                    run.task.monitor = if (choice?.index == cmd.monitorIndex) {
-                        choice.commit()
-                    } else PlannerMonitor(cmd.monitorIndex, PlannerMonitor.Basis.Target)
+                if (valid) {
+                    val userMonitor = run.userMonitor
+                    if (userMonitor != null && run.targetMonitor == userMonitor && cmd.monitorIndex != userMonitor) {
+                        LiveTrace.current()?.event("planner.monitor_override", "from" to userMonitor,
+                            "to" to cmd.monitorIndex, "frame" to frame.frameId)
+                    }
+                    run.task.monitor = PlannerMonitor(cmd.monitorIndex, PlannerMonitor.Basis.Planner)
                     run.sawAnyActionInTurn = true
                     run.discardRemainingInTurn = true
                     run.commandsRun++
@@ -3373,7 +3371,7 @@ class LiveSessionController(
         val targets = frame.windows.orEmpty().windowTargets(cmd.query)
         if (targets.size > 1) {
             run.askedQuestion = liveText("Which window do you mean?", "Welk venster bedoel je?")
-            pendingClarificationGoal = run.effectiveGoal
+            pendingClarificationGoal = null
             run.finished = true
             run.discardRemainingInTurn = true
             runCatching { helper.setActing(false, gen = run.actionGen) }
@@ -3453,7 +3451,7 @@ class LiveSessionController(
             } else {
                 "I could not find '${cmd.query}'. Is that window open?"
             }
-            pendingClarificationGoal = run.effectiveGoal
+            pendingClarificationGoal = run.effectiveGoal.takeIf { knownMonitors.size >= 2 }
             run.finished = true
             runCatching { helper.setActing(false, gen = run.actionGen) }
         }
@@ -3470,6 +3468,12 @@ class LiveSessionController(
         if (frame.monitorIndex in rejectedMonitors && isDirectScreenMutation(cmd)) {
             run.discardRemainingInTurn = true
             LiveTrace.current()?.event("command.skipped", "reason" to "excluded_monitor")
+            // Inspecting a display does not grant permission to act on it.
+            if (run.task.monitor?.basis == PlannerMonitor.Basis.Planner) {
+                run.sawAnyActionInTurn = true
+                run.history.add("Input blocked on excluded Monitor ${frame.monitorIndex}. Choose an allowed monitor.")
+                return
+            }
             val nextMon = knownMonitors.firstOrNull {
                 it.index !in rejectedMonitors && it.index !in run.checkedMonitors
             } ?: knownMonitors.firstOrNull { it.index !in rejectedMonitors }
@@ -3613,7 +3617,7 @@ class LiveSessionController(
                 run.discardRemainingInTurn = true
                 if (miss in run.history) {
                     run.askedQuestion = liveText("Which app should I open?", "Welke app zal ik openen?")
-                    pendingClarificationGoal = run.effectiveGoal
+                    pendingClarificationGoal = null
                     run.finished = true
                 }
                 run.history.add(miss)
