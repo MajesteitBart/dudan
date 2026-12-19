@@ -244,6 +244,8 @@ class LiveSessionController(
     private val memory = LiveMemory()
     private val approvals = LiveApprovals()
     val approval = approvals.pending
+    internal fun setApprovalEditor(editor: LiveApprovals.Editor?) { approvals.editor = editor }
+    internal fun submitApproval(id: Long, text: String) { approvals.confirm(id, text) }
     internal val demoMode = MutableStateFlow(false)
 
     fun setDemoMode(enabled: Boolean) {
@@ -882,7 +884,14 @@ class LiveSessionController(
 
     /** Runs a typed or already-transcribed command through the full Live pipeline. */
     fun submitTextCommand(utterance: String, sttMs: Long = 0L): Job {
-        if (conversation.active) return scope.launch { conversation.speech(utterance, final = true) }
+        if (conversation.active) {
+            val submitted = System.nanoTime()
+            val request = approval.value
+            return scope.launch {
+                conversation.speech(utterance, final = true, request = request, inputStartedNanos = submitted)
+            }
+        }
+        if (isApprovalReply(utterance)) return scope.launch {}
         sttGeneration.incrementAndGet()
         transcriptionJob?.cancel()
         transcriptionJob = null

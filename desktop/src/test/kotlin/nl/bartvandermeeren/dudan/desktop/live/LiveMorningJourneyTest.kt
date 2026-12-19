@@ -30,8 +30,8 @@ class LiveMorningJourneyTest {
             transcripts.receive(payload, speaking = key == "delta").forEach(emit)
         }
         fun partial(text: String) = event("conversation.item.input_audio_transcription.delta", "delta", text)
-        fun finish(text: String) {
-            transcripts.committedLocally(System.currentTimeMillis())
+        fun finish(text: String, timing: TurnAudioTiming = TurnAudioTiming()) {
+            transcripts.committedLocally(System.currentTimeMillis(), timing)
             event("input_audio_buffer.committed")
             repeat(2) { event("conversation.item.input_audio_transcription.completed", "transcript", text) }
             item++
@@ -255,6 +255,53 @@ class LiveMorningJourneyTest {
                 mock.release.countDown()
                 live.stopService()
             }
+        }
+    }
+
+    @Test fun speechAndTextEachAuthorizeOnePendingAction() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val frame = HelperFrame(activeWindow = "Notes", foregroundHwnd = 7, jpegB64 = "page")
+        val helper = FakeLiveHelper(frame = frame)
+        val script = Script()
+        val http = OkHttpClient.Builder().addInterceptor(script).build()
+        val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+        lateinit var speech: TranscriptReplay
+        val live = LiveSessionController(
+            scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+            prefsProvider = { prefs }, speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
+        )
+        suspend fun until(condition: () -> Boolean) {
+            withTimeout(5000) { while (!condition()) delay(5) }
+        }
+        try {
+            live.applyPrefs(prefs)
+            until { live.state.value.helperRunning }
+            live.startConversation(allowApiPlanning = true)
+            until { live.conversation.state.value.sharing }
+            live.submitTextCommand("bevestig").join()
+            repeat(2) { index ->
+                script.responses.add("press alt+f4")
+                script.responses.add("done \"Closed $index\"")
+                speech.finish("Close the current document")
+                until { live.approval.value != null }
+                val request = live.approval.value!!
+                assertFalse(request.sendMessage)
+                assertEquals(index, helper.actions.count { it == "press:alt+f4" })
+                if (index == 0) {
+                    speech.finish("Bevestig.", TurnAudioTiming(request.startedNanos / 1_000_000 + 1))
+                } else {
+                    live.setApprovalEditor(LiveApprovals.Editor(request.id, 9L) { it == frame.foregroundHwnd })
+                    helper._events.emit(HelperEvent.FrameChanged(frame.copy(foregroundHwnd = 9L)))
+                    live.submitApproval(request.id, "bevestig 1234")
+                    assertSame(request, live.approval.value)
+                    live.submitTextCommand("bevestig").join()
+                }
+                until { live.conversation.state.value.reply == "Closed $index" }
+                assertEquals(index + 1, helper.actions.count { it == "press:alt+f4" })
+            }
+        } finally {
+            live.stopService()
+            scope.cancel()
         }
     }
 

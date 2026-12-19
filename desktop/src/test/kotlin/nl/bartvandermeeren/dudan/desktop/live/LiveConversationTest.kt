@@ -143,10 +143,14 @@ class LiveConversationTest {
         val id = approvals.pending.value!!.id
         val second = async { approvals.ask("new recipient", frame, 1000) }
         yield()
-        approvals.respond(id, true)
+        assertFalse(approvals.confirm(id, "bevestig"))
         assertEquals(ApprovalResult.Invalidated, first.await())
         assertFalse(second.isCompleted)
-        approvals.respond(approvals.pending.value!!.id, true)
+        val current = approvals.pending.value!!.id
+        approvals.respond(current, true)
+        assertFalse(approvals.confirm(current, "ja, bevestig"))
+        assertTrue(approvals.confirm(current, "bevestig"))
+        assertFalse(approvals.confirm(current, "bevestig"))
         assertEquals(ApprovalResult.Allowed, second.await())
         assertFalse(frame.sameApprovalTarget(frame.copy(jpegB64 = "b")))
         assertFalse(frame.sameApprovalTarget(frame.copy(activeWindow = "Other")))
@@ -1531,7 +1535,7 @@ class LiveConversationTest {
         }
     }
 
-    @Test fun canvasMoveNotHijackedAsTilingAndApprovalCodeNeverBypassed() {
+    @Test fun canvasMoveNotHijackedAsTilingAndModelCannotApprove() {
         val grammar = LocalCommandGrammar()
         assertNull("Move it left must reach visual planner, not tile window", grammar.matchAction("Move it left."))
         assertNull("Schuif hem naar links must reach visual planner", grammar.matchAction("Schuif hem naar links"))
@@ -1543,8 +1547,8 @@ class LiveConversationTest {
             "Yes, go ahead",
             ConversationContext(memory = "", partial = false, pending = true, extendedIntents = true),
         )
-        assertFalse("ApprovalAllow must never be offered without 4-digit voice code", "ApprovalAllow" in choices)
-        assertTrue("ApprovalDeny remains available without code", "ApprovalDeny" in choices)
+        assertFalse("ApprovalAllow must never be offered to the model", "ApprovalAllow" in choices)
+        assertTrue("ApprovalDeny remains available", "ApprovalDeny" in choices)
     }
 
     @Test fun typingOnlyReplansWhenTheHelperRejectedInputBeforeDelivery() {

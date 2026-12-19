@@ -22,6 +22,10 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.runDesktopComposeUiTest
@@ -144,22 +148,23 @@ class LiveControlsTest {
                 Locale.setDefault(if (nl) Locale.forLanguageTag("nl-NL") else Locale.US)
                 val tag = Locale.getDefault().language
                 val jpeg = syntheticJpeg(if (nl) "Eerder scherm" else "Earlier screen")
-                runDesktopComposeUiTest(width = 464, height = 220) {
+                runDesktopComposeUiTest(width = 464, height = 260) {
                     mainClock.autoAdvance = false
                     val listening = ConversationState(active = true, connected = true)
                     var bar by mutableStateOf(agentBarState(listening, null, null)!!)
                     val audio = MutableStateFlow(.5f)
                     var closed = false
+                    val replies = mutableListOf<Pair<Long, String>>()
                     setContent {
                         Box(Modifier.fillMaxSize().padding(top = 16.dp), contentAlignment = Alignment.TopCenter) {
-                            AgentBar(bar, audio) { closed = true }
+                            AgentBar(bar, audio, submitApproval = { id, text -> replies.add(id to text) }) { closed = true }
                         }
                     }
                     fun show(next: AgentBarState, ms: Long = 640) {
                         runOnIdle { bar = next }
                         mainClock.advanceTimeBy(ms)
                         shot("live-bar-$tag-${next.mode}")
-                        onAllNodes(hasClickAction()).assertCountEquals(0)
+                        onAllNodes(hasClickAction()).assertCountEquals(if (next.approval != null) 1 else 0)
                     }
                     show(bar)
                     val meter = if (nl) "Luisteren" else "Listening"
@@ -175,9 +180,22 @@ class LiveControlsTest {
                     onNodeWithText(hearing.transcript).assertDoesNotExist()
                     val detail = if (nl) "Verstuur het verslag\nNaar Sam\nPostvak" else "Send the report\nTo Sam\nMailbox"
                     val longDetail = detail + if (nl) "\nRapport\nReis\nVeerboot\nVrijdag" else "\nReport\nTrip\nFerry\nFriday"
-                    show(AgentBarState(BarMode.Confirm, longDetail, LiveApproval(5L, longDetail, null, code = 1234)), 9000L)
+                    show(AgentBarState(BarMode.Confirm, longDetail, LiveApproval(5L, longDetail, null)), 9000L)
                     onNodeWithText(longDetail).assertIsDisplayed()
-                    onNodeWithText("1234", substring = true).assertIsDisplayed()
+                    val prompt = if (nl) "Zeg of typ “bevestig”" else "Say or type “bevestig”"
+                    onNodeWithText(prompt).assertIsDisplayed()
+                    val field = onNodeWithContentDescription(prompt)
+                    field.performClick().performTextReplacement("bevestig niet")
+                    field.performKeyInput { pressKey(Key.Enter) }
+                    mainClock.advanceTimeBy(50)
+                    onNodeWithText(if (nl) "Typ alleen “bevestig”" else "Type only “bevestig”").assertIsDisplayed()
+                    shot("live-invalid-$tag")
+                    assertTrue(replies.isEmpty())
+                    field.performTextReplacement("bevestig")
+                    field.performKeyInput { keyDown(Key.Enter) }
+                    runOnIdle { assertTrue(replies.isEmpty()) }
+                    field.performKeyInput { keyUp(Key.Enter) }
+                    runOnIdle { assertEquals(listOf(5L to "bevestig"), replies) }
                     show(AgentBarState(BarMode.Error, ConversationState.Notice.Connection.message()))
                     val question = if (nl) "In welke map?" else "Which folder?"
                     show(AgentBarState(BarMode.Question, question), 9000L)

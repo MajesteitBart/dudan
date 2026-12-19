@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import kotlinx.coroutines.async
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -11,6 +12,7 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LiveContinuityTest {
+    private val approvals = LiveApprovals()
     private val callbacks = mutableListOf<(SpeechEvent) -> Unit>()
     private val heard = mutableListOf<String>()
     private val traces = mutableListOf<String>()
@@ -53,7 +55,7 @@ class LiveContinuityTest {
                     return DecisionOutput(true, LiveRoute.Ignore, ActionRisk.Safe, intent = ConversationIntent.Ignore)
                 }
             },
-            approvals = LiveApprovals(), acting = { acting }, release = { releases++; acting = false },
+            approvals = approvals, acting = { acting }, release = { releases++; acting = false },
             focus = { window, _ ->
                 switched += window.hwnd
                 windows = windows?.map { it.copy(focused = it.hwnd == window.hwnd) }
@@ -277,14 +279,85 @@ class LiveContinuityTest {
         session.stop()
     }
 
-    @Test fun spokenCodesNeedAnExplicitStandaloneApprovalAndExactlyFourDigits() {
-        for (text in listOf("Approve 4821.", "Approve 4, 8, 2, 1.", "Ja, bevestig 4821", "Bevestig vier acht twee één")) {
-            assertEquals(text, 4821, spokenApprovalCode(text))
+    @Test fun onlyAStandaloneReplyIsConsent() {
+        for (text in listOf("bevestig", " Bevestig. ", "BEVESTIG!")) assertTrue(text, isApprovalReply(text))
+        for (text in listOf("", "ja", "approve", "confirm", "bevestig?", "“bevestig”", "bevestig niet",
+            "Typ bevestig", "ja, bevestig", "bevestig 4821", "Bevestig vier acht twee één", "Approve 4821.")) {
+            assertFalse(text, isApprovalReply(text))
         }
-        assertEquals(4021, spokenApprovalCode("Yes, approve four zero two one!"))
-        for (text in listOf("No, approve 4821", "4821", "Type approve 4821", "Approve 4821 and send", "Approve 482", "Bevestig 00 tien")) {
-            assertNull(text, spokenApprovalCode(text))
+    }
+
+    @Test fun replyMustStartAndFinishDuringTheSameRequest() = runTest {
+        val session = begin()
+        val emit = callbacks.single()
+        emit(SpeechEvent.Final("bevestig", "idle"))
+        emit(SpeechEvent.Partial("beves", "early"))
+        val first = async { approvals.ask("first", null, 1000) }
+        runCurrent()
+        emit(SpeechEvent.Final("bevestig", "early"))
+        emit(SpeechEvent.Final("bevestig", "late", timing = SpeechTiming(speechStartMs = 1)))
+        emit(SpeechEvent.Final("bevestig", "unknown-onset"))
+        emit(SpeechEvent.Partial("bevestig", "changed"))
+        runCurrent()
+        assertFalse(first.isCompleted)
+        val second = async { approvals.ask("second", null, 1000) }
+        runCurrent()
+        assertEquals(ApprovalResult.Invalidated, first.await())
+        val onset = approvals.pending.value!!.startedNanos / 1_000_000 + 1
+        emit(SpeechEvent.Final("bevestig", "changed", timing = SpeechTiming(speechStartMs = onset)))
+        emit(SpeechEvent.Partial("bevestig", "valid", timing = SpeechTiming(speechStartMs = onset)))
+        runCurrent()
+        assertFalse(second.isCompleted)
+        emit(SpeechEvent.Final("Bevestig.", "valid"))
+        runCurrent()
+        assertEquals(ApprovalResult.Allowed, second.await())
+        val timed = async { approvals.ask("send", null, 1000, sendMessage = true) }
+        runCurrent()
+        emit(SpeechEvent.Final("bevestig", "valid"))
+        emit(SpeechEvent.Final("bevestig", "send", timing = SpeechTiming(speechStartMs = approvals.pending.value!!.startedNanos / 1_000_000 + 1)))
+        runCurrent()
+        assertFalse(timed.isCompleted)
+        assertTrue(heard.isEmpty())
+        assertEquals(ApprovalResult.TimedOut, timed.await())
+        session.stop()
+    }
+
+    @Test fun leavingAnUnansweredFieldRestoresFocusBeforeResuming() = runTest {
+        val frame = HelperFrame(foregroundHwnd = 7L)
+        val restored = mutableListOf<Long>()
+        for (outcome in listOf(ApprovalResult.Declined, ApprovalResult.Invalidated, ApprovalResult.TimedOut)) {
+            val result = async { approvals.ask("close", frame, 1000) }
+            runCurrent()
+            val id = approvals.pending.value!!.id
+            approvals.editor = LiveApprovals.Editor(id, 9L) { restored.add(it) }
+            when (outcome) {
+                ApprovalResult.Declined -> approvals.respond(id, false)
+                ApprovalResult.Invalidated -> approvals.invalidate()
+                else -> advanceTimeBy(1001)
+            }
+            assertEquals(outcome, result.await())
+            assertEquals(listOf(7L), restored)
+            assertNull(approvals.editor)
+            restored.clear()
         }
+    }
+
+    @Test fun onlyTheCurrentReplyFieldCanTemporarilyTakeFocus() = runTest {
+        val frame = HelperFrame(foregroundHwnd = 7L, activeWindow = "Notes", jpegB64 = "before")
+        val request = async { approvals.ask("close", frame, 1000) }
+        runCurrent()
+        val id = approvals.pending.value!!.id
+        approvals.editor = LiveApprovals.Editor(id, 9L) { target ->
+            assertEquals(7L, target)
+            false
+        }
+        assertFalse(approvals.invalidateIfTargetChanged(frame.copy(foregroundHwnd = 9L)))
+        assertFalse(approvals.confirm(id, "bevestig"))
+        assertEquals(ApprovalResult.TargetChanged, request.await())
+        val next = async { approvals.ask("another", frame, 1000) }
+        runCurrent()
+        assertTrue(approvals.invalidateIfTargetChanged(frame.copy(foregroundHwnd = 9L)))
+        assertEquals(ApprovalResult.TargetChanged, next.await())
     }
 
     @Test fun onlyExplicitAstraConfigurationCanEscalateToAstra() {
