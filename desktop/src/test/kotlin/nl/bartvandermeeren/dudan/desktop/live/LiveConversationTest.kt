@@ -1102,7 +1102,8 @@ class LiveConversationTest {
             val dsl = when (plannerTurn) {
                 1 -> "click 120 80 \"Chart\"\nclick 140 120 \"Bar\"\n"
                 2 -> "click 140 120 \"Bar\"\ndone \"Premature\"\n"
-                else -> "done \"Inserted chart\"\n"
+                3 -> "done \"Inserted chart\"\n"
+                else -> "done \"complete\"\n"
             }
             val sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":${kotlinx.serialization.json.JsonPrimitive(dsl)}}\n\n" +
                 "data: {\"type\":\"response.completed\",\"response\":{\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":100,\"output_tokens\":12}}}\n\n"
@@ -1125,7 +1126,7 @@ class LiveConversationTest {
         )
         try {
             controller.runCommandPipeline("Add a bar chart", sttMs = 0L)
-            assertEquals("Rejected click, replan and fresh verification", 3, plannerTurn)
+            assertEquals("Rejected click, replan and fresh verification", 4, plannerTurn)
             assertEquals("Inserted chart", controller.state.value.statusText)
             assertEquals("Expected second click to succeed under fresh generation", 2, clicksAttempted)
             assertNotEquals("Must not abort into Error phase after foreground_changed", LivePhase.Error, controller.state.value.phase)

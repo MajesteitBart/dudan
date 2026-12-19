@@ -15,6 +15,7 @@ import org.junit.Test
 /** Full controller and Responses streaming parser, with in-process models and a synthetic helper. */
 class LiveExecutorTest {
     private class Models(
+        private val reuse: Boolean,
         private val inspectFrame: (String?) -> Unit,
         private val inspectDetail: (String?) -> Unit,
         private val answer: (PlannerStage, String) -> String,
@@ -30,7 +31,7 @@ class LiveExecutorTest {
                 "Select one step" in instructions -> PlannerStage.Select
                 else -> PlannerStage.Direct
             }
-            val fast = stage == PlannerStage.Select || stage == PlannerStage.Verify
+            val fast = reuse && (stage == PlannerStage.Select || stage == PlannerStage.Verify)
             assertEquals(if (fast) "gpt-6-luna" else "gpt-6.1-terra", body.getValue("model").jsonPrimitive.content)
             val content = body.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray
             val current = content.lastOrNull { "image_url" in it.jsonObject }?.jsonObject
@@ -38,7 +39,7 @@ class LiveExecutorTest {
             inspectDetail(current?.getValue("detail")?.jsonPrimitive?.content)
             val text = content.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
             calls += stage
-            val commands = answer(stage, text)
+            val commands = if (!reuse && stage == PlannerStage.Verify) "done \"complete\"" else answer(stage, text)
             val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
             return Response.Builder().request(request).code(200).message("OK").protocol(Protocol.HTTP_1_1)
                 .body("data: $delta\n\ndata: {\"type\":\"response.completed\"}\n\n".toResponseBody()).build()
@@ -54,7 +55,7 @@ class LiveExecutorTest {
         inspectDetail: (String?) -> Unit = {},
         answer: (PlannerStage, String) -> String,
     ): LiveUiState = runBlocking {
-        val models = Models(inspectFrame, inspectDetail, answer)
+        val models = Models(reuse, inspectFrame, inspectDetail, answer)
         val http = OkHttpClient.Builder().addInterceptor(models).build()
         val planner = StreamingPlanner(http, preferWebSocket = false, reusePlan = reuse)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -216,7 +217,7 @@ class LiveExecutorTest {
             }
         }
         val result = exercise("In Calculator, switch to scientific mode, square root of 144 times 3",
-            helper, false, listOf(7, 0, 0, 0), inspectFrame = { frame ->
+            helper, false, listOf(7, 0, 0, 1), inspectFrame = { frame ->
                 observed = images.entries.single { it.value == frame }.key
             }) { _, text ->
             assertTrue("\"action\":\"list_controls\"" in text)
@@ -263,7 +264,7 @@ class LiveExecutorTest {
                     presses++
                 }
             }
-            val calls = if (reuse) listOf(0, 1, 4, 3) else listOf(4, 0, 0, 0)
+            val calls = if (reuse) listOf(0, 1, 4, 3) else listOf(4, 0, 0, 1)
             exercise("Open the Dictionaries section and zoom in twice", helper, reuse, calls) { role, prompt ->
                 if (opened) assertTrue(prompt, "Dictionaries at " + levels[presses] + "%" in prompt)
                 if (presses > 0) assertTrue(prompt, "Consecutive inputs delivered: ctrl+plus x$presses" in prompt)
@@ -327,7 +328,7 @@ class LiveExecutorTest {
             }
         }
         val state = exercise("Select the March invoices from Acme, Birch, Cobalt and Delta. Nothing else.",
-            helper, reuse, if (reuse) listOf(0, 1, 8, 4) else listOf(7, 0, 0, 0)) { role, prompt ->
+            helper, reuse, if (reuse) listOf(0, 1, 8, 4) else listOf(7, 0, 0, 1)) { role, prompt ->
             val rows = prompt.lines().filter { it.startsWith("[") && " checkbox " in it }
             val all = wanted.all { item -> rows.any { "$item March checked" in it } }
             when (role) {
@@ -365,7 +366,7 @@ class LiveExecutorTest {
         base.onClickStarted = { base.uiElements.add(HelperUiElement(8, "Sheet 2 illuminated", "text")) }
         var turn = 0
         val state = exercise("In Folio Loom, schuif het volgende blad onder de leeslamp",
-            base, false, listOf(4, 0, 0, 0)) { _, text ->
+            base, false, listOf(4, 0, 0, 1)) { _, text ->
             when (++turn) {
                 1 -> "press folio_next\npress enter\ndone \"Wrong\""
                 2 -> {
@@ -468,7 +469,7 @@ class LiveExecutorTest {
                 base.uiElements.add(HelperUiElement(8, "Set pivot", "button", centerX = -400, centerY = 180))
             }
         }
-        exercise("In Reedwheel, centre the motif around its pivot", helper, false, listOf(4, 0, 0, 0),
+        exercise("In Reedwheel, centre the motif around its pivot", helper, false, listOf(4, 0, 0, 1),
             inspectDetail = { details.add(it) }) { _, _ ->
             when (details.size) {
                 1 -> "press VK_F21"
@@ -477,7 +478,7 @@ class LiveExecutorTest {
                 else -> "done \"Pivot set\""
             }
         }
-        assertEquals(listOf("high", "low", "high", "low"), details)
+        assertEquals(listOf("high", "low", "high", "low", "high"), details)
     }
 
     @Test fun autocompleteAfterFullDeliveryReportsUnverifiedAndNeverRepeatsTheText() {
@@ -615,7 +616,7 @@ class LiveExecutorTest {
         val field = HelperUiElement(7, "Folio", "edit", centerX = -206, centerY = 18)
         base.uiElements.add(field)
         base.onClickStarted = { base.uiElements[0] = field.copy(focused = true) }
-        val state = exercise("Put the caret inside the Folio field", base, false, listOf(1, 0, 0, 0)) { _, _ ->
+        val state = exercise("Put the caret inside the Folio field", base, false, listOf(1, 0, 0, 1)) { _, _ ->
             "click_el 7\ndone \"Untrusted summary\""
         }
         assertEquals(2, base.snapshotMonitors.size)

@@ -82,6 +82,7 @@ class PlannerProgressTest {
             repeat(3) { script.responses.add("click_el 999") }
             script.responses.add("press right")
             for (index in 1..120) {
+                script.verdicts.add(if (index < 120) "progress \"Item $index checked | Check the rest\"" else "done \"complete\"")
                 val next = if (index < 120) "press right" else "done \"Checked all items\""
                 script.responses.add("progress \"Item $index checked | Check the rest\"\n$next")
             }
@@ -90,6 +91,7 @@ class PlannerProgressTest {
             assertEquals("Checked all items", live.conversation.state.value.reply)
             assertEquals(120, surface.index)
             assertEquals(124, script.plans.size)
+            assertEquals(120, script.checks.size)
             assertTrue("Item 120 initial" in script.plans.last())
             assertTrue("\"confirmedCount\":119" in script.plans.last())
             assertTrue("Item 48 initial" in script.plans[51])
@@ -144,10 +146,46 @@ class PlannerProgressTest {
         }
     }
 
+    @Test fun doneWithOneRequestedElementMissingIsRejectedUntilBothAreVisible() {
+        val surface = Surface()
+        journey(surface) { live, script, speech ->
+            script.responses.add("press right")
+            script.responses.add("progress \"Both links added | Nothing left\"\ndone \"Finished too soon\"")
+            script.verdicts.add("progress \"First link visible | Second link missing\"")
+            script.responses.add("press down")
+            script.responses.add("done \"Both links visible\"")
+            script.verdicts.add("done \"complete\"")
+            speech.finish("Connect the two pairs with a link for each pair")
+            while (live.conversation.state.value.reply.isEmpty()) delay(5)
+            assertEquals("Both links visible", live.conversation.state.value.reply)
+            assertEquals(listOf("press:right", "press:down"), surface.base.actions.filter { it.startsWith("press:") })
+            assertEquals(2, script.checks.size)
+            assertTrue("Item 1 initial" in script.checks.first() && "Item 2 initial" in script.checks.last())
+            val next = script.plans[2]
+            assertTrue(next, "First link visible" in next && "Second link missing" in next && "incomplete" in next)
+            assertFalse(next, "Both links added" in next || "Finished too soon" in next)
+        }
+    }
+
+    @Test fun invisibleMoveCannotBeConfirmedOrRepeated() {
+        val surface = Surface()
+        journey(surface) { live, script, speech ->
+            script.responses.add("move 120 150\ndone \"Moved\"")
+            script.responses.add("done \"Moved\"")
+            speech.finish("Move the pointer to the first marker")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            assertEquals(1, surface.base.actions.count { it.startsWith("move:") })
+            assertEquals(1, script.plans.size)
+            assertTrue(script.checks.isEmpty())
+            assertNotEquals("Moved", live.conversation.state.value.reply)
+        }
+    }
+
     @Test fun noProgressPausesAndAnAnswerResumesOnlyRemainingWorkFromFreshEvidence() {
         val surface = Surface()
         journey(surface) { live, script, speech ->
             script.responses.add("press right")
+            script.verdicts.add("progress \"First item checked | Check the second item\"")
             script.responses.add("progress \"First item checked | Check the second item\"\nwait 50")
             repeat(20) { script.responses.add("wait 50") }
             speech.finish("Check both items in order")
@@ -155,6 +193,7 @@ class PlannerProgressTest {
             val question = live.conversation.state.value.pendingQuestion
             assertTrue(question, "one action" in question || "één actie" in question)
             assertTrue(question, "continue" in question || "ga door" in question)
+            assertTrue(question, "Check the second item" in question)
             assertEquals(1, surface.index)
             assertTrue(script.plans.size in 4..20)
             val pausedAt = script.plans.size
@@ -173,10 +212,49 @@ class PlannerProgressTest {
         }
     }
 
+    @Test fun continueCanVerifyALateResultWithoutSendingTheInputAgain() {
+        val surface = Surface().apply { frozen = true }
+        journey(surface) { live, script, speech ->
+            script.responses.add("press right")
+            repeat(15) { script.responses.add("wait 50") }
+            speech.finish("Advance to the next item")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            val pausedAt = script.plans.size
+            script.responses.clear()
+            surface.index = 1
+            surface.redraw()
+            script.responses.add("done \"Next item visible\"")
+            script.verdicts.add("done \"complete\"")
+            speech.finish("Continue")
+            while (live.conversation.state.value.reply != "Next item visible") delay(5)
+            val prompt = script.plans[pausedAt]
+            assertTrue(prompt, "\"confirmedCount\":0" in prompt && "\"recentResults\":\"\"" in prompt)
+            assertTrue(prompt, "\"deliveredButUnverified\":\"press right\"" in prompt)
+            assertTrue(prompt, "Item 1 initial" in prompt)
+            assertEquals(1, surface.base.actions.count { it == "press:right" })
+            assertEquals(ConversationState.ReplyKind.Completed, live.conversation.state.value.replyKind)
+        }
+    }
+
+    @Test fun unchangedCanvasBlocksADragEvenWhenThePlannerSaysItMoved() {
+        val surface = Surface()
+        journey(surface) { live, script, speech ->
+            script.responses.add("drag 120 150 280 150\ndone \"Moved\"")
+            script.responses.add("done \"Moved\"")
+            speech.finish("Move the selected shape to the right of the label")
+            while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
+            assertEquals(1, surface.base.actions.count { it.startsWith("drag:") })
+            assertEquals(1, script.plans.size)
+            assertTrue(script.checks.isEmpty())
+            assertNotEquals("Moved", live.conversation.state.value.reply)
+        }
+    }
+
     @Test fun resumingCannotReplayAConfirmedKeystrokeOnTheSameView() {
         val surface = Surface()
         journey(surface) { live, script, speech ->
             script.responses.add("press a")
+            script.verdicts.add("progress \"First marker placed | Place the next marker\"")
             script.responses.add("progress \"First marker placed | Place the next marker\"\nwait 50")
             repeat(12) { script.responses.add("wait 50") }
             speech.finish("Mark the two positions")
@@ -209,15 +287,15 @@ class PlannerProgressTest {
         journey(surface) { live, script, speech ->
             repeat(8) { script.responses.add("press right") }
             script.responses.add("press enter")
-            script.responses.add("done \"verified\"")
+            script.verdicts.add("done \"verified\"")
             script.responses.add("press down")
             script.responses.add("done \"Sequence complete\"")
             speech.finish("Follow the sequence to the last item")
             while (live.conversation.state.value.reply.isEmpty()) delay(5)
             assertEquals("Sequence complete", live.conversation.state.value.reply)
             assertEquals(List(8) { "press:right" } + "press:down", surface.base.actions.filter { it.startsWith("press:") })
-            assertTrue("Previous input to verify: \"press right\"" in script.plans[9])
-            assertTrue("Item 8 initial" in script.plans[10])
+            assertTrue("Previous input to verify: \"press right\"" in script.checks.first())
+            assertTrue("Item 8 initial" in script.plans[9])
         }
     }
 
@@ -226,12 +304,41 @@ class PlannerProgressTest {
         journey(surface) { live, script, speech ->
             repeat(7) { script.responses.add("wait 50") }
             script.responses.add("press right")
+            script.verdicts.add("progress \"Moved one item | Go down\"")
             script.responses.add("progress \"Moved one item | Go down\"\npress down")
             script.responses.add("done \"Reached the destination\"")
             speech.finish("Move to the destination when it appears")
             while (live.conversation.state.value.reply.isEmpty()) delay(5)
             assertEquals("Reached the destination", live.conversation.state.value.reply)
             assertEquals(2, surface.index)
+        }
+    }
+
+    @Test fun lastCallChecksThePendingEffectInsteadOfPlanningAnotherInput() = runBlocking {
+        val script = Script()
+        script.responses.add("press right")
+        script.verdicts.add("done \"complete\"")
+        val http = OkHttpClient.Builder().addInterceptor(script).build()
+        val planner = StreamingPlanner(http, preferWebSocket = false, reusePlan = false)
+        val progress = PlannerProgress(limit = 2)
+        val executor = LiveExecutor(planner, progress)
+        val commands = mutableListOf<LiveCommand>()
+        try {
+            for (index in 1..2) {
+                val frame = HelperFrame(activeWindow = "Item $index", jpegB64 = "AA==").asMaskedFixture()
+                val request = PlannerRequest("Advance one item", frame, emptyList(), emptyList(), index)
+                executor.step(request, prefs, null, { _, _, _ -> }) { event ->
+                    commands += event.command
+                    if (event.command is LiveCommand.Press) executor.recordInput(event, frame, emptyList(), null, null)
+                }
+            }
+            assertEquals(2, progress.calls)
+            assertEquals(1, progress.confirmed)
+            assertEquals(1, script.plans.size)
+            assertEquals(1, script.checks.size)
+            assertTrue(commands.last() is LiveCommand.Done)
+        } finally {
+            planner.close()
         }
     }
 

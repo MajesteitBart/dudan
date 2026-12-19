@@ -448,6 +448,14 @@ internal class FakeLiveHelper(
     override fun close() { isRunning = false }
 }
 
+private fun RecordedRequest.verification(): MockResponse? {
+    if (!body.clone().readUtf8().contains("\"instructions\":\"Check the previous")) return null
+    return MockResponse().setBody(
+        """data: {"type":"response.output_text.delta","delta":"done \"complete\""}""" +
+            "\n\ndata: {\"type\":\"response.completed\"}\n\n",
+    )
+}
+
 @OptIn(ExperimentalTestApi::class)
 class DudanLiveTest {
     @Test
@@ -808,6 +816,7 @@ class DudanLiveTest {
         val seenRequests = CopyOnWriteArrayList<Pair<String, String>>()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 val path = request.requestUrl!!.encodedPath
                 val body = request.body.readUtf8()
                 seenAuthByPath.add(path to request.getHeader("Authorization").orEmpty())
@@ -882,7 +891,7 @@ class DudanLiveTest {
             assertEquals("Bearer sk-decisions-api-key", seenAuthByPath.first { it.first == "/v1/decisions" }.second)
             assertEquals("Bearer chatgpt-oauth-token", seenAuthByPath.last { it.first == "/v1/responses" }.second)
 
-            val respBody = seenRequests.last { it.first == "/v1/responses" }.second
+            val respBody = seenRequests.last { it.first == "/v1/responses" && it.second.isNotEmpty() }.second
             val respJson = Json.parseToJsonElement(respBody).jsonObject
             assertEquals("gpt-6.3-astra", respJson["model"]!!.jsonPrimitive.content)
             assertEquals("priority", respJson["service_tier"]!!.jsonPrimitive.content)
@@ -1445,6 +1454,7 @@ class DudanLiveTest {
         val callNo = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 val body = request.body.readUtf8()
                 seenPromptBodies.add(body)
                 val delta = when (callNo.incrementAndGet()) {
@@ -1537,6 +1547,7 @@ class DudanLiveTest {
         val turn = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 val delta = when (turn.incrementAndGet()) {
                     // Iteration 1 (on Monitor 0): model recklessly emits focus + stale click in same turn!
                     1 -> """focus \"T3 Code\"\nclick 100 100 \"Stale wrong-screen click\"\n"""
@@ -1590,6 +1601,7 @@ class DudanLiveTest {
             turn.set(0)
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
+                    request.verification()?.let { return it }
                     val delta = when (turn.incrementAndGet()) {
                         1 -> """monitor 1\nclick 120 120 \"Stale pre-switch click\"\n"""
                         2 -> """click 360 640 \"Verified target\"\n"""
@@ -1611,6 +1623,7 @@ class DudanLiveTest {
             helper.snapshotMonitors.clear()
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
+                    request.verification()?.let { return it }
                     val delta = """focus \"MissingApp\"\nclick 120 120 \"Stale\"\n"""
                     val sse = "event: response.output_text.delta\n" +
                         """data: {"type":"response.output_text.delta","delta":"$delta"}""" +
@@ -1648,6 +1661,7 @@ class DudanLiveTest {
         val plannerCall = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 val delta = when (plannerCall.incrementAndGet()) {
                     1 -> """click 360 640 \"Note\"\ndone \"Opened note\"\n"""
                     2 -> """done \"Opened note\"\n"""
@@ -1809,6 +1823,7 @@ class DudanLiveTest {
         val plannerTurn = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 val path = request.requestUrl!!.encodedPath
                 val body = request.body.readUtf8()
                 return when (path) {
@@ -1901,6 +1916,7 @@ class DudanLiveTest {
         val plannerCalls = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 return when (request.requestUrl!!.encodedPath) {
                     "/v1/audio/transcriptions" -> MockResponse().setBody("""{"text":"uh"}""")
                     "/v1/responses" -> {
@@ -2566,6 +2582,7 @@ class DudanLiveTest {
         val decisionCalls = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                request.verification()?.let { return it }
                 return when (request.requestUrl!!.encodedPath) {
                     "/v1/decisions" -> {
                         decisionCalls.incrementAndGet()

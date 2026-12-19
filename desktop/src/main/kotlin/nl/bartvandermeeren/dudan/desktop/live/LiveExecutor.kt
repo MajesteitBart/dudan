@@ -21,6 +21,9 @@ internal class LiveExecutor(
     private var pending = if (resuming) progress.unverified else ""
     private var evidence: LiveActionEvidence? = null
     private var finalFocus = false
+    private var gestureBefore: HelperFrame? = null
+    private var expectedCursor: Pair<Int, Int>? = null
+    private var waitedForGesture = false
     private var skippedLines = 0
     private var lastKey: Pair<Long, String>? = null
     private var keyCount = 0
@@ -30,6 +33,8 @@ internal class LiveExecutor(
     private var screenProblem: ExecutionIssue? = null
     private val calls = mutableMapOf<PlannerStage, Int>()
     var issue: ExecutionIssue? = null
+        private set
+    var completionVerified = false
         private set
     var literalAppeared = false
         private set
@@ -70,6 +75,12 @@ internal class LiveExecutor(
         keyCount = if (key != null && key == lastKey) keyCount + 1 else 1
         lastKey = key
         evidence = LiveActionEvidence(frame, event.command, target, focused, controls, focus)
+        gestureBefore = when (event.command) {
+            is LiveCommand.Drag, is LiveCommand.Stroke, is LiveCommand.Move -> frame
+            else -> null
+        }
+        expectedCursor = (event.command as? LiveCommand.Move)?.let { frame.toScreenPoint(it.x, it.y) }
+        waitedForGesture = false
         skippedLines = 0
         finalFocus = false
         issue = null
@@ -77,7 +88,7 @@ internal class LiveExecutor(
     }
 
     fun discarded(command: LiveCommand) {
-        // A terminal hint is never evidence. Only a fresh, matching focus transition can close the task.
+        // A terminal hint can request verification. It cannot establish success.
         finalFocus = ++skippedLines == 1 && command is LiveCommand.Done
     }
 
@@ -116,12 +127,73 @@ internal class LiveExecutor(
             "verifier" to calls.getOrDefault(PlannerStage.Verify, 0))
     }
 
+    private enum class Check { Proceed, Retry, Handled }
+
+    /** The verifier can veto a proposal, but can never inject an input of its own. */
+    private suspend fun checkResult(
+        events: List<PlannerEvent>,
+        finish: PlannerEvent.Command?,
+        execute: suspend (PlannerEvent.Command) -> Unit,
+    ): Check {
+        val result = events.filterIsInstance<PlannerEvent.Command>().singleOrNull()
+        val verdict = result?.command
+        val complete = verdict is LiveCommand.Done && verdict.summary == "complete"
+        val partial = verdict is ProgressReport || (verdict is LiveCommand.Done && verdict.summary == "verified")
+        LiveTrace.current()?.event("executor.verification", "finishProposed" to (finish != null),
+            "verdict" to when {
+                complete -> "complete"
+                partial -> "partial"
+                verdict is LiveCommand.Wait -> "wait"
+                verdict is LiveCommand.AskUser -> "uncertain"
+                else -> "failed"
+            })
+        when (verdict) {
+            is LiveCommand.AskUser, is LiveCommand.Wait -> {
+                execute(result)
+                return Check.Handled
+            }
+            else -> Unit
+        }
+        val last = pending
+        if (!complete && !partial) {
+            if (verdict is LiveCommand.Say && verdict.text == "failed") {
+                pending = ""
+                gestureBefore = null
+                expectedCursor = null
+            }
+            recordFailure(ExecutionIssue.rejected("verification_failed", last))
+            return Check.Retry
+        }
+        val report = verdict as? ProgressReport
+        val cursorChanged = expectedCursor != null && gestureBefore?.let { it.cursorX to it.cursorY } != expectedCursor
+        if (last.isNotEmpty() && (progress.inputView != observation || cursorChanged)) {
+            // A proposed label can claim more than the action did. Keep only the verifier's
+            // description, or a neutral reference to the checked input if none was given.
+            verified(report?.observed ?: "Effect of input #${progress.delivered}", report?.remaining.orEmpty())
+        }
+        pending = ""
+        gestureBefore = null
+        expectedCursor = null
+        if (complete) {
+            if (issue?.uncertain != true) issue = null
+            completionVerified = progress.delivered > 0 && issue == null
+            execute(finish ?: completion(requireNotNull(result).elapsedMs))
+            return Check.Handled
+        }
+        if (finish != null || last.isEmpty()) {
+            recordFailure(ExecutionIssue.rejected("incomplete", last))
+            return Check.Retry
+        }
+        return Check.Proceed
+    }
+
     /** Returns true when the proposal was discarded and another observation is needed. */
     suspend fun step(
         screen: PlannerRequest,
         prefs: LivePrefs,
         focus: LiveInputTarget?,
         observe: (PlannerRequest, LivePrefs, PlannerEvent) -> Unit,
+        discarded: () -> Boolean = { false },
         execute: suspend (PlannerEvent.Command) -> Unit,
     ): Boolean {
         // A self-reported effect on an unchanged view cannot renew the task budget.
@@ -130,10 +202,26 @@ internal class LiveExecutor(
         val proof = evidence?.confirmedFocus(screen)
         literalAppeared = evidence?.literalAppeared(screen) == true
         if (proof != null) verified(proof)
-        else if (literalAppeared && !planner.reusePlan) verified(pending)
-        if (proof != null && finalFocus && issue == null && !screen.sendingMessage) {
-            execute(PlannerEvent.Command(LiveCommand.Done(proof), "done", 0))
-            return false
+        else if (literalAppeared && !planner.reusePlan) verified("Typed ${lastKey?.second}")
+        val before = gestureBefore
+        if (before != null) {
+            val cursor = expectedCursor
+            val visible = if (cursor != null) {
+                kotlin.math.abs(screen.frame.cursorX - cursor.first) <= 2 &&
+                    kotlin.math.abs(screen.frame.cursorY - cursor.second) <= 2
+            } else screen.frame.jpegB64.isNotBlank() && screen.frame.jpegB64 != before.jpegB64
+            if (!visible) {
+                LiveTrace.current()?.event("executor.verification", "verdict" to "gesture_unobserved")
+                if (!waitedForGesture) {
+                    waitedForGesture = true
+                    execute(PlannerEvent.Command(LiveCommand.Wait(150), "wait 150", 0))
+                } else {
+                    val question = liveText("I couldn't see the requested movement. What should I change?",
+                        "Ik zag de gevraagde beweging niet. Wat moet ik veranderen?")
+                    execute(PlannerEvent.Command(LiveCommand.AskUser(question), "ask", 0))
+                }
+                return false
+            }
         }
         if (finalFocus && issue == null && !screen.sendingMessage && evidence?.unchangedClick(screen, focus) == true) {
             val question = liveText("I couldn't see a change after that click. What should I do next?",
@@ -161,47 +249,76 @@ internal class LiveExecutor(
         fun count(stage: PlannerStage) {
             calls[stage] = calls.getOrDefault(stage, 0) + 1
         }
+        fun verificationRequest(base: PlannerRequest): PlannerRequest {
+            val verify = base.copy(stage = PlannerStage.Verify, imageDetail = "high")
+            if (before == null || before.jpegB64.isBlank()) return verify
+            return verify.copy(sourceJpeg = before.jpegB64, inspectedRegion = null,
+                history = verify.history + "Image 1 is before the gesture. Compare actual positions and features with the current view.")
+        }
+        if (proof != null || (literalAppeared && !planner.reusePlan)) pending = ""
         if (!planner.reusePlan) {
+            suspend fun verify(finish: PlannerEvent.Command?): Check {
+                val check = verificationRequest(request)
+                count(check.stage)
+                val events = planner.streamPlan(check, prefs, progress).toList()
+                events.forEach { if (it !is PlannerEvent.Command) observe(check, prefs, it) }
+                return checkResult(events, finish, execute)
+            }
+            if (proof != null && finalFocus && issue == null && !screen.sendingMessage) {
+                return verify(PlannerEvent.Command(LiveCommand.Done(proof), "done", 0)) == Check.Retry
+            }
+            if (progress.calls == progress.limit - 1 && pending.isNotEmpty() && issue == null) {
+                return verify(null) != Check.Handled
+            }
             count(PlannerStage.Direct)
-            if (proof != null || literalAppeared) pending = ""
-            var verifyWithoutReport = false
+            var retry = false
+            var reported = false
             supervisorScope {
                 val events = planner.streamPlan(request, prefs, progress).produceIn(this)
+                // Never wait on a stale plan for the next observation. Only the controller
+                // can consume trailing hints, with input disabled for the rest of the turn.
+                suspend fun drain() {
+                    val drained = withTimeoutOrNull(250L) {
+                        while (true) {
+                            val tail = events.receiveCatching().getOrNull() ?: break
+                            if (tail !is PlannerEvent.Command) observe(request, prefs, tail)
+                            else if (evidence != null && discarded()) execute(tail)
+                        }
+                        true
+                    }
+                    if (drained == null) LiveTrace.current()?.event("planner.deadline",
+                        "reason" to if (evidence != null) "input_sent" else "turn_ended", "iteration" to request.iteration)
+                }
                 try {
                     for (event in events) {
-                        val report = (event as? PlannerEvent.Command)?.command as? ProgressReport
-                        if (report != null) {
-                            if (pending.isNotEmpty() && issue == null && progress.inputView != observation) {
-                                verified(report.observed, report.remaining)
-                                pending = ""
-                            }
+                        if (event !is PlannerEvent.Command) {
+                            observe(request, prefs, event)
                             continue
                         }
-                        if (event is PlannerEvent.Command && needsProof && !atCallLimit && issue == null &&
-                            pending.isNotEmpty() && progress.inputView != observation &&
-                            event.command !is LiveCommand.Done && event.command !is LiveCommand.AskUser &&
-                            event.command !is LiveCommand.TaskTitle && event.command !is LiveCommand.Say &&
-                            event.command != LiveCommand.Stop && event.command != LiveCommand.PauseAlwaysOn
-                        ) {
-                            // Some providers omit progress lines. Discard the speculative command
-                            // and spend one bounded call checking the changed view independently.
-                            verifyWithoutReport = true
+                        val command = event.command
+                        if (command is ProgressReport) {
+                            // A self-report requests a check. Its text never enters the checkpoint.
+                            reported = true
                             continue
                         }
-                        if (verifyWithoutReport && event is PlannerEvent.Command) continue
-                        if (event is PlannerEvent.Command) execute(event) else observe(request, prefs, event)
-                        if (evidence != null) {
-                            // The old frame can no longer authorize input. Collect only trailing hints
-                            // and usage, then move on to fresh evidence even if the provider hangs.
-                            val drained = withTimeoutOrNull(250L) {
-                                while (true) {
-                                    val tail = events.receiveCatching().getOrNull() ?: break
-                                    if (tail is PlannerEvent.Command) execute(tail) else observe(request, prefs, tail)
-                                }
-                                true
+                        val finish = command is LiveCommand.Done && progress.delivered > 0
+                        val checkStep = pending.isNotEmpty() && (before != null ||
+                            ((reported || needsProof) && progress.inputView != observation)) &&
+                            command !is LiveCommand.AskUser && command !is LiveCommand.TaskTitle &&
+                            command !is LiveCommand.Say && command !is LiveCommand.Remember &&
+                            command != LiveCommand.Stop && command != LiveCommand.PauseAlwaysOn
+                        if (issue == null && (finish || checkStep)) {
+                            val discard = needsProof && !reported
+                            val outcome = verify(event.takeIf { finish })
+                            if (outcome != Check.Proceed || discard) {
+                                retry = outcome != Check.Handled
+                                drain()
+                                break
                             }
-                            if (drained == null) LiveTrace.current()?.event("planner.deadline",
-                                "reason" to "input_sent", "iteration" to request.iteration)
+                        }
+                        execute(event)
+                        if (evidence != null || discarded()) {
+                            drain()
                             break
                         }
                     }
@@ -209,24 +326,7 @@ internal class LiveExecutor(
                     events.cancel()
                 }
             }
-            if (verifyWithoutReport && needsProof) {
-                val verify = request.copy(stage = PlannerStage.Verify)
-                count(verify.stage)
-                val events = planner.streamPlan(verify, prefs, progress).toList()
-                events.forEach { if (it !is PlannerEvent.Command) observe(verify, prefs, it) }
-                val result = events.filterIsInstance<PlannerEvent.Command>().singleOrNull()
-                when (val verdict = result?.command) {
-                    is LiveCommand.AskUser -> execute(result)
-                    is LiveCommand.Done -> if (verdict.summary == "verified" || verdict.summary == "complete") {
-                        verified(pending)
-                        pending = ""
-                        if (verdict.summary == "verified") return true
-                        execute(completion(result.elapsedMs))
-                    }
-                    else -> Unit
-                }
-            }
-            return false
+            return retry
         }
 
         // Auxiliary responses are data. They cannot dispatch commands or modify memory.
@@ -251,9 +351,8 @@ internal class LiveExecutor(
         val fast = prefs.copy(plannerModel = LivePrefs.DEFAULT_DECISION_MODEL, plannerReasoningEffort = "none")
         val select = request.copy(stage = PlannerStage.Select, plan = plan,
             sourceJpeg = request.sourceJpeg.takeIf { request.inspectedRegion != null })
-        val verify = select.copy(stage = PlannerStage.Verify)
-        val checkLast = pending.isNotEmpty() && proof == null
-        if (proof != null) pending = ""
+        val verify = verificationRequest(select)
+        val checkLast = pending.isNotEmpty()
         // Spend the last call checking the previous effect, never on a speculative selection.
         val verifyOnly = checkLast && progress.calls == progress.limit - 1
         if (!verifyOnly) count(select.stage)
@@ -277,45 +376,10 @@ internal class LiveExecutor(
         } else null
         if (verification != null) {
             verification.forEach { if (it !is PlannerEvent.Command) observe(verify, fast, it) }
-            val result = verification.filterIsInstance<PlannerEvent.Command>().singleOrNull()
-            val last = pending
-            pending = ""
-            when (val verdict = result?.command) {
-                is LiveCommand.AskUser -> {
-                    execute(result)
-                    return false
-                }
-                is LiveCommand.Wait -> {
-                    pending = last
-                    execute(result)
-                    return false
-                }
-                is LiveCommand.Done -> when (verdict.summary) {
-                    "complete" -> {
-                        if (checkLast && progress.inputView != observation) verified(last)
-                        // Discard any speculative input once the verifier sees the whole goal.
-                        if (issue?.uncertain != true) issue = null
-                        execute(finish ?: completion(result.elapsedMs))
-                        return false
-                    }
-                    "verified" -> {
-                        if (checkLast && progress.inputView != observation) verified(last)
-                        if (finish != null || !checkLast) {
-                            recordFailure(ExecutionIssue.rejected("incomplete", last))
-                            return true
-                        }
-                    }
-                    else -> {
-                        pending = last
-                        recordFailure(ExecutionIssue.rejected("verification_failed", last))
-                        return true
-                    }
-                }
-                else -> {
-                    if (verdict !is LiveCommand.Say || verdict.text != "failed") pending = last
-                    recordFailure(ExecutionIssue.rejected("verification_failed", last))
-                    return true
-                }
+            when (checkResult(verification, finish, execute)) {
+                Check.Retry -> return true
+                Check.Handled -> return false
+                Check.Proceed -> Unit
             }
         }
         if (commands.singleOrNull()?.command == RequestReplan) {

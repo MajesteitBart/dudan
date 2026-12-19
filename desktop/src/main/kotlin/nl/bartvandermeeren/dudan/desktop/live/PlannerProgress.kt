@@ -4,7 +4,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import nl.bartvandermeeren.dudan.desktop.liveText
 
-/** Advisory evidence from the direct planner on the view *after* input. Never grants input. */
+/** Only a report from the separate verification request can enter confirmed history. */
 internal data class ProgressReport(val observed: String, val remaining: String) : LiveCommand {
     companion object {
         fun parse(text: String): ProgressReport? {
@@ -85,6 +85,7 @@ internal class PlannerProgress(val limit: Int = 512) {
 
     @Synchronized fun pause(instruction: String, plan: String, reason: String, canResume: Boolean): String {
         goal = instruction.take(1_200)
+        val missing = remaining.takeIf { unverified.isEmpty() && it.isNotBlank() }?.take(120)
         if (remaining.isBlank()) remaining = plan.take(600)
         paused = true
         LiveTrace.current()?.event("executor.checkpoint", "reason" to reason, "confirmed" to confirmed,
@@ -102,6 +103,6 @@ internal class PlannerProgress(val limit: Int = 512) {
         }
         val next = if (canResume && reason != "call_limit") liveText("Say “continue” to keep going.", "Zeg “ga door” om verder te gaan.")
             else liveText("Start a new task for the remaining work.", "Start een nieuwe taak voor het resterende werk.")
-        return "$count $why $next"
+        return listOfNotNull("$count $why", missing, next).joinToString(" ")
     }
 }

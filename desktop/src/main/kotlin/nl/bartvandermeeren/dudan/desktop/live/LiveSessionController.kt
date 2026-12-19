@@ -2931,7 +2931,7 @@ class LiveSessionController(
                 }
                 is PlannerEvent.Command -> Unit
             }
-        }) { event ->
+        }, discarded = { run.discardRemainingInTurn }) { event ->
             checkExecutionCurrent(run.execGen)
             LiveTrace.current()?.event("command.proposed", "line" to event.rawLine,
                 "iteration" to iteration, "elapsedMs" to event.elapsedMs)
@@ -2957,7 +2957,10 @@ class LiveSessionController(
                 conversation.goals.propose(null)
             }
         }
-        if (retry) run.sawAnyActionInTurn = true
+        if (retry) {
+            run.sawAnyActionInTurn = true
+            run.lastMessageText = null
+        }
         // Consume the planner stream before review. No follow-up plan or replay after a rule.
         val command = reflex ?: return
         run.finished = true
@@ -3094,10 +3097,15 @@ class LiveSessionController(
             }
         }
         if (conversation.active && (cmd is LiveCommand.Done || cmd == LiveCommand.Stop) &&
-            run.lastInput == null && run.lastMessageText.isNullOrBlank() && !run.drewAnnotation
+            run.lastInput == null && !run.executor.completionVerified && run.lastMessageText.isNullOrBlank() && !run.drewAnnotation
         ) {
             LiveTrace.current()?.event("command.skipped", "reason" to "unverified_completion")
             // A bare completion cannot establish that a requested action happened.
+            if (cmd == LiveCommand.Stop) {
+                run.finished = true
+                run.askedQuestion = liveText("I couldn't verify the result. What should I check?",
+                    "Ik kon het resultaat niet controleren. Wat moet ik nakijken?")
+            }
             run.discardRemainingInTurn = true
             return
         }
@@ -3130,7 +3138,9 @@ class LiveSessionController(
                 }
                 run.finished = true
                 run.finalCaption = cmd.summary
-                if (conversation.active && run.lastInput != null) conversation.goals.confirm(cmd.summary)
+                if (conversation.active && (run.lastInput != null || run.executor.completionVerified)) {
+                    conversation.goals.confirm(cmd.summary)
+                }
                 run.discardRemainingInTurn = true
             }
             is LiveCommand.AskUser -> {
@@ -3570,7 +3580,8 @@ class LiveSessionController(
         }
         val kind = when {
             run.askedQuestion != null -> ConversationState.ReplyKind.Question
-            run.lastMessageText != null || run.escalatedToAgent || !run.finished || run.lastInput == null ->
+            run.lastMessageText != null || run.escalatedToAgent || !run.finished ||
+                (run.lastInput == null && !run.executor.completionVerified) ->
                 ConversationState.ReplyKind.Message
             else -> ConversationState.ReplyKind.Completed
         }

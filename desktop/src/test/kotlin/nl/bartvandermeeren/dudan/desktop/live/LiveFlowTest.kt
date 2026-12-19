@@ -895,7 +895,16 @@ class LiveFlowTest {
 
     @Test fun drawingUsesMappedNativeStrokesThenInspectsTheResult() {
         val base = FakeLiveHelper(capabilities = setOf("stroke", "authorize_turn"))
-        journey(base) { live, script, speech ->
+        val helper = object : LiveHelper by base {
+            override suspend fun guardedSnapshot(
+                gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
+            ): HelperFrame = base.guardedSnapshot(gen, maxWidth, quality, includeWindows, monitor, crop, leaseSteps, allowHwndChange)
+                .copy(jpegB64 = "stroke" + base.actions.count { it.startsWith("stroke:") }).asMaskedFixture()
+        }
+        journey(helper) { live, script, speech ->
+            script.verdicts.add("done \"verified\"")
+            script.verdicts.add("done \"complete\"")
             script.responses.add("stroke 100 100 110 120 90 140\nstroke 90 140 100 100\ndone \"Premature\"")
             script.responses.add("stroke 90 140 100 100")
             script.responses.add("done \"Banaan getekend\"")

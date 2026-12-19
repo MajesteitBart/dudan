@@ -44,6 +44,8 @@ class LiveMorningJourneyTest {
         val plans = CopyOnWriteArrayList<String>()
         val images = CopyOnWriteArrayList<List<String>>()
         val responses = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val checks = CopyOnWriteArrayList<String>()
+        val verdicts = java.util.concurrent.ConcurrentLinkedQueue<String>()
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
             val body = Json.parseToJsonElement(Buffer().apply { req.body!!.writeTo(this) }.readUtf8()).jsonObject
@@ -81,9 +83,15 @@ class LiveMorningJourneyTest {
                 "/v1/responses" -> {
                     val prompt = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray
                     check(prompt.any { it.jsonObject["type"] == JsonPrimitive("input_image") })
-                    images.add(prompt.mapNotNull { it.jsonObject["image_url"]?.jsonPrimitive?.content?.substringAfter(',') })
-                    plans += prompt.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
-                    val commands = checkNotNull(responses.poll()) { "Unexpected planner call" }
+                    val text = prompt.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
+                    val commands = if (body.getValue("instructions").jsonPrimitive.content.startsWith("Check the previous")) {
+                        checks += text
+                        verdicts.poll() ?: "done \"complete\""
+                    } else {
+                        images.add(prompt.mapNotNull { it.jsonObject["image_url"]?.jsonPrimitive?.content?.substringAfter(',') })
+                        plans += text
+                        checkNotNull(responses.poll()) { "Unexpected planner call" }
+                    }
                     if (commands == "<full>") return Response.Builder().request(req).code(400).message("Full")
                         .protocol(Protocol.HTTP_1_1).body("""{"error":{"code":"context_length_exceeded"}}""".toResponseBody()).build()
                     val delta = buildJsonObject { put("type", "response.output_text.delta"); put("delta", commands + "\n") }
