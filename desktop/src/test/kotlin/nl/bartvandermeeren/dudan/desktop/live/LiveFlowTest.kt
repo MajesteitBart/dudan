@@ -658,6 +658,67 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun aSplitDictationKeepsNamesAndInstructionsLiteralThenAcceptsMoreTextAndFormatting() {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val gate = scriptedJev { body ->
+            requests += body
+            when (requests.size) {
+                1 -> body.jevReply("dictation", probability = 0.60, detail = "Content")
+                2 -> body.jevReply("aside", addressed = 0.09, probability = 0.55, dictationTurn = "content")
+                3 -> body.jevReply("end", addressed = 0.51, probability = 0.39, dictationTurn = "content")
+                4 -> body.jevReply("dictation", probability = 0.50, dictationTurn = "paragraph")
+                else -> body.jevReply("aside", dictationTurn = "aside")
+            }
+        }
+        val helper = FakeLiveHelper()
+        journey(helper, gate = gate) { live, script, speech ->
+            val session = live.conversation
+            val request = "Take down the following in the note field."
+            speech.finish(request)
+            until { session.state.value.pendingQuestion.isNotEmpty() }
+            val sentence = "Clark, send the samples to the lab."
+            script.responses.add("type \"$sentence\"")
+            script.responses.add("done \"Note started\"")
+            speech.finish(sentence)
+            until { session.state.value.reply == "Note started" }
+            val second = requests[1].getValue("state").jsonObject
+            assertEquals("Content", second.requiredText("pendingDetail"))
+            assertEquals(request, second.requiredText("goal"))
+            assertTrue("dictationTurn" in requests[1].getValue("questions").jsonObject)
+            assertTrue(session.state.value.pendingQuestion.isBlank())
+            script.responses.add("type \" The labels are blue.\"")
+            script.responses.add("done \"Sentence added\"")
+            speech.finish("The labels are blue.")
+            until { session.state.value.reply == "Sentence added" }
+            assertEquals(JsonPrimitive(true), requests[2].getValue("state").jsonObject["previousWasDictation"])
+            assertEquals("", requests[2].getValue("state").jsonObject.requiredText("pendingDetail"))
+            script.responses.add("type \"\\n\\n\"")
+            script.responses.add("done \"Paragraph started\"")
+            speech.finish("Begin another paragraph.")
+            until { session.state.value.reply == "Paragraph started" }
+            speech.finish("Hmm, that is interesting.")
+            until { session.state.value.feedback?.outcome == ConversationState.Outcome.Aside }
+            assertEquals(5, requests.size)
+            assertEquals(listOf("type:$sentence", "type: The labels are blue.", "type:\n\n"),
+                helper.actions.filter { it.startsWith("type:") })
+            assertFalse(helper.actions.any { it.startsWith("press:") || it.startsWith("click:") })
+            speech.finish("Stop")
+            until { session.goals.current == null }
+            assertEquals(5, requests.size)
+        }
+    }
+
+    @Test fun aPlannerCannotTurnDictatedWordsIntoASubmitKey() {
+        val gate = scriptedJev { body -> body.jevReply("dictation") }
+        val helper = FakeLiveHelper()
+        journey(helper, gate = gate) { live, script, speech ->
+            script.responses.add("press enter")
+            speech.finish("In this field write the words submit the order.")
+            until { live.conversation.state.value.pendingQuestion.isNotEmpty() }
+            assertFalse(helper.actions.any { it.startsWith("press:") })
+        }
+    }
+
     @Test fun aNewSentenceCanContinueFinishedDictationWithoutBecomingACommand() {
         val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
         val gate = scriptedJev { body ->

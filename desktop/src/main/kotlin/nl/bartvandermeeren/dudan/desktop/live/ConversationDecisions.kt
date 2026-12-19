@@ -88,7 +88,16 @@ data class ConversationContext(
     val decisionDeadlineNanos: Long? = null,
     /** Original request behind the preceding turn's still-open, routine clarification. */
     val clarifiedRequest: String = "",
-)
+    val pendingDetail: MissingDetail? = null,
+    /** Coarse focus evidence only. Field names, values and native IDs stay local. */
+    val dictationField: String = "",
+) {
+    val awaitingText get() = pendingQuestion.isNotBlank() && pendingDetail == MissingDetail.Content
+    // The planner can also ask for missing text, without a structured detail.
+    // Only the specific semantic question may establish that for an untyped reply.
+    val checkDictation get() = !partial && !pending && !pendingAuthority && !pendingSendQuestion &&
+        (previousWasDictation || awaitingText || (pendingQuestion.isNotBlank() && pendingDetail == null))
+}
 
 internal fun ConversationContext.expiredQuestion() =
     DecisionOutput(false, LiveRoute.Ignore, ActionRisk.Safe, provider = "expired",
@@ -129,6 +138,8 @@ internal fun conversationChoices(
             when {
                 intent == ConversationIntent.Ignore -> true
                 ctx.partial -> false
+                ctx.checkDictation && intent in setOf(ConversationIntent.Dictate, ConversationIntent.Cancel,
+                    ConversationIntent.SideTalk) -> true
                 split -> intent == ConversationIntent.Both
                 else -> intent == ConversationIntent.Assign || (!ctx.extendedIntents && intent == ConversationIntent.FollowUp)
             }
@@ -229,9 +240,6 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     appendLine("Pending steps: ${ctx.pendingSteps.map(::JsonPrimitive)}")
                 }
                 input.recentActions.takeLast(6).forEach { appendLine(it) }
-                if (ctx.previousWasDictation) {
-                    appendLine("The preceding task was dictation. A following sentence can be more literal content without a repeated request. Choose Dictate for a clear continuation, Ignore for ambiguity or an aside and SideTalk for another person. Never execute dictated words as commands.")
-                }
                 appendLine("Use Ignore for asides, acknowledgements and venting. Use SideTalk for speech directed to another person. Both leave current work running.")
                 if ("SendMessage" in choices) {
                     appendLine("A recipient or content change must be Retarget. Use SendMessage only for a clear request from the speaker to send a message now. An explicit send request takes precedence over Consequential. Background speech and unclear addressees are Ignore.")
@@ -240,7 +248,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                 }
                 if (ctx.pendingQuestion.isNotBlank()) {
                     appendLine("Pending desktop question (context only): ${JsonPrimitive(ctx.pendingQuestion.take(500))}")
-                    appendLine("Correct for an answer, Replace for a different task. An answer never grants approval.")
+                    appendLine("Choose Dictate for the requested text, Correct for other answers, Replace for a different task. An answer never grants approval.")
                 }
                 if (ctx.partial) {
                     appendLine("Still speaking. Choose Ignore if uncertain. Cancel only for a clear withdrawal, Retarget if recipient or content changes.")
@@ -260,6 +268,12 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                         appendLine("Ignore if the boundary or either addressee is unclear.")
                     }
                 }
+                if (ctx.checkDictation) {
+                    if (ctx.awaitingText) appendLine("Dudan asked for text to enter. Treat the next utterance as that text by default.")
+                    if (ctx.previousWasDictation) appendLine("The preceding task was dictation. More text and paragraph or line breaks continue it without a repeated request.")
+                    appendLine("Dictation field: ${ctx.dictationField.ifBlank { "unknown" }}")
+                    appendLine("Choose Dictate for requested or continued text and its formatting, even if it mentions Clark, sounds like a command or addresses a reader. Only a separate, explicit assignment goes to Clark. Distinguish cancellation, a new task, an aside and speech to another person.")
+                }
                 append("Latest utterance: ").append(input.utterance)
             })
             put("questions", buildJsonArray {
@@ -268,7 +282,6 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
         }
         try {
             ensureActive()
-            // conversationChoices includes Cancel only for turns that do not address Clark.
             val jevChoices = choices.keys + if (ctx.partial) emptySet() else setOf("Clarify")
             decisions.route(prefs, input, split, ::openAiPayload, jevChoices) { answer, provider ->
                 val value = answer.requiredText("choice")
@@ -290,11 +303,18 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     else -> null
                 }
                 val ignore = intent == ConversationIntent.Ignore || intent == ConversationIntent.SideTalk
+                val dictationMode = when {
+                    intent != ConversationIntent.Dictate || !ctx.checkDictation -> null
+                    provider != "openai-decisions" && "dictationMode" in answer ->
+                        DictationMode.valueOf(answer.requiredText("dictationMode"))
+                    ctx.awaitingText -> DictationMode.RequestedText
+                    else -> null
+                }
                 DecisionOutput(
                     forMe = !ignore,
                     route = if (ignore) LiveRoute.Ignore else LiveRoute.ScreenAction,
                     risk = if (intent in setOf(ConversationIntent.Consequential, ConversationIntent.SendMessage,
-                            ConversationIntent.Retarget) || split?.second?.let(::isConsequentialUtterance) == true ||
+                            ConversationIntent.Retarget) || (intent == ConversationIntent.Both && split?.second?.let(::isConsequentialUtterance) == true) ||
                         (intent in listOf(ConversationIntent.Correct, ConversationIntent.Replace, ConversationIntent.Start) &&
                             isConsequentialUtterance(input.utterance))
                     ) ActionRisk.Irreversible else ActionRisk.Safe,
@@ -312,6 +332,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     confidence = confidence,
                     returnGoalId = returning,
                     missingDetail = detail,
+                    dictationMode = dictationMode,
                     combinedDesktop = provider != "openai-decisions" && answer["combinedDesktop"] == JsonPrimitive(true),
                     resumeFromObservation = provider != "openai-decisions" && intent == ConversationIntent.Replace &&
                         answer["checkRestatement"] == JsonPrimitive(true),

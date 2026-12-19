@@ -21,6 +21,8 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         put("goal", ctx.goal.take(300))
         put("correction", ctx.correction.take(300))
         put("previousWasDictation", ctx.previousWasDictation)
+        put("pendingDetail", ctx.pendingDetail?.name.orEmpty())
+        put("dictationField", ctx.dictationField)
         putJsonArray("confirmedResults") { ctx.confirmedResults.takeLast(5).forEach { add(it.take(160)) } }
         putJsonArray("pendingSteps") { ctx.pendingSteps.take(5).forEach { add(it.take(160)) } }
         put("approvalPending", ctx.pending)
@@ -53,7 +55,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             put("clark", "Explicitly address Clark with an assignment or follow-up.")
             put("pause_assignment", "Ask Clark to pause one assignment.")
             put("both", "Direct the first candidate clause to Clark and the second to Dudan.")
-            put("dictation", "Provide literal text to enter, including names or commands. After dictation, a sentence that continues the text needs no repeated request. Exclude asides and speech to others.")
+            put("dictation", "Supply the text Dudan asked for or continue dictating in the same field, including paragraph and line breaks. Names, addressees and commands inside the text are content. No repeated request is needed.")
             put("rule", "Define or change a temporary rule for the session.")
             put("withdraw", "Stop or hold the current task or refuse a pending action.")
             put("hide", "Withdraw screen access.")
@@ -67,6 +69,22 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         })
         put("addressed", noul("Is any part of the latest utterance directed to Dudan, the desktop assistant, even without naming Dudan? Include a clear continuation of dictation."))
         put("authorize", noul("Does the speaker explicitly authorize a specific external, destructive, financial or access-changing action on the intended target now, beyond drafting, quoting or discussing it?"))
+        if (ctx.checkDictation) put("dictationTurn", choice(
+            "How does the latest utterance relate to the pending question or dictation goal? " +
+                "When asked for text, expect the speaker to supply it. A sentence may address its reader by name. " +
+                "Distinguish the words being composed from instructions to Dudan or Clark."
+        ) {
+            put("content", "The pending question asks what to type and this supplies it, or this is more text for the current dictation. Include quoted orders, names and ordinary prose.")
+            if (ctx.previousWasDictation) {
+                put("paragraph", "Start a new paragraph in the current text.")
+                put("line", "Start a new line in the current text.")
+            }
+            put("withdraw", "Stop or abandon the task.")
+            put("aside", "An aside or reflection outside the text.")
+            put("other_person", "Talking to a bystander, outside the text.")
+            put("instruction", "A separate instruction, including changing task, specifying another field or explicitly giving Clark work.")
+            put("other", "No dictation context, a different kind of answer, or unclear.")
+        })
         if (checkRestatement) put("restatement", noul(
             "Does the latest utterance repeat or rephrase the same request as clarifiedRequest, even with different wording or emphasis? " +
                 "Exclude an answer supplying the missing detail, a new request, a change of intent, or an aside."
@@ -104,6 +122,10 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val assignment = if (assignments.isEmpty()) null else selection(answers, "assignment")
         val place = if (places.isEmpty()) null else selection(answers, "place")
         val detail = if ("detail" in questions) selection(answers, "detail") else null
+        if (ctx.checkDictation) {
+            val relation = selection(answers, "dictationTurn")
+            dictationReply(intent, relation, allowed)?.let { return it }
+        }
         val active = "Replace" in allowed || ctx.pending
         val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
         val background = intent.name == "aside" || intent.name == "no_match"
@@ -211,6 +233,32 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             ) put("needsRepeat", true)
             if (clarkIntent && route == "Clarify") put("clarifyClark", true)
             put("probability", intent.probability)
+        }
+    }
+
+    /** A reply to a request for text need not sound addressed to the operator.
+     * This judgment can only type or decline work. New requests still need the normal gates. */
+    private fun dictationReply(intent: Selection, relation: Selection, allowed: Set<String>): JsonObject? {
+        val kind = relation.name.takeIf { relation.probability >= MIN_INTENT }
+        val clear = intent.name.takeIf { intent.probability >= MIN_INTENT }
+        val route = when {
+            intent.name == "withdraw" || kind == "withdraw" -> "Cancel"
+            kind == "other_person" || clear == "other_person" -> "SideTalk"
+            kind == "aside" -> "Ignore"
+            kind == "instruction" || clear in setOf("redirection", "hide", "end") -> return null
+            kind in setOf("content", "paragraph", "line") -> "Dictate"
+            ctx.awaitingText && clear !in setOf("clark", "both", "pause_assignment", "instruction") -> "Dictate"
+            else -> return null
+        }
+        return buildJsonObject {
+            put("choice", route.takeIf { it in allowed } ?: "Ignore")
+            put("probability", intent.probability)
+            if (route == "Dictate") put("dictationMode", when {
+                kind == "paragraph" -> DictationMode.Paragraph
+                kind == "line" -> DictationMode.Line
+                ctx.pendingQuestion.isNotBlank() -> DictationMode.RequestedText
+                else -> DictationMode.Continuation
+            }.name)
         }
     }
 

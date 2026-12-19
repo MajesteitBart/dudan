@@ -102,6 +102,14 @@ enum class ActionRisk {
     Irreversible,
 }
 
+enum class DictationMode { RequestedText, Continuation, Paragraph, Line }
+
+internal enum class RouteReason {
+    Local, Unavailable, Uncertain, SecondOpinion, Clarification, Restatement, DesktopAgreement,
+    RequestedText, ContinuedText, ParagraphBreak, LineBreak, Dictation, Withdrawal, SideTalk, Aside,
+    Assignment, Direct,
+}
+
 data class DecisionInput(
     val utterance: String,
     val activeWindow: String = "",
@@ -146,7 +154,30 @@ data class DecisionOutput(
     val secondOpinionIntent: ConversationIntent? = null,
     val missingDetail: MissingDetail? = null,
     val combinedDesktop: Boolean = false,
+    val dictationMode: DictationMode? = null,
 )
+
+internal val DecisionOutput.reason: RouteReason
+    get() = when {
+        intent == null -> RouteReason.Unavailable
+        needsRepeat -> RouteReason.Uncertain
+        secondOpinionIntent != null && provider == "openai-decisions" -> RouteReason.SecondOpinion
+        combinedDesktop -> RouteReason.DesktopAgreement
+        intent == ConversationIntent.Replace && resumeFromObservation -> RouteReason.Restatement
+        intent == ConversationIntent.Clarify -> RouteReason.Clarification
+        intent == ConversationIntent.Dictate -> when (dictationMode) {
+            DictationMode.RequestedText -> RouteReason.RequestedText
+            DictationMode.Continuation -> RouteReason.ContinuedText
+            DictationMode.Paragraph -> RouteReason.ParagraphBreak
+            DictationMode.Line -> RouteReason.LineBreak
+            null -> RouteReason.Dictation
+        }
+        intent == ConversationIntent.Cancel -> RouteReason.Withdrawal
+        intent == ConversationIntent.SideTalk -> RouteReason.SideTalk
+        intent == ConversationIntent.Ignore -> RouteReason.Aside
+        clarkPart != null -> RouteReason.Assignment
+        else -> RouteReason.Direct
+    }
 
 interface DecisionBackend {
     suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput

@@ -95,6 +95,24 @@ private fun HelperRect.encloses(other: HelperRect) =
 
 internal data class InputObservation(val frameId: Long, val generation: Long, val focus: LiveInputTarget?)
 
+/** Reuse the last successful input's identity, never its expired native grant. */
+internal data class DictationField(val hwnd: Long, val role: String, val runtimeId: Int?, val readOnly: Boolean?) {
+    constructor(target: LiveInputTarget) : this(target.hwnd, target.role, target.runtimeId, target.readOnly)
+
+    fun matches(target: LiveInputTarget) = hwnd == target.hwnd && role == target.role &&
+        (runtimeId == null || runtimeId == target.runtimeId) && target.readOnly != true
+
+    fun describe(window: Long?) = buildString {
+        append("Last text target: ").append(role.take(40))
+        if (readOnly != null) append(if (readOnly) ", read-only" else ", editable")
+        append(when (window) {
+            null, 0L -> ", focus unknown"
+            hwnd -> ", same foreground window"
+            else -> ", window changed"
+        })
+    }
+}
+
 /** Probe alongside the planner frame. A timeout grants no input. */
 internal suspend fun LiveHelper.planningFocus(generation: Long): LiveInputTarget? {
     if ("target_guard" !in capabilities) return null
