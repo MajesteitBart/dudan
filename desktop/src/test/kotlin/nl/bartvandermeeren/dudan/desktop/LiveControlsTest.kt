@@ -105,6 +105,53 @@ class LiveControlsTest {
     }
 
     @Test
+    fun decisionFeedbackExpiresIndependentlyOfWorkQuestionsAndApprovals() {
+        val original = Locale.getDefault()
+        try {
+            for (nl in listOf(false, true)) {
+                Locale.setDefault(if (nl) Locale.forLanguageTag("nl-NL") else Locale.US)
+                runDesktopComposeUiTest(width = 464, height = 260) {
+                    mainClock.autoAdvance = false
+                    val title = if (nl) "Titels vergelijken" else "Compare titles"
+                    val audio = MutableStateFlow(0f)
+                    var bar by mutableStateOf(AgentBarState(BarMode.Working, title))
+                    var feedback by mutableStateOf(ConversationState.Feedback(1, ConversationState.Outcome.Repeat))
+                    val prompt = if (nl) "Ik weet niet zeker" else "Not sure that was for me"
+                    val sent = mutableListOf<Long>()
+                    setContent {
+                        Box(Modifier.fillMaxSize().padding(top = 16.dp), contentAlignment = Alignment.TopCenter) {
+                            AgentBar(bar, audio, { sent += it }, feedback = feedback) {}
+                        }
+                    }
+                    mainClock.advanceTimeBy(600)
+                    onNodeWithText(title).assertIsDisplayed()
+                    onNodeWithText(prompt, substring = true).assertIsDisplayed()
+                    onAllNodes(hasClickAction()).assertCountEquals(0)
+                    shot("live-repeat-" + Locale.getDefault().language)
+                    val question = if (nl) "Welke rij?" else "Which row?"
+                    runOnIdle { bar = AgentBarState(BarMode.Question, question) }
+                    mainClock.advanceTimeBy(4600)
+                    onNodeWithText(prompt, substring = true).assertDoesNotExist()
+                    onNodeWithText(question).assertIsDisplayed()
+                    runOnIdle {
+                        val approval = LiveApproval(8, "Sam", null, sendMessage = true)
+                        bar = AgentBarState(BarMode.Confirm, approval.detail, approval)
+                    }
+                    mainClock.advanceTimeBy(3000)
+                    runOnIdle { feedback = ConversationState.Feedback(2, ConversationState.Outcome.Aside) }
+                    mainClock.advanceTimeBy(500)
+                    onNodeWithText(if (nl) "Geen opdracht gehoord" else "Heard as an aside").assertIsDisplayed()
+                    assertTrue(sent.isEmpty())
+                    mainClock.advanceTimeBy(2400)
+                    runOnIdle { assertEquals(listOf(8L), sent) }
+                }
+            }
+        } finally {
+            Locale.setDefault(original)
+        }
+    }
+
+    @Test
     fun sendBarOffersOneActionAndExpiresOnlyWhileShown() {
         for (locale in listOf(Locale.US, Locale.forLanguageTag("nl-NL"))) {
             val original = Locale.getDefault()

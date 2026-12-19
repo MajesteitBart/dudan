@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import nl.bartvandermeeren.dudan.desktop.liveText
+import nl.bartvandermeeren.dudan.desktop.live.ConversationState.Outcome
 
 data class ConversationState(
     val active: Boolean = false,
@@ -26,7 +27,10 @@ data class ConversationState(
     val paused: Boolean = false,
     val clarkNotifications: List<LiveClarkNotification> = emptyList(),
     val activeRules: List<LiveRule> = emptyList(),
+    val feedback: Feedback? = null,
 ) {
+    data class Feedback(val turn: Long, val outcome: Outcome)
+    enum class Outcome { Acted, Asked, Aside, Repeat, Skipped }
     enum class ReplyKind { Message, Question, Completed }
     enum class Notice { Funding, Quota, Connection, Protected, SystemPanel, ShareFirst, Routing, Handoff, Helper }
 }
@@ -669,6 +673,15 @@ internal class LiveConversation(
         LiveTrace.current()?.event("route.skipped", "reason" to reason)
     }
 
+    private fun acknowledge(turn: Utterance, outcome: Outcome) {
+        turn.span?.event("decision.ack", "outcome" to outcome.name)
+        // A slow decision may finish after a later turn. Keep the latest receipt visible.
+        mutable.update {
+            if (!it.active || (it.feedback?.turn ?: 0L) > turn.number) it
+            else it.copy(feedback = ConversationState.Feedback(turn.number, outcome))
+        }
+    }
+
     private fun routeSpeech(
         turn: Utterance, id: String, text: String, final: Boolean, stable: String, clause: String,
         earlyActionableClause: String?, isLikelySensitive: Boolean, timing: SpeechTiming,
@@ -715,19 +728,26 @@ internal class LiveConversation(
             return
         }
         trace("turn.${turn.number}.final")
+        fun skipFinal(reason: String) {
+            skipped(reason)
+            acknowledge(turn, if (reason == "already_executed") Outcome.Acted else Outcome.Skipped)
+        }
         provisional.discard(turn.number)
         unfinished.remove(id)
         if (id.isNotBlank()) completed.add(id)
         // Taking over must never suppress a request to withdraw screen access.
         // Consent, approvals and any new work still require a current utterance.
-        if (stopSharingPhrase.matches(text)) return stopSharing()
-        if (text.length <= 2000 && stopOrHold(turn, text)) return
+        if (stopSharingPhrase.matches(text)) {
+            acknowledge(turn, Outcome.Acted)
+            return stopSharing()
+        }
+        if (text.length <= 2000 && stopOrHold(turn, text)) return acknowledge(turn, Outcome.Acted)
         // Reconcile before any branch can consume the final, including navigation,
         // approvals and rules. A late commit cannot move the last voiced frame.
         val ended = timing.speechEndMs.takeIf { it > 0 } ?: turn.committedEndMs.takeIf { it > 0 } ?: timing.emittedMs
         val interrupted = turn.earlyGeneration?.let { it != generation } == true
         if (interrupted || ended in 1..takeoverAtMonoMs) {
-            skipped(if (interrupted) "step_interrupted" else "speech_before_takeover")
+            skipFinal(if (interrupted) "step_interrupted" else "speech_before_takeover")
             if (turn.number >= accepted) reply(
                 if (interrupted) liveText("You took over during that step. Say it again to continue.",
                     "Je nam het over tijdens die stap. Zeg het nog eens om verder te gaan.")
@@ -736,19 +756,21 @@ internal class LiveConversation(
             return
         }
         if (text.length > 2000) {
-            skipped("too_long")
+            skipFinal("too_long")
             return notice(ConversationState.Notice.Routing)
         }
-        if (turn.number < accepted) return skipped("superseded")
+        if (turn.number < accepted) return skipFinal("superseded")
 
         // Voice screen-sharing consent (with OR without 4-digit code).
         shareResponseWithCode.matchEntire(text)?.let {
             val matched = state.value.shareCode == it.groupValues[1].filter(Char::isDigit).toInt()
             turn.span?.event("route.share_code", "matched" to matched)
+            acknowledge(turn, if (matched) Outcome.Acted else Outcome.Skipped)
             if (matched) share()
             return
         }
         if (!state.value.sharing && shareResponseBare.matches(text)) {
+            acknowledge(turn, Outcome.Acted)
             share()
             return
         }
@@ -757,12 +779,14 @@ internal class LiveConversation(
             pendingClarkLead = null
             val matched = turn.approval?.takeIf { !it.sendMessage && approvals.pending.value === it && it.code == code }
             turn.span?.event("route.approval", "matched" to (matched != null))
+            acknowledge(turn, if (matched != null) Outcome.Acted else Outcome.Skipped)
             if (matched != null) approvals.respond(matched.id, true)
             return
         }
 
         val nowAtFinal = nowMs()
         if (isClarkLead(text)) {
+            acknowledge(turn, Outcome.Asked)
             LiveTrace.current()?.event("route.wait", "reason" to "clark_lead")
             pendingRuleLead = null
             pendingClarkLead = text to nowAtFinal
@@ -783,11 +807,12 @@ internal class LiveConversation(
         val protectWork = workInProgress(turn)
         launchRoute(thinking = true) {
             turn.focusing?.join()
-            if (turn.number < accepted) return@launchRoute skipped("superseded")
-            if (turn.focusUncertain) return@launchRoute skipped("focus_uncertain")
+            if (turn.number < accepted) return@launchRoute skipFinal("superseded")
+            if (turn.focusUncertain) return@launchRoute skipFinal("focus_uncertain")
             val remaining = stripExecutedPrefix(effectiveFinalText, turn)
-            if (remaining.isBlank()) return@launchRoute skipped("already_executed")
+            if (remaining.isBlank()) return@launchRoute skipFinal("already_executed")
             if (withdrawnStep(effectiveFinalText, remaining)) {
+                acknowledge(turn, Outcome.Acted)
                 trace("turn.withdrawn")
                 LiveTrace.current()?.event("route.withdrawn")
                 accepted = turn.number
@@ -797,13 +822,14 @@ internal class LiveConversation(
             if (remaining != effectiveFinalText && turn.focusedHwnd != null &&
                 helper.listWindows().singleOrNull { it.focused }?.hwnd != turn.focusedHwnd
             ) {
+                acknowledge(turn, Outcome.Skipped)
                 reply(liveText("The active window changed.", "Het actieve venster is veranderd."))
                 return@launchRoute
             }
             // A second final can arrive while the rule model is still extracting the first clause.
             if (!acting() && turn.approval == null && !addressed.containsMatchIn(remaining)) {
                 parsingRule?.join()
-                if (turn.number < accepted) return@launchRoute skipped("superseded")
+                if (turn.number < accepted) return@launchRoute skipFinal("superseded")
             }
             val lead = pendingRuleLead?.takeIf { hasActiveRuleLead(turn) }
             pendingRuleLead = null
@@ -813,6 +839,7 @@ internal class LiveConversation(
                     return@launchRoute
                 }
                 ruleEngine.matchTrigger(remaining)?.let { rule ->
+                    acknowledge(turn, Outcome.Acted)
                     desktop(turn, rule.instruction(), rule.decision(), rule)
                     return@launchRoute
                 }
@@ -831,7 +858,8 @@ internal class LiveConversation(
                     deciding.remove(turn.number, job)
                 }
                 ensureActive()
-                if (turn.number < accepted) return@launchRoute skipped("superseded")
+                if (turn.number < accepted) return@launchRoute skipFinal("superseded")
+                if (decision.intent != ConversationIntent.Rule) acknowledge(turn, decision.outcome())
                 if (protected && decision.intent == null) return@launchRoute withdraw(turn, unavailable = true)
                 if (decision.intent == ConversationIntent.Rule) return@launchRoute editRules(turn, remaining)
                 if (decision.intent !in listOf(ConversationIntent.Start, ConversationIntent.Replace) ||
@@ -842,12 +870,13 @@ internal class LiveConversation(
 
             val direct = directLocalCommand(remaining, afterEarlyStep = turn.executedPrefix != null)
             if (direct != null) {
+                if (semantic == null) acknowledge(turn, Outcome.Acted)
                 LiveTrace.current()?.event("route.local", "instruction" to direct)
                 desktop(turn, direct, semantic ?: localDecision(if (acting()) ConversationIntent.Replace else ConversationIntent.Start))
                 return@launchRoute
             }
             if (localCommandsOnly) {
-                skipped(if (state.value.sharing) "local_unavailable" else "not_sharing")
+                skipFinal(if (state.value.sharing) "local_unavailable" else "not_sharing")
                 if (acting() || approvals.pending.value != null) return@launchRoute
                 if (!state.value.sharing) notice(ConversationState.Notice.ShareFirst)
                 else if (state.value.localOnly) reply(liveText(
@@ -973,15 +1002,20 @@ internal class LiveConversation(
         }
         when (result) {
             RuleResult.Stale -> return
-            RuleResult.Lead -> pendingRuleLead = text to at
+            RuleResult.Lead -> {
+                acknowledge(turn, Outcome.Asked)
+                pendingRuleLead = text to at
+            }
             is RuleResult.Feedback -> {
                 // Only an explicit rejection of a standalone turn can be a misrouted one-off request.
                 if (result.rejectedByModel && !stitched) {
                     val decision = decide(text, turn, allowRule = false)
                     currentCoroutineContext().ensureActive()
                     if (!active || state.value.paused || turn.number < accepted) return
+                    acknowledge(turn, decision.outcome())
                     return apply(turn, text, decision)
                 }
+                acknowledge(turn, if (result.rejectedByModel) Outcome.Skipped else Outcome.Acted)
                 if (before !== ruleEngine.allRules()) publishRules()
                 if (!result.rejectedByModel) clearPendingQuestion()
                 reply(result.text)

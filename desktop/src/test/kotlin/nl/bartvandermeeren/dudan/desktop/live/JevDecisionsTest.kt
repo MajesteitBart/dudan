@@ -1,8 +1,9 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
+import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
@@ -242,6 +243,86 @@ class JevDecisionsTest {
             .evaluate(turn, prefs.copy(openAiApiKey = ""))
         assertTrue(missing.needsRepeat)
         assertEquals(direct, sent.last())
+    }
+
+    @Test fun uncertainRefinementsKeepWorkRunningUntilAConfidentCorrectionAndTraceEveryFinal() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val trace = LiveTrace(this, folder.root)
+        val memory = LiveMemory()
+        val jobs = mutableListOf<String>()
+        var releases = 0
+        val helper = FakeLiveHelper().apply { start() }
+        val backend = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val body = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
+            sent += request.url.toString()
+            payloads += body
+            val reply = when (sent.size) {
+                1 -> body.jevReply("instruction")
+                2 -> body.jevReply("other_person", addressed = 0.02)
+                3, 5, 7 -> body.jevReply("aside", probability = 0.63)
+                4 -> judgment("Cancel", 0.55)
+                6 -> {
+                    val end = System.nanoTime() + 3_000_000_000L
+                    while (!chain.call().isCanceled() && System.nanoTime() < end) Thread.sleep(5)
+                    throw java.io.IOException("No reply")
+                }
+                else -> judgment("Correct", 0.96)
+            }
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                .body(reply.toResponseBody()).build()
+        }.build())
+        val session = LiveConversation(scope, helper, memory,
+            factory = { _, callback -> object : RealtimeSpeech {
+                override fun start() = callback(SpeechEvent.Ready)
+                override fun close() {}
+            } },
+            gate = backend, debugTrace = trace, approvals = LiveApprovals(), acting = { jobs.isNotEmpty() },
+            release = { releases++ }, execute = { goal, _ -> jobs += goal }, answer = { _, _ -> "" })
+        suspend fun speak(number: Long, text: String, expected: ConversationState.Outcome) {
+            session.speech(text, true, "turn$number")
+            val settled = withTimeout(3_000) { session.state.first { it.feedback?.turn == number } }
+            assertEquals(expected, settled.feedback!!.outcome)
+        }
+        trace.start(prefs)
+        try {
+            session.start(prefs.copy(enabled = true), shareImmediately = true)
+            withTimeout(2_000) { session.state.first { it.sharing } }
+            speak(1, "Compare these samples", ConversationState.Outcome.Acted)
+            val task = memory.task
+            session.goals.confirm("First pair visible")
+            session.goals.propose("Inspect the next pair")
+            speak(2, "Sam, will you bring the keys?", ConversationState.Outcome.Aside)
+            assertEquals("", session.state.value.reply)
+            speak(3, "The upper pair instead", ConversationState.Outcome.Repeat)
+            val start = System.nanoTime()
+            speak(4, "A little further up", ConversationState.Outcome.Repeat)
+            val elapsed = (System.nanoTime() - start) / 1_000_000L
+            println("Stalled second judgment to repeat prompt: $elapsed ms")
+            assertTrue("Exceeded the one-second cap plus dispatch tolerance: $elapsed", elapsed < 1_150)
+            assertEquals(0, releases)
+            assertSame(task, memory.task)
+            assertFalse(task.sendingMessage)
+            assertTrue(task.openQuestion.isBlank())
+            assertEquals(listOf("Compare these samples"), jobs)
+            val state = payloads[2].getValue("state").jsonObject
+            assertEquals(jobs.single(), state.requiredText("goal"))
+            assertTrue("First pair visible" in state.getValue("confirmedResults").toString())
+            assertTrue("Inspect the next pair" in state.getValue("pendingSteps").toString())
+            speak(5, "Use only those at the top", ConversationState.Outcome.Acted)
+            assertEquals(2, jobs.size)
+            assertTrue("Compare these samples" in jobs.last() && "Use only those at the top" in jobs.last())
+            assertEquals(listOf(direct, direct, direct, openAi, direct, openAi, direct, openAi), sent)
+        } finally {
+            session.stop()
+            scope.cancel()
+            trace.stop("test")?.join()
+        }
+        val events = folder.root.walkTopDown().single { it.name == "events.jsonl" }.readLines()
+            .map { Json.parseToJsonElement(it).jsonObject }
+        assertEquals(3, events.count { it.requiredText("event") == "decision.escalated" })
+        assertEquals(listOf("Acted", "Aside", "Repeat", "Repeat", "Acted"),
+            events.filter { it.requiredText("event") == "decision.ack" }.map { it.requiredText("outcome") })
     }
 
     @Test fun missingKeysAndInventedChoicesNeverDispatchAnything() = runBlocking {

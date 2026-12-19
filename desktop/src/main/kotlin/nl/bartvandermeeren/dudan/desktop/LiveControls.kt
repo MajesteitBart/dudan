@@ -139,7 +139,8 @@ internal fun ApplicationScope.LiveControlWindows(
             openClarkThread(note.sessionId)
             live.conversation.dismissClarkNotification(note.id)
         })
-        AgentBarWindow(bar, signal?.monitor, scale, live.audioLevel, demoMode, live::sendNow, live::armSendKey, link) {
+        AgentBarWindow(bar, signal?.monitor, scale, live.audioLevel, demoMode, live::sendNow, live::armSendKey, link,
+            feedback = session.feedback) {
             when {
                 bar.notification != null -> live.conversation.dismissClarkNotification(bar.notification)
                 session.notice != null -> live.conversation.dismissNotice()

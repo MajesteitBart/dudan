@@ -147,6 +147,14 @@ private fun JsonArrayBuilder.addChoice(name: String, instructions: String, optio
     })
 }
 
+internal fun DecisionOutput.outcome() = when {
+    needsRepeat -> ConversationState.Outcome.Repeat
+    intent == null -> ConversationState.Outcome.Skipped
+    intent == ConversationIntent.Clarify -> ConversationState.Outcome.Asked
+    intent == ConversationIntent.Ignore || intent == ConversationIntent.SideTalk -> ConversationState.Outcome.Aside
+    else -> ConversationState.Outcome.Acted
+}
+
 /** Unlike hotkey routing, a missing or malformed decision has no local execution fallback. */
 internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = EgressGate()) {
     private val decisions = JevDecisions(http, egress)
