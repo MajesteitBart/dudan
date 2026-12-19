@@ -3,7 +3,7 @@ mod tree;
 
 pub use cache::invalidate;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -127,15 +127,15 @@ type WorkItem = (UiaJob, Option<Reservation>);
 
 struct Worker {
     tx: mpsc::SyncSender<WorkItem>,
-    busy: Arc<AtomicBool>,
+    busy_on: Arc<AtomicUsize>,
 }
 
 // Release the slot on all exits, including an expired job or disconnected worker.
-struct Reservation(Arc<AtomicBool>);
+struct Reservation(Arc<AtomicUsize>);
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.store(0, Ordering::Release);
     }
 }
 
@@ -157,20 +157,27 @@ impl UiaService {
     }
 
     fn send(&self, mut job: UiaJob) -> Result<(), String> {
-        let workers = match &job {
-            UiaJob::Validate { .. }
+        let (workers, hwnd) = match &job {
+            UiaJob::Validate { hwnd, .. }
             | UiaJob::List {
-                focused_only: true, ..
-            } => std::slice::from_ref(&self.checks),
-            _ => self.scans.as_slice(),
+                hwnd,
+                focused_only: true,
+                ..
+            } => (std::slice::from_ref(&self.checks), *hwnd),
+            UiaJob::List { hwnd, .. } => (self.scans.as_slice(), *hwnd),
+            UiaJob::Shutdown => unreachable!(),
         };
         for worker in workers.iter().flatten() {
-            if worker.busy.swap(true, Ordering::AcqRel) {
+            if worker
+                .busy_on
+                .compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
                 continue;
             }
             match worker
                 .tx
-                .try_send((job, Some(Reservation(worker.busy.clone()))))
+                .try_send((job, Some(Reservation(worker.busy_on.clone()))))
             {
                 Ok(()) => return Ok(()),
                 Err(
@@ -223,15 +230,23 @@ impl UiaService {
                 .clamp(MIN_BUDGET_MS, MAX_BUDGET_MS),
         );
         let (reply_tx, reply_rx) = mpsc::channel();
-        let blocked = !focused_only
-            && self
-                .stalled
-                .lock()
-                .unwrap()
-                .blocked(hwnd.0 as usize, started);
-        if !blocked {
+        let target = hwnd.0 as usize;
+        {
+            // Reserve under the same lock as the check. A hung provider must
+            // never occupy the spare, even after its timed backoff expires.
+            let mut stalled = self.stalled.lock().unwrap();
+            if !focused_only
+                && (stalled.blocked(target, started)
+                    || self
+                        .scans
+                        .iter()
+                        .flatten()
+                        .any(|worker| worker.busy_on.load(Ordering::Acquire) == target))
+            {
+                return Ok(progress.timeout(hwnd.0 as i64, limit, started.elapsed()));
+            }
             self.send(UiaJob::List {
-                hwnd: hwnd.0 as usize,
+                hwnd: target,
                 max_elements: limit,
                 focused_only,
                 use_cache,
@@ -239,13 +254,11 @@ impl UiaService {
                 deadline: started + budget,
                 reply: reply_tx,
             })?;
-        } else {
-            drop(reply_tx);
         }
         match reply_rx.recv_timeout(budget.saturating_sub(started.elapsed())) {
             Ok(res) => res,
             Err(_) => {
-                if !blocked && !focused_only {
+                if !focused_only {
                     self.stalled
                         .lock()
                         .unwrap()
@@ -378,7 +391,7 @@ fn resolve_and_guard_target_hwnd(
 }
 
 fn spawn_uia_worker() -> Option<Worker> {
-    let busy = Arc::new(AtomicBool::new(false));
+    let busy_on = Arc::new(AtomicUsize::new(0));
     let (tx, rx) = mpsc::sync_channel::<WorkItem>(1);
     let spawned = thread::Builder::new()
         .name("dudan-live-uia".to_string())
@@ -462,7 +475,7 @@ fn spawn_uia_worker() -> Option<Worker> {
             CoUninitialize();
         });
     if spawned.is_ok() {
-        Some(Worker { tx, busy })
+        Some(Worker { tx, busy_on })
     } else {
         None
     }
@@ -487,8 +500,7 @@ struct Automation {
     client: IUIAutomation,
     surface_type: IUIAutomationCacheRequest,
     single: IUIAutomationCacheRequest,
-    children: IUIAutomationCacheRequest,
-    branch: IUIAutomationCacheRequest,
+    subtree: IUIAutomationCacheRequest,
 }
 
 impl Automation {
@@ -513,24 +525,24 @@ impl Automation {
             .SetAutomationElementMode(AutomationElementMode_None)
             .ok()?;
         let single = build_cache_request(&client).ok()?;
-        let filter = tree::scan_filter(&client).ok()?;
-        let children = build_cache_request(&client).ok()?;
-        children
-            .SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
+        let subtree = build_cache_request(&client).ok()?;
+        subtree.SetTreeScope(TreeScope_Subtree).ok()?;
+        // Filter offscreen rows before marshalling names and IDs across processes.
+        let visible = client
+            .CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())
             .ok()?;
-        children.SetTreeFilter(&filter).ok()?;
-        let branch = build_cache_request(&client).ok()?;
-        branch.SetTreeScope(TreeScope_Subtree).ok()?;
-        branch.SetTreeFilter(&filter).ok()?;
-        branch
+        let filter = client
+            .CreateAndCondition(&client.ControlViewCondition().ok()?, &visible)
+            .ok()?;
+        subtree.SetTreeFilter(&filter).ok()?;
+        subtree
             .SetAutomationElementMode(AutomationElementMode_None)
             .ok()?;
         Some(Self {
             client,
             surface_type,
             single,
-            children,
-            branch,
+            subtree,
         })
     }
 }
@@ -555,26 +567,22 @@ pub(crate) unsafe fn build_cache_request(
     Ok(req)
 }
 
-const CONTROL_TYPES: &[(UIA_CONTROLTYPE_ID, &str)] = &[
-    (UIA_ButtonControlTypeId, "button"),
-    (UIA_SplitButtonControlTypeId, "button"),
-    (UIA_HyperlinkControlTypeId, "link"),
-    (UIA_TabItemControlTypeId, "tab"),
-    (UIA_MenuItemControlTypeId, "menuitem"),
-    (UIA_EditControlTypeId, "edit"),
-    (UIA_ListItemControlTypeId, "listitem"),
-    (UIA_CheckBoxControlTypeId, "checkbox"),
-    (UIA_RadioButtonControlTypeId, "radio"),
-    (UIA_ComboBoxControlTypeId, "combobox"),
-    (UIA_TreeItemControlTypeId, "treeitem"),
-    (UIA_DocumentControlTypeId, "document"),
-];
-
+#[allow(non_upper_case_globals)]
 pub fn control_type_label(id: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
-    CONTROL_TYPES
-        .iter()
-        .find(|(kind, _)| *kind == id)
-        .map(|(_, label)| *label)
+    match id {
+        UIA_ButtonControlTypeId | UIA_SplitButtonControlTypeId => Some("button"),
+        UIA_HyperlinkControlTypeId => Some("link"),
+        UIA_TabItemControlTypeId => Some("tab"),
+        UIA_MenuItemControlTypeId => Some("menuitem"),
+        UIA_EditControlTypeId => Some("edit"),
+        UIA_ListItemControlTypeId => Some("listitem"),
+        UIA_CheckBoxControlTypeId => Some("checkbox"),
+        UIA_RadioButtonControlTypeId => Some("radio"),
+        UIA_ComboBoxControlTypeId => Some("combobox"),
+        UIA_TreeItemControlTypeId => Some("treeitem"),
+        UIA_DocumentControlTypeId => Some("document"),
+        _ => None,
+    }
 }
 
 pub fn clean_element_name(raw: &str) -> String {
