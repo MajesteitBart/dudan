@@ -26,9 +26,17 @@ pub struct Entry {
 }
 
 pub(crate) fn signature(entries: &[Entry]) -> u64 {
-    // Includes handle, z-order, owner, bounds, minimized state and title.
+    // Includes handle, relative stacking, owner, bounds, minimized state and title.
+    // The raw EnumWindows index also counts hidden windows, so any hidden window
+    // created anywhere would shift it. The rank within this filtered list cannot.
     let mut hash = DefaultHasher::new();
-    entries.hash(&mut hash);
+    entries.len().hash(&mut hash);
+    for (rank, entry) in entries.iter().enumerate() {
+        rank.hash(&mut hash);
+        entry.window.hash(&mut hash);
+        entry.owner.hash(&mut hash);
+        entry.layer.hash(&mut hash);
+    }
     hash.finish()
 }
 
@@ -249,7 +257,6 @@ mod tests {
         let original = signature(std::slice::from_ref(&entry));
         for change in [
             |e: &mut Entry| e.window.hwnd += 1,
-            |e: &mut Entry| e.z_order += 1,
             |e: &mut Entry| e.window.x += 1,
             |e: &mut Entry| e.window.height += 1,
             |e: &mut Entry| e.window.minimized = true,
@@ -260,6 +267,24 @@ mod tests {
             assert_ne!(original, signature(&[changed]));
         }
         assert_ne!(original, signature(&[]));
+    }
+
+    #[test]
+    fn lease_signature_ignores_hidden_windows_but_not_restacking() {
+        let window = |hwnd: u64, z_order: usize| Entry {
+            window: WindowInfo {
+                pid: 3, hwnd, title: "Draft".into(), process: "writer".into(),
+                x: 0, y: 0, width: 200, height: 100, monitor_index: 0,
+                focused: false, minimized: false,
+            },
+            z_order, owner: 0, layer: "window",
+        };
+        let front = window(4, 2);
+        let back = window(5, 3);
+        let original = signature(&[front.clone(), back.clone()]);
+        // A hidden window created above both shifts every raw index.
+        assert_eq!(original, signature(&[window(4, 3), window(5, 4)]));
+        assert_ne!(original, signature(&[back, front]));
     }
 
     #[test]
