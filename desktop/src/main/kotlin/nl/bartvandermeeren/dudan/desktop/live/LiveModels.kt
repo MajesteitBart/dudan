@@ -71,7 +71,7 @@ data class UiElementSummary(
  * over a persistent WebSocket (`wss://api.openai.com/v1/responses`), while Astra 6.3
  * (`gpt-6.3-astra`) remains supported when selected. Decisions API uses the OpenAI API key;
  * Live voice transcription uses OpenAI (`gpt-live-transcribe`) or Mistral
- * (`voxtral-mini-transcribe-realtime-3`, English-pinned) depending on [sttProvider].
+ * (`voxtral-mini-transcribe-realtime-3`, bilingual English/Dutch) depending on [sttProvider].
  */
 data class LivePrefs(
     val enabled: Boolean = false,
