@@ -137,6 +137,10 @@ object MonitorNavigator {
         }
     }
 
+    // Earlier goals and completed actions can refer to a different display.
+    fun latestInstruction(utterance: String) =
+        utterance.substringBefore("\nAlready done:").substringAfterLast("\nCorrection: ")
+
     fun looksLikeMonitorUtterance(utterance: String): Boolean {
         val norm = normalize(utterance)
         if (norm.isEmpty()) return false
@@ -273,12 +277,12 @@ object MonitorNavigator {
         val validIndices = monitors.map { it.index }.toSet()
 
         if (preferredMonitor != null && preferredMonitor in validIndices) {
-            return InitialMonitorResolution.Selected(preferredMonitor, "preferred", explicit = true)
+            return InitialMonitorResolution.Selected(preferredMonitor, "preferred")
         }
 
         val norm = normalize(utterance)
         val explicit = resolveExplicitMonitor(
-            norm = norm,
+            norm = normalize(latestInstruction(utterance)),
             monitors = monitors,
             allowBareDirection = false,
             rejectPrevious = false,

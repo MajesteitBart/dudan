@@ -57,6 +57,7 @@ class PlannerProgressTest {
     // the desktop and provider replies. The same semantic correction handles any language.
     private fun journey(
         surface: LiveHelper,
+        resumeFromObservation: Boolean = false,
         block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit,
     ) = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
@@ -66,7 +67,8 @@ class PlannerProgressTest {
             override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs): DecisionOutput {
                 val answer = input.conversation?.pendingQuestion?.isNotEmpty() == true
                 return DecisionOutput(true, LiveRoute.ScreenAction, ActionRisk.Safe,
-                    intent = if (answer) ConversationIntent.Correct else ConversationIntent.Start)
+                    intent = if (answer) ConversationIntent.Correct else ConversationIntent.Start,
+                    resumeFromObservation = answer && resumeFromObservation)
             }
         }
         lateinit var speech: TranscriptReplay
@@ -476,7 +478,7 @@ class PlannerProgressTest {
             framesByMonitor = mapOf(1 to HelperFrame(frameId = 1, monitorIndex = 1,
                 foregroundHwnd = 7, activeWindow = "Desk", jpegB64 = "note")),
         )).apply { frozen = true }
-        journey(surface) { live, script, speech ->
+        journey(surface, resumeFromObservation = true) { live, script, speech ->
             script.responses.add("monitor 0")
             script.responses.add("press right")
             repeat(40) { script.responses.add("wait 50") }

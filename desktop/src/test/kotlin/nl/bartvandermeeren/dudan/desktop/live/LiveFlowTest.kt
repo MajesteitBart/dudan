@@ -16,10 +16,14 @@ import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /** Replays final and provisional turns through the controller, without a desktop or a network. */
 class LiveFlowTest {
+    @get:Rule val folder = TemporaryFolder()
+
     private suspend fun until(condition: () -> Boolean) = withTimeout(4_000) {
         while (!condition()) delay(5)
     }
@@ -30,6 +34,7 @@ class LiveFlowTest {
         gate: DecisionBackend? = null,
         inspectPlan: ((JsonObject) -> Unit)? = null,
         handoff: LiveHandoff? = null,
+        trace: Boolean = false,
         block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit,
     ) =
         runBlocking {
@@ -51,6 +56,7 @@ class LiveFlowTest {
             val live = LiveSessionController(
                 scope, helper, gate ?: DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
                 prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http), ruleClient = http, handoff = handoff,
+                diagnosticsDir = if (trace) folder.root else null,
                 speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
             try {
@@ -139,7 +145,7 @@ class LiveFlowTest {
         }
     }
 
-    @Test fun chosenMonitorSurvivesStreamUpdatesConflictingPlansAndFollowUpQuestions() {
+    @Test fun plannerSwitchesTheNextViewAndOldStreamFramesCannotSwitchItBack() {
         val monitors = listOf(HelperMonitor(0, primary = true), HelperMonitor(1, x = 1920))
         val window = HelperWindow(7, "Sketch", "editor", 0, 0, 1200, 800, focused = true)
         val chosen = HelperFrame(
@@ -169,7 +175,7 @@ class LiveFlowTest {
                 crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
             ): HelperFrame {
                 reads.add(monitor)
-                base._events.emit(HelperEvent.FrameChanged(
+                if (monitor == 0) base._events.emit(HelperEvent.FrameChanged(
                     other.copy(frameId = ++seq, tsMs = System.currentTimeMillis()).asMaskedFixture(),
                 ))
                 // Simulate the helper falling back to the foreground once.
@@ -183,26 +189,76 @@ class LiveFlowTest {
                 intent = if (input.utterance == "Find the outline") ConversationIntent.Start else ConversationIntent.Correct,
             )
         }
-        journey(helper, gate = gate) { live, script, speech ->
+        journey(helper, gate = gate, trace = true) { live, script, speech ->
+            val trace = checkNotNull(live.debugTrace)
+            trace.start(LivePrefs())
             script.responses.add("ask \"Which screen?\"")
             speech.finish("Find the outline")
             until { live.conversation.state.value.pendingQuestion == "Which screen?" }
             reads.clear()
             leases.clear()
-            script.responses.addAll(listOf("monitor 1", "wait 50", "ask \"Which edge?\""))
-            speech.finish("Use monitor 0")
+            script.responses.addAll(listOf("monitor 0", "wait 50", "ask \"Which edge?\""))
+            speech.finish("Use the second monitor")
             until { live.conversation.state.value.pendingQuestion == "Which edge?" }
             script.responses.addAll(listOf("press right", "done \"Selected edge\""))
-            speech.finish("The outer edge")
+            speech.finish("The right edge")
             until { live.conversation.state.value.reply == "Selected edge" }
-            assertTrue(reads.size >= 6)
-            assertTrue(reads.toString(), reads.all { it == 0 })
-            assertTrue(leases.toString(), leases.isEmpty())
-            assertTrue(script.images.drop(1).all { it == listOf("page") })
-            assertTrue(script.stepChecks.isNotEmpty() && script.checks.isNotEmpty())
-            assertTrue((script.plans.drop(1) + script.stepChecks + script.checks).all {
-                "Current screenshot monitor: Monitor 0" in it && "NOT YET INSPECTED" !in it
+            trace.stop("test")?.join()
+            val events = trace.latest.value!!.resolve("events.jsonl").readLines().map { Json.parseToJsonElement(it).jsonObject }
+            val change = events.single { it["event"] == JsonPrimitive("planner.monitor_override") }
+            assertEquals(JsonPrimitive(1), change["from"])
+            assertEquals(JsonPrimitive(0), change["to"])
+            val screens = events.filter { it["event"] == JsonPrimitive("planner.screen") }
+            assertEquals(JsonPrimitive("User"), screens[1]["monitorBasis"])
+            assertTrue(screens.size > 2 && screens.drop(2).all {
+                it["monitorBasis"] == JsonPrimitive("Planner") && it["monitor"] == JsonPrimitive(0)
             })
+            assertTrue(reads.size >= 6)
+            assertEquals(1, reads.first())
+            assertTrue(reads.toString(), reads.drop(1).all { it == 0 })
+            assertTrue(leases.toString(), leases.isEmpty())
+            assertEquals(listOf("note"), script.images[1])
+            assertTrue("User selected Monitor 1." in script.plans[1])
+            assertEquals(listOf("page"), script.images[2])
+            assertTrue(script.images.drop(2).all { it == listOf("page") })
+            assertTrue(script.stepChecks.isNotEmpty() && script.checks.isNotEmpty())
+            assertTrue((script.plans.drop(2) + script.stepChecks + script.checks).all {
+                "Current screenshot monitor: Monitor 0" in it && "NOT YET INSPECTED" !in it &&
+                    "User selected Monitor 1." !in it
+            })
+        }
+    }
+
+    @Test fun plannerCannotSwitchBackToAUserRejectedDisplay() {
+        val monitors = (0..2).map { HelperMonitor(it, primary = it == 0, x = it * 1920) }
+        val frames = monitors.associate { it.index to HelperFrame(
+            frameId = it.index + 1L, monitorIndex = it.index, originX = it.x, jpegB64 = "view${it.index}",
+        ) }
+        val helper = FakeLiveHelper(frame = frames.getValue(0), monitors = monitors, framesByMonitor = frames)
+        val gate = object : DecisionBackend {
+            override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) = DecisionOutput(
+                true, LiveRoute.ScreenAction, ActionRisk.Safe,
+                intent = if (input.utterance == "Find the chart") ConversationIntent.Start else ConversationIntent.Correct,
+            )
+        }
+        journey(helper, gate = gate, trace = true) { live, script, speech ->
+            val trace = checkNotNull(live.debugTrace)
+            trace.start(LivePrefs())
+            script.responses.add("ask \"Which screen?\"")
+            speech.finish("Find the chart")
+            until { live.conversation.state.value.pendingQuestion == "Which screen?" }
+            script.responses.addAll(listOf("monitor 0", "monitor 2", "ask \"Which chart?\""))
+            speech.finish("Wrong screen, use the second monitor")
+            until { live.conversation.state.value.pendingQuestion == "Which chart?" }
+            trace.stop("test")?.join()
+            val events = trace.latest.value!!.resolve("events.jsonl").readLines().map { Json.parseToJsonElement(it).jsonObject }
+            val skipped = events.single {
+                it["event"] == JsonPrimitive("command.skipped") && it["reason"] == JsonPrimitive("rejected_monitor")
+            }
+            assertEquals(JsonPrimitive(0), skipped["requested"])
+            assertEquals(JsonPrimitive(1), skipped["monitor"])
+            assertTrue("Skipped monitor 0. The user rejected this display." in script.plans[2])
+            assertEquals(listOf("view0", "view1", "view1", "view2"), script.images.map { it.single() })
         }
     }
 

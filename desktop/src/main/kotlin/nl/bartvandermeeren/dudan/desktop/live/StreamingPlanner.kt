@@ -1053,7 +1053,7 @@ class StreamingPlanner(
             ?: "Monitor ${req.frame.monitorIndex} (${req.frame.screenWidth}x${req.frame.screenHeight} at (${req.frame.originX},${req.frame.originY}))"
         appendLine("Current screenshot monitor: $currentMonDesc")
         if (req.monitorResolved && allMonitors.size > 1) {
-            appendLine("Monitor ${req.frame.monitorIndex} is already selected for this task. Continue here without switching or asking again which monitor to use.")
+            appendLine("Monitor ${req.frame.monitorIndex} is selected. Use monitor <index> only if the target is on another display. Inspect the new view before acting.")
         }
         if (req.frame.maskedRegions >= 0) {
             appendLine("Task crop at (${req.frame.originX},${req.frame.originY}) in desktop pixels, ${req.frame.screenWidth}x${req.frame.screenHeight}. " +
