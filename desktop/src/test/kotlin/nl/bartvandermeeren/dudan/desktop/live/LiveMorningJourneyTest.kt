@@ -44,6 +44,8 @@ class LiveMorningJourneyTest {
         val plans = CopyOnWriteArrayList<String>()
         val images = CopyOnWriteArrayList<List<String>>()
         val responses = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val stepChecks = CopyOnWriteArrayList<String>()
+        val stepVerdicts = java.util.concurrent.ConcurrentLinkedQueue<String>()
         val checks = CopyOnWriteArrayList<String>()
         val verdicts = java.util.concurrent.ConcurrentLinkedQueue<String>()
         override fun intercept(chain: Interceptor.Chain): Response {
@@ -84,7 +86,12 @@ class LiveMorningJourneyTest {
                     val prompt = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray
                     check(prompt.any { it.jsonObject["type"] == JsonPrimitive("input_image") })
                     val text = prompt.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }.joinToString("\n")
-                    val commands = if (body.getValue("instructions").jsonPrimitive.content.startsWith("Check the previous")) {
+                    val instructions = body.getValue("instructions").jsonPrimitive.content
+                    val commands = if (instructions.startsWith("Check the previous input only")) {
+                        check(body.getValue("model").jsonPrimitive.content == LivePrefs.DEFAULT_DECISION_MODEL)
+                        stepChecks += text
+                        stepVerdicts.poll() ?: "done \"verified\""
+                    } else if (instructions.startsWith("Check the previous")) {
                         checks += text
                         verdicts.poll() ?: run {
                             val checkpoint = text.lineSequence().first { it.startsWith("Task checkpoint (") }.substringAfter("): ")

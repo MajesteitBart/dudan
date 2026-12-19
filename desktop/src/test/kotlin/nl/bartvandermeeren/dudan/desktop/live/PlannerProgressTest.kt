@@ -362,10 +362,11 @@ class PlannerProgressTest {
             while (live.conversation.state.value.pendingQuestion.isBlank()) delay(5)
             val pausedAt = script.plans.size
             script.responses.clear()
-            script.responses.add("ask \"Where is the list?\"")
+            script.stepVerdicts.add("ask \"Where is the list?\"")
             speech.finish("Continue")
             while (live.conversation.state.value.pendingQuestion != "Where is the list?") delay(5)
-            val resumed = script.plans[pausedAt]
+            assertEquals(pausedAt, script.plans.size)
+            val resumed = script.stepChecks.last()
             assertTrue(resumed, "\"confirmedCount\":0" in resumed && "\"recentResults\":\"\"" in resumed)
             assertFalse(resumed, "Row checked" in resumed || "No work left" in resumed)
             assertEquals(1, surface.index)
@@ -428,15 +429,55 @@ class PlannerProgressTest {
             script.responses.clear()
             surface.index = 1
             surface.redraw()
+            script.stepVerdicts.add("progress \"Next item visible | Check completion\"")
             script.responses.add("done \"Next item visible\"")
             speech.finish("Continue")
             while (live.conversation.state.value.reply != "Next item visible") delay(5)
-            val prompt = script.plans[pausedAt]
+            assertTrue("\"confirmedCount\":1" in script.plans[pausedAt])
+            val prompt = script.stepChecks.last()
             assertTrue(prompt, "\"confirmedCount\":0" in prompt && "\"recentResults\":\"\"" in prompt)
             assertTrue(prompt, "\"deliveredButUnverified\":\"press right\"" in prompt)
             assertTrue(prompt, "Item 1 initial" in prompt)
             assertEquals(1, surface.base.actions.count { it == "press:right" })
             assertEquals(ConversationState.ReplyKind.Completed, live.conversation.state.value.replyKind)
+        }
+    }
+
+    @Test fun changedPixelsOnResumeCannotAuthorizeRepeatedTypingOrKeys() = runBlocking {
+        for ((key, line) in listOf(
+            LiveCommand.Press("right") to "press right",
+            LiveCommand.TypeText("draft") to "type \"draft\"",
+        )) {
+            val script = Script()
+            val planner = StreamingPlanner(OkHttpClient.Builder().addInterceptor(script).build(), preferWebSocket = false)
+            val progress = PlannerProgress()
+            progress.input(line, key, 100)
+            progress.pause("Fill in the field", "", "no_progress", true)
+            val executor = LiveExecutor(planner, progress)
+            progress.resume()
+            val frame = HelperFrame(activeWindow = "Unrelated change", jpegB64 = "AA==").asMaskedFixture()
+            val request = PlannerRequest("Fill in the field", frame, emptyList(), emptyList(), 1)
+            val actions = mutableListOf<LiveCommand>()
+            try {
+                script.responses.add(line)
+                script.stepVerdicts.add("say \"failed\"")
+                executor.step(request, prefs, null, { _, _, _ -> }) { actions.add(it.command) }
+                assertTrue(actions.single() is LiveCommand.AskUser)
+                assertEquals(0, progress.confirmed)
+                assertTrue(script.plans.isEmpty())
+                assertEquals(1, script.stepChecks.size)
+                assertTrue(progress.needsResumeCheck)
+                script.stepVerdicts.add("progress \"Field shows the expected result | Next field\"")
+                executor.step(request.copy(iteration = 2), prefs, null, { _, _, _ -> }) { fail() }
+                assertEquals(1, progress.confirmed)
+                assertTrue(script.plans.isEmpty())
+                val newer = frame.copy(activeWindow = "Clock changed again")
+                executor.step(request.copy(iteration = 3, frame = newer), prefs, null, { _, _, _ -> }) {
+                    assertEquals(key, it.command)
+                    assertTrue(executor.repeatsCheckpoint(key, key is LiveCommand.Press))
+                }
+                assertEquals(1, script.plans.size)
+            } finally { planner.close() }
         }
     }
 

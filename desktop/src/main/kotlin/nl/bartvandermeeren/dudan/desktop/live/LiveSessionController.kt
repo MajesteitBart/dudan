@@ -3084,12 +3084,12 @@ class LiveSessionController(
             }
             val previous = run.lastInput
             // Caret movement is invisible at this tolerance. Enter and Space can submit a form.
-            val repeatedInput = (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement ||
-                cmd is LiveCommand.TypeText || (cmd is LiveCommand.Press &&
-                    !NAVIGATION_CHORD.matches(cmd.chord) && !run.executor.literalAppeared)) &&
-                if (previous == null) run.executor.repeatsCheckpoint(run.inputKey(cmd, frame))
-                else previous.first == run.inputKey(cmd, frame) && previous.second !== frame &&
-                    previous.second.sameTargetOffMain(frame)
+            val navigation = cmd is LiveCommand.Press && NAVIGATION_CHORD.matches(cmd.chord)
+            val repeatedInput = if (previous == null) run.executor.repeatsCheckpoint(run.inputKey(cmd, frame), navigation)
+            else (cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement || cmd is LiveCommand.TypeText ||
+                (cmd is LiveCommand.Press && !navigation && !run.executor.literalAppeared)) &&
+                previous.first == run.inputKey(cmd, frame) && previous.second !== frame &&
+                previous.second.sameTargetOffMain(frame)
             if (repeatedInput) {
                 LiveTrace.current()?.event("command.skipped", "reason" to "repeated_input")
                 run.finished = true

@@ -37,6 +37,10 @@ internal class PlannerProgress(val limit: Int = 512) {
         private set
     @Volatile var inputView: Int? = null
         private set
+    @Volatile var needsResumeCheck = false
+        private set
+    @Volatile var needsGestureView = false
+        private set
     private var lastInputKey: Int? = null
     private var resultView: Int? = null
 
@@ -47,11 +51,13 @@ internal class PlannerProgress(val limit: Int = 512) {
     }
 
     // Fingerprints can veto a replay on resume. They never identify a target or authorize input.
-    @Synchronized fun wouldRepeat(key: LiveCommand, view: Int) =
-        key.hashCode() == lastInputKey && (view == inputView || view == resultView)
+    @Synchronized fun wouldRepeat(key: LiveCommand, view: Int, resumedPending: Boolean) =
+        key.hashCode() == lastInputKey && (view == inputView || view == resultView ||
+            (resumedPending && (key is LiveCommand.Press || key is LiveCommand.TypeText)))
 
     @Synchronized fun input(description: String, key: LiveCommand, view: Int) {
         lastInputKey = key.hashCode()
+        needsGestureView = key is LiveCommand.Drag || key is LiveCommand.Stroke
         inputView = view
         resultView = null
         delivered++
@@ -65,6 +71,8 @@ internal class PlannerProgress(val limit: Int = 512) {
         results.addLast(result.take(160))
         while (results.size > 16) results.removeFirst()
         unverified = ""
+        needsResumeCheck = false
+        needsGestureView = false
         remaining = next.take(600)
         LiveTrace.current()?.event("executor.progress", "confirmed" to confirmed, "delivered" to delivered)
     }
@@ -103,6 +111,7 @@ internal class PlannerProgress(val limit: Int = 512) {
             ?: outcomes.missing().takeIf { it.isNotBlank() }
         if (remaining.isBlank()) remaining = plan.take(600)
         paused = true
+        needsResumeCheck = unverified.isNotEmpty()
         LiveTrace.current()?.event("executor.checkpoint", "reason" to reason, "confirmed" to confirmed,
             "delivered" to delivered, "calls" to calls, "limit" to limit)
         val count = when (delivered) {

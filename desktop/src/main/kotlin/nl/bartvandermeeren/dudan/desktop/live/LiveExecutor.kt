@@ -18,7 +18,8 @@ internal class LiveExecutor(
     private val progress: PlannerProgress = PlannerProgress(),
 ) {
     private var plan = ""
-    private val resuming = progress.paused
+    private val resumedPending = progress.needsResumeCheck
+    private val resuming = progress.paused || resumedPending
     private var pending = if (resuming) progress.unverified else ""
     private var evidence: LiveActionEvidence? = null
     private var finalFocus = false
@@ -92,7 +93,8 @@ internal class LiveExecutor(
         finalFocus = ++skippedLines == 1 && command is LiveCommand.Done
     }
 
-    fun repeatsCheckpoint(key: LiveCommand) = resuming && progress.wouldRepeat(key, observation)
+    fun repeatsCheckpoint(key: LiveCommand, navigation: Boolean) =
+        resuming && (!navigation || resumedPending) && progress.wouldRepeat(key, observation, resumedPending)
     val hasPendingCheck get() = pending.isNotEmpty()
     val atCallLimit get() = progress.calls >= progress.limit
     val needsProof get() = noProgress >= MAX_STALLED_ROUNDS
@@ -261,14 +263,37 @@ internal class LiveExecutor(
             return verify.copy(sourceJpeg = before.jpegB64, inspectedRegion = null, compareGesture = true)
         }
         if (proof != null || (literalAppeared && !planner.reusePlan)) pending = ""
-        if (!planner.reusePlan) {
-            suspend fun verify(finish: PlannerEvent.Command?): Check {
-                val check = verificationRequest(request)
-                count(check.stage)
-                val events = planner.streamPlan(check, prefs, progress).toList()
-                events.forEach { if (it !is PlannerEvent.Command) observe(check, prefs, it) }
-                return checkResult(events, finish, execute)
+        val fast = prefs.copy(plannerModel = LivePrefs.DEFAULT_DECISION_MODEL, plannerReasoningEffort = "none")
+        suspend fun check(check: PlannerRequest, model: LivePrefs): List<PlannerEvent> {
+            count(check.stage)
+            val events = planner.streamPlan(check, model, progress).toList()
+            events.forEach { if (it !is PlannerEvent.Command) observe(check, model, it) }
+            return events
+        }
+        suspend fun verify(finish: PlannerEvent.Command?): Check =
+            checkResult(check(verificationRequest(request), prefs), finish, execute)
+
+        // A resumed task has no live lease or before-frame. Never speculate about the
+        // next input until a fresh, independent check has resolved the previous one.
+        if (progress.needsResumeCheck) {
+            if (progress.needsGestureView) throw MissingGestureView()
+            val events = check(verificationRequest(request).copy(stepCheck = true), fast)
+            val result = events.filterIsInstance<PlannerEvent.Command>().singleOrNull()
+            when {
+                result?.command is ProgressReport && progress.inputView != observation -> {
+                    checkResult(events, null, execute)
+                    return true // select from a fresh screen and the updated checkpoint
+                }
+                result?.command is LiveCommand.Wait || result?.command is LiveCommand.AskUser -> execute(result)
+                else -> {
+                    val question = liveText("I couldn't verify the previous input. Did it take effect?",
+                        "Ik kon de vorige invoer niet controleren. Had die het gewenste effect?")
+                    execute(PlannerEvent.Command(LiveCommand.AskUser(question), "ask", 0))
+                }
             }
+            return false
+        }
+        if (!planner.reusePlan) {
             if (proof != null && finalFocus && issue == null && !screen.sendingMessage) {
                 return verify(PlannerEvent.Command(LiveCommand.Done(proof), "done", 0)) == Check.Retry
             }
@@ -358,7 +383,6 @@ internal class LiveExecutor(
             return result?.command !is LiveCommand.AskUser
         }
 
-        val fast = prefs.copy(plannerModel = LivePrefs.DEFAULT_DECISION_MODEL, plannerReasoningEffort = "none")
         val select = request.copy(stage = PlannerStage.Select, plan = plan,
             sourceJpeg = request.sourceJpeg.takeIf { request.inspectedRegion != null })
         val verify = verificationRequest(select)
