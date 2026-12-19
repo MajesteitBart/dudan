@@ -1,4 +1,4 @@
-//! Transform a cached accessibility tree without any live provider calls.
+//! Read a shallow window first and expand each filtered branch within the remaining budget.
 use super::*;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -82,6 +82,27 @@ pub(super) struct Node {
     pub layer: u8,
 }
 
+// A nonempty role alone also matches static text in document providers.
+// Ask for the same actionable and structural roles we actually interpret.
+const ARIA_ROLES: &[(&str, &str)] = &[
+    ("link", "link"),
+    ("button", "button"),
+    ("textbox", "edit"),
+    ("searchbox", "edit"),
+    ("heading", "heading"),
+    ("listitem", "listitem"),
+    ("option", "listitem"),
+    ("menuitem", "menuitem"),
+    ("menuitemcheckbox", "menuitem"),
+    ("menuitemradio", "menuitem"),
+    ("treeitem", "treeitem"),
+    ("tab", "tab"),
+    ("combobox", "combobox"),
+    ("menu", ""),
+    ("dialog", ""),
+    ("alertdialog", ""),
+];
+
 impl Node {
     pub fn is_composite_part(&self, expected: Option<&str>) -> bool {
         matches!((self.role, expected), ("edit", Some("combobox")))
@@ -95,29 +116,21 @@ impl Node {
     pub unsafe fn read(el: &IUIAutomationElement, hwnd: i64) -> Self {
         let ct = el.CachedControlType().unwrap_or_default();
         let aria = el.CachedAriaRole().unwrap_or_default().to_string();
-        let mut role = control_type_label(ct).unwrap_or("");
-        if role.is_empty() {
-            role = match aria.as_str() {
-                "link" => "link",
-                "button" => "button",
-                "textbox" | "searchbox" => "edit",
-                "heading" => "heading",
-                "listitem" | "option" => "listitem",
-                "menuitem" | "menuitemcheckbox" | "menuitemradio" => "menuitem",
-                "treeitem" => "treeitem",
-                "tab" => "tab",
-                "combobox" => "combobox",
-                _ if el
-                    .GetCachedPropertyValue(UIA_HeadingLevelPropertyId)
+        let role = control_type_label(ct)
+            .or_else(|| {
+                ARIA_ROLES
+                    .iter()
+                    .find(|(value, _)| *value == aria)
+                    .map(|(_, role)| *role)
+            })
+            .or_else(|| {
+                el.GetCachedPropertyValue(UIA_HeadingLevelPropertyId)
                     .ok()
                     .and_then(|v| i32::try_from(&v).ok())
-                    .is_some_and(|v| (HeadingLevel1.0..=HeadingLevel9.0).contains(&v)) =>
-                {
-                    "heading"
-                }
-                _ => "",
-            };
-        }
+                    .filter(|v| (HeadingLevel1.0..=HeadingLevel9.0).contains(v))
+                    .map(|_| "heading")
+            })
+            .unwrap_or("");
         let layer = match aria.as_str() {
             "menu" => 3,
             "dialog" | "alertdialog" => 1,
@@ -246,6 +259,14 @@ impl Table {
         scope.descend(node)
     }
 
+    pub fn snapshot(&self) -> Self {
+        Self {
+            rows: self.rows.clone(),
+            truncated: self.truncated,
+            ..Default::default()
+        }
+    }
+
     pub fn finish(mut self) -> Vec<UiElementDto> {
         self.rows.sort_by_key(|(doc, el)| {
             (
@@ -259,11 +280,55 @@ impl Table {
     }
 }
 
+fn retained_types() -> impl Iterator<Item = UIA_CONTROLTYPE_ID> {
+    CONTROL_TYPES.iter().map(|(id, _)| *id).chain([
+        UIA_GroupControlTypeId,
+        UIA_MenuControlTypeId,
+        UIA_WindowControlTypeId,
+    ])
+}
+
+// UIA promotes children of filtered-out wrappers. Keep the boundaries used for
+// clipping, context, password exclusion and layering, even if they cannot be clicked.
+pub(super) unsafe fn scan_filter(
+    auto: &IUIAutomation,
+) -> windows::core::Result<IUIAutomationCondition> {
+    let mut wanted = Vec::new();
+    for kind in retained_types() {
+        wanted.push(Some(auto.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &kind.0.into(),
+        )?));
+    }
+    for property in [
+        UIA_IsKeyboardFocusablePropertyId,
+        UIA_IsDialogPropertyId,
+        UIA_IsPasswordPropertyId,
+    ] {
+        wanted.push(Some(auto.CreatePropertyCondition(property, &true.into())?));
+    }
+    for &(role, _) in ARIA_ROLES {
+        wanted.push(Some(
+            auto.CreatePropertyCondition(UIA_AriaRolePropertyId, &role.into())?,
+        ));
+    }
+    for level in HeadingLevel1.0..=HeadingLevel9.0 {
+        wanted.push(Some(auto.CreatePropertyCondition(
+            UIA_HeadingLevelPropertyId,
+            &level.into(),
+        )?));
+    }
+    let visible = auto.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?;
+    let controls = auto.CreateAndCondition(&auto.ControlViewCondition()?, &visible)?;
+    auto.CreateAndCondition(&controls, &auto.CreateOrConditionFromNativeArray(&wanted)?)
+}
+
 pub(super) unsafe fn batch(
     auto: &Automation,
     hwnd: HWND,
     scope: Scope,
     deadline: Instant,
+    progress: &ScanProgress,
 ) -> windows::core::Result<Table> {
     if Instant::now() >= deadline {
         return Ok(Table {
@@ -273,38 +338,87 @@ pub(super) unsafe fn batch(
     }
     let root = auto
         .client
-        .ElementFromHandleBuildCache(hwnd, &auto.subtree)?;
-    let mut table = Table::default();
-    let mut stack = vec![(root, scope, 0usize)];
-    let mut visited = 0;
+        .ElementFromHandleBuildCache(hwnd, &auto.children)?;
+    let id = hwnd.0 as i64;
+    let table = walk(
+        root,
+        id,
+        scope,
+        deadline,
+        progress,
+        |el| Node::read(el, id),
+        |element, expand| {
+            // Only first-level elements need another provider call. Below that level
+            // automation mode None guarantees we only walk the returned cache.
+            let branch = if expand {
+                element.BuildUpdatedCache(&auto.branch)?
+            } else {
+                element
+            };
+            let children = branch.GetCachedChildren().ok();
+            let count = match &children {
+                Some(array) => array.Length()?.max(0),
+                None => 0,
+            };
+            Ok((0..count).map(move |i| children.as_ref().unwrap().GetElement(i)))
+        },
+    );
+    Ok(table)
+}
+
+fn walk<E, I>(
+    root: E,
+    hwnd: i64,
+    scope: Scope,
+    deadline: Instant,
+    progress: &ScanProgress,
+    read: impl Fn(&E) -> Node,
+    mut children: impl FnMut(E, bool) -> windows::core::Result<I>,
+) -> Table
+where
+    I: Iterator<Item = windows::core::Result<E>>,
+{
+    let node = read(&root);
+    let mut stack = Vec::new();
+    if let Some(next) = progress.table.lock().unwrap().visit(&node, hwnd, &scope) {
+        stack.push((root, next, 0u8));
+    }
+    let mut visited = 1;
+    let mut truncated = false;
     while let Some((element, scope, depth)) = stack.pop() {
         if Instant::now() >= deadline || visited >= MAX_VISITED_NODES {
-            table.truncated = true;
+            truncated = true;
             break;
         }
-        visited += 1;
-        let node = Node::read(&element, hwnd.0 as i64);
-        let Some(next) = table.visit(&node, hwnd.0 as i64, &scope) else {
+        let Ok(children) = children(element, depth == 1) else {
+            truncated = true;
             continue;
         };
-        if let Ok(children) = element.GetCachedChildren() {
-            let count = children.Length()?.max(0) as usize;
-            if depth >= MAX_TREE_DEPTH as usize {
-                table.truncated |= count > 0;
-                continue;
+        let offset = stack.len();
+        for child in children {
+            if Instant::now() >= deadline || visited >= MAX_VISITED_NODES || depth >= MAX_TREE_DEPTH
+            {
+                truncated = true;
+                break;
             }
-            let take = count.min(MAX_VISITED_NODES.saturating_sub(visited + stack.len()));
-            table.truncated |= take < count;
-            for i in (0..take).rev() {
-                if Instant::now() >= deadline {
-                    table.truncated = true;
-                    break;
-                }
-                stack.push((children.GetElement(i as i32)?, next.clone(), depth + 1));
+            let Ok(child) = child else {
+                truncated = true;
+                continue;
+            };
+            visited += 1;
+            let node = read(&child);
+            let next = progress.table.lock().unwrap().visit(&node, hwnd, &scope);
+            if let Some(next) = next {
+                stack.push((child, next, depth + 1));
             }
         }
+        // Preserve provider order. Drain each cached branch before starting
+        // the next call so a blocked sibling cannot hide completed rows.
+        stack[offset..].reverse();
     }
-    Ok(table)
+    let mut table = progress.table.lock().unwrap().snapshot();
+    table.truncated = truncated;
+    table
 }
 
 #[cfg(test)]
@@ -330,6 +444,167 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn deep_document_filters_static_text_before_expanding_a_branch() {
+        let start = Instant::now();
+        let mut expansions = 0;
+        let mut marshalled = 0;
+        let mut text_nodes = 0;
+        let root = (UIA_WindowControlTypeId, 0);
+        let table = walk(
+            root,
+            42,
+            Scope {
+                viewport: WINDOW,
+                ..Default::default()
+            },
+            start + Duration::from_millis(DEFAULT_BUDGET_MS),
+            &ScanProgress::default(),
+            |(kind, _)| {
+                let role = control_type_label(*kind).unwrap_or("");
+                node(role, role, 205)
+            },
+            |(kind, level), expand| {
+                if expand {
+                    expansions += 1;
+                }
+                let mut children = Vec::new();
+                if kind == UIA_WindowControlTypeId {
+                    children.push(UIA_DocumentControlTypeId);
+                } else if kind == UIA_DocumentControlTypeId || kind == UIA_GroupControlTypeId {
+                    children.resize(500, UIA_TextControlTypeId);
+                    text_nodes += children.len();
+                    if level < 48 {
+                        children.push(UIA_GroupControlTypeId);
+                    } else {
+                        children.extend([
+                            UIA_ButtonControlTypeId,
+                            UIA_HyperlinkControlTypeId,
+                            UIA_EditControlTypeId,
+                        ]);
+                    }
+                }
+                // Synthetic provider applies the native type predicate before
+                // marshalling. Static runs have no role, focus or heading level.
+                children.retain(|kind| retained_types().any(|id| id == *kind));
+                marshalled += children.len();
+                Ok(children.into_iter().map(move |kind| Ok((kind, level + 1))))
+            },
+        );
+        assert!(!table.truncated);
+        assert_eq!(text_nodes, 24_000);
+        assert_eq!(marshalled, 51);
+        assert_eq!(expansions, 1);
+        let rows = table.finish();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.control_type.as_str())
+                .collect::<Vec<_>>(),
+            ["button", "link", "edit", "document"]
+        );
+    }
+
+    #[test]
+    fn a_blocked_branch_keeps_previous_rows_and_does_not_block_the_next_window() {
+        fn worker() -> (Worker, mpsc::Receiver<UiaJob>) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            (
+                Worker {
+                    tx,
+                    busy: Arc::default(),
+                },
+                rx,
+            )
+        }
+        let (primary, jobs) = worker();
+        let (spare, others) = worker();
+        let busy = primary.busy.clone();
+        let service = UiaService {
+            scans: [Some(primary), Some(spare)],
+            checks: None,
+            stalled: Mutex::default(),
+        };
+        let (resume, wait) = mpsc::channel();
+        let (ready, released) = mpsc::channel();
+        let provider = thread::spawn(move || {
+            let UiaJob::List {
+                progress, reply, ..
+            } = jobs.recv().unwrap()
+            else {
+                panic!()
+            };
+            walk(
+                0,
+                42,
+                Scope {
+                    viewport: WINDOW,
+                    ..Default::default()
+                },
+                Instant::now() + Duration::from_secs(2),
+                &progress,
+                |id| match id {
+                    3 => node("link", "View chart", 205),
+                    _ => Node::default(),
+                },
+                |id, _| {
+                    let children = match id {
+                        0 => vec![1, 2],
+                        1 => vec![3],
+                        2 => {
+                            wait.recv().unwrap();
+                            vec![]
+                        }
+                        _ => vec![],
+                    };
+                    Ok(children.into_iter().map(Ok))
+                },
+            );
+            busy.store(false, Ordering::Release);
+            assert!(reply.send(Err("late".into())).is_err());
+            ready.send(()).unwrap();
+            jobs
+        });
+        let result = service
+            .scan(HWND(42 as _), 8, Some(100), false, true)
+            .unwrap();
+        assert!(result.timed_out && result.truncated);
+        assert_eq!(result.elements.len(), 1);
+        let found = find_matches(result, "View chart", None, 1);
+        assert_eq!(found.elements[0].name, "View chart");
+        assert!(found.matched.is_none());
+
+        // The slow window backs off. A different one uses the spare, then the
+        // primary can accept new work after its original call returns.
+        assert!(service
+            .scan(HWND(42 as _), 8, Some(100), false, true)
+            .unwrap()
+            .elements
+            .is_empty());
+        let next = |rx: mpsc::Receiver<UiaJob>| {
+            let worker = thread::spawn(move || {
+                let UiaJob::List { hwnd, reply, .. } =
+                    rx.recv_timeout(Duration::from_secs(1)).unwrap()
+                else {
+                    panic!()
+                };
+                let mut result = ScanProgress::default().timeout(hwnd as i64, 8, Duration::ZERO);
+                result.timed_out = false;
+                result.truncated = false;
+                reply.send(Ok(result)).unwrap();
+            });
+            let fresh = service
+                .scan(HWND(77 as _), 8, Some(200), false, true)
+                .unwrap();
+            assert!(!fresh.timed_out);
+            assert_eq!(fresh.hwnd, 77);
+            worker.join().unwrap();
+        };
+        next(others);
+        resume.send(()).unwrap();
+        released.recv().unwrap();
+        next(provider.join().unwrap());
     }
 
     #[test]
