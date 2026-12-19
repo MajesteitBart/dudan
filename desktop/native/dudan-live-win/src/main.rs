@@ -927,7 +927,8 @@ fn worker_command(
             return Err(target::STALE.into());
         }
         let point = match &cmd {
-            Command::Click { x, y, .. } => Some((*x, *y)),
+            // Click keeps this crop for the duration of its pointer approach.
+            // It performs the same preflight inside input::click.
             Command::Drag { x1, y1, .. } => Some((*x1, *y1)),
             Command::Stroke { points, .. } => points.first().copied(),
             _ => None,

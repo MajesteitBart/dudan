@@ -326,10 +326,20 @@ impl Action<'_> {
     }
 
     pub fn verify_target(&self, point: Option<(i32, i32)>) -> Result<(), String> {
+        self.verify_after_move(point, None)
+    }
+
+    fn verify_after_move(
+        &self,
+        point: Option<(i32, i32)>,
+        approach: Option<crate::target_view::Approach>,
+    ) -> Result<(), String> {
         self.check_step()?;
         // Never hold dispatch across provider calls. commit re-checks ownership
         // and ticket freshness after UIA returns, immediately before SendInput.
-        crate::target::verify(self.ticket.gen, point, self.target_token, self.ticket.planning_view()?)
+        crate::target::verify(
+            self.ticket.gen, point, self.target_token, self.ticket.planning_view()?, approach,
+        )
     }
 
     fn send(
@@ -436,6 +446,10 @@ fn key_input(
 }
 
 pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<(), String> {
+    approach_cursor(x, y, speed, guard).map(|_| ())
+}
+
+fn approach_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Result<bool, String> {
     guard.check_start()?;
     let (sx, sy) = checked_cursor()?;
     let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
@@ -465,7 +479,7 @@ pub fn move_cursor(x: i32, y: i32, speed: CursorSpeed, guard: &Action<'_>) -> Re
             thread::sleep(Duration::from_millis(delay_ms));
         }
     }
-    Ok(())
+    Ok((sx, sy) != (x, y))
 }
 
 fn validate_button(button: Option<&str>) -> Result<(), String> {
@@ -510,12 +524,16 @@ pub fn click(
         return Err("invalid click count".into());
     }
     validate_button(button)?;
-    move_cursor(x, y, speed, guard)?;
+    let approach = guard.ticket.planning_view()?
+        .map(|view| view.before_click((x, y)))
+        .transpose()?;
+    let moved = approach_cursor(x, y, speed, guard)?;
     // One approved gesture has one target proof and one SendInput call. An intervening
     // selection repaint must not split a double-click into two independent actions.
     let (ax, ay) = to_abs_virtual(x, y);
     let inputs = click_batch(ax, ay, button, count);
-    guard.send(&inputs, Some((x, y)), true)?;
+    guard.verify_after_move(Some((x, y)), approach.filter(|_| moved))?;
+    guard.commit(|| deliver(&inputs, raw_send))?;
     if let Ok(mut click) = guard.last_click.lock() {
         *click = Some(Instant::now());
     }

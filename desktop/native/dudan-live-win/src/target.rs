@@ -1,6 +1,6 @@
 //! Short-lived UI Automation evidence, owned by a single MTA thread. Never
 //! retain a COM pointer on the input thread or wait for UIA in the hooks.
-use crate::target_view::View;
+use crate::target_view::{Approach, View};
 use crate::uia::Node;
 use crate::{hooks::EventEmitter, input, privacy, uia, watchdog::Watchdog};
 use serde_json::{json, Value};
@@ -117,6 +117,17 @@ impl<E> Saved<E> {
         }
         let old_control = before.control();
         let new_control = after.control();
+        // A decorative icon may repaint in place. A new child under the
+        // pointer, even inside a link, can intercept the click.
+        if before.point.is_some() && before.path[old_control].allows_hover_repaint() {
+            let old = &before.path[0];
+            let new = &after.path[0];
+            if (old_control == 0) != (new_control == 0)
+                || old_control != 0 && (old.role != new.role || old.rect != new.rect)
+            {
+                return false;
+            }
+        }
         let mut next = after.anchors();
         for (i, old) in before.anchors() {
             let Some((j, new)) = next.next() else {
@@ -265,6 +276,7 @@ struct Job {
     expected_role: Option<String>,
     check: bool,
     view: Option<Arc<View>>,
+    approach: Option<Approach>,
     deadline: Instant,
     reply: mpsc::Sender<Result<Value, String>>,
 }
@@ -326,8 +338,12 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                 } else {
                     job.expected_role
                 };
-                let current = unsafe { inspector.observe(job.point, role, job.deadline) }?;
-                if let Some(prior) = job.prior {
+                let observe = || -> Result<Observation, String> {
+                    let current =
+                        unsafe { inspector.observe(job.point, role.clone(), job.deadline) }?;
+                    let Some(prior) = job.prior else {
+                        return Ok(current);
+                    };
                     let previous = saved.as_ref().ok_or(STALE)?;
                     // Rebinding across a normal approval pause is allowed.
                     // Evidence predating a failed window operation is not.
@@ -340,11 +356,25 @@ fn worker(receiver: mpsc::Receiver<Job>) {
                     }) {
                         return Err(STALE.into());
                     }
-                }
+                    Ok(current)
+                };
+                let current = observe()?;
                 if job.check {
                     if let Some(view) = job.view {
                         let control = &current.target.path[current.target.control()];
-                        view.check(job.point, Some(control))?;
+                        if let Some(approach) = job.approach {
+                            view.after_move(approach, control, || {
+                                // Keep the original token and watchdog deadline. This
+                                // second hit is a read, never another pointer move.
+                                let next = observe()?;
+                                if next.target.path[next.target.control()].rect != control.rect {
+                                    return Err(STALE.into());
+                                }
+                                Ok(())
+                            })?;
+                        } else {
+                            view.check(job.point, Some(control))?;
+                        }
                     }
                     // A provider call or screen read may have yielded to a
                     // popup. Recheck the native owner after the last wait.
@@ -381,6 +411,7 @@ fn request(
     expected_role: Option<String>,
     check: bool,
     view: Option<Arc<View>>,
+    approach: Option<Approach>,
 ) -> Result<Value, String> {
     INSPECTOR
         .get()
@@ -392,6 +423,7 @@ fn request(
             expected_role,
             check,
             view,
+            approach,
             deadline,
             reply,
         })
@@ -407,7 +439,7 @@ pub fn inspect_as(
     prior: Option<u64>,
     role: Option<String>,
 ) -> Result<Value, String> {
-    request(gen, point, prior, role, false, None)
+    request(gen, point, prior, role, false, None, None)
 }
 
 pub fn verify(
@@ -415,8 +447,18 @@ pub fn verify(
     point: Point,
     token: Option<u64>,
     view: Option<Arc<View>>,
+    approach: Option<Approach>,
 ) -> Result<(), String> {
-    request(gen, point, Some(token.ok_or(STALE)?), None, true, view).map(|_| ())
+    request(
+        gen,
+        point,
+        Some(token.ok_or(STALE)?),
+        None,
+        true,
+        view,
+        approach,
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -455,6 +497,7 @@ mod tests {
                 expected_role: None,
                 check: false,
                 view: None,
+                approach: None,
                 deadline,
                 reply,
             })
@@ -564,6 +607,29 @@ mod tests {
         assert!(!saved.matches(7, 42, false, &hover, PartialEq::eq));
         hover.target.path[1].role = "";
         hover.target.path[3].layer = 1;
+        assert!(!saved.matches(7, 42, false, &hover, PartialEq::eq));
+    }
+
+    #[test]
+    fn hover_cannot_insert_a_new_child_over_the_link() {
+        let mut link = chart();
+        link.target.path.remove(0);
+        link.elements.remove(0);
+        link.target.path[0].role = "link";
+        let saved = Saved {
+            token: 7,
+            gen: 42,
+            observation: link,
+        };
+        let mut hover = chart();
+        hover.target.path[1].role = "link";
+        hover.target.path[0].rect = crate::protocol::RectDto {
+            x: -48,
+            y: 4,
+            width: 16,
+            height: 16,
+        };
+        assert_eq!(hover.target.control(), 1);
         assert!(!saved.matches(7, 42, false, &hover, PartialEq::eq));
     }
 

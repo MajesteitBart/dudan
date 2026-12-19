@@ -51,6 +51,14 @@ pub(crate) struct View {
     layered: bool,
 }
 
+// Private to one click. The overview's downsampling can skip the exact
+// physical pixel, so keep the masked pre-move crop until button-down.
+pub(crate) struct Approach {
+    point: (i32, i32),
+    patch: Patch,
+    pixels: Vec<u8>,
+}
+
 impl View {
     pub fn new(frame: &FramePayload, rgb: Vec<u8>, hidden: Vec<RectDto>, layered: bool) -> Self {
         Self {
@@ -76,9 +84,6 @@ impl View {
         self.foreground == hwnd && self.title == title && self.process == process
     }
 
-    // Before moving, compare the whole neighborhood. After moving, UIA must
-    // prove the same named control and all modal/document boundaries. Only
-    // compact controls can change color. Rows can reveal new actions.
     pub fn check(&self, point: Option<(i32, i32)>, control: Option<&Node>) -> Result<(), String> {
         let center = match point {
             Some(p) => p,
@@ -87,7 +92,17 @@ impl View {
                 .ok_or(STALE)?,
         };
         let patch = self.patch(center).ok_or(STALE)?;
-        let area = patch.area;
+        let pixels = self.read(patch.area)?;
+        let hover = control
+            .filter(|n| point.is_some() && n.allows_hover_repaint())
+            .map(|n| n.rect);
+        if !self.matches(&patch, &pixels, hover, point.is_none()) {
+            return Err(STALE.into());
+        }
+        Ok(())
+    }
+
+    fn read(&self, area: RectDto) -> Result<Vec<u8>, String> {
         let mut pixels = Vec::new();
         // These pixels stay in this local comparison. Never retain, trace or
         // transmit the unmasked GDI scratch buffer.
@@ -101,12 +116,57 @@ impl View {
         )
         .map_err(|_| STALE)?;
         privacy::frame::mask_region(area, &self.hidden, &mut pixels);
-        let hover = control
-            .filter(|n| point.is_some() && n.allows_hover_repaint())
-            .map(|n| n.rect);
-        if !self.matches(&patch, &pixels, hover, point.is_none())
-            || unsafe { GetForegroundWindow() }.0 as usize as u64 != self.foreground
-        {
+        if unsafe { GetForegroundWindow() }.0 as usize as u64 != self.foreground {
+            return Err(STALE.into());
+        }
+        Ok(pixels)
+    }
+
+    pub fn before_click(&self, point: (i32, i32)) -> Result<Approach, String> {
+        let patch = self.patch(point).ok_or(STALE)?;
+        let pixels = self.read(patch.area)?;
+        if !self.matches(&patch, &pixels, None, false) {
+            return Err(STALE.into());
+        }
+        Ok(Approach {
+            point,
+            patch,
+            pixels,
+        })
+    }
+
+    pub fn after_move(
+        &self,
+        approach: Approach,
+        control: &Node,
+        recheck: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let area = approach.patch.area;
+        let first = self.read(area)?;
+        self.verify_approach(&approach, control, &first, || {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            recheck()?;
+            if crate::input::checked_cursor()? != approach.point {
+                return Err(STALE.into());
+            }
+            self.read(area)
+        })
+    }
+
+    fn verify_approach(
+        &self,
+        approach: &Approach,
+        control: &Node,
+        first: &[u8],
+        settle: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        let hover = control.allows_hover_repaint().then_some(control.rect);
+        if self.matches(&approach.patch, first, hover, false) {
+            return Ok(());
+        }
+        // Never rebase a lease on a new scene. A side card or thin outline
+        // must be stable across a second hit test and a second physical read.
+        if !approach.peripheral_change(control, first) || first != settle()? {
             return Err(STALE.into());
         }
         Ok(())
@@ -213,6 +273,60 @@ impl View {
             }
         }
         checked
+    }
+}
+
+impl Approach {
+    fn peripheral_change(&self, control: &Node, after: &[u8]) -> bool {
+        let area = self.patch.area;
+        let (px, py) = self.point;
+        let compact = control.allows_hover_repaint();
+        if control.name.is_empty()
+            || !(compact || matches!(control.role, "treeitem" | "listitem" | "tab"))
+            || !control.contains(self.point)
+            || self.pixels.len() != after.len()
+        {
+            return false;
+        }
+        let r = control.rect;
+        let mut left = true;
+        let mut right = true;
+        let mut above = true;
+        let mut below = true;
+        for (i, (a, b)) in self
+            .pixels
+            .chunks_exact(4)
+            .zip(after.chunks_exact(4))
+            .enumerate()
+        {
+            if (0..3).all(|c| a[c].abs_diff(b[c]) <= 8) {
+                continue;
+            }
+            let x = area.x + i as i32 % area.width;
+            let y = area.y + i as i32 / area.width;
+            // Protect the physical hit even when an overlay is invisible to UIA.
+            if x.abs_diff(px) <= 2 && y.abs_diff(py) <= 2 {
+                return false;
+            }
+            if compact
+                && x >= r.x.saturating_sub(3)
+                && x < r.x.saturating_add(r.width).saturating_add(3)
+                && y >= r.y.saturating_sub(3)
+                && y < r.y.saturating_add(r.height).saturating_add(3)
+            {
+                continue;
+            }
+            // Apart from the control and its outline, the new pixels must
+            // all lie to one side. Scrolling or replacing the page fails.
+            left &= x < px;
+            right &= x > px;
+            above &= y < py;
+            below &= y > py;
+            if !(left || right || above || below) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -346,6 +460,105 @@ mod tests {
         let pixels = crop(&view, &patch, &bgra);
         assert!(view.matches(&patch, &pixels, Some(button), false));
         assert!(!view.matches(&patch, &pixels, None, false));
+    }
+
+    #[test]
+    fn a_stable_card_next_to_the_link_can_settle_but_covering_it_cannot() {
+        let (view, bgra) = fixture(1, 200, 200, 128);
+        let point = (-100, 91);
+        let patch = view.patch(point).unwrap();
+        let link = RectDto {
+            x: -136,
+            y: 81,
+            width: 72,
+            height: 20,
+        };
+        let before = crop(&view, &patch, &bgra);
+        assert!(view.matches(&patch, &before, None, false));
+        let card = |top: usize| {
+            let mut shown = bgra.clone();
+            for y in top..180 {
+                for x in 35..182 {
+                    let i = (200 * y + x) * 4;
+                    shown[i..i + 3].fill(210);
+                }
+            }
+            crop(&view, &patch, &shown)
+        };
+        let control = Node {
+            name: "Tides".into(),
+            role: "link",
+            rect: link,
+            ..Default::default()
+        };
+        let beside = card(114);
+        let covering = card(94);
+        let approach = Approach {
+            point,
+            patch,
+            pixels: before,
+        };
+        let swapped = vec![0; beside.len()];
+        // A pre-existing card must still fail preflight. Only changes
+        // observed during this click's pointer movement can settle.
+        assert!(!view.matches(&approach.patch, &beside, None, false));
+        assert!(view
+            .verify_approach(&approach, &control, &approach.pixels, || panic!(
+                "unchanged"
+            ))
+            .is_ok());
+        assert!(view
+            .verify_approach(&approach, &control, &beside, || Ok(beside.clone()))
+            .is_ok());
+        for changed in [&covering, &swapped] {
+            assert!(view
+                .verify_approach(&approach, &control, changed, || panic!("unsafe"))
+                .is_err());
+        }
+        assert!(view
+            .verify_approach(&approach, &control, &beside, || Ok(covering))
+            .is_err());
+        assert!(view
+            .verify_approach(&approach, &control, &beside, || Err(STALE.into()))
+            .is_err());
+    }
+
+    #[test]
+    fn a_stable_focus_ring_just_outside_a_button_can_settle() {
+        let (view, mut bgra) = fixture(1, 200, 200, 200);
+        let point = (-100, 91);
+        let patch = view.patch(point).unwrap();
+        let before = crop(&view, &patch, &bgra);
+        let button = RectDto {
+            x: -110,
+            y: 81,
+            width: 20,
+            height: 20,
+        };
+        for y in 86..110 {
+            for x in 88..112 {
+                if !(90..110).contains(&x) || !(88..108).contains(&y) {
+                    let i = (200 * y + x) * 4;
+                    bgra[i..i + 3].fill(210);
+                }
+            }
+        }
+        let control = Node {
+            name: "Tides".into(),
+            role: "button",
+            rect: button,
+            ..Default::default()
+        };
+        let changed = crop(&view, &patch, &bgra);
+        let approach = Approach {
+            point,
+            patch,
+            pixels: before,
+        };
+        assert!(!view.matches(&approach.patch, &changed, Some(button), false));
+        assert!(view
+            .verify_approach(&approach, &control, &changed, || Ok(changed.clone()))
+            .is_ok());
     }
 
     #[test]
