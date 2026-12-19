@@ -3,7 +3,9 @@ package nl.bartvandermeeren.dudan.desktop.live
 import java.awt.Rectangle
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.channels.toList
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.supervisorScope
@@ -12,6 +14,21 @@ import nl.bartvandermeeren.dudan.desktop.liveText
 
 enum class PlannerStage { Direct, Plan, Select, Verify }
 internal data object RequestReplan : LiveCommand
+
+// Three times measured p95 time to first text, rounded up to 100 ms.
+// Fast checks 565 ms (n=29), direct plans 1,307 ms (n=246), reviews 1,499 ms (n=8).
+// Selection uses the same fast model as the step check.
+internal enum class StepDeadline(val limitMs: Long) {
+    FAST_VERIFY(1_700), SELECT(1_700), PARALLEL_PLAN(4_000), GOAL_REVIEW(4_500);
+
+    suspend fun <T : Any> await(started: Long, block: suspend () -> T): T {
+        fun elapsedMs() = (System.nanoTime() - started) / 1_000_000L
+        return withTimeoutOrNull(limitMs - elapsedMs()) { block() }
+            ?: throw StepTimedOut(this, elapsedMs())
+    }
+}
+
+private class StepTimedOut(val deadline: StepDeadline, val elapsedMs: Long) : Exception()
 
 /** Per execution run. A plan describes outcomes, never reusable ids, coordinates or permission to act. */
 internal class LiveExecutor(
@@ -43,6 +60,8 @@ internal class LiveExecutor(
     private var repeatedFailure = false
     val needsReasoning get() = issue?.let { it.reason.isPlanningFailure() || repeatedFailure } == true
     var missedAnnotation = false
+    var needsFreshFrame = false
+        private set
     var completionVerified = false
         private set
     var literalAppeared = false
@@ -236,6 +255,29 @@ internal class LiveExecutor(
         discarded: () -> Boolean = { false },
         execute: suspend (PlannerEvent.Command) -> Unit,
     ): Boolean {
+        needsFreshFrame = false
+        return try {
+            stepOnView(screen, prefs, focus, observe, discarded, execute)
+        } catch (timeout: StepTimedOut) {
+            currentCoroutineContext().ensureActive()
+            currentCoroutineContext()[GoalExecution]?.checkCurrent()
+            // No proposal was authorized. Keep the input and its before-view pending
+            // for the next observation, subject to the normal stall and call bounds.
+            needsFreshFrame = true
+            LiveTrace.current()?.event("planner.deadline", "reason" to timeout.deadline.name.lowercase(),
+                "elapsedMs" to timeout.elapsedMs, "limitMs" to timeout.deadline.limitMs, "iteration" to screen.iteration)
+            true
+        }
+    }
+
+    private suspend fun stepOnView(
+        screen: PlannerRequest,
+        prefs: LivePrefs,
+        focus: LiveInputTarget?,
+        observe: (PlannerRequest, LivePrefs, PlannerEvent) -> Unit,
+        discarded: () -> Boolean,
+        execute: suspend (PlannerEvent.Command) -> Unit,
+    ): Boolean {
         progress.outcomes.begin(screen.goal.substringBefore("\nAlready done:"))
         // A self-reported effect on an unchanged view cannot renew the task budget.
         observation = listOf(screen.frame.foregroundHwnd, screen.frame.activeWindow,
@@ -291,9 +333,20 @@ internal class LiveExecutor(
         }
         if (proof != null || (literalAppeared && !planner.reusePlan)) pending = ""
         val fast = prefs.copy(plannerModel = LivePrefs.DEFAULT_DECISION_MODEL, plannerReasoningEffort = "none")
+        suspend fun auxiliary(req: PlannerRequest, model: LivePrefs, deadline: StepDeadline): List<PlannerEvent> {
+            val started = System.nanoTime()
+            val events = planner.openStream(req, model, budget)
+            try {
+                return deadline.await(started) { events.toList() }
+            } finally {
+                // In particular, never accept a partial verdict or a late completion.
+                events.cancel()
+            }
+        }
         suspend fun check(check: PlannerRequest, model: LivePrefs): List<PlannerEvent> {
             count(check.stage)
-            val events = planner.streamPlan(check, model, budget).toList()
+            val deadline = if (check.stepCheck) StepDeadline.FAST_VERIFY else StepDeadline.GOAL_REVIEW
+            val events = auxiliary(check, model, deadline)
             events.forEach { if (it !is PlannerEvent.Command) observe(check, model, it) }
             return events
         }
@@ -359,7 +412,8 @@ internal class LiveExecutor(
             supervisorScope {
                 // Both requests use this observation. Buffer proposals until the fast check
                 // returns. No controller callbacks run concurrently.
-                val events = planner.directStream(request, prefs, budget)
+                val started = System.nanoTime()
+                val events = planner.openStream(request, prefs, budget)
                 var socket = false
                 var backgroundDrain = false
                 // Never wait on a stale plan for the next observation. Only the controller
@@ -390,7 +444,15 @@ internal class LiveExecutor(
                             return@supervisorScope
                         }
                     }
-                    for (event in events) {
+                    // Either transport can carry the proposal. The deadline runs from
+                    // launch, including time spent waiting for its parallel verifier.
+                    // It bounds only the wait for a usable proposal, never input delivery.
+                    val iterator = events.iterator()
+                    while (true) {
+                        val available = if (checks == null) iterator.hasNext()
+                            else StepDeadline.PARALLEL_PLAN.await(started) { iterator.hasNext() }
+                        if (!available) break
+                        val event = iterator.next()
                         if (event !is PlannerEvent.Command) {
                             if (event is PlannerEvent.FirstToken) socket = event.transport == "ws"
                             observe(request, prefs, event)
@@ -452,7 +514,7 @@ internal class LiveExecutor(
             sourceJpeg = request.sourceJpeg.takeIf { request.inspectedRegion != null })
         count(select.stage)
         val (choices, checks) = coroutineScope {
-            val proposal = async { planner.streamPlan(select, fast, budget).toList() }
+            val proposal = async { auxiliary(select, fast, StepDeadline.SELECT) }
             val checks = stepCheck?.let { check(it, fast) }
             proposal.await() to checks
         }

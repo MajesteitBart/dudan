@@ -2818,7 +2818,8 @@ class LiveSessionController(
     // let the window settle without spending the executor's failure budget on each frame.
     private suspend fun readStableScreen(run: PlannerRunState): Pair<HelperFrame, UiElementListResult?> {
         val deadline = System.nanoTime() + 1_000_000_000L
-        var allowStream = true
+        var allowStream = !run.executor.needsFreshFrame
+        if (!allowStream) controls.invalidateScreen()
         while (true) {
             try {
                 return observePlannerScreen(run, allowStream)

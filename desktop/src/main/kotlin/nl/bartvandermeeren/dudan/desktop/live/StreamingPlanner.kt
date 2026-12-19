@@ -143,7 +143,7 @@ class StreamingPlanner(
         .build()
 
     private val wsLock = Mutex()
-    private val directStreams = SupervisorJob()
+    private val activeStreams = SupervisorJob()
     @Volatile private var cacheSession = UUID.randomUUID()
     @Volatile private var activeSocket: PersistentResponsesSocket? = null
     @Volatile private var activeWsKey: Pair<String, String>? = null
@@ -197,7 +197,7 @@ class StreamingPlanner(
     }
 
     internal fun disconnect() {
-        directStreams.cancelChildren()
+        activeStreams.cancelChildren()
         val sock = activeSocket
         activeSocket = null
         activeWsKey = null
@@ -241,20 +241,21 @@ class StreamingPlanner(
         }
     }
 
-    // The foreground consumer owns cancellation until it hands off a slow socket
-    // tail. Keep the generation and trace context, and the original request deadlines.
-    internal suspend fun directStream(
+    // The consumer owns cancellation until it hands off a slow socket tail.
+    // Keep generation and trace context. A blocked provider cannot hold the caller
+    // past its step deadline while the transport unwinds on the IO dispatcher.
+    internal suspend fun openStream(
         request: PlannerRequest, prefs: LivePrefs, budget: PlannerCallBudget,
     ): ReceiveChannel<PlannerEvent> {
         val context = currentCoroutineContext()
         context.ensureActive()
-        return streamPlan(request, prefs, budget).produceIn(CoroutineScope(context + directStreams))
+        return streamPlan(request, prefs, budget).produceIn(CoroutineScope(context + activeStreams))
     }
 
     // Only the transport keeps working. No references to the controller, its input
     // callbacks or a future turn's channel are available to this consumer.
     internal fun discardTail(events: ReceiveChannel<PlannerEvent>) {
-        CoroutineScope(directStreams + Dispatchers.IO).launch {
+        CoroutineScope(activeStreams + Dispatchers.IO).launch {
             try {
                 while (events.receiveCatching().isSuccess) Unit
             } finally {
