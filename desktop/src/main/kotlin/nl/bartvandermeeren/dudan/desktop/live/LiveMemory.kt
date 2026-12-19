@@ -17,6 +17,7 @@ internal class LiveMemory {
     // a late result cannot put old screen contents into the next task.
     class Task {
         @Volatile var sendingMessage = false
+        @Volatile var dictating = false
         @Volatile var source: HelperFrame? = null
         @Volatile var notes: String = ""
         @Volatile var openQuestion: String = ""

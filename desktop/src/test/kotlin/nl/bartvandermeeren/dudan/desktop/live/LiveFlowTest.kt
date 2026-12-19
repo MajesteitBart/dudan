@@ -395,20 +395,66 @@ class LiveFlowTest {
         }
     }
 
-    @Test fun jevSeesAnOpenQuestionThroughAnAsideButNeverAfterTheAnswer() {
-        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
-        val intents = listOf("instruction", "other_person", "refinement", "instruction")
+    private fun scriptedJev(reply: (JsonObject) -> String): DecisionBackend {
         val backend = DecisionGate(OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             val body = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
-            val choice = intents[requests.size]
-            requests += body.getValue("state").jsonObject
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
-                .body(body.jevReply(choice).toResponseBody()).build()
+                .body(reply(body).toResponseBody()).build()
         }.build())
-        val gate = object : DecisionBackend {
+        return object : DecisionBackend {
             override suspend fun evaluate(input: DecisionInput, prefs: LivePrefs) =
                 backend.evaluate(input, prefs.copy(typeSafeApiKey = "fixture-direct"))
+        }
+    }
+
+    @Test fun aNewSentenceCanContinueFinishedDictationWithoutBecomingACommand() {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val gate = scriptedJev { body ->
+            requests += body
+            when (requests.size) {
+                1 -> body.jevReply("dictation")
+                2 -> body.jevReply("no_match", probability = 0.59)
+                3 -> """{"answers":[{"name":"route","type":"choice","choice":"Dictate","probability":0.95}]}"""
+                4 -> body.jevReply("instruction")
+                else -> body.jevReply("other_person", addressed = 0.01)
+            }
+        }
+        val helper = FakeLiveHelper()
+        journey(helper, gate = gate) { live, script, speech ->
+            val session = live.conversation
+            script.responses.add("type \"The survey begins tomorrow.\"")
+            script.responses.add("done \"First sentence entered\"")
+            speech.finish("Enter this sentence here: The survey begins tomorrow.")
+            until { session.state.value.reply == "First sentence entered" }
+            script.responses.add("type \" Open the second envelope.\"")
+            script.responses.add("done \"Second sentence entered\"")
+            speech.finish("Open the second envelope.")
+            until { session.state.value.reply == "Second sentence entered" }
+            assertEquals(JsonPrimitive(true), requests[1].getValue("state").jsonObject["previousWasDictation"])
+            assertTrue("preceding task was dictation" in requests[2].requiredText("input"))
+            assertTrue("Continue dictation" in script.plans.last())
+            assertTrue("The survey begins tomorrow." in script.plans.last())
+            assertTrue("Open the second envelope." in script.plans.last())
+            assertEquals(listOf("type:The survey begins tomorrow.", "type: Open the second envelope."),
+                helper.actions.filter { it.startsWith("type:") })
+            assertFalse(helper.actions.any { it.startsWith("launch:") })
+            script.responses.add("ask \"Which batch?\"")
+            speech.finish("Compare the measurements")
+            until { session.state.value.pendingQuestion == "Which batch?" }
+            speech.finish("Sam, see you later.")
+            until { requests.size == 5 && session.state.value.thinking == 0 }
+            assertEquals(JsonPrimitive(false), requests.last().getValue("state").jsonObject["previousWasDictation"])
+        }
+    }
+
+    @Test fun jevSeesAnOpenQuestionThroughAnAsideButNeverAfterTheAnswer() {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val intents = listOf("instruction", "other_person", "refinement", "instruction")
+        val gate = scriptedJev { body ->
+            val choice = intents[requests.size]
+            requests += body.getValue("state").jsonObject
+            body.jevReply(choice)
         }
         journey(FakeLiveHelper(), gate = gate) { live, script, speech ->
             val session = live.conversation

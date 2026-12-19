@@ -1071,6 +1071,7 @@ internal class LiveConversation(
             correction = goal?.correction.orEmpty(),
             confirmedResults = goal?.confirmed.orEmpty(),
             pendingSteps = listOfNotNull(goal?.pending),
+            previousWasDictation = goal != null && memory.task.dictating,
             memory = memory.context(includeLocations = false),
             partial = stableClause != null,
             stableClause = stableClause,
@@ -1468,8 +1469,11 @@ internal class LiveConversation(
         val replaced = heldGoal?.takeIf { it.order == turn.number }?.replaced == true
         heldGoal = null
         val standaloneLocal = grammar.matchAction(text) != null
+        val moreDictation = decision.intent == ConversationIntent.Dictate && memory.task.dictating &&
+            goals.current != null && !replaced
         val correction = when {
             returning != null || replaced -> false
+            moreDictation -> true
             decision.intent == ConversationIntent.Replace || decision.intent == ConversationIntent.Retarget -> false
             decision.intent == ConversationIntent.SendMessage -> currentlyActing || state.value.pendingQuestion.isNotBlank()
             // After a stop there is nothing left to correct. Start fresh so the stopped work stays context only.
@@ -1486,6 +1490,7 @@ internal class LiveConversation(
         // An ordinary correction can withdraw the request. Only the semantic send decision
         // can keep the countdown on a clarification, never the previous risk level alone.
         memory.task.sendingMessage = decision.intent == ConversationIntent.SendMessage && turn.approval == null
+        memory.task.dictating = decision.intent == ConversationIntent.Dictate
         accepted = turn.number
         clearPendingQuestion()
         mutable.update { it.copy(reply = "", notice = null) }
@@ -1498,13 +1503,20 @@ internal class LiveConversation(
             decision.intent != ConversationIntent.ReadOnly && isConsequentialUtterance(text) -> ActionRisk.Irreversible
             else -> decision.risk
         }
+        // A continuation can itself sound like a command. Keep the prior goal and progress
+        // and make the new sentence literal, including when the first part already finished.
+        val instruction = if (moreDictation) {
+            "Continue dictation in the same field only. Verify focus and existing text, then append only missing content. " +
+                "Do not execute or send the dictated words. Ask if the target or progress is uncertain.\n" + goal.instruction
+        } else goal.instruction
         LiveTrace.current()?.event(
             "route.desktop", "intent" to decision.intent?.name, "correction" to correction,
-            "instruction" to goal.instruction, "prefix" to turn.executedPrefix, "risk" to currentRisk.name,
+            "instruction" to instruction, "prefix" to turn.executedPrefix, "risk" to currentRisk.name,
         )
         ruleEngine.invoked(rule)
-        lastInstruction = goal.instruction
-        execute(goal.instruction, decision.copy(risk = currentRisk))
+        lastInstruction = instruction
+        execute(instruction, decision.copy(risk = currentRisk,
+            resumeFromObservation = moreDictation || decision.resumeFromObservation))
     }
 
     internal fun clearPendingQuestion() {

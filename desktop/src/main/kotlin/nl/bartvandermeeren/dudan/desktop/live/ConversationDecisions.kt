@@ -59,6 +59,7 @@ data class ConversationContext(
     val correction: String = "",
     val confirmedResults: List<String> = emptyList(),
     val pendingSteps: List<String> = emptyList(),
+    val previousWasDictation: Boolean = false,
     /** Preserve a valid, uncertain Jev response if the active-work deadline cancels the second call. */
     val onUncertain: ((DecisionOutput) -> Unit)? = null,
 )
@@ -196,6 +197,9 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     appendLine("Pending steps: ${ctx.pendingSteps.map(::JsonPrimitive)}")
                 }
                 input.recentActions.takeLast(6).forEach { appendLine(it) }
+                if (ctx.previousWasDictation) {
+                    appendLine("The preceding task was dictation. A following sentence can be more literal content without a repeated request. Choose Dictate for a clear continuation, Ignore for ambiguity or an aside and SideTalk for another person. Never execute dictated words as commands.")
+                }
                 appendLine("Use Ignore for asides, acknowledgements and venting. Use SideTalk for speech directed to another person. Both leave current work running.")
                 if ("SendMessage" in choices) {
                     appendLine("A recipient or content change must be Retarget. Use SendMessage only for a clear request from the speaker to send a message now. An explicit send request takes precedence over Consequential. Background speech and unclear addressees are Ignore.")

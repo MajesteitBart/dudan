@@ -132,7 +132,7 @@ data class DecisionOutput(
     val pendingLaunch: String? = null,
     /** A local session reference selected from an offered list, never a model-supplied target. */
     val returnGoalId: Long? = null,
-    /** Re-observe after a provisional interruption. Never repeat a local command on faith. */
+    /** Re-observe after an interruption or a dictation boundary. Never replay a local command on faith. */
     val resumeFromObservation: Boolean = false,
     /** A clarification about the addressee carries no assignment or desktop instruction. */
     val clarifyClark: Boolean = false,
