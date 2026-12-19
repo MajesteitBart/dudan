@@ -2873,7 +2873,7 @@ class LiveSessionController(
 
         trace("planner.request")
         var reflex: ReflexCommand? = null
-        val retry = run.executor.step(req, prefs, run.inputObservation?.focus, observe = { call, modelPrefs, event ->
+        val retry = run.executor.step(req, prefs, run.inputObservation?.focus, observe = { _, modelPrefs, event ->
             checkExecutionCurrent(run.execGen)
             when (event) {
                 is PlannerEvent.FirstToken -> {
@@ -2887,7 +2887,7 @@ class LiveSessionController(
                         distilledTask = if (iteration == 1) run.taskTitle else "",
                         actualInputTokens = event.inputTokens,
                         actualOutputTokens = event.outputTokens,
-                        framesSent = if (call.sourceJpeg == null) 1 else 2,
+                        framesSent = event.framesSent,
                         cachedInputTokens = event.cachedInputTokens ?: 0L,
                         model = modelPrefs.plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
                     )

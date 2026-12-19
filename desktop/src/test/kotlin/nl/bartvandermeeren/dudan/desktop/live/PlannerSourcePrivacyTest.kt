@@ -1,0 +1,94 @@
+package nl.bartvandermeeren.dudan.desktop.live
+
+import java.net.InetAddress
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.Script
+import okhttp3.OkHttpClient
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.*
+import org.junit.Test
+
+class PlannerSourcePrivacyTest {
+    private val script = Script()
+    private val gate = EgressGate()
+    private val planner = StreamingPlanner(
+        OkHttpClient.Builder().addInterceptor(script).build(), preferWebSocket = false, egress = gate,
+    )
+    private val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+
+    @Test fun expiredSourceIsOmittedWithItsCaptionButNotesAndCurrentViewReachThePlanner() = runBlocking {
+        val task = LiveMemory.Task()
+        val original = HelperFrame(frameId = 1, activeWindow = "Archive", jpegB64 = "original").asMaskedFixture()
+        task.source = original
+        task.remember("Offer valid until Friday")
+        val current = original.copy(frameId = 9000, activeWindow = "Draft", jpegB64 = "current")
+        val request = PlannerRequest(
+            "Draft the offer", current, emptyList(), emptyList(), 12,
+            taskNotes = task.notes, sourceJpeg = task.sourceFor(current),
+        )
+        assertEquals(original.jpegB64, request.sourceJpeg)
+        // The reference was still eligible when the request was built. Age it out before dispatch.
+        repeat(8192) { original.copy(frameId = it + 2L, jpegB64 = "other-$it").asMaskedFixture() }
+        current.asMaskedFixture()
+        assertThrows(HelperCaptureBlockedException::class.java) { FramePrivacy.requireMasked(original.jpegB64) }
+        script.responses.add("ask \"Which recipient?\"")
+        val events = planner.streamPlan(request, prefs).toList()
+        assertEquals(1, (events.last() as PlannerEvent.Complete).framesSent)
+        assertEquals(listOf(listOf("current")), script.images)
+        assertTrue(task.notes in script.plans.single())
+        assertFalse("original source" in script.plans.single())
+        assertEquals(1, gate.entries().count { it.kind == EgressKind.Image })
+    }
+
+    @Test fun missingProofForTheCurrentViewStillBlocksBeforeAnySubmission() {
+        val request = PlannerRequest(
+            "Draft the offer", HelperFrame(jpegB64 = "never-authorized"), emptyList(), emptyList(), 1,
+            sourceJpeg = "missing-source", taskNotes = "Offer valid until Friday",
+        )
+        assertThrows(HelperCaptureBlockedException::class.java) {
+            runBlocking { planner.streamPlan(request, prefs).toList() }
+        }
+        assertTrue(script.images.isEmpty())
+        assertTrue(gate.entries().isEmpty())
+    }
+
+    @Test fun socketSendsOnlyOnePlanWithoutAnUnprovenReference() = runBlocking {
+        val sent = CopyOnWriteArrayList<String>()
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    sent += text
+                    webSocket.send("""{"type":"response.completed","response":{"status":"completed"}}""")
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                }
+            }))
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            val socket = StreamingPlanner(OkHttpClient(), egress = gate)
+            val current = HelperFrame(jpegB64 = "fresh-view").asMaskedFixture()
+            val request = PlannerRequest(
+                "Draft the offer", current, emptyList(), emptyList(), 1,
+                sourceJpeg = "missing-source", taskNotes = "Offer valid until Friday",
+            )
+            try {
+                val local = prefs.copy(plannerBaseUrl = server.url("/v1").toString())
+                val events = withTimeout(5_000) { socket.streamPlan(request, local).toList() }
+                assertEquals("ws", (events.last() as PlannerEvent.Complete).transport)
+                val payload = sent.single()
+                assertTrue("fresh-view" in payload && request.taskNotes in payload)
+                assertFalse("missing-source" in payload || "original source" in payload)
+                assertEquals(1, gate.entries().count { it.kind == EgressKind.Image })
+            } finally {
+                socket.close()
+            }
+        }
+    }
+}

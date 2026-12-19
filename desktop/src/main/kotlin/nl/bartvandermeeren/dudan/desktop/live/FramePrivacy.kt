@@ -58,6 +58,22 @@ internal object FramePrivacy {
         }
     }
 
+    // EgressGate checks the exact encoded payload before either transport sends it. A reference
+    // can age out even during payload construction. Rebuild only on that local refusal, before
+    // dispatch. The current view and native close-ups always require their own proofs.
+    fun <T> submitPlan(request: PlannerRequest, submit: (PlannerRequest) -> T): T {
+        try {
+            return submit(request)
+        } catch (blocked: HelperCaptureBlockedException) {
+            val source = request.sourceJpeg ?: throw blocked
+            if (request.readOnly || request.inspectedRegion != null) throw blocked
+            val key = digest(source)
+            if (synchronized(proofs) { key in proofs }) throw blocked
+            LiveTrace.current()?.event("privacy.source_dropped", "iteration" to request.iteration)
+            return submit(request.copy(sourceJpeg = null))
+        }
+    }
+
     fun trace(frame: HelperFrame, span: TraceSpan?) {
         span?.event("privacy.frame", "frame" to frame.frameId, "maskedRegions" to frame.maskedRegions,
             "width" to frame.imageWidth, "height" to frame.imageHeight, "wholeScreen" to frame.wholeScreen)
