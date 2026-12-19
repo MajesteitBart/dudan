@@ -670,6 +670,9 @@ class LiveExecutorTest {
         assertNotNull(evidence.changedRegion(after))
         assertNull(evidence.confirmedFocus(PlannerRequest("Show titles", after, emptyList(), emptyList(), 2)))
         assertNull(evidence.changedRegion(after.copy(foregroundHwnd = 2)))
+        val drag = LiveActionEvidence(before, LiveCommand.Drag(60, 110, 120, 110), null, null)
+        assertFalse(drag.gestureVisible(before.copy(jpegB64 = image(480), cursorX = 120, cursorY = 110)))
+        assertTrue(drag.gestureVisible(after))
     }
 
     @Test fun selectorCanRequestANewPlanAndAskBeforeActing() {

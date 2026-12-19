@@ -3096,9 +3096,11 @@ class LiveSessionController(
                 return
             }
         }
-        if (conversation.active && (cmd is LiveCommand.Done || cmd == LiveCommand.Stop) &&
+        val uncheckedFinish = cmd is LiveCommand.Done && run.task.plannerProgress.delivered > 0 &&
+            !run.executor.completionVerified
+        val bareFinish = conversation.active && (cmd is LiveCommand.Done || cmd == LiveCommand.Stop) &&
             run.lastInput == null && !run.executor.completionVerified && run.lastMessageText.isNullOrBlank() && !run.drewAnnotation
-        ) {
+        if (uncheckedFinish || bareFinish) {
             LiveTrace.current()?.event("command.skipped", "reason" to "unverified_completion")
             // A bare completion cannot establish that a requested action happened.
             if (cmd == LiveCommand.Stop) {
@@ -3197,6 +3199,7 @@ class LiveSessionController(
             }
             LiveCommand.Stop -> {
                 run.finished = true
+                run.lastMessageText = null
                 run.finalCaption = liveText("Stopped before I could verify the result.", "Gestopt voordat ik het resultaat kon controleren.")
                 run.discardRemainingInTurn = true
             }

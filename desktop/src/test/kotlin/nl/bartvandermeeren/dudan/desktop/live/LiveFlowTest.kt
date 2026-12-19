@@ -895,12 +895,25 @@ class LiveFlowTest {
 
     @Test fun drawingUsesMappedNativeStrokesThenInspectsTheResult() {
         val base = FakeLiveHelper(capabilities = setOf("stroke", "authorize_turn"))
+        val frames = (0..2).map { strokes ->
+            val canvas = java.awt.image.BufferedImage(1280, 720, java.awt.image.BufferedImage.TYPE_INT_RGB)
+            val brush = canvas.createGraphics()
+            try {
+                if (strokes >= 1) brush.drawPolyline(intArrayOf(100, 110, 90), intArrayOf(100, 120, 140), 3)
+                if (strokes == 2) brush.drawLine(90, 140, 100, 100)
+            } finally {
+                brush.dispose()
+            }
+            val bytes = java.io.ByteArrayOutputStream()
+            javax.imageio.ImageIO.write(canvas, "jpg", bytes)
+            java.util.Base64.getEncoder().encodeToString(bytes.toByteArray())
+        }
         val helper = object : LiveHelper by base {
             override suspend fun guardedSnapshot(
                 gen: Long, maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
                 crop: HelperRect?, leaseSteps: Int?, allowHwndChange: Boolean?,
             ): HelperFrame = base.guardedSnapshot(gen, maxWidth, quality, includeWindows, monitor, crop, leaseSteps, allowHwndChange)
-                .copy(jpegB64 = "stroke" + base.actions.count { it.startsWith("stroke:") }).asMaskedFixture()
+                .copy(jpegB64 = frames[base.actions.count { it.startsWith("stroke:") }]).asMaskedFixture()
         }
         journey(helper) { live, script, speech ->
             script.verdicts.add("done \"verified\"")
@@ -913,6 +926,8 @@ class LiveFlowTest {
             assertEquals(listOf("stroke:-2360,200 -2340,240 -2380,280", "stroke:-2380,280 -2360,200"),
                 base.actions.filter { it.startsWith("stroke:") })
             assertTrue("stroke x1" in script.plans.first())
+            assertEquals(2, script.checks.size)
+            assertTrue(script.checks.all { "Image 1 is before the gesture" in it })
             assertEquals(3, script.plans.size)
             assertFalse(base.actions.any { it.startsWith("type:") })
         }

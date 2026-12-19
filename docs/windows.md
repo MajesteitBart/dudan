@@ -109,7 +109,7 @@ Under **Advanced**, **Start with Terra** lets Live try the first desktop steps w
 
 Live drops a missing transcript after three seconds. If three transcripts in a row go missing or the connection drops, Live can reconnect once in 30 seconds. When the bar says it’s listening again, repeat any missed instruction. Live never replays the audio. Local troubleshooting files `live-timing.log` and `live-timing.previous.log` in the profile record session events, stage timings and counts. Each rolls over at about 256 KiB. They omit speech, screen contents and window titles.
 
-If Live stops seeing progress or the planner times out, it tells you how many actions it could verify. In a hands-free conversation, say “continue” to have Live check the current screen and pick up the unfinished work. A new task or ending screen sharing clears the checkpoint.
+After acting, Live checks a fresh screen against the whole request before reporting completion. For a drag or drawing stroke, it compares the views before and after the gesture. If Live stops seeing progress or the planner times out, it tells you how many actions it could verify. In a hands-free conversation, say “continue” to have Live check the current screen and pick up the unfinished work. A new task or ending screen sharing clears the checkpoint.
 
 Live stops a desktop task after 512 planner calls, including checks and retries. At that limit, start a new task for the remaining work. There is no session spending limit. Live settings show the session's planner calls, screenshots sent and estimated cost. The estimate uses local rates and can differ from your provider's bill. Stop Live when you're finished.
 

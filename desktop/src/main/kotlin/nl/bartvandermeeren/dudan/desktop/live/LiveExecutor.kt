@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
+import java.awt.Rectangle
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.produceIn
@@ -21,8 +22,7 @@ internal class LiveExecutor(
     private var pending = if (resuming) progress.unverified else ""
     private var evidence: LiveActionEvidence? = null
     private var finalFocus = false
-    private var gestureBefore: HelperFrame? = null
-    private var expectedCursor: Pair<Int, Int>? = null
+    private var gesture: LiveActionEvidence? = null
     private var waitedForGesture = false
     private var skippedLines = 0
     private var lastKey: Pair<Long, String>? = null
@@ -75,11 +75,10 @@ internal class LiveExecutor(
         keyCount = if (key != null && key == lastKey) keyCount + 1 else 1
         lastKey = key
         evidence = LiveActionEvidence(frame, event.command, target, focused, controls, focus)
-        gestureBefore = when (event.command) {
-            is LiveCommand.Drag, is LiveCommand.Stroke, is LiveCommand.Move -> frame
+        gesture = when (event.command) {
+            is LiveCommand.Drag, is LiveCommand.Stroke, is LiveCommand.Move -> evidence
             else -> null
         }
-        expectedCursor = (event.command as? LiveCommand.Move)?.let { frame.toScreenPoint(it.x, it.y) }
         waitedForGesture = false
         skippedLines = 0
         finalFocus = false
@@ -158,22 +157,19 @@ internal class LiveExecutor(
         if (!complete && !partial) {
             if (verdict is LiveCommand.Say && verdict.text == "failed") {
                 pending = ""
-                gestureBefore = null
-                expectedCursor = null
+                gesture = null
             }
             recordFailure(ExecutionIssue.rejected("verification_failed", last))
             return Check.Retry
         }
         val report = verdict as? ProgressReport
-        val cursorChanged = expectedCursor != null && gestureBefore?.let { it.cursorX to it.cursorY } != expectedCursor
-        if (last.isNotEmpty() && (progress.inputView != observation || cursorChanged)) {
+        if (last.isNotEmpty() && (progress.inputView != observation || gesture?.command is LiveCommand.Move)) {
             // A proposed label can claim more than the action did. Keep only the verifier's
             // description, or a neutral reference to the checked input if none was given.
             verified(report?.observed ?: "Effect of input #${progress.delivered}", report?.remaining.orEmpty())
         }
         pending = ""
-        gestureBefore = null
-        expectedCursor = null
+        gesture = null
         if (complete) {
             if (issue?.uncertain != true) issue = null
             completionVerified = progress.delivered > 0 && issue == null
@@ -203,25 +199,18 @@ internal class LiveExecutor(
         literalAppeared = evidence?.literalAppeared(screen) == true
         if (proof != null) verified(proof)
         else if (literalAppeared && !planner.reusePlan) verified("Typed ${lastKey?.second}")
-        val before = gestureBefore
-        if (before != null) {
-            val cursor = expectedCursor
-            val visible = if (cursor != null) {
-                kotlin.math.abs(screen.frame.cursorX - cursor.first) <= 2 &&
-                    kotlin.math.abs(screen.frame.cursorY - cursor.second) <= 2
-            } else screen.frame.jpegB64.isNotBlank() && screen.frame.jpegB64 != before.jpegB64
-            if (!visible) {
-                LiveTrace.current()?.event("executor.verification", "verdict" to "gesture_unobserved")
-                if (!waitedForGesture) {
-                    waitedForGesture = true
-                    execute(PlannerEvent.Command(LiveCommand.Wait(150), "wait 150", 0))
-                } else {
-                    val question = liveText("I couldn't see the requested movement. What should I change?",
-                        "Ik zag de gevraagde beweging niet. Wat moet ik veranderen?")
-                    execute(PlannerEvent.Command(LiveCommand.AskUser(question), "ask", 0))
-                }
-                return false
+        val before = gesture?.before
+        if (gesture?.gestureVisible(screen.frame) == false) {
+            LiveTrace.current()?.event("executor.verification", "verdict" to "gesture_unobserved")
+            if (!waitedForGesture) {
+                waitedForGesture = true
+                execute(PlannerEvent.Command(LiveCommand.Wait(150), "wait 150", 0))
+            } else {
+                val question = liveText("I couldn't see the requested movement. What should I change?",
+                    "Ik zag de gevraagde beweging niet. Wat moet ik veranderen?")
+                execute(PlannerEvent.Command(LiveCommand.AskUser(question), "ask", 0))
             }
+            return false
         }
         if (finalFocus && issue == null && !screen.sendingMessage && evidence?.unchangedClick(screen, focus) == true) {
             val question = liveText("I couldn't see a change after that click. What should I do next?",
@@ -389,4 +378,26 @@ internal class LiveExecutor(
         commands.forEach { execute(it) }
         return false
     }
+}
+
+/** Veto an unchanged gesture area even if an unrelated part of the screen is animated.
+ * A change here still needs the verifier to compare the actual before/after result. */
+internal suspend fun LiveActionEvidence.gestureVisible(after: HelperFrame): Boolean {
+    if (command is LiveCommand.Move) {
+        val (x, y) = before.toScreenPoint(command.x, command.y)
+        return (after.cursorX != before.cursorX || after.cursorY != before.cursorY) &&
+            kotlin.math.abs(after.cursorX - x) <= 2 && kotlin.math.abs(after.cursorY - y) <= 2
+    }
+    if (after.jpegB64.isBlank() || after.jpegB64 == before.jpegB64) return false
+    // A moved window can change the crop. Compare the two views in the verifier.
+    if (!after.sameTargetAs(before)) return true
+    val points = when (command) {
+        is LiveCommand.Drag -> listOf(command.x1 to command.y1, command.x2 to command.y2)
+        is LiveCommand.Stroke -> command.points
+        else -> return false
+    }
+    val bounds = Rectangle(points.first().first, points.first().second, 1, 1)
+    points.forEach { (x, y) -> bounds.add(x, y) }
+    bounds.grow(32, 32)
+    return changedRegion(after, bounds, stride = 1) != null
 }

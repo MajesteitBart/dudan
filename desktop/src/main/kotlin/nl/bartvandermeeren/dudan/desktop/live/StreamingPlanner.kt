@@ -226,7 +226,9 @@ class StreamingPlanner(
             // Keep the task, rules, working notes and current view. Never replay streamed input.
             val compact = request.copy(
                 history = request.history.takeLast(2), windows = emptyList(), sessionSummary = "", stalled = true,
-                visualSummary = "", uiElements = request.uiElements.take(12), sourceJpeg = null,
+                visualSummary = "", uiElements = request.uiElements.take(12),
+                // A gesture check must keep both views, even in a compact request.
+                sourceJpeg = request.sourceJpeg.takeIf { request.stage == PlannerStage.Verify },
             )
             execution?.checkCurrent()
             streamOnce(compact, prefs, clock).collect { execution?.checkCurrent(); emit(it) }
@@ -755,7 +757,7 @@ class StreamingPlanner(
                 image(req.frame.jpegB64, normalizeImageDetail(req.imageDetail))
                 image(req.sourceJpeg, "high")
             } else {
-                req.sourceJpeg?.let { image(it, "low") }
+                req.sourceJpeg?.let { image(it, if (req.stage == PlannerStage.Verify) "high" else "low") }
                 image(req.frame.jpegB64, normalizeImageDetail(req.imageDetail))
             }
         }
