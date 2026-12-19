@@ -35,6 +35,8 @@ internal class LiveExecutor(
     private val calls = mutableMapOf<PlannerStage, Int>()
     var issue: ExecutionIssue? = null
         private set
+    private var repeatedFailure = false
+    val needsReasoning get() = issue?.let { it.reason.isPlanningFailure() || repeatedFailure } == true
     var missedAnnotation = false
     var completionVerified = false
         private set
@@ -56,7 +58,10 @@ internal class LiveExecutor(
     }
 
     fun recordFailure(problem: ExecutionIssue) {
-        if (issue?.uncertain != true) issue = problem
+        if (issue?.uncertain != true) {
+            repeatedFailure = problem.action.isNotBlank() && issue?.action == problem.action
+            issue = problem
+        }
         LiveTrace.current()?.event("executor.failure", "reason" to problem.reason, "uncertain" to problem.uncertain)
     }
 
@@ -242,6 +247,7 @@ internal class LiveExecutor(
             previousInput = pending,
             checkpoint = progress.checkpoint(),
             actionError = issue?.observation(),
+            stalled = screen.stalled || needsReasoning,
             imageDetail = if (changed != null) "high" else screen.imageDetail,
             history = buildList {
                 addAll(screen.history)
