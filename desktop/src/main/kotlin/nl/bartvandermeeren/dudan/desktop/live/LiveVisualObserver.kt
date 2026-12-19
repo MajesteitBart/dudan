@@ -1613,7 +1613,8 @@ class LiveVisualObserver internal constructor(
             // Snapshot requests carry the epoch in which they started. A delayed
             // stream packet can arrive in a new epoch, so check native copy time too.
             if (expectedActionEpoch != null && expectedActionEpoch < lastInputEpoch) return null
-            if (source == ObservationSource.StreamEvent && frame.tsMs <= lastInputAtMs) return null
+            val requestedHere = source == ObservationSource.TargetedSnapshot && expectedActionEpoch != null
+            if (!requestedHere && frame.tsMs <= lastInputAtMs) return null
             // Native IDs are allocated in capture order. A delayed stream JPEG must
             // never displace a newer targeted snapshot, or vice versa.
             if (latestObservation?.sessionGen == sessionGen &&

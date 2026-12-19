@@ -171,12 +171,21 @@ class LiveMorningJourneyTest {
         LiveHandoffTest().exercise(mock) {
             val helper = FakeLiveHelper(allWindows = listOf(HelperWindow(7, "Inbox", "Mail.exe")))
             helper.strictGenerations = true
+            // Match the native ordering across stream events and later question
+            // snapshots. A fixed frame ID would put new captures before the stream.
+            val captures = object : LiveHelper by helper {
+                private val sequence = java.util.concurrent.atomic.AtomicLong()
+                override suspend fun snapshot(
+                    maxWidth: Int, quality: Int, includeWindows: Boolean, monitor: Int?,
+                ) = helper.snapshot(maxWidth, quality, includeWindows, monitor)
+                    .copy(frameId = sequence.incrementAndGet(), tsMs = System.currentTimeMillis())
+            }
             val script = Script()
             val http = OkHttpClient.Builder().addInterceptor(script).build()
             val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture", confirmIrreversible = false)
             lateinit var speech: TranscriptReplay
             val live = LiveSessionController(
-                scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
+                scope, captures, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
                 prefsProvider = { prefs }, handoff = binding,
                 speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
@@ -196,10 +205,10 @@ class LiveMorningJourneyTest {
                 speech.finish("Deel scherm " + session.state.value.shareCode)
                 until { session.visuals.state.value.framesObserved > 0 }
                 val startFrames = session.visuals.state.value.framesObserved
-                val changed = helper.snapshot().copy(frameId = 50, tsMs = System.currentTimeMillis(), hash = "review-42")
+                val changed = captures.snapshot().copy(hash = "review-42")
                 helper._events.emit(HelperEvent.FrameChanged(changed))
                 until { session.visuals.state.value.framesObserved > startFrames }
-                assertEquals(50L, session.visuals.latestObservation()?.frameId)
+                assertEquals(changed.frameId, session.visuals.latestObservation()?.frameId)
                 val original = "Dudan open Mail and show overnight reviews"
                 speech.partial(original)
                 assertFalse(helper.actions.any { it.startsWith("focus:") })

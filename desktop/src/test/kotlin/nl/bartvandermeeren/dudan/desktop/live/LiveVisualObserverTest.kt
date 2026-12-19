@@ -1123,6 +1123,7 @@ class LiveVisualObserverTest {
         // The helper finished encoding this packet after the key was released.
         helper.emit(HelperEvent.FrameChanged(before.copy(frameId = 11, tsMs = 99)))
         runCurrent()
+        assertNull(observer.ingestFrame(before.copy(frameId = 11, tsMs = 100)))
         assertNull(observer.latestObservation())
         assertNull(observer.freshFrameIfRecent())
         assertNull(observer.planningCandidate(0))
