@@ -1765,7 +1765,10 @@ class LiveSessionController(
         var initialIssue: ExecutionIssue? = null
         if (!needsPlanner && !waitingForWindow && !step.bypassLocalAndDecision && riskIsSafe) {
             val matchedAction = grammar.matchAction(effectiveGoal)?.takeUnless { action ->
-                action.commands.any { it.requiresLiveApproval(false) || dictating && it !is LiveCommand.TypeText }
+                action.commands.any {
+                    it.requiresLiveApproval(false) ||
+                        dictating && (it !is LiveCommand.TypeText || it.text.any(Char::isISOControl))
+                }
             }
             if (matchedAction != null) {
                 try {
@@ -3081,12 +3084,12 @@ class LiveSessionController(
     }
 
     // A quoted instruction is data even if the planner proposes a shortcut or a handoff.
-    // The helper emits line breaks as text without a bare Enter that could submit a form.
+    // A newline becomes Shift+Enter in the helper. Only explicit formatting can request one.
     private fun allowsDictation(run: PlannerRunState, command: LiveCommand): Boolean = when (command) {
         is LiveCommand.TypeText -> when (run.dictationMode) {
             DictationMode.Paragraph -> command.text == "\n\n"
             DictationMode.Line -> command.text == "\n"
-            else -> command.text.none { it.isISOControl() && it != '\n' }
+            else -> command.text.none { it.isISOControl() }
         }
         is LiveCommand.Click, is LiveCommand.ClickElement, is LiveCommand.FocusWindow ->
             run.dictationMode == null || run.dictationMode == DictationMode.RequestedText
@@ -3094,10 +3097,12 @@ class LiveSessionController(
         else -> !isNativeInput(command)
     }
 
-    private fun stopDictation(run: PlannerRunState) {
+    private fun stopDictation(run: PlannerRunState, needsDocument: Boolean = false) {
         run.discardRemainingInTurn = true
         run.finished = true
-        run.askedQuestion = liveText("Which field should I type in?", "In welk veld moet ik typen?")
+        run.askedQuestion = if (needsDocument) liveText(
+            "Which document should I insert the break in?", "In welk document moet ik de regelafbreking invoegen?",
+        ) else liveText("Which field should I type in?", "In welk veld moet ik typen?")
         LiveTrace.current()?.event("command.skipped", "reason" to "dictation_only")
     }
 
@@ -3529,6 +3534,8 @@ class LiveSessionController(
                 cmd, frame, run.currentUiElements, resolvedElementPoint, run.actionGen, run.inputObservation,
             )
             if (run.dictating) {
+                if (cmd is LiveCommand.TypeText && '\n' in cmd.text && target?.role != "document")
+                    return stopDictation(run, needsDocument = true)
                 if ((cmd is LiveCommand.Click || cmd is LiveCommand.ClickElement) && target?.acceptsPlainText() != true)
                     return stopDictation(run)
                 if (cmd is LiveCommand.TypeText && target != null) {

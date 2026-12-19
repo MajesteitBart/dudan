@@ -61,13 +61,13 @@ Below the bar, a brief note shows whether Dudan picked up your request, needs mo
 
 If a detail is missing, Dudan asks for it, such as where to move a selection. If you repeat or rephrase the request, Jev can recognize that you still want the same task. Dudan can then check the shared screen for an answer or ask a more precise question. Repetition never gives permission to send a message.
 
-When Dudan asks what to type, say the text directly. You can mention Clark in the text, continue with another sentence, or ask for a line or paragraph break. To give Clark a separate assignment, address him with a new request.
+When Dudan asks what to type, say the text directly. You can mention Clark in the text or continue with another sentence. Dudan inserts line and paragraph breaks only when Windows identifies the field as a document. In other fields the same keystroke could submit a form, so Dudan asks which document to use. To give Clark a separate assignment, address him with a new request.
 
-If a pause splits your instruction, Dudan can keep the next clause with the original task. If it sounds like you might want to stop, Dudan pauses input and asks. Say “stop” to cancel immediately.
+If a pause splits your instruction, Dudan can keep the next clause with the original task. If it sounds like you might want to stop, Dudan pauses input and asks whether to stop. Say “yes” to cancel or “continue” to resume.
 
 You can change direction while Dudan works. “No, that’s fine” or a remark to someone else lets the task continue. “No, the other window” changes the target. Dudan can stop the old task and take a reversible step, such as switching windows, while you finish speaking. If you change the recipient during a send countdown, Dudan cancels the old countdown. The new recipient needs a fresh send request.
 
-Say “Stop” or “Wacht” to stop the task even if the connection drops. “Stop sharing” or “Stop met delen” also turns off screen access. If no decision service returns a valid answer within a second during active work, Dudan stops the task for safety. If a sentence first sounded like a correction and turns out to be an aside, Dudan checks the screen and continues the interrupted work. An old send approval stays cancelled.
+Say “Stop” to cancel the task or “Wacht” to pause input even if the connection drops. “Stop sharing” or “Stop met delen” also turns off screen access. If no decision service returns a valid answer within a second during active work, Dudan stops the task for safety. If a sentence first sounded like a correction and turns out to be an aside, Dudan checks the screen and continues the interrupted work. An old send approval stays cancelled.
 
 Try “Go back to the issue we were looking at.” Dudan looks for the same open window. If you switched tabs there, Dudan uses the earlier title and selected item to find your place. If the app kept your place, you can pick up where you left off. When Dudan can check the selected item, it tells you if that selection changed. Returning to a window never repeats the work you did there.
 
