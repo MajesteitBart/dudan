@@ -17,6 +17,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,6 +43,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -106,6 +109,8 @@ internal enum class StepDeadline(val limitMs: Long, private val model: String) {
             payload["service_tier"] == JsonPrimitive("priority") && payload["model"] == JsonPrimitive(model) &&
             (payload["reasoning"] as? JsonObject)?.get("effort") == JsonPrimitive("none")
 }
+
+private class MainFirstOutputTimeout : CancellationException()
 
 internal class StepTimedOut(val deadline: StepDeadline, val elapsedMs: Long) : Exception()
 
@@ -228,6 +233,7 @@ class StreamingPlanner(
         val budget: PlannerCallBudget?,
         private val queuedAt: Long,
         private val deadline: StepDeadline?,
+        private val mainIteration: Int?,
         private val scope: CoroutineScope,
         private val timeout: (StepTimedOut) -> Unit,
     ) {
@@ -238,6 +244,7 @@ class StreamingPlanner(
             private set
 
         private var firstOutputTimer: Job? = null
+        var retryingMain = false
 
         fun finishAttempt() {
             firstOutputTimer?.cancel()
@@ -251,13 +258,23 @@ class StreamingPlanner(
 
         // Use the actual outgoing fields, including any effort change on a compact retry.
         // Observe first text at the transport, even while the executor awaits another stream.
-        fun sent(payload: JsonObject, prefs: LivePrefs, bearer: String) {
-            val cap = deadline ?: return
+        suspend fun sent(payload: JsonObject, prefs: LivePrefs, bearer: String) {
+            val cap = deadline ?: if (mainIteration != null) StepDeadline.PARALLEL_PLAN else return
             if (firstToken.isCompleted || !cap.appliesTo(payload, prefs, bearer)) return
+            val attempt = currentCoroutineContext().job
             val sentAt = System.nanoTime()
             firstOutputTimer = scope.launch(Dispatchers.Default) {
                 delay(cap.limitMs - elapsedMs(sentAt))
-                if (!firstToken.isCompleted) timeout(StepTimedOut(cap, elapsedMs(sentAt)))
+                if (firstToken.isCompleted) return@launch
+                if (mainIteration == null) {
+                    timeout(StepTimedOut(cap, elapsedMs(sentAt)))
+                } else {
+                    LiveTrace.current()?.event("planner.deadline", "reason" to "main_ttft",
+                        "iteration" to mainIteration, "elapsedMs" to elapsedMs(sentAt),
+                        "limitMs" to cap.limitMs, "retry" to !retryingMain)
+                    // The second attempt stays under the original absolute and progress timers.
+                    if (!retryingMain) attempt.cancel(MainFirstOutputTimeout())
+                }
             }
         }
 
@@ -314,17 +331,29 @@ class StreamingPlanner(
     ): Flow<PlannerEvent> = channelFlow {
         val queuedAt = System.nanoTime()
         withContext(Dispatchers.IO) {
-            val clock = RequestClock(budget, queuedAt, deadline, this) { timeout ->
+            val main = deadline == null && !request.readOnly &&
+                (request.stage == PlannerStage.Direct || request.stage == PlannerStage.Plan)
+            val clock = RequestClock(budget, queuedAt, deadline, request.iteration.takeIf { main }, this) { timeout ->
                 // Release the consumer even if a blocked provider takes time to unwind.
                 this@channelFlow.close(timeout)
                 cancel()
             }
             val watchdog = launch(Dispatchers.Default) { clock.watch(request.iteration) }
-            try {
+            var emitted = false
+            suspend fun attempt() = coroutineScope {
                 streamWithRetry(request, prefs, clock).collect {
+                    emitted = true
                     clock.timing?.observe(it)
                     send(it)
                 }
+            }
+            try {
+                attempt()
+            } catch (timeout: MainFirstOutputTimeout) {
+                currentCoroutineContext().ensureActive()
+                if (emitted) throw timeout
+                clock.retryingMain = true
+                attempt()
             } finally {
                 watchdog.cancel()
                 clock.finishAttempt()
@@ -405,6 +434,12 @@ class StreamingPlanner(
     ) {
         val wsUrl = toResponsesWebSocketUrl(base)
         val key = wsUrl to bearer
+        // Under wsLock, retire the cancelled turn even if its acknowledgement arrived.
+        if (clock.retryingMain) {
+            activeSocket?.close()
+            activeSocket = null
+            activeWsKey = null
+        }
         var sock = activeSocket
         if (sock != null && sock.isOpen && activeWsKey == key && sock.isAwaitingCancelDrain) {
             // A terminal frame may already have been queued when the reader was cancelled.
@@ -648,7 +683,12 @@ class StreamingPlanner(
         val lineBuf = StringBuilder()
 
         clock.budget?.reserve()
-        val client = clock.timing?.let { streamClient.newBuilder().eventListener(it).build() } ?: streamClient
+        // SSE may be the only available transport. Do not reuse the stalled connection.
+        val freshPool = if (clock.retryingMain) ConnectionPool() else null
+        val client = if (freshPool == null && clock.timing == null) streamClient else streamClient.newBuilder().apply {
+            freshPool?.let { connectionPool(it) }
+            clock.timing?.let { eventListener(it) }
+        }.build()
         val (payload, call, frames) = FramePrivacy.submitPlan(request) { plan ->
             plan.requireGestureViews()
             val body = if (useChatCompletions) buildChatCompletionsBody(plan, prefs)
@@ -768,6 +808,7 @@ class StreamingPlanner(
             throw failure
         } finally {
             readerJob.complete()
+            freshPool?.evictAll()
             trace?.finish(outcome)
         }
 

@@ -121,15 +121,90 @@ class PlannerDeadlineTest {
     }
 
     // Keep the planner's normal configuration and route every HTTP exchange to loopback.
-    private fun stepFixture(block: suspend (MockWebServer, LivePrefs, StreamingPlanner) -> Unit) {
+    private fun stepFixture(
+        webSocket: Boolean = false,
+        block: suspend (MockWebServer, LivePrefs, StreamingPlanner) -> Unit,
+    ) {
         lateinit var local: MockWebServer
-        val client = OkHttpClient.Builder().addInterceptor { chain ->
+        val client = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY).dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String) = listOf(InetAddress.getByName("127.0.0.1"))
+        }).addInterceptor { chain ->
             chain.proceed(chain.request().newBuilder().url(local.url("/v1/responses")).build())
         }.build()
-        val planner = StreamingPlanner(client, preferWebSocket = false, reusePlan = false)
-        exercise(planner, timeoutMs = 9_000) { server, _ ->
+        val planner = StreamingPlanner(client, preferWebSocket = webSocket, reusePlan = false)
+        exercise(planner, timeoutMs = 12_000) { server, _ ->
             local = server
             block(server, LivePrefs(openAiApiKey = "fixture"), planner)
+        }
+    }
+
+    @Test fun silentMainPlannerCancelsTheWarmSocketAndRetriesOnceOnANewSocket() {
+        stepFixture(webSocket = true) { server, prefs, planner ->
+            val cancelled = CompletableDeferred<Unit>()
+            server.enqueue(socket { ws, text ->
+                if ("response.cancel" in text) cancelled.complete(Unit)
+                else ws.send("""{"type":"response.created","response":{"id":"first"}}""")
+            })
+            server.enqueue(socket { ws, _ -> ws.send(delta); ws.send(completed) })
+            assertTrue(planner.prewarm(prefs))
+            val executor = LiveExecutor(planner)
+            val sent = mutableListOf<String>()
+            val retry = executor.step(request, prefs, null, { _, _, _ -> }) { sent.add(it.rawLine) }
+            cancelled.await()
+            assertFalse(retry || executor.needsFreshFrame)
+            assertEquals(listOf("press right"), sent)
+            assertEquals(2, executor.budget.calls)
+            assertEquals(2, server.requestCount)
+            assertTrue(planner.isWebSocketWarm)
+        }
+    }
+
+    @Test fun secondSilentMainAttemptUsesNormalTimersWithoutAThirdRequest() {
+        stepFixture { server, prefs, planner ->
+            val delayMs = StepDeadline.PARALLEL_PLAN.limitMs + 300
+            server.enqueue(answer("press enter").setBodyDelay(delayMs, TimeUnit.MILLISECONDS))
+            server.enqueue(answer("press down").setBodyDelay(delayMs, TimeUnit.MILLISECONDS))
+            val trace = LiveTrace(CoroutineScope(currentCoroutineContext()), folder.root)
+            trace.start(prefs)
+            try {
+                withContext(trace.span(1)!!.context()) {
+                    val events = planner.streamPlan(request, prefs).toList()
+                    assertEquals(listOf("press down"), events.filterIsInstance<PlannerEvent.Command>().map { it.rawLine })
+                }
+            } finally { trace.stop("test")?.join() }
+            assertEquals(2, server.requestCount)
+            repeat(2) { assertEquals(0, server.takeRequest().sequenceNumber) }
+            val timeouts = trace.latest.value!!.resolve("events.jsonl").readLines().map { Json.parseToJsonElement(it).jsonObject }
+                .filter { it["event"] == JsonPrimitive("planner.deadline") && it["reason"] == JsonPrimitive("main_ttft") }
+            assertEquals(listOf(JsonPrimitive(true), JsonPrimitive(false)), timeouts.map { it["retry"] })
+        }
+    }
+
+    @Test fun nonPriorityMainPlannerWaitsOnItsOriginalConnection() {
+        stepFixture { server, prefs, planner ->
+            server.stream(answer("press down").setBodyDelay(StepDeadline.PARALLEL_PLAN.limitMs + 300, TimeUnit.MILLISECONDS))
+            val events = planner.streamPlan(request, prefs.copy(plannerServiceTier = "default")).toList()
+            assertEquals("press down", events.filterIsInstance<PlannerEvent.Command>().single().rawLine)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun firstTextDisarmsMainRetryEvenBeforeACommandIsComplete() {
+        stepFixture(webSocket = true) { server, prefs, planner ->
+            val first = CompletableDeferred<WebSocket>()
+            server.enqueue(socket { ws, _ ->
+                ws.send("""{"type":"response.output_text.delta","delta":"press "}""")
+                first.complete(ws)
+            })
+            coroutineScope {
+                val result = async { planner.streamPlan(request, prefs).toList() }
+                val ws = first.await()
+                delay(StepDeadline.PARALLEL_PLAN.limitMs + 300)
+                ws.send(delta.replace("press right", "down"))
+                ws.send(completed)
+                assertEquals("press down", result.await().filterIsInstance<PlannerEvent.Command>().single().rawLine)
+            }
+            assertEquals(1, server.requestCount)
         }
     }
 
