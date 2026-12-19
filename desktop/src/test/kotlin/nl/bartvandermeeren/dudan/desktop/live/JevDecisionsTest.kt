@@ -269,14 +269,49 @@ class JevDecisionsTest {
         assertEquals(List(3) { direct }, sent)
     }
 
-    @Test fun aDesktopMajorityCanOutweighASingleUncertainAsideButNeverAnAuthorizationConflict() = runBlocking {
+    @Test fun aLeadingAsideCanOnlyBeOutweighedOnAnIdleFinalWithoutAnAuthorizationConflict() = runBlocking {
         val local = prefs.copy(openAiApiKey = "")
-        val split = mapOf("aside" to 0.28, "instruction" to 0.27, "refinement" to 0.24, "redirection" to 0.21)
-        val backend = gate { 200 to payloads.last().jevReply("aside", distribution = split) }
-        assertEquals(ConversationIntent.Replace, backend.evaluate(input, local).intent)
-        assertTrue(backend.evaluate(input.copy(utterance = "Delete both copies"), local).needsRepeat)
-        val conflict = gate { 200 to payloads.last().jevReply("aside", authorized = 1.0, distribution = split) }
-        assertTrue(conflict.evaluate(input, local).needsRepeat)
+        val idle = input.copy(acting = false)
+        for (winner in listOf("aside", "no_match")) {
+            val split = mapOf(winner to 0.28, "instruction" to 0.27, "refinement" to 0.24, "redirection" to 0.21)
+            val backend = gate { 200 to payloads.last().jevReply(winner, distribution = split) }
+            val acting = backend.evaluate(input, local)
+            assertEquals(ConversationIntent.Ignore, acting.intent)
+            assertEquals(ConversationState.Outcome.Repeat, acting.outcome())
+            assertEquals(ConversationIntent.Start, backend.evaluate(idle, local).intent)
+            val partial = idle.copy(conversation = idle.conversation!!.copy(partial = true))
+            assertEquals(ConversationIntent.Ignore, backend.evaluate(partial, local).intent)
+            assertTrue(backend.evaluate(idle.copy(utterance = "Delete both copies"), local).needsRepeat)
+            val conflict = gate { 200 to payloads.last().jevReply(winner, authorized = 1.0, distribution = split) }
+            assertTrue(conflict.evaluate(idle, local).needsRepeat)
+        }
+    }
+
+    @Test fun aSplitRedirectionWaitsUntilTheFinalBeforeFencingWork() = runBlocking {
+        val backend = gate {
+            200 to payloads.last().jevReply("redirection",
+                distribution = mapOf("redirection" to 0.45, "instruction" to 0.40, "aside" to 0.15))
+        }
+        val partial = input.copy(conversation = input.conversation!!.copy(partial = true))
+        val interim = backend.evaluate(partial, prefs)
+        assertEquals(StableClausePolicy.Effect.Wait, StableClausePolicy.effect(interim, acting = true))
+        assertFalse(interim.needsRepeat)
+        assertEquals(ConversationIntent.Replace, backend.evaluate(input, prefs).intent)
+        assertEquals(listOf(direct, direct), sent)
+    }
+
+    @Test fun aSplitDesktopVoteOnlyWithdrawsPendingAuthority() = runBlocking {
+        val ctx = input.conversation!!
+        val backend = gate {
+            200 to payloads.last().jevReply("refinement",
+                distribution = mapOf("refinement" to 0.45, "instruction" to 0.40, "aside" to 0.15))
+        }
+        for (pending in listOf(ctx.copy(pending = true), ctx.copy(pendingSendQuestion = true), ctx.copy(pendingAuthority = true))) {
+            val result = backend.evaluate(input.copy(conversation = pending), prefs)
+            assertEquals(ConversationIntent.Cancel, result.intent)
+            assertEquals(StableClausePolicy.Effect.Withdraw, StableClausePolicy.effect(result, acting = true))
+        }
+        assertEquals(List(3) { direct }, sent)
     }
 
     @Test fun unrelatedChoicesCannotContributeToDesktopActionOrBorrowItsProbability() = runBlocking {

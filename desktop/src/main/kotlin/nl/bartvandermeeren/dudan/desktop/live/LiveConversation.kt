@@ -41,6 +41,8 @@ data class ConversationState(
 private val continuation = Regex("""(?i)^[,.;:\s]*(?:(?:and|en)\s+(?:then|dan|also|ook)\s+|(?:and|en|daarna|then)\s+)""")
 private val approvalResponse = Regex("""(?i)(?:(?:yes|ja)[,\s]+)?(?:approve|bevestig)[,\s]+(.+?)[.!]?""")
 internal val spokenSeparators = Regex("""[,\s]+""")
+private val clarificationSeparators = Regex("""[\p{P}\p{Z}\s]+""")
+private fun clarificationKey(text: String) = text.lowercase().replace(clarificationSeparators, " ").trim()
 
 /** Speech can render the same four digits as "4821", "4, 8, 2, 1" or "vier acht twee één". */
 internal fun spokenApprovalCode(text: String): Int? {
@@ -1164,7 +1166,7 @@ internal class LiveConversation(
         val question = questionExpiry
         val deadline = questionDeadlineMs
         val repeating = lastClarification?.let { (order, request) ->
-            turn.number == order + 1 && request.equals(text.trim(), ignoreCase = true) &&
+            turn.number == order + 1 && request.isNotEmpty() && request == clarificationKey(text) &&
                 stableClause == null && !working && state.value.sharing && !hadApproval &&
                 approvals.pending.value == null && !memory.task.sendingMessage && !turn.takenOver
         } == true
@@ -1485,7 +1487,7 @@ internal class LiveConversation(
                 val detail = decision.missingDetail ?: MissingDetail.Target
                 reply(liveText(detail.en, detail.nl), ConversationState.ReplyKind.Question)
                 if (currentRisk == ActionRisk.Safe && !detail.concernsAuthority) {
-                    lastClarification = turn.number to text.trim()
+                    lastClarification = turn.number to clarificationKey(text)
                 }
             }
             ConversationIntent.Ignore, ConversationIntent.SideTalk -> {

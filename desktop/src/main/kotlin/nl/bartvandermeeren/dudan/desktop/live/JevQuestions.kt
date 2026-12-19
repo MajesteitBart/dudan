@@ -99,16 +99,17 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         val active = "Replace" in allowed || ctx.pending
         val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
         val background = intent.name == "aside" || intent.name == "no_match"
-        // These alternatives agree about acting now. Keep the winning distinction
-        // between a correction and a replacement so the old task is fenced correctly.
+        val pendingAuthority = ctx.pending || ctx.pendingSendQuestion || ctx.pendingAuthority
+        // A split vote cannot interrupt mid-sentence or preserve pending authority.
+        // Only an idle desktop can reconsider a leading aside as a new task.
         val desktopProbability = DESKTOP_INTENTS.sumOf { intent.probabilities.getValue(it) }
-        val combinedDesktop = intent.probability < MIN_INTENT && (intent.name in DESKTOP_INTENTS || background) &&
+        val combinedDesktop = !ctx.partial && !pendingAuthority && intent.probability < MIN_INTENT &&
+            (intent.name in DESKTOP_INTENTS || (background && !input.acting)) &&
             desktopProbability >= MIN_INTENT && addressed >= MIN_ADDRESSED && authorization < MIN_AUTHORIZATION &&
             "Correct" in allowed && !isConsequentialUtterance(input.utterance)
         val desktopIntent = if (combinedDesktop && background) {
             DESKTOP_INTENTS.maxBy { intent.probabilities.getValue(it) }
         } else intent.name
-        val pendingAuthority = ctx.pending || ctx.pendingSendQuestion || ctx.pendingAuthority
         val missing = when {
             intent.name == "send" -> MissingDetail.Delivery
             intent.name == "consequential" || authorization >= MIN_AUTHORIZATION -> MissingDetail.Permission
