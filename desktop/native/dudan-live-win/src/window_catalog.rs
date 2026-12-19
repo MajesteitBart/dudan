@@ -1,11 +1,11 @@
 //! Observations use physical pixels (the helper is per-monitor V2 aware).
 //! Keep input's title-based focus rules independent of this broader inventory.
-use crate::capture::{enumerate_monitors, monitor_for_rect};
+use crate::capture::monitor_for_rect;
 use crate::input::{process_name_for_hwnd, window_title};
 use crate::privacy;
-use crate::protocol::{FramePayload, MonitorInfo, WindowInfo};
+use crate::protocol::{MonitorInfo, WindowInfo};
 use serde::Serialize;
-use serde_json::{json, Value};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -16,7 +16,7 @@ use windows::Win32::UI::Accessibility::{UIA_ToolTipControlTypeId, UIA_CONTROLTYP
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize, Hash)]
 pub struct Entry {
     #[serde(flatten)]
     window: WindowInfo,
@@ -25,14 +25,19 @@ pub struct Entry {
     layer: &'static str,
 }
 
-pub fn snapshot(frame: FramePayload, include_windows: bool) -> Value {
-    let mut payload = json!(frame);
-    if include_windows {
-        let monitors = enumerate_monitors();
-        payload["windows"] = json!(list(&monitors));
-        payload["monitors"] = json!(monitors);
-    }
-    payload
+pub(crate) fn signature(entries: &[Entry]) -> u64 {
+    // Includes handle, z-order, owner, bounds, minimized state and title.
+    let mut hash = DefaultHasher::new();
+    entries.hash(&mut hash);
+    hash.finish()
+}
+
+// The privacy walk has already filtered visible surfaces and measured their
+// rectangles. Minimized windows still need their restored placement.
+pub(crate) struct Candidate {
+    pub hwnd: HWND,
+    pub z_order: usize,
+    pub observed: Option<(u32, RECT)>,
 }
 
 fn screen_rect(mut normal: RECT, monitor: &MONITORINFO, tool: bool) -> RECT {
@@ -162,22 +167,36 @@ pub fn list(monitors: &[MonitorInfo]) -> Vec<Entry> {
         {
             return vec![];
         }
-        let foreground = GetForegroundWindow();
-        handles
-            .into_iter()
-            .enumerate()
-            .filter_map(|(z_order, hwnd)| {
-                if !visible(hwnd) || privacy::frame::notification(hwnd) || !privacy::shareable(hwnd) {
-                    return None;
-                }
+        let candidates = handles.into_iter().enumerate()
+            .map(|(z_order, hwnd)| Candidate { hwnd, z_order, observed: None });
+        inventory(monitors, GetForegroundWindow(), candidates)
+    }
+}
+
+pub(crate) fn inventory(
+    monitors: &[MonitorInfo], foreground: HWND, candidates: impl IntoIterator<Item = Candidate>,
+) -> Vec<Entry> {
+    unsafe {
+        candidates.into_iter()
+            .filter_map(|candidate| {
+                let Candidate { hwnd, z_order, observed } = candidate;
                 let mut pid = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid == 0 || pid == std::process::id() {
+                if !visible(hwnd) || pid == 0 || pid == std::process::id()
+                    || privacy::frame::notification(hwnd) || !privacy::shareable(hwnd)
+                {
                     return None;
                 }
-                let minimized = IsIconic(hwnd).as_bool();
-                let tool = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
-                let rect = bounds(hwnd, minimized, tool)?;
+                let (minimized, rect) = if let Some((observed_pid, rect)) = observed {
+                    if observed_pid != pid {
+                        return None;
+                    }
+                    (false, rect)
+                } else {
+                    let minimized = IsIconic(hwnd).as_bool();
+                    let tool = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+                    (minimized, bounds(hwnd, minimized, tool)?)
+                };
                 let width = rect.right.saturating_sub(rect.left);
                 let height = rect.bottom.saturating_sub(rect.top);
                 if width <= 0 || height <= 0 {
@@ -216,6 +235,32 @@ pub fn list(monitors: &[MonitorInfo]) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_signature_covers_changes_that_need_no_pixel_damage() {
+        let entry = Entry {
+            window: WindowInfo {
+                pid: 3, hwnd: 4, title: "Draft".into(), process: "writer".into(),
+                x: -40, y: 1, width: 200, height: 100, monitor_index: 0,
+                focused: false, minimized: false,
+            },
+            z_order: 2, owner: 0, layer: "window",
+        };
+        let original = signature(std::slice::from_ref(&entry));
+        for change in [
+            |e: &mut Entry| e.window.hwnd += 1,
+            |e: &mut Entry| e.z_order += 1,
+            |e: &mut Entry| e.window.x += 1,
+            |e: &mut Entry| e.window.height += 1,
+            |e: &mut Entry| e.window.minimized = true,
+            |e: &mut Entry| e.window.title.push('!'),
+        ] {
+            let mut changed = entry.clone();
+            change(&mut changed);
+            assert_ne!(original, signature(&[changed]));
+        }
+        assert_ne!(original, signature(&[]));
+    }
 
     #[test]
     fn tooltip_above_an_owned_list_does_not_take_over_the_scan_or_hit_test() {

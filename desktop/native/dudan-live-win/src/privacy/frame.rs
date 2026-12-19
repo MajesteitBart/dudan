@@ -5,6 +5,7 @@ use super::{is_protected_process, shareable};
 #[cfg(test)]
 mod tests;
 use crate::protocol::RectDto;
+use crate::window_catalog::Candidate;
 use std::mem::size_of;
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -160,15 +161,29 @@ fn floating(style: u32) -> bool {
         != 0
 }
 
-fn windows(whole: bool) -> Result<Vec<Window>, String> {
-    struct State {
+fn windows(whole: bool, candidates: Option<&mut Vec<Candidate>>) -> Result<Vec<Window>, String> {
+    struct State<'a> {
+        candidates: Option<&'a mut Vec<Candidate>>,
+        z_order: usize,
         whole: bool,
         rows: Vec<Window>,
         destroyed: bool,
     }
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
         let state = &mut *(param.0 as *mut State);
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        let z_order = state.z_order;
+        state.z_order += 1;
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        if IsIconic(hwnd).as_bool() {
+            if let Some(out) = &mut state.candidates {
+                out.push(Candidate {
+                    hwnd,
+                    z_order,
+                    observed: None,
+                });
+            }
             return BOOL(1);
         }
         let mut pid = 0;
@@ -225,6 +240,15 @@ fn windows(whole: bool) -> Result<Vec<Window>, String> {
                 let process = crate::input::process_name_for_hwnd(hwnd);
                 process.is_empty() || is_protected_process(&process)
             });
+        if !private && cloaked == 0 {
+            if let Some(out) = &mut state.candidates {
+                out.push(Candidate {
+                    hwnd,
+                    z_order,
+                    observed: Some((pid, rect)),
+                });
+            }
+        }
         state.rows.push(Window {
             id: hwnd.0 as usize as u64,
             root,
@@ -239,6 +263,8 @@ fn windows(whole: bool) -> Result<Vec<Window>, String> {
         BOOL(1)
     }
     let mut state = State {
+        candidates,
+        z_order: 0,
         whole,
         rows: Vec::new(),
         destroyed: false,
@@ -255,8 +281,25 @@ pub struct Mask {
 }
 
 impl Mask {
+    #[cfg(test)]
+    pub(crate) fn synthetic(crop: RectDto) -> Self {
+        Self {
+            crop: Bounds(crop.x, crop.y, crop.x + crop.width, crop.y + crop.height),
+            hidden: vec![],
+        }
+    }
+
     pub fn observe(area: RectDto, foreground: u64, whole: bool) -> Result<Self, String> {
-        let rows = windows(whole);
+        Self::observe_with_inventory(area, foreground, whole, None)
+    }
+
+    pub(crate) fn observe_with_inventory(
+        area: RectDto,
+        foreground: u64,
+        whole: bool,
+        candidates: Option<&mut Vec<Candidate>>,
+    ) -> Result<Self, String> {
+        let rows = windows(whole, candidates);
         let focused = unsafe { GetForegroundWindow() };
         check_foreground(foreground, focused.0 as usize as u64)?;
         let rows = rows?;

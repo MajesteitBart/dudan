@@ -306,7 +306,7 @@ pub struct MonitorInfo {
     pub scale_percent: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Hash)]
 pub struct WindowInfo {
     #[allow(dead_code)]
     #[serde(skip)]
@@ -348,7 +348,7 @@ pub struct FramePayload {
     pub masked_regions: usize,
     pub whole_screen: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub windows: Option<Vec<WindowInfo>>,
+    pub windows: Option<Vec<crate::window_catalog::Entry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitors: Option<Vec<MonitorInfo>>,
 }
