@@ -90,6 +90,9 @@ data class ConversationContext(
     val clarifiedRequest: String = "",
     /** A complete local reading still has only partial authority until cloud reconciliation. */
     val provisionalFinal: Boolean = false,
+    /** Compare a changed final with the operation already completed on this turn. */
+    val checkExecutedStep: Boolean = false,
+    val jevTurn: JevTurn? = null,
 )
 
 internal fun ConversationContext.expiredQuestion() =
@@ -316,7 +319,7 @@ internal class ConversationDecisions(http: OkHttpClient, egress: EgressGate = Eg
                     missingDetail = detail,
                     resumeFromObservation = provider != "openai-decisions" && intent == ConversationIntent.Replace &&
                         answer["checkRestatement"] == JsonPrimitive(true),
-                    provisionalStep = if (ctx.provisionalFinal && provider != "openai-decisions") {
+                    provisionalStep = if ((ctx.provisionalFinal || ctx.checkExecutedStep) && provider != "openai-decisions") {
                         answer["step"]?.jsonPrimitive?.content?.let(ProvisionalStep::valueOf)
                     } else null,
                     clarifyClark = provider != "openai-decisions" && intent == ConversationIntent.Clarify &&

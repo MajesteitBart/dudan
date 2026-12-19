@@ -118,7 +118,7 @@ internal class RealtimeTranscripts {
      */
     fun discardPending(clearedUncommitted: Boolean = false) {
         grace = null
-        if (clearedUncommitted || activeUncommittedId != null) clearUncommitted()
+        if (clearedUncommitted || activeUncommittedId != null || activeProposal != null) clearUncommitted()
 
         val remaining = ArrayList<PendingCommit>(pending.size)
         while (pending.isNotEmpty()) {
@@ -154,7 +154,7 @@ internal class RealtimeTranscripts {
             val turn = turns.remove(id)
             addTombstone(id)
             SpeechEvent.Partial("", itemId = id, turnSeq = activeTurnSeq, clauseUpdate = turn?.clauses?.resolve(""))
-        }
+        } ?: if (activeProposal != null) SpeechEvent.Partial("", turnSeq = activeTurnSeq) else null
         activeUncommittedId = null
         activeTurnSeq = 0L
         activeProposal = null

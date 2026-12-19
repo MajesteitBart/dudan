@@ -157,6 +157,45 @@ class JevDecisionsTest {
         assertEquals(payloads[1]["state"], payloads[2]["state"])
     }
 
+    @Test fun changedFinalUsesTheExistingCallAndTheStepProbabilityBoundary() = runBlocking {
+        val final = input.copy(acting = false, utterance = "A little further down.",
+            conversation = input.conversation!!.copy(checkExecutedStep = true))
+        for (probability in listOf(.899, .90)) {
+            val result = gate {
+                200 to payloads.last().jevReply("refinement", step = "ScrollDown", stepProbability = probability)
+            }.evaluate(final, prefs)
+            assertEquals(ConversationIntent.Correct, result.intent)
+            assertEquals(ProvisionalStep.ScrollDown.takeIf { probability >= .90 }, result.provisionalStep)
+        }
+        assertEquals(listOf(direct, direct), sent)
+    }
+
+    @Test fun matchingCloudTextReusesAnswersButAppliesFinalRulesAndChecksTheCurrentContext() = runBlocking {
+        val local = input.copy(acting = false, utterance = "Write a heading.",
+            conversation = input.conversation!!.copy(partial = true, provisionalFinal = true, sharingScreen = true,
+                stableClause = "Write a heading.", jevTurn = JevTurn()))
+        val backend = gate { 200 to jev("dictation") }
+        assertEquals(ConversationIntent.Ignore, backend.evaluate(local, prefs).intent)
+        val final = local.copy(utterance = "WRITE a heading!",
+            conversation = local.conversation!!.copy(partial = false, provisionalFinal = false, stableClause = null))
+        assertEquals(ConversationIntent.Dictate, backend.evaluate(final, prefs).intent)
+        assertEquals(listOf(direct), sent)
+        backend.evaluate(final.copy(utterance = "Find a heading."), prefs)
+        backend.evaluate(final.copy(recentActions = listOf("Context changed")), prefs)
+        assertEquals(listOf(direct, direct, direct), sent)
+    }
+
+    @Test fun finalAsksForPriorPlaceWhenAProvisionalReturnHadNoPlaces() = runBlocking {
+        val local = input.copy(acting = false, utterance = "Go back there.",
+            conversation = input.conversation!!.copy(partial = true, provisionalFinal = true, sharingScreen = true,
+                stableClause = "Go back there.", jevTurn = JevTurn()))
+        val backend = gate { 200 to jev("return", place = "p0") }
+        assertNull(backend.evaluate(local, prefs).returnGoalId)
+        val final = local.copy(conversation = local.conversation!!.copy(partial = false, provisionalFinal = false, stableClause = null))
+        assertEquals(18L, backend.evaluate(final, prefs).returnGoalId)
+        assertEquals(listOf(direct, direct), sent)
+    }
+
     @Test fun everyTurnHasTheSameBoundedGoalProgressHistoryAndFocusFields() = runBlocking {
         val ctx = input.conversation!!.copy(goal = "Compare drafts", correction = "Only the headers",
             confirmedResults = listOf("First draft open"), pendingSteps = listOf("Compare titles"))

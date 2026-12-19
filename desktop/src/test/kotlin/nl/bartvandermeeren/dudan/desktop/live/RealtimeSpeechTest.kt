@@ -271,6 +271,9 @@ class RealtimeSpeechTest {
                 s.feed(speech, 12)
                 s.feed(silence, 16)
                 assertNotNull(decoded.poll(5, TimeUnit.SECONDS))
+                // The worker can finish after the last synthetic frame. Let capture
+                // publish the reading before the next voiced frame retracts it.
+                s.feed(silence, 1)
                 s.feed(speech, 12)
                 s.feed(silence, 4)
                 assertNotNull(decoded.poll(5, TimeUnit.SECONDS))
@@ -311,6 +314,29 @@ class RealtimeSpeechTest {
                     }
                     assertEquals(1, s.events.filterIsInstance<SpeechEvent.Final>().size)
                 }
+            }
+        }
+    }
+
+    @Test fun clearingAProposedTurnBeforeTheFirstServerIdStillEmitsAReset() {
+        val decoded = LinkedBlockingQueue<String>()
+        val decoder = object : LocalCueDecoder {
+            override fun decode(samples: FloatArray) = "A little higher."
+            override fun close() {}
+        }
+        LocalSpeechCues({ decoder }, { decoded.add(it) }).use { cues ->
+            cues.start()
+            val stream = RealtimeTranscripts()
+            repeat(2) { index ->
+                val start = index * 1_000L + 100L
+                repeat(12) { cues.feed(speech, capturedMs = start + it * 20) }
+                repeat(14) { cues.feed(silence, capturedMs = start + (it + 12) * 20) }
+                assertNotNull(decoded.poll(5, TimeUnit.SECONDS))
+                val proposal = stream.localUpdate(start + 520, cues, TurnAudioTiming(start, start + 240))
+                assertTrue(proposal is SpeechEvent.ProvisionalFinal)
+                val reset = checkNotNull(stream.clearUncommitted())
+                assertEquals(index + 1L, reset.turnSeq)
+                assertTrue(reset.itemId.isEmpty() && reset.text.isEmpty())
             }
         }
     }
@@ -1429,8 +1455,8 @@ class RealtimeSpeechTest {
             when (method.name) {
                 "open" -> {
                     format = args[0] as AudioFormat
-                    assertEquals(2, RealtimeSpeechConfig().audioBufferFrames)
-                    assertEquals(2 * FRAME_BYTES, args[1])
+                    assertEquals(5, RealtimeSpeechConfig().audioBufferFrames)
+                    assertEquals(5 * FRAME_BYTES, args[1])
                     null
                 }
                 "start" -> null

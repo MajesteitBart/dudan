@@ -9,6 +9,13 @@ import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
+/** Belongs to one utterance. Keep the validated answers, never a partial routing
+ * decision: the cloud wording must pass the final intent and authority checks. */
+class JevTurn internal constructor() {
+    internal data class Reply(val state: JsonObject, val answers: JsonObject, val provider: String)
+    @Volatile internal var reply: Reply? = null
+}
+
 /** TypeSafe System One and OpenRouter Decisions use the same named questions and answers.
  * The transport never takes a Jev destination from settings or follows a redirect with a key. */
 internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) {
@@ -54,7 +61,9 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
                 http.decisionResponse(egress, "decision.$provider", request(url, key), body, provider) { raw ->
                     received = true
                     val answers = Json.parseToJsonElement(raw).jsonObject.getValue("answers").jsonObject
-                    read(questions.read(answers, choices), provider)
+                    read(questions.read(answers, choices), provider).also {
+                        if (ctx.provisionalFinal) ctx.jevTurn?.reply = JevTurn.Reply(questions.state, answers, provider)
+                    }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -66,7 +75,13 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
             }
         }
 
-        val first = jev("https://api.typesafe.ai/v1/systemone", direct, "jev-1.16.0", "typesafe",
+        val reused = ctx.jevTurn?.reply?.takeIf { !ctx.partial && ctx.questionCurrent() }?.let { reply ->
+            questions.reconsider(reply, choices)?.let { answer ->
+                LiveTrace.current()?.event("decision.reused", "provider" to reply.provider)
+                read(answer, reply.provider)
+            }
+        }
+        val first = reused ?: jev("https://api.typesafe.ai/v1/systemone", direct, "jev-1.16.0", "typesafe",
             router.isNotEmpty() || openAi.isNotEmpty())
             ?: jev("https://openrouter.ai/api/v1/decisions", router, "typesafe/jev-1.16", "openrouter",
                 openAi.isNotEmpty())
@@ -125,7 +140,7 @@ internal class JevDecisions(http: OkHttpClient, private val egress: EgressGate) 
             second.risk == ActionRisk.Safe && second.intent in routineIntents -> second
             else -> first
         }
-        return result.copy(confidence = first.confidence, secondOpinionConfidence = second.confidence,
+        return result.copy(provisionalStep = first.provisionalStep, confidence = first.confidence, secondOpinionConfidence = second.confidence,
             secondOpinionIntent = second.intent, latencyMs = second.latencyMs)
     }
 

@@ -200,6 +200,9 @@ internal class LiveConversation(
         var revision = 0
         var latest = ""
         var localText: String? = null
+        var receivedLocal = false
+        var jevTurn: JevTurn? = null
+        var completedStep: ProvisionalStep? = null
         var dictationGoal: Long? = null
         var focusUncertain = false
         var focusedHwnd: Long? = null
@@ -668,7 +671,7 @@ internal class LiveConversation(
             !hasActiveClarkLead(turn) && !hasActiveRuleLead(turn) && parsingRule == null &&
             ruleEngine.allRules().isEmpty() && !memory.task.dictating && !memory.task.sendingMessage &&
             number >= sequence && number > accepted
-        if (!eligible() || turn.localText != null || turn.focusing != null ||
+        if (!eligible() || turn.localText != null || turn.focusing != null || provisional.running(number) ||
             !transcriptKey(text).startsWith(transcriptKey(turn.latest))
         ) return
         if (existing == null) {
@@ -677,6 +680,8 @@ internal class LiveConversation(
             unfinished[null] = turn
         }
         turn.localText = text
+        turn.receivedLocal = true
+        turn.jevTurn = JevTurn()
         if (event.timing.committedMs > 0) turn.committedEndMs = event.timing.speechEndMs
         turn.span?.event("speech.provisional", "fromSpeechEndMs" to event.timing.fromSpeechEndMs)
         provisional.discard(number)
@@ -729,6 +734,7 @@ internal class LiveConversation(
             }
         }
         turn.executedPrefix = text
+        turn.completedStep = step
         turn.focusUncertain = false
     }
 
@@ -748,7 +754,7 @@ internal class LiveConversation(
                 if (expiredTurn?.second === turn) expiredTurn = null
             }
         }
-        acknowledge(turn, Outcome.Repeat, transcriptExpired = true)
+        if (turn.completedStep == null) acknowledge(turn, Outcome.Repeat, transcriptExpired = true)
     }
 
     private fun restoreExpiredTurn(event: SpeechEvent.Final): Boolean {
@@ -959,8 +965,10 @@ internal class LiveConversation(
                 BilingualClauseAnalyzer.isInterruptionCue(text) && interrupt(text, turn.number)
             ) return
             turn.localText?.let { local ->
-                if (!transcriptKey(local).startsWith(transcriptKey(text))) revokeLocal(turn)
-                return
+                // A delta can still be in the middle of a word. Only a settled
+                // contradiction or resumed audio can revoke the local reading.
+                if (stable.isNotBlank() && !transcriptKey(local).startsWith(transcriptKey(stable))) revokeLocal(turn)
+                if (turn.localText != null) return
             }
             if (localCommandsOnly || parsingRule != null || matchesStableTrigger(clause) ||
                 earlyActionableClause?.let(matchesStableTrigger) == true
@@ -994,7 +1002,7 @@ internal class LiveConversation(
             acknowledge(turn, Outcome.Acted)
             return stopSharing()
         }
-        if (turn.localText != null && turn.number < accepted) return skipFinal("superseded")
+        if (turn.receivedLocal && turn.number < accepted) return skipFinal("superseded")
         if (text.length <= 2000 && stopOrHold(turn, text)) return acknowledge(turn, Outcome.Acted)
         // Reconcile before any branch can consume the final, including navigation,
         // approvals and rules. A late commit cannot move the last voiced frame.
@@ -1106,12 +1114,22 @@ internal class LiveConversation(
                 deciding[turn.number] = job
                 val protected = protectWork || acting() || approvals.pending.value != null
                 val decision = try {
-                    decide(remaining, turn, hadApproval = turn.approval != null, protectWork = protected)
+                    decide(remaining, turn, hadApproval = turn.approval != null, protectWork = protected,
+                        checkExecutedStep = turn.completedStep != null && remaining == effectiveFinalText)
                 } finally {
                     deciding.remove(turn.number, job)
                 }
                 ensureActive()
                 if (turn.number < accepted) return@launchRoute skipFinal("superseded")
+                if (turn.completedStep != null && decision.provisionalStep == turn.completedStep &&
+                    remaining == effectiveFinalText
+                ) {
+                    if (turn.completedStep != ProvisionalStep.Focus) return@launchRoute skipFinal("already_executed")
+                    val target = uniqueSpokenWindow(remaining, helper.listWindows(), includeFocused = true)
+                    ensureActive()
+                    if (turn.number < accepted) return@launchRoute skipFinal("superseded")
+                    if (target != null && target.hwnd == turn.focusedHwnd) return@launchRoute skipFinal("already_executed")
+                }
                 if (decision.intent != ConversationIntent.Rule) acknowledge(turn, decision.outcome())
                 if (protected && decision.intent == null) return@launchRoute withdraw(turn, unavailable = true)
                 if (decision.intent == ConversationIntent.Rule) return@launchRoute editRules(turn, remaining)
@@ -1149,6 +1167,8 @@ internal class LiveConversation(
     private fun revokeLocal(turn: Utterance) {
         if (turn.localText == null) return
         provisional.discard(turn.number)
+        turn.jevTurn = null
+        if (turn.earlyGeneration == null) turn.localText = null
         val job = turn.focusing ?: return
         if (job.isActive && turn.earlyGeneration == generation && turn.number >= accepted) {
             release()
@@ -1331,6 +1351,7 @@ internal class LiveConversation(
     private fun decisionInput(
         text: String, turn: Utterance, stableClause: String?, hadApproval: Boolean, working: Boolean, allowRule: Boolean,
         deadlineNanos: Long, onUncertain: ((DecisionOutput) -> Unit)?, provisionalFinal: Boolean,
+        checkExecutedStep: Boolean,
     ): DecisionInput {
         if (questionExpiry != null && nowMs() >= questionDeadlineMs) expireQuestion()
         val obs = if (addressed.containsMatchIn(text)) turn.clark.focusedWindow(visuals) else visuals.latestObservation()
@@ -1361,6 +1382,9 @@ internal class LiveConversation(
             memory = memory.decisionSummary(),
             partial = stableClause != null,
             provisionalFinal = provisionalFinal,
+            checkExecutedStep = checkExecutedStep,
+            jevTurn = turn.jevTurn.takeIf { provisionalFinal || (stableClause == null && !working &&
+                !turn.takenOver && !turn.omitSpeech && !hadApproval && approvals.pending.value == null) },
             stableClause = stableClause,
             previousGoals = if (state.value.sharing) goals.choices() else emptyList(),
             pending = hadApproval || approvals.pending.value != null,
@@ -1393,13 +1417,14 @@ internal class LiveConversation(
     private suspend fun decide(
         text: String, turn: Utterance, stableClause: String? = null, hadApproval: Boolean = false, working: Boolean = acting(),
         protectWork: Boolean = working, allowRule: Boolean = true, provisionalFinal: Boolean = false,
+        checkExecutedStep: Boolean = false,
     ): DecisionOutput {
         val timeoutMs = if (protectWork) 1_000L else 5_000L
         val started = System.nanoTime()
         val deadline = started + timeoutMs * 1_000_000L
         var uncertain: DecisionOutput? = null
         fun snapshot(acting: Boolean) = decisionInput(text, turn, stableClause, hadApproval, acting, allowRule,
-            deadline, if (protectWork) { decision -> uncertain = decision } else null, provisionalFinal)
+            deadline, if (protectWork) { decision -> uncertain = decision } else null, provisionalFinal, checkExecutedStep)
         var input = snapshot(working)
         trace("decision.begin")
         val output = try {

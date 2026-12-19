@@ -12,7 +12,7 @@ import kotlin.math.sqrt
 
 internal const val REALTIME_RATE = 24_000
 internal const val REALTIME_FRAME_MS = 20
-internal const val DEFAULT_CAPTURE_FRAMES = 2
+internal const val DEFAULT_CAPTURE_FRAMES = 5
 internal const val FRAME_BYTES = REALTIME_RATE * 2 / (1_000 / REALTIME_FRAME_MS) // 20 ms of mono PCM16-LE (960 bytes)
 
 /** Unnormalized PCM16 RMS, shared by the independent cloud and local voice detectors. */

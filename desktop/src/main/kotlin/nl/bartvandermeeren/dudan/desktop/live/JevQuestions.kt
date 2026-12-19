@@ -12,7 +12,7 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
     private val hasTask = input.acting || ctx.pending || ctx.pendingQuestion.isNotBlank() || ctx.recentTask
     private val assignments = ctx.assignments.takeIf { !ctx.partial }.orEmpty()
     private val places = ctx.previousGoals.takeIf { !ctx.partial && !addressed.containsMatchIn(input.utterance) }.orEmpty()
-    private val state = buildJsonObject {
+    val state = buildJsonObject {
         put("utterance", input.utterance)
         put("partial", ctx.partial)
         if (ctx.provisionalFinal) put("provisionalFinal", true)
@@ -72,16 +72,16 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
             "Does the latest utterance repeat or rephrase the same request as clarifiedRequest, even with different wording or emphasis? " +
                 "Exclude an answer supplying the missing detail, a new request, a change of intent, or an aside."
         ))
-        if (!ctx.partial && !input.acting && !ctx.pending && ctx.pendingQuestion.isBlank() &&
+        if ((!ctx.partial || ctx.provisionalFinal) && !input.acting && !ctx.pending && ctx.pendingQuestion.isBlank() &&
             !addressed.containsMatchIn(input.utterance)
         ) put("detail", choice("Which essential detail, if any, must the speaker supply before work can begin? Do not ask for details that can be resolved by looking at the screen.") {
             put("none", "No specific missing detail. This includes a complete request or an aside.")
             MissingDetail.entries.forEach { put(it.name, it.description) }
         })
-        if (ctx.provisionalFinal) put("step", choice(
-            "Which single operation fulfils the entire utterance? Choose wait for multiple steps, a particular distance or destination, quotations, uncertainty or any other request."
+        if (ctx.provisionalFinal || ctx.checkExecutedStep) put("step", choice(
+            "Which single operation fulfils the entire utterance? Check the requested verb and its target. Choose wait for any other operation, multiple steps, an exact distance, a destination, a particular pane, negation, quotation or uncertainty."
         ) {
-            put("wait", "Wait for the confirmed transcript.")
+            put("wait", "None of these operations alone is explicitly requested.")
             put("Focus", "Only bring an existing window to the foreground by its full spoken title.")
             put("ScrollUp", "Only scroll the current view upward once.")
             put("ScrollDown", "Only scroll the current view downward once.")
@@ -103,17 +103,32 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         put("questions", questions)
     }
 
+    /** A partial never sends the list of prior places. If the answer actually
+     * needs that list, the final must ask again with the available destinations. */
+    fun reconsider(reply: JevTurn.Reply, allowed: Set<String>): JsonObject? {
+        if (ctx.partial || ctx.checkExecutedStep || !ctx.sharingScreen || ctx.pendingAuthority ||
+            addressed.containsMatchIn(input.utterance) || isConsequentialUtterance(input.utterance) ||
+            transcriptKey(reply.state.requiredText("utterance")) != transcriptKey(input.utterance)
+        ) return null
+        val varying = setOf("utterance", "partial", "provisionalFinal", "stableClause", "places")
+        if (state.filterKeys { it !in varying } != reply.state.filterKeys { it !in varying }) return null
+        val answers = JsonObject(reply.answers - "step")
+        if (answers.keys != questions.keys - "place") return null
+        if (places.isNotEmpty() && answers.getValue("intent").jsonObject.requiredText("choice") == "return") return null
+        return read(answers, allowed, reused = true)
+    }
+
     /** Validate the entire distribution before combining compatible desktop choices. */
-    fun read(answers: JsonObject, allowed: Set<String>): JsonObject {
-        require(answers.keys == questions.keys)
+    fun read(answers: JsonObject, allowed: Set<String>, reused: Boolean = false): JsonObject {
+        require(answers.keys == if (reused) questions.keys - "place" else questions.keys)
         val intent = selection(answers, "intent")
         val addressed = answers.noul("addressed")
         val authorization = answers.noul("authorize")
         val restatement = if (checkRestatement) answers.noul("restatement") else null
         val assignment = if (assignments.isEmpty()) null else selection(answers, "assignment")
-        val place = if (places.isEmpty()) null else selection(answers, "place")
+        val place = if (places.isEmpty() || reused) null else selection(answers, "place")
         val detail = if ("detail" in questions) selection(answers, "detail") else null
-        val step = if (ctx.provisionalFinal) selection(answers, "step") else null
+        val step = if ("step" in questions) selection(answers, "step") else null
         val active = "Replace" in allowed || ctx.pending
         val clarkIntent = intent.name in setOf("clark", "pause_assignment", "both")
         val background = intent.name == "aside" || intent.name == "no_match"
@@ -209,10 +224,13 @@ internal class JevQuestions(private val input: DecisionInput, split: Pair<String
         return buildJsonObject {
             put("choice", route.takeIf { it in allowed } ?: "Ignore")
             if (inspectScreen) put("checkRestatement", true)
-            if (step != null && step.name != "wait" && step.probability >= MIN_TARGET &&
-                intent.name == "instruction" && intent.probability >= MIN_TARGET &&
-                addressed >= MIN_TARGET && authorization <= MAX_ROUTINE && route == "Start" && route in allowed
-            ) put("step", step.name)
+            if (step != null && step.name != "wait" && step.probability >= MIN_TARGET) {
+                // A final comparison can suppress a duplicate. Only a separate, confident
+                // routine instruction can grant permission for new provisional input.
+                if (ctx.checkExecutedStep || (intent.name == "instruction" && intent.probability >= MIN_TARGET &&
+                        addressed >= MIN_TARGET && authorization <= MAX_ROUTINE && route == "Start" && route in allowed)
+                ) put("step", step.name)
+            }
             // A low addressee score agrees with a clear aside. For a command it
             // conflicts with the intent, so give the speaker a second hearing.
             if (!ctx.partial && route == "Ignore" && !clarkIntent && intent.name != "other_person" &&

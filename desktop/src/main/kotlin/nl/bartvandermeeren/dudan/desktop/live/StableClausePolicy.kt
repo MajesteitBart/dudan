@@ -11,7 +11,7 @@ internal fun transcriptKey(text: String): String = buildString {
             continue
         }
         when (char.category) {
-            CharCategory.CONNECTOR_PUNCTUATION, CharCategory.DASH_PUNCTUATION,
+            CharCategory.CONNECTOR_PUNCTUATION, CharCategory.DASH_PUNCTUATION -> gap = isNotEmpty()
             CharCategory.START_PUNCTUATION, CharCategory.END_PUNCTUATION,
             CharCategory.INITIAL_QUOTE_PUNCTUATION, CharCategory.FINAL_QUOTE_PUNCTUATION,
             CharCategory.OTHER_PUNCTUATION -> continue
@@ -25,13 +25,13 @@ internal fun transcriptKey(text: String): String = buildString {
 }
 
 /** The model identifies the operation. Only a unique, verbatim window title can supply its HWND. */
-internal fun uniqueSpokenWindow(text: String, windows: List<HelperWindow>): HelperWindow? {
+internal fun uniqueSpokenWindow(text: String, windows: List<HelperWindow>, includeFocused: Boolean = false): HelperWindow? {
     val spoken = text.trimEnd('.', '!', '?')
     return windows.singleOrNull { window ->
         val title = window.title
         title.isNotBlank() && spoken.endsWith(title, ignoreCase = true) &&
             (spoken.length == title.length || spoken[spoken.length - title.length - 1].isWhitespace())
-    }?.takeIf { it.hwnd != 0L && !it.focused }
+    }?.takeIf { it.hwnd != 0L && (includeFocused || !it.focused) }
 }
 
 /** The speech producer owns stability and revisions. The router owns intent and permission. */
@@ -69,6 +69,8 @@ internal class ProvisionalRoute {
     private var order = 0L
     private var words = ""
     private var job: Job? = null
+
+    fun running(number: Long) = number == order && job?.isActive == true
 
     fun offer(number: Long, clause: String, launch: () -> Job) {
         if (number < order || (number == order && clause == words)) return

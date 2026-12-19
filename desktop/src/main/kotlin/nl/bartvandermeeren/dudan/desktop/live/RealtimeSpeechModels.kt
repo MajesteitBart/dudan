@@ -150,7 +150,7 @@ data class RealtimeSpeechConfig(
     val keywords: List<String> = DEFAULT_KEYWORDS,
     val noiseReduction: NoiseReductionMode? = NoiseReductionMode.NearField,
     val endpointing: EndpointingConfig = EndpointingConfig(),
-    /** Request room for one 20 ms read and one spare frame. The driver may allocate more. */
+    /** Keep 100 ms of headroom for scheduling stalls between 20 ms reads. */
     val audioBufferFrames: Int = DEFAULT_CAPTURE_FRAMES,
     /** Coalesce pre-roll + onset audio into a single WebSocket append message on utterance start. */
     val coalescePreRoll: Boolean = true,
