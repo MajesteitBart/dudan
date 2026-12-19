@@ -119,6 +119,7 @@ internal class LiveConversation(
     private var prefs: LivePrefs? = null
     private var client: RealtimeSpeech? = null
     private var watchdog: Job? = null
+    private var contextRefresh: Job? = null
     private var notifJob: Job? = null
     private var replies: Job? = null
     private var autoShareOnReady = false
@@ -238,83 +239,94 @@ internal class LiveConversation(
         )
         startClarkNotificationObserver(id)
         onOverlaySync(state.value)
-        watchdog = scope.launch {
+        watchdog = scope.launch(start = CoroutineStart.LAZY) {
             if (value.openAiApiKey.isBlank()) return@launch stop(ConversationState.Notice.Funding)
-            var tick = 0
+            val pulse = debugTrace?.let { SessionPulse(it) }
+            if (pulse != null) launch(debugTrace.pulseDispatcher) { pulse.run(state) }
             var missedChecks = 0
             try {
-                while (isActive && epoch == id) {
-                    if (!helper.isRunning) return@launch stop(ConversationState.Notice.Protected)
-                    val pulse = System.nanoTime()
-                    val unlocked = helper.isDesktopUnlocked()
-                    ensureActive()
-                    debugTrace?.span()?.event("session.pulse", "helperMs" to (System.nanoTime() - pulse) / 1_000_000,
-                        "connected" to state.value.connected, "paused" to state.value.paused, "acting" to acting(),
-                        "unfinished" to unfinished.size, "unlocked" to unlocked)
-                    when (unlocked) {
-                        true -> missedChecks = 0
-                        false -> return@launch stop(ConversationState.Notice.Protected)
-                        null -> {
-                            trace("helper.check-timeout")
-                            if (++missedChecks >= 3) return@launch stop(ConversationState.Notice.Protected)
-                            delay(300)
-                            continue
+                superviseLiveLoop(debugTrace, "watchdog") {
+                    while (isActive && epoch == id) {
+                        if (!helper.isRunning || missedChecks >= 3) {
+                            return@superviseLiveLoop stop(ConversationState.Notice.Protected)
                         }
-                    }
-                    state.value.preview?.let { if (!recall.contains(it)) dismissPreview() }
-                    if (client == null) {
-                        val socket = ++connection
-                        val local = state.value.localOnly
-                        trace(if (local) "speech.local" else "speech.connect")
-                        val forward: (SpeechEvent) -> Unit = { event ->
-                            val current = generation
-                            val queued = System.nanoTime()
-                            scope.launch {
-                                if (id == epoch && socket == connection) {
-                                    val stale = current != generation && event !is SpeechEvent.Error && event != SpeechEvent.Ready
-                                    val waitMs = (System.nanoTime() - queued) / 1_000_000
-                                    if (stale || waitMs >= 100) debugTrace?.span()?.event(
-                                        "speech.dispatch", "waitMs" to waitMs, "stale" to stale,
-                                    )
-                                    if (!stale) receive(event)
-                                    else if (event is SpeechEvent.Final && current > discardedThrough && !state.value.paused) {
-                                        // Already queued on the controller when control changed.
-                                        // Reconcile it like any other late final, including the notice.
-                                        receive(event.copy(timing = event.timing.copy(
-                                            emittedMs = event.timing.emittedMs.takeIf { it > 0 } ?: queued / 1_000_000,
-                                        )))
-                                    }
-                                }
+                        // A failed check still counts if the watchdog itself has to restart.
+                        missedChecks++
+                        val started = System.nanoTime()
+                        val unlocked = helper.isDesktopUnlocked()
+                        ensureActive()
+                        pulse?.checked(started, unlocked, acting(), unfinished.size)
+                        when (unlocked) {
+                            true -> missedChecks = 0
+                            false -> return@superviseLiveLoop stop(ConversationState.Notice.Protected)
+                            null -> {
+                                trace("helper.check-timeout")
+                                if (missedChecks >= 3) return@superviseLiveLoop stop(ConversationState.Notice.Protected)
+                                delay(300)
+                                continue
                             }
                         }
-                        val speech = if (local) requireNotNull(localSpeech)(forward)
-                            else factory(value.openAiApiKey.trim(), forward)
-                        speech.setAudioLevelListener { level ->
-                            if (socket != connection) return@setAudioLevelListener
-                            if (epoch == id && active && !state.value.paused) {
-                                onAudioLevel(level)
-                            } else {
-                                onAudioLevel(0f)
-                            }
-                        }
-                        client = speech
-                        speech.start()
-                    } else if (state.value.connected) {
-                        if (!state.value.paused && !state.value.localOnly) {
+                        state.value.preview?.let { if (!recall.contains(it)) dismissPreview() }
+                        if (client == null) {
+                            connectSpeech(id, value)
+                        } else if (state.value.connected && !state.value.paused && !state.value.localOnly) {
                             budget?.recordRealtimeAudioSeconds(1.0)
                         }
-                        if (tick % 2 == 0) {
-                            refreshContextAndKeywords()
-                        }
-                        tick++
+                        delay(1000)
                     }
-                    delay(1000)
                 }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                if (epoch == id) stop(ConversationState.Notice.Connection)
+            } finally {
+                // Parent cancellation also releases the single-use speech client.
+                if (epoch == id) stop()
             }
+        }
+        watchdog?.start()
+    }
+
+    private fun connectSpeech(id: Long, value: LivePrefs) {
+        val socket = ++connection
+        val local = state.value.localOnly
+        trace(if (local) "speech.local" else "speech.connect")
+        val forward: (SpeechEvent) -> Unit = { event ->
+            val current = generation
+            val queued = System.nanoTime()
+            scope.launch {
+                if (id == epoch && socket == connection) {
+                    val stale = current != generation && event !is SpeechEvent.Error && event != SpeechEvent.Ready
+                    val waitMs = (System.nanoTime() - queued) / 1_000_000
+                    if (stale || waitMs >= 100) debugTrace?.span()?.event(
+                        "speech.dispatch", "waitMs" to waitMs, "stale" to stale,
+                    )
+                    if (!stale) receive(event)
+                    else if (event is SpeechEvent.Final && current > discardedThrough && !state.value.paused) {
+                        // Already queued on the controller when control changed.
+                        // Reconcile it like any other late final, including the notice.
+                        receive(event.copy(timing = event.timing.copy(
+                            emittedMs = event.timing.emittedMs.takeIf { it > 0 } ?: queued / 1_000_000,
+                        )))
+                    }
+                }
+            }
+        }
+        val speech = if (local) requireNotNull(localSpeech)(forward)
+            else factory(value.openAiApiKey.trim(), forward)
+        speech.setAudioLevelListener { level ->
+            if (socket != connection) return@setAudioLevelListener
+            if (epoch == id && active && !state.value.paused) {
+                onAudioLevel(level)
+            } else {
+                onAudioLevel(0f)
+            }
+        }
+        client = speech
+        try {
+            speech.start()
+            if (!local && retriedAt != null) debugTrace?.span()?.event("speech.socket.restart", "connection" to socket)
+        } catch (e: Exception) {
+            connection++
+            client = null
+            runCatching { speech.close() }
+            throw e
         }
     }
 
@@ -335,13 +347,36 @@ internal class LiveConversation(
         }
     }
 
+    // One optional lookup at a time. Neither a stalled RPC nor its deadline may delay
+    // desktop protection checks or opening a replacement speech socket.
+    private fun startContextRefresh() {
+        contextRefresh?.cancel()
+        if (!state.value.connected) return
+        contextRefresh = scope.launch {
+            superviseLiveLoop(debugTrace, "context.refresh") {
+                while (isActive && state.value.connected) {
+                    refreshContextAndKeywords()
+                    delay(2_000)
+                }
+            }
+        }
+    }
+
     private suspend fun refreshContextAndKeywords() {
         if (!helper.isRunning || !state.value.connected) return
         val goal = goals.current
         val observedAt = System.nanoTime() / 1_000_000L
-        val windows = if (!state.value.sharing) emptyList() else runCatching { helper.listWindows() }
-            .onFailure { if (it is CancellationException) throw it }
-            .getOrDefault(emptyList())
+        val consent = visuals.consentEpoch
+        val windows = if (!state.value.sharing) emptyList() else try {
+            helper.listWindows()
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            trace(if (e is TimeoutCancellationException) "context.refresh.timeout" else "context.refresh.failed")
+            return
+        }
+        currentCoroutineContext().ensureActive()
+        if (consent != visuals.consentEpoch) return
         val titles = windows.filter { it.focused && state.value.sharing }.map { it.process.removeSuffix(".exe") }.filter { it.isNotBlank() }
         cachedOpenWindows = titles
         val ruleTriggers = ruleEngine.voiceTriggerRules().map { it.trigger }
@@ -423,7 +458,7 @@ internal class LiveConversation(
         }
         mutable.update { it.copy(activeRules = rules) }
         onOverlaySync(state.value)
-        scope.launch { refreshContextAndKeywords() }
+        startContextRefresh()
     }
 
     fun dismissClarkNotification(id: String) {
@@ -439,6 +474,8 @@ internal class LiveConversation(
                 mutable.update { it.copy(connected = true, shareCode = codes.nextInt(9000) + 1000) }
                 if (!localCommandsOnly) onPrewarm()
                 if (autoShareOnReady && !state.value.sharing) {
+                    // Reconnecting speech must never re-grant revoked screen access.
+                    autoShareOnReady = false
                     share()
                 } else {
                     onOverlaySync(state.value)
@@ -447,7 +484,7 @@ internal class LiveConversation(
                     "OpenAI limit reached. Listening for local commands.",
                     "OpenAI-limiet bereikt. Ik luister naar lokale opdrachten.",
                 ))
-                scope.launch { refreshContextAndKeywords() }
+                startContextRefresh()
             }
             is SpeechEvent.Partial -> {
                 if (state.value.paused) return
@@ -498,6 +535,7 @@ internal class LiveConversation(
                 }
                 // Connection IDs and sequence numbers restart. Never replay pending audio
                 // or cancel an accepted task when only the recognizer went away.
+                contextRefresh?.cancel()
                 retriedAt = now
                 connection++
                 orderOffset = sequence
@@ -1602,6 +1640,8 @@ internal class LiveConversation(
         autoShareOnReady = false
         watchdog?.cancel()
         watchdog = null
+        contextRefresh?.cancel()
+        contextRefresh = null
         notifJob?.cancel()
         notifJob = null
         visuals.stopNow()

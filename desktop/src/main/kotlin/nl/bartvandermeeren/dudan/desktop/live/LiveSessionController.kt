@@ -68,7 +68,14 @@ class LiveSessionController(
     internal val debugEnabled = MutableStateFlow(false)
 
     init {
-        (helper as? NativeHelperClient)?.frameTrace = debugTrace
+        (helper as? NativeHelperClient)?.apply {
+            frameTrace = debugTrace
+            onReaderRestart = {
+                // A disconnect ends the recording. Keep the restart visible between sessions too.
+                diagnostics?.event("helper.reader.restart")
+                debugTrace?.span()?.event("helper.reader.restart")
+            }
+        }
     }
 
     internal fun setDebugEnabled(enabled: Boolean) {
