@@ -190,6 +190,11 @@ class ChatEngine(
         return id
     }
 
+    /** A phone call created this exact local draft on its server. Keep quotes, pending turns and model choices. */
+    fun phoneSessionCreated(sessionId: String) {
+        conversations[sessionId]?.update { if (it.isNew) it.copy(isNew = false) else it }
+    }
+
     /** Forgets everything tied to the previous server; call when the connection changes. */
     fun reset() {
         turns.clear()

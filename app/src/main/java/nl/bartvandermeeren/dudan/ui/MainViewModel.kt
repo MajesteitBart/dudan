@@ -79,6 +79,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val engine = container.engine
     val speaker = container.speaker
     val api = container.api
+    internal val liveCalls = container.liveCalls
     val skillCatalog = container.skillCatalog
 
     val settings: StateFlow<AppSettings?> = container.chatSettings
@@ -247,7 +248,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             // Back on the chat from another screen, what it shows now counts as seen.
-            snapshotFlow { screen }.collect {
+            kotlinx.coroutines.flow.combine(snapshotFlow { screen }, liveCalls.current) { page, call ->
+                if (call == null) page else Screen.Live
+            }.collect {
                 AppVisibility.chatOnScreen = it == Screen.Chat
                 AppVisibility.liveOnScreen = it == Screen.Live
                 markVisibleChatRead()

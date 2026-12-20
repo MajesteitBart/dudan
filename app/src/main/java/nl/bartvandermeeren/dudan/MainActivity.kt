@@ -14,6 +14,7 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import nl.bartvandermeeren.dudan.data.AppVisibility
 import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.live.LiveCallService
 import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.ui.DudanRoot
 import nl.bartvandermeeren.dudan.ui.chat.MediaViewer
@@ -70,6 +71,11 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && !LiveCallService.visible(this)) vm.liveCalls.current.value?.end()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntent(intent)
@@ -77,6 +83,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIntent(intent: Intent?) {
         intent ?: return
+        if (vm.liveCalls.current.value != null) return
         val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
         val account = intent.getStringExtra(EXTRA_ACCOUNT)
         if (sessionId != null) {

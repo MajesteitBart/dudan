@@ -27,6 +27,10 @@ node tools/release-apk.mjs
 
 The script refuses to run with uncommitted changes or without `signing.properties`. It runs the unit tests, builds the release APK, checks that it isn't signed with the debug key, and writes the APK, `SHA256SUMS` and `notes.md` to `artifacts/android-v<version>/`. The notes list the package, version code, commit and signing certificate. Fill in what's new, then publish with the `gh release create` command the script prints.
 
+## Live calls on Android
+
+[Live calls](live-calls.md) covers the capability check, device permissions, call controls, cost and acceptance checks. The Android app uses an ordered data channel and an optional H.264 sender on the same connection as audio. The server owns the media credentials and session lease. The mobile relay and desktop app stay on their existing protocols.
+
 ## Developing without a live agent
 
 `tools/mock-hermes/server.mjs` imitates the Hermes API server (sessions, runs with SSE, approvals, model options, skills with their SKILL.md, and jobs) with scripted replies:

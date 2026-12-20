@@ -105,11 +105,17 @@ class DudanSession(context: Context) :
         super.onShow(args, showFlags)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        // The side button returns to the current call instead of opening a second recorder.
+        val active = context.appContainer.liveCalls.current.value
+        if (active != null) {
+            openInApp(active.session, OpenMode.Chat)
+            return
+        }
         state.onShown(Opener.from(args?.getString(DudanVoiceInteractionService.EXTRA_OPENER)))
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
-        state.screenshot = screenshot
+        state.screenshot = screenshot.takeIf { context.appContainer.liveCalls.current.value == null }
     }
 
     override fun onHide() {

@@ -1,0 +1,27 @@
+# Live calls on Android
+
+Open a chat or choose **New chat**, then tap the phone. On the first call, read the price and privacy details and tap **Start Live call**. The app remembers your choice for that connection. Later taps in the chat start the call directly. Launching Live from outside the chat still asks first.
+
+Live requires a direct Booper server advertising `features.live.version: 1` and `transport: webrtc`. Older servers, Hermes and paired relays keep the existing hands-free mode. If discovery fails, you can still choose hands-free. The phone never needs an OpenAI key. Windows Live has its own setup.
+
+## During the call
+
+- Speak while the assistant is talking to interrupt. Correct a lookup out loud or use the stop button beside the work indicator. When several lookups are running, choose the one to stop.
+- Use **Mute** to silence your microphone. The call stays open and time still counts. Tap the audio output to choose the phone, speaker or a connected headset.
+- Tap **Camera** for the rear camera. Switch lenses with the flip button. Tap **Screen** to choose an app or your whole screen in the Android system dialog. The two sources replace each other. **Stop sharing** keeps voice connected. Locking stops visual sharing.
+- Ask about the view. For a lookup that needs a picture, review the question and choose one image. Screen selection gives you three seconds to return to the app you want to show. The notification can start the countdown too. Review the picture in dudan before sending it. You can discard it or proceed without an image.
+- **Transcript** shows recent words. Speech recognition can make mistakes. Check the written answer in your chat. Research and drafts can continue after hangup. Use a typed message for changes, messages to others or purchases.
+
+Use **Hang up** to stop billing. You can also end a call from its notification. With notifications off, leaving the app may end the call. A lost connection can recover briefly. If the call ends, starting another requires a fresh tap.
+
+## Privacy and price
+
+OpenAI receives recent conversation text, audio and any video you enable. Stopping visual sharing prevents new frames. Earlier images may still influence the conversation. Booper keeps grouped text and answers in the chat. A picture you explicitly send is stored as a chat attachment. The shared screen never grants device control.
+
+[Live pricing](https://developers.openai.com/api/docs/guides/voice-latency-cost?api=live) is US$0.05 per voice minute and an additional US$0.02 per minute of video. WebRTC has a 15-second minimum. The server can set shorter daily, call and inactivity limits. If the app cannot confirm closure, check the service before redialing.
+
+## Development checks
+
+Run `./gradlew :app:testDebugUnitTest --tests "*dudan.live.*"` for the offline call, transport, permission boundary and frame conversion tests. The release includes the arm64 WebRTC library. Keep the WebRTC native bindings when minifying.
+
+A real acceptance pass needs explicit permission for media and a paid session. Check an existing chat and a new one, a headset disconnect, an incoming call, screen lock, background notification actions, camera switching and projection consent. Review a single still, interrupt a reply, correct a lookup, hang up and type in the same chat. Reopen it and verify that the answer and each queued message appear once. Confirm session closure on the server. An offline test cannot establish device routing, acoustic echo, actual playback or provider acceptance.

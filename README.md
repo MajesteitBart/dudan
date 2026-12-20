@@ -20,6 +20,10 @@ Make dudan your phone's digital assistant and hold the side button, or say "Ok C
 
 Voice input handles English, Dutch and more, with speech recognition running on your phone. Replies are read aloud in the language they're written in, by voices on your phone for 31 languages, English, Dutch and German among them. Leave each language on Automatic or pick its voice, use your Bluetooth headset's microphone, or turn on **Live mode** for a hands-free conversation.
 
+### Call from an Android chat
+
+On a direct Booper connection with [Live calls](docs/live-calls.md) enabled, tap the phone in a chat. You can interrupt the answer, switch cameras, share an app and return to the same conversation after hanging up. OpenAI processes the call and charges by duration. You see the terms before your first call. Other servers keep the existing hands-free mode.
+
 ## Give your agent a hand on your phone
 
 "Open Spotify on my phone." "Set a timer for ten minutes." "Turn the volume down."

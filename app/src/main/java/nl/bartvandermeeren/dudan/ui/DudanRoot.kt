@@ -57,6 +57,8 @@ import nl.bartvandermeeren.dudan.ui.extras.OlderFileMessage
 import nl.bartvandermeeren.dudan.ui.extras.JobsScreen
 import nl.bartvandermeeren.dudan.ui.extras.SearchScreen
 import nl.bartvandermeeren.dudan.ui.extras.SkillsScreen
+import nl.bartvandermeeren.dudan.live.LiveCallScreen
+import nl.bartvandermeeren.dudan.live.liveEntry
 import nl.bartvandermeeren.dudan.ui.live.LiveScreen
 import nl.bartvandermeeren.dudan.ui.settings.SettingsScreen
 import nl.bartvandermeeren.dudan.voice.SpeechInput
@@ -65,7 +67,16 @@ import nl.bartvandermeeren.dudan.voice.SpeechInput
 fun DudanRoot(vm: MainViewModel) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     Box(Modifier.fillMaxSize().background(Palette.Background)) {
-        key(settings?.server) { DudanScreens(vm) }
+        val current by vm.liveCalls.current.collectAsStateWithLifecycle()
+        val call = current
+        if (call != null) key(call.token) {
+            LiveCallScreen(call) {
+                if (vm.liveCalls.current.value === call) {
+                    vm.openSession(call.session)
+                    vm.liveCalls.dismiss(call)
+                }
+            }
+        } else key(settings?.server) { DudanScreens(vm) }
     }
 }
 
@@ -139,6 +150,12 @@ private fun DudanScreens(vm: MainViewModel) {
         if (saved) cameraUri?.let { vm.addImage(Uri.parse(it)) }
     }
 
+    val photoPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) cameraUri?.let { takePhoto.launch(Uri.parse(it)) }
+        else Toast.makeText(context, R.string.call_camera_permission, Toast.LENGTH_LONG).show()
+    }
+
+    val requestLive = liveEntry(vm, settings, ::withMic) { speech.cancel() }
     // An intent can ask for voice before the activity is in front, for example the wake word bringing the
     // app back from the background. Android may give an app that isn't in front a silent microphone, so the
     // request waits until the activity is resumed.
@@ -150,7 +167,7 @@ private fun DudanScreens(vm: MainViewModel) {
             vm.voiceRequests.collect { live ->
                 listOpen = false
                 if (live) {
-                    withMic { vm.screen = Screen.Live }
+                    requestLive(true)
                 } else {
                     vm.screen = Screen.Chat
                     withMic { startDictation() }
@@ -180,10 +197,7 @@ private fun DudanScreens(vm: MainViewModel) {
             sendAfterVoice = true
             speech.stop()
         },
-        onLive = {
-            speech.cancel()
-            withMic { vm.screen = Screen.Live }
-        },
+        onLive = { requestLive(false) },
         onPickPhotos = { pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
         onPickFiles = { pickFiles.launch(arrayOf("*/*")) },
         onTakePhoto = {
@@ -191,7 +205,9 @@ private fun DudanScreens(vm: MainViewModel) {
             val file = File(dir, "photo_${System.currentTimeMillis()}.jpg")
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
             cameraUri = uri.toString()
-            takePhoto.launch(uri)
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                takePhoto.launch(uri)
+            } else photoPermission.launch(Manifest.permission.CAMERA)
         },
     )
 
