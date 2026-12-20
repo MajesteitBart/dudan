@@ -27,7 +27,7 @@ import nl.bartvandermeeren.dudan.voice.ListeningTone
 import nl.bartvandermeeren.dudan.voice.SpeechInput
 import nl.bartvandermeeren.dudan.voice.WakePhrase
 
-enum class OpenMode { Chat, Voice, Live }
+enum class OpenMode { Chat, Voice, Live, ConfirmLive }
 
 /** What opened the overlay. */
 enum class Opener {
@@ -45,6 +45,11 @@ enum class Opener {
      * away on. The permission check belongs to listen(), which can ask the app for microphone access.
      */
     fun listens(listenOnInvoke: Boolean) = this != Assist || listenOnInvoke
+
+    internal fun liveMode(settings: AppSettings, trusted: Boolean): OpenMode? {
+        if (!settings.useLiveAssistant) return null
+        return if (trusted && this != ListenEntry) OpenMode.Live else OpenMode.ConfirmLive
+    }
 
     companion object {
         /** The opener named in the session's show arguments; the side button names none. */
@@ -131,7 +136,7 @@ class AssistState(
      * overlay showed, heard or read aloud belongs to the last question. The wake word and Clark in the
      * app list always listen, also with Listen right away off.
      */
-    fun onShown(opener: Opener = Opener.Assist) {
+    fun onShown(opener: Opener = Opener.Assist, trusted: Boolean = false) {
         val opening = openings.open()
         shown = true
         AppVisibility.overlaySessionId = null
@@ -149,6 +154,13 @@ class AssistState(
             // Hidden, or opened once more, while the settings loaded: that opening does the listening.
             if (!openings.isCurrent(opening)) return@launch
             settings = current
+            // Hand off before starting a second recorder or loading the overlay's speech models.
+            if (sessionId == null && text.isBlank() && !attachScreenshot && !speech.isActive) {
+                opener.liveMode(current, trusted)?.let { mode ->
+                    openInApp(null, mode)
+                    return@launch
+                }
+            }
             // Listening comes first: the user may already be talking. Without the microphone, listening
             // opens the app to ask for it, as when the overlay is already open.
             if (current.isConfigured && opener.listens(current.listenOnInvoke) &&

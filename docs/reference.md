@@ -4,6 +4,8 @@
 
 ## Interface and behavior
 
+With dudan as Android’s default assistant, **Settings > Assistant > Open Live by default** switches assistant launches to [Live calls](live-calls.md#open-live-with-android-assistant) on the current Booper connection. The overlay, wake word and shortcut descriptions below describe the default when this switch is off.
+
 - Frosted glass cards on a dusk sky, after Superhuman's panels, with components after [beautifului.dev](https://www.beautifului.dev/). Messages sit straight on the sky, which darkens while a chat is open so the text keeps its contrast; the prompt bar is the only glass card on the chat screen. An empty chat shows a large greeting and the prompt bar. The prompt bar holds the message, the attach menu, the model picker, the mic and the send button. Work steps are tool chips, code blocks have a header and line numbers, and approvals have one filled primary choice. Dialogs, sheets and the side-key overlay blur the screen behind them. The Fold 7 inner screen shows the sidebar as a second card; the cover screen gets a full-screen frosted sheet. As in Gemini, a swipe to the right anywhere on a chat pulls the chat list in, following your finger, and a swipe to the left puts it away. Tables, code blocks and charts keep their own sideways swipes. On the inner screen the same swipes open and close the docked list.
 - Settings > Appearance > Background picks the sky: Dusk (the default indigo and lavender), Ocean, Forest, Sunset, Graphite or Midnight. The glass, menus, sheets and the overlay take their tint from it.
 - Settings > Appearance > Accent color picks one of eight colors (moon white, lavender, blue, teal, green, amber, coral, pink) for the send button, your chat bubbles, links, switches and the glow in the sky.

@@ -102,9 +102,9 @@ fun FileBadge(file: FileRef, modifier: Modifier = Modifier) {
 
 /** A file's kind as an icon on a small tile. */
 @Composable
-internal fun FileKind(mime: String, name: String) {
+internal fun FileKind(mime: String, name: String, playable: Boolean = mime.startsWith("video/")) {
     Box(Modifier.size(40.dp).pane(RoundedCornerShape(12.dp), Palette.Surface, outline = Palette.Hairline), contentAlignment = Alignment.Center) {
-        if (mime.startsWith("video/")) Icon(Icons.Rounded.PlayArrow, null, tint = LocalAccent.current.soft, modifier = Modifier.size(26.dp))
+        if (playable) Icon(Icons.Rounded.PlayArrow, null, tint = LocalAccent.current.soft, modifier = Modifier.size(26.dp))
         else Icon(fileIcon(mime, name), contentDescription = null, tint = Palette.Icon, modifier = Modifier.size(22.dp))
     }
 }

@@ -332,7 +332,7 @@
     <!-- Phone control -->
     <string name="section_phone_control">Telefoonbediening</string>
     <string name="phone_control">%1$s deze telefoon laten gebruiken</string>
-    <string name="phone_control_detail">%1$s kan apps en links openen, timers en wekkers zetten en bedienen wat er speelt. %1$s bereikt de telefoon alleen via Tailscale, met een eigen sleutel.</string>
+    <string name="phone_control_detail">%1$s kan apps en links openen, timers en wekkers zetten, media bedienen en chats widgetprioriteit geven. %1$s bereikt de telefoon alleen via Tailscale, met een eigen sleutel.</string>
     <string name="phone_control_reachable">Telefoonbediening luistert op %1$s</string>
     <string name="phone_control_no_tailscale">Telefoonbediening gebruikt poort %2$d. Verbind Tailscale zodat %1$s deze telefoon kan bereiken.</string>
     <string name="phone_control_starting">Telefoonbediening starten…</string>

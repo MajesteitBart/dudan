@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import nl.bartvandermeeren.dudan.ui.chat.Media
 import nl.bartvandermeeren.dudan.ui.chat.MediaViewer
+import nl.bartvandermeeren.dudan.ui.chat.playbackMime
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -381,10 +382,11 @@ private fun FileLabel(name: String, chat: String, date: String?, modifier: Modif
 
 @Composable
 private fun LibraryIcon(file: LibraryFile) {
-    BrowseBadge(fileIcon(file.mime, file.name.orEmpty()), when {
-        file.mime == "application/pdf" -> Color(0xFFD04B58)
-        file.mime.startsWith("audio/") -> BrowseViolet
-        file.mime.startsWith("video/") -> BrowseOrange
+    val mime = file.attachment?.playbackMime ?: file.mime
+    BrowseBadge(fileIcon(mime, file.name.orEmpty()), when {
+        mime == "application/pdf" -> Color(0xFFD04B58)
+        mime.startsWith("audio/") -> BrowseViolet
+        mime.startsWith("video/") -> BrowseOrange
         else -> BrowseBlue
     })
 }

@@ -54,8 +54,11 @@ import nl.bartvandermeeren.dudan.chat.userMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.AppVisibility
 import nl.bartvandermeeren.dudan.data.ChatInbox
+import nl.bartvandermeeren.dudan.data.LatestMessagesWidget
+import nl.bartvandermeeren.dudan.data.todayIds
 import nl.bartvandermeeren.dudan.data.ChatMark
 import nl.bartvandermeeren.dudan.data.Marks
+import nl.bartvandermeeren.dudan.data.ClarkAvatar
 import nl.bartvandermeeren.dudan.data.PushWakes
 import nl.bartvandermeeren.dudan.data.FileRef
 import nl.bartvandermeeren.dudan.data.MAX_ATTACHMENT_BYTES
@@ -79,6 +82,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val engine = container.engine
     val speaker = container.speaker
     val api = container.api
+    internal val liveCalls = container.liveCalls
     val skillCatalog = container.skillCatalog
 
     val settings: StateFlow<AppSettings?> = container.chatSettings
@@ -201,8 +205,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** One-shot requests from intents (assist gesture, "open this chat") that the UI must act on. */
-    private val _voiceRequests = Channel<Boolean>(Channel.CONFLATED)
-    val voiceRequests = _voiceRequests.receiveAsFlow()
+    internal data class TodayRequest(val action: String, val account: String, val draft: String?)
+    private val today = Channel<TodayRequest>(Channel.CONFLATED)
+    internal val todayRequests = today.receiveAsFlow()
+    internal fun todayRequest(action: String, account: String, draft: String? = null) {
+        today.trySend(TodayRequest(action, account, draft))
+    }
+
+    internal data class VoiceRequest(val live: Boolean, val external: Boolean, val account: String?, val assistant: Boolean) {
+        fun opensLive(settings: AppSettings) = live || (assistant && settings.useLiveAssistant)
+    }
+    private val _voiceRequests = Channel<VoiceRequest>(Channel.CONFLATED)
+    internal val voiceRequests = _voiceRequests.receiveAsFlow()
 
     val modelCatalog = MutableStateFlow<ModelCatalog?>(null)
     val modelCatalogError = MutableStateFlow<String?>(null)
@@ -247,7 +261,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             // Back on the chat from another screen, what it shows now counts as seen.
-            snapshotFlow { screen }.collect {
+            kotlinx.coroutines.flow.combine(snapshotFlow { screen }, liveCalls.current) { page, call ->
+                if (call == null) page else Screen.Live
+            }.collect {
                 AppVisibility.chatOnScreen = it == Screen.Chat
                 AppVisibility.liveOnScreen = it == Screen.Live
                 markVisibleChatRead()
@@ -363,7 +379,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         container.syncPush()
         markVisibleChatRead()
         engine.load(_currentId.value)
-        if (engine.sessions.value.loadedOnce) engine.refreshSessions()
+        if (engine.sessions.value.loadedOnce) {
+            engine.refreshSessions()
+            val app = getApplication<Application>()
+            if (todayIds(app).isNotEmpty()) LatestMessagesWidget.refresh(app)
+        }
         markScheduledSeen()
     }
 
@@ -758,8 +778,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Start dictation, or Live mode when [live] is true. */
-    fun requestVoice(live: Boolean = false) {
-        _voiceRequests.trySend(live)
+    fun requestVoice(live: Boolean = false, external: Boolean = true, account: String? = null, assistant: Boolean = false) {
+        _voiceRequests.trySend(VoiceRequest(live, external, account, assistant))
     }
 
     fun toggleSpeak(messageId: String, text: String) {
@@ -816,6 +836,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     val settingsRepository get() = container.settings
+    internal val clarkAvatar = container.settings.clarkAvatar
+        .stateIn(viewModelScope, SharingStarted.Eagerly, ClarkAvatar.Classic)
+
+    internal fun selectClarkAvatar(avatar: ClarkAvatar) {
+        viewModelScope.launch { settingsRepository.setClarkAvatar(avatar) }
+    }
+
 
     /** Checks that the upload service answers with this API key; null when it does, else what went wrong. */
     suspend fun checkUploads(): String? = try {

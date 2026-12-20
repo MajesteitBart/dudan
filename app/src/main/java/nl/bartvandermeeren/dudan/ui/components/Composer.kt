@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.ui.components
 
+import nl.bartvandermeeren.dudan.data.TODAY_TAG
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.compose.foundation.Image
@@ -113,9 +114,11 @@ fun Composer(
     quote: (@Composable () -> Unit)? = null,
 ) {
     // Save only the caret. The view model owns the draft and keeps it scoped to its session.
-    var cursor by rememberSaveable { mutableStateOf(text.length) }
+    // Review starts at the requested operation, even when a long quoted title follows.
+    val initialCursor = if (text.startsWith("$TODAY_TAG ")) 0 else text.length
+    var cursor by rememberSaveable { mutableStateOf(initialCursor) }
     var field by remember { mutableStateOf(TextFieldValue(text, TextRange(cursor.coerceIn(0, text.length)))) }
-    val value = if (field.text == text) field else TextFieldValue(text, TextRange(text.length))
+    val value = if (field.text == text) field else TextFieldValue(text, TextRange(initialCursor))
     androidx.compose.runtime.SideEffect {
         if (field != value) field = value
         cursor = value.selection.end

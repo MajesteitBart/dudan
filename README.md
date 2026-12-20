@@ -20,6 +20,10 @@ Make dudan your phone's digital assistant and hold the side button, or say "Ok C
 
 Voice input handles English, Dutch and more, with speech recognition running on your phone. Replies are read aloud in the language they're written in, by voices on your phone for 31 languages, English, Dutch and German among them. Leave each language on Automatic or pick its voice, use your Bluetooth headset's microphone, or turn on **Live mode** for a hands-free conversation.
 
+### Call from an Android chat
+
+On a direct Booper connection with [Live calls](docs/live-calls.md) enabled, tap the phone in a chat. You can interrupt the answer, switch cameras, share an app and return to the same conversation after hanging up. OpenAI processes the call and charges by duration. You see the terms before your first call. Other servers keep the existing hands-free mode.
+
 ## Give your agent a hand on your phone
 
 "Open Spotify on my phone." "Set a timer for ten minutes." "Turn the volume down."
@@ -41,6 +45,10 @@ Uploads resume after a dropped connection. Booper handles file uploads on its ap
 With a compatible Clark server, the agent can send files back too. Images show in the chat. Open a Markdown file in the chat and select text to cite it in your reply. Save file stores any file, an APK included, where you choose. See [Files returned by Clark](docs/outbound-attachments.md).
 
 ## Keep up with the work
+
+On Android, hold an empty spot on your home screen, choose **Widgets**, then add **dudan > Latest messages**. Tap a message to open that conversation. Long-press a chat in dudan and choose **Give widget priority** to star it. Tap the sliders on the widget to choose **Priority first**, **Priority only** or **Latest messages**. In **Priority only**, one starred chat gets the full preview area and several share it equally. Resize the widget or tap the page number to see more. Anyone who can see your home screen can read the titles and previews. Muted, snoozed and settled chats stay out of the widget.
+
+For a daily overview, add **dudan Today** from the same picker. Resize from a face or shortcut bar to Clark’s briefing, up to two Todoist tasks and Inbox titles. Tap the date to ask Clark to choose calendar highlights or manage tasks. Tap Clark’s avatar for the Inbox, the phone for a voice call or the message-plus icon for a new chat. Anyone looking at the home screen can see its contents. [How Today updates and what stays on the phone](docs/development.md#dudan-today-widget).
 
 With a compatible Clark server, an [Agent screen](docs/agent-screen.md) card shows the task's dedicated desktop. Open it to watch, take control, and explicitly return control to the agent. Existing Hermes servers keep working with this feature hidden.
 

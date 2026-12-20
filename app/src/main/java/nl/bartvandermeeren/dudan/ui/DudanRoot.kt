@@ -15,6 +15,9 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import nl.bartvandermeeren.dudan.ui.components.GlassDialog
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import nl.bartvandermeeren.dudan.ui.theme.Palette
@@ -44,6 +47,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import java.io.File
+import nl.bartvandermeeren.dudan.MainActivity
+import nl.bartvandermeeren.dudan.data.PushWakes
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
@@ -57,6 +62,8 @@ import nl.bartvandermeeren.dudan.ui.extras.OlderFileMessage
 import nl.bartvandermeeren.dudan.ui.extras.JobsScreen
 import nl.bartvandermeeren.dudan.ui.extras.SearchScreen
 import nl.bartvandermeeren.dudan.ui.extras.SkillsScreen
+import nl.bartvandermeeren.dudan.live.LiveCallScreen
+import nl.bartvandermeeren.dudan.live.liveEntry
 import nl.bartvandermeeren.dudan.ui.live.LiveScreen
 import nl.bartvandermeeren.dudan.ui.settings.SettingsScreen
 import nl.bartvandermeeren.dudan.voice.SpeechInput
@@ -65,7 +72,16 @@ import nl.bartvandermeeren.dudan.voice.SpeechInput
 fun DudanRoot(vm: MainViewModel) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     Box(Modifier.fillMaxSize().background(Palette.Background)) {
-        key(settings?.server) { DudanScreens(vm) }
+        val current by vm.liveCalls.current.collectAsStateWithLifecycle()
+        val call = current
+        if (call != null) key(call.token) {
+            LiveCallScreen(call) {
+                if (vm.liveCalls.current.value === call) {
+                    vm.openSession(call.session)
+                    vm.liveCalls.dismiss(call)
+                }
+            }
+        } else key(settings?.server) { DudanScreens(vm) }
     }
 }
 
@@ -139,18 +155,25 @@ private fun DudanScreens(vm: MainViewModel) {
         if (saved) cameraUri?.let { vm.addImage(Uri.parse(it)) }
     }
 
+    val photoPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) cameraUri?.let { takePhoto.launch(Uri.parse(it)) }
+        else Toast.makeText(context, R.string.call_camera_permission, Toast.LENGTH_LONG).show()
+    }
+
+    val requestLive = liveEntry(vm, settings, ::withMic) { speech.cancel() }
     // An intent can ask for voice before the activity is in front, for example the wake word bringing the
     // app back from the background. Android may give an app that isn't in front a silent microphone, so the
     // request waits until the activity is resumed.
     // A regular phone launch opens the inbox. Explicit opens (shares, notifications, voice) go straight in.
     var listOpen by rememberSaveable(vm.chatOpened) { mutableStateOf(vm.chatOpened == 0L) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle) {
+    LaunchedEffect(lifecycle, settings.server, settings.liveOnInvoke) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            vm.voiceRequests.collect { live ->
+            vm.voiceRequests.collect { voice ->
+                if (voice.account != null && voice.account != PushWakes.accountOf(settings.server)) return@collect
                 listOpen = false
-                if (live) {
-                    withMic { vm.screen = Screen.Live }
+                if (voice.opensLive(settings)) {
+                    requestLive(voice.external)
                 } else {
                     vm.screen = Screen.Chat
                     withMic { startDictation() }
@@ -180,10 +203,7 @@ private fun DudanScreens(vm: MainViewModel) {
             sendAfterVoice = true
             speech.stop()
         },
-        onLive = {
-            speech.cancel()
-            withMic { vm.screen = Screen.Live }
-        },
+        onLive = { requestLive(false) },
         onPickPhotos = { pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
         onPickFiles = { pickFiles.launch(arrayOf("*/*")) },
         onTakePhoto = {
@@ -191,7 +211,9 @@ private fun DudanScreens(vm: MainViewModel) {
             val file = File(dir, "photo_${System.currentTimeMillis()}.jpg")
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
             cameraUri = uri.toString()
-            takePhoto.launch(uri)
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                takePhoto.launch(uri)
+            } else photoPermission.launch(Manifest.permission.CAMERA)
         },
     )
 
@@ -230,6 +252,47 @@ private fun DudanScreens(vm: MainViewModel) {
         docked = true
         vm.screen = Screen.Chat
         vm.refreshSessions()
+    }
+
+    var replaceDraft by remember(settings.server) { mutableStateOf<String?>(null) }
+    replaceDraft?.let { draft ->
+        GlassDialog(
+            onDismissRequest = { replaceDraft = null },
+            title = { Text(stringResource(R.string.new_chat)) },
+            text = { Text(stringResource(R.string.task_edit_replace)) },
+            confirmButton = {
+                TextButton(onClick = { replaceDraft = null; vm.startTaskEdit(draft) }) {
+                    Text(stringResource(R.string.job_discard), color = Palette.Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { replaceDraft = null }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
+    }
+    LaunchedEffect(lifecycle, settings.server, vm.chatOpened) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            vm.todayRequests.collect { (action, account, draft) ->
+                if (PushWakes.accountOf(settings.server) != account) return@collect
+                if (draft != null) {
+                    sendAfterVoice = false
+                    speech.cancel()
+                    listOpen = false
+                    if (vm.wouldLoseDraft()) replaceDraft = draft else vm.startTaskEdit(draft)
+                } else if (action == MainActivity.TODAY_NEW) {
+                    listOpen = false
+                    if (vm.wouldLoseDraft()) replaceDraft = "" else vm.startTaskEdit("")
+                } else if (action == MainActivity.TODAY_INBOX) {
+                    inbox()
+                } else {
+                    listOpen = false
+                    if (vm.wouldLoseDraft() || vm.preparingSend) vm.screen = Screen.Chat
+                    else vm.newChat()
+                    if (action == MainActivity.TODAY_VOICE) vm.requestVoice()
+                    else vm.focusComposer = true
+                }
+            }
+        }
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))) {

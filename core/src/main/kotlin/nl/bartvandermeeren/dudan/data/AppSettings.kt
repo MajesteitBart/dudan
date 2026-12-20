@@ -103,6 +103,8 @@ data class AppSettings(
     val harness: Harness = Harness.Default,
     val otherConnections: Map<Harness, HarnessConnection> = emptyMap(),
     val privateNotifications: Boolean = true,
+    /** Android assistant invocations use Live on this connection. Separate from call approval. */
+    val liveOnInvoke: Boolean = false,
 ) {
     fun connectionFor(selected: Harness): HarnessConnection {
         if (selected == harness) return HarnessConnection(serverUrl.ifBlank { selected.defaultUrl }, apiKey, assistantName)
@@ -112,6 +114,7 @@ data class AppSettings(
     val pairedRelay: Boolean get() = apiKey.startsWith("dudan1.") && serverUrl.startsWith("https://", true)
 
     val isConfigured: Boolean get() = serverUrl.isNotBlank() && apiKey.isNotBlank()
+    val useLiveAssistant: Boolean get() = isConfigured && harness == Harness.Booper && liveOnInvoke
     val server: HermesApi.ServerConfig get() = HermesApi.ServerConfig(serverUrl, apiKey)
 
     /** A paired device always uploads to its chat origin, even with a legacy override saved. */

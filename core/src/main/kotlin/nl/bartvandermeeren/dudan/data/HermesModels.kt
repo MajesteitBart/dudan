@@ -53,6 +53,8 @@ data class SessionSummary(
     val jobId: String? = null,
     /** Made by this app for a chat Hermes hasn't listed yet, so its times are the device's clock, not Hermes'. */
     val local: Boolean = false,
+    /** Clark counts runs separately. A scheduled result can exist without any runs. */
+    val runCount: Int? = null,
 ) {
     // A server or manual title always wins. The preview can be the beginning of a
     // structured annotation request, including bundle ids and tool instructions.
@@ -91,6 +93,7 @@ data class SessionSummary(
                 lastActive = o.dbl("last_active") ?: o.dbl("started_at"),
                 pinned = o.bool("pinned") ?: false,
                 messageCount = o.int("message_count") ?: 0,
+                runCount = o.int("run_count"),
                 jobId = o.str("job_id")?.takeIf { it.isNotBlank() },
             )
         }

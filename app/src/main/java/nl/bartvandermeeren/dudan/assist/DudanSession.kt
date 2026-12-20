@@ -29,6 +29,7 @@ import nl.bartvandermeeren.dudan.MainActivity
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.appContainer
 import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.data.PushWakes
 import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.DudanTheme
 import nl.bartvandermeeren.dudan.ui.theme.Sky
@@ -105,11 +106,23 @@ class DudanSession(context: Context) :
         super.onShow(args, showFlags)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
-        state.onShown(Opener.from(args?.getString(DudanVoiceInteractionService.EXTRA_OPENER)))
+        // The side button returns to the current call instead of opening a second recorder.
+        val active = context.appContainer.liveCalls.current.value
+        if (active != null) {
+            openInApp(active.session, OpenMode.Chat)
+            return
+        }
+        val opener = Opener.from(args?.getString(DudanVoiceInteractionService.EXTRA_OPENER))
+        val trusted = when (opener) {
+            Opener.Assist -> isSystemGesture(showFlags)
+            Opener.WakeWord -> DudanVoiceInteractionService.isOwnWake(args)
+            Opener.ListenEntry -> false
+        }
+        state.onShown(opener, trusted)
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
-        state.screenshot = screenshot
+        state.screenshot = screenshot.takeIf { context.appContainer.liveCalls.current.value == null }
     }
 
     override fun onHide() {
@@ -157,7 +170,13 @@ class DudanSession(context: Context) :
         intent.putExtra(MainActivity.EXTRA_FROM_ASSISTANT, true)
         when (mode) {
             OpenMode.Voice -> intent.putExtra(MainActivity.EXTRA_START_VOICE, true)
-            OpenMode.Live -> intent.putExtra(MainActivity.EXTRA_START_LIVE, true)
+            OpenMode.Live, OpenMode.ConfirmLive -> {
+                if (mode == OpenMode.Live) intent.setClassName(context, MainActivity.LIVE_SHORTCUT)
+                if (sessionId == null) {
+                    state.settings?.let { intent.putExtra(MainActivity.EXTRA_ACCOUNT, PushWakes.accountOf(it.server)) }
+                }
+                intent.putExtra(MainActivity.EXTRA_START_LIVE, true)
+            }
             OpenMode.Chat -> Unit
         }
         try {
@@ -169,3 +188,8 @@ class DudanSession(context: Context) :
         hide()
     }
 }
+
+/** Source flags come from Android. Assist data and a screenshot alone identify no caller. */
+internal fun isSystemGesture(flags: Int): Boolean =
+    flags and VoiceInteractionSession.SHOW_SOURCE_APPLICATION == 0 &&
+        flags and (VoiceInteractionSession.SHOW_SOURCE_ASSIST_GESTURE or VoiceInteractionSession.SHOW_SOURCE_PUSH_TO_TALK) != 0

@@ -23,6 +23,7 @@ import nl.bartvandermeeren.dudan.ui.extras.SettingsDirectory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -82,6 +83,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -106,6 +108,7 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
 import nl.bartvandermeeren.dudan.BuildConfig
+import nl.bartvandermeeren.dudan.data.ClarkAvatar
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.ui.LocalChatPanel
 import nl.bartvandermeeren.dudan.data.PrivateNotifications
@@ -146,6 +149,7 @@ import nl.bartvandermeeren.dudan.voice.ModelPackage
 import nl.bartvandermeeren.dudan.voice.KokoroVoice
 import nl.bartvandermeeren.dudan.voice.SupertonicVoice
 import nl.bartvandermeeren.dudan.voice.VoiceLanguages
+import nl.bartvandermeeren.dudan.live.LiveVoiceSettings
 import nl.bartvandermeeren.dudan.voice.VoiceSamples
 
 private sealed interface TestState {
@@ -316,14 +320,19 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, setupMode: Boolean,
 
                             if (selected == PreferencePage.Assistant) Section {
                                 DefaultAssistantStatus()
-                                Toggle(stringResource(R.string.listen_on_invoke), stringResource(R.string.listen_on_invoke_detail), settings.listenOnInvoke) {
-                                    scope.launch { vm.settingsRepository.setListenOnInvoke(it) }
+                                LiveAssistantSetting(vm, settings)
+                                if (!settings.useLiveAssistant) {
+                                    Toggle(stringResource(R.string.listen_on_invoke), stringResource(R.string.listen_on_invoke_detail), settings.listenOnInvoke) {
+                                        scope.launch { vm.settingsRepository.setListenOnInvoke(it) }
+                                    }
                                 }
-                                if (settings.listenOnInvoke) AssistantMicrophoneAccess()
+                                if (settings.useLiveAssistant || settings.listenOnInvoke) AssistantMicrophoneAccess()
                                 WakeWordSettings(vm, settings)
-                                ListenEntrySetting()
-                                Toggle(stringResource(R.string.speak_replies), stringResource(R.string.speak_replies_detail), settings.speakReplies) {
-                                    scope.launch { vm.settingsRepository.setSpeakReplies(it) }
+                                ListenEntrySetting(settings.useLiveAssistant)
+                                if (!settings.useLiveAssistant) {
+                                    Toggle(stringResource(R.string.speak_replies), stringResource(R.string.speak_replies_detail), settings.speakReplies) {
+                                        scope.launch { vm.settingsRepository.setSpeakReplies(it) }
+                                    }
                                 }
                             }
 
@@ -339,6 +348,10 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, setupMode: Boolean,
                                 ModePicker(modes.indexOf(settings.themeMode).coerceAtLeast(0)) { index ->
                                     scope.launch { vm.settingsRepository.setThemeMode(modes[index]) }
                                 }
+                            }
+                            if (selected == PreferencePage.Appearance) Section {
+                                val avatar by vm.clarkAvatar.collectAsStateWithLifecycle()
+                                ClarkAvatarPicker(avatar, vm::selectClarkAvatar)
                             }
                             if (selected == PreferencePage.Appearance) Section {
                                 SkyPicker(Sky.from(settings.sky)) { scope.launch { vm.settingsRepository.setSky(it.name) } }
@@ -413,6 +426,7 @@ private fun VoicesSettings(vm: MainViewModel, settings: AppSettings) {
     }
     val ready = rememberVoiceReady(vm)
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
+    LiveVoiceSettings(vm.liveCalls, settings)
     Text(stringResource(R.string.voices_intro), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
     Column {
         rows.forEach { language ->
@@ -800,7 +814,28 @@ private fun DefaultAssistantStatus() {
     }
 }
 
-/** Show what blocks Listen right away, even if permission was revoked outside the app. */
+@Composable
+private fun LiveAssistantSetting(vm: MainViewModel, settings: AppSettings) {
+    if (settings.harness != Harness.Booper || !settings.isConfigured) return
+    val scope = rememberCoroutineScope()
+    var supported by remember(settings.server) { mutableStateOf(false) }
+    LaunchedEffect(settings.server) {
+        try {
+            supported = vm.liveCalls.discover(settings) != null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // A saved choice can still be turned off while offline.
+        }
+    }
+    if (supported || settings.useLiveAssistant) {
+        Toggle(stringResource(R.string.assistant_live), stringResource(R.string.assistant_live_detail), settings.useLiveAssistant) {
+            scope.launch { vm.settingsRepository.setLiveOnInvoke(settings.server, it) }
+        }
+    }
+}
+
+/** Show what blocks the assistant, even if permission was revoked outside the app. */
 @Composable
 private fun AssistantMicrophoneAccess() {
     val context = LocalContext.current
@@ -836,7 +871,8 @@ private fun WakeWordSettings(vm: MainViewModel, settings: AppSettings) {
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) scope.launch { vm.settingsRepository.setWakeWord(true) } else Toast.makeText(context, micDenied, Toast.LENGTH_LONG).show()
     }
-    Toggle(stringResource(R.string.wake_word), stringResource(R.string.wake_word_detail, settings.wakePhrase), settings.wakeWord) { on ->
+    val wakeDetail = if (settings.useLiveAssistant) R.string.assistant_live_wake else R.string.wake_word_detail
+    Toggle(stringResource(R.string.wake_word), stringResource(wakeDetail, settings.wakePhrase), settings.wakeWord) { on ->
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (on && !hasMic) micPermission.launch(Manifest.permission.RECORD_AUDIO)
         else scope.launch { vm.settingsRepository.setWakeWord(on) }
@@ -863,7 +899,7 @@ private fun WakeWordSettings(vm: MainViewModel, settings: AppSettings) {
     )
     // Only Orukeet gets the audio right after the phrase.
     val orukeet by vm.orukeetModel.state.collectAsStateWithLifecycle()
-    if (settings.sttEngine != SttEngine.Orukeet || orukeet != ModelPackage.State.Ready) {
+    if (!settings.useLiveAssistant && (settings.sttEngine != SttEngine.Orukeet || orukeet != ModelPackage.State.Ready)) {
         Notice(stringResource(R.string.wake_word_wait_for_tone), Palette.SparkAmber)
     }
     if (!rememberIsDefaultAssistant()) Notice(stringResource(R.string.wake_word_needs_assistant), Palette.SparkAmber)
@@ -874,7 +910,7 @@ private fun WakeWordSettings(vm: MainViewModel, settings: AppSettings) {
  * Clark always listens, so switching it on asks for the microphone, as the wake word does.
  */
 @Composable
-private fun ListenEntrySetting() {
+private fun ListenEntrySetting(live: Boolean) {
     val context = LocalContext.current
     var on by remember { mutableStateOf(ListenActivity.isInAppList(context)) }
     fun turn(value: Boolean) {
@@ -886,11 +922,12 @@ private fun ListenEntrySetting() {
         if (granted) turn(true) else Toast.makeText(context, micDenied, Toast.LENGTH_LONG).show()
     }
     val name = stringResource(R.string.listen_entry_label)
-    Toggle(stringResource(R.string.listen_entry, name), stringResource(R.string.listen_entry_detail, name), on) { value ->
+    val detail = if (live) R.string.assistant_live_entry else R.string.listen_entry_detail
+    Toggle(stringResource(R.string.listen_entry, name), stringResource(detail, name), on) { value ->
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (value && !hasMic) micPermission.launch(Manifest.permission.RECORD_AUDIO) else turn(value)
     }
-    if (on && !rememberIsDefaultAssistant()) Notice(stringResource(R.string.listen_entry_needs_assistant, name), Palette.SparkAmber)
+    if (on && !live && !rememberIsDefaultAssistant()) Notice(stringResource(R.string.listen_entry_needs_assistant, name), Palette.SparkAmber)
 }
 
 /** Whether dudan is the default assistant. The user changes that in Android's settings, so it's checked again on each return. */
@@ -914,6 +951,38 @@ private fun PickerLabel(label: String, value: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(label, style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary, modifier = Modifier.weight(1f))
         Text(value, style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+    }
+}
+
+@Composable
+private fun ClarkAvatarPicker(selected: ClarkAvatar, onSelect: (ClarkAvatar) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(stringResource(R.string.clark_avatar), style = MaterialTheme.typography.titleMedium, color = Palette.TextPrimary)
+        Text(stringResource(R.string.clark_avatar_detail), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+    }
+    val shape = RoundedCornerShape(16.dp)
+    val accent = LocalAccent.current.soft
+    Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ClarkAvatar.entries.forEach { avatar ->
+            val chosen = selected == avatar
+            Column(
+                Modifier.weight(1f).clip(shape)
+                    .background(if (chosen) accent.copy(alpha = .10f) else Palette.Background.copy(alpha = .4f))
+                    .border(if (chosen) 2.dp else 1.dp, if (chosen) accent else Palette.Outline, shape)
+                    .selectable(selected = chosen, role = Role.RadioButton) { onSelect(avatar) }
+                    .padding(bottom = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(Modifier.fillMaxWidth().height(78.dp), contentAlignment = Alignment.Center) {
+                    Image(painterResource(avatar.preview), contentDescription = null, modifier = Modifier.size(54.dp))
+                    if (chosen) Icon(Icons.Rounded.Check, null, tint = Palette.Background,
+                        modifier = Modifier.align(Alignment.TopEnd).padding(7.dp).size(16.dp)
+                            .background(accent, CircleShape).padding(2.dp))
+                }
+                Text(stringResource(avatar.label), style = MaterialTheme.typography.labelLarge,
+                    textAlign = TextAlign.Center, color = if (chosen) accent else Palette.TextSecondary)
+            }
+        }
     }
 }
 

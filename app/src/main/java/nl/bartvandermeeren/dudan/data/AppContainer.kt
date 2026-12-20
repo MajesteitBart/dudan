@@ -44,6 +44,7 @@ class AppContainer(context: Context) {
         .build()
 
     val api = HermesApi(http) { settings.current().server }
+    internal val liveCalls = nl.bartvandermeeren.dudan.live.LiveCalls(appContext, this, http)
 
     /** A client bound to unsaved credentials, for the connection test in setup. */
     fun apiFor(config: HermesApi.ServerConfig) = HermesApi(http) { config }
@@ -109,6 +110,7 @@ class AppContainer(context: Context) {
             settings.flow.collect { current ->
                 val account = PushWakes.accountOf(current.server)
                 if (followUps.account != null && followUps.account != account) {
+                    liveCalls.reset()
                     engine.reset()
                     skillCatalog.reset()
                     val manager = appContext.getSystemService(android.app.NotificationManager::class.java)
@@ -132,6 +134,7 @@ class AppContainer(context: Context) {
                     ChatInbox.sync.run({ AppVisibility.anyVisible }) { inbox.exchange(account, api) }
                 }
         }
+        LatestMessagesWidget.observe(appContext, this)
         ReplyNotifier(appContext, engine, chatSettings, appScope, pushWakes, work)
         appScope.launch {
             settings.flow.map { WakeWordService.listens(it) }.distinctUntilChanged().collect { on ->

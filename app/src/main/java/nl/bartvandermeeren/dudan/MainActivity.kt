@@ -14,8 +14,11 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import nl.bartvandermeeren.dudan.data.AppVisibility
 import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.live.LiveCallService
 import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.ui.DudanRoot
+import nl.bartvandermeeren.dudan.ui.chat.MediaViewer
+import nl.bartvandermeeren.dudan.ui.chat.PlaybackService
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.DudanTheme
@@ -48,6 +51,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 DudanRoot(vm)
+                PlaybackService.current?.let { item ->
+                    MediaViewer(item, onClose = { PlaybackService.close(item) })
+                }
             }
         }
     }
@@ -65,26 +71,43 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && !LiveCallService.visible(this)) vm.liveCalls.current.value?.end()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIntent(intent)
+        if (handlesLaunchIntent(restored = false, intent.flags)) handleIntent(intent)
     }
 
     private fun handleIntent(intent: Intent?) {
         intent ?: return
+        if (vm.liveCalls.current.value != null) return
         val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
         val account = intent.getStringExtra(EXTRA_ACCOUNT)
         if (sessionId != null) {
             if (account == null) vm.openSession(sessionId) else vm.openNotification(sessionId, account)
         }
         val startVoice = intent.getBooleanExtra(EXTRA_START_VOICE, false)
-        val startLive = intent.getBooleanExtra(EXTRA_START_LIVE, false)
+        // The launcher activity is exported. Its extras alone must never start a paid call.
+        val external = intent.component?.className != LIVE_SHORTCUT
         // The overlay hands over before its first message too; what follows is still an assistant chat.
         if (sessionId == null && intent.getBooleanExtra(EXTRA_FROM_ASSISTANT, false)) vm.newChat(ModelProfile.Assistant)
         when (intent.action) {
+            TODAY_DRAFT -> if (account != null) {
+                val draft = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
+                intent.removeExtra(Intent.EXTRA_TEXT)
+                vm.todayRequest(TODAY_DRAFT, account, draft)
+            }
+            TODAY_REFRESH -> if (account != null) vm.todayRequest(TODAY_REFRESH, account,
+                nl.bartvandermeeren.dudan.data.TODAY_TAG + " " + getString(R.string.today_request_refresh))
+            TODAY_CALL -> if (account != null) vm.requestVoice(live = true, external = external, account = account)
+            TODAY_ASK, TODAY_INBOX, TODAY_VOICE, TODAY_NEW -> if (account != null) vm.todayRequest(intent.action!!, account)
             Intent.ACTION_ASSIST, Intent.ACTION_VOICE_COMMAND -> {
                 vm.newChat(ModelProfile.Assistant)
-                vm.requestVoice()
+                vm.requestVoice(assistant = true, external = external)
+                return
             }
             Intent.ACTION_SEND -> {
                 val stream = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
@@ -97,10 +120,21 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (startVoice) vm.requestVoice()
-        if (startLive) vm.requestVoice(live = true)
+        if (intent.action != TODAY_CALL && intent.getBooleanExtra(EXTRA_START_LIVE, false)) {
+            vm.requestVoice(live = true, external = external, account = account)
+        }
     }
 
     companion object {
+        internal const val LIVE_SHORTCUT = "nl.bartvandermeeren.dudan.LiveShortcut"
+        internal const val TODAY_NEW = "nl.bartvandermeeren.dudan.today.NEW"
+        internal const val TODAY_CALL = "nl.bartvandermeeren.dudan.today.CALL"
+        internal const val TODAY_DRAFT = "nl.bartvandermeeren.dudan.today.DRAFT"
+        internal const val TODAY_REFRESH = "nl.bartvandermeeren.dudan.today.REFRESH"
+        internal const val TODAY_ASK = "nl.bartvandermeeren.dudan.today.ASK"
+        internal const val TODAY_INBOX = "nl.bartvandermeeren.dudan.today.INBOX"
+        internal const val TODAY_VOICE = "nl.bartvandermeeren.dudan.today.VOICE"
+
         // Stable intent keys for callers created before the rename.
         const val EXTRA_ACCOUNT = "nl.bartvandermeeren.dudan.ACCOUNT"
         const val EXTRA_SESSION_ID = "nl.bartvandermeeren.aight.SESSION_ID"

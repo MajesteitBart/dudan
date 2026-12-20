@@ -30,6 +30,7 @@ import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -64,6 +65,7 @@ import nl.bartvandermeeren.dudan.ui.LocalChatPanel
 import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.components.pane
+import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
@@ -96,6 +98,8 @@ internal fun ActivityLink(vm: MainViewModel, onClick: () -> Unit) {
 
 @Composable
 internal fun MarkIcons(mark: ChatMark?) {
+    if (mark?.priority == true) Icon(Icons.Rounded.Star, stringResource(R.string.widget_priority),
+        tint = Accent.Amber.soft, modifier = Modifier.size(20.dp))
     if (mark?.saved == true) Icon(Icons.Outlined.Bookmark, stringResource(R.string.activity_saved),
         tint = LocalAccent.current.soft, modifier = Modifier.size(20.dp))
     if (mark?.muted == true) Icon(Icons.Outlined.NotificationsOff, stringResource(R.string.activity_muted),
@@ -105,6 +109,14 @@ internal fun MarkIcons(mark: ChatMark?) {
 @Composable
 internal fun ChatMarkMenu(vm: MainViewModel, id: String, title: String, close: () -> Unit) {
     val mark = vm.marks[id] ?: ChatMark()
+    DropdownMenuItem(
+        text = { Text(stringResource(if (mark.priority) R.string.widget_remove_priority else R.string.widget_add_priority)) },
+        leadingIcon = { Icon(Icons.Rounded.Star, null, tint = if (mark.priority) Accent.Amber.soft else Palette.Icon) },
+        onClick = {
+            close()
+            vm.changeMark(id, title) { it.copy(priorityUntil = if (mark.priority) null else Long.MAX_VALUE) }
+        },
+    )
     ThreadLinks.url(id)?.let { url ->
         val context = androidx.compose.ui.platform.LocalContext.current
         val label = stringResource(R.string.copy_thread_link)

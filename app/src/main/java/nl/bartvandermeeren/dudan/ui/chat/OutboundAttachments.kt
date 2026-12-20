@@ -140,6 +140,7 @@ private fun OutboundAttachmentItem(
     var expanded by remember { mutableStateOf<Media?>(null) }
     expanded?.let { MediaViewer(it, onClose = { expanded = null }, onUse = onUse) }
     val context = LocalContext.current
+    val playLabel = file.playLabel
     val wantsPreview = !file.isMarkdown && file.previewable && file.sha256 !in noPreview
     var preview by remember { mutableStateOf(if (wantsPreview) previewCache.get(file.sha256) else null) }
     var loading by remember { mutableStateOf(wantsPreview && preview == null) }
@@ -182,8 +183,8 @@ private fun OutboundAttachmentItem(
                     preview != null -> Modifier.clickable(onClickLabel = stringResource(R.string.media_view)) {
                         expanded = Media.Photo { preview?.asAndroidBitmap() }
                     }
-                    file.mime.startsWith("video/") -> Modifier.clickable(onClickLabel = stringResource(R.string.media_play)) {
-                        expanded = Media.ReturnedVideo(api, file)
+                    playLabel != null -> Modifier.clickable(onClickLabel = stringResource(playLabel)) {
+                        PlaybackService.open(context, file)
                     }
                     else -> Modifier
                 }),
@@ -202,11 +203,12 @@ private fun OutboundAttachmentItem(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                FileKind(file.mime, file.name)
+                FileKind(file.mime, file.name, playable = playLabel != null)
                 Column(Modifier.weight(1f)) {
                     Text(file.name, style = MaterialTheme.typography.labelLarge, color = Palette.TextPrimary)
                     val size = formatBytes(file.size)
-                    Text(if (file.isMarkdown && onRead != null) stringResource(R.string.attachment_read) + " \u00b7 $size" else size,
+                    val action = if (file.isMarkdown && onRead != null) R.string.attachment_read else playLabel
+                    Text(if (action != null) stringResource(action) + " \u00b7 $size" else size,
                         style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
                 }
                 IconButton(
@@ -217,6 +219,7 @@ private fun OutboundAttachmentItem(
                         }
                     },
                     enabled = !saving && !picking,
+                    colors = IconButtonDefaults.iconButtonColors(contentColor = Palette.Icon),
                     modifier = Modifier.size(48.dp),
                 ) {
                     Icon(Icons.Outlined.Download, stringResource(R.string.attachment_save), modifier = Modifier.size(21.dp))
@@ -291,12 +294,14 @@ private fun documentSize(resolver: ContentResolver, uri: Uri): Long? = runCatchi
  * and deletes it again, also when anything fails or the caller leaves.
  */
 internal suspend fun <T> withVerifiedFile(context: Context, api: HermesApi, file: OutboundAttachment, use: suspend (File) -> T): T {
-    val temp = withContext(Dispatchers.IO) { AttachmentTemp.create(context) }
-    try {
-        api.downloadAttachment(file, temp)
-        return withContext(Dispatchers.IO) { use(temp) }
-    } finally {
-        temp.delete()
+    return withContext(Dispatchers.IO) {
+        val temp = AttachmentTemp.create(context)
+        try {
+            api.downloadAttachment(file, temp)
+            use(temp)
+        } finally {
+            temp.delete()
+        }
     }
 }
 

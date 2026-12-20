@@ -59,8 +59,8 @@ android {
         minSdk = 31
         targetSdk = 36
         // Public releases restart at 0.1.0; the code keeps counting so 0.9.0 installs still update.
-        versionCode = 55
-        versionName = "0.8.23"
+        versionCode = 66
+        versionName = "0.9.0-live.7"
         // Phones are arm64. Debug builds add x86_64 for the emulator.
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -136,6 +136,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
+    implementation("io.github.webrtc-sdk:android:150.7871.10")
     implementation(libs.commonmark)
     implementation(libs.commonmark.ext.gfm.tables)
     implementation(libs.commonmark.ext.gfm.strikethrough)

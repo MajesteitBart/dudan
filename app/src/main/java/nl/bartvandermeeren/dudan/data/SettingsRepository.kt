@@ -108,6 +108,8 @@ class SettingsRepository(private val context: Context) {
     private object Keys {
         val userName = stringPreferencesKey("user_name")
         val listenOnInvoke = booleanPreferencesKey("listen_on_invoke")
+        fun liveOnInvoke(server: HermesApi.ServerConfig) =
+            booleanPreferencesKey("assistant_live_" + PushWakes.accountOf(server))
         val wakeWord = booleanPreferencesKey("wake_word")
         val wakePhrase = stringPreferencesKey("wake_phrase")
         val speakReplies = booleanPreferencesKey("speak_replies")
@@ -115,6 +117,7 @@ class SettingsRepository(private val context: Context) {
         val reduceTransparency = booleanPreferencesKey("reduce_transparency")
         val themeMode = stringPreferencesKey("theme_mode")
         val accent = stringPreferencesKey("accent")
+        val clarkAvatar = stringPreferencesKey("clark_avatar")
         val sky = stringPreferencesKey("sky")
         val speechLanguage = stringPreferencesKey("speech_language")
         val chatsModel = ModelKeys("")
@@ -173,6 +176,7 @@ class SettingsRepository(private val context: Context) {
             userName = this[Keys.userName].orEmpty(),
             assistantName = active.assistant,
             listenOnInvoke = this[Keys.listenOnInvoke] ?: true,
+            liveOnInvoke = harness == Harness.Booper && this[Keys.liveOnInvoke(HermesApi.ServerConfig(active.url, active.key))] == true,
             wakeWord = this[Keys.wakeWord] ?: false,
             wakePhrase = this[Keys.wakePhrase]?.takeIf { it.isNotBlank() } ?: WakePhrase.DEFAULT,
             speakReplies = this[Keys.speakReplies] ?: true,
@@ -229,12 +233,21 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setListenOnInvoke(value: Boolean) = context.dataStore.edit { it[Keys.listenOnInvoke] = value }
+    suspend fun setLiveOnInvoke(server: HermesApi.ServerConfig, value: Boolean) =
+        context.dataStore.edit { it[Keys.liveOnInvoke(server)] = value }
     suspend fun setWakeWord(value: Boolean) = context.dataStore.edit { it[Keys.wakeWord] = value }
     suspend fun setWakePhrase(value: String) = context.dataStore.edit { it[Keys.wakePhrase] = value.trim() }
     suspend fun setSpeakReplies(value: Boolean) = context.dataStore.edit { it[Keys.speakReplies] = value }
     suspend fun setShowAllChannels(value: Boolean) = context.dataStore.edit { it[Keys.showAllChannels] = value }
     suspend fun setReduceTransparency(value: Boolean) = context.dataStore.edit { it[Keys.reduceTransparency] = value }
     suspend fun setThemeMode(mode: String) = context.dataStore.edit { it[Keys.themeMode] = mode }
+    internal val clarkAvatar = context.dataStore.data.map { ClarkAvatar.from(it[Keys.clarkAvatar]) }.distinctUntilChanged()
+
+    internal suspend fun setClarkAvatar(avatar: ClarkAvatar) {
+        context.dataStore.edit { it[Keys.clarkAvatar] = avatar.key }
+        TodayWidget.refreshLocal(context)
+    }
+
     suspend fun setAccent(name: String) = context.dataStore.edit { it[Keys.accent] = name }
     suspend fun setSky(name: String) = context.dataStore.edit { it[Keys.sky] = name }
     suspend fun setSpeechLanguage(value: String) = context.dataStore.edit { it[Keys.speechLanguage] = value.trim() }

@@ -1,0 +1,17 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@drawable/today_background" android:paddingHorizontal="16dp"
+    android:orientation="vertical" android:gravity="center_vertical">
+    <TextView style="@style/TodayLine" android:text="@string/today_calendar"
+        android:layout_height="0dp" android:layout_weight="1" android:gravity="center_vertical"
+        android:drawableEnd="@drawable/today_arrow" />
+    <ImageView style="@style/TodayRule" />
+    <TextView style="@style/TodayLine" android:text="@string/today_tasks" android:drawablePadding="12dp"
+        android:layout_height="0dp" android:layout_weight="1" android:gravity="center_vertical"
+        android:drawableStart="@drawable/today_circle" />
+    <ImageView style="@style/TodayRule" />
+    <TextView style="@style/TodayLine" android:text="@string/today_chats"
+        android:layout_height="0dp" android:layout_weight="1" android:gravity="center_vertical" />
+    <ImageView style="@style/TodayRule" />
+    <include layout="@layout/today_bar" />
+</LinearLayout>

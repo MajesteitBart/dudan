@@ -59,12 +59,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
+import nl.bartvandermeeren.dudan.data.PushWakes
+import nl.bartvandermeeren.dudan.data.TodayActivity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role as SemanticRole
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.ui.extras.TaskDetails
@@ -175,13 +177,22 @@ fun ChatPane(
         if (empty) {
             today(Modifier.weight(1f).fillMaxWidth(), chooseModel)
         } else {
+            val clark by vm.clarkAvatar.collectAsStateWithLifecycle()
+            val avatar = clark.header(
+                speakingNow = speakingId != null && messages.any { it.id == speakingId },
+                approval = messages.lastOrNull()?.approval != null,
+                streaming = conversation.isBusy,
+            )
             TopBar(
                 dockedPanel = dockedPanel,
                 hasUpdates = dockedPanel != true && vm.marks.any { (id, mark) ->
                     id != conversation.sessionId && mark.unread != null && mark.inInbox()
                 },
                 onMenu = onMenu,
-                title = session?.displayTitle?.takeIf { it.isNotBlank() } ?: settings.assistantName,
+                onModel = chooseModel,
+                identity = {
+                    ChatIdentity(session?.displayTitle, settings.assistantName, avatar, activeModel, catalog)
+                },
             ) {
                 if (!conversation.isBusy && !vm.preparingSend) LiveCallButton(actions.onLive)
                 if (dockedPanel == false) PlainIconButton(DudanIcons.NewChat, stringResource(R.string.new_chat), onClick = vm::newChat, iconSize = 23.dp)
@@ -203,7 +214,7 @@ fun ChatPane(
                             if (chatId == vm.currentId.value) vm.focusComposer = true
                         }) {
                             MessageList(vm, settings, speakingId, skills, session?.displayTitle, session?.jobId,
-                                chooseModel, quoteTarget, { quoteTarget = null }) { preview = it }
+                                quoteTarget, { quoteTarget = null }) { preview = it }
                         }
                     }
                 }
@@ -235,7 +246,7 @@ fun ChatPane(
             }
             if (threadPreview.isNotEmpty()) Text(
                 threadPreview, color = LocalAccent.current.soft, style = MaterialTheme.typography.labelLarge,
-                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
             )
             Composer(
@@ -312,7 +323,8 @@ private fun TopBar(
     dockedPanel: Boolean?,
     hasUpdates: Boolean,
     onMenu: () -> Unit,
-    title: String,
+    onModel: () -> Unit,
+    identity: @Composable () -> Unit,
     modifier: Modifier = Modifier,
     actions: @Composable RowScope.() -> Unit,
 ) {
@@ -321,7 +333,7 @@ private fun TopBar(
             .fillMaxWidth()
             .statusBarsPadding()
             .heightIn(min = 56.dp)
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box {
@@ -331,18 +343,16 @@ private fun TopBar(
                 null -> if (hasUpdates) R.string.activity_menu else R.string.inbox_title
             }
             PlainIconButton(if (dockedPanel == null) Icons.AutoMirrored.Rounded.ArrowBack else DudanIcons.SidePanel,
-                stringResource(label), onClick = onMenu, iconSize = 22.dp)
+                stringResource(label), onClick = onMenu, iconSize = 22.dp, tint = Palette.TextTertiary.copy(alpha = .8f))
             if (hasUpdates) Box(Modifier.align(Alignment.TopEnd).padding(top = 5.dp, end = 5.dp)
                 .size(8.dp).background(LocalAccent.current.color, CircleShape))
         }
-        Text(
-            title,
-            style = MaterialTheme.typography.titleMedium.copy(lineHeight = 21.sp),
-            color = Palette.TextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-        )
+        Box(
+            Modifier.weight(1f)
+                .clickable(role = SemanticRole.Button, onClickLabel = stringResource(R.string.chat_choose_model), onClick = onModel)
+                .heightIn(min = 48.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) { identity() }
         actions()
     }
 }
@@ -372,7 +382,6 @@ private fun MessageList(
     skills: List<SkillInfo>,
     chatTitle: String?,
     chatJobId: String?,
-    onModel: () -> Unit,
     quoteTarget: String?,
     onJumped: () -> Unit,
     preview: (Media) -> Unit,
@@ -501,14 +510,17 @@ private fun MessageList(
                                 message = message,
                                 formReply = messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
                                 canRetry = message.id == retryId,
-                                assistantName = settings.assistantName,
                                 speaking = speakingId == message.id,
-                                onModel = onModel,
+                                replyTime = message.replyTime(),
                                 onSpeak = { vm.toggleSpeak(message.id, message.text) },
                                 onRetry = vm::retry,
                                 onApproval = vm::resolveApproval,
                                 chatTitle = chatTitle,
                                 onTask = { selectedResult = message.id },
+                                onPersonalTask = { text ->
+                                    context.startActivity(TodayActivity.intent(context,
+                                        PushWakes.accountOf(settings.server), draft = text))
+                                },
                                 attachments = {
                                     OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves,
                                         onUse = vm::usePhoto, onRead = { reading = it })
@@ -552,7 +564,8 @@ private fun ConversationMenu(vm: MainViewModel, session: nl.bartvandermeeren.dud
     var renaming by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
     Box {
-        PlainIconButton(Icons.Rounded.MoreVert, stringResource(R.string.action_more), onClick = { open = true }, iconSize = 24.dp)
+        PlainIconButton(Icons.Rounded.MoreVert, stringResource(R.string.action_more), onClick = { open = true },
+            iconSize = 24.dp, tint = Palette.TextTertiary.copy(alpha = .8f))
         GlassDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.library_title)) },

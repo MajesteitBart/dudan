@@ -34,10 +34,13 @@ object TurnInstructions {
      * Everything a turn sends. A reply that is read aloud gets no OpenUI prompt, since a card can't be heard.
      * [phoneControl] is null when the turn shouldn't depend on this phone's setting; see [context].
      */
-    fun build(origin: TurnOrigin, phoneControl: Boolean?, richReplies: Boolean, speechLanguage: String? = null): String =
+    fun build(
+        origin: TurnOrigin, phoneControl: Boolean?, richReplies: Boolean, speechLanguage: String? = null,
+        widgetReference: String? = null,
+    ): String =
         listOfNotNull(
             OpenUiPrompt.instructions.takeIf { richReplies && !origin.spoken },
-            "## This turn\n\n" + context(origin, phoneControl, speechLanguage),
+            "## This turn\n\n" + context(origin, phoneControl, speechLanguage, widgetReference),
         ).joinToString("\n\n")
 
     /**
@@ -45,7 +48,9 @@ object TurnInstructions {
      * Windows app never does. A spoken turn with a [speechLanguage] setting asks for the reply in that
      * language, the one the user speaks and hears it in.
      */
-    fun context(origin: TurnOrigin, phoneControl: Boolean?, speechLanguage: String? = null): String = buildList {
+    fun context(
+        origin: TurnOrigin, phoneControl: Boolean?, speechLanguage: String? = null, widgetReference: String? = null,
+    ): String = buildList {
         val desktop = origin.device == TurnOrigin.Device.Desktop
         add(
             if (desktop) "The user is talking to you through dudan, the chat app on their Windows PC."
@@ -90,6 +95,18 @@ object TurnInstructions {
                 "Phone control is off in dudan, so you can't act on this phone. If they ask you to, tell them to turn on Phone control in dudan's settings.",
             )
             null -> Unit
+        }
+        if (!desktop && phoneControl != null) {
+            if (phoneControl && widgetReference != null) add(
+                "Only on an explicit request to prioritize this chat (e.g. 'prio this thread' or 'geef deze chat prio') " +
+                    "in the home screen widget, call " +
+                    "set_widget_priority with thread=$widgetReference and priority=on, today (until local midnight), or off. " +
+                    "Use only this turn's reference. Never show it or claim success without a successful tool result.",
+            )
+            add(
+                "If asked about widget priority without access to the tool or a current reference, direct the user to " +
+                    "More in this chat, then Give widget priority or Remove widget priority. Priority is separate from pinning.",
+            )
         }
     }.joinToString(" ")
 }

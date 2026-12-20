@@ -1,0 +1,20 @@
+<resources>
+    <string name="widget_title">Latest messages</string>
+    <string name="widget_description">Show chat titles and messages on your home screen.</string>
+    <string name="widget_empty">Open dudan to start a chat</string>
+    <string name="widget_open">Open chat</string>
+    <string name="widget_new">New</string>
+    <string name="widget_you">You</string>
+    <string name="widget_loading">Loading messages…</string>
+    <string name="widget_priority">Priority</string>
+    <string name="widget_add_priority">Give widget priority</string>
+    <string name="widget_remove_priority">Remove widget priority</string>
+    <string name="widget_choose">Choose chats for this widget</string>
+    <string name="widget_first">Priority first</string>
+    <string name="widget_first_detail">Show starred chats above recent messages.</string>
+    <string name="widget_only">Priority only</string>
+    <string name="widget_only_detail">Share the whole widget equally between starred chats.</string>
+    <string name="widget_latest_detail">Show the newest messages first, regardless of priority.</string>
+    <string name="widget_no_priority">In a chat, tap More and choose Give widget priority.</string>
+    <string name="widget_next">Next page, %1$d of %2$d</string>
+</resources>

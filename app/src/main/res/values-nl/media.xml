@@ -1,4 +1,11 @@
 <resources>
+    <string name="media_channel">Media afspelen</string>
+    <string name="media_stop">Afspelen stoppen</string>
+    <string name="media_loading">Media voorbereiden…</string>
+    <string name="media_focus_error">Een andere app gebruikt audio. Probeer het daarna opnieuw.</string>
+    <string name="media_replay">Opnieuw afspelen</string>
+    <string name="media_play_audio">Audio afspelen</string>
+    <string name="media_pause_audio">Audio pauzeren</string>
     <string name="media_view">Foto openen</string>
     <string name="media_play">Video afspelen</string>
     <string name="media_pause">Video pauzeren</string>

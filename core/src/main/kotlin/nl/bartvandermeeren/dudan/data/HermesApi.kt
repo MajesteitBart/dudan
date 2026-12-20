@@ -631,7 +631,7 @@ class HermesApi(
         }
 
         /** Both clients must verify the paired origin before sending any credential or file bytes. */
-        internal fun authorization(base: HttpUrl, apiKey: String): String {
+        fun authorization(base: HttpUrl, apiKey: String): String {
             if (!apiKey.startsWith("dudan1.")) return "Bearer $apiKey"
             val parts = apiKey.split('.')
             val origin = base.toString().removeSuffix("/")

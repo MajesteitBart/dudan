@@ -39,8 +39,10 @@ internal data class ChatMark(
     val title: String = "",
     val messageId: String? = null,
     val placement: InboxPlacement? = null,
+    val priorityUntil: Long? = null,
 ) {
-    val empty get() = !saved && !muted && unread == null && placement == null
+    val priority get() = priorityUntil != null
+    val empty get() = !saved && !muted && unread == null && placement == null && !priority
 
     fun inInbox(now: Long = System.currentTimeMillis()) =
         placement == null || (placement.wakeAt != null && placement.wakeAt <= now)
@@ -72,9 +74,13 @@ internal fun replyReceipt(text: String?, files: List<String>) =
 
 internal typealias Marks = Map<String, ChatMark>
 
+internal fun Marks.nextPriorityExpiry() = values.minOfOrNull { it.priorityUntil ?: Long.MAX_VALUE }
+    ?.takeUnless { it == Long.MAX_VALUE }
+
 /** Expired reminders are dropped from the observed index even when no network update arrives. */
 internal fun Marks.atTime(now: Long): Marks = mapNotNull { (id, mark) ->
-    val current = if (mark.placement != null && mark.inInbox(now)) mark.copy(placement = null) else mark
+    var current = if (mark.placement != null && mark.inInbox(now)) mark.copy(placement = null) else mark
+    if (mark.priorityUntil != null && mark.priorityUntil <= now) current = current.copy(priorityUntil = null)
     if (current.empty) null else id to current
 }.toMap()
 
@@ -158,7 +164,9 @@ internal class ChatInbox(context: Context) {
                 val now = System.currentTimeMillis()
                 marks = marks.atTime(now)
                 emit(marks)
-                val deadline = marks.values.mapNotNull { it.placement?.wakeAt }.minOrNull() ?: break
+                val deadline = marks.values.minOfOrNull {
+                    minOf(it.placement?.wakeAt ?: Long.MAX_VALUE, it.priorityUntil ?: Long.MAX_VALUE)
+                }?.takeUnless { it == Long.MAX_VALUE } ?: break
                 // Recheck the wall clock after sleep or a manual clock change.
                 delay((deadline - now).coerceIn(1L, 60_000L))
             }

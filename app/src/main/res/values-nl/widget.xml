@@ -1,0 +1,20 @@
+<resources>
+    <string name="widget_title">Laatste berichten</string>
+    <string name="widget_description">Toon chattitels en berichten op je startscherm.</string>
+    <string name="widget_empty">Open dudan om een chat te starten</string>
+    <string name="widget_open">Chat openen</string>
+    <string name="widget_new">Nieuw</string>
+    <string name="widget_you">Jij</string>
+    <string name="widget_loading">Berichten laden…</string>
+    <string name="widget_priority">Prioriteit</string>
+    <string name="widget_add_priority">Widgetprioriteit geven</string>
+    <string name="widget_remove_priority">Widgetprioriteit verwijderen</string>
+    <string name="widget_choose">Chats voor deze widget kiezen</string>
+    <string name="widget_first">Prioriteit eerst</string>
+    <string name="widget_first_detail">Toon chats met een ster boven recente berichten.</string>
+    <string name="widget_only">Alleen prioriteit</string>
+    <string name="widget_only_detail">Verdeel de hele widget gelijk over chats met een ster.</string>
+    <string name="widget_latest_detail">Toon de nieuwste berichten eerst, ongeacht prioriteit.</string>
+    <string name="widget_no_priority">Tik in een chat op Meer en kies Widgetprioriteit geven.</string>
+    <string name="widget_next">Volgende pagina, %1$d van %2$d</string>
+</resources>

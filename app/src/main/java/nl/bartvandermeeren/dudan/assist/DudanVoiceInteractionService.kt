@@ -5,6 +5,7 @@ import android.app.role.RoleManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.Binder
 import android.os.Handler
 import android.os.Looper
 import android.service.voice.VoiceInteractionService
@@ -38,6 +39,10 @@ open class DudanVoiceInteractionService : VoiceInteractionService() {
     companion object {
         /** In the session's show arguments: the name of the [Opener] that opened it. */
         const val EXTRA_OPENER = "nl.bartvandermeeren.dudan.OPENER"
+        // The opener name alone can be supplied by another app. Only the local detector has this token.
+        private val wakeToken = Binder()
+        private const val EXTRA_WAKE = "nl.bartvandermeeren.dudan.WAKE"
+        internal fun isOwnWake(args: Bundle?) = args?.getBinder(EXTRA_WAKE) === wakeToken
 
         /** The bound service while dudan is the default assistant. */
         @Volatile private var current: DudanVoiceInteractionService? = null
@@ -52,7 +57,7 @@ open class DudanVoiceInteractionService : VoiceInteractionService() {
          * overlay to show, so the app opens to listen instead, where Android allows that.
          */
         fun wake(context: Context) {
-            if (!show(Opener.WakeWord)) openApp(context)
+            if (!show(Opener.WakeWord)) openApp(context, wake = true)
         }
 
         /**
@@ -84,7 +89,10 @@ open class DudanVoiceInteractionService : VoiceInteractionService() {
             val service = current ?: return false
             return try {
                 service.showSession(
-                    Bundle().apply { putString(EXTRA_OPENER, opener.name) },
+                    Bundle().apply {
+                        putString(EXTRA_OPENER, opener.name)
+                        if (opener == Opener.WakeWord) putBinder(EXTRA_WAKE, wakeToken)
+                    },
                     VoiceInteractionSession.SHOW_WITH_ASSIST or VoiceInteractionSession.SHOW_WITH_SCREENSHOT,
                 )
                 true
@@ -95,9 +103,11 @@ open class DudanVoiceInteractionService : VoiceInteractionService() {
         }
 
         /** Opens the app to listen, from the background where Android allows that. */
-        private fun openApp(context: Context) {
+        private fun openApp(context: Context, wake: Boolean = false) {
             if (!context.appContainer.phoneControl.canStartActivities()) return
-            runCatching { context.startActivity(voiceCommand(context)) }
+            val intent = voiceCommand(context)
+            if (wake) intent.setClassName(context, MainActivity.LIVE_SHORTCUT)
+            runCatching { context.startActivity(intent) }
         }
 
         private fun voiceCommand(context: Context) = Intent(context, MainActivity::class.java)

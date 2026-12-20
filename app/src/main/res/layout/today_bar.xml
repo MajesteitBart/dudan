@@ -1,0 +1,14 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/today_bar" android:layout_width="match_parent"
+    android:layout_height="56dp" android:gravity="center_vertical">
+    <ImageView android:id="@+id/today_avatar" android:layout_width="48dp" android:layout_height="48dp"
+        android:src="@drawable/today_clark" android:padding="5dp" android:contentDescription="@string/today_chats"
+        android:background="?android:attr/selectableItemBackgroundBorderless" />
+    <TextView android:layout_width="0dp" android:layout_weight="1" android:layout_height="1dp" />
+    <ImageView android:id="@+id/today_voice" android:layout_width="48dp" android:layout_height="48dp"
+        android:src="@drawable/today_call" android:padding="12dp" android:contentDescription="@string/today_call"
+        android:background="?android:attr/selectableItemBackgroundBorderless" />
+    <ImageView android:id="@+id/today_compose" android:layout_width="48dp" android:layout_height="48dp"
+        android:src="@drawable/today_compose" android:padding="12dp" android:contentDescription="@string/new_chat"
+        android:background="?android:attr/selectableItemBackgroundBorderless" />
+</LinearLayout>

@@ -1,0 +1,8 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/today_brief" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp"
+    android:orientation="vertical" android:gravity="center_vertical" android:paddingTop="8dp" android:paddingBottom="4dp" android:paddingHorizontal="12dp"
+    android:background="?android:attr/selectableItemBackground">
+    <TextView android:id="@+id/today_updated" style="@style/TodayHint"
+        android:textColor="#70DECB" android:fontFamily="sans-serif-medium" />
+    <TextView android:id="@+id/today_signal" style="@style/TodayLine" android:layout_marginTop="2dp" />
+</LinearLayout>

@@ -1,0 +1,7 @@
+<resources>
+    <string name="clark_avatar">Clark avatar</string>
+    <string name="clark_avatar_detail">Shown in chats and the Today widget.</string>
+    <string name="clark_classic">Classic</string>
+    <string name="clark_green">Green</string>
+    <string name="clark_purple">Purple</string>
+</resources>

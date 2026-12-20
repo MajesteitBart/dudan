@@ -1,0 +1,14 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background" android:layout_width="match_parent"
+    android:layout_height="match_parent" android:orientation="vertical"
+    android:background="@drawable/today_background" android:gravity="center_vertical"
+    android:paddingHorizontal="6dp">
+    <FrameLayout android:id="@+id/today_body" android:layout_width="match_parent"
+        android:layout_height="0dp" android:layout_weight="1">
+        <ImageView android:layout_width="80dp" android:layout_height="80dp"
+            android:layout_gravity="center" android:src="@drawable/today_idle"
+            android:contentDescription="@string/today_title" />
+    </FrameLayout>
+    <ImageView android:id="@+id/today_rule" style="@style/TodayRule" android:layout_marginHorizontal="10dp" />
+    <include layout="@layout/today_bar" />
+</LinearLayout>
