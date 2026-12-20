@@ -93,7 +93,7 @@ To revoke access, remove the phone's ID from the registry and restart the relay.
 
 ### Live calls
 
-Enable Live on the upstream Booper first. Set `DUDAN_LIVE_DEVICE` to the approved enrollment ID and restart the relay. Custom launchers pass this value as `liveDevice` to `relay`. The app uses its existing paired HTTPS connection. Only this device sees Live in capabilities and can start, control or end a call. Camera, screen sharing and confirmed still images also require `DUDAN_IMAGE_DEVICES`. Each still must fit within the edge's 2 MiB JSON limit after encoding. Audio and video travel over WebRTC.
+Enable Live on the upstream Booper first. Set `DUDAN_LIVE_DEVICE` to the approved enrollment ID and restart the relay. Custom launchers pass this value as `liveDevice` to `relay`. The app uses its existing paired HTTPS connection. Only this device sees Live in capabilities and can start, control or end a call. Camera, screen sharing and confirmed still images also require `DUDAN_IMAGE_DEVICES`. Each still must fit within the edge's 2 MiB JSON limit after encoding. The relay forwards the built-in voice list and optional voice choice for each new call. The upstream server validates the chosen voice. Audio and video travel over WebRTC.
 
 To check availability without starting a call, tap the phone in a new chat on a connection that has never accepted Live and cancel at the [first-call prompt](live-calls.md). End any active call before removing the setting and restarting the relay.
 

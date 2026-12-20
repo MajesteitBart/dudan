@@ -35,7 +35,8 @@ internal class LiveCalls(private val app: Context, private val container: AppCon
 
     fun begin(server: HermesApi.ServerConfig, session: String, capability: LiveCapability, language: String, name: String): Boolean {
         if (_current.value != null || container.chatSettings.value?.server != server || !AppVisibility.activityResumed) return false
-        val api = LiveApi(http, server, session)
+        val account = PushWakes.accountOf(server)
+        val api = LiveApi(http, server, session, capability.savedVoice(app, account))
         val chat = container.api.forServer(server)
         container.speaker.stop()
         PlaybackService.current?.let(PlaybackService::close)
@@ -45,7 +46,7 @@ internal class LiveCalls(private val app: Context, private val container: AppCon
             scope.launch(Dispatchers.Main) { if (_current.value === call) call.event(event) }
         }
         call = LiveCall(session, capability.agent.ifBlank { name }, capability, language, scope, api, peer,
-            now = SystemClock::elapsedRealtime,
+            now = SystemClock::elapsedRealtime, voiceAccount = account,
             prepare = {
                 check(container.chatSettings.value?.server == server)
                 val conversation = engine.conversation(session).value

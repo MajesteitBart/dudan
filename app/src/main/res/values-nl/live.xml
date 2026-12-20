@@ -83,4 +83,9 @@
     <string name="call_work_title">Lopende verzoeken</string>
     <string name="call_work_number">Verzoek %1$d</string>
     <string name="call_stop_one">Stoppen</string>
+    <string name="call_voice">Live-stem</string>
+    <string name="call_next_voice">Stem volgend gesprek</string>
+    <string name="call_voice_default">Serverstandaard</string>
+    <string name="call_voice_named_default">Serverstandaard (%1$s)</string>
+    <string name="call_voice_later">De stem van dit gesprek blijft hetzelfde. Je keuze geldt vanaf het volgende gesprek.</string>
 </resources>

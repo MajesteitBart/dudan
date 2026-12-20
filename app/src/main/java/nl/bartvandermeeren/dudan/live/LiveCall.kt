@@ -71,6 +71,7 @@ internal class LiveCall(
     private val now: () -> Long,
     private val prepare: suspend () -> Unit,
     private val onClosed: (Boolean) -> Unit,
+    val voiceAccount: String = "",
 ) {
     val token = UUID.randomUUID().toString()
     private val key = UUID.randomUUID().toString()

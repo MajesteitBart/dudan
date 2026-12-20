@@ -149,6 +149,7 @@ import nl.bartvandermeeren.dudan.voice.ModelPackage
 import nl.bartvandermeeren.dudan.voice.KokoroVoice
 import nl.bartvandermeeren.dudan.voice.SupertonicVoice
 import nl.bartvandermeeren.dudan.voice.VoiceLanguages
+import nl.bartvandermeeren.dudan.live.LiveVoiceSettings
 import nl.bartvandermeeren.dudan.voice.VoiceSamples
 
 private sealed interface TestState {
@@ -420,6 +421,7 @@ private fun VoicesSettings(vm: MainViewModel, settings: AppSettings) {
     }
     val ready = rememberVoiceReady(vm)
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
+    LiveVoiceSettings(vm.liveCalls, settings)
     Text(stringResource(R.string.voices_intro), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
     Column {
         rows.forEach { language ->

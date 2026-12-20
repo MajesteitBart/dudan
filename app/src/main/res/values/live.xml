@@ -83,4 +83,9 @@
     <string name="call_work_title">Ongoing lookups</string>
     <string name="call_work_number">Lookup %1$d</string>
     <string name="call_stop_one">Stop</string>
+    <string name="call_voice">Live voice</string>
+    <string name="call_next_voice">Next call voice</string>
+    <string name="call_voice_default">Server default</string>
+    <string name="call_voice_named_default">Server default (%1$s)</string>
+    <string name="call_voice_later">Your current call keeps its voice. Your selection applies from the next call.</string>
 </resources>

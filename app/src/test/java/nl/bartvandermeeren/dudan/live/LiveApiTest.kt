@@ -59,6 +59,27 @@ class LiveApiTest {
         requests.forEach { assertEquals("Bearer dudan1.$device", it.header("Authorization")) }
     }
 
+    @Test fun onlyAnAdvertisedVoiceIsUsedForTheNextStart() = runBlocking {
+        MockWebServer().use { host ->
+            host.enqueue(json("""{"features":{"live":{"version":1,"transport":"webrtc",
+                "voices":["marin","cedar","cedar",null,"custom:id",true],"default_voice":"marin"}}}"""))
+            val live = checkNotNull(connection(host).discover())
+            host.received("/v1/capabilities", "GET")
+            assertEquals(listOf("marin", "cedar"), live.voices)
+            assertEquals("marin", live.defaultVoice)
+            assertNull(live.supportedVoice("unknown"))
+            assertNull(live.supportedVoice(null))
+            assertNull(live.copy(voices = emptyList()).supportedVoice("cedar"))
+            val config = HermesApi.ServerConfig(host.url("/v1").toString(), "fixture")
+            val api = LiveApi(client, config, "sample", live.supportedVoice("cedar"))
+            host.enqueue(json("""{"call_id":"$id","sdp":"v=0\r\nm=audio 9\r\n"}"""))
+            api.start("offer", "nl", key)
+            val payload = Json.parseToJsonElement(host.received("/api/sessions/sample/live", start = true)).jsonObject
+            assertEquals("\"cedar\"", payload["voice"].toString())
+        }
+        Unit
+    }
+
     @Test fun oneThreadFromDiscoveryToResultAndShutdown() = runBlocking {
         MockWebServer().use { host ->
             val api = connection(host)

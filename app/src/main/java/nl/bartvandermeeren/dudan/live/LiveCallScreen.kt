@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -156,9 +157,17 @@ internal fun CallPanel(call: LiveCall, camera: () -> Unit, screen: () -> Unit, o
                                 if (state.muted) R.string.call_unmute else R.string.call_mute, state.connectedAt != null,
                                 active = state.muted, description = if (state.muted) R.string.call_muted else R.string.call_mic_on,
                                 action = call::toggleMute)
-                            CircleAction(state.output?.kind?.icon() ?: Icons.AutoMirrored.Rounded.VolumeUp,
-                                state.output?.kind?.label() ?: R.string.call_audio, state.outputs.isNotEmpty(),
-                                description = R.string.call_output, action = { outputs = true })
+                            val target = state.speakerTarget()
+                            val onSpeaker = state.output?.kind == OutputKind.Loudspeaker
+                            if (target != null) {
+                                CircleAction(Icons.AutoMirrored.Rounded.VolumeUp, R.string.call_loudspeaker,
+                                    enabled = true, active = onSpeaker, toggle = true,
+                                    action = { call.chooseOutput(target.id) })
+                            } else {
+                                CircleAction(state.output?.kind?.icon() ?: Icons.AutoMirrored.Rounded.VolumeUp,
+                                    state.output?.kind?.label() ?: R.string.call_audio, state.outputs.isNotEmpty(),
+                                    active = onSpeaker, description = R.string.call_output, action = { outputs = true })
+                            }
                             val enabled = state.connected && state.video && !state.switching
                             if (call.capability.video) CircleAction(Icons.Rounded.Videocam, R.string.call_camera, enabled,
                                 active = state.sharing.camera, action = { if (state.sharing.camera) call.share(Sharing.None) else camera() })
@@ -200,6 +209,7 @@ internal fun CallPanel(call: LiveCall, camera: () -> Unit, screen: () -> Unit, o
                         else MaterialTheme.typography.displaySmall, textAlign = TextAlign.Center,
                         maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
                     CallStatus(state)
+                    if (!state.finished) LiveVoicePicker(call.capability, call.voiceAccount, duringCall = true)
                     if (state.work.isNotEmpty()) WorkStatus(state, call)
                     state.picture?.let { RequestImage(it, state, call) }
                     val message = state.problem?.label() ?: state.notice?.label()
@@ -311,12 +321,13 @@ private fun CameraView(frames: FrameHub, front: Boolean, size: Dp) = key(frames)
 
 @Composable
 private fun RowScope.CircleAction(icon: ImageVector, label: Int, enabled: Boolean, active: Boolean = false,
-                                  description: Int? = null, action: () -> Unit) {
+                                  description: Int? = null, toggle: Boolean = false, action: () -> Unit) {
     val accent = LocalAccent.current
     val desc = description?.let { stringResource(it) }
     Column(
         Modifier.weight(1f).clip(RoundedCornerShape(18.dp))
-            .clickable(enabled = enabled, role = Role.Button, onClick = action)
+            .then(if (toggle) Modifier.toggleable(active, enabled, Role.Switch) { action() }
+                else Modifier.clickable(enabled = enabled, role = Role.Button, onClick = action))
             .semantics { if (desc != null) stateDescription = desc }.padding(vertical = 5.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {

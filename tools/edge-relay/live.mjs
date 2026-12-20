@@ -10,7 +10,11 @@ export function liveAction(method, path) {
 
 export function liveFeature(value, images) {
   if (value?.version !== 1 || value.transport !== "webrtc") return;
+  const voices = Array.isArray(value.voices)
+    ? value.voices.filter(id => typeof id === "string" && /^[a-z]{2,30}$/.test(id)).slice(0, 100) : [];
   return {
+    ...(voices.length ? { voices } : {}),
+    ...(voices.includes(value.default_voice) ? { default_voice: value.default_voice } : {}),
     version: 1, transport: "webrtc", agent: typeof value.agent === "string" ? value.agent.slice(0, 64) : "",
     video: images && value.video === true, screen: images && value.screen === true,
     confirmed_still: images && value.confirmed_still === true,
@@ -23,7 +27,9 @@ export function validLive(action, body, key, images) {
   if (action === "start" || action === "cancel") {
     if (typeof key !== "string" || !/^[\w-]{16,128}$/.test(key)) return false;
     return action === "cancel" ? only() :
-      only("start", "language", "sdp") && body.start === true && ["nl", "en", "auto"].includes(body.language) &&
+      only("start", "language", "sdp", "voice") &&
+      (body.voice === undefined || (typeof body.voice === "string" && /^[a-z]{2,30}$/.test(body.voice))) &&
+      body.start === true && ["nl", "en", "auto"].includes(body.language) &&
       typeof body.sdp === "string" && /^v=0\r?\n/.test(body.sdp);
   }
   if (key !== undefined) return false;

@@ -28,7 +28,14 @@ import okhttp3.RequestBody
 import okhttp3.Response
 import okio.BufferedSink
 
-internal data class LiveCapability(val agent: String, val video: Boolean, val screen: Boolean, val still: Boolean)
+internal data class LiveCapability(
+    val agent: String, val video: Boolean, val screen: Boolean, val still: Boolean,
+    val voices: List<String> = emptyList(), val defaultVoice: String? = null,
+) {
+    fun supportedVoice(id: String?) = id?.takeIf { it in voices }
+}
+
+private val voiceId = Regex("[a-z]{2,30}")
 internal data class Negotiated(val id: String, val answer: String, val seconds: Int)
 internal data class PictureRequest(val id: String, val source: Sharing, val question: String)
 internal data class Caption(val caller: Boolean, val words: String)
@@ -55,7 +62,11 @@ private val callId = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 internal fun JsonObject.liveCapability(): LiveCapability? {
     val live = (get("features") as? JsonObject)?.get("live") as? JsonObject ?: return null
     if (live.integer("version") != 1 || live.string("transport") != "webrtc") return null
-    return LiveCapability(live.string("agent").orEmpty().take(64), live.yes("video"), live.yes("screen"), live.yes("confirmed_still"))
+    val voices = (live["voices"] as? JsonArray).orEmpty().mapNotNull {
+        (it as? JsonPrimitive)?.takeIf { value -> value.isString }?.content?.takeIf(voiceId::matches)
+    }.distinct().take(100)
+    return LiveCapability(live.string("agent").orEmpty().take(64), live.yes("video"), live.yes("screen"),
+        live.yes("confirmed_still"), voices, live.string("default_voice")?.takeIf { it in voices })
 }
 
 internal fun JsonObject.pulse(expected: String, source: Sharing): Pulse {
@@ -100,7 +111,10 @@ internal interface CallApi {
 }
 
 /** Use the same origin verification and device credential as chat, including on every call control. */
-internal class LiveApi(client: OkHttpClient, private val server: HermesApi.ServerConfig, private val session: String) : CallApi {
+internal class LiveApi(
+    client: OkHttpClient, private val server: HermesApi.ServerConfig, private val session: String,
+    private val voice: String? = null,
+) : CallApi {
     private val http = client.newBuilder().retryOnConnectionFailure(false).followRedirects(false)
         .followSslRedirects(false).connectTimeout(6, TimeUnit.SECONDS).readTimeout(24, TimeUnit.SECONDS)
         .writeTimeout(8, TimeUnit.SECONDS).build()
@@ -156,7 +170,12 @@ internal class LiveApi(client: OkHttpClient, private val server: HermesApi.Serve
     }
 
     override suspend fun start(offer: String, language: String, key: String): Negotiated {
-        val body = buildJsonObject { put("start", true); put("language", language); put("sdp", offer) }
+        val body = buildJsonObject {
+            put("start", true)
+            put("language", language)
+            put("sdp", offer)
+            voice?.let { put("voice", it) }
+        }
         val response = send(call().header("Idempotency-Key", key).post(JsonBody(body)), 28)
         val id = response.string("call_id")?.takeIf(callId::matches) ?: throw LiveFailure(502, "missing_call")
         val answer = response.string("sdp")?.takeIf { it.startsWith("v=0") && it.contains("m=audio ") }

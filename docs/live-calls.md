@@ -4,10 +4,16 @@ Open a chat or choose **New chat**, then tap the phone. On the first call, read 
 
 Live requires Booper to advertise `features.live.version: 1` and `transport: webrtc`. Connect directly or use a [paired phone enabled for Live](mobile-relay.md#live-calls). If a paired Booper relay cannot offer Live, you can choose hands-free or cancel. Older direct servers and Hermes open hands-free directly. The phone never needs an OpenAI key. Windows Live has its own setup.
 
+## Choose the Live voice
+
+Open **Settings > Voices > Live voice**, or choose a voice in the first-call confirmation. During a call, tap **Next call voice** to change the voice for future calls. [Live chooses its voice at startup](https://developers.openai.com/api/reference/resources/live/methods/create). Your current call continues with its original voice.
+
+Dudan remembers your choice for this connection. **Server default** clears it. If the server stops offering your choice, Dudan uses its default. This setting appears when the server and any paired relay advertise voice choices. Read-aloud voices are separate.
+
 ## During the call
 
 - Speak while the assistant is talking to interrupt. Correct a lookup out loud or use the stop button beside the work indicator. When several lookups are running, choose the one to stop.
-- Use **Mute** to silence your microphone. The call stays open and time still counts. Tap the audio output to choose the phone, speaker or a connected headset.
+- Use **Mute** to silence your microphone. The call stays open and time still counts. Tap **Speaker** to switch between the earpiece and loudspeaker. With a headset connected, tap the audio output to choose a device.
 - Tap **Camera** for the rear camera. Switch lenses with the flip button. Tap **Screen** to choose an app or your whole screen in the Android system dialog. The two sources replace each other. **Stop sharing** keeps voice connected. Locking stops visual sharing.
 - Ask about the view. For a lookup that needs a picture, review the question and choose one image. Screen selection gives you three seconds to return to the app you want to show. The notification can start the countdown too. Review the picture in dudan before sending it. You can discard it or proceed without an image.
 - **Transcript** shows recent words. Speech recognition can make mistakes. Check the written answer in your chat. Research and drafts can continue after hangup. Use a typed message for changes, messages to others or purchases.

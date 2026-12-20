@@ -11,23 +11,38 @@ import nl.bartvandermeeren.dudan.voice.WakeMic
 
 private val privateKinds = setOf(OutputKind.Bluetooth, OutputKind.Headset, OutputKind.HearingAid)
 
+/** A headset or an unknown route needs the full chooser. Built-in routes can switch in one tap. */
+internal fun CallState.speakerTarget(): Output? {
+    if (outputs.any { it.kind in privateKinds }) return null
+    val target = when (output?.kind) {
+        OutputKind.Phone -> OutputKind.Loudspeaker
+        OutputKind.Loudspeaker -> OutputKind.Phone
+        else -> return null
+    }
+    return outputs.firstOrNull { it.kind == target }
+}
+
 /** Android may announce a fallback speaker before announcing the headset removal. */
 internal class PrivateOutputGuard {
     private var headset: Int? = null
-    private var speakerChosen = false
+    var pending: Output? = null
+        private set
 
     fun selected(output: Output?) {
-        speakerChosen = output?.kind == OutputKind.Loudspeaker
-        headset = output?.id?.takeIf { output.kind in privateKinds }
+        // Keep the last confirmed headset until Android actually applies a different route.
+        pending = output
     }
 
     fun needsReceiver(output: Output?, removed: Set<Int> = emptySet()): Boolean {
-        if (speakerChosen) {
-            if (output?.kind == OutputKind.Loudspeaker) speakerChosen = false
-            return false
+        val wanted = pending
+        if (wanted != null && output != null && wanted.kind == output.kind &&
+            (wanted.kind !in privateKinds || wanted.id == output.id)) {
+            pending = null
+            if (wanted.kind == OutputKind.Loudspeaker) headset = null
         }
         if (output?.kind in privateKinds && output?.id !in removed) headset = output?.id
         if (output?.kind == OutputKind.Phone) headset = null
+        if (pending?.kind == OutputKind.Loudspeaker) return false
         val id = headset ?: return false
         if (id !in removed && output?.kind != OutputKind.Loudspeaker) return false
         headset = null
@@ -42,6 +57,17 @@ internal class LiveAudio(private val context: Context, private val call: LiveCal
     private var opened = false
     private var previousMode = AudioManager.MODE_NORMAL
     private val guard = PrivateOutputGuard()
+    private var protecting = false
+    private val verifyRoute = Runnable {
+        val wanted = guard.pending ?: return@Runnable
+        refresh()
+        if (guard.pending === wanted) {
+            guard.selected(null)
+            if (protecting) {
+                if (call.state.value.output?.kind !in privateKinds) call.end(CallProblem.Audio)
+            } else call.notice(CallNotice.AudioRoute)
+        }
+    }
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
         .setAudioAttributes(voiceAttributes()).setAcceptsDelayedFocusGain(false)
         .setOnAudioFocusChangeListener({ change ->
@@ -79,10 +105,21 @@ internal class LiveAudio(private val context: Context, private val call: LiveCal
     fun choose(id: Int): Boolean {
         if (!opened) return false
         val device = available().firstOrNull { it.id == id } ?: return false
-        val ok = runCatching { audio.setCommunicationDevice(device) }.getOrDefault(false)
-        if (ok) guard.selected(device.asOutput())
+        val ok = request(device)
         refresh()
         return ok
+    }
+
+    private fun request(device: AudioDeviceInfo, privateFallback: Boolean = false): Boolean {
+        val target = device.asOutput() ?: return false
+        if (!runCatching { audio.setCommunicationDevice(device) }.getOrDefault(false)) return false
+        // Acceptance is asynchronous. Use the actual communication device for the UI, even if a
+        // callback arrives late or not at all. Never retry a speaker request after a headset change.
+        guard.selected(target)
+        protecting = privateFallback
+        main.removeCallbacks(verifyRoute)
+        main.postDelayed(verifyRoute, if (target.kind == OutputKind.Bluetooth) 30_000L else 2_000L)
+        return true
     }
 
     private fun available(): List<AudioDeviceInfo> = runCatching { audio.availableCommunicationDevices }.getOrDefault(emptyList())
@@ -93,17 +130,19 @@ internal class LiveAudio(private val context: Context, private val call: LiveCal
         val devices = available()
         if (guard.needsReceiver(output, removed)) {
             val receiver = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
-            if (receiver == null || !runCatching { audio.setCommunicationDevice(receiver) }.getOrDefault(false)) {
+            if (receiver == null || !request(receiver, privateFallback = true)) {
                 call.end(CallProblem.Audio)
                 return
             }
         }
+        if (guard.pending == null) main.removeCallbacks(verifyRoute)
         call.routes(output, devices.mapNotNull { it.asOutput() }.distinctBy { it.id })
     }
 
     fun close() {
         if (!opened) return
         opened = false
+        main.removeCallbacks(verifyRoute)
         runCatching { audio.unregisterAudioDeviceCallback(devices) }
         runCatching { audio.removeOnCommunicationDeviceChangedListener(changed) }
         runCatching { audio.removeOnModeChangedListener(mode) }

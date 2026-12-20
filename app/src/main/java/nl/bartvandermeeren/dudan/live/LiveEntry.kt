@@ -21,6 +21,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.data.PushWakes
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
@@ -115,6 +116,7 @@ internal fun liveEntry(
                         if (error != null) Text(stringResource(error))
                         else if (offer != null) Text(stringResource(R.string.call_explanation))
                         else LinearProgressIndicator(Modifier.fillMaxWidth(), color = accent.soft, trackColor = Palette.Surface)
+                        if (offer != null) LiveVoicePicker(offer, PushWakes.accountOf(settings.server))
                         if (offer != null) Button(
                             onClick = { proceed(dial, offer) },
                             colors = ButtonDefaults.buttonColors(containerColor = accent.color, contentColor = accent.on),

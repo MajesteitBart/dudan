@@ -76,7 +76,7 @@ async function fixture(t, options = {}) {
     }
     if (req.url === "/v1/capabilities") return json({ features: { desktop: {
       supported: true, version: 1, transports: ["png-poll", "private"], control: true, endpoint: apiKey,
-    }, live: { version: 1, transport: "webrtc", agent: "Robin", video: true, screen: true, confirmed_still: true, private: apiKey },
+    }, live: { version: 1, transport: "webrtc", agent: "Robin", video: true, screen: true, confirmed_still: true, voices: ["marin", "cedar", {}, "bad!"], default_voice: "marin", private: apiKey },
     private: apiKey }, endpoints: {
       skill: { method: "GET", path: "/v1/skills/{name}" },
       jobs: { method: "GET", path: "/api/jobs" }, runs: { method: "POST", path: "/v1/runs" },
@@ -618,7 +618,7 @@ test("only the chosen phone can discover and operate Live on the paired chat ori
   const features = (await (await call("/v1/capabilities")).json()).features;
   assert.ok(features.desktop);
   assert.deepEqual(features.live, { version: 1, transport: "webrtc", agent: "Robin",
-    video: true, screen: true, confirmed_still: true });
+    video: true, screen: true, confirmed_still: true, voices: ["marin", "cedar"], default_voice: "marin" });
   assert.equal((await (await call("/v1/capabilities", "GET", undefined, other)).json()).features?.live, undefined);
   const offer = { start: true, language: "nl", sdp: "v=0\r\nm=audio 9" };
   const count = received.length;
@@ -631,6 +631,10 @@ test("only the chosen phone can discover and operate Live on the paired chat ori
   assert.equal((await call(control + "/other", "POST", {}, auth)).status, 404);
   assert.equal((await call(control + "/reference", "POST", { source: "front", jpeg: "/9j/" }, auth)).status, 400);
   assert.equal(received.length, count);
+  assert.equal((await call(path, "POST", { ...offer, voice: ["marin"] }, start)).status, 400);
+  assert.equal(received.length, count);
+  assert.equal((await call(path, "POST", { ...offer, voice: "cedar" }, start)).status, 201);
+  assert.equal(bodies.at(-1).voice, "cedar");
   assert.equal((await call(path, "POST", offer, start)).status, 201);
   assert.equal(received.at(-1).headers.authorization, "Bearer " + apiKey);
   assert.equal(received.at(-1).headers["idempotency-key"], callId);
