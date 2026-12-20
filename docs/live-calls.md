@@ -1,6 +1,6 @@
 # Live calls on Android
 
-Open a chat or choose **New chat**, then tap the phone. On the first call, read the price and privacy details and tap **Start Live call**. The app remembers your choice for that connection. Later taps in the chat start the call directly. Launching Live from outside the chat still asks first.
+Open a chat or choose **New chat**, then tap the phone. On the first call, read the price and privacy details and tap **Start Live call**. The app remembers your choice for that connection. Later taps in the chat start the call directly. The phone shortcut on the Today widget and other launches from outside the chat always ask first.
 
 Live requires a direct Booper server advertising `features.live.version: 1` and `transport: webrtc`. Older servers, Hermes and paired relays keep the existing hands-free mode. If discovery fails, you can still choose hands-free. The phone never needs an OpenAI key. Windows Live has its own setup.
 
