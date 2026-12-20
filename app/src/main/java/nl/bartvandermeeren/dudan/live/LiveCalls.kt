@@ -24,7 +24,8 @@ internal class LiveCalls(private val app: Context, private val container: AppCon
     private val scope: CoroutineScope get() = container.appScope
     private val _current = MutableStateFlow<LiveCall?>(null)
     val current = _current.asStateFlow()
-    private val consent = app.getSharedPreferences("live-consent", Context.MODE_PRIVATE)
+    // Older builds saved every start automatically. Only an explicit opt-in covers shortcuts.
+    private val consent = app.getSharedPreferences("live-approval", Context.MODE_PRIVATE)
 
     suspend fun discover(settings: AppSettings): LiveCapability? {
         if (settings.harness != Harness.Booper) return null
@@ -33,7 +34,12 @@ internal class LiveCalls(private val app: Context, private val container: AppCon
 
     fun consented(server: HermesApi.ServerConfig) = consent.getBoolean(PushWakes.accountOf(server), false)
 
-    fun begin(server: HermesApi.ServerConfig, session: String, capability: LiveCapability, language: String, name: String): Boolean {
+    fun forgetApproval(server: HermesApi.ServerConfig) {
+        consent.edit().remove(PushWakes.accountOf(server)).apply()
+    }
+
+    fun begin(server: HermesApi.ServerConfig, session: String, capability: LiveCapability, language: String, name: String,
+              rememberApproval: Boolean): Boolean {
         if (_current.value != null || container.chatSettings.value?.server != server || !AppVisibility.activityResumed) return false
         val account = PushWakes.accountOf(server)
         val api = LiveApi(http, server, session, capability.savedVoice(app, account))
@@ -62,11 +68,11 @@ internal class LiveCalls(private val app: Context, private val container: AppCon
                 if (container.chatSettings.value?.server == server) afterCall(server, session, api, pending)
             })
         _current.value = call
-        consent.edit().putBoolean(PushWakes.accountOf(server), true).apply()
         try {
             call.awaitService()
             ContextCompat.startForegroundService(app, Intent(app, LiveCallService::class.java)
                 .setAction(LiveCallService.START).setIdentifier(call.token))
+            if (rememberApproval) consent.edit().putBoolean(account, true).apply()
         } catch (_: RuntimeException) {
             call.end(CallProblem.Permission)
         }

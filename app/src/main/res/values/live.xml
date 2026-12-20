@@ -69,6 +69,8 @@
     <string name="call_title">Call %1$s?</string>
     <string name="call_explanation">OpenAI processes the call, recent messages and any video you choose to share. Your chat keeps the transcript and any image you confirm. Audio costs US$0.05 per minute, with US$0.02 extra per minute of video. The minimum charge is 15 seconds.</string>
     <string name="call_start">Start Live call</string>
+    <string name="call_remember">Don’t ask again for this connection</string>
+    <string name="call_ask_again">Ask again before each Live call</string>
     <string name="call_cancel">Cancel</string>
     <string name="call_check">Checking Live availability…</string>
     <string name="call_legacy">Use hands-free mode</string>

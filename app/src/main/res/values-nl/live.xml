@@ -69,6 +69,8 @@
     <string name="call_title">Met %1$s bellen?</string>
     <string name="call_explanation">OpenAI verwerkt het gesprek, recente berichten en video die je zelf deelt. Het transcript en beelden die je bevestigt blijven in de chat. Audio kost US$ 0,05 per minuut, video US$ 0,02 per minuut extra. Je betaalt minimaal 15 seconden.</string>
     <string name="call_start">Livegesprek starten</string>
+    <string name="call_remember">Niet meer vragen voor deze verbinding</string>
+    <string name="call_ask_again">Weer vragen vóór elk livegesprek</string>
     <string name="call_cancel">Annuleren</string>
     <string name="call_check">Beschikbaarheid van Live controleren…</string>
     <string name="call_legacy">Handsfree praten</string>

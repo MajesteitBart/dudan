@@ -167,12 +167,13 @@ private fun DudanScreens(vm: MainViewModel) {
     // A regular phone launch opens the inbox. Explicit opens (shares, notifications, voice) go straight in.
     var listOpen by rememberSaveable(vm.chatOpened) { mutableStateOf(vm.chatOpened == 0L) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle) {
+    LaunchedEffect(lifecycle, settings.server) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            vm.voiceRequests.collect { live ->
+            vm.voiceRequests.collect { voice ->
+                if (voice.account != null && voice.account != PushWakes.accountOf(settings.server)) return@collect
                 listOpen = false
-                if (live) {
-                    requestLive(true)
+                if (voice.live) {
+                    requestLive(voice.external)
                 } else {
                     vm.screen = Screen.Chat
                     withMic { startDictation() }
@@ -278,10 +279,6 @@ private fun DudanScreens(vm: MainViewModel) {
                     speech.cancel()
                     listOpen = false
                     if (vm.wouldLoseDraft()) replaceDraft = draft else vm.startTaskEdit(draft)
-                } else if (action == MainActivity.TODAY_CALL) {
-                    listOpen = false
-                    // A launcher intent must ask before starting a paid call, even after in-chat consent.
-                    requestLive(true)
                 } else if (action == MainActivity.TODAY_NEW) {
                     listOpen = false
                     if (vm.wouldLoseDraft()) replaceDraft = "" else vm.startTaskEdit("")

@@ -4,12 +4,15 @@ import android.app.KeyguardManager
 import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -27,7 +30,9 @@ import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
-private class Dial(val thread: String, val shortcut: Boolean)
+private class Dial(val thread: String, val external: Boolean)
+
+internal fun needsLiveApproval(external: Boolean, remembered: Boolean) = external || !remembered
 
 internal fun callLanguage(tag: String) = when (tag.takeWhile { it != '-' && it != '_' }.lowercase()) {
     "en" -> "en"
@@ -35,7 +40,7 @@ internal fun callLanguage(tag: String) = when (tag.takeWhile { it != '-' && it !
     else -> "auto"
 }
 
-/** A launch intent can be external. It can open confirmation but can never start a paid session by itself. */
+/** Only explicit taps in Dudan can reuse a saved approval. Exported intents always ask. */
 @Composable
 internal fun liveEntry(
     vm: MainViewModel,
@@ -46,12 +51,12 @@ internal fun liveEntry(
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
-    var request by remember { mutableStateOf<Dial?>(null) }
+    var request by remember(settings.server) { mutableStateOf<Dial?>(null) }
     var capability by remember { mutableStateOf<LiveCapability?>(null) }
     var problem by remember { mutableStateOf<Int?>(null) }
     var loading by remember { mutableStateOf(false) }
 
-    fun proceed(dial: Dial, live: LiveCapability?) {
+    fun proceed(dial: Dial, live: LiveCapability?, rememberApproval: Boolean = false) {
         if (request !== dial) return
         request = null
         withMic {
@@ -65,7 +70,7 @@ internal fun liveEntry(
                             vm.screen = Screen.Live
                             true
                         } else vm.liveCalls.begin(settings.server, dial.thread, live,
-                            callLanguage(settings.speechLanguage), settings.assistantName)
+                            callLanguage(settings.speechLanguage), settings.assistantName, rememberApproval)
                     }
                 }
                 if (started != true) Toast.makeText(context, R.string.call_unavailable, Toast.LENGTH_LONG).show()
@@ -75,6 +80,7 @@ internal fun liveEntry(
 
     val dial = request
     if (dial != null) {
+        var rememberApproval by remember(dial) { mutableStateOf(false) }
         LaunchedEffect(dial) {
             val spinner = launch { delay(250); loading = true }
             try {
@@ -83,7 +89,7 @@ internal fun liveEntry(
                     request = null
                 } else if (live == null && settings.pairedRelay && settings.harness == Harness.Booper) {
                     problem = R.string.call_unsupported
-                } else if (live == null || (!dial.shortcut && vm.liveCalls.consented(settings.server))) {
+                } else if (live == null || !needsLiveApproval(dial.external, vm.liveCalls.consented(settings.server))) {
                     proceed(dial, live)
                 } else capability = live
             } catch (e: CancellationException) {
@@ -117,8 +123,22 @@ internal fun liveEntry(
                         else if (offer != null) Text(stringResource(R.string.call_explanation))
                         else LinearProgressIndicator(Modifier.fillMaxWidth(), color = accent.soft, trackColor = Palette.Surface)
                         if (offer != null) LiveVoicePicker(offer, PushWakes.accountOf(settings.server))
+                        if (offer != null && !dial.external) {
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                    .toggleable(rememberApproval, role = Role.Checkbox) { rememberApproval = it }
+                                    .padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Checkbox(rememberApproval, onCheckedChange = null,
+                                    colors = CheckboxDefaults.colors(checkedColor = accent.color,
+                                        checkmarkColor = accent.on, uncheckedColor = Palette.TextSecondary))
+                                Text(stringResource(R.string.call_remember), color = Palette.TextPrimary)
+                            }
+                        }
                         if (offer != null) Button(
-                            onClick = { proceed(dial, offer) },
+                            onClick = { proceed(dial, offer, rememberApproval) },
                             colors = ButtonDefaults.buttonColors(containerColor = accent.color, contentColor = accent.on),
                             modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                         ) { Text(stringResource(R.string.call_start)) }
@@ -135,14 +155,14 @@ internal fun liveEntry(
             )
         }
     }
-    return { shortcut ->
+    return { external ->
         if (request == null && vm.liveCalls.current.value == null) {
             cancelDictation()
             vm.speaker.stop()
             capability = null
             problem = null
             loading = false
-            request = Dial(vm.currentId.value, shortcut)
+            request = Dial(vm.currentId.value, external)
         }
     }
 }

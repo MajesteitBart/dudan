@@ -212,8 +212,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         today.trySend(TodayRequest(action, account, draft))
     }
 
-    private val _voiceRequests = Channel<Boolean>(Channel.CONFLATED)
-    val voiceRequests = _voiceRequests.receiveAsFlow()
+    internal data class VoiceRequest(val live: Boolean, val external: Boolean, val account: String?)
+    private val _voiceRequests = Channel<VoiceRequest>(Channel.CONFLATED)
+    internal val voiceRequests = _voiceRequests.receiveAsFlow()
 
     val modelCatalog = MutableStateFlow<ModelCatalog?>(null)
     val modelCatalogError = MutableStateFlow<String?>(null)
@@ -775,8 +776,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Start dictation, or Live mode when [live] is true. */
-    fun requestVoice(live: Boolean = false) {
-        _voiceRequests.trySend(live)
+    fun requestVoice(live: Boolean = false, external: Boolean = true, account: String? = null) {
+        _voiceRequests.trySend(VoiceRequest(live, external, account))
     }
 
     fun toggleSpeak(messageId: String, text: String) {

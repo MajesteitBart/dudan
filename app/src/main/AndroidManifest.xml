@@ -128,6 +128,12 @@
                 android:resource="@xml/latest_messages" />
         </receiver>
 
+        <!-- Only our widget and assistant can launch a call using remembered approval. -->
+        <activity-alias
+            android:name="nl.bartvandermeeren.dudan.LiveShortcut"
+            android:exported="false"
+            android:targetActivity=".MainActivity" />
+
         <!-- Resolve activity intents and shortcuts saved before the rename. -->
         <activity-alias
             android:name="nl.bartvandermeeren.aight.MainActivity"

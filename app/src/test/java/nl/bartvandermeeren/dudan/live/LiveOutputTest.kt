@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LiveOutputTest {
+    @Test fun onlyAnExplicitlyRememberedInAppCallSkipsConfirmation() {
+        assertTrue(needsLiveApproval(external = false, remembered = false))
+        assertFalse(needsLiveApproval(external = false, remembered = true))
+        assertTrue(needsLiveApproval(external = true, remembered = true))
+        assertTrue(needsLiveApproval(external = true, remembered = false))
+    }
+
     private val phone = Output(1, OutputKind.Phone)
     private val speaker = Output(2, OutputKind.Loudspeaker)
     private val headset = Output(3, OutputKind.Bluetooth)

@@ -43,6 +43,15 @@ internal fun LiveVoiceSettings(calls: LiveCalls, settings: AppSettings) {
             }
         }
         live?.let { LiveVoicePicker(it, PushWakes.accountOf(settings.server)) }
+        var remembered by remember { mutableStateOf(calls.consented(settings.server)) }
+        if (remembered) {
+            TextButton(onClick = {
+                calls.forgetApproval(settings.server)
+                remembered = false
+            }) {
+                Text(stringResource(R.string.call_ask_again), color = LocalAccent.current.soft)
+            }
+        }
     }
 }
 

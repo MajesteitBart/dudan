@@ -163,7 +163,8 @@ class DudanSession(context: Context) :
         intent.putExtra(MainActivity.EXTRA_FROM_ASSISTANT, true)
         when (mode) {
             OpenMode.Voice -> intent.putExtra(MainActivity.EXTRA_START_VOICE, true)
-            OpenMode.Live -> intent.putExtra(MainActivity.EXTRA_START_LIVE, true)
+            OpenMode.Live -> intent.setClassName(context, MainActivity.LIVE_SHORTCUT)
+                .putExtra(MainActivity.EXTRA_START_LIVE, true)
             OpenMode.Chat -> Unit
         }
         try {

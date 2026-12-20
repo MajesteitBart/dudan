@@ -50,6 +50,7 @@ internal class TodayViews(
 
     private fun launch(action: String): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
+            if (action == MainActivity.TODAY_CALL) setClassName(context, MainActivity.LIVE_SHORTCUT)
             this.action = action
             this.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             identifier = "today/$action/${feed.account}"

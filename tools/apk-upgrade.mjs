@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const packageId = "nl.bartvandermeeren.aight";
 // A local worktree can lag the last private delivery. Update this floor after shipping a new build.
-const shippedFloor = 63;
+const shippedFloor = 64;
 const shippedWidgets = [
   "nl.bartvandermeeren.dudan.data.LatestMessagesWidget",
   "nl.bartvandermeeren.dudan.data.TodayWidget",

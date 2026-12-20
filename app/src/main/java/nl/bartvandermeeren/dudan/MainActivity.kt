@@ -78,7 +78,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIntent(intent)
+        if (handlesLaunchIntent(restored = false, intent.flags)) handleIntent(intent)
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -90,7 +90,8 @@ class MainActivity : ComponentActivity() {
             if (account == null) vm.openSession(sessionId) else vm.openNotification(sessionId, account)
         }
         val startVoice = intent.getBooleanExtra(EXTRA_START_VOICE, false)
-        val startLive = intent.getBooleanExtra(EXTRA_START_LIVE, false)
+        // The launcher activity is exported. Its extras alone must never start a paid call.
+        val external = intent.component?.className != LIVE_SHORTCUT
         // The overlay hands over before its first message too; what follows is still an assistant chat.
         if (sessionId == null && intent.getBooleanExtra(EXTRA_FROM_ASSISTANT, false)) vm.newChat(ModelProfile.Assistant)
         when (intent.action) {
@@ -101,7 +102,8 @@ class MainActivity : ComponentActivity() {
             }
             TODAY_REFRESH -> if (account != null) vm.todayRequest(TODAY_REFRESH, account,
                 nl.bartvandermeeren.dudan.data.TODAY_TAG + " " + getString(R.string.today_request_refresh))
-            TODAY_ASK, TODAY_INBOX, TODAY_VOICE, TODAY_CALL, TODAY_NEW -> if (account != null) vm.todayRequest(intent.action!!, account)
+            TODAY_CALL -> if (account != null) vm.requestVoice(live = true, external = external, account = account)
+            TODAY_ASK, TODAY_INBOX, TODAY_VOICE, TODAY_NEW -> if (account != null) vm.todayRequest(intent.action!!, account)
             Intent.ACTION_ASSIST, Intent.ACTION_VOICE_COMMAND -> {
                 vm.newChat(ModelProfile.Assistant)
                 vm.requestVoice()
@@ -117,10 +119,13 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (startVoice) vm.requestVoice()
-        if (startLive) vm.requestVoice(live = true)
+        if (intent.action != TODAY_CALL && intent.getBooleanExtra(EXTRA_START_LIVE, false)) {
+            vm.requestVoice(live = true, external = external)
+        }
     }
 
     companion object {
+        internal const val LIVE_SHORTCUT = "nl.bartvandermeeren.dudan.LiveShortcut"
         internal const val TODAY_NEW = "nl.bartvandermeeren.dudan.today.NEW"
         internal const val TODAY_CALL = "nl.bartvandermeeren.dudan.today.CALL"
         internal const val TODAY_DRAFT = "nl.bartvandermeeren.dudan.today.DRAFT"
