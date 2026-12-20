@@ -1,3 +1,4 @@
+import { liveAction, liveFeature, validLive } from "./live.mjs";
 import { placementStore } from "./placements.mjs";
 import { skillFiles, credentialText } from "./skill-files.mjs";
 import { titleCache, localTitleModel } from "./titles.mjs";
@@ -41,7 +42,7 @@ function limiter() {
 
 export function relay({ apiKey, devices, port, file, sender, heartbeat, privateWake = false, waitMs = 45000,
   placements, titleDevices = [], titles, skillRoot, skillFileDevices = [], taskPromptDevices = [], taskSettingsDevices = [], taskConfig,
-  uploadDevices = [], taskDevices = [], skillDevices = [], desktopDevices = [], imageDevices = [] }) {
+  liveDevice, uploadDevices = [], taskDevices = [], skillDevices = [], desktopDevices = [], imageDevices = [] }) {
   if (sender && privateWake) throw new Error("Choose one notification transport");
   if (!apiKey || !Number.isInteger(port) || port < 1 || port > 65535 ||
       (heartbeat && !identifier.test(heartbeat))) throw new Error("Invalid relay configuration");
@@ -91,6 +92,7 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
     if (extra !== undefined) return send(res, 400);
     // Caddy replaces this header with the socket peer. Only the private reverse tunnel can reach us.
     if (!allow("ip:" + (headers["x-dudan-peer"] || req.socket.remoteAddress), 240)) return send(res, 429);
+    const live = liveDevice && liveAction(method, path);
     const placement = inbox && path === "/v1/placements" && query === undefined && (method === "GET" || method === "POST");
     const listen = privateWake && method === "GET" && path === "/v1/push/next";
     const ack = privateWake && method === "DELETE" && /^\/v1\/push\/wakes\/[\w-]{32}$/.test(path);
@@ -101,14 +103,17 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
     const prompt = promptReaders.size && method === "GET" && /^\/v1\/task-prompts\/([\w-]{1,256})$/.exec(path);
     const resource = fileReaders.size && method === "GET" && /^\/v1\/skill-files\/([^/]{1,1800})$/.exec(path);
     const skill = resource || skillAllowed.size > 0 && method === "GET" && /^\/v1\/skills\/([^/]{1,1800})$/.exec(path);
-    if ("origin" in headers || !(placement || desktop || image || skill || prompt || summaries || fileRoute || listen || ack ||
+    if ("origin" in headers || !(live || placement || desktop || image || skill || prompt || summaries || fileRoute || listen || ack ||
         (Object.hasOwn(routes, method) && routes[method].test(path)))) return send(res, 404);
     const device = authenticate(headers, apiKey, devices);
     if (!device) return send(res, 401);
-    if ((desktop && !desktopAllowed.has(device)) || (image && !imageAllowed.has(device))) return send(res, 404);
-    if ((desktop || image) && query !== undefined) return send(res, 400);
+    if ((live && device !== liveDevice) || (desktop && !desktopAllowed.has(device)) || (image && !imageAllowed.has(device))) return send(res, 404);
+    if ((live || desktop || image) && query !== undefined) return send(res, 400);
     // Expanded Android viewers request detail, renew and a frame each second.
-    if (desktop) {
+    if (live === "heartbeat" || live === "end" || live === "cancel") {
+      // A heartbeat every 2.5 seconds must never consume the chat or hangup quota.
+      if (!allow(live + ":" + device, live === "heartbeat" ? 90 : 30)) return send(res, 429);
+    } else if (desktop) {
       if (!allow("desktop:" + device, 230)) return send(res, 429);
     } else if (!allow("phone:" + device, 180) || (method === "POST" && !allow("write:" + device, 30))) return send(res, 429);
     if (prompt) {
@@ -184,8 +189,8 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
     if (!mediaHeaders) return send(res, desktop === "frame" ? 403 : 400);
     let body;
     if (method === "POST") {
-      const limit = desktop ? 16384 : image ? 8 * 1024 * 1024 : 1024 * 1024;
-      if ((desktop || image) && headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") return send(res, 415);
+      const limit = live ? (live === "reference" ? 2 * 1024 * 1024 : 131072) : desktop ? 16384 : image ? 8 * 1024 * 1024 : 1024 * 1024;
+      if ((live || desktop || image) && headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") return send(res, 415);
       const chunks = [];
       let size = 0;
       for await (const chunk of req) {
@@ -196,6 +201,7 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
       try { body = JSON.parse(Buffer.concat(chunks).toString()); }
       catch { return send(res, 400); }
       if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400);
+      if (live && !validLive(live, body, headers["idempotency-key"], imageAllowed.has(device))) return send(res, 400);
       if ((desktop && !validAction(desktop, body)) || (image && !validImages(body))) return send(res, 400);
     }
     if (placement) return inbox.handle(device, body, (status, data) => send(res, status, data));
@@ -228,10 +234,11 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
     if (body) forward["content-type"] = "application/json";
     if (!desktop && headers["idempotency-key"]) forward["idempotency-key"] = headers["idempotency-key"];
     const controller = new AbortController();
-    if (events) res.once("close", () => controller.abort());
+    const starting = live === "start";
+    if (events || starting) res.once("close", () => controller.abort());
     const reply = await upstream(path + (search.size ? "?" + search : ""), {
       method, headers: forward, body: JSON.stringify(body),
-      signal: events ? controller.signal : AbortSignal.timeout(60000),
+      signal: events ? controller.signal : starting ? AbortSignal.any([controller.signal, AbortSignal.timeout(28000)]) : AbortSignal.timeout(60000),
     });
     if (reply.ok && desktop === "frame") {
       const at = reply.headers.get("x-desktop-frame-at");
@@ -280,7 +287,9 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
       if (taskAllowed.has(device)) endpoints.task_summaries = { method: "GET", path: "/v1/task-summaries" };
       if (privateWake) endpoints.push_next = { method: "GET", path: "/v1/push/next" };
       if (sender) endpoints.push_register = { method: "POST", path: "/v1/push/devices" };
-      const features = desktopAllowed.has(device) ? desktopFeature(result.features?.desktop) : undefined;
+      let features = desktopAllowed.has(device) ? desktopFeature(result.features?.desktop) : undefined;
+      const live = device === liveDevice && liveFeature(result.features?.live, imageAllowed.has(device));
+      if (live) features = { ...features, live };
       return send(res, 200, { model: result.model, endpoints, features });
     }
     if (method === "GET" && path === "/api/sessions" && labels && titleReaders.has(device)) {
@@ -327,6 +336,7 @@ if (import.meta.main) {
     taskDevices: env.DUDAN_TASK_DEVICES?.split(",").filter(Boolean),
     uploadDevices: env.DUDAN_UPLOAD_DEVICES?.split(",").filter(Boolean),
     desktopDevices: env.DUDAN_DESKTOP_DEVICES?.split(",").filter(Boolean),
+    liveDevice: env.DUDAN_LIVE_DEVICE,
     imageDevices: env.DUDAN_IMAGE_DEVICES?.split(",").filter(Boolean),
   });
   app.server.listen(18700, "127.0.0.1");

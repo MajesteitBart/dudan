@@ -28,7 +28,7 @@ async function fixture(t, options = {}) {
   }
   const headers = phone();
   const other = phone();
-  const { files, tasks, skills, extended, settings, desktop, images, handler, named, ...config } = options;
+  const { files, tasks, skills, extended, settings, desktop, images, live, handler, named, ...config } = options;
   let stored = Buffer.alloc(0);
   const sent = [], received = [];
   const run = { run_id: "r1", session_id: "s1", status: "running" };
@@ -76,7 +76,8 @@ async function fixture(t, options = {}) {
     }
     if (req.url === "/v1/capabilities") return json({ features: { desktop: {
       supported: true, version: 1, transports: ["png-poll", "private"], control: true, endpoint: apiKey,
-    }, private: apiKey }, endpoints: {
+    }, live: { version: 1, transport: "webrtc", agent: "Robin", video: true, screen: true, confirmed_still: true, private: apiKey },
+    private: apiKey }, endpoints: {
       skill: { method: "GET", path: "/v1/skills/{name}" },
       jobs: { method: "GET", path: "/api/jobs" }, runs: { method: "POST", path: "/v1/runs" },
     } });
@@ -95,6 +96,7 @@ async function fixture(t, options = {}) {
     skillDevices: skills ? Object.keys(devices).slice(0, 1) : [],
     taskDevices: tasks ? Object.keys(devices).slice(0, 1) : [],
     uploadDevices: files ? Object.keys(devices) : [],
+    liveDevice: live ? Object.keys(devices)[0] : undefined,
     desktopDevices: desktop ? Object.keys(devices).slice(0, 1) : [],
     imageDevices: images ? Object.keys(devices).slice(0, 1) : [],
     ...config,
@@ -594,4 +596,69 @@ test("task configuration requires separate opt-in and only projects known model 
   await save({});
   await link(path, join(home, "linked"));
   assert.equal(await list(app), undefined);
+});
+
+test("only the chosen phone can discover and operate Live on the paired chat origin", async t => {
+  const path = "/api/sessions/dudan_123/live";
+  const callId = "d798bab9-969f-49fb-b154-71262a0620af";
+  const control = path + "/" + callId;
+  const bodies = [];
+  const { call, headers, other, received, apiKey } = await fixture(t, {
+    live: true, desktop: true, images: true,
+    handler: async (req, res, json) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      bodies.push(raw && JSON.parse(raw));
+      if (req.url === path && req.method === "POST") res.writeHead(201);
+      json({ ok: true });
+    },
+  });
+  const auth = { ...headers, "content-type": "application/json" };
+  const start = { ...auth, "idempotency-key": callId };
+  const features = (await (await call("/v1/capabilities")).json()).features;
+  assert.ok(features.desktop);
+  assert.deepEqual(features.live, { version: 1, transport: "webrtc", agent: "Robin",
+    video: true, screen: true, confirmed_still: true });
+  assert.equal((await (await call("/v1/capabilities", "GET", undefined, other)).json()).features?.live, undefined);
+  const offer = { start: true, language: "nl", sdp: "v=0\r\nm=audio 9" };
+  const count = received.length;
+  assert.equal((await call(path, "POST", offer, { ...start, ...other })).status, 404);
+  assert.equal((await call(control + "/end", "POST", {}, other)).status, 404);
+  assert.equal((await call(path, "GET", undefined, other)).status, 404);
+  assert.equal((await call(path + "?extra=1")).status, 400);
+  assert.equal((await call(path, "POST", offer, auth)).status, 400);
+  assert.equal((await call(path, "POST", { ...offer, start: false }, start)).status, 400);
+  assert.equal((await call(control + "/other", "POST", {}, auth)).status, 404);
+  assert.equal((await call(control + "/reference", "POST", { source: "front", jpeg: "/9j/" }, auth)).status, 400);
+  assert.equal(received.length, count);
+  assert.equal((await call(path, "POST", offer, start)).status, 201);
+  assert.equal(received.at(-1).headers.authorization, "Bearer " + apiKey);
+  assert.equal(received.at(-1).headers["idempotency-key"], callId);
+  assert.deepEqual(bodies.at(-1), offer);
+  for (let i = 0; i < 32; i++) {
+    assert.equal((await call(control + "/heartbeat", "POST", { sharing: "screen", sharing_revision: i }, auth)).status, 200);
+  }
+  for (const [action, payload] of [
+    ["reference", { source: "screen", reference_id: callId, confirmed: true, jpeg: "/9j/AA==" }],
+    ["stop", { work_id: "work_1" }], ["end", {}],
+  ]) assert.equal((await call(control + "/" + action, "POST", payload, auth)).status, 200);
+  assert.equal((await call(path + "/cancel", "POST", {}, start)).status, 200);
+  assert.equal(received.at(-1).headers["idempotency-key"], callId);
+  assert.equal((await call(path)).status, 200);
+});
+
+test("Live is opt-in and photo access remains separately gated", async t => {
+  const path = "/api/sessions/dudan_123/live";
+  const off = await fixture(t, { images: true });
+  assert.equal((await (await off.call("/v1/capabilities")).json()).features?.live, undefined);
+  assert.equal((await off.call(path)).status, 404);
+  const on = await fixture(t, { live: true });
+  const live = (await (await on.call("/v1/capabilities")).json()).features.live;
+  assert.equal(live.video, false);
+  assert.equal(live.screen, false);
+  assert.equal(live.confirmed_still, false);
+  const id = "d798bab9-969f-49fb-b154-71262a0620af";
+  assert.equal((await on.call(path + "/" + id + "/reference", "POST",
+    { source: "screen", reference_id: id, confirmed: true, jpeg: "/9j/AA==" },
+    { ...on.headers, "content-type": "application/json" })).status, 400);
 });

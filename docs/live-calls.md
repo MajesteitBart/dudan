@@ -2,7 +2,7 @@
 
 Open a chat or choose **New chat**, then tap the phone. On the first call, read the price and privacy details and tap **Start Live call**. The app remembers your choice for that connection. Later taps in the chat start the call directly. The phone shortcut on the Today widget and other launches from outside the chat always ask first.
 
-Live requires a direct Booper server advertising `features.live.version: 1` and `transport: webrtc`. Older servers, Hermes and paired relays keep the existing hands-free mode. If discovery fails, you can still choose hands-free. The phone never needs an OpenAI key. Windows Live has its own setup.
+Live requires Booper to advertise `features.live.version: 1` and `transport: webrtc`. Connect directly or use a [paired phone enabled for Live](mobile-relay.md#live-calls). If a paired Booper relay cannot offer Live, you can choose hands-free or cancel. Older direct servers and Hermes open hands-free directly. The phone never needs an OpenAI key. Windows Live has its own setup.
 
 ## During the call
 

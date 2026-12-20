@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
@@ -46,7 +47,7 @@ internal fun liveEntry(
     val scope = rememberCoroutineScope()
     var request by remember { mutableStateOf<Dial?>(null) }
     var capability by remember { mutableStateOf<LiveCapability?>(null) }
-    var failed by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<Int?>(null) }
     var loading by remember { mutableStateOf(false) }
 
     fun proceed(dial: Dial, live: LiveCapability?) {
@@ -79,20 +80,23 @@ internal fun liveEntry(
                 val live = vm.liveCalls.discover(settings)
                 if (request !== dial || lifecycle.currentState != Lifecycle.State.RESUMED) {
                     request = null
+                } else if (live == null && settings.pairedRelay && settings.harness == Harness.Booper) {
+                    problem = R.string.call_unsupported
                 } else if (live == null || (!dial.shortcut && vm.liveCalls.consented(settings.server))) {
                     proceed(dial, live)
                 } else capability = live
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                failed = true
+                problem = R.string.call_offline
             } finally {
                 spinner.cancel()
                 loading = false
             }
         }
         val offer = capability
-        if (failed || loading || offer != null) {
+        val error = problem
+        if (error != null || loading || offer != null) {
             val accent = LocalAccent.current
             AlertDialog(
                 onDismissRequest = { request = null },
@@ -101,14 +105,14 @@ internal fun liveEntry(
                 textContentColor = Palette.TextSecondary,
                 title = {
                     Text(when {
-                        failed -> stringResource(R.string.call_channel)
+                        error != null -> stringResource(R.string.call_channel)
                         offer != null -> stringResource(R.string.call_title, offer.agent.ifBlank { settings.assistantName })
                         else -> stringResource(R.string.call_check)
                     })
                 },
                 text = {
                     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (failed) Text(stringResource(R.string.call_offline))
+                        if (error != null) Text(stringResource(error))
                         else if (offer != null) Text(stringResource(R.string.call_explanation))
                         else LinearProgressIndicator(Modifier.fillMaxWidth(), color = accent.soft, trackColor = Palette.Surface)
                         if (offer != null) Button(
@@ -119,7 +123,7 @@ internal fun liveEntry(
                     }
                 },
                 confirmButton = {
-                    if (failed || offer != null) TextButton(onClick = { proceed(dial, null) }) {
+                    if (error != null || offer != null) TextButton(onClick = { proceed(dial, null) }) {
                         Text(stringResource(R.string.call_legacy), color = accent.soft)
                     }
                 },
@@ -134,7 +138,7 @@ internal fun liveEntry(
             cancelDictation()
             vm.speaker.stop()
             capability = null
-            failed = false
+            problem = null
             loading = false
             request = Dial(vm.currentId.value, shortcut)
         }

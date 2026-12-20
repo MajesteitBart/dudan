@@ -53,6 +53,7 @@ These operator steps grant access to chats. Use a private directory outside the 
 | `DUDAN_TITLE_DB` | Optional | Private SQLite file for generated labels and hashed keys. The relay uses the opening preview in memory and leaves original messages and manual titles alone. |
 | `DUDAN_TASK_DEVICES` | Optional | Comma-separated device IDs allowed to read scheduled task summaries. Leave unset to show only existing result chats. |
 | `DUDAN_UPLOAD_DEVICES` | Optional | Comma-separated device IDs from the registry that may upload files. Leave unset to disable uploads. |
+| `DUDAN_LIVE_DEVICE` | Optional | One enrolled device ID allowed to place billable Live calls on this profile. Off by default. |
 | `DUDAN_IMAGE_DEVICES` | Optional | Comma-separated device IDs allowed to send inline images. |
 | `DUDAN_DESKTOP_DEVICES` | Optional | Comma-separated device IDs allowed to view and take control of Agent Screen. |
 | `DUDAN_PRIVATE_WAKE` | For self-hosted delivery | Set to `1` for direct delivery over the paired HTTPS connection |
@@ -89,6 +90,12 @@ node tools/edge-relay/devices.mjs "$DUDAN_ORIGIN" "$DUDAN_PAIR_FILE"
 The [enrollment tool](../tools/edge-relay/devices.mjs) creates a unique random device secret and a proof derived from the upstream key and device ID. [Android](../core/src/main/kotlin/nl/bartvandermeeren/dudan/data/HermesApi.kt) checks the paired origin and refuses redirects. The relay verifies both values before forwarding a request. A copied enrollment string grants the same access until revoked.
 
 To revoke access, remove the phone's ID from the registry and restart the relay. Rotating the upstream key requires enrolling every phone again. To roll back the route, disable the Caddy site, stop the tunnel and relay, and restore the phone's direct connection.
+
+### Live calls
+
+Enable Live on the upstream Booper first. Set `DUDAN_LIVE_DEVICE` to the approved enrollment ID and restart the relay. Custom launchers pass this value as `liveDevice` to `relay`. The app uses its existing paired HTTPS connection. Only this device sees Live in capabilities and can start, control or end a call. Camera, screen sharing and confirmed still images also require `DUDAN_IMAGE_DEVICES`. Each still must fit within the edge's 2 MiB JSON limit after encoding. Audio and video travel over WebRTC.
+
+To check availability without starting a call, tap the phone in a new chat on a connection that has never accepted Live and cancel at the [first-call prompt](live-calls.md). End any active call before removing the setting and restarting the relay.
 
 ### Sync the inbox with Windows
 

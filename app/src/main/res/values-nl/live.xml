@@ -55,6 +55,7 @@
     <string name="call_without_image">Ik ga verder zonder beeld.</string>
     <string name="call_stopped">Zoeken gestopt.</string>
     <string name="call_stop_error">Ik kon het stoppen niet bevestigen. Kijk in de chat.</string>
+    <string name="call_unsupported">Live is niet beschikbaar via deze verbinding. Je kunt wel handsfree praten.</string>
     <string name="call_offline">Verbinden is mislukt. Controleer je verbinding en bel opnieuw.</string>
     <string name="call_audio_error">Audio is niet beschikbaar. Sluit andere gesprekken en probeer het opnieuw.</string>
     <string name="call_interrupted">Een ander gesprek of een andere app had de audio nodig. Je chat is bewaard.</string>

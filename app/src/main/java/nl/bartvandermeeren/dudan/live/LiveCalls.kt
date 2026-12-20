@@ -27,7 +27,7 @@ internal class LiveCalls(private val app: Context, private val container: AppCon
     private val consent = app.getSharedPreferences("live-consent", Context.MODE_PRIVATE)
 
     suspend fun discover(settings: AppSettings): LiveCapability? {
-        if (settings.harness != Harness.Booper || settings.pairedRelay) return null
+        if (settings.harness != Harness.Booper) return null
         return LiveApi(http, settings.server, "").discover()
     }
 

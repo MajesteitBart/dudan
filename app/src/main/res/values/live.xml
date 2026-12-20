@@ -55,6 +55,7 @@
     <string name="call_without_image">Continuing without an image.</string>
     <string name="call_stopped">Lookup stopped.</string>
     <string name="call_stop_error">I couldn’t confirm the cancellation. Check the chat.</string>
+    <string name="call_unsupported">Live is unavailable on this connection. You can still use hands-free mode.</string>
     <string name="call_offline">Couldn’t connect. Check your connection and start a new call.</string>
     <string name="call_audio_error">Audio is unavailable. Close other calls and try again.</string>
     <string name="call_interrupted">Another call or app needed the audio. Your chat is still here.</string>

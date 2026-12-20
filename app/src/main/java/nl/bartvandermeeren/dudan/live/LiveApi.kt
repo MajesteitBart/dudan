@@ -99,19 +99,21 @@ internal interface CallApi {
     suspend fun cancelStart(key: String)
 }
 
-/** Uses only the active direct Dudan server. Pairing keys belong to a separate relay protocol. */
+/** Use the same origin verification and device credential as chat, including on every call control. */
 internal class LiveApi(client: OkHttpClient, private val server: HermesApi.ServerConfig, private val session: String) : CallApi {
     private val http = client.newBuilder().retryOnConnectionFailure(false).followRedirects(false)
         .followSslRedirects(false).connectTimeout(6, TimeUnit.SECONDS).readTimeout(24, TimeUnit.SECONDS)
         .writeTimeout(8, TimeUnit.SECONDS).build()
+    // Discovery may reuse a socket the relay closed while idle. Only retry read-only requests.
+    private val reads = http.newBuilder().retryOnConnectionFailure(true).build()
     private val base = HermesApi.normalizeBaseUrl(server.baseUrl).toHttpUrlOrNull()?.takeIf {
         it.username.isEmpty() && it.password.isEmpty() && it.query == null && it.fragment == null
     } ?: throw LiveFailure(0, "server")
 
     private fun request(vararg path: String): Request.Builder {
-        if (server.apiKey.isBlank() || server.apiKey.startsWith("dudan1.")) throw LiveFailure(0, "unsupported")
+        if (server.apiKey.isBlank()) throw LiveFailure(0, "unsupported")
         val url = base.newBuilder().apply { path.forEach { addPathSegment(it) } }.build()
-        return Request.Builder().url(url).header("Authorization", "Bearer ${server.apiKey}")
+        return Request.Builder().url(url).header("Authorization", HermesApi.authorization(base, server.apiKey))
             .header("Accept", "application/json").header("Cache-Control", "no-store")
     }
 
@@ -119,7 +121,8 @@ internal class LiveApi(client: OkHttpClient, private val server: HermesApi.Serve
 
     private suspend fun send(builder: Request.Builder, seconds: Long = 6): JsonObject =
         suspendCancellableCoroutine { continuation ->
-            val call = http.newCall(builder.build())
+            val request = builder.build()
+            val call = (if (request.method == "GET") reads else http).newCall(request)
             call.timeout().timeout(seconds, TimeUnit.SECONDS)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
@@ -145,7 +148,6 @@ internal class LiveApi(client: OkHttpClient, private val server: HermesApi.Serve
         }
 
     suspend fun discover(): LiveCapability? {
-        if (server.apiKey.startsWith("dudan1.")) return null
         return try {
             send(request("v1", "capabilities")).liveCapability()
         } catch (e: LiveFailure) {

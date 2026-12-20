@@ -7,6 +7,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import nl.bartvandermeeren.dudan.data.HermesApi
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -31,6 +32,31 @@ class LiveApiTest {
         assertEquals(if (start) key else null, request.getHeader("Idempotency-Key"))
         assertEquals("no-store", request.getHeader("Cache-Control"))
         return request.body.readUtf8()
+    }
+
+    @Test fun pairedLiveUsesTheSameHttpsOriginAndCredentialAsChat() = runBlocking {
+        val origin = "https://paired.example"
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(origin.toByteArray())
+        val binding = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+        val device = listOf("a".repeat(32), "b".repeat(43), "c".repeat(43)).joinToString(".")
+        val code = "dudan1.$binding.$device"
+        val requests = mutableListOf<okhttp3.Request>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests.add(request)
+            val payload = if (request.method == "GET")
+                """{"features":{"live":{"version":1,"transport":"webrtc","agent":"Robin"}}}"""
+            else """{"confirmed":true}"""
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("OK").body(payload.toResponseBody()).build()
+        }.build()
+        fun api(url: String) = LiveApi(client, HermesApi.ServerConfig(url, code), "sample")
+        assertEquals("Robin", api(origin).discover()?.agent)
+        api(origin).end(id)
+        assertTrue(runCatching { api("https://other.example").discover() }.isFailure)
+        assertTrue(runCatching { api("http://paired.example").end(id) }.isFailure)
+        assertEquals(listOf("/v1/capabilities", "/api/sessions/sample/live/$id/end"), requests.map { it.url.encodedPath })
+        requests.forEach { assertEquals("Bearer dudan1.$device", it.header("Authorization")) }
     }
 
     @Test fun oneThreadFromDiscoveryToResultAndShutdown() = runBlocking {
@@ -94,7 +120,7 @@ class LiveApiTest {
     @Test fun fallbackAndMismatchedCallOrSource() = runBlocking {
         MockWebServer().use { host ->
             val api = connection(host)
-            assertNull(connection(host, "dudan1.relay").discover())
+            assertTrue(runCatching { connection(host, "dudan1.relay").discover() }.isFailure)
             assertEquals(0, host.requestCount)
             host.enqueue(json("""{"features":{}}"""))
             assertNull(api.discover())
@@ -108,6 +134,19 @@ class LiveApiTest {
             host.enqueue(json("""{"call_id":"$id","state":"connected","reference":{"id":"$ref","source":"rear","question":"What?"}}"""))
             assertNull(api.heartbeat(id, Sharing.Front).picture)
         }
+    }
+
+    @Test fun discoveryRecoversWhenTheRelayClosesAReusedConnection() = runBlocking {
+        MockWebServer().use { host ->
+            val api = connection(host)
+            host.enqueue(json("{}"))
+            assertNull(api.discover())
+            host.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+            host.enqueue(json("""{"features":{"live":{"version":1,"transport":"webrtc","agent":"Robin"}}}"""))
+            assertEquals("Robin", api.discover()?.agent)
+            repeat(3) { host.received("/v1/capabilities", "GET") }
+        }
+        Unit
     }
 
     @Test fun redirectsAndLostResponsesCannotCreateTwoSessionsOrForwardAuth() = runBlocking {
