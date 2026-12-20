@@ -134,7 +134,8 @@ internal fun ApplicationScope.LiveControlWindows(live: LiveSessionController, se
         else AgentBarState(BarMode.Thinking, liveText("Searching ${search.source}…", "Zoeken op ${search.source}…"))
     }
     if (bar != null) {
-        AgentBarWindow(bar, signal?.monitor, scale, live.audioLevel, demoMode, live::sendNow, live::armSendKey) {
+        AgentBarWindow(bar, signal?.monitor, scale, live.audioLevel, demoMode, live::sendNow, live::armSendKey,
+            live::submitApproval, live::setApprovalEditor) {
             when {
                 bar.notification != null -> live.conversation.dismissClarkNotification(bar.notification)
                 session.notice != null -> live.conversation.dismissNotice()
@@ -291,6 +292,8 @@ internal fun WindowPreview(
 }
 
 internal interface CaptureAffinity : StdCallLibrary {
+    fun GetForegroundWindow(): Pointer?
+    fun SetForegroundWindow(hwnd: Pointer): Boolean
     fun GetWindowLongW(hwnd: Pointer, index: Int): Int
     fun SetWindowLongW(hwnd: Pointer, index: Int, value: Int): Int
     fun SetWindowDisplayAffinity(hwnd: Pointer, affinity: Int): Boolean

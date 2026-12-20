@@ -7,6 +7,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -21,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.*
 import com.sun.jna.Native
+import com.sun.jna.Pointer
 import java.awt.GraphicsEnvironment
 import java.awt.MouseInfo
 import java.awt.Toolkit
@@ -105,6 +109,8 @@ internal fun ApplicationScope.AgentBarWindow(
     demoMode: Boolean,
     sendNow: (Long) -> Unit,
     armSendKey: suspend (Long, Boolean) -> Unit,
+    submitApproval: (Long, String) -> Unit,
+    setEditor: (LiveApprovals.Editor?) -> Unit,
     onRead: () -> Unit,
 ) {
     // Animate within one transparent peer. Resizing the HWND per frame causes Windows to flicker.
@@ -117,32 +123,49 @@ internal fun ApplicationScope.AgentBarWindow(
     }
     var unavailable by remember { mutableStateOf(false) }
     if (unavailable) return
+    val manual = bar.approval?.takeUnless { it.sendMessage }
     Window(
         onCloseRequest = {}, title = "Dudan Live", state = state, undecorated = true,
-        transparent = true, resizable = false, focusable = false, alwaysOnTop = true,
+        transparent = true, resizable = false, focusable = manual != null, alwaysOnTop = true,
     ) {
         val timed = bar.approval?.sendMessage == true
         val recordable = demoMode && (bar.approval == null || timed)
-        LaunchedEffect(window, timed, recordable) {
+        LaunchedEffect(window, timed, recordable, manual?.id) {
             runCatching {
                 val api = Native.load("user32", CaptureAffinity::class.java)
                 val hwnd = Native.getWindowPointer(window)
                 // GWL_EXSTYLE is a DWORD even on Win64. Preserve AWT's other style bits.
                 val style = api.GetWindowLongW(hwnd, -20)
-                // WS_EX_LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW
-                val base = style or 0x80000 or 0x08000000 or 0x80
-                api.SetWindowLongW(hwnd, -20, if (timed) base and 0x20.inv() else base or 0x20)
+                // Only an explicit approval field may take focus. All other states
+                // stay non-activating, including the clickable timed Send button.
+                val base = style or 0x80000 or 0x80
+                val flags = when {
+                    manual != null -> base and (0x08000000 or 0x20).inv()
+                    timed -> (base or 0x08000000) and 0x20.inv()
+                    else -> base or 0x08000000 or 0x20
+                }
                 api.SetWindowDisplayAffinity(hwnd, if (recordable) 0 else 0x11)
+                if (manual != null) {
+                    setEditor(LiveApprovals.Editor(manual.id, Pointer.nativeValue(hwnd)) { target ->
+                        val foreground = api.GetForegroundWindow()
+                        target != 0L && (Pointer.nativeValue(foreground) == target ||
+                            (foreground == hwnd && api.SetForegroundWindow(Pointer(target))))
+                    })
+                }
+                api.SetWindowLongW(hwnd, -20, flags)
             }.onFailure {
                 // Never leave an unconfigured always-on-top peer intercepting desktop clicks.
                 unavailable = true
                 System.err.println("Live bar unavailable: ${it.javaClass.simpleName}")
             }
         }
+        DisposableEffect(window, manual?.id) {
+            onDispose { if (manual != null) setEditor(null) }
+        }
         val density = LocalDensity.current
         CompositionLocalProvider(LocalDensity provides Density(density.density * scale, 1f)) {
             Box(Modifier.fillMaxSize().padding(top = 16.dp), contentAlignment = Alignment.TopCenter) {
-                AgentBar(bar, audioLevel, sendNow, armSendKey, onRead)
+                AgentBar(bar, audioLevel, sendNow, armSendKey, submitApproval, onRead)
             }
         }
     }
@@ -158,6 +181,7 @@ internal fun AgentBar(
     audioLevel: StateFlow<Float>,
     sendNow: (Long) -> Unit = {},
     armSendKey: suspend (Long, Boolean) -> Unit = { _, _ -> },
+    submitApproval: (Long, String) -> Unit = { _, _ -> },
     onRead: () -> Unit,
 ) {
     val mode = bar.mode
@@ -182,8 +206,8 @@ internal fun AgentBar(
         else -> with(density) { layout.size.width.toDp() } + 78.dp
     }
     val timed = bar.approval?.sendMessage == true
-    val codeHeight = if (timed) 52.dp else if (bar.approval != null) 26.dp else 0.dp
-    val targetHeight = if (expanded) maxOf(66.dp, 38.dp + textHeight) + codeHeight else 54.dp
+    val replyHeight = if (timed) 52.dp else if (bar.approval != null) 68.dp else 0.dp
+    val targetHeight = if (expanded) maxOf(66.dp, 38.dp + textHeight) + replyHeight else 54.dp
     val width by animateDpAsState(targetWidth, tween(400))
     val height by animateDpAsState(targetHeight, tween(400))
     val inset by animateDpAsState(if (expanded) 15.dp else 9.dp, tween(400))
@@ -206,10 +230,11 @@ internal fun AgentBar(
             if (timed) {
                 SendButton(bar.approval.id, sendNow, armSendKey, Modifier.offset(16.dp, targetHeight - 60.dp))
             } else bar.approval?.let { request ->
-                val code = request.code
-                BasicText(liveText("Say “Approve $code”", "Zeg “Bevestig $code”"),
-                    Modifier.offset(63.dp, targetHeight - 34.dp).wrapContentWidth(Alignment.Start, unbounded = true),
-                    style = label.copy(color = Color(0xffb3b3b3), fontWeight = FontWeight.Normal, fontSize = 12.sp))
+                key(request.id) {
+                    ApprovalField(Modifier.offset(16.dp, targetHeight - 76.dp).width(320.dp)) {
+                        submitApproval(request.id, it)
+                    }
+                }
             }
             if (mode == BarMode.Confirm && !timed) ApprovalClock(bar, Modifier.align(Alignment.BottomCenter))
         } else if (meter) {
@@ -287,6 +312,55 @@ private fun AgentMessage(bar: AgentBarState, layout: TextLayoutResult, height: D
             if (end < length) addStyle(SpanStyle(color = Color.Transparent), end, length)
         }, Modifier.offset { IntOffset(0, -scroll.value.toInt()) }.wrapContentHeight(Alignment.Top, unbounded = true)
             .fillMaxWidth(), style = message)
+    }
+}
+
+@Composable
+private fun ApprovalField(modifier: Modifier, submit: (String) -> Unit) {
+    var text by remember { mutableStateOf("") }
+    var focused by remember { mutableStateOf(false) }
+    var invalid by remember { mutableStateOf(false) }
+    var enterDown by remember { mutableStateOf(false) }
+    val prompt = liveText("Say or type “bevestig”", "Zeg of typ “bevestig”")
+    val hint = if (invalid) liveText("Type only “bevestig”", "Typ alleen “bevestig”") else prompt
+    val border = when {
+        invalid -> Color(0xffffad82)
+        focused -> Color(0xff90baff)
+        else -> Color(0xff606060)
+    }
+    Column(modifier) {
+        BasicText(hint, style = label.copy(color = if (invalid) border else Color.White))
+        BasicTextField(
+            value = text,
+            onValueChange = { text = it; invalid = false },
+            singleLine = true,
+            textStyle = label,
+            cursorBrush = SolidColor(Color.White),
+            modifier = Modifier.padding(top = 4.dp).fillMaxWidth().height(36.dp)
+                .border(1.dp, border, RoundedCornerShape(10.dp))
+                .semantics { contentDescription = prompt }
+                .onFocusChanged {
+                    focused = it.isFocused
+                    if (!focused) enterDown = false
+                }
+                .onPreviewKeyEvent {
+                    if (it.key != Key.Enter && it.key != Key.NumPadEnter) return@onPreviewKeyEvent false
+                    // Return focus only after release so a held Enter cannot repeat in the target.
+                    if (it.type == KeyEventType.KeyDown) enterDown = true
+                    if (it.type == KeyEventType.KeyUp && enterDown) {
+                        enterDown = false
+                        invalid = !isApprovalReply(text)
+                        if (!invalid) submit(text)
+                    }
+                    true
+                },
+            decorationBox = { field ->
+                Row(Modifier.fillMaxSize().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { field() }
+                    BasicText("Enter ↵", style = label.copy(color = Color(0xffb3b3b3), fontSize = 12.sp))
+                }
+            },
+        )
     }
 }
 
