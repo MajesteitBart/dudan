@@ -106,7 +106,8 @@ class MainActivity : ComponentActivity() {
             TODAY_ASK, TODAY_INBOX, TODAY_VOICE, TODAY_NEW -> if (account != null) vm.todayRequest(intent.action!!, account)
             Intent.ACTION_ASSIST, Intent.ACTION_VOICE_COMMAND -> {
                 vm.newChat(ModelProfile.Assistant)
-                vm.requestVoice()
+                vm.requestVoice(assistant = true, external = external)
+                return
             }
             Intent.ACTION_SEND -> {
                 val stream = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
@@ -120,7 +121,7 @@ class MainActivity : ComponentActivity() {
         }
         if (startVoice) vm.requestVoice()
         if (intent.action != TODAY_CALL && intent.getBooleanExtra(EXTRA_START_LIVE, false)) {
-            vm.requestVoice(live = true, external = external)
+            vm.requestVoice(live = true, external = external, account = account)
         }
     }
 

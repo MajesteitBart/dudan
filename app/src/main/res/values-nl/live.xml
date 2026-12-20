@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="assistant_live">Standaard Live openen</string>
+    <string name="assistant_live_detail">Gebruik Live via de zijtoets, het assistentgebaar, het activeringswoord en de snelkoppeling. Met opgeslagen toestemming kan een betaald gesprek direct starten.</string>
+    <string name="assistant_live_wake">Zeg \"%1$s\" als je telefoon ontgrendeld is. Wacht tot Live verbinding heeft voordat je praat. Voor het activeringswoord blijft de microfoon aan.</string>
+    <string name="assistant_live_entry">Tik op %1$s of zeg \"Hi Bixby, open %1$s\" om Live te openen. Bevestig het gesprek in dudan.</string>
     <string name="call_channel">Livegesprek</string>
     <string name="call_connecting">Verbinden…</string>
     <string name="call_reconnecting">Opnieuw verbinden…</string>

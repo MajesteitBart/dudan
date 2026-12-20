@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="assistant_live">Open Live by default</string>
+    <string name="assistant_live_detail">Use Live for the side button, assistant gesture, wake word and app shortcut. With saved approval, calls can start immediately and incur charges.</string>
+    <string name="assistant_live_wake">Say \"%1$s\" while the phone is unlocked. Wait for Live to connect before speaking. Wake word detection keeps the microphone on.</string>
+    <string name="assistant_live_entry">Tap %1$s or say \"Hi Bixby, open %1$s\" to open Live. Confirm the call in dudan.</string>
     <string name="call_channel">Live call</string>
     <string name="call_connecting">Connecting…</string>
     <string name="call_reconnecting">Reconnecting…</string>

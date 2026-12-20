@@ -6,6 +6,12 @@ The choice applies to the chat, the Today widget and the assistant overlay on th
 
 Live requires Booper to advertise `features.live.version: 1` and `transport: webrtc`. Connect directly or use a [paired phone enabled for Live](mobile-relay.md#live-calls). If a paired Booper relay cannot offer Live, you can choose hands-free or cancel. Older direct servers and Hermes open hands-free directly. The phone never needs an OpenAI key. Windows Live has its own setup.
 
+## Open Live with Android Assistant
+
+Choose dudan as your default digital assistant in Android. In dudan, open **Settings > Assistant** and turn on **Open Live by default** for this connection. The side button, assistant gesture, wake word and optional Clark shortcut all open Live. Wait for the connection before speaking. Invoking the assistant during a call brings you back to it.
+
+The switch appears when the server offers Live. You can turn it off even offline to restore your previous overlay settings. It does not grant call approval. With remembered approval, a system gesture, physical assistant button or dudan’s own wake word can start a paid call immediately. External launches, including the Clark shortcut and Bixby, and launches Android does not identify still ask before calling.
+
 ## Choose the Live voice
 
 Open **Settings > Voices > Live voice**, or choose a voice in the first-call confirmation. During a call, tap **Next call voice** to change the voice for future calls. [Live chooses its voice at startup](https://developers.openai.com/api/reference/resources/live/methods/create). Your current call continues with its original voice.

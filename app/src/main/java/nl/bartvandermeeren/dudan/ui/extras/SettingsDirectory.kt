@@ -51,7 +51,8 @@ internal enum class PreferencePage(
                 stringResource(R.string.clark_avatar), stringResource(R.string.clark_classic),
                 stringResource(R.string.clark_green), stringResource(R.string.clark_purple))
                 .joinToString(" ") else ""
-        return browseMatches(query, stringResource(title), stringResource(summary), stringResource(group), theme)
+        val live = if (this == Assistant) stringResource(R.string.assistant_live) else ""
+        return browseMatches(query, stringResource(title), stringResource(summary), stringResource(group), theme, live)
     }
 }
 
@@ -68,7 +69,8 @@ private fun PreferencePage.status(settings: AppSettings): String {
         ).joinToString(" · ")
         PreferencePage.Connection -> settings.assistantName + " · " + settings.harness.name
         PreferencePage.Phone -> stringResource(state(settings.phoneControl))
-        PreferencePage.Assistant -> stringResource(R.string.listen_on_invoke) + " · " + stringResource(state(settings.listenOnInvoke))
+        PreferencePage.Assistant -> if (settings.useLiveAssistant) stringResource(R.string.call_channel)
+            else stringResource(R.string.listen_on_invoke) + " · " + stringResource(state(settings.listenOnInvoke))
         PreferencePage.History -> stringResource(R.string.show_all_channels) + " · " + stringResource(state(settings.showAllChannels))
         else -> stringResource(summary)
     }

@@ -40,7 +40,7 @@ internal fun callLanguage(tag: String) = when (tag.takeWhile { it != '-' && it !
     else -> "auto"
 }
 
-/** Only explicit taps in Dudan can reuse a saved approval. Exported intents always ask. */
+/** Dudan taps, system assistant gestures and the local wake detector can reuse approval. */
 @Composable
 internal fun liveEntry(
     vm: MainViewModel,
@@ -87,7 +87,7 @@ internal fun liveEntry(
                 val live = vm.liveCalls.discover(settings)
                 if (request !== dial || lifecycle.currentState != Lifecycle.State.RESUMED) {
                     request = null
-                } else if (live == null && settings.pairedRelay && settings.harness == Harness.Booper) {
+                } else if (live == null && (settings.pairedRelay || settings.liveOnInvoke) && settings.harness == Harness.Booper) {
                     problem = R.string.call_unsupported
                 } else if (live == null || !needsLiveApproval(dial.external, vm.liveCalls.consented(settings.server))) {
                     proceed(dial, live)

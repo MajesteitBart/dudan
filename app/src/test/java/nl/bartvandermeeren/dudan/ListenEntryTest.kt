@@ -1,13 +1,49 @@
 package nl.bartvandermeeren.dudan
 
+import android.service.voice.VoiceInteractionSession
+import nl.bartvandermeeren.dudan.assist.OpenMode
 import nl.bartvandermeeren.dudan.assist.Opener
+import nl.bartvandermeeren.dudan.assist.isSystemGesture
 import nl.bartvandermeeren.dudan.assist.waitsForService
+import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.ui.MainViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ListenEntryTest {
+    private val connected = AppSettings(serverUrl = "https://example.invalid", apiKey = "fixture", harness = Harness.Booper)
+
+    @Test
+    fun allAssistantEntrypointsPreferLiveOnlyWhenSelectedOnBooper() {
+        val live = connected.copy(liveOnInvoke = true, listenOnInvoke = false)
+        val fallback = MainViewModel.VoiceRequest(live = false, external = true, account = null, assistant = true)
+        for (settings in listOf(connected, live.copy(harness = Harness.Hermes), live.copy(apiKey = ""))) {
+            Opener.entries.forEach { assertEquals(null, it.liveMode(settings, trusted = true)) }
+            assertFalse(fallback.opensLive(settings))
+        }
+        assertTrue(fallback.opensLive(live))
+        assertFalse(fallback.copy(assistant = false).opensLive(live))
+        assertTrue(fallback.copy(assistant = false, live = true).opensLive(connected))
+        assertEquals(OpenMode.Live, Opener.Assist.liveMode(live, trusted = true))
+        assertEquals(OpenMode.Live, Opener.WakeWord.liveMode(live, trusted = true))
+        assertEquals(OpenMode.ConfirmLive, Opener.ListenEntry.liveMode(live, trusted = true))
+        Opener.entries.forEach { assertEquals(OpenMode.ConfirmLive, it.liveMode(live, trusted = false)) }
+    }
+
+    @Test
+    fun onlySystemGesturesAndPhysicalButtonsIdentifyUserInvocations() {
+        val data = VoiceInteractionSession.SHOW_WITH_ASSIST or VoiceInteractionSession.SHOW_WITH_SCREENSHOT
+        assertFalse(isSystemGesture(0))
+        assertFalse(isSystemGesture(data))
+        for (source in listOf(VoiceInteractionSession.SHOW_SOURCE_ASSIST_GESTURE, VoiceInteractionSession.SHOW_SOURCE_PUSH_TO_TALK)) {
+            assertTrue(isSystemGesture(data or source))
+            assertFalse(isSystemGesture(data or source or VoiceInteractionSession.SHOW_SOURCE_APPLICATION))
+        }
+    }
+
     @Test
     fun theListenEntryAndTheWakeWordListenAlsoWithListenRightAwayOff() {
         assertTrue(Opener.ListenEntry.listens(listenOnInvoke = false))

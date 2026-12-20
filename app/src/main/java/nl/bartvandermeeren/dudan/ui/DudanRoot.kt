@@ -167,12 +167,12 @@ private fun DudanScreens(vm: MainViewModel) {
     // A regular phone launch opens the inbox. Explicit opens (shares, notifications, voice) go straight in.
     var listOpen by rememberSaveable(vm.chatOpened) { mutableStateOf(vm.chatOpened == 0L) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle, settings.server) {
+    LaunchedEffect(lifecycle, settings.server, settings.liveOnInvoke) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             vm.voiceRequests.collect { voice ->
                 if (voice.account != null && voice.account != PushWakes.accountOf(settings.server)) return@collect
                 listOpen = false
-                if (voice.live) {
+                if (voice.opensLive(settings)) {
                     requestLive(voice.external)
                 } else {
                     vm.screen = Screen.Chat

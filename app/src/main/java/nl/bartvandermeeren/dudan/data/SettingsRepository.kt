@@ -108,6 +108,8 @@ class SettingsRepository(private val context: Context) {
     private object Keys {
         val userName = stringPreferencesKey("user_name")
         val listenOnInvoke = booleanPreferencesKey("listen_on_invoke")
+        fun liveOnInvoke(server: HermesApi.ServerConfig) =
+            booleanPreferencesKey("assistant_live_" + PushWakes.accountOf(server))
         val wakeWord = booleanPreferencesKey("wake_word")
         val wakePhrase = stringPreferencesKey("wake_phrase")
         val speakReplies = booleanPreferencesKey("speak_replies")
@@ -174,6 +176,7 @@ class SettingsRepository(private val context: Context) {
             userName = this[Keys.userName].orEmpty(),
             assistantName = active.assistant,
             listenOnInvoke = this[Keys.listenOnInvoke] ?: true,
+            liveOnInvoke = harness == Harness.Booper && this[Keys.liveOnInvoke(HermesApi.ServerConfig(active.url, active.key))] == true,
             wakeWord = this[Keys.wakeWord] ?: false,
             wakePhrase = this[Keys.wakePhrase]?.takeIf { it.isNotBlank() } ?: WakePhrase.DEFAULT,
             speakReplies = this[Keys.speakReplies] ?: true,
@@ -230,6 +233,8 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setListenOnInvoke(value: Boolean) = context.dataStore.edit { it[Keys.listenOnInvoke] = value }
+    suspend fun setLiveOnInvoke(server: HermesApi.ServerConfig, value: Boolean) =
+        context.dataStore.edit { it[Keys.liveOnInvoke(server)] = value }
     suspend fun setWakeWord(value: Boolean) = context.dataStore.edit { it[Keys.wakeWord] = value }
     suspend fun setWakePhrase(value: String) = context.dataStore.edit { it[Keys.wakePhrase] = value.trim() }
     suspend fun setSpeakReplies(value: Boolean) = context.dataStore.edit { it[Keys.speakReplies] = value }
