@@ -25,7 +25,7 @@ git switch main && git pull
 node tools/release-apk.mjs --previous /path/to/latest-shipped.apk
 ```
 
-Use the actual last APK delivered to the phone, including private builds. A version from GitHub or the current checkout can be older. The script verifies the signed baseline before building and requires a higher code. It refuses to run with uncommitted changes or without `signing.properties`. After the unit tests and release build it checks the package, release signer, arm64 ABI and widget providers before writing the APK, `SHA256SUMS` and `notes.md` to `artifacts/android-v<version>/`.
+Use the actual last APK delivered to the phone, including private builds. A version from GitHub or the current checkout can be older. The script verifies the signed baseline before building and requires a higher code. It refuses to run with uncommitted changes or without `signing.properties`. Install Android SDK Command-line Tools (latest) for the APK analyzer. After the unit tests and release build the script checks the package, release signer, arm64 ABI, widget providers and WebRTC startup method before writing the APK, `SHA256SUMS` and `notes.md` to `artifacts/android-v<version>/`.
 
 For an already built private APK, run `node tools/apk-upgrade.mjs /path/to/latest-shipped.apk /path/to/candidate.apk`. Keep the delivery receipt and APK together. Raise `shippedFloor` in `tools/apk-upgrade.mjs` after each delivery. Run `node --test tools/apk-upgrade.test.mjs` to check the release rules.
 

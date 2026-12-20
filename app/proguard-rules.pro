@@ -16,3 +16,7 @@
 
 # WebRTC JNI calls Java callbacks and generated bindings by their original names.
 -keep class org.webrtc.** { *; }
+# The native library also looks up JniZero and its helpers during JNI_OnLoad.
+-keepclasseswithmembers class org.jni_zero.** {
+    @org.jni_zero.CalledByNative <methods>;
+}

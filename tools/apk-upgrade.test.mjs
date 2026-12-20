@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkBaseline, checkUpgrade } from "./apk-upgrade.mjs";
+import { checkBaseline, checkLiveBinding, checkUpgrade } from "./apk-upgrade.mjs";
 
 const shipped = {
   package: "nl.bartvandermeeren.aight",
-  versionName: "0.8.28",
-  versionCode: 60,
+  versionName: "0.9.0-live.3",
+  versionCode: 62,
   signerSHA256: "1".repeat(64),
   abi: ["arm64-v8a"],
   widgets: [
@@ -13,15 +13,22 @@ const shipped = {
     "nl.bartvandermeeren.dudan.data.TodayWidget",
   ],
 };
-const next = { ...shipped, versionName: "0.9.0-live.2", versionCode: 61 };
+const next = { ...shipped, versionName: "0.9.0-live.4", versionCode: 63 };
 
-test("the private Today release upgrades to Live with both widgets", () => {
+test("the previous Live release upgrades with both widgets", () => {
   assert.deepEqual(checkUpgrade(shipped, next), { previous: shipped, candidate: next });
 });
 
 test("an older public build cannot stand in for the latest private delivery", () => {
   assert.throws(() => checkBaseline({ ...shipped, versionCode: 55 }, 56), /Stale shipped APK/);
-  assert.throws(() => checkBaseline({ ...shipped, versionCode: 56 }, 61), /Stale shipped APK/);
+  assert.throws(() => checkBaseline({ ...shipped, versionCode: 61 }, 63), /Stale shipped APK/);
+});
+
+test("release keeps the exact static entry point loaded by WebRTC", () => {
+  const method = ".method private static init()[Ljava/lang/Object;";
+  checkLiveBinding(method);
+  for (const bad of ["", method.replace("static ", ""), method.replace("init", "a"), method.replace("()[", "()")])
+    assert.throws(() => checkLiveBinding(bad), /WebRTC JNI/);
 });
 
 test("a larger version name cannot override a downgrade, duplicate or invalid code", () => {

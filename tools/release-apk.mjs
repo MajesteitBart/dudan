@@ -44,7 +44,7 @@ const commit = run("git", ["rev-parse", "HEAD"]).trim();
 run(join(root, windows ? "gradlew.bat" : "gradlew"), ["--console=plain", "clean", "testDebugUnitTest", "assembleRelease"], { stdio: "inherit" });
 
 const built = join(root, "app/build/outputs/apk/release/app-release.apk");
-const candidate = inspectApk(built);
+const candidate = inspectApk(built, { candidate: true });
 checkUpgrade(previous, candidate);
 if (candidate.package !== packageName || candidate.versionCode !== Number(versionCode) || candidate.versionName !== version)
   fail("The signed APK does not match app/build.gradle.kts.");

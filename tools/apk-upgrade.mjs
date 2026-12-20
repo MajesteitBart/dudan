@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const packageId = "nl.bartvandermeeren.aight";
 // A local worktree can lag the last private delivery. Update this floor after shipping a new build.
-const shippedFloor = 60;
+const shippedFloor = 62;
 const shippedWidgets = [
   "nl.bartvandermeeren.dudan.data.LatestMessagesWidget",
   "nl.bartvandermeeren.dudan.data.TodayWidget",
@@ -26,7 +26,7 @@ function buildTools() {
   return join(dir, newest);
 }
 
-export function inspectApk(file) {
+export function inspectApk(file, { candidate = false } = {}) {
   const apk = resolve(file);
   const tools = buildTools();
   const java = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", "java") : "java";
@@ -47,10 +47,25 @@ export function inspectApk(file) {
     if (!receiver.includes('"android.appwidget.provider"') || !receiver.includes('"android.appwidget.action.APPWIDGET_UPDATE"')) return null;
     return receiver.match(/android:name\([^)]+\)="([^"]+)"/)?.[1];
   }).filter(Boolean).sort();
+  // JNI_OnLoad resolves this by name. A missing class aborts the process before Kotlin can catch it.
+  // Inspect only the candidate so an affected release can still serve as the upgrade baseline.
+  if (candidate) {
+    const cli = resolve(tools, "..", "..", "cmdline-tools", "latest");
+    const analyzer = join(cli, "lib", "apkanalyzer-classpath.jar");
+    if (!existsSync(analyzer)) throw Error("Install Android SDK Command-line Tools (latest) to inspect Live bindings.");
+    const code = run(java, "-Dcom.android.sdklib.toolsdir=" + cli, "-cp", analyzer,
+      "com.android.tools.apk.analyzer.ApkAnalyzerCli", "dex", "code", "--class", "org.jni_zero.JniZero", apk);
+    checkLiveBinding(code);
+  }
   return {
     package: metadata[1], versionCode: Number(metadata[2]), versionName: metadata[3], abi, widgets,
     signerSHA256: signers[0], sha256: createHash("sha256").update(readFileSync(apk)).digest("hex"),
   };
+}
+
+export function checkLiveBinding(code) {
+  if (!/^\.method [^\r\n]*\bstatic\b[^\r\n]* init\(\)\[Ljava\/lang\/Object;\s*$/m.test(code))
+    throw Error("Missing WebRTC JNI entry point org.jni_zero.JniZero.init in the release APK.");
 }
 
 export function checkBaseline(previous, code) {
@@ -80,5 +95,5 @@ export function checkUpgrade(previous, candidate) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.length !== 4) throw Error("Usage: node tools/apk-upgrade.mjs <latest-shipped.apk> <candidate.apk>");
   const [shipped, candidate] = process.argv.slice(2);
-  console.log(JSON.stringify(checkUpgrade(inspectApk(shipped), inspectApk(candidate)), null, 2));
+  console.log(JSON.stringify(checkUpgrade(inspectApk(shipped), inspectApk(candidate, { candidate: true })), null, 2));
 }

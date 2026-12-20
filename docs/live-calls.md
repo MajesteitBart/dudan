@@ -22,6 +22,6 @@ OpenAI receives recent conversation text, audio and any video you enable. Stoppi
 
 ## Development checks
 
-Run `./gradlew :app:testDebugUnitTest --tests "*dudan.live.*"` for the offline call, transport, permission boundary and frame conversion tests. The release includes the arm64 WebRTC library. Keep the WebRTC native bindings when minifying.
+Run `./gradlew :app:testDebugUnitTest --tests "*dudan.live.*"` for the offline call, transport, permission boundary and frame conversion tests. The release includes the arm64 WebRTC library. Keep the WebRTC native bindings and JNI Zero callbacks when minifying. Check the signed APK with the [upgrade tool](development.md#publish-a-release). Test the release build through connection setup against a local test endpoint. The consent screen appears before WebRTC loads.
 
 A real acceptance pass needs explicit permission for media and a paid session. Check an existing chat and a new one, a headset disconnect, an incoming call, screen lock, background notification actions, camera switching and projection consent. Review a single still, interrupt a reply, correct a lookup, hang up and type in the same chat. Reopen it and verify that the answer and each queued message appear once. Confirm session closure on the server. An offline test cannot establish device routing, acoustic echo, actual playback or provider acceptance.
