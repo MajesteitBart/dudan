@@ -1,4 +1,11 @@
 <resources>
+    <string name="media_channel">Media playback</string>
+    <string name="media_stop">Stop playback</string>
+    <string name="media_loading">Preparing media…</string>
+    <string name="media_focus_error">Another app is using audio. Try again when it finishes.</string>
+    <string name="media_replay">Play again</string>
+    <string name="media_play_audio">Play audio</string>
+    <string name="media_pause_audio">Pause audio</string>
     <string name="media_view">Open photo</string>
     <string name="media_play">Play video</string>
     <string name="media_pause">Pause video</string>

@@ -157,6 +157,7 @@ internal suspend fun postChatNotification(
         // If mute preferences cannot be checked, keep this alert quiet and the collector alive.
         return
     }
+    if (app == null && arrival != null && !mark.muted) LatestMessagesWidget.refresh(context)
     if (mark.muted || account != PushWakes.accountOf(settings.current().server) ||
         visible() || !stillCurrent()) return
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return

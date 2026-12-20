@@ -16,6 +16,8 @@ import nl.bartvandermeeren.dudan.data.AppVisibility
 import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.ui.DudanRoot
+import nl.bartvandermeeren.dudan.ui.chat.MediaViewer
+import nl.bartvandermeeren.dudan.ui.chat.PlaybackService
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.DudanTheme
@@ -48,6 +50,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 DudanRoot(vm)
+                PlaybackService.current?.let { item ->
+                    MediaViewer(item, onClose = { PlaybackService.close(item) })
+                }
             }
         }
     }

@@ -6,6 +6,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
 import nl.bartvandermeeren.dudan.chat.*
 import nl.bartvandermeeren.dudan.data.*
+import nl.bartvandermeeren.dudan.ui.chat.playLabel
 import nl.bartvandermeeren.dudan.ui.chat.removeAfterFailedSave
 import nl.bartvandermeeren.dudan.ui.components.ImageLimits
 import okhttp3.OkHttpClient
@@ -21,6 +22,21 @@ class OutboundAttachmentsTest {
     private fun row(json: String) = HermesMessage.from(HermesJson.parseToJsonElement(json).jsonObject)
     private fun parse(json: String) = OutboundAttachment.parse(HermesJson.parseToJsonElement(json))
     private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    @Test fun genericBinaryMediaUsesOnlyKnownFinalExtensions() {
+        val file = parse("[$attachment]").single().copy(name = "example.mp4")
+        val binary = file.copy(mime = "application/octet-stream")
+        assertEquals(R.string.media_play, binary.copy(name = "Motion.mp4").playLabel)
+        assertEquals(R.string.media_play, binary.copy(name = "CLIP.MOV").playLabel)
+        assertEquals(R.string.media_play_audio, binary.copy(name = "Dudan-chimes.MP3").playLabel)
+        assertNull(binary.copy(name = "movie.mp4.apk").playLabel)
+        assertNull(binary.copy(name = "mp4").playLabel)
+        assertNull(binary.copy(name = "something.m3u8").playLabel)
+        assertNull(file.copy(mime = "application/pdf").playLabel)
+        assertNull(file.copy(mime = "text/plain").playLabel)
+        assertEquals(R.string.media_play_audio, file.copy(mime = "audio/mpeg").playLabel)
+        assertEquals(R.string.media_play, file.copy(mime = "video/mp4").playLabel)
+    }
 
     @Test fun markdownNamesAndMimeTypesAreRecognisedIndependently() {
         val file = parse("[$attachment]").single().copy(mime = "application/octet-stream")

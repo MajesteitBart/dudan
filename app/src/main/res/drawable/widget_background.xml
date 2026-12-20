@@ -1,0 +1,4 @@
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="#101925" />
+    <corners android:radius="@android:dimen/system_app_widget_background_radius" />
+</shape>

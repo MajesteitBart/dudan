@@ -132,6 +132,7 @@ class AppContainer(context: Context) {
                     ChatInbox.sync.run({ AppVisibility.anyVisible }) { inbox.exchange(account, api) }
                 }
         }
+        LatestMessagesWidget.observe(appContext, this)
         ReplyNotifier(appContext, engine, chatSettings, appScope, pushWakes, work)
         appScope.launch {
             settings.flow.map { WakeWordService.listens(it) }.distinctUntilChanged().collect { on ->

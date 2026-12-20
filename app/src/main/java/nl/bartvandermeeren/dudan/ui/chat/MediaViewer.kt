@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.Gravity
-import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.widget.FrameLayout
 import android.widget.VideoView
 import androidx.compose.foundation.background
@@ -29,20 +31,50 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.awaitCancellation
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.R
-import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.ui.components.Attachment
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 
+/** An explicit type wins. Only unknown binary payloads can fall back to a final extension. */
+internal val OutboundAttachment.playbackMime: String?
+    get() = when (mime) {
+        "application/octet-stream", "binary/octet-stream" -> when (name.substringAfterLast('.', "").lowercase()) {
+            "mp4", "m4v" -> "video/mp4"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "mkv" -> "video/x-matroska"
+            "3gp" -> "video/3gpp"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "ogg", "oga", "opus" -> "audio/ogg"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            else -> null
+        }
+        else -> mime.takeIf { it.startsWith("audio/") || it.startsWith("video/") }
+    }
+
+internal val OutboundAttachment.playLabel: Int?
+    get() = when (playbackMime?.substringBefore('/')) {
+        "audio" -> R.string.media_play_audio
+        "video" -> R.string.media_play
+        else -> null
+    }
+
 internal sealed interface Media {
     class Photo(val draftId: Long? = null, val load: suspend (Context) -> Bitmap?) : Media
     class Video(val name: String, val local: suspend () -> Uri?) : Media
-    class ReturnedVideo(val api: HermesApi, val file: OutboundAttachment) : Media
+    class Returned(val file: OutboundAttachment, val account: String, val token: String) : Media {
+        var service by mutableStateOf<PlaybackService?>(null)
+        var failure by mutableStateOf<Int?>(null)
+        var completed by mutableStateOf(false)
+    }
 }
 
 internal fun Attachment.media(): Media? {
@@ -72,7 +104,7 @@ internal fun MediaViewer(media: Media, onClose: () -> Unit, onUse: AcceptPhoto? 
                 .safeDrawingPadding(), contentAlignment = Alignment.Center) {
                 key(media, retry) {
                     var image by remember { mutableStateOf<Bitmap?>(null) }
-                    var video by remember { mutableStateOf<Uri?>(null) }
+                    var source by remember { mutableStateOf<Uri?>(null) }
                     var failure by remember { mutableStateOf<Int?>(null) }
                     LaunchedEffect(Unit) {
                         try {
@@ -80,19 +112,15 @@ internal fun MediaViewer(media: Media, onClose: () -> Unit, onUse: AcceptPhoto? 
                                 is Media.Photo -> image = withContext(Dispatchers.IO) { media.load(context) }
                                     ?: error("No image")
                                 is Media.Video -> {
-                                    video = withContext(Dispatchers.IO) { media.local() }
-                                    if (video == null) failure = R.string.media_missing
+                                    source = withContext(Dispatchers.IO) { media.local() }
+                                    if (source == null) failure = R.string.media_missing
                                 }
-                                is Media.ReturnedVideo -> withVerifiedFile(context, media.api, media.file) { temp ->
-                                    withContext(Dispatchers.Main) { video = Uri.fromFile(temp) }
-                                    // Keep the verified file alive for seeks and surface recreation.
-                                    awaitCancellation()
-                                }
+                                is Media.Returned -> Unit
                             }
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (_: Exception) {
-                            failure = R.string.media_error
+                        } catch (e: Exception) {
+                            failure = problemFor(e, R.string.media_error)
                         }
                     }
                     val bitmap = image
@@ -104,22 +132,36 @@ internal fun MediaViewer(media: Media, onClose: () -> Unit, onUse: AcceptPhoto? 
                                 IconButton(onClick = onClose) { Icon(Icons.Rounded.Close, stringResource(R.string.action_close)) }
                                 Text(when (media) {
                                     is Media.Video -> media.name
-                                    is Media.ReturnedVideo -> media.file.name
+                                    is Media.Returned -> media.file.name
                                     else -> stringResource(R.string.library_photo)
                                 }, Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                             }
                             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                val uri = video
-                                val problem = failure
+                                val uri = source
+                                val problem = (media as? Media.Returned)?.failure ?: failure
                                 when {
                                     problem != null -> Column(Modifier.padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                         Text(stringResource(problem))
-                                        if (problem != R.string.media_missing) TextButton(onClick = { retry++ }) {
+                                        if (problem != R.string.media_missing && problem != R.string.attachment_gone) TextButton(onClick = {
+                                            if (media is Media.Returned) PlaybackService.open(context, media.file) else retry++
+                                        }) {
                                             Text(stringResource(R.string.action_retry), color = accent)
                                         }
                                     }
-                                    uri != null -> VideoPlayer(uri) { failure = R.string.media_error }
+                                    media is Media.Returned -> {
+                                        val service = media.service
+                                        when {
+                                            media.completed -> TextButton(onClick = { PlaybackService.open(context, media.file) }) {
+                                                Text(stringResource(R.string.media_replay), color = accent)
+                                            }
+                                            service != null -> ReturnedPlayback(service, media.file.playbackMime?.startsWith("audio/") == true)
+                                            else -> CircularProgressIndicator(color = accent)
+                                        }
+                                    }
+                                    uri != null -> Playback(uri) {
+                                        failure = R.string.media_error
+                                    }
                                     else -> CircularProgressIndicator(color = accent)
                                 }
                             }
@@ -132,20 +174,60 @@ internal fun MediaViewer(media: Media, onClose: () -> Unit, onUse: AcceptPhoto? 
 }
 
 @Composable
-private fun VideoPlayer(uri: Uri, onError: () -> Unit) {
+private fun ReturnedPlayback(service: PlaybackService, audio: Boolean) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var position by remember(service) { mutableIntStateOf(service.position) }
+    LaunchedEffect(service, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                position = service.position
+                delay(180)
+            }
+        }
+    }
+    Column(if (audio) Modifier.fillMaxWidth() else Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(if (audio) Modifier.height(160.dp) else Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+            if (!audio) {
+                AndroidView(modifier = Modifier.aspectRatio(service.aspect.takeIf { it > 0 } ?: (16f / 9f)), factory = { context ->
+                    SurfaceView(context).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) = service.attach(holder.surface)
+                            override fun surfaceDestroyed(holder: SurfaceHolder) = service.detach(holder.surface)
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+                        })
+                    }
+                })
+            }
+            if (service.duration == 0) CircularProgressIndicator(color = LocalAccent.current.soft)
+            else if (audio) Icon(Icons.Rounded.GraphicEq, null, Modifier.size(112.dp), tint = LocalAccent.current.soft)
+        }
+        if (service.focusDenied) Text(stringResource(R.string.media_focus_error), Modifier.padding(horizontal = 24.dp))
+        Controls(audio, service.playing, position, service.duration,
+            toggle = { if (service.playing) service.pause() else service.play() },
+            seekTo = { service.seek(it.toLong()) })
+    }
+}
+
+@Composable
+private fun Playback(uri: Uri, onError: () -> Unit) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var player by remember { mutableStateOf<VideoView?>(null) }
     var duration by remember { mutableIntStateOf(0) }
     var position by remember { mutableIntStateOf(0) }
-    var seek by remember { mutableStateOf<Float?>(null) }
     var playing by remember { mutableStateOf(false) }
     var ended by remember { mutableStateOf(false) }
-    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { player?.pause() }
+    // Only the original tap requests playback. Surface recreation must respect a pause.
+    var startOnReady by remember { mutableStateOf(true) }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
+        startOnReady = false
+        player?.pause()
+        playing = false
+    }
     LaunchedEffect(player) {
         while (true) {
             player?.let {
                 playing = it.isPlaying
-                if (duration > 0 && !ended) position = it.currentPosition.coerceIn(0, duration)
+                if (it.duration > 0 && !ended) position = it.currentPosition.coerceIn(0, duration)
             }
             delay(180)
         }
@@ -155,45 +237,62 @@ private fun VideoPlayer(uri: Uri, onError: () -> Unit) {
             AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
                 FrameLayout(context).apply {
                     val view = VideoView(context)
-                    addView(view, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+                    addView(view, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
                     player = view
                     view.setOnErrorListener { _, _, _ -> onError(); true }
                     view.setOnPreparedListener {
                         duration = it.duration.coerceAtLeast(1)
                         if (position > 0) view.seekTo(position)
-                        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.start()
+                        if (startOnReady && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.start()
+                        startOnReady = false
                     }
                     view.setOnCompletionListener { ended = true; position = duration }
                     view.setVideoURI(uri)
                 }
             }, onRelease = { frame ->
-                (frame.getChildAt(0) as VideoView).stopPlayback()
+                (frame.getChildAt(0) as VideoView).apply {
+                    setOnPreparedListener(null)
+                    setOnCompletionListener(null)
+                    setOnErrorListener(null)
+                    stopPlayback()
+                }
                 player = null
             })
             if (duration == 0) CircularProgressIndicator(color = LocalAccent.current.soft)
         }
-        Row(Modifier.widthIn(max = 680.dp).fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(enabled = duration > 0, onClick = {
-                player?.let {
-                    if (it.isPlaying) it.pause() else {
-                        if (ended) it.seekTo(0)
-                        ended = false
-                        it.start()
-                    }
+        Controls(false, playing, position, duration, toggle = {
+            player?.let {
+                if (it.isPlaying) it.pause() else {
+                    if (ended) it.seekTo(0)
+                    ended = false
+                    it.start()
                 }
-            }) {
-                Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    stringResource(if (playing) R.string.media_pause else R.string.media_play))
             }
-            Text(clock(seek?.toInt() ?: position), style = MaterialTheme.typography.labelMedium)
-            Slider(value = seek ?: position.toFloat(), onValueChange = { seek = it }, enabled = duration > 0,
-                onValueChangeFinished = {
-                    seek?.let { position = it.toInt(); ended = false; player?.seekTo(position) }
-                    seek = null
-                }, valueRange = 0f..duration.coerceAtLeast(1).toFloat(), modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
-                colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = LocalAccent.current.soft))
-            Text(clock(duration), style = MaterialTheme.typography.labelMedium)
+        }, seekTo = { position = it; ended = false; player?.seekTo(it) })
+    }
+}
+
+@Composable
+private fun Controls(audio: Boolean, playing: Boolean, position: Int, duration: Int, toggle: () -> Unit, seekTo: (Int) -> Unit) {
+    var seek by remember { mutableStateOf<Float?>(null) }
+    Row(Modifier.widthIn(max = 680.dp).fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(enabled = duration > 0, onClick = toggle) {
+            Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                stringResource(when {
+                    audio && playing -> R.string.media_pause_audio
+                    audio -> R.string.media_play_audio
+                    playing -> R.string.media_pause
+                    else -> R.string.media_play
+                }))
         }
+        Text(clock(seek?.toInt() ?: position), style = MaterialTheme.typography.labelMedium)
+        Slider(value = seek ?: position.toFloat(), onValueChange = { seek = it }, enabled = duration > 0,
+            onValueChangeFinished = {
+                seek?.let { seekTo(it.toInt()) }
+                seek = null
+            }, valueRange = 0f..duration.coerceAtLeast(1).toFloat(), modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = LocalAccent.current.soft))
+        Text(clock(duration), style = MaterialTheme.typography.labelMedium)
     }
 }
 

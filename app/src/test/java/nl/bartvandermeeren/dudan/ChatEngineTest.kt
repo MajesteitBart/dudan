@@ -43,7 +43,12 @@ import nl.bartvandermeeren.dudan.data.ModelChoice
 import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.data.ReasoningEffort
 import nl.bartvandermeeren.dudan.data.SkillInfo
+import nl.bartvandermeeren.dudan.data.Marks
+import nl.bartvandermeeren.dudan.data.updateMark
+import nl.bartvandermeeren.dudan.device.McpHandler
 import nl.bartvandermeeren.dudan.device.PhoneControl
+import nl.bartvandermeeren.dudan.device.ToolFailure
+import nl.bartvandermeeren.dudan.device.widgetPriorityTool
 import nl.bartvandermeeren.dudan.ui.chat.DraftQuote
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -273,6 +278,56 @@ class ChatEngineTest {
     }
 
     @Test
+    fun priorityReferenceOnlyResolvesInTheOriginatingChatAndAccount() {
+        settings = settings.copy(phoneControl = true)
+        val ready = CountDownLatch(1)
+        val complete = CountDownLatch(1)
+        val reference = AtomicReference<String>()
+        script { req ->
+            when (req.path) {
+                "/v1/runs" -> {
+                    val instructions = req.body.readUtf8().json().getValue("instructions").jsonPrimitive.content
+                    reference.set(Regex("thread=([0-9a-f-]{36})").find(instructions)!!.groupValues[1])
+                    ready.countDown()
+                    MockResponse().setBody("""{"run_id":"widget"}""")
+                }
+                "/v1/runs/widget/events" -> {
+                    complete.await(8, TimeUnit.SECONDS)
+                    sse("""{"event":"run.completed","output":"Ok"}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        var marks: Marks = emptyMap()
+        val tool = widgetPriorityTool { token, until ->
+            val target = engine.widgetSession(token, settings.server) ?: throw ToolFailure("Expired turn")
+            marks = marks.updateMark(target, "") { it.copy(priorityUntil = until) }
+            marks.getValue(target)
+        }
+        val mcp = McpHandler(listOf(tool), "test")
+        fun prioritize() = mcp.handle("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"set_widget_priority","arguments":{"thread":"${reference.get()}","priority":"on"}}}""")!!
+        sendAndSettle("Prio this thread") { id ->
+            try {
+                assertTrue(ready.await(8, TimeUnit.SECONDS))
+                runBlocking(dispatcher) {
+                    engine.startNew()
+                    assertTrue(prioritize().contains("\"isError\":false"))
+                    assertEquals(setOf(id), marks.keys)
+                    assertTrue(marks.getValue(id).priority)
+                    assertEquals(id, engine.widgetSession(reference.get(), settings.server))
+                    assertEquals(null, engine.widgetSession("unknown", settings.server))
+                    assertEquals(null, engine.widgetSession(reference.get(), settings.server.copy(apiKey = "another")))
+                }
+            } finally { complete.countDown() }
+        }
+        runBlocking(dispatcher) {
+            assertEquals(null, engine.widgetSession(reference.get(), settings.server))
+            assertTrue(prioritize().contains("\"isError\":true"))
+        }
+    }
+
+    @Test
     fun everyTurnTellsHermesWhereItWasAsked() {
         settings = settings.copy(phoneControl = true)
         val runs = CopyOnWriteArrayList<String>()
@@ -290,10 +345,13 @@ class ChatEngineTest {
         sendAndSettle("Wat is de hoofdstad van Frankrijk?")
         sendAndSettle("Zet een timer van tien minuten", ModelProfile.Assistant, spoken)
         val typed = runs[0].json()["instructions"]?.jsonPrimitive?.content
-        assertEquals(TurnInstructions.build(TurnOrigin(), phoneControl = true, richReplies = true), typed)
+        fun reference(text: String?) = Regex("thread=([0-9a-f-]{36})").find(text!!)!!.groupValues[1]
+        assertEquals(TurnInstructions.build(TurnOrigin(), true, true, widgetReference = reference(typed)), typed)
         assertTrue(typed!!.contains("openui-lang"))
         val heard = runs[1].json()["instructions"]?.jsonPrimitive?.content
-        assertEquals(TurnInstructions.build(spoken, phoneControl = true, richReplies = true), heard)
+        assertEquals(TurnInstructions.build(spoken, true, true, widgetReference = reference(heard)), heard)
+        assertTrue(reference(typed) != reference(heard))
+        assertEquals(null, engine.widgetSession(reference(typed), settings.server))
         assertFalse(heard!!.contains("openui-lang"))
     }
 

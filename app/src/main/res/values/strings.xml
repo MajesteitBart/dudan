@@ -340,7 +340,7 @@
     <!-- Phone control -->
     <string name="section_phone_control">Phone control</string>
     <string name="phone_control">Let %1$s use this phone</string>
-    <string name="phone_control_detail">%1$s can open apps and links, set timers and alarms, and control what\'s playing. It reaches the phone over Tailscale only, with a key of its own.</string>
+    <string name="phone_control_detail">%1$s can open apps and links, set timers and alarms, control playback and give chats widget priority. It reaches the phone over Tailscale only, with a key of its own.</string>
     <string name="phone_control_reachable">Phone control is listening at %1$s</string>
     <string name="phone_control_no_tailscale">Phone control is listening on port %2$d. Connect Tailscale so %1$s can reach this phone.</string>
     <string name="phone_control_starting">Starting phone control…</string>

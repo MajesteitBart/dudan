@@ -16,12 +16,30 @@ import android.provider.AlarmClock
 import android.view.KeyEvent
 import androidx.core.net.toUri
 import java.util.Calendar
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import nl.bartvandermeeren.dudan.appContainer
+import nl.bartvandermeeren.dudan.data.ChatInbox
+import nl.bartvandermeeren.dudan.data.PushWakes
 import nl.bartvandermeeren.dudan.device.PhoneControl.Launch
 
 /** The tools Hermes can call on this phone. Each returns a sentence the agent can pass on. */
 internal class PhoneTools(private val context: Context, private val control: PhoneControl) {
 
-    fun all(): List<PhoneTool> = listOf(openApp(), listApps(), openLink(), setTimer(), setAlarm(), media(), status())
+    fun all(): List<PhoneTool> = listOf(
+        openApp(), listApps(), openLink(), setTimer(), setAlarm(), media(), status(),
+        widgetPriorityTool { reference, until ->
+            // The HTTP server runs tools on worker threads. Resolve the originating turn
+            // on the engine's dispatcher and wait for the encrypted edit before reporting success.
+            runBlocking(Dispatchers.Main.immediate) {
+                val app = context.appContainer
+                val settings = app.settings.current()
+                val id = if (settings.phoneControl) app.engine.widgetSession(reference, settings.server) else null
+                if (id == null) throw ToolFailure("No matching active Android turn. Ask again from that chat.")
+                ChatInbox(context).update(PushWakes.accountOf(settings.server), id) { it.copy(priorityUntil = until) }
+            }
+        },
+    )
 
     private fun openApp() = PhoneTool(
         name = "open_app",

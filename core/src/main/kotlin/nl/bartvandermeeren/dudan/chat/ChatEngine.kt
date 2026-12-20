@@ -87,6 +87,7 @@ class ChatEngine(
         val input: String = AttachmentNotes.compose(text, files)
         val startedAt = System.currentTimeMillis()
         lateinit var client: HermesApi
+        var widgetTarget: Pair<String, HermesApi.ServerConfig>? = null
         var job: Job? = null
         var runId: String? = null
         var stopRequested = false
@@ -892,6 +893,10 @@ class ChatEngine(
         }
     }
 
+    /** The phone MCP server resolves an opaque reference only during its originating turn. */
+    fun widgetSession(reference: String, server: HermesApi.ServerConfig): String? =
+        turns.values.singleOrNull { !it.stopRequested && it.widgetTarget == (reference to server) }?.sessionId
+
     // ---- Turn execution -------------------------------------------------------------------------
 
     private suspend fun runTurn(turn: Turn) {
@@ -909,7 +914,10 @@ class ChatEngine(
                 // A retried review asks the way it asked before.
                 val model = turn.review?.model ?: settings.modelFor(profileOf(sessionId))
                 val rich = turn.review?.richReplies ?: settings.richReplies
-                val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage)
+                val reference = if (turn.origin.device == TurnOrigin.Device.Phone && settings.phoneControl &&
+                    turn.review == null && turn.runId == null && turn.batch?.body == null) UUID.randomUUID().toString() else null
+                turn.widgetTarget = reference?.let { it to settings.server }
+                val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage, reference)
                 val events: Flow<AgentEvent> = if (turn.images.isEmpty()) {
                     val flow = conversations.getValue(sessionId)
                     val runId = turn.runId ?: when {
