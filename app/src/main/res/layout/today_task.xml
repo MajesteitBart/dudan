@@ -1,0 +1,8 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/today_task" android:background="?android:attr/selectableItemBackground"
+    android:layout_width="match_parent" android:layout_height="48dp" android:gravity="center_vertical">
+    <ImageView android:id="@+id/today_check" android:layout_width="48dp" android:layout_height="match_parent"
+        android:paddingHorizontal="15dp" android:src="@drawable/today_circle" />
+    <TextView android:id="@+id/today_task_text" style="@style/TodayLine" android:layout_height="match_parent"
+        android:gravity="center_vertical" android:paddingStart="6dp" android:paddingEnd="12dp" />
+</LinearLayout>

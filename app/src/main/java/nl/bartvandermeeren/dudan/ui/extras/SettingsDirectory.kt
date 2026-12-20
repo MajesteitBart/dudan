@@ -47,7 +47,9 @@ internal enum class PreferencePage(
     @Composable
     fun matches(query: String): Boolean {
         val theme = if (this == Appearance)
-            listOf(stringResource(R.string.refresh_light), stringResource(R.string.refresh_dark), stringResource(R.string.refresh_system))
+            listOf(stringResource(R.string.refresh_light), stringResource(R.string.refresh_dark), stringResource(R.string.refresh_system),
+                stringResource(R.string.clark_avatar), stringResource(R.string.clark_classic),
+                stringResource(R.string.clark_green), stringResource(R.string.clark_purple))
                 .joinToString(" ") else ""
         return browseMatches(query, stringResource(title), stringResource(summary), stringResource(group), theme)
     }

@@ -1,0 +1,7 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/today_face" android:layout_width="match_parent" android:layout_height="match_parent">
+    <ImageView android:id="@+id/today_avatar" android:layout_width="match_parent"
+        android:layout_height="match_parent" android:src="@drawable/today_idle" />
+    <ImageView android:id="@+id/today_peek" android:layout_width="26dp" android:layout_height="26dp"
+        android:layout_gravity="end|bottom" android:src="@drawable/today_clark" />
+</FrameLayout>

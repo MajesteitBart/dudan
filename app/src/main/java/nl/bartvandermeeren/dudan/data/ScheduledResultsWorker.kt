@@ -58,12 +58,17 @@ class ScheduledResultsCheck(private val context: Context) {
         // Without a clock or any activity the server has nothing to report yet.
         val now = ScheduledCatchUp.serverNow(sessions, listing.serverSeconds) ?: return
         val stored = read()?.takeIf { it.server == server }
+        // The first catch-up deliberately sends no notifications. A launcher still needs
+        // the brief, including when a delivery was already read on another screen.
+        val due = if (stored == null) emptyList() else ScheduledCatchUp.due(sessions, stored)
+        val refreshToday = todayIds(context).isNotEmpty() &&
+            (stored == null || due.any { it.todayJob() })
         if (stored == null) {
             // The first round on this server: everything so far counts as seen.
             update(server) { it ?: ScheduledCatchUp.start(server, now) }
+            if (refreshToday) refreshBrief(app)
             return
         }
-        val due = ScheduledCatchUp.due(sessions, stored)
         for (session in due) {
             val rows = try {
                 api.sessionTail(session.id, TAIL_ROWS).messages
@@ -77,12 +82,18 @@ class ScheduledResultsCheck(private val context: Context) {
             ScheduledCatchUp.fresh(rows, mark).forEach { deliver(server, session.id, it, ScheduledCatchUp.title(it, session)) }
             update(server) { it?.seen(session.id, ScheduledCatchUp.advance(mark, session.lastActive, rows, now)) }
         }
+        if (refreshToday) refreshBrief(app)
         if (due.isNotEmpty() && AppVisibility.activityResumed && app != null) {
             withContext(Dispatchers.Main) {
-                app.engine.refreshSessions()
+                if (!refreshToday) app.engine.refreshSessions()
                 AppVisibility.openSessionId?.let { app.engine.load(it) }
             }
         }
+    }
+
+    private suspend fun refreshBrief(app: AppContainer?) = withContext(Dispatchers.Main) {
+        app?.engine?.refreshSessions()
+        LatestMessagesWidget.refresh(context)
     }
 
     /** The periodic check and an opaque heartbeat wake may arrive in either order. */

@@ -23,6 +23,7 @@ import nl.bartvandermeeren.dudan.ui.extras.SettingsDirectory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -82,6 +83,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -106,6 +108,7 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
 import nl.bartvandermeeren.dudan.BuildConfig
+import nl.bartvandermeeren.dudan.data.ClarkAvatar
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.ui.LocalChatPanel
 import nl.bartvandermeeren.dudan.data.PrivateNotifications
@@ -339,6 +342,10 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, setupMode: Boolean,
                                 ModePicker(modes.indexOf(settings.themeMode).coerceAtLeast(0)) { index ->
                                     scope.launch { vm.settingsRepository.setThemeMode(modes[index]) }
                                 }
+                            }
+                            if (selected == PreferencePage.Appearance) Section {
+                                val avatar by vm.clarkAvatar.collectAsStateWithLifecycle()
+                                ClarkAvatarPicker(avatar, vm::selectClarkAvatar)
                             }
                             if (selected == PreferencePage.Appearance) Section {
                                 SkyPicker(Sky.from(settings.sky)) { scope.launch { vm.settingsRepository.setSky(it.name) } }
@@ -914,6 +921,38 @@ private fun PickerLabel(label: String, value: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(label, style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary, modifier = Modifier.weight(1f))
         Text(value, style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+    }
+}
+
+@Composable
+private fun ClarkAvatarPicker(selected: ClarkAvatar, onSelect: (ClarkAvatar) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(stringResource(R.string.clark_avatar), style = MaterialTheme.typography.titleMedium, color = Palette.TextPrimary)
+        Text(stringResource(R.string.clark_avatar_detail), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
+    }
+    val shape = RoundedCornerShape(16.dp)
+    val accent = LocalAccent.current.soft
+    Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ClarkAvatar.entries.forEach { avatar ->
+            val chosen = selected == avatar
+            Column(
+                Modifier.weight(1f).clip(shape)
+                    .background(if (chosen) accent.copy(alpha = .10f) else Palette.Background.copy(alpha = .4f))
+                    .border(if (chosen) 2.dp else 1.dp, if (chosen) accent else Palette.Outline, shape)
+                    .selectable(selected = chosen, role = Role.RadioButton) { onSelect(avatar) }
+                    .padding(bottom = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(Modifier.fillMaxWidth().height(78.dp), contentAlignment = Alignment.Center) {
+                    Image(painterResource(avatar.preview), contentDescription = null, modifier = Modifier.size(54.dp))
+                    if (chosen) Icon(Icons.Rounded.Check, null, tint = Palette.Background,
+                        modifier = Modifier.align(Alignment.TopEnd).padding(7.dp).size(16.dp)
+                            .background(accent, CircleShape).padding(2.dp))
+                }
+                Text(stringResource(avatar.label), style = MaterialTheme.typography.labelLarge,
+                    textAlign = TextAlign.Center, color = if (chosen) accent else Palette.TextSecondary)
+            }
+        }
     }
 }
 

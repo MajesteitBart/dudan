@@ -29,7 +29,7 @@ class WidgetMessagesTest {
     }
 
     @Test fun newestFirstRegardlessOfPinsOnePerChatWithWorkAndDelivery() {
-        val sessions = listOf(chat.copy(pinned = true), chat.copy(id = "b", lastActive = 4.0), chat)
+        val sessions = listOf(chat.copy(pinned = true), chat.copy(id = "b", lastActive = 4.0), chat.copy(id = "c"), chat)
         val work = mapOf("b" to ChatWork(WorkState.Approval, 5000))
         val marks = mapOf("c" to ChatMark(unread = Arrival.Background, changed = 6000, title = "Trip"))
         val rows = widgetChats(sessions, marks, work, 3)

@@ -1,0 +1,4 @@
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/today_inbox" style="@style/TodayLine" android:paddingHorizontal="12dp"
+    android:gravity="bottom" android:text="@string/inbox_name"
+    android:fontFamily="sans-serif-medium" android:textSize="17sp" />

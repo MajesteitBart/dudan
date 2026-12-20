@@ -18,6 +18,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import java.time.ZonedDateTime
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +31,6 @@ import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.DudanApp
 import nl.bartvandermeeren.dudan.MainActivity
 import nl.bartvandermeeren.dudan.R
-import nl.bartvandermeeren.dudan.chat.HistoryMapper
 import nl.bartvandermeeren.dudan.chat.UiMessage
 import okhttp3.OkHttpClient
 
@@ -54,11 +54,7 @@ class LatestMessagesWidget : AppWidgetProvider() {
         }
     }
 
-    override fun onDisabled(context: Context) {
-        changes.value++
-        WorkManager.getInstance(context).cancelUniqueWork(WORK)
-        WorkManager.getInstance(context).cancelAllWorkByTag(EXPIRY)
-    }
+    override fun onDisabled(context: Context) = providerDisabled(context)
 
     companion object {
         internal const val NEXT_PAGE = "nl.bartvandermeeren.dudan.WIDGET_PAGE"
@@ -66,11 +62,19 @@ class LatestMessagesWidget : AppWidgetProvider() {
         private const val EXPIRY = "latest-messages-expiry"
         private val changes = MutableStateFlow(0)
 
+        internal fun providerDisabled(context: Context) {
+            refresh(context)
+            if (todayIds(context).isEmpty() && widgetIds(context).isEmpty()) {
+                WorkManager.getInstance(context).cancelUniqueWork(WORK)
+                WorkManager.getInstance(context).cancelAllWorkByTag(EXPIRY)
+            }
+        }
+
         // The app normally owns the feed. A cold launcher or scheduled delivery can update it
         // without bringing up the chat engine, voice models or other application services.
         internal fun refresh(context: Context) {
             if ((context.applicationContext as DudanApp).existingContainer != null) changes.value++
-            else if (widgetIds(context).isNotEmpty()) WorkManager.getInstance(context).enqueueUniqueWork(
+            else if (widgetIds(context).isNotEmpty() || todayIds(context).isNotEmpty()) WorkManager.getInstance(context).enqueueUniqueWork(
                 WORK, ExistingWorkPolicy.REPLACE, OneTimeWorkRequestBuilder<WidgetUpdate>().build(),
             )
         }
@@ -90,9 +94,9 @@ class LatestMessagesWidget : AppWidgetProvider() {
             app.appScope.launch {
                 val hosts = changes.map { WidgetHost(context) }
                 combine(app.chatSettings.filterNotNull(), hosts) { settings, host ->
-                    Triple(settings.server, settings.showAllChannels, host.installed)
-                }.distinctUntilChanged().collectLatest { (server, all, installed) ->
-                    if (!installed) return@collectLatest
+                    Triple(settings.server, settings.showAllChannels, host.installed to settings.assistantName)
+                }.distinctUntilChanged().collectLatest { (server, all, display) ->
+                    if (!display.first) return@collectLatest
                     val host = WidgetHost(context)
                     val account = PushWakes.accountOf(server)
                     if (server.apiKey.isBlank() || server.baseUrl.isBlank()) {
@@ -106,8 +110,8 @@ class LatestMessagesWidget : AppWidgetProvider() {
                     val marks = ChatInbox(context).observe(account)
                         .onEach { scheduleExpiry(context, it) }.flowOn(Dispatchers.IO)
                     combine(app.engine.sessions, app.work, marks, hosts) { sessions, work, inbox, target ->
-                        val visible = sessions.items.filter { all || it.source == "api_server" || it.source == null }
-                        val chats = widgetChats(visible, inbox, work.filterKeys { it in app.engine.activity.value })
+                        val chats = widgetChats(sessions.items, inbox,
+                            work.filterKeys { it in app.engine.activity.value }, allChannels = all)
                         val empty = when {
                             sessions.error != null -> R.string.activity_offline
                             !sessions.loadedOnce -> R.string.widget_loading
@@ -148,7 +152,7 @@ class WidgetUpdate(context: Context, params: WorkerParameters) : CoroutineWorker
                 val marks = ChatInbox(app).observe(account).first()
                 LatestMessagesWidget.scheduleExpiry(app, marks)
                 val sessions = api.listSessions(if (settings.showAllChannels) null else "api_server")
-                val chats = widgetChats(sessions, marks, emptyMap())
+                val chats = widgetChats(sessions, marks, emptyMap(), allChannels = settings.showAllChannels)
                 WidgetFeed(app, account, api).update(host, chats, R.string.widget_empty)
             }
         } catch (e: CancellationException) {
@@ -160,13 +164,15 @@ class WidgetUpdate(context: Context, params: WorkerParameters) : CoroutineWorker
     }
 }
 
-private data class Entry(val chat: WidgetChat, val message: WidgetMessage?)
+internal data class WidgetEntry(val chat: WidgetChat, val message: WidgetMessage?)
 
 /** Only the visible tails live in memory. A rename, pin or unchanged list never rereads history. */
 private class WidgetFeed(
     val context: Context, val account: String, val api: HermesApi,
 ) {
-    private var cache = emptyMap<String, Entry>()
+    private var cache = emptyMap<String, WidgetEntry>()
+    private val reader = TodayBriefReader(api)
+    private var lastHost: WidgetHost? = null
 
     suspend fun update(
         host: WidgetHost, chats: List<WidgetChat>, empty: Int, conversation: (String) -> List<UiMessage> = { emptyList() },
@@ -183,17 +189,21 @@ private class WidgetFeed(
                 old?.chat?.revision == chat.revision && old.chat.row.work == null -> old.message
                 else -> null
             }
-            Entry(chat, message)
+            WidgetEntry(chat, message)
         }
         cache = current.associateBy { it.chat.row.id }
-        host.show(account, current, empty, chats)
+        val previous = reader.visible(chats, ZonedDateTime.now())
+        host.show(account, current, empty, chats, previous)
+        // An explicit refresh can follow a catch-up whose list timestamp preceded the
+        // actual transcript write. Read the brief again even if its summary is unchanged.
+        val brief = async { if (host.hasToday) reader.read(chats, host !== lastHost, conversation) else null }
         val resolved = current.map { entry ->
             async(Dispatchers.IO) {
                 val chat = entry.chat
                 val id = chat.row.id
                 if (entry.message != null || chat.row.session?.local == true) return@async entry
                 try {
-                    val messages = HistoryMapper.map(api.sessionTail(id, 12).messages)
+                    val messages = api.widgetTail(id, 12)
                     entry.copy(message = latestMessage(id, messages, chat.at, context.getString(R.string.library_photo)))
                 } catch (e: CancellationException) {
                     throw e
@@ -203,7 +213,10 @@ private class WidgetFeed(
             }
         }.awaitAll()
         cache = resolved.associateBy { it.chat.row.id }
-        if (current != resolved) host.show(account, resolved, empty, chats)
+        if (current != resolved) host.show(account, resolved, empty, chats, previous)
+        val next = brief.await()
+        lastHost = host
+        if (previous != next) host.show(account, resolved, empty, chats, next)
     }
 }
 
@@ -217,7 +230,9 @@ private class WidgetHost(val context: Context, private val cold: Boolean = false
         }
     }
     private val fontScale = context.resources.configuration.fontScale.coerceAtLeast(1f)
-    val installed = sizes.isNotEmpty()
+    private val today = todaySizes(context)
+    val hasToday = today.isNotEmpty()
+    val installed = sizes.isNotEmpty() || hasToday
     private val options = sizes.keys.associateWith { WidgetOptions(context, it) }
 
     private fun page(id: Int, size: SizeF, chats: List<WidgetChat>): WidgetPage {
@@ -227,22 +242,29 @@ private class WidgetHost(val context: Context, private val cold: Boolean = false
 
     fun visible(chats: List<WidgetChat>) = sizes.flatMap { (id, variants) ->
         variants.flatMap { page(id, it, chats).rows }
-    }.distinctBy { it.row.id }
+    }
+        .distinctBy { it.row.id }
 
     suspend fun show(
-        account: String, entries: List<Entry>, empty: Int, chats: List<WidgetChat> = emptyList(),
+        account: String, entries: List<WidgetEntry>, empty: Int, chats: List<WidgetChat> = emptyList(),
+        brief: TodayBrief? = null,
     ) = withContext(Dispatchers.Main.immediate) {
         val app = context.applicationContext as DudanApp
         if (cold && app.existingContainer != null) return@withContext
         val current = app.existingContainer?.chatSettings?.value ?: SettingsRepository(context).current()
         if (PushWakes.accountOf(current.server) != account) return@withContext
         val byId = entries.associateBy { it.chat.row.id }
+        if (today.isNotEmpty()) {
+            // Today shows only inbox metadata. Only Latest messages needs ordinary transcript tails.
+            TodayWidget.publish(context, TodayFeed(account, todayChats(chats).take(today.capacity(fontScale)),
+                todayStatusChats(chats), if (current.isConfigured) empty else R.string.today_setup, brief))
+        }
         for ((id, variants) in sizes) {
             val mode = options.getValue(id).mode
             val layouts = variants.associateWith { size ->
                 val page = page(id, size, chats)
                 val rows = page.rows.mapNotNull { byId[it.row.id] }.sortedWith(
-                    compareByDescending<Entry> { mode != WidgetMode.Latest && it.chat.row.mark.priority }
+                    compareByDescending<WidgetEntry> { mode != WidgetMode.Latest && it.chat.row.mark.priority }
                         .thenByDescending { it.message?.at ?: it.chat.at }
                 )
                 val hint = if (mode == WidgetMode.PriorityOnly && current.isConfigured && empty == R.string.widget_empty)
@@ -253,20 +275,10 @@ private class WidgetHost(val context: Context, private val cold: Boolean = false
         }
     }
 
-    private fun open(account: String, id: String? = null): PendingIntent {
-        val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            identifier = if (id == null) "widget" else "widget/" + PushWakes.sha256("$account/$id")
-            if (id != null) {
-                putExtra(MainActivity.EXTRA_SESSION_ID, id)
-                putExtra(MainActivity.EXTRA_ACCOUNT, account)
-            }
-        }
-        return PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-    }
+    private fun open(account: String, id: String? = null) = openWidgetChat(context, account, id)
 
     private fun views(
-        account: String, entries: List<Entry>, empty: Int, size: SizeF, id: Int, mode: WidgetMode, page: WidgetPage,
+        account: String, entries: List<WidgetEntry>, empty: Int, size: SizeF, id: Int, mode: WidgetMode, page: WidgetPage,
     ) =
         RemoteViews(context.packageName, R.layout.latest_messages).apply {
             val launch = open(account)
@@ -336,4 +348,16 @@ private class WidgetHost(val context: Context, private val cold: Boolean = false
                 })
             }
         }
+}
+
+internal fun openWidgetChat(context: Context, account: String, id: String? = null): PendingIntent {
+    val intent = Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        identifier = if (id == null) "widget" else "widget/" + PushWakes.sha256("$account/$id")
+        if (id != null) {
+            putExtra(MainActivity.EXTRA_SESSION_ID, id)
+            putExtra(MainActivity.EXTRA_ACCOUNT, account)
+        }
+    }
+    return PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 }

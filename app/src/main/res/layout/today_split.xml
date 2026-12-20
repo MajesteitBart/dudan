@@ -1,0 +1,9 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="horizontal">
+    <include layout="@layout/today_agenda" android:id="@+id/today_agenda"
+        android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" />
+    <ImageView android:layout_width="1dp" android:layout_height="match_parent"
+        android:layout_marginVertical="14dp" android:background="#29292D" />
+    <LinearLayout android:id="@+id/today_replies" android:orientation="vertical"
+        android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" />
+</LinearLayout>

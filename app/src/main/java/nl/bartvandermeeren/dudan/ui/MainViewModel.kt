@@ -54,8 +54,11 @@ import nl.bartvandermeeren.dudan.chat.userMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.AppVisibility
 import nl.bartvandermeeren.dudan.data.ChatInbox
+import nl.bartvandermeeren.dudan.data.LatestMessagesWidget
+import nl.bartvandermeeren.dudan.data.todayIds
 import nl.bartvandermeeren.dudan.data.ChatMark
 import nl.bartvandermeeren.dudan.data.Marks
+import nl.bartvandermeeren.dudan.data.ClarkAvatar
 import nl.bartvandermeeren.dudan.data.PushWakes
 import nl.bartvandermeeren.dudan.data.FileRef
 import nl.bartvandermeeren.dudan.data.MAX_ATTACHMENT_BYTES
@@ -202,6 +205,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** One-shot requests from intents (assist gesture, "open this chat") that the UI must act on. */
+    internal data class TodayRequest(val action: String, val account: String, val draft: String?)
+    private val today = Channel<TodayRequest>(Channel.CONFLATED)
+    internal val todayRequests = today.receiveAsFlow()
+    internal fun todayRequest(action: String, account: String, draft: String? = null) {
+        today.trySend(TodayRequest(action, account, draft))
+    }
+
     private val _voiceRequests = Channel<Boolean>(Channel.CONFLATED)
     val voiceRequests = _voiceRequests.receiveAsFlow()
 
@@ -366,7 +376,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         container.syncPush()
         markVisibleChatRead()
         engine.load(_currentId.value)
-        if (engine.sessions.value.loadedOnce) engine.refreshSessions()
+        if (engine.sessions.value.loadedOnce) {
+            engine.refreshSessions()
+            val app = getApplication<Application>()
+            if (todayIds(app).isNotEmpty()) LatestMessagesWidget.refresh(app)
+        }
         markScheduledSeen()
     }
 
@@ -819,6 +833,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     val settingsRepository get() = container.settings
+    internal val clarkAvatar = container.settings.clarkAvatar
+        .stateIn(viewModelScope, SharingStarted.Eagerly, ClarkAvatar.Classic)
+
+    internal fun selectClarkAvatar(avatar: ClarkAvatar) {
+        viewModelScope.launch { settingsRepository.setClarkAvatar(avatar) }
+    }
+
 
     /** Checks that the upload service answers with this API key; null when it does, else what went wrong. */
     suspend fun checkUploads(): String? = try {

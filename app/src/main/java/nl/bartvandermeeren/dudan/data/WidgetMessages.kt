@@ -24,15 +24,28 @@ internal fun latestMessage(id: String, messages: List<UiMessage>, fallback: Long
 }
 
 internal data class WidgetChat(val row: InboxRow, val at: Long) {
-    val revision = Triple(row.session?.lastActive, row.session?.messageCount, row.mark.changed)
+    val revision = Triple(row.session?.lastActive, row.session?.let { it.messageCount to it.runCount }, row.mark.changed)
 }
 
 /** The drawer may put pinned chats first. Placement and mute still apply to this public surface. */
 internal fun widgetChats(
     sessions: List<SessionSummary>, marks: Marks, work: Map<String, ChatWork>, limit: Int = Int.MAX_VALUE,
+    allChannels: Boolean = false,
 ): List<WidgetChat> = inboxRows(sessions, marks, work).values.flatten().mapNotNull { row ->
     if (row.mark.muted || !row.mark.inInbox()) return@mapNotNull null
-    if (row.work == null && row.mark.unread == null && (row.session?.messageCount ?: 0) <= 0) return@mapNotNull null
+    val session = row.session
+    // Clark answers source=api_server with source=dudan and omits message_count.
+    // Filter after merging marks and active work so neither can bring hidden channels back.
+    if (!allChannels) {
+        // The server can already have filtered the list. An orphaned mark/work item
+        // has no evidence of channel visibility and must never trigger a tail request.
+        if (session == null) return@mapNotNull null
+        if (session.source != null && session.source != "api_server" && session.source != "dudan") return@mapNotNull null
+    }
+    val clarkContent = session?.source == "dudan" &&
+        ((session.runCount ?: 0) > 0 || !session.preview.isNullOrBlank() || session.jobId != null)
+    if (row.work == null && row.mark.unread == null && (session?.messageCount ?: 0) <= 0 && !clarkContent)
+        return@mapNotNull null
     val at = maxOf(
         ((row.session?.lastActive ?: 0.0) * 1000).toLong(),
         row.work?.since ?: 0L,

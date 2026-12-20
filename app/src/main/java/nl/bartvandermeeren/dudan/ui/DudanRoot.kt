@@ -15,6 +15,9 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import nl.bartvandermeeren.dudan.ui.components.GlassDialog
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import nl.bartvandermeeren.dudan.ui.theme.Palette
@@ -44,6 +47,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import java.io.File
+import nl.bartvandermeeren.dudan.MainActivity
+import nl.bartvandermeeren.dudan.data.PushWakes
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
@@ -246,6 +251,51 @@ private fun DudanScreens(vm: MainViewModel) {
         docked = true
         vm.screen = Screen.Chat
         vm.refreshSessions()
+    }
+
+    var replaceDraft by remember(settings.server) { mutableStateOf<String?>(null) }
+    replaceDraft?.let { draft ->
+        GlassDialog(
+            onDismissRequest = { replaceDraft = null },
+            title = { Text(stringResource(R.string.new_chat)) },
+            text = { Text(stringResource(R.string.task_edit_replace)) },
+            confirmButton = {
+                TextButton(onClick = { replaceDraft = null; vm.startTaskEdit(draft) }) {
+                    Text(stringResource(R.string.job_discard), color = Palette.Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { replaceDraft = null }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
+    }
+    LaunchedEffect(lifecycle, settings.server, vm.chatOpened) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            vm.todayRequests.collect { (action, account, draft) ->
+                if (PushWakes.accountOf(settings.server) != account) return@collect
+                if (draft != null) {
+                    sendAfterVoice = false
+                    speech.cancel()
+                    listOpen = false
+                    if (vm.wouldLoseDraft()) replaceDraft = draft else vm.startTaskEdit(draft)
+                } else if (action == MainActivity.TODAY_CALL) {
+                    listOpen = false
+                    // A launcher intent must ask before starting a paid call, even after in-chat consent.
+                    requestLive(true)
+                } else if (action == MainActivity.TODAY_NEW) {
+                    listOpen = false
+                    if (vm.wouldLoseDraft()) replaceDraft = "" else vm.startTaskEdit("")
+                } else if (action == MainActivity.TODAY_INBOX) {
+                    inbox()
+                } else {
+                    listOpen = false
+                    if (vm.wouldLoseDraft() || vm.preparingSend) vm.screen = Screen.Chat
+                    else vm.newChat()
+                    if (action == MainActivity.TODAY_VOICE) vm.requestVoice()
+                    else vm.focusComposer = true
+                }
+            }
+        }
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))) {

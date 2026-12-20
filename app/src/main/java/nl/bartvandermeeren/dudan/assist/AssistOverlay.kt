@@ -294,7 +294,6 @@ private fun ResponsePanel(
                                 message = message,
                                 formReply = conversation.messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
                                 canRetry = message.id == retryId,
-                                assistantName = settings.assistantName,
                                 speaking = speakingId == message.id,
                                 onSpeak = {
                                     if (speakingId == message.id) state.speaker.stop()

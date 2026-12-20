@@ -46,6 +46,10 @@ With a compatible Clark server, the agent can send files back too. Images show i
 
 ## Keep up with the work
 
+On Android, hold an empty spot on your home screen, choose **Widgets**, then add **dudan > Latest messages**. Tap a message to open that conversation. Long-press a chat in dudan and choose **Give widget priority** to star it. Tap the sliders on the widget to choose **Priority first**, **Priority only** or **Latest messages**. In **Priority only**, one starred chat gets the full preview area and several share it equally. Resize the widget or tap the page number to see more. Anyone who can see your home screen can read the titles and previews. Muted, snoozed and settled chats stay out of the widget.
+
+For a daily overview, add **dudan Today** from the same picker. Resize from a face or shortcut bar to Clark’s briefing, up to two Todoist tasks and Inbox titles. Tap the date to ask Clark to choose calendar highlights or manage tasks. Tap Clark’s avatar for the Inbox, the phone for a voice call or the message-plus icon for a new chat. Anyone looking at the home screen can see its contents. [How Today updates and what stays on the phone](docs/development.md#dudan-today-widget).
+
 With a compatible Clark server, an [Agent screen](docs/agent-screen.md) card shows the task's dedicated desktop. Open it to watch, take control, and explicitly return control to the agent. Existing Hermes servers keep working with this feature hidden.
 
 Watch the agent's steps as it works, expand the details when you need them, and answer approval requests before Hermes runs commands that require your permission. Text and file tasks keep running on the server if your connection drops; dudan catches up when you're back. You'll get a notification when a reply arrives while you're elsewhere.

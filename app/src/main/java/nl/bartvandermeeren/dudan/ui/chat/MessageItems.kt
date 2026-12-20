@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.AddTask
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Psychology
@@ -207,16 +208,16 @@ private fun MessageImage(ref: ImageRef, index: Int, count: Int, onPhoto: ((Image
 fun AssistantMessageItem(
     message: UiMessage,
     canRetry: Boolean,
-    assistantName: String,
     speaking: Boolean,
     onSpeak: () -> Unit,
     onRetry: () -> Unit,
     onApproval: (String) -> Unit,
     modifier: Modifier = Modifier,
-    onModel: (() -> Unit)? = null,
+    replyTime: Long? = null,
     chatTitle: String? = null,
     onTask: (() -> Unit)? = null,
     formReply: String? = null,
+    onPersonalTask: ((String) -> Unit)? = null,
     attachments: @Composable () -> Unit = {},
 ) {
     Column(
@@ -225,9 +226,6 @@ fun AssistantMessageItem(
             .padding(horizontal = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (onModel != null && message.text.isNotBlank()) {
-            AssistantByline(assistantName, message.finishedAtMs ?: message.startedAtMs, onModel)
-        }
         message.scheduled?.let { ScheduledLabelRow(it, chatTitle, onTask) }
         val hasWork = message.steps.isNotEmpty() || message.reasoning.isNotBlank()
         if (message.isStreaming && message.approval == null && message.text.isEmpty() && !hasWork) {
@@ -270,34 +268,14 @@ fun AssistantMessageItem(
             else -> Unit
         }
         if (message.state == MessageState.Done && message.text.isNotBlank()) {
-            ActionRow(message.text, speaking, onSpeak)
+            ActionRow(message.text, speaking, onSpeak, onPersonalTask, replyTime)
         }
     }
 }
 
-@Composable
-private fun AssistantByline(name: String, time: Long?, onModel: () -> Unit) {
-    val context = LocalContext.current
-    val locale = LocalConfiguration.current.locales[0]
-    val clock = remember(context, locale, time) {
-        time?.let { android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(it)) }
-    }
-    val action = stringResource(R.string.chat_choose_model)
-    Row(
-        Modifier.clip(RoundedCornerShape(16.dp))
-            .clickable(role = SemanticRole.Button, onClickLabel = action, onClick = onModel)
-            .heightIn(min = 48.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        DudanMark(size = 18.dp)
-        Text(name, style = MaterialTheme.typography.labelLarge, color = Palette.TextPrimary,
-            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-        Icon(Icons.Rounded.KeyboardArrowDown, null, tint = Palette.TextSecondary, modifier = Modifier.size(16.dp))
-        if (clock != null) Text(clock, style = MaterialTheme.typography.labelSmall,
-            color = Palette.TextSecondary, modifier = Modifier.padding(horizontal = 4.dp))
-    }
-}
+// A scheduled result already shows its own timestamp in the task link.
+internal fun UiMessage.replyTime(): Long? =
+    if (scheduled?.atMs != null) null else finishedAtMs ?: startedAtMs
 
 /**
  * "Scheduled task · 07:30" on the phone's clock, with the date when it isn't today. The task's name goes in
@@ -691,7 +669,11 @@ private fun ErrorRow(message: String, onRetry: (() -> Unit)?) {
 }
 
 @Composable
-private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit) {
+private fun ActionRow(
+    reply: String, speaking: Boolean, onSpeak: () -> Unit, onPersonalTask: ((String) -> Unit)?, replyTime: Long?,
+) {
+    val tint = Palette.TextTertiary.copy(alpha = .82f)
+    val iconSize = 17.dp
     val context = LocalContext.current
     // OpenUI blocks are copied and shared as the markdown they stand for.
     val text = remember(reply) { OpenUiText.expand(reply) }
@@ -707,7 +689,7 @@ private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit) {
             if (copied) Icons.Rounded.Check else Icons.Outlined.ContentCopy,
             stringResource(R.string.action_copy),
             onClick = { copyToClipboard(context, text); copied = true },
-            size = 48.dp, iconSize = 20.dp,
+            iconSize = iconSize, tint = tint,
         )
         PlainIconButton(
             Icons.Outlined.Share,
@@ -716,15 +698,28 @@ private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit) {
                 val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
                 context.startActivity(Intent.createChooser(send, null))
             },
-            size = 48.dp, iconSize = 20.dp,
+            iconSize = iconSize, tint = tint,
         )
-        Spacer(Modifier.weight(1f))
+        if (onPersonalTask != null) {
+            PlainIconButton(Icons.Outlined.AddTask, stringResource(R.string.today_from_reply),
+                onClick = { onPersonalTask(SpeechText.fromMarkdown(reply.take(2000)).ifBlank { text }) }, iconSize = iconSize, tint = tint)
+        }
+        if (replyTime == null) {
+            Spacer(Modifier.weight(1f))
+        } else {
+            val locale = LocalConfiguration.current.locales[0]
+            val clock = remember(context, locale, replyTime) {
+                android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(replyTime))
+            }
+            Text(clock, modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                style = MaterialTheme.typography.labelSmall, color = Palette.TextTertiary, maxLines = 1)
+        }
         PlainIconButton(
             if (speaking) Icons.Outlined.Stop else Icons.AutoMirrored.Outlined.VolumeUp,
             stringResource(if (speaking) R.string.action_stop_reading else R.string.action_read_aloud),
             onClick = onSpeak,
-            size = 48.dp, iconSize = 20.dp,
-            tint = if (speaking) LocalAccent.current.soft else Palette.Icon,
+            iconSize = iconSize,
+            tint = if (speaking) LocalAccent.current.soft else tint,
         )
     }
 }

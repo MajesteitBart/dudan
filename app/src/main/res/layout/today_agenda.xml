@@ -1,0 +1,23 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+    <LinearLayout android:id="@+id/today_event" android:layout_width="match_parent"
+        android:layout_height="56dp" android:gravity="center_vertical"
+        android:background="?android:attr/selectableItemBackground">
+        <LinearLayout android:layout_width="48dp" android:layout_height="wrap_content"
+            android:orientation="vertical" android:gravity="center">
+            <TextView android:id="@+id/today_week" style="@style/TodayHint" android:gravity="center" />
+            <TextView android:id="@+id/today_day" style="@style/TodayLine" android:textSize="21sp"
+                android:fontFamily="sans-serif-medium" android:gravity="center" />
+        </LinearLayout>
+        <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+            android:orientation="vertical" android:layout_marginStart="6dp">
+            <TextView android:id="@+id/today_event_name" style="@style/TodayLine"
+                android:textSize="17sp" android:fontFamily="sans-serif-medium" />
+            <TextView android:id="@+id/today_event_time" style="@style/TodayHint" android:layout_marginTop="3dp" />
+        </LinearLayout>
+        <ImageView android:layout_width="32dp" android:layout_height="24dp" android:src="@drawable/today_arrow" />
+    </LinearLayout>
+    <ImageView android:id="@+id/today_task_rule" style="@style/TodayRule" android:layout_marginHorizontal="10dp" />
+    <LinearLayout android:id="@+id/today_tasks" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:orientation="vertical" />
+</LinearLayout>

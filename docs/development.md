@@ -77,6 +77,38 @@ Clark in the app list opens the overlay the way Bixby would, once Settings > Ass
 adb shell am start -n nl.bartvandermeeren.aight.debug/nl.bartvandermeeren.dudan.assist.ListenActivity
 ```
 
+## dudan Today widget
+
+Today is a separate Android provider. Existing Latest messages widgets keep their settings and paging. The launcher reports the usable space for each orientation or display. Today chooses a layout from those dimensions and font scale, so grid counts are approximate.
+
+| Typical size | Contents and actions |
+| --- | --- |
+| 1×1 | Tap the face to open a pending approval, imminent appointment, working chat or unread reply. Otherwise it opens the composer. |
+| 4×1 | Clark’s avatar opens the Inbox. The phone starts a Live call. Message-plus opens a new chat. |
+| 4×2 | Date and leading Inbox chat. The shortcut bar stays if it fits. |
+| 4×4 | Date, briefing, up to two tasks and Inbox rows as space allows. |
+| Wide | Date, briefing and tasks on the left. Inbox on the right. |
+
+In **Settings → Appearance → Clark avatar**, choose Classic (the default teal hexagon), Green or Purple. Android saves the choice on this device and uses it in the chat header, the Today shortcut bar and Clark’s peeks. Tap the chat title to change the model or thinking level for the active profile. A small gauge beside the title appears when you choose a level. The server default leaves it hidden. The blue dudan face keeps its own poses.
+
+The face changes pose on refresh. Approval takes precedence, then an appointment starting within 15 minutes, active work, quiet hours from 23:00 to 07:00 local time, then unread replies. Clark peeks in for approvals and unread replies. Quiet hours only change the illustration. The widget uses static launcher views, with no background listening, screen overlay or exact alarm.
+
+**Clark’s briefing** comes from the scheduled `dudan-today` chat or a new chat started with `$dudan-today`. The newest completed assistant block headed `### Dudan Today` supplies zero to two Todoist links and one Clark line. An empty list clears earlier tasks. The time is the reply time. The briefing expires at local midnight and uses the same account, mute, snooze and settled filters as messages. The app reads eligible tails separately from the visible replies on launch, upgrade and scheduled catch-up. Only the current connection’s in-memory preview is used. Android can delay updates.
+
+Today updates automatically. To reload existing data without sending a request, use **Date → Calendar → Refresh widget**. Tap the briefing to open its chat. To request a new briefing, tap the date, then **Todoist → Ask Clark for an update**. Tap a task to complete it, postpone it until tomorrow, delegate it to Clark or ask about it. The draft identifies the Todoist task by ID. **Date → Todoist** and the task icon under a reply let you edit a title and choose today or tomorrow. Dates use the phone’s local date when you open the draft. Review and press **Send** yourself. Clark needs the server’s `dudan-today` skill and Todoist access. Check Clark’s reply for the outcome.
+
+**Date → On device** keeps your existing checklist in encrypted, connection-specific Android storage. You can add, check and reopen local tasks there. Switching sections keeps drafts separate while the sheet is open. They stay off the launcher and are never uploaded to Clark.
+
+**Date → Calendar** lets you ask Clark for one to three relevant events, optionally from a named calendar he can access. Review the request in chat before sending. This applies to one briefing. The events share the short Clark line, which can truncate on small widgets.
+
+The phone’s next event is optional. Enable it here even if you previously used the device calendar. Switching to Clark’s briefing hides the phone event without revoking permission. Android can revoke read access in app settings. Today requests no calendar writes. It reads the next timed start in the next seven days across visible device calendars, including recurring instances. It skips all-day, cancelled and declined entries. Titles and times stay on the device. A one-shot Android JobScheduler content trigger listens for provider changes even when the app is cached. Reopening the sheet also reads again. WorkManager requests updates at the 15-minute boundary and the start time. Android may defer these and the launcher's roughly half-hourly update, especially while asleep.
+
+**Inbox** shows only chat titles and states from the Inbox group. Scheduled jobs and active work stay out of the list. Today uses session metadata for these rows and keeps the existing account and visibility checks. When the Inbox is empty, the widget shows a quiet message. Tap Clark’s avatar to open the Inbox.
+
+## Latest messages widget
+
+The Android home screen widget uses the same account check as notification taps. It keeps previews in memory while the launcher displays them. It follows the chat list, live work and inbox marks, with one row per chat. The list preview can be the first question, so the widget reads a short transcript tail for visible chats when their activity changes. Placement, deliveries and the expiry of a temporary priority use a one-time worker when the app is cold. Android can delay the midnight refresh while asleep. Priority is part of the encrypted account inbox. Only the display mode and page are stored per widget. Each size chooses its visible chats before fetching any transcript tails. In Priority only, rows share the full height and the page button cycles through overflow. With Phone control enabled, the active Android turn supplies a temporary reference for `set_widget_priority`. The tool matches the reference and server on the chat engine dispatcher. Chat text and past turns cannot change priority. There is no periodic widget sync. A reply received elsewhere appears when dudan learns of it through its existing delivery or refresh paths.
+
 ## Code map
 
 - Agent desktop: `data/DesktopProtocol.kt` defines versioned capability/session parsing and aspect-fit coordinates; the fixed authenticated routes are in `HermesApi`. `ui/chat/AgentScreen.kt` renders cards in the real conversation and the expanded viewer. `DesktopController` owns frame polling and the control lease for the visible viewer. See [the protocol and acceptance guide](agent-screen.md).

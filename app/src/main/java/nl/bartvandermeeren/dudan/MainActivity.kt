@@ -94,6 +94,14 @@ class MainActivity : ComponentActivity() {
         // The overlay hands over before its first message too; what follows is still an assistant chat.
         if (sessionId == null && intent.getBooleanExtra(EXTRA_FROM_ASSISTANT, false)) vm.newChat(ModelProfile.Assistant)
         when (intent.action) {
+            TODAY_DRAFT -> if (account != null) {
+                val draft = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
+                intent.removeExtra(Intent.EXTRA_TEXT)
+                vm.todayRequest(TODAY_DRAFT, account, draft)
+            }
+            TODAY_REFRESH -> if (account != null) vm.todayRequest(TODAY_REFRESH, account,
+                nl.bartvandermeeren.dudan.data.TODAY_TAG + " " + getString(R.string.today_request_refresh))
+            TODAY_ASK, TODAY_INBOX, TODAY_VOICE, TODAY_CALL, TODAY_NEW -> if (account != null) vm.todayRequest(intent.action!!, account)
             Intent.ACTION_ASSIST, Intent.ACTION_VOICE_COMMAND -> {
                 vm.newChat(ModelProfile.Assistant)
                 vm.requestVoice()
@@ -113,6 +121,14 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        internal const val TODAY_NEW = "nl.bartvandermeeren.dudan.today.NEW"
+        internal const val TODAY_CALL = "nl.bartvandermeeren.dudan.today.CALL"
+        internal const val TODAY_DRAFT = "nl.bartvandermeeren.dudan.today.DRAFT"
+        internal const val TODAY_REFRESH = "nl.bartvandermeeren.dudan.today.REFRESH"
+        internal const val TODAY_ASK = "nl.bartvandermeeren.dudan.today.ASK"
+        internal const val TODAY_INBOX = "nl.bartvandermeeren.dudan.today.INBOX"
+        internal const val TODAY_VOICE = "nl.bartvandermeeren.dudan.today.VOICE"
+
         // Stable intent keys for callers created before the rename.
         const val EXTRA_ACCOUNT = "nl.bartvandermeeren.dudan.ACCOUNT"
         const val EXTRA_SESSION_ID = "nl.bartvandermeeren.aight.SESSION_ID"
