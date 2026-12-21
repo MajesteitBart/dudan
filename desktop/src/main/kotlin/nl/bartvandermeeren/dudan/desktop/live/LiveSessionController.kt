@@ -3518,11 +3518,6 @@ class LiveSessionController(
         if (cmd is LiveCommand.Say) run.lastMessageText = cmd.text
         try {
             val timedSend = run.sendingMessage && cmd.isMessageSend(resolvedElementLabel)
-            if (timedSend && run.actedOnFrame) {
-                run.discardRemainingInTurn = true
-                run.needsNavigationSettle = true
-                return
-            }
             // Only known preparation steps may bypass the irreversible-task gate. A planner
             // label cannot establish what a coordinate click or an app shortcut will do.
             val preparing = run.sendingMessage && when (cmd) {
@@ -3537,6 +3532,12 @@ class LiveSessionController(
             val (inputFrame, lease) = when {
                 !isNativeInput(cmd) -> null to null
                 conversation.active && cmd.requiresLiveApproval(risky, frame.activeWindow) -> {
+                    // This frame predates our input. Replan before binding any approval to it.
+                    if (run.actedOnFrame) {
+                        run.discardRemainingInTurn = true
+                        run.needsNavigationSettle = true
+                        return
+                    }
                     usedApproval = true
                     approvedFrame(run, frame, cmd, resolvedElementPoint, timedSend) to null
                 }
