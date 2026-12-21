@@ -8,7 +8,15 @@ import kotlinx.serialization.Serializable
 internal data class PersonalTask(val text: String, val id: String = UUID.randomUUID().toString(), val done: Boolean = false)
 
 @Serializable
-internal data class TodayList(val tasks: List<PersonalTask> = emptyList(), val calendar: Boolean = false, val agentFirst: Boolean = true) {
+internal data class TodayList(
+    val tasks: List<PersonalTask> = emptyList(),
+    val calendar: Boolean = false,
+    val agentFirst: Boolean = true,
+    val eventLimit: Int = 1,
+) {
+    val phoneCalendar get() = calendar && !agentFirst
+    val maxEvents get() = eventLimit.coerceIn(1, 3)
+
     fun add(text: String): TodayList {
         val title = text.widgetText().take(240).trim()
         return if (title.isEmpty()) this else copy(tasks = listOf(PersonalTask(title)) + tasks)
@@ -20,6 +28,7 @@ internal data class TodayList(val tasks: List<PersonalTask> = emptyList(), val c
 
 internal data class TodaySize(
     val messages: Int, val tasks: Int, val split: Boolean, val bar: Boolean, val signal: Boolean = false,
+    val extraEvents: Int = 0,
 ) {
     val face get() = messages == 0 && !bar
 }
@@ -27,20 +36,39 @@ internal data class TodaySize(
 internal const val TODAY_BAR_DP = 48
 internal fun todaySpace(height: Float, bar: Boolean) = height - 4 - if (bar) TODAY_BAR_DP else 0
 
-internal fun todaySize(width: Float, height: Float, font: Float, briefTasks: Int? = null): TodaySize {
+internal const val EVENT_DP = 48f
+private const val TASK_DP = 36f
+private const val REPLY_DP = 40f
+private const val BRIEF_DP = 48f
+
+internal fun todaySize(
+    width: Float, height: Float, font: Float, briefTasks: Int? = null, events: Int = 0,
+): TodaySize {
     if (width < 175) return TodaySize(0, 0, false, false)
-    val row = 48 * font.coerceIn(1f, 1.6f)
-    if (height < 2 * row + 6) return TodaySize(0, 0, false, true)
-    val bar = todaySpace(height, true) >= 2 * row
-    val space = todaySpace(height, bar)
+    val scale = font.coerceIn(1f, 1.6f)
+    if (height < 2 * EVENT_DP * scale + 6) return TodaySize(0, 0, false, true)
+    val bar = todaySpace(height, true) >= 2 * EVENT_DP * scale
+    val space = todaySpace(height, bar) / scale
     val split = width >= 500 && bar
-    // Keep the date and one Inbox row reachable before filling the rest.
-    val slots = (space / row).toInt() - if (split) 1 else 2
-    val signal = briefTasks != null && slots >= 1
-    val tasks = if (signal) minOf(briefTasks, slots - 1) else 0
-    val agenda = if (split) 0 else 1 + tasks + if (signal) 1 else 0
-    val messages = ((space - agenda * row) / row).toInt().coerceIn(1, 5)
-    return TodaySize(messages, tasks, split, bar, signal)
+    // Keep the date, briefing and an Inbox row. Alternate extra dates and tasks
+    // so a longer agenda cannot consume the whole column on a compact launcher.
+    var room = space - EVENT_DP - if (split) 0f else REPLY_DP
+    val signal = briefTasks != null && room >= BRIEF_DP
+    if (signal) room -= BRIEF_DP
+    var extra = 0
+    var tasks = 0
+    repeat(2) {
+        if (extra + 1 < events && room >= EVENT_DP) {
+            extra++
+            room -= EVENT_DP
+        }
+        if (signal && tasks < briefTasks && room >= TASK_DP) {
+            tasks++
+            room -= TASK_DP
+        }
+    }
+    val messages = if (split) (space / REPLY_DP).toInt() else 1 + (room / REPLY_DP).toInt()
+    return TodaySize(messages, tasks, split, bar, signal, extra)
 }
 
 // Keep active work available for the status face, separate from the Inbox list.
@@ -57,8 +85,10 @@ internal fun todayStatusChats(chats: List<WidgetChat>) = chats.filter {
     }
 }
 
-internal fun todayChats(chats: List<WidgetChat>) = todayStatusChats(chats).filter {
-    it.row.group == InboxGroup.Inbox && it.row.session != null && it.row.session.jobId == null
+internal fun todayChats(chats: List<WidgetChat>): List<WidgetChat> {
+    val inbox = todayStatusChats(chats).filter { it.row.group == InboxGroup.Inbox && it.row.session != null }
+    return inbox.filter { it.row.mark.priority || it.row.mark.unread != null }
+        .ifEmpty { inbox.filter { it.row.session?.jobId == null } }
 }
 
 internal fun InboxRow.todayTitle(): String? = session?.title?.trim()?.takeUnless {
@@ -90,11 +120,11 @@ internal data class TodayHeights(
 // between adjacent list items. On a short widget the timestamp can share the briefing line.
 internal fun TodaySize.heights(space: Float, font: Float, entries: Int): TodayHeights {
     val scale = font.coerceIn(1f, 1.6f)
-    val task = 36f * scale
-    val reply = 40f * scale
+    val task = TASK_DP * scale
+    val reply = REPLY_DP * scale
     val inbox = maxOf(1, entries) * reply
-    val agendaRoom = space - tasks * task - if (split) 0f else inbox
-    val date = minOf(66f * scale, agendaRoom - if (signal) 48f * scale else 0f)
+    val agendaRoom = space - tasks * task - extraEvents * EVENT_DP * scale - if (split) 0f else inbox
+    val date = minOf(66f * scale, agendaRoom - if (signal) BRIEF_DP * scale else 0f)
     val briefing = if (signal) minOf(68f * scale, agendaRoom - date) else 0f
     val headingRoom = if (split) space - inbox else agendaRoom - date - briefing
     val heading = (if (split) 34f else 30f) * scale

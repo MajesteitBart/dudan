@@ -256,7 +256,7 @@ private class WidgetHost(val context: Context, private val cold: Boolean = false
         val byId = entries.associateBy { it.chat.row.id }
         if (today.isNotEmpty()) {
             // Today shows only inbox metadata. Only Latest messages needs ordinary transcript tails.
-            TodayWidget.publish(context, TodayFeed(account, todayChats(chats).take(today.capacity(fontScale)),
+            TodayWidget.publish(context, TodayFeed(account, todayChats(chats),
                 todayStatusChats(chats), if (current.isConfigured) empty else R.string.today_setup, brief))
         }
         for ((id, variants) in sizes) {

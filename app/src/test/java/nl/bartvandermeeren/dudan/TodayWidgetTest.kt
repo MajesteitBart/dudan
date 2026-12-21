@@ -24,12 +24,13 @@ class TodayWidgetTest {
 
     @Test fun compactRowsFitNarrowAndSplitLayoutsWithLargerText() {
         for (font in listOf(1f, 1.3f, 1.6f)) for (width in listOf(264f, 630f)) {
-            for (height in 102..500 step 3) for (tasks in listOf(null, 0, 1, 2)) {
-                val size = todaySize(width, height.toFloat(), font, tasks)
+            for (height in 102..600 step 3) for (tasks in listOf(null, 0, 1, 2)) for (events in 0..3) {
+                val size = todaySize(width, height.toFloat(), font, tasks, events)
                 if (size.messages == 0) continue
                 val space = todaySpace(height.toFloat(), size.bar)
                 val h = size.heights(space, font, size.messages)
-                val agenda = h.date + h.signal + h.task * size.tasks
+                assertTrue(size.extraEvents in 0..maxOf(0, events - 1))
+                val agenda = h.date + h.signal + h.task * size.tasks + size.extraEvents * EVENT_DP * font
                 val inbox = h.heading + h.reply * size.messages
                 assertTrue(h.date >= 48f * font - .01f)
                 if (size.signal) assertTrue(h.signal >= 48f * font - .01f)
@@ -46,12 +47,39 @@ class TodayWidgetTest {
     @Test fun resizeChangesContentAndFetchBudget() {
         assertTrue(todaySize(64f, 64f, 1f).face)
         assertEquals(TodaySize(0, 0, false, true), todaySize(300f, 70f, 1f))
-        assertEquals(TodaySize(1, 0, false, false), todaySize(300f, 144f, 1f))
-        assertEquals(TodaySize(1, 2, false, true, true), todaySize(320f, 300f, 1f, 2))
-        assertEquals(TodaySize(4, 2, true, true, true), todaySize(630f, 260f, 1f, 2))
-        assertEquals(TodaySize(4, 0, false, true), todaySize(320f, 300f, 1f))
-        assertEquals(5, todaySize(630f, 300f, 1f, 2).messages)
+        assertEquals(TodaySize(2, 0, false, false), todaySize(300f, 144f, 1f))
+        assertEquals(TodaySize(2, 2, false, true, true), todaySize(320f, 300f, 1f, 2))
+        assertEquals(TodaySize(5, 2, true, true, true), todaySize(630f, 260f, 1f, 2))
+        assertEquals(TodaySize(5, 0, false, true), todaySize(320f, 300f, 1f))
+        assertEquals(6, todaySize(630f, 300f, 1f, 2).messages)
         assertTrue(todaySize(320f, 300f, 1.5f, 2).tasks < 2)
+    }
+
+    @Test fun threeDatesShareSpaceWithTheBriefTasksAndInbox() {
+        for (width in listOf(264f, 630f)) {
+            val full = todaySize(width, 560f, 1f, 2, 3)
+            assertEquals(2, full.extraEvents)
+            assertTrue(full.bar && full.signal && full.tasks == 2 && full.messages >= 6)
+            val compact = todaySize(width, 300f, 1f, 2, 3)
+            assertTrue(compact.extraEvents >= 1 && compact.tasks >= 1)
+            assertTrue(compact.bar && compact.signal && compact.messages >= 1)
+        }
+        assertEquals(0, todaySize(264f, 150f, 1f, 2, 3).extraEvents)
+        assertEquals(2, todaySize(264f, 240f, 1f, null, 3).extraEvents)
+    }
+
+    @Test fun phoneLimitSurvivesAStoreRoundTripWithoutChangingOptInOrTasks() {
+        val existing = Json.decodeFromString<TodayList>("""{"calendar":true,"agentFirst":false}""").add("Local")
+        assertEquals(1, existing.maxEvents)
+        for (limit in 1..3) {
+            val saved = Json.decodeFromString<TodayList>(Json.encodeToString(existing.copy(eventLimit = limit)))
+            assertEquals(limit, saved.maxEvents)
+            assertTrue(saved.phoneCalendar)
+            assertEquals(existing.tasks, saved.tasks)
+            assertFalse(TodayList(eventLimit = limit).phoneCalendar)
+        }
+        assertEquals(1, existing.copy(eventLimit = -1).maxEvents)
+        assertEquals(3, existing.copy(eventLimit = 100).maxEvents)
     }
 
     @Test fun tasksRoundTripAndReplayedChecksCannotToggleOrCompleteAnotherRow() {
@@ -87,6 +115,25 @@ class TodayWidgetTest {
         assertEquals(listOf("a", "untitled", "link"), rows.map { it.row.id })
         assertEquals(listOf("Agenda", null, null), rows.map { it.row.todayTitle() })
         assertEquals(Pose.Working, todayPose(now, todayStatusChats(chats), null))
+    }
+
+    @Test fun starredAndUnreadScheduledChatsReplaceReadFallbacksWithoutLeakingHiddenRows() {
+        val jobs = (1..6).map { session.copy(id = "job$it", jobId = "job$it", source = "dudan", messageCount = 0) }
+        val others = listOf(session, session.copy(id = "read", jobId = "read"),
+            session.copy(id = "brief", jobId = "dudan-today"), session.copy(id = "request", preview = "$TODAY_TAG update"),
+            session.copy(id = "muted"), session.copy(id = "later"), session.copy(id = "settled"),
+            session.copy(id = "hidden", source = "telegram"))
+        val marks = (jobs + others.drop(2)).associate { it.id to ChatMark(unread = Arrival.Scheduled) }.toMutableMap()
+        marks["job6"] = ChatMark(unread = Arrival.Scheduled, priorityUntil = Long.MAX_VALUE)
+        marks["muted"] = ChatMark(unread = Arrival.Scheduled, muted = true)
+        marks["later"] = ChatMark(unread = Arrival.Scheduled, placement = InboxPlacement(Long.MAX_VALUE))
+        marks["settled"] = ChatMark(unread = Arrival.Scheduled, placement = InboxPlacement())
+        fun rows() = todayChats(widgetChats(others + jobs, marks, emptyMap())).map { it.row.id }
+        assertEquals(listOf("job6", "job1", "job2", "job3", "job4", "job5"), rows())
+        marks["read"] = ChatMark(priorityUntil = Long.MAX_VALUE)
+        assertEquals(listOf("read", "job6"), rows().take(2))
+        marks["a"] = ChatMark(unread = Arrival.Reply)
+        assertTrue("a" in rows())
     }
 
     @Test fun oldCalendarSettingsDefaultToClarkWithoutLosingLocalTasks() {

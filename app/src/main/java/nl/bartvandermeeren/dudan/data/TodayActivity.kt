@@ -244,21 +244,7 @@ class TodayActivity : ComponentActivity() {
 
     @Composable
     private fun Calendar(items: TodayList, assistant: String, configured: Boolean) {
-        if (configured) {
-            var name by rememberSaveable { mutableStateOf("") }
-            var count by rememberSaveable { mutableIntStateOf(1) }
-            Text(stringResource(R.string.today_agenda_help), color = Palette.TextSecondary)
-            OutlinedTextField(name, { name = it.take(100) }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text(stringResource(R.string.today_which)) })
-            FlowRow(itemVerticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(R.string.today_how_many), color = Palette.TextPrimary)
-                for (n in 1..3) FilterChip(count == n, { count = n }, label = { Text(n.toString()) }, modifier = Modifier.widthIn(min = 48.dp))
-            }
-            Button(onClick = { review(getString(R.string.today_agenda_request, count), name, agenda = true) },
-                modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.today_review)) }
-            HorizontalDivider()
-        }
-        val device = items.calendar && !items.agentFirst
+        val device = items.phoneCalendar
         var allowed by remember { mutableStateOf(canReadCalendar()) }
         var revision by remember { mutableIntStateOf(0) }
         var denied by rememberSaveable { mutableStateOf(false) }
@@ -294,23 +280,26 @@ class TodayActivity : ComponentActivity() {
             }
             Switch(checked = device && allowed, enabled = !busy, onCheckedChange = null)
         }
+        EventLimit(items.maxEvents, enabled = !busy) { limit -> update { it.copy(eventLimit = limit) } }
+        Text(stringResource(R.string.today_limit_hint), style = MaterialTheme.typography.bodySmall,
+            color = Palette.TextSecondary)
         if (device && allowed) {
-            var next by remember { mutableStateOf("") }
+            var next by remember(items.maxEvents) { mutableStateOf("") }
             LaunchedEffect(items, revision) {
                 next = withContext(Dispatchers.IO) {
                     try {
-                        nextAppointment(System.currentTimeMillis())?.let {
+                        nextAppointments(System.currentTimeMillis(), items.maxEvents).joinToString("\n\n") {
                             it.title.ifBlank { getString(R.string.today_event) } + "\n" +
                                 DateUtils.formatDateRange(this@TodayActivity, it.start, it.end,
                                     DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME)
-                        } ?: getString(R.string.today_free)
+                        }.ifEmpty { getString(R.string.today_free) }
                     } catch (_: RuntimeException) {
                         getString(R.string.today_unavailable)
                     }
                 }
             }
             Text(next, color = Palette.TextPrimary)
-        } else if (denied && !allowed) {
+        } else if ((device || denied) && !allowed) {
             Text(stringResource(R.string.today_denied), color = Palette.TextSecondary)
             TextButton(onClick = {
                 startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
@@ -322,6 +311,30 @@ class TodayActivity : ComponentActivity() {
                 LatestMessagesWidget.refresh(applicationContext)
                 Toast.makeText(this@TodayActivity, R.string.today_syncing, Toast.LENGTH_SHORT).show()
             }) { Text(stringResource(R.string.today_sync)) }
+            HorizontalDivider()
+            var expanded by rememberSaveable { mutableStateOf(false) }
+            TextButton(onClick = { expanded = !expanded }) {
+                Text(stringResource(R.string.today_agent_once, assistant))
+            }
+            if (expanded) {
+                var name by rememberSaveable { mutableStateOf("") }
+                var count by rememberSaveable { mutableIntStateOf(1) }
+                Text(stringResource(R.string.today_agenda_help, assistant), color = Palette.TextSecondary)
+                OutlinedTextField(name, { name = it.take(100) }, Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text(stringResource(R.string.today_which)) })
+                EventLimit(count, label = R.string.today_draft_limit) { count = it }
+                Button(onClick = { review(getString(R.string.today_agenda_request, count), name, agenda = true) },
+                    modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.today_review)) }
+            }
+        }
+    }
+
+    @Composable
+    private fun EventLimit(count: Int, enabled: Boolean = true, label: Int = R.string.today_how_many, select: (Int) -> Unit) {
+        FlowRow(itemVerticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(label), color = Palette.TextPrimary)
+            for (n in 1..3) FilterChip(count == n, { select(n) }, enabled = enabled,
+                label = { Text(n.toString()) }, modifier = Modifier.widthIn(min = 48.dp))
         }
     }
 }

@@ -39,7 +39,7 @@ internal fun Context.canReadCalendar() =
     checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
 
 /** Instances expands recurring events. Only visible, upcoming timed events enter the widget. */
-internal fun Context.nextAppointment(now: Long): Appointment? {
+internal fun Context.nextAppointments(now: Long, limit: Int): List<Appointment> {
     val uri = Instances.CONTENT_URI.buildUpon()
     ContentUris.appendId(uri, now)
     ContentUris.appendId(uri, now + 7 * 86_400_000L)
@@ -47,7 +47,11 @@ internal fun Context.nextAppointment(now: Long): Appointment? {
         "AND (${Instances.STATUS} IS NULL OR ${Instances.STATUS}!=${Instances.STATUS_CANCELED}) " +
         "AND (${Instances.SELF_ATTENDEE_STATUS} IS NULL OR ${Instances.SELF_ATTENDEE_STATUS}!=${Attendees.ATTENDEE_STATUS_DECLINED})"
     return checkNotNull(contentResolver.query(uri.build(), arrayOf(Instances.TITLE, Instances.BEGIN, Instances.END),
-        filter, arrayOf(now.toString()), "${Instances.BEGIN} ASC")).use {
-        if (it.moveToFirst()) Appointment(it.getString(0).orEmpty().widgetText(), it.getLong(1), it.getLong(2)) else null
+        filter, arrayOf(now.toString()), "${Instances.BEGIN} ASC, ${Instances.EVENT_ID} ASC")).use { cursor ->
+        buildList {
+            while (size < limit && cursor.moveToNext()) {
+                add(Appointment(cursor.getString(0).orEmpty().widgetText(), cursor.getLong(1), cursor.getLong(2)))
+            }
+        }
     }
 }

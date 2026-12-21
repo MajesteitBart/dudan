@@ -51,9 +51,6 @@ internal fun todaySizes(context: Context): Map<Int, List<SizeF>> {
     }
 }
 
-internal fun Map<Int, List<SizeF>>.capacity(font: Float) = values.flatten()
-    .maxOfOrNull { todaySize(it.width, it.height, font).messages } ?: 0
-
 internal data class TodayFeed(
     val account: String, val entries: List<WidgetChat>, val chats: List<WidgetChat>, val empty: Int,
     val brief: TodayBrief? = null,
@@ -186,17 +183,17 @@ class TodayRender(context: Context, parameters: WorkerParameters) : CoroutineWor
         }
         val now = ZonedDateTime.now()
         val time = now.toInstant().toEpochMilli()
-        val enabled = list?.calendar == true && !list.agentFirst && context.canReadCalendar()
+        val enabled = list?.phoneCalendar == true && context.canReadCalendar()
         var hint = if (enabled) R.string.today_free else R.string.today_connect
-        val event = if (enabled) try {
-            context.nextAppointment(time)
+        val events = if (enabled) try {
+            context.nextAppointments(time, list.maxEvents)
         } catch (_: RuntimeException) {
             hint = R.string.today_unavailable
-            null
-        } else null
+            emptyList()
+        } else emptyList()
         val manager = AppWidgetManager.getInstance(context)
         val brief = feed.brief?.takeIf { it.fresh(now) }
-        val renderer = TodayViews(context, settings.assistantName, feed.copy(brief = brief), hint, event, now, repo.clarkAvatar.first())
+        val renderer = TodayViews(context, settings.assistantName, feed.copy(brief = brief), hint, events, now, repo.clarkAvatar.first())
         for ((id, variants) in sizes) {
             // Some launchers include their outer padding in the options but subtract it
             // when selecting a layout. Without slack Android picks the smallest variant.
@@ -210,7 +207,7 @@ class TodayRender(context: Context, parameters: WorkerParameters) : CoroutineWor
         }
         ensureActive()
         TodayWidget.observeCalendar(context, enabled)
-        TodayWidget.schedule(context, event, time, brief?.let {
+        TodayWidget.schedule(context, events.firstOrNull(), time, brief?.let {
             now.toLocalDate().plusDays(1).atStartOfDay(now.zone).toInstant().toEpochMilli()
         })
         Result.success()
