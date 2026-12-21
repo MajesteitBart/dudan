@@ -40,6 +40,32 @@ Settings live in `%APPDATA%\dudan\settings.json`. The API key in it is encrypted
 
 When another app already holds the quick question's keys, Settings > Keyboard shortcuts says so; pick other keys there, or ask from the tray icon's menu. Backspace while recording removes a shortcut. The voices go to `%LOCALAPPDATA%\dudan-voices`, outside the installed app and the roaming profile.
 
+## Attach a screen replay
+
+On Windows, connect to Booper directly or through the paired chat relay and enable **Rolling recording** in [Rukoo Voice](https://github.com/MajesteitBart/rukoo/tree/main/voice). Use a version that supports `replay.freeze`. Live can stay off. Once the MCP connection below is configured, open **+** in a chat and choose **Screen replay · Last minute** or **Screen replay · Last 5 minutes**. Voice freezes the available frames at that moment, about one per second. The selection can include notifications and private windows on the recorded display.
+
+Check the frame count and remove the attachment if needed. **Send** gives your agent a temporary reference for this request. The agent can read individual images from the frozen interval. It cannot start recording or browse other intervals. Changing chats discards an unsent selection.
+
+Use **+ → Stop sharing all replays** to cut off future reads across chats. Access also ends when you quit Dudan, stop replay, start a meeting, or reach 30 minutes from attachment. Your agent may keep frames it has already read. Restarting Dudan clears access. Voice can hold the frozen frames locally until they expire or recording stops.
+
+### Connect Booper to replay
+
+1. Generate a separate random secret of 32 bytes encoded as unpadded base64url. Supply it to the Windows process as `DUDAN_REPLAY_TOKEN`, or save the UTF-8 token encrypted with Windows DPAPI for the current user as `replay.dpapi` in Dudan's profile. The packaged Live Test app uses the latter option to pair with installed Voice. Restart Dudan. Without a valid token or if port 28764 is occupied, the replay attachment menu stays hidden.
+2. The server listens on `127.0.0.1:28764/mcp`. For a remote Booper host, forward that port over a private HTTPS tunnel restricted to that host. Keep Voice's bridge and discovery file local.
+3. Give Booper the complete header value `Bearer <secret>` in `DUDAN_REPLAY_AUTHORIZATION`. Add this server under `mcp.servers` in `booper.yaml`, using your private address. Allow `mcp__replay__screen_frame` only for the intended profile and restart Booper.
+
+```yaml
+mcp:
+  servers:
+    replay:
+      url: https://desktop.example.ts.net:28764/mcp
+      headersEnv: { Authorization: DUDAN_REPLAY_AUTHORIZATION }
+      tools: [screen_frame]
+      safeTools: [screen_frame]
+```
+
+The tool takes the opaque `pin` and a zero-based `index`, oldest first. It returns an image and the time relative to the first frame. If the replay is unavailable, attach a new one. Never put the server secret in a chat.
+
 ## Voice and screen controls
 
 Dudan Live uses the local keyboard, mouse and screen. Enable it in Settings when you want to control this PC. Agent screen controls a remote desktop. Phone control stays on Android.

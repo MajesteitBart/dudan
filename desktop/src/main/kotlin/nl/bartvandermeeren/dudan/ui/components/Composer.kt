@@ -120,6 +120,8 @@ fun Composer(
     focusRequester: FocusRequester? = null,
     modelPicker: (@Composable () -> Unit)? = null,
     quote: (@Composable () -> Unit)? = null,
+    replay: (@Composable () -> Unit)? = null,
+    freezingReplay: Boolean = false,
     onRetryAttachment: (Attachment) -> Unit = {},
     onPreview: ((Attachment) -> Unit)? = null,
     skills: List<SkillInfo> = emptyList(),
@@ -158,7 +160,7 @@ fun Composer(
         focus.requestFocus()
     }
 
-    val hasContent = text.isNotBlank() || attachments.isNotEmpty() || quote != null
+    val hasContent = !freezingReplay && (text.isNotBlank() || attachments.isNotEmpty() || quote != null || replay != null)
     val queue = queueEnabled && (busy || hasContent)
     val accent = LocalAccent.current
     val focusColor = if (iris) Color(0xFFC6A9FF) else accent.soft
@@ -178,12 +180,13 @@ fun Composer(
     }
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (quote != null || attachments.isNotEmpty() || suggestions.isNotEmpty()) {
+        if (quote != null || replay != null || attachments.isNotEmpty() || suggestions.isNotEmpty()) {
             Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (suggestions.isNotEmpty()) {
                     SkillSuggestions(suggestions, onPick = ::pickSkill)
                 }
                 quote?.invoke()
+                replay?.invoke()
                 if (attachments.isNotEmpty()) {
                     LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

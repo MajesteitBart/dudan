@@ -70,6 +70,9 @@ import nl.bartvandermeeren.dudan.desktop.DesktopFollowUpStore
 import nl.bartvandermeeren.dudan.desktop.DesktopPrefs
 import nl.bartvandermeeren.dudan.desktop.DesktopSettings
 import nl.bartvandermeeren.dudan.desktop.KeyCombo
+import nl.bartvandermeeren.dudan.desktop.ReplayPin
+import nl.bartvandermeeren.dudan.desktop.ReplayService
+import nl.bartvandermeeren.dudan.desktop.ScreenReplay
 import nl.bartvandermeeren.dudan.desktop.ShortcutAction
 import nl.bartvandermeeren.dudan.desktop.ShortcutKey
 import nl.bartvandermeeren.dudan.desktop.ShortcutProblem
@@ -113,7 +116,13 @@ class NoticeAction(val label: StringResource, val run: () -> Unit)
  * The Windows app's counterpart of the phone's MainViewModel. It lives as long as the app,
  * in the tray too, and owns the one chat engine the main window and Quick Ask share.
  */
-class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScope) {
+class MainViewModel internal constructor(
+    val store: DesktopSettings,
+    private val scope: CoroutineScope,
+    private val replays: ReplayService,
+) {
+    constructor(store: DesktopSettings, scope: CoroutineScope) : this(store, scope, ScreenReplay)
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         // Hermes sends an SSE keepalive every 10 s, so a long read timeout only trips on a dead link.
@@ -412,6 +421,58 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     }
 
     val attachments = mutableStateListOf<Attachment>()
+    internal var replay by mutableStateOf<ReplayPin?>(null)
+        private set
+    internal var freezingReplay by mutableStateOf(false)
+        private set
+    private var replayServer: HermesApi.ServerConfig? = null
+    internal fun canAttachReplay(config: AppSettings) =
+        config.isConfigured && config.harness == Harness.Booper && replays.enabled
+
+    internal fun attachReplay(seconds: Int) {
+        val config = store.current()
+        if (!canAttachReplay(config) || replay != null || preparingSend) return
+        val draft = draftGeneration
+        freezingReplay = true
+        scope.launch {
+            try {
+                val pin = replays.freeze(seconds)
+                val current = store.current()
+                if (draft != draftGeneration || !canAttachReplay(current) || current.server != config.server) {
+                    replays.release(pin.id)
+                    return@launch
+                }
+                replayServer = config.server
+                replay = pin
+                focusComposer = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (draft == draftGeneration) _notices.trySend(Notice(Res.string.replay_unavailable))
+            } finally {
+                if (draft == draftGeneration) freezingReplay = false
+            }
+        }
+    }
+
+    internal fun removeReplay() {
+        val pin = replay ?: return
+        replay = null
+        replayServer = null
+        scope.launch { replays.release(pin.id) }
+    }
+
+    internal fun hasSharedReplays() = replays.hasSharedPins()
+
+    internal fun releaseReplays() {
+        replay = null
+        replayServer = null
+        scope.launch {
+            replays.releaseAll()
+            _notices.trySend(Notice(Res.string.replay_released))
+        }
+    }
+
     private var attachmentIds = 0L
     private var draftGeneration = 0L
     private var encoding by mutableIntStateOf(0)
@@ -426,7 +487,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     internal var composerSelection = false
 
     /** True while pictures are being encoded or uploads are being finalized for send. */
-    val preparingSend: Boolean get() = encoding > 0 || sendingPending
+    val preparingSend: Boolean get() = encoding > 0 || sendingPending || freezingReplay
 
     val prefs: StateFlow<DesktopPrefs> = store.prefs
 
@@ -522,6 +583,9 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             var previousServer: HermesApi.ServerConfig? = null
             var allChannels = false
             settings.collect { s ->
+                if (previousServer != null && (previousServer != s.server || !canAttachReplay(s)) && replays.hasPins()) {
+                    releaseReplays()
+                }
                 val account = if (s.isConfigured) s.server.placementAccount() else null
                 if (followUps.account != account || s.harness != Harness.Booper) liveHandoff.reset()
                 followUps.account = account
@@ -680,6 +744,8 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
 
     private fun clearAttachments() {
         draftGeneration++
+        freezingReplay = false
+        removeReplay()
         pendingSend?.cancel()
         attachments.forEach { forgetUpload(it.id) }
         attachments.clear()
@@ -710,28 +776,48 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
         val draft = composerText
         val reply = (textOverride ?: draft).trim()
         val picked = attachments.toList()
-        if (reply.isEmpty() && quote == null && picked.isEmpty()) return
+        val pin = replay
+        if (reply.isEmpty() && quote == null && picked.isEmpty() && pin == null) return
         if (preparingSend) return
+        val server = replayServer
+        val attachment = pin?.let {
+            if (server == null || server != store.current().server || !canAttachReplay(store.current()) || !replays.hasPin(it.id)) {
+                removeReplay()
+                _notices.trySend(Notice(Res.string.replay_expired))
+                return
+            }
+            ChatEngine.ScreenReplay(
+                server, it.prompt(), share = { replays.share(it.id) },
+                revoke = { scope.launch { replays.release(it.id) } },
+            )
+        }
 
         scope.launch {
             val text = if (quote != null) {
                 quote.withReply(reply, getString(Res.string.quote_note), getString(Res.string.quote_reply))
+            } else if (reply.isEmpty() && pin != null) {
+                getString(Res.string.replay_question)
             } else {
                 reply
             }
+            if (pin != null && replay != pin) return@launch
             fun accepted() {
+                if (pin != null && replay == pin) {
+                    replay = null
+                    replayServer = null
+                }
                 if (quotes[sessionId] == quote) quotes.remove(sessionId)
                 if (_currentId.value == sessionId && composerText == draft) composerText = ""
             }
             val target = engine.conversation(sessionId).value
             if (target.isBusy || !target.followUps.isEmpty) {
-                if (picked.isNotEmpty()) _notices.trySend(Notice(Res.string.followup_files_wait))
+                if (picked.isNotEmpty() || pin != null) _notices.trySend(Notice(Res.string.followup_files_wait))
                 else if (engine.queueFollowUp(sessionId, text)) accepted()
                 return@launch
             }
             stopReading()
             if (picked.isEmpty()) {
-                if (engine.send(sessionId, text)) accepted()
+                if (engine.send(sessionId, text, replay = attachment)) accepted()
                 return@launch
             }
             if (picked.any { it.file?.upload is UploadState.Failed }) {
@@ -742,7 +828,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
             val imageAttachments = picked.filter { it.file == null }
             if (fileAttachments.isEmpty() && imageAttachments.all { it.image != null }) {
                 val images = imageAttachments.mapNotNull { it.image }
-                if (engine.send(sessionId, text, images)) {
+                if (engine.send(sessionId, text, images, replay = attachment)) {
                     accepted()
                     attachments.removeAll { it in picked }
                 }
@@ -770,7 +856,8 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
                         images += prepared
                     }
                     ensureActive()
-                    if (engine.send(sessionId, text, images, files)) {
+                    if (pin != null && replay != pin) return@launch
+                    if (engine.send(sessionId, text, images, files, replay = attachment)) {
                         val sent = picked.map { it.id }.toSet()
                         sent.forEach { uploadIds.remove(it) }
                         if (_currentId.value == sessionId) {
@@ -1061,7 +1148,7 @@ class MainViewModel(val store: DesktopSettings, private val scope: CoroutineScop
     }
 
     internal fun wouldLoseDraft(): Boolean =
-        attachments.isNotEmpty() || (composerText.isNotBlank() && engine.conversation(_currentId.value).value.isNew)
+        replay != null || freezingReplay || attachments.isNotEmpty() || (composerText.isNotBlank() && engine.conversation(_currentId.value).value.isNew)
 
     internal fun startTaskEdit(draft: String): Boolean {
         if (preparingSend) {

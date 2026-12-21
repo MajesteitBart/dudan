@@ -83,6 +83,7 @@ class ChatEngine(
         /** Set when this turn carries queued follow-ups; the same batch always admits the same run. */
         val batch: FollowUpQueue.Batch? = null,
         val live: LiveAdmission? = null,
+        val replay: ScreenReplay? = null,
     ) {
         val input: String = AttachmentNotes.compose(text, files)
         val startedAt = System.currentTimeMillis()
@@ -341,6 +342,14 @@ class ChatEngine(
         }
     }
 
+    /** A desktop-only capability for one request. Never serialize it in a message, retry or follow-up. */
+    class ScreenReplay(
+        val server: HermesApi.ServerConfig,
+        val instructions: String,
+        val share: () -> Boolean,
+        val revoke: () -> Unit,
+    )
+
     /** Starts a turn. Returns false when the conversation is still busy with the previous one. */
     fun send(
         sessionId: String,
@@ -348,8 +357,9 @@ class ChatEngine(
         images: List<PreparedImage> = emptyList(),
         files: List<FileRef> = emptyList(),
         origin: TurnOrigin = TurnOrigin(device = device),
+        replay: ScreenReplay? = null,
     ): Boolean {
-        return startTurn(sessionId, text, images, files, origin)
+        return startTurn(sessionId, text, images, files, origin, replay = replay)
     }
 
     /** A locally reserved thread, never the chat that happens to be open. Safe to allocate off-main. */
@@ -679,6 +689,7 @@ class ChatEngine(
         review: ReviewRequest? = null,
         batch: FollowUpQueue.Batch? = null,
         live: LiveAdmission? = null,
+        replay: ScreenReplay? = null,
     ): Boolean {
         val flow = flowFor(sessionId)
         if (flow.value.isBusy || flow.value.checkingQueue || (store != null && flow.value.loading) || sessionId in turns ||
@@ -693,7 +704,7 @@ class ChatEngine(
         val wasNew = flow.value.isNew
         flow.update { it.copy(messages = it.messages + user + assistant, loaded = true, loadError = null) }
         if (wasNew) addOptimisticSession(sessionId, text.ifBlank { files.joinToString(", ") { it.name } })
-        val turn = Turn(sessionId, user.id, assistant.id, text, images, files, origin, review, batch, live)
+        val turn = Turn(sessionId, user.id, assistant.id, text, images, files, origin, review, batch, live, replay)
         turns[sessionId] = turn
         syncActivity()
         turn.job = scope.launch { runTurn(turn) }
@@ -923,6 +934,15 @@ class ChatEngine(
                     turn.review == null && turn.runId == null && turn.batch?.body == null) UUID.randomUUID().toString() else null
                 turn.widgetTarget = reference?.let { it to settings.server }
                 val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage, reference)
+                suspend fun requestInstructions(): String {
+                    val base = withSkills(instructions, turn.text)
+                    val replay = turn.replay ?: return base
+                    val current = currentSettings()
+                    check(device == TurnOrigin.Device.Desktop && settings.server == replay.server &&
+                        current.server == replay.server && current.harness == Harness.Booper &&
+                        !turn.stopRequested && turns[sessionId] === turn && replay.share()) { "Screen replay unavailable" }
+                    return base + "\n\n" + replay.instructions
+                }
                 val events: Flow<AgentEvent> = if (turn.images.isEmpty()) {
                     val flow = conversations.getValue(sessionId)
                     val runId = turn.runId ?: when {
@@ -939,7 +959,7 @@ class ChatEngine(
                             save(flow, flow.value.followUps.copy(admitting = turn.batch.copy(body = body)))
                             turn.client.admitRun(body, turn.batch.idempotencyKey).runId
                         }
-                        else -> turn.client.startRun(sessionId, turn.input, model, withSkills(instructions, turn.text))
+                        else -> turn.client.startRun(sessionId, turn.input, model, requestInstructions())
                     }
                     if (!recordAdmission(turn, runId)) return
                     turn.client.runEvents(runId)
@@ -949,7 +969,7 @@ class ChatEngine(
                     live.posting = true
                     turn.client.sessionChatStream(sessionId, message, model, instructions, liveKey = live.key)
                 } else {
-                    turn.client.sessionChatStream(sessionId, multimodalMessage(turn.input, turn.images), model, withSkills(instructions, turn.text))
+                    turn.client.sessionChatStream(sessionId, multimodalMessage(turn.input, turn.images), model, requestInstructions())
                 }
                 var sawTerminal = false
                 events.takeWhile { event ->
@@ -975,6 +995,7 @@ class ChatEngine(
                 recoverRun(turn, e)
             }
         } finally {
+            if (turn.runId == null) turn.replay?.revoke()
             if (turns[sessionId] !== turn) return
             // Anything still streaming here ended abnormally; never report it as a success.
             val cancelled = !currentCoroutineContext().isActive

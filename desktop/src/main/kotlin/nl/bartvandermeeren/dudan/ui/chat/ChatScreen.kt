@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
@@ -256,18 +257,42 @@ fun ChatPane(
                     .fillMaxWidth()
                     .padding(horizontal = 28.dp, vertical = 4.dp),
             )
+            val replay = vm.replay
             Composer(
                 text = vm.composerText,
                 quote = quote?.let { selected -> { QuoteChip(selected) { showQuote = true } } },
+                replay = when {
+                    vm.freezingReplay -> { { Text(stringResource(Res.string.replay_freezing), color = Palette.TextSecondary) } }
+                    replay != null -> { {
+                        Row(Modifier.fillMaxWidth().padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    stringResource(Res.string.replay_attached, replay.count),
+                                    style = MaterialTheme.typography.labelLarge, color = LocalAccent.current.soft,
+                                )
+                                Text(
+                                    stringResource(Res.string.replay_notice, settings.assistantName),
+                                    style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary,
+                                )
+                            }
+                            PlainIconButton(Icons.Rounded.Close, stringResource(Res.string.replay_remove), vm::removeReplay)
+                        }
+                    } }
+                    else -> null
+                },
+                freezingReplay = vm.freezingReplay,
                 iris = LocalDark.current && LocalAccent.current == Accent.Blue,
                 onTextChange = { vm.composerText = it },
                 onSelection = { vm.composerSelection = it },
-                placeholder = if (conversation.isBusy) stringResource(Res.string.chat_followup_hint)
-                else stringResource(Res.string.chat_draft_hint, settings.assistantName),
+                placeholder = when {
+                    replay != null && quote == null -> stringResource(Res.string.replay_question)
+                    conversation.isBusy -> stringResource(Res.string.chat_followup_hint)
+                    else -> stringResource(Res.string.chat_draft_hint, settings.assistantName)
+                },
                 attachments = vm.attachments,
                 onRemoveAttachment = vm::removeAttachment,
-                busy = conversation.isBusy || vm.preparingSend,
-                queueEnabled = conversation.isBusy || !conversation.followUps.isEmpty,
+                busy = conversation.isBusy || (vm.preparingSend && !vm.freezingReplay),
+                queueEnabled = replay == null && (conversation.isBusy || !conversation.followUps.isEmpty),
                 onAddClick = { showAddMenu = true },
                 onSend = vm::send,
                 onStop = { if (conversation.isBusy) confirmStop = true else vm.stop() },
@@ -299,6 +324,8 @@ fun ChatPane(
         ChatAddSheet(
             onDismiss = { showAddMenu = false },
             actions = actions,
+            onReplay = if (vm.canAttachReplay(settings) && vm.replay == null && !vm.preparingSend) vm::attachReplay else null,
+            onReleaseReplays = if (vm.hasSharedReplays()) vm::releaseReplays else null,
             onLibrary = { vm.screen = Screen.Library },
             onSkill = {
                 if (skills.isEmpty()) {
