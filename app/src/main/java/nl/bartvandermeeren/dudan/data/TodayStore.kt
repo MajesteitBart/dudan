@@ -46,11 +46,11 @@ internal fun Context.nextAppointments(now: Long, limit: Int): List<Appointment> 
     val filter = "${Instances.VISIBLE}=1 AND ${Instances.ALL_DAY}=0 AND ${Instances.BEGIN}>? " +
         "AND (${Instances.STATUS} IS NULL OR ${Instances.STATUS}!=${Instances.STATUS_CANCELED}) " +
         "AND (${Instances.SELF_ATTENDEE_STATUS} IS NULL OR ${Instances.SELF_ATTENDEE_STATUS}!=${Attendees.ATTENDEE_STATUS_DECLINED})"
-    return checkNotNull(contentResolver.query(uri.build(), arrayOf(Instances.TITLE, Instances.BEGIN, Instances.END),
+    return checkNotNull(contentResolver.query(uri.build(), arrayOf(Instances.TITLE, Instances.BEGIN, Instances.END, Instances.EVENT_ID),
         filter, arrayOf(now.toString()), "${Instances.BEGIN} ASC, ${Instances.EVENT_ID} ASC")).use { cursor ->
         buildList {
             while (size < limit && cursor.moveToNext()) {
-                add(Appointment(cursor.getString(0).orEmpty().widgetText(), cursor.getLong(1), cursor.getLong(2)))
+                add(Appointment(cursor.getString(0).orEmpty().widgetText(), cursor.getLong(1), cursor.getLong(2), cursor.getLong(3)))
             }
         }
     }

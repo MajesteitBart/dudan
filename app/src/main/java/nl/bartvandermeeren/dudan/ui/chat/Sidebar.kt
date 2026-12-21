@@ -126,6 +126,7 @@ import nl.bartvandermeeren.dudan.data.InboxGroup
 import nl.bartvandermeeren.dudan.data.InboxPlacement
 import nl.bartvandermeeren.dudan.data.InboxRow
 import nl.bartvandermeeren.dudan.chat.SidebarPreviews
+import nl.bartvandermeeren.dudan.chat.SidebarPreview
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SnoozeFor
 import nl.bartvandermeeren.dudan.data.WorkState
@@ -468,16 +469,15 @@ private fun SessionItem(
     val haptics = LocalHapticFeedback.current
     val canMove = row.group == InboxGroup.Inbox
     val session = row.session
-    val title = row.title.ifBlank { stringResource(R.string.untitled_chat) }
+    val original = row.title.ifBlank { stringResource(R.string.untitled_chat) }
     val unreadLabel = stringResource(R.string.activity_new)
-    val options = stringResource(R.string.activity_options, title)
     val open = canMove && revealed
     val settle = { onMove(InboxPlacement(messageCount = session?.takeUnless { it.local }?.messageCount)) }
     val snooze = {
         onReveal(false)
         snoozing = true
     }
-    val status = when (row.work?.state) {
+    val activity = when (row.work?.state) {
         WorkState.Approval -> stringResource(R.string.activity_approval)
         WorkState.Reconnecting -> stringResource(R.string.activity_reconnecting)
         WorkState.Stopping -> stringResource(R.string.status_stopping)
@@ -485,15 +485,20 @@ private fun SessionItem(
         WorkState.Background -> stringResource(R.string.activity_background)
         null -> row.mark.placement?.wakeAt?.let {
             stringResource(R.string.inbox_until, displayDeadline(LocalContext.current, it))
-        } ?: session?.let {
-            val chat = if (current || session.local) vm.engine.conversation(session.id).collectAsStateWithLifecycle().value else null
-            key(previews, session.id) {
-                produceState(previews.cached(session, row.mark.changed), session, chat?.messages, row.mark.changed) {
-                    value = previews.load(session, chat, row.preview, row.mark.changed)
-                }.value
-            }
         }
     }
+    val label = if (session == null || activity != null) null else {
+        val chat = if (current || session.local) vm.engine.conversation(session.id).collectAsStateWithLifecycle().value else null
+        val preview = key(previews, session.id) {
+            produceState(previews.cached(session, row.mark.changed), session, chat?.messages, row.mark.changed) {
+                value = previews.load(session, chat, row.preview, row.mark.changed)
+            }.value
+        }
+        remember(preview, session, original) { (preview ?: SidebarPreview()).label(session, original) }
+    }
+    val title = label?.title ?: original
+    val status = activity ?: label?.subtitle
+    val options = stringResource(R.string.activity_options, title)
 
     SwipeableThread(canMove, open, onReveal, onSwipeStart, settle, snooze) { stack ->
         val accent = LocalAccent.current.soft
@@ -518,7 +523,7 @@ private fun SessionItem(
                 Text(title, style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp, lineHeight = 22.sp,
                     fontWeight = if (row.mark.unread != null) FontWeight.SemiBold else FontWeight.Medium),
                     color = if (current) accent else Palette.TextPrimary,
-                    maxLines = if (status == null || stack) 2 else 1, overflow = TextOverflow.Ellipsis)
+                    maxLines = if (status == null || stack || title != original) 2 else 1, overflow = TextOverflow.Ellipsis)
                 if (status != null) Text(
                     status, style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 20.sp),
                     color = when {

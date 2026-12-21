@@ -65,4 +65,9 @@
     <string name="today_limit_hint">Automatisch opgeslagen voor deze verbinding. Maak de widget groter om meer afspraken te zien.</string>
     <string name="today_agent_once">Vraag %1$s eenmalig om een overzicht</string>
     <string name="today_draft_limit">Afspraken in dit verzoek</string>
+    <string name="today_options">Agenda en taken</string>
+    <string name="today_event_gone">Deze afspraak staat niet meer op de widget.</string>
+    <string name="today_hide_signal">Dit bericht verbergen</string>
+    <string name="today_hide_task">%1$s verbergen in dit overzicht</string>
+    <string name="today_restore_suggestions">Verborgen suggesties terugzetten</string>
 </resources>

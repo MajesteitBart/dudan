@@ -111,6 +111,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import nl.bartvandermeeren.dudan.chat.SidebarPreviews
+import nl.bartvandermeeren.dudan.chat.SidebarPreview
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.desktop.ChatGroup
 import nl.bartvandermeeren.dudan.desktop.ChatRow
@@ -476,15 +477,19 @@ private fun ChatRowItem(vm: MainViewModel, previews: SidebarPreviews, row: ChatR
     val live = work[session.id]
     var menu by remember { mutableStateOf(false) }
     val accent = LocalAccent.current.soft
-    val title = session.chatTitle.ifBlank { stringResource(Res.string.untitled_chat) }
-    val status = statusLine(row, live?.state, now) ?: run {
+    val original = session.chatTitle.ifBlank { stringResource(Res.string.untitled_chat) }
+    val activity = statusLine(row, live?.state, now)
+    val preview = if (activity != null) null else run {
         val chat = if (selected || session.local) vm.engine.conversation(session.id).collectAsState().value else null
         key(previews, session.id) {
             produceState(previews.cached(session), session, chat?.messages) {
                 value = previews.load(session, chat, session.chatPreview)
             }.value
-        } ?: if (session.jobId != null) stringResource(Res.string.session_scheduled_task) else null
+        }
     }
+    val label = remember(preview, session, original) { (preview ?: SidebarPreview()).label(session, original) }
+    val title = if (activity == null) label.title else original
+    val status = activity ?: label.subtitle ?: if (session.jobId != null) stringResource(Res.string.session_scheduled_task) else null
     val unreadLabel = stringResource(Res.string.activity_new)
     val options = stringResource(Res.string.activity_options, title)
     Box {
@@ -519,7 +524,7 @@ private fun ChatRowItem(vm: MainViewModel, previews: SidebarPreviews, row: ChatR
                         fontWeight = if (row.unread) FontWeight.SemiBold else FontWeight.Medium,
                     ),
                     color = if (selected) accent else Palette.TextPrimary,
-                    maxLines = if (status == null) 2 else 1,
+                    maxLines = if (status == null || title != original) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (status != null) {

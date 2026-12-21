@@ -22,6 +22,8 @@ private val taskLine = Regex("""- \[(.{1,300})]\(https://app\.todoist\.com/app/t
 
 internal data class FocusTask(val id: String, val title: String)
 internal data class TodayBrief(val source: String, val at: Long, val tasks: List<FocusTask>, val signal: String) {
+    val revision get() = PushWakes.sha256("$source/$at")
+
     fun fresh(now: ZonedDateTime): Boolean =
         at <= now.toInstant().toEpochMilli() + 60_000 &&
             Instant.ofEpochMilli(at).atZone(now.zone).toLocalDate() == now.toLocalDate()

@@ -65,4 +65,9 @@
     <string name="today_limit_hint">Saved automatically for this connection. Resize the widget to fit more events.</string>
     <string name="today_agent_once">Ask %1$s for a one-time briefing</string>
     <string name="today_draft_limit">Events in this request</string>
+    <string name="today_options">Calendar and tasks</string>
+    <string name="today_event_gone">This event is no longer on the widget.</string>
+    <string name="today_hide_signal">Hide this briefing message</string>
+    <string name="today_hide_task">Hide %1$s from this briefing</string>
+    <string name="today_restore_suggestions">Restore hidden suggestions</string>
 </resources>

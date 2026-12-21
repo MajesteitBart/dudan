@@ -2,6 +2,7 @@ package nl.bartvandermeeren.dudan.data
 
 import android.Manifest
 import android.content.Context
+import android.content.ContentUris
 import android.content.Intent
 import android.database.ContentObserver
 import android.os.Handler
@@ -67,6 +68,10 @@ class TodayActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val account = intent.getStringExtra("account") ?: return finish()
         store = TodayStore(applicationContext, account)
+        if (intent.hasExtra("eventId")) {
+            openEvent(account)
+            return
+        }
         enableEdgeToEdge()
         lifecycleScope.launch {
             SettingsRepository(applicationContext).flow.collect { settings ->
@@ -106,6 +111,11 @@ class TodayActivity : ComponentActivity() {
                                         FilterChip(section == option, { section = option }, label = { Text(label) })
                                     }
                                 }
+                                if (items.hidden != null) {
+                                    TextButton(enabled = !busy, onClick = { update { it.copy(hidden = null) } }) {
+                                        Text(stringResource(R.string.today_restore_suggestions))
+                                    }
+                                }
                                 // Never carry private edits from the local checklist into a Clark request.
                                 val sections = rememberSaveableStateHolder()
                                 sections.SaveableStateProvider(section.name) {
@@ -123,9 +133,40 @@ class TodayActivity : ComponentActivity() {
         }
     }
 
+    // Resolve the exact occurrence again. Old launcher taps cannot reveal an event
+    // after changing connections, hiding its calendar or revoking read access.
+    private fun openEvent(account: String) {
+        lifecycleScope.launch {
+            try {
+                val items = store.read()
+                val event = withContext(Dispatchers.IO) {
+                    if (!items.phoneCalendar || !canReadCalendar()) return@withContext null
+                    nextAppointments(System.currentTimeMillis(), items.maxEvents).occurrence(
+                        intent.getLongExtra("eventId", -1), intent.getLongExtra("begin", -1))
+                }
+                if (PushWakes.accountOf(SettingsRepository(applicationContext).current().server) != account) return@launch
+                if (event != null) {
+                    val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, event.eventId)
+                    startActivity(Intent(Intent.ACTION_VIEW, uri)
+                        .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, event.start)
+                        .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, event.end))
+                } else {
+                    TodayWidget.refreshLocal(applicationContext)
+                    Toast.makeText(this@TodayActivity, R.string.today_event_gone, Toast.LENGTH_LONG).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                Toast.makeText(this@TodayActivity, R.string.today_unavailable, Toast.LENGTH_LONG).show()
+            } finally {
+                finish()
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        if (!busy) update()
+        if (!busy && !intent.hasExtra("eventId")) update()
     }
 
     private fun update(close: Boolean = false, change: ((TodayList) -> TodayList)? = null) {

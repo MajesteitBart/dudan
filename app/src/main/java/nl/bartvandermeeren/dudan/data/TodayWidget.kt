@@ -80,14 +80,22 @@ class TodayWidget : AppWidgetProvider() {
         when (intent.action) {
             Intent.ACTION_MY_PACKAGE_REPLACED -> if (todayIds(context).isNotEmpty()) LatestMessagesWidget.refresh(context)
             Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_LOCALE_CHANGED -> refreshLocal(context)
-            COMPLETE -> {
+            COMPLETE, HIDE -> {
                 val account = intent.getStringExtra("account") ?: return
                 val task = intent.getStringExtra("task") ?: return
-                if (intent.getIntExtra("widget", -1) !in todayIds(context)) return
+                val revision = intent.getStringExtra("revision")
+                if (intent.action == HIDE) {
+                    if (revision == null || todayIds(context).isEmpty()) return
+                    val cached = feed.value
+                    if (cached != null && (cached.account != account || cached.brief?.revision != revision)) return
+                } else if (intent.getIntExtra("widget", -1) !in todayIds(context)) return
                 val pending = goAsync()
                 CoroutineScope(Dispatchers.Main).launch {
                     try {
-                        TodayStore(context.applicationContext, account).change { it.check(task, true) }
+                        TodayStore(context.applicationContext, account).change {
+                            if (intent.action == HIDE && revision != null) it.hideSuggestion(revision, task)
+                            else it.check(task, true)
+                        }
                     } catch (_: Exception) {
                         Toast.makeText(context, R.string.today_problem, Toast.LENGTH_LONG).show()
                     } finally {
@@ -100,6 +108,7 @@ class TodayWidget : AppWidgetProvider() {
     }
 
     companion object {
+        internal const val HIDE = "nl.bartvandermeeren.dudan.today.HIDE"
         const val COMPLETE = "nl.bartvandermeeren.dudan.today.COMPLETE"
         private const val BOUNDARY = "today-boundary"
         private val latest = MutableStateFlow<TodayFeed?>(null)
@@ -193,7 +202,8 @@ class TodayRender(context: Context, parameters: WorkerParameters) : CoroutineWor
         } else emptyList()
         val manager = AppWidgetManager.getInstance(context)
         val brief = feed.brief?.takeIf { it.fresh(now) }
-        val renderer = TodayViews(context, settings.assistantName, feed.copy(brief = brief), hint, events, now, repo.clarkAvatar.first())
+        val renderer = TodayViews(context, settings.assistantName, feed.copy(brief = brief?.visibleSuggestions(list?.hidden)),
+            hint, events, now, repo.clarkAvatar.first())
         for ((id, variants) in sizes) {
             // Some launchers include their outer padding in the options but subtract it
             // when selecting a layout. Without slack Android picks the smallest variant.

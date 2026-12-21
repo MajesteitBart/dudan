@@ -4,5 +4,8 @@
     <ImageView android:id="@+id/today_check" android:layout_width="48dp" android:layout_height="match_parent"
         android:paddingHorizontal="15dp" android:src="@drawable/today_circle" />
     <TextView android:id="@+id/today_task_text" style="@style/TodayLine" android:layout_height="match_parent"
-        android:gravity="center_vertical" android:paddingStart="6dp" android:paddingEnd="12dp" />
+        android:gravity="center_vertical" android:paddingStart="6dp" android:layout_width="0dp" android:layout_weight="1" />
+    <ImageView android:id="@+id/today_hide_task" android:layout_width="48dp" android:layout_height="match_parent"
+        android:src="@drawable/today_hide" android:scaleType="center"
+        android:background="?android:attr/selectableItemBackgroundBorderless" />
 </LinearLayout>

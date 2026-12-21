@@ -14,5 +14,7 @@
             android:textSize="17sp" android:fontFamily="sans-serif-medium" />
         <TextView android:id="@+id/today_event_time" style="@style/TodayHint" android:layout_marginTop="3dp" />
     </LinearLayout>
-    <ImageView android:id="@+id/today_event_arrow" android:layout_width="32dp" android:layout_height="24dp" android:src="@drawable/today_arrow" />
+    <ImageView android:id="@+id/today_options" android:layout_width="48dp" android:layout_height="48dp"
+        android:padding="12dp" android:src="@drawable/today_more" android:contentDescription="@string/today_options"
+        android:background="?android:attr/selectableItemBackgroundBorderless" />
 </LinearLayout>

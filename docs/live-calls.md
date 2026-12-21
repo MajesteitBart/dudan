@@ -2,7 +2,7 @@
 
 Open a chat or choose **New chat**, then tap the phone. Review the price and privacy details. Check **Don’t ask again for this connection** and tap **Start Live call** to skip this step next time. Leave the box unchecked to approve just this call. Cancelling or choosing hands-free saves nothing.
 
-The choice applies to the chat, the Today widget and the assistant overlay on this connection. To clear it, open **Settings > Voices > Ask again before each Live call**. An update from a version that had no checkbox asks once for your choice. Requests from other apps still require confirmation.
+The choice applies to the chat, the Today widget and the assistant overlay on this connection. The Today widget’s phone button, the side button and the assistant gesture start each new call in a fresh thread. The phone inside a chat continues that chat. Dudan asks before discarding an unsaved draft or attachment. To clear it, open **Settings > Voices > Ask again before each Live call**. An update from a version that had no checkbox asks once for your choice. Requests from other apps still require confirmation.
 
 Live requires Booper to advertise `features.live.version: 1` and `transport: webrtc`. Connect directly or use a [paired phone enabled for Live](mobile-relay.md#live-calls). If a paired Booper relay cannot offer Live, you can choose hands-free or cancel. Older direct servers and Hermes open hands-free directly. The phone never needs an OpenAI key. Windows Live has its own setup.
 

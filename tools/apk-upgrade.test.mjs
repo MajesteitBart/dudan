@@ -4,8 +4,8 @@ import { checkBaseline, checkLiveBinding, checkUpgrade } from "./apk-upgrade.mjs
 
 const shipped = {
   package: "nl.bartvandermeeren.aight",
-  versionName: "0.9.0-live.7",
-  versionCode: 66,
+  versionName: "0.9.0-live.8",
+  versionCode: 67,
   signerSHA256: "1".repeat(64),
   abi: ["arm64-v8a"],
   widgets: [
@@ -13,7 +13,7 @@ const shipped = {
     "nl.bartvandermeeren.dudan.data.TodayWidget",
   ],
 };
-const next = { ...shipped, versionName: "0.9.0-live.8", versionCode: 67 };
+const next = { ...shipped, versionName: "0.9.0-live.9", versionCode: 68 };
 
 test("the previous Live release upgrades with both widgets", () => {
   assert.deepEqual(checkUpgrade(shipped, next), { previous: shipped, candidate: next });
@@ -21,7 +21,7 @@ test("the previous Live release upgrades with both widgets", () => {
 
 test("an older public build cannot stand in for the latest private delivery", () => {
   assert.throws(() => checkBaseline({ ...shipped, versionCode: 55 }, 56), /Stale shipped APK/);
-  assert.throws(() => checkBaseline({ ...shipped, versionCode: 65 }, 67), /Stale shipped APK/);
+  assert.throws(() => checkBaseline({ ...shipped, versionCode: 66 }, 68), /Stale shipped APK/);
 });
 
 test("release keeps the exact static entry point loaded by WebRTC", () => {

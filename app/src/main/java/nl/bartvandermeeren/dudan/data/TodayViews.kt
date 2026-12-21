@@ -66,6 +66,26 @@ internal class TodayViews(
         return PendingIntent.getActivity(context, 0, intent, flags)
     }
 
+    private fun viewEvent(event: Appointment): PendingIntent {
+        val intent = TodayActivity.intent(context, feed.account).apply {
+            identifier = "today/event/${feed.account}/${event.eventId}/${event.start}"
+            putExtra("eventId", event.eventId)
+            putExtra("begin", event.start)
+        }
+        return PendingIntent.getActivity(context, 0, intent, flags)
+    }
+
+    private fun hide(brief: TodayBrief, item: String): PendingIntent {
+        val intent = Intent(context, TodayWidget::class.java).apply {
+            action = TodayWidget.HIDE
+            identifier = "today/hide/${feed.account}/${brief.revision}/$item"
+            putExtra("account", feed.account)
+            putExtra("revision", brief.revision)
+            putExtra("task", item)
+        }
+        return PendingIntent.getBroadcast(context, 0, intent, flags)
+    }
+
     private fun taskSheet(task: FocusTask): PendingIntent {
         val intent = TodayActivity.intent(context, feed.account).apply {
             identifier = "today/task/" + PushWakes.sha256("${feed.account}/${task.id}")
@@ -101,7 +121,8 @@ internal class TodayViews(
     }
 
     fun build(size: SizeF): RemoteViews {
-        val spec = todaySize(size.width, size.height, font, feed.brief?.tasks?.size, events.size)
+        val spec = todaySize(size.width, size.height, font, feed.brief?.tasks?.size, events.size,
+            showSignal = !feed.brief?.signal.isNullOrEmpty())
         if (spec.face) return face()
         return layout(R.layout.today).apply {
             removeAllViews(R.id.today_body)
@@ -129,7 +150,7 @@ internal class TodayViews(
         val split = spec.split
         return layout(if (split) R.layout.today_split else R.layout.today_stack).apply {
             val clock = DateFormat.getTimeFormat(context)
-            val brief = feed.brief?.takeIf { spec.signal }
+            val brief = feed.brief?.takeIf { spec.signal || spec.tasks > 0 }
             val entries = feed.entries.take(spec.messages)
             val heights = spec.heights(todaySpace(size.height, spec.bar), font, entries.size)
             removeAllViews(R.id.today_events)
@@ -141,12 +162,9 @@ internal class TodayViews(
             show(R.id.today_task_rule, brief != null)
             removeAllViews(R.id.today_tasks)
             if (brief != null) {
-                val inset = (12 * context.resources.displayMetrics.density).toInt()
-                addView(R.id.today_tasks, layout(R.layout.today_brief).apply {
-                    if (heights.signal < 68 * font) {
-                        height(R.id.today_brief, heights.signal)
-                        setViewPadding(R.id.today_brief, inset, 0, inset, 0)
-                    }
+                if (spec.signal) addView(R.id.today_tasks, layout(R.layout.today_brief).apply {
+                    height(R.id.today_brief, heights.signal)
+                    setOnClickPendingIntent(R.id.today_hide_signal, hide(brief, HIDE_SIGNAL))
                     val updated = clock.format(Date(brief.at))
                     val compact = heights.signal < 60 * font
                     show(R.id.today_updated, !compact)
@@ -163,6 +181,8 @@ internal class TodayViews(
                         height(R.id.today_task, heights.task)
                         setTextViewText(R.id.today_task_text, task.title)
                         setOnClickPendingIntent(R.id.today_task, taskSheet(task))
+                        setOnClickPendingIntent(R.id.today_hide_task, hide(brief, task.id))
+                        setContentDescription(R.id.today_hide_task, context.getString(R.string.today_hide_task, task.title))
                     })
                 }
             }
@@ -182,7 +202,8 @@ internal class TodayViews(
             setTextViewText(R.id.today_week, date.format(DateTimeFormatter.ofPattern("EEE", locale)))
             setTextViewText(R.id.today_day, date.dayOfMonth.toString())
             val compact = width < 230 * font
-            show(R.id.today_event_arrow, first && !compact)
+            show(R.id.today_options, first)
+            if (first) setOnClickPendingIntent(R.id.today_options, sheet(true))
             val title = event?.title?.ifBlank { text(R.string.today_event) }
                 ?: text(if (hint == R.string.today_connect) R.string.today_today else hint)
             val soon = first && pose == Pose.Meeting
@@ -203,7 +224,7 @@ internal class TodayViews(
             setTextViewText(R.id.today_event_time, detail)
             setTextColor(R.id.today_event_time, if (soon) 0xff70decb.toInt() else 0xffb4b4bc.toInt())
             height(R.id.today_event, room)
-            setOnClickPendingIntent(R.id.today_event, sheet(true))
+            setOnClickPendingIntent(R.id.today_event, event?.let(::viewEvent) ?: sheet(true))
         }
 
     private fun reply(row: InboxRow?, room: Float) = layout(R.layout.today_reply).apply {

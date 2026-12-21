@@ -142,8 +142,39 @@ class TodayWidgetTest {
         assertEquals("Local", list.tasks.single().text)
     }
 
+    @Test fun recurringCalendarTapsMatchBothTheEventAndItsOccurrence() {
+        val today = Appointment("Team", time, time + 60000, 42)
+        val tomorrow = today.copy(start = time + 86400000, end = time + 86460000)
+        val other = today.copy(eventId = 43)
+        val appointments = listOf(other, today, tomorrow)
+        assertEquals(tomorrow, appointments.occurrence(42, tomorrow.start))
+        assertEquals(today, appointments.occurrence(42, today.start))
+        assertNull(appointments.occurrence(43, tomorrow.start))
+        assertNull(appointments.occurrence(42, time - 1))
+    }
+
+    @Test fun dismissalsRemainLocalToOneBriefAndDoNotRemoveSiblingSuggestions() {
+        val first = FocusTask("first", "Review proposal")
+        val second = FocusTask("second", "Call design")
+        val brief = TodayBrief("source", time, listOf(first, second), "Budget due")
+        val saved = TodayList().hideSuggestion(brief.revision, first.id)
+        assertEquals(brief.copy(tasks = listOf(second)), brief.visibleSuggestions(saved.hidden))
+        val hidden = saved.hideSuggestion(brief.revision, HIDE_SIGNAL)
+        val restored = Json.decodeFromString<TodayList>(Json.encodeToString(hidden))
+        assertEquals(brief.copy(tasks = listOf(second), signal = ""), brief.visibleSuggestions(restored.hidden))
+        val spec = todaySize(264f, 260f, 1f, 1, showSignal = false)
+        assertFalse(spec.signal)
+        assertEquals(1, spec.tasks)
+        val all = hidden.hideSuggestion(brief.revision, second.id)
+        assertNull(brief.visibleSuggestions(all.hidden))
+        assertEquals(brief, brief.visibleSuggestions(null))
+        for (next in listOf(brief.copy(at = time + 1), brief.copy(source = "other"))) {
+            assertEquals(next, next.visibleSuggestions(all.hidden))
+        }
+    }
+
     @Test fun quietHoursAndMeetingWindowReturnToIdle() {
-        val event = Appointment("Call", time + MEETING_WINDOW, time + MEETING_WINDOW * 2)
+        val event = Appointment("Call", time + MEETING_WINDOW, time + MEETING_WINDOW * 2, 42)
         assertEquals(Pose.Idle, todayPose(now.minusSeconds(1), emptyList(), event))
         assertEquals(Pose.Meeting, todayPose(now, emptyList(), event))
         assertEquals(Pose.Idle, todayPose(now.plusMinutes(16), emptyList(), event))

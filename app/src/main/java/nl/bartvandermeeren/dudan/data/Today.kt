@@ -13,6 +13,7 @@ internal data class TodayList(
     val calendar: Boolean = false,
     val agentFirst: Boolean = true,
     val eventLimit: Int = 1,
+    val hidden: HiddenSuggestions? = null,
 ) {
     val phoneCalendar get() = calendar && !agentFirst
     val maxEvents get() = eventLimit.coerceIn(1, 3)
@@ -25,6 +26,24 @@ internal data class TodayList(
     // A replayed PendingIntent can complete the original task only, never toggle its replacement.
     fun check(id: String, done: Boolean) = copy(tasks = tasks.map { if (it.id == id) it.copy(done = done) else it })
 }
+
+// Only identifiers are saved. A new briefing can suggest the same task again.
+@Serializable
+internal data class HiddenSuggestions(val revision: String, val items: Set<String>)
+
+internal fun TodayList.hideSuggestion(revision: String, item: String): TodayList {
+    val previous = hidden?.takeIf { it.revision == revision }?.items.orEmpty()
+    return copy(hidden = HiddenSuggestions(revision, previous + item))
+}
+
+internal fun TodayBrief.visibleSuggestions(hidden: HiddenSuggestions?): TodayBrief? {
+    if (hidden == null || hidden.revision != revision) return this
+    val remaining = tasks.filterNot { it.id in hidden.items }
+    val line = if (HIDE_SIGNAL in hidden.items) "" else signal
+    return if (remaining.isEmpty() && line.isEmpty()) null else copy(tasks = remaining, signal = line)
+}
+
+internal const val HIDE_SIGNAL = "@signal"
 
 internal data class TodaySize(
     val messages: Int, val tasks: Int, val split: Boolean, val bar: Boolean, val signal: Boolean = false,
@@ -42,7 +61,7 @@ private const val REPLY_DP = 40f
 private const val BRIEF_DP = 48f
 
 internal fun todaySize(
-    width: Float, height: Float, font: Float, briefTasks: Int? = null, events: Int = 0,
+    width: Float, height: Float, font: Float, briefTasks: Int? = null, events: Int = 0, showSignal: Boolean = briefTasks != null,
 ): TodaySize {
     if (width < 175) return TodaySize(0, 0, false, false)
     val scale = font.coerceIn(1f, 1.6f)
@@ -53,7 +72,7 @@ internal fun todaySize(
     // Keep the date, briefing and an Inbox row. Alternate extra dates and tasks
     // so a longer agenda cannot consume the whole column on a compact launcher.
     var room = space - EVENT_DP - if (split) 0f else REPLY_DP
-    val signal = briefTasks != null && room >= BRIEF_DP
+    val signal = showSignal && room >= BRIEF_DP
     if (signal) room -= BRIEF_DP
     var extra = 0
     var tasks = 0
@@ -62,7 +81,7 @@ internal fun todaySize(
             extra++
             room -= EVENT_DP
         }
-        if (signal && tasks < briefTasks && room >= TASK_DP) {
+        if (tasks < (briefTasks ?: 0) && room >= TASK_DP) {
             tasks++
             room -= TASK_DP
         }
@@ -95,7 +114,10 @@ internal fun InboxRow.todayTitle(): String? = session?.title?.trim()?.takeUnless
     it.isBlank() || it.startsWith(TODAY_TAG) || it.contains("dudan://")
 }?.widgetText()
 
-internal data class Appointment(val title: String, val start: Long, val end: Long)
+internal data class Appointment(val title: String, val start: Long, val end: Long, val eventId: Long)
+internal fun List<Appointment>.occurrence(eventId: Long, begin: Long) =
+    find { it.eventId == eventId && it.start == begin }
+
 internal enum class Pose { Idle, Question, Meeting, Working, Reply, Sleep }
 
 internal fun todayPose(now: ZonedDateTime, chats: List<WidgetChat>, event: Appointment?): Pose {
