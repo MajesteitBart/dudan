@@ -246,6 +246,55 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun typingBeforeConfirmationReplansOnTheEditedScreenWithoutRepeatingInput() {
+        val blank = HelperFrame(activeWindow = "Notes", foregroundHwnd = 7, jpegB64 = "blank")
+        val edited = blank.copy(frameId = 2, jpegB64 = "edited")
+        val screens = mutableMapOf(0 to blank)
+        val base = FakeLiveHelper(frame = blank, framesByMonitor = screens)
+        val helper = object : LiveHelper by base {
+            override suspend fun typeText(text: String, gen: Long?) {
+                base.typeText(text, gen)
+                screens[0] = edited
+            }
+        }
+        journey(helper) { live, script, speech ->
+            val goal = "Write Agenda in the note and close the window"
+            script.responses.add("type \"Agenda\"\npress alt+f4\npress enter")
+            script.responses.add("press alt+f4")
+            script.responses.add("done \"Closed the note\"")
+            speech.finish(goal)
+            until { live.approval.value != null }
+            val request = live.approval.value!!
+            assertEquals("edited", request.frame?.jpegB64)
+            assertEquals(listOf("blank", "edited"), script.images.map { it.first() })
+            assertTrue(goal in script.plans.last())
+            assertFalse(base.actions.any { it.startsWith("press:") })
+            base._events.emit(HelperEvent.FrameChanged(edited))
+            live.submitApproval(request.id, "bevestig")
+            until { live.conversation.state.value.reply == "Closed the note" }
+            assertEquals(listOf("type:Agenda", "press:alt+f4"), base.actions.filter {
+                it.startsWith("type:") || it.startsWith("press:")
+            })
+        }
+    }
+
+    @Test fun aChangeDuringConfirmationStillStopsTheTask() {
+        val helper = FakeLiveHelper()
+        journey(helper) { live, script, speech ->
+            script.responses.add("click 100 200 \"Notes\"\npress alt+f4")
+            script.responses.add("press alt+f4")
+            speech.finish("Select the note and close its window")
+            until { live.approval.value != null }
+            val request = live.approval.value!!
+            helper._events.emit(HelperEvent.FrameChanged(request.frame!!.copy(foregroundHwnd = 99L)))
+            until { live.state.value.lastTelemetry?.cancelledReason == "approval TargetChanged" }
+            live.submitApproval(request.id, "bevestig")
+            assertNull(live.approval.value)
+            assertFalse(helper.actions.any { it.startsWith("press:") })
+            assertEquals(2, script.plans.size)
+        }
+    }
+
     @Test fun theStreamAndBothApprovalSnapshotsUseOneCaptureProfile() {
         val base = FakeLiveHelper(capabilities = setOf("uia"))
         base.uiElements.add(HelperUiElement(1, "To Sam", "edit"))
