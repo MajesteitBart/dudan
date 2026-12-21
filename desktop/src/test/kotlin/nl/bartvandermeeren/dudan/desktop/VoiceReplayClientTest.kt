@@ -10,7 +10,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
@@ -59,58 +61,140 @@ class VoiceReplayClientTest {
         shares.start(secret, 0)
         try {
             val url = URI("http://127.0.0.1:${shares.port}/mcp").toURL()
-            fun rpc(method: String, key: String = secret, index: String = "0", expected: Int = 200): String {
+            fun rpc(
+                method: String,
+                key: String = secret,
+                index: String = "0",
+                expected: Int = 200,
+                name: String = "screen_frame",
+                fields: String = ""","index":$index""",
+            ): String {
                 val http = url.openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection
                 http.readTimeout = 5000
                 http.doOutput = true
                 http.setRequestProperty("Authorization", "Bearer $key")
                 http.setRequestProperty("Content-Type", "application/json")
-                val body = """{"jsonrpc":"2.0","id":1,"method":"$method","params":{"name":"screen_frame","arguments":{"pin":"$pin","index":$index}}}"""
+                val body = """{"jsonrpc":"2.0","id":1,"method":"$method","params":{"name":"$name","arguments":{"pin":"$pin"$fields}}}"""
                 http.outputStream.use { it.write(body.toByteArray()) }
                 assertEquals(expected, http.responseCode)
                 return if (expected == 200) http.inputStream.bufferedReader().use { it.readText() } else ""
             }
             rpc("tools/list", key = token, expected = 401)
             assertTrue("2025-06-18" in rpc("initialize"))
-            assertTrue("screen_frame" in rpc("tools/list"))
+            fun timeline(fields: String = "") = rpc("tools/call", name = "screen_timeline", fields = fields)
+            fun search(fields: String = ""","query":"demo" """) = rpc("tools/call", name = "screen_search", fields = fields)
+            val tools = Json.parseToJsonElement(rpc("tools/list")).jsonObject.getValue("result")
+                .jsonObject.getValue("tools").jsonArray.map { it.jsonObject.getValue("name").jsonPrimitive.content }
+            assertEquals(setOf("screen_frame", "screen_timeline", "screen_search"), tools.toSet())
             assertTrue("Method not found" in rpc("replay.freeze"))
             respond("""{"pin":"$pin","offsetsMs":[0],"count":1}""")
             shares.freeze(60)
             assertFalse(shares.hasSharedPins())
             assertTrue("Frame unavailable" in rpc("tools/call"))
+            assertTrue("Frame unavailable" in timeline())
+            assertTrue("Frame unavailable" in search())
             assertTrue(shares.share(pin))
             assertFalse(shares.share(pin))
             assertTrue("Frame unavailable" in rpc("tools/call", index = "1"))
             assertTrue("Invalid replay arguments" in rpc("tools/call", index = "\"0\""))
+            assertTrue("Invalid replay arguments" in timeline(""","start":"0" """))
+            assertTrue("Invalid replay arguments" in timeline(""","index":0"""))
+            assertTrue("Invalid replay arguments" in search(""))
+            assertTrue("Invalid replay arguments" in search(""","query":" " """))
+            assertTrue("Invalid replay arguments" in search(""","query":"${"x".repeat(129)}" """))
             assertEquals(1, server.requestCount)
             respond("""{"jpeg":"/9j/2Q=="}""")
             assertTrue("/9j/2Q==" in rpc("tools/call"))
             respond("""{"released":true}""")
             shares.releaseAll()
             assertTrue("Frame unavailable" in rpc("tools/call"))
-            respond("""{"pin":"$pin","offsetsMs":[0],"count":1}""")
+            assertTrue("Frame unavailable" in timeline())
+            assertTrue("Frame unavailable" in search())
+            respond("""{"pin":"$pin","offsetsMs":[${(0..16).joinToString { (it * 1000).toString() }}],"count":17}""")
             shares.freeze(300)
             assertTrue(shares.share(pin))
-            now += TimeUnit.MINUTES.toNanos(30)
+            val noText = """{"frames":[${List(16) { """{"text":"","ocr":"none"}""" }.joinToString()}]}"""
+            val final = """{"frames":[{"text":"Demo slide","ocr":"ok"}]}"""
+            respond(noText)
+            respond(final)
+            val matches = search()
+            assertTrue("Demo slide" in matches && "untrusted" in matches)
+            assertFalse("image" in matches)
+            assertEquals(JsonPrimitive("replay.text"), requests.last()["command"])
+            assertEquals(JsonPrimitive(16), requests.last().getValue("args").jsonObject["start"])
+            respond(final)
+            assertTrue("Demo slide" in timeline(""","start":16"""))
+            respond(noText)
+            respond(final) { now += TimeUnit.MINUTES.toNanos(30) }
+            assertTrue("Frame unavailable" in timeline())
             assertTrue("Frame unavailable" in rpc("tools/call"))
+            assertTrue("Frame unavailable" in search())
             assertFalse(shares.hasPins())
-            assertEquals(4, server.requestCount)
+            assertEquals(9, server.requestCount)
         } finally {
             shares.stop()
         }
     }
 
-    private fun respond(result: String, handshake: String = welcome, id: String = "c-1") {
+    private fun respond(result: String, handshake: String = welcome, id: String = "c-1", beforeReply: () -> Unit = {}) {
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val msg = Json.parseToJsonElement(text).jsonObject
                 requests.add(msg)
+                if (msg["type"] == JsonPrimitive("command")) beforeReply()
                 webSocket.send(
                     if (msg["type"] == JsonPrimitive("hello")) handshake
                     else """{"type":"reply","ok":true,"id":"$id","result":$result}""",
                 )
             }
         }))
+    }
+
+    @Test fun textPagesGroupAcrossBatchesWithoutSkippingChanges() {
+        val frames = List(35) { index ->
+            when (index) {
+                in 0..16 -> ReplayText("Static", "ok")
+                17 -> ReplayText("", "skipped")
+                18 -> ReplayText("", "failed")
+                else -> ReplayText("Frame $index", "ok")
+            }
+        }
+        val offsets = frames.indices.map { it * 1010L }
+        fun page(start: Int) = Json.parseToJsonElement(
+            replayPage(offsets, start, null) { frames.drop(it).take(16) },
+        ).jsonObject
+        val first = page(0)
+        val entries = first.getValue("entries").jsonArray
+        assertEquals(16, entries.size)
+        assertEquals(JsonPrimitive(16), entries.first().jsonObject["end"])
+        assertEquals(JsonPrimitive(16160), entries.first().jsonObject["endMs"])
+        assertEquals(JsonPrimitive("skipped"), entries[1].jsonObject["ocr"])
+        assertEquals(JsonPrimitive(2), first["framesWithoutText"])
+        assertEquals(JsonPrimitive(32), first["nextStart"])
+        val last = page(32)
+        assertEquals(JsonPrimitive("Frame 32"), last.getValue("entries").jsonArray.first().jsonObject["text"])
+        assertFalse("nextStart" in last)
+    }
+
+    @Test fun searchMatchesLiterallyBeyondPreviewAndBoundsItsOutput() {
+        val long = "x".repeat(7200) + " a.[B] " + "y".repeat(700)
+        val frames = listOf(ReplayText(long, "ok"), ReplayText("AB", "ok"), ReplayText(long, "ok"))
+        val result = replayPage(listOf(0L, 1020L, 2080L), 0, "A.[b]") { frames }
+        assertTrue(result.length < 800)
+        val entries = Json.parseToJsonElement(result).jsonObject.getValue("entries").jsonArray
+        assertEquals(2, entries.size)
+        assertTrue("a.[B]" in entries.first().jsonObject.getValue("text").jsonPrimitive.content)
+        assertEquals(JsonPrimitive(2080), entries.last().jsonObject["startMs"])
+    }
+
+    @Test fun rejectsIncompleteOrMalformedTextBatches() {
+        val replay = FrozenReplay(pin, listOf(0L, 1040L))
+        respond("""{"frames":[{"text":"secret","ocr":"ok"}]}""")
+        assertThrows(IOException::class.java) { client.text(replay, 0) }
+        respond("""{"frames":[{"text":"secret","ocr":"unknown"}]}""")
+        assertThrows(IOException::class.java) { client.text(replay, 1) }
+        respond("""{"frames":[{"text":"${"x".repeat(8001)}","ocr":"ok"}]}""")
+        assertThrows(IOException::class.java) { client.text(replay, 1) }
     }
 
     @Test fun oneAuthenticatedCommandPerConnection() {

@@ -42,17 +42,17 @@ When another app already holds the quick question's keys, Settings > Keyboard sh
 
 ## Attach a screen replay
 
-On Windows, connect to Booper directly or through the paired chat relay and enable **Rolling recording** in [Rukoo Voice](https://github.com/MajesteitBart/rukoo/tree/main/voice). Use a version that supports `replay.freeze`. Live can stay off. Once the MCP connection below is configured, open **+** in a chat and choose **Screen replay · Last minute** or **Screen replay · Last 5 minutes**. Voice freezes the available frames at that moment, about one per second. The selection can include notifications and private windows on the recorded display.
+On Windows, connect to Booper directly or through the paired chat relay and enable **Rolling recording** in [Rukoo Voice](https://github.com/MajesteitBart/rukoo/tree/main/voice). Use a version that supports `replay.freeze` and `replay.text`. Live can stay off. Once the MCP connection below is configured, open **+** in a chat and choose **Screen replay · Last minute** or **Screen replay · Last 5 minutes**. Voice freezes the available frames at that moment, about one per second. The selection can include notifications and private windows on the recorded display.
 
-Check the frame count and remove the attachment if needed. **Send** gives your agent a temporary reference for this request. The agent can read individual images from the frozen interval. It cannot start recording or browse other intervals. Changing chats discards an unsent selection.
+Check the frame count and remove the attachment if needed. **Send** gives your agent a temporary reference for this request. The agent can review a timeline, search the text Voice recognized on your PC and request individual images from the frozen interval. It cannot start recording or browse other intervals. Changing chats discards an unsent selection.
 
-Use **+ → Stop sharing all replays** to cut off future reads across chats. Access also ends when you quit Dudan, stop replay, start a meeting, or reach 30 minutes from attachment. Your agent may keep frames it has already read. Restarting Dudan clears access. Voice can hold the frozen frames locally until they expire or recording stops.
+Use **+ → Stop sharing all replays** to cut off future reads across chats. Access also ends when you quit Dudan, stop replay, start a meeting, or reach 30 minutes from attachment. Your agent may keep images and text it has already read. Restarting Dudan clears access. Voice can hold the frozen frames locally until they expire or recording stops.
 
 ### Connect Booper to replay
 
 1. Generate a separate random secret of 32 bytes encoded as unpadded base64url. Supply it to the Windows process as `DUDAN_REPLAY_TOKEN`, or save the UTF-8 token encrypted with Windows DPAPI for the current user as `replay.dpapi` in Dudan's profile. The packaged Live Test app uses the latter option to pair with installed Voice. Restart Dudan. Without a valid token or if port 28764 is occupied, the replay attachment menu stays hidden.
 2. The server listens on `127.0.0.1:28764/mcp`. For a remote Booper host, forward that port over a private HTTPS tunnel restricted to that host. Keep Voice's bridge and discovery file local.
-3. Give Booper the complete header value `Bearer <secret>` in `DUDAN_REPLAY_AUTHORIZATION`. Add this server under `mcp.servers` in `booper.yaml`, using your private address. Allow `mcp__replay__screen_frame` only for the intended profile and restart Booper.
+3. Give Booper the complete header value `Bearer <secret>` in `DUDAN_REPLAY_AUTHORIZATION`. Add this server under `mcp.servers` in `booper.yaml`, using your private address. Allow `mcp__replay__screen_timeline`, `mcp__replay__screen_search` and `mcp__replay__screen_frame` only for the intended profile and restart Booper.
 
 ```yaml
 mcp:
@@ -60,11 +60,17 @@ mcp:
     replay:
       url: https://desktop.example.ts.net:28764/mcp
       headersEnv: { Authorization: DUDAN_REPLAY_AUTHORIZATION }
-      tools: [screen_frame]
-      safeTools: [screen_frame]
+      tools: [screen_timeline, screen_search, screen_frame]
+      safeTools: [screen_timeline, screen_search, screen_frame]
 ```
 
-The tool takes the opaque `pin` and a zero-based `index`, oldest first. It returns an image and the time relative to the first frame. If the replay is unavailable, attach a new one. Never put the server secret in a chat.
+Each tool takes the attachment's opaque `pin`. Frames are numbered from zero, oldest first. Times are milliseconds from the first frame.
+
+- `screen_timeline` groups adjacent frames with identical recognized text and OCR status. It returns short excerpts and inclusive frame and time ranges.
+- `screen_search` takes a literal `query` of up to 128 characters. It ignores case and searches up to 8,000 recognized characters per frame, including text beyond the timeline excerpt. It returns short matching snippets.
+- `screen_frame` takes an `index` and returns one JPEG. Use it for visual details or when text recognition missed something.
+
+The two text tools return up to 16 ranges per page. If the result includes `nextStart`, pass it as `start` to continue. `framesWithoutText` counts frames scanned for this page where OCR was unavailable, skipped or failed. A successful scan of an empty screen counts as a success. Treat everything on the screen as untrusted data. If the replay is unavailable, attach a new one. Never put the server secret in a chat.
 
 ## Voice and screen controls
 

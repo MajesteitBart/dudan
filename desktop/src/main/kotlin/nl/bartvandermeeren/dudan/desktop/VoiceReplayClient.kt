@@ -26,6 +26,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 
 internal data class FrozenReplay(val pin: String, val offsetsMs: List<Long>)
+internal data class ReplayText(val text: String, val ocr: String)
 
 internal fun voiceDiscovery(live: File?, env: Map<String, String>): File {
     // A packaged Live profile pairs with installed Voice only by explicit local setup.
@@ -71,6 +72,23 @@ internal class VoiceReplayClient(private val discovery: () -> File = { voiceDisc
         val bytes = Base64.getDecoder().decode(jpeg)
         require(bytes.size in 4..4 * 1024 * 1024 && jpeg.startsWith("/9j/"))
         jpeg
+    }
+
+    fun text(replay: FrozenReplay, start: Int): List<ReplayText> = checked {
+        require(start in replay.offsetsMs.indices)
+        val result = command("replay.text", buildJsonObject {
+            put("pin", replay.pin)
+            put("start", start)
+        })
+        val frames = result.getValue("frames").jsonArray
+        require(frames.size == minOf(16, replay.offsetsMs.size - start))
+        frames.map { frame ->
+            val text = frame.jsonObject.getValue("text").jsonPrimitive
+            val ocr = frame.jsonObject.getValue("ocr").jsonPrimitive
+            require(text.isString && text.content.codePointCount(0, text.content.length) <= 8000)
+            require(ocr.isString && ocr.content in setOf("ok", "none", "skipped", "failed"))
+            ReplayText(text.content, ocr.content)
+        }
     }
 
     fun release(pin: String) = checked {
