@@ -133,11 +133,41 @@ object Shortcuts {
     /**
      * The combo each action has: its own when the user set one (none counts), else the default. One with
      * Command, in a profile that came from a Mac, is none on another system: no key there can press it.
+     *
+     * On a Mac one action can lose its keys to another that has them too, see [rank]. It then has none, and
+     * what's saved stays as it is. Everywhere else both keep them. A Mac has no calls yet, so a call has no
+     * keys there, and keys saved for one on Windows are free for any other action.
      */
-    fun resolve(saved: Map<String, String>, os: HostOs = HostOs.current): Map<ShortcutAction, KeyCombo?> =
+    fun resolve(saved: Map<String, String>, os: HostOs = HostOs.current): Map<ShortcutAction, KeyCombo?> {
+        val wanted = wanted(saved, os)
+        if (os != HostOs.MacOS) return wanted
+        return wanted.mapValues { (action, keys) -> keys.takeIf { wanted.none { (other, its) -> its == keys && rank(other, saved) < rank(action, saved) } } }
+    }
+
+    /** The keys that actions lost to another in [resolve], so Settings can say which one has them. */
+    fun lost(saved: Map<String, String>, os: HostOs = HostOs.current): Map<ShortcutAction, KeyCombo> {
+        val resolved = resolve(saved, os)
+        return buildMap { wanted(saved, os).forEach { (action, keys) -> if (keys != null && resolved[action] == null) put(action, keys) } }
+    }
+
+    /** What each action would have if no other had the same keys. */
+    private fun wanted(saved: Map<String, String>, os: HostOs): Map<ShortcutAction, KeyCombo?> =
         ShortcutAction.entries.associateWith { action ->
-            if (action.id in saved) KeyCombo.parse(saved.getValue(action.id))?.takeUnless { it.meta && os != HostOs.MacOS } else action.defaultFor(os)
+            if (action == ShortcutAction.Call && os == HostOs.MacOS) null
+            else if (action.id in saved) KeyCombo.parse(saved.getValue(action.id))?.takeUnless { it.meta && os != HostOs.MacOS } else action.defaultFor(os)
         }
+
+    /**
+     * Who keeps the same keys on a Mac: the lowest, or both when equal. A saved choice goes before a default.
+     * The quick question and read aloud came to the Mac after the rest, in that order. Until then their keys,
+     * saved in a profile from Windows, were free there, so whoever has them now was given them later.
+     */
+    private fun rank(action: ShortcutAction, saved: Map<String, String>): Int = when {
+        action.id !in saved -> 3
+        action == ShortcutAction.ReadAloud -> 2
+        action == ShortcutAction.QuickAsk -> 1
+        else -> 0
+    }
 
     /**
      * Whether [combo] can do [action] next to the [current] shortcuts. Shortcuts that work while typing need

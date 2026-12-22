@@ -172,6 +172,22 @@ class DesktopSettingsTest {
         assertEquals("Ctrl+Shift+T", DesktopSettings(dir).prefs.value.shortcut(ShortcutAction.NewChat).toString())
     }
 
+    /** What happens to the default they are differs per system; the file and the user's own choices don't. */
+    @Test
+    fun aChoiceOnAnotherActionsDefaultStaysInTheFileAsItIs() = runBlocking {
+        val taken = ShortcutAction.NewChat.defaultFor(HostOs.current)!!
+        File(dir, "settings.json").writeText("""{"shortcuts": {"settings": "$taken"}}""")
+        val store = DesktopSettings(dir)
+        assertEquals(taken, store.prefs.value.shortcut(ShortcutAction.OpenSettings))
+        assertEquals(taken.takeIf { HostOs.current != HostOs.MacOS }, store.prefs.value.shortcut(ShortcutAction.NewChat))
+        store.setTextScale(1.2f)
+        assertEquals("""{"settings":"$taken"}""", savedShortcuts())
+        // Asked for by name, the default comes back, next to the other choice.
+        store.setShortcut(ShortcutAction.NewChat, taken)
+        val again = DesktopSettings(dir).prefs.value
+        listOf(ShortcutAction.OpenSettings, ShortcutAction.NewChat).forEach { assertEquals(taken, again.shortcut(it)) }
+    }
+
     @Test
     fun aQuickQuestionShortcutSwitchedOffBeforeStaysOffUntilKeysAreSet() = runBlocking {
         // The version before shortcuts could change had an on/off switch.

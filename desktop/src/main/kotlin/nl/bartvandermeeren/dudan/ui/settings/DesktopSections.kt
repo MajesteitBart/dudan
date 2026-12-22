@@ -52,6 +52,7 @@ import nl.bartvandermeeren.dudan.desktop.KeyCombo
 import nl.bartvandermeeren.dudan.desktop.ShortcutAction
 import nl.bartvandermeeren.dudan.desktop.ShortcutKey
 import nl.bartvandermeeren.dudan.desktop.ShortcutProblem
+import nl.bartvandermeeren.dudan.desktop.Shortcuts
 import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
@@ -177,6 +178,11 @@ fun ShortcutsSection(vm: MainViewModel, settings: AppSettings, shortcutTaken: Bo
                     Notice(stringResource(Res.string.desktop_quick_ask_taken, combo.label(os)), Palette.SparkAmber)
                 }
                 if (vm.recording == action) RecordingHint(vm, action, os)
+                // The row says None; this says who has its keys.
+                prefs.shortcutsLost[action]?.takeIf { vm.recording != action }?.let { keys ->
+                    val owner = Shortcuts.owner(keys, prefs.shortcuts)?.let { stringResource(it.title) }.orEmpty()
+                    Notice(stringResource(Res.string.desktop_shortcut_in_use, keys.label(os), owner), Palette.SparkAmber)
+                }
             }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {

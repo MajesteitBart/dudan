@@ -32,7 +32,7 @@ internal val CommandKey = if (HostOs.current == HostOs.MacOS) Key.MetaLeft else 
 @Suppress("UNCHECKED_CAST")
 internal fun DesktopSettings.useShortcuts(os: HostOs, saved: Map<String, String> = emptyMap()) {
     val prefs = DesktopSettings::class.java.getDeclaredField("_prefs").apply { isAccessible = true }.get(this) as MutableStateFlow<DesktopPrefs>
-    prefs.value = prefs.value.copy(shortcuts = Shortcuts.resolve(saved, os))
+    prefs.value = prefs.value.copy(shortcuts = Shortcuts.resolve(saved, os), shortcutsLost = Shortcuts.lost(saved, os))
 }
 
 /** The prompt bar: the text field on a chat besides any search field. */

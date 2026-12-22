@@ -5,10 +5,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.unit.dp
 import java.awt.event.KeyEvent
@@ -19,13 +25,19 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import nl.bartvandermeeren.dudan.desktop.platform.HostOs
+import nl.bartvandermeeren.dudan.desktop.platform.PlatformFeatures
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.settings.ShortcutsSection
 import nl.bartvandermeeren.dudan.ui.settings.label
 import nl.bartvandermeeren.dudan.ui.theme.DudanTheme
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /** How Settings shows shortcuts, in the words and signs of each system. */
@@ -102,6 +114,85 @@ class ShortcutSettingsTest {
             runOnIdle { vm.record(KeyEvent.VK_F2, ctrl = false, alt = false, shift = false, os = os) }
             waitForText(global, substring = false)
             shot(shot)
+        }
+    }
+
+    @Composable
+    private fun Page(vm: MainViewModel, os: HostOs) = DudanTheme {
+        val settings by vm.settings.collectAsState()
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+            ShortcutsSection(vm, settings, shortcutTaken = false, os = os)
+        }
+    }
+
+    /**
+     * A profile from Windows with Ctrl+Alt+J for [late]. On a Mac that doesn't have [late] yet the user gives those
+     * keys to Settings, and then a version comes that does have it.
+     */
+    private fun upgradeOnAMac(late: ShortcutAction, row: String, shot: String) {
+        Locale.setDefault(Locale.US)
+        val file = File(dir, "settings.json").apply { writeText("""{"shortcuts": {"${late.id}": "Ctrl+Alt+J"}}""") }
+        fun saved() = Json.parseToJsonElement(file.readText()).jsonObject.getValue("shortcuts").jsonObject.mapValues { it.value.jsonPrimitive.content }
+        val store = DesktopSettings(dir)
+        val before = MainViewModel(store, scope, PlatformFeatures.of(HostOs.Other)).apply { shortcutSupported = false }
+        before.startRecording(ShortcutAction.OpenSettings)
+        before.record(KeyEvent.VK_J, ctrl = true, alt = true, shift = false, os = HostOs.MacOS)
+        assertNull(before.recordingProblem)
+        val both = mapOf(late.id to "Ctrl+Alt+J", "settings" to "Ctrl+Alt+J")
+        val until = System.currentTimeMillis() + 5_000
+        while (saved() != both && System.currentTimeMillis() < until) Thread.sleep(10)
+        assertEquals(both, saved())
+
+        val vm = MainViewModel(store, scope, PlatformFeatures.of(HostOs.Windows)).apply { shortcutSupported = true }
+        store.useShortcuts(HostOs.MacOS, saved())
+        assertNull(vm.prefs.value.shortcut(late))
+        assertEquals(ShortcutAction.OpenSettings, vm.shortcutFor(KeyEvent.VK_J, ctrl = true, alt = true, shift = false))
+        var os by mutableStateOf(HostOs.MacOS)
+        lateinit var notice: State<String>
+        runDesktopComposeUiTest(width = 720, height = 900) {
+            setContent {
+                Page(vm, os)
+                notice = rememberTrayNotice(vm, os)
+            }
+            onNodeWithContentDescription("Settings: ⌃⌥J").assertExists()
+            onNodeWithContentDescription("$row: None").assertExists()
+            onNodeWithText("⌃⌥J already does: Settings.").assertExists()
+            runOnIdle { assertFalse(notice.value, "⌃⌥J" in notice.value) }
+            shot(shot)
+            // On Windows both have the keys, as before, and nothing is said about it.
+            runOnIdle {
+                os = HostOs.Windows
+                store.useShortcuts(HostOs.Windows, saved())
+            }
+            onNodeWithContentDescription("Settings: Ctrl+Alt+J").assertExists()
+            onNodeWithContentDescription("$row: Ctrl+Alt+J").assertExists()
+            onNodeWithText("Ctrl+Alt+J already does", substring = true).assertDoesNotExist()
+        }
+        assertEquals(both, saved())
+    }
+
+    @Test
+    fun aMacLeavesTheQuickQuestionWithoutKeysThatWereGivenAway() = upgradeOnAMac(ShortcutAction.QuickAsk, "Ask a quick question", "shortcuts-mac-quick-ask-lost")
+
+    @Test
+    fun aMacLeavesReadAloudWithoutKeysThatWereGivenAway() = upgradeOnAMac(ShortcutAction.ReadAloud, "Read the latest reply aloud, or stop", "shortcuts-mac-read-aloud-lost")
+
+    /** A Mac where Shift+Cmd+U opened Settings before read aloud, which has it by default, came to it. */
+    @Test
+    fun aDefaultThatAnotherShortcutTookShowsAsNone() {
+        Locale.setDefault(Locale.US)
+        val vm = MainViewModel(store, scope, PlatformFeatures.of(HostOs.Windows))
+        store.useShortcuts(HostOs.MacOS, mapOf("settings" to "Shift+Cmd+U"))
+        assertEquals(ShortcutAction.OpenSettings, vm.shortcutFor(KeyEvent.VK_U, ctrl = false, alt = false, shift = true, meta = true))
+        assertNull(vm.shortcutFor(KeyEvent.VK_COMMA, ctrl = false, alt = false, shift = false, meta = true))
+        runDesktopComposeUiTest(width = 720, height = 900) {
+            setContent {
+                Page(vm, HostOs.MacOS)
+            }
+            onNodeWithContentDescription("Settings: ⇧⌘U").assertExists()
+            onNodeWithContentDescription("Read the latest reply aloud, or stop: None").assertExists()
+            onNodeWithText("⇧⌘U already does: Settings.").assertExists()
+            onNodeWithContentDescription("New chat: ⌘N").assertExists()
         }
     }
 

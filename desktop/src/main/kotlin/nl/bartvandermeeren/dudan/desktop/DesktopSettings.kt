@@ -55,6 +55,8 @@ data class DesktopPrefs(
     val textScale: Float = 1f,
     /** Every action's combo; null is none. */
     val shortcuts: Map<ShortcutAction, KeyCombo?> = Shortcuts.resolve(emptyMap()),
+    /** The keys an action would have if another didn't have them. */
+    val shortcutsLost: Map<ShortcutAction, KeyCombo> = emptyMap(),
     val threadSort: ThreadSort = ThreadSort.Activity,
     /** Read each new answer aloud as it comes in. */
     val readAloud: Boolean = false,
@@ -356,11 +358,16 @@ class DesktopSettings(val dir: File = defaultDir(), val secrets: SecretProtector
     suspend fun setUploadUrl(url: String) = edit { it.copy(uploadUrl = url.trim()) }
     suspend fun setReduceTransparency(value: Boolean) = edit { it.copy(reduceTransparency = value) }
     suspend fun setShowAllChannels(value: Boolean) = edit { it.copy(showAllChannels = value) }
-    /** Sets [action]'s combo; null is none. The default isn't saved, so a later version can change it. */
+    /**
+     * Sets [action]'s combo; null is none. The default isn't saved, so a later version can change it, unless
+     * another action took those keys: then only a saved choice brings them back.
+     */
     suspend fun setShortcut(action: ShortcutAction, combo: KeyCombo?) = edit {
         val rest = it.shortcuts - action.id
+        // No keys is saved unless that is the default anyway, as for a call: they may be no keys only because another action has them.
+        val unchanged = if (combo == null) action.defaultFor(HostOs.current) == null else combo == Shortcuts.resolve(rest)[action]
         it.copy(
-            shortcuts = if (combo == action.defaultFor(HostOs.current)) rest else rest + (action.id to (combo?.toString() ?: "")),
+            shortcuts = if (unchanged) rest else rest + (action.id to (combo?.toString() ?: "")),
             // Any choice for the quick question replaces the old on/off switch.
             quickAskShortcut = it.quickAskShortcut || action == ShortcutAction.QuickAsk,
         )
@@ -438,6 +445,7 @@ class DesktopSettings(val dir: File = defaultDir(), val secrets: SecretProtector
         return DesktopPrefs(
             textScale = textScale.takeIf { it in TEXT_SCALES } ?: 1f,
             shortcuts = Shortcuts.resolve(saved),
+            shortcutsLost = Shortcuts.lost(saved),
             threadSort = ThreadSort.fromId(threadSort),
             readAloud = readAloud,
             callApprovals = callApprovals,

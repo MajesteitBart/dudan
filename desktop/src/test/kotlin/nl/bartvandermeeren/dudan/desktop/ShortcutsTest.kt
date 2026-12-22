@@ -110,6 +110,118 @@ class ShortcutsTest {
         assertEquals("Ctrl+S", resolved[ShortcutAction.SettleChat].toString())
     }
 
+    /** As when a new version turns on read aloud or adds a shortcut whose keys the user already gave to something else. */
+    @Test
+    fun onAMacASavedChoiceWinsOverAnotherActionsDefault() {
+        val withDefaults = ShortcutAction.entries.filter { it.defaultFor(HostOs.MacOS) != null }
+        for (displaced in withDefaults) for (action in ShortcutAction.entries - displaced - ShortcutAction.Call) {
+            val keys = displaced.defaultFor(HostOs.MacOS)!!
+            val saved = mapOf(action.id to keys.toString())
+            val resolved = Shortcuts.resolve(saved, HostOs.MacOS)
+            assertEquals("$action on the keys of $displaced", macDefaults + (action to keys) + (displaced to null), resolved)
+            assertEquals(action, Shortcuts.owner(keys, resolved))
+            assertEquals(mapOf(displaced to keys), Shortcuts.lost(saved, HostOs.MacOS))
+            assertEquals(mapOf(action.id to keys.toString()), saved)
+            // Other keys for the first give the second its default back.
+            assertEquals(keys, Shortcuts.resolve(mapOf(action.id to "Ctrl+F9"), HostOs.MacOS)[displaced])
+        }
+    }
+
+    @Test
+    fun onlyAnotherActionsSavedKeysTakeADefaultOnAMac() {
+        // Two choices on the same keys both stay, the default itself included.
+        val both = Shortcuts.resolve(mapOf("settings" to "Cmd+K", "search_chats" to "Cmd+K", "new_chat" to "Cmd+T", "settle_chat" to "Cmd+T"), HostOs.MacOS)
+        listOf(ShortcutAction.OpenSettings, ShortcutAction.SearchChats).forEach { assertEquals("Cmd+K", both[it].toString()) }
+        listOf(ShortcutAction.NewChat, ShortcutAction.SettleChat).forEach { assertEquals("Cmd+T", both[it].toString()) }
+        // No keys, unknown ones and an action this version doesn't have take nothing.
+        val none = Shortcuts.resolve(mapOf("settings" to "", "new_chat" to "Cmd+Hyper", "later" to "Shift+Cmd+U"), HostOs.MacOS)
+        assertEquals(macDefaults + (ShortcutAction.OpenSettings to null) + (ShortcutAction.NewChat to null), none)
+    }
+
+    /** Their keys, saved on Windows, were free on a Mac that didn't have them yet. */
+    @Test
+    fun onAMacTheQuickQuestionAndReadAloudLoseSavedKeysToWhoeverHasThemToo() {
+        val keys = KeyCombo(ShortcutKey.J, ctrl = true, alt = true)
+        fun saved(vararg actions: ShortcutAction) = actions.associate { it.id to keys.toString() }
+        val late = listOf(ShortcutAction.QuickAsk, ShortcutAction.ReadAloud)
+        for (action in ShortcutAction.entries - late - ShortcutAction.Call) {
+            for (returning in late) for (saved in listOf(saved(returning, action), saved(action, returning))) {
+                assertEquals("$returning and $action", macDefaults + (action to keys) + (returning to null), Shortcuts.resolve(saved, HostOs.MacOS))
+                assertEquals(mapOf(returning to keys), Shortcuts.lost(saved, HostOs.MacOS))
+            }
+            val three = saved(ShortcutAction.QuickAsk, ShortcutAction.ReadAloud, action)
+            assertEquals(macDefaults + (action to keys) + late.associateWith { null }, Shortcuts.resolve(three, HostOs.MacOS))
+        }
+        // Read aloud came last, so it gives way to the quick question.
+        assertEquals(mapOf(ShortcutAction.ReadAloud to keys), Shortcuts.lost(saved(ShortcutAction.QuickAsk, ShortcutAction.ReadAloud), HostOs.MacOS))
+        // With the keys to itself, each has what was saved.
+        late.forEach { assertEquals(macDefaults + (it to keys), Shortcuts.resolve(saved(it), HostOs.MacOS)) }
+    }
+
+    /** Keys saved for a call in a profile from Windows, where calls are. A Mac has none, so they hold nothing there. */
+    @Test
+    fun onAMacASavedCallTakesNoKeysFromAnotherAction() {
+        val keys = KeyCombo(ShortcutKey.J, ctrl = true, alt = true)
+        for (saved in listOf(mapOf("call" to "Ctrl+Alt+J", "quick_ask" to "Ctrl+Alt+J"), mapOf("quick_ask" to "Ctrl+Alt+J", "call" to "Ctrl+Alt+J"))) {
+            assertEquals(macDefaults + (ShortcutAction.QuickAsk to keys), Shortcuts.resolve(saved, HostOs.MacOS))
+            assertEquals(emptyMap<ShortcutAction, KeyCombo>(), Shortcuts.lost(saved, HostOs.MacOS))
+            // On Windows both keep them, as they always did.
+            assertEquals(defaults + (ShortcutAction.QuickAsk to keys) + (ShortcutAction.Call to keys), Shortcuts.resolve(saved, HostOs.Windows))
+        }
+        for (action in ShortcutAction.entries.filter { it.defaultFor(HostOs.MacOS) != null }) {
+            val taken = mapOf("call" to action.defaultFor(HostOs.MacOS).toString())
+            assertEquals("a call on the default of $action", macDefaults, Shortcuts.resolve(taken, HostOs.MacOS))
+        }
+        // Alone it has no keys either, and its keys are free to record for another action.
+        val alone = Shortcuts.resolve(mapOf("call" to "Ctrl+Alt+J"), HostOs.MacOS)
+        assertEquals(macDefaults, alone)
+        assertNull(Shortcuts.problem(ShortcutAction.QuickAsk, keys, alone, HostOs.MacOS))
+        assertEquals(keys, Shortcuts.resolve(mapOf("call" to "Ctrl+Alt+J"), HostOs.Windows)[ShortcutAction.Call])
+    }
+
+    /**
+     * A profile that goes from Windows to a Mac and back. The keys saved for a call are free on a Mac, so a local
+     * action can get them there, and the call's entry stays saved. Back on Windows both have the keys, as on main.
+     */
+    @Test
+    fun keysSavedForACallAndGivenToALocalActionOnAMacAreHeldByBothBackOnWindows() {
+        val keys = KeyCombo(ShortcutKey.J, ctrl = true, alt = true)
+        val fromWindows = mapOf(ShortcutAction.Call.id to keys.toString())
+        assertEquals(defaults + (ShortcutAction.Call to keys), Shortcuts.resolve(fromWindows, HostOs.Windows))
+        for (action in ShortcutAction.entries.filter { !it.global }) {
+            // On a Mac the call has no keys, so recording them for a local action finds them free.
+            val onMac = Shortcuts.resolve(fromWindows, HostOs.MacOS)
+            assertNull(onMac[ShortcutAction.Call])
+            assertNull("$action", Shortcuts.problem(action, keys, onMac, HostOs.MacOS))
+            val saved = fromWindows + (action.id to keys.toString())
+            assertEquals("$action on a Mac", macDefaults + (action to keys), Shortcuts.resolve(saved, HostOs.MacOS))
+            assertEquals(emptyMap<ShortcutAction, KeyCombo>(), Shortcuts.lost(saved, HostOs.MacOS))
+            // Back on Windows both entries are there, and both resolve to the keys, without a lost one to warn about.
+            assertEquals(mapOf("call" to "Ctrl+Alt+J", action.id to "Ctrl+Alt+J"), saved)
+            assertEquals("$action back on Windows", defaults + (ShortcutAction.Call to keys) + (action to keys), Shortcuts.resolve(saved, HostOs.Windows))
+            assertEquals(emptyMap<ShortcutAction, KeyCombo>(), Shortcuts.lost(saved, HostOs.Windows))
+        }
+    }
+
+    @Test
+    fun onWindowsTwoSavedChoicesOnTheSameKeysBothStay() {
+        val keys = KeyCombo(ShortcutKey.J, ctrl = true, alt = true)
+        for (os in listOf(HostOs.Windows, HostOs.Other)) for (one in ShortcutAction.entries) for (other in ShortcutAction.entries - one) {
+            val saved = mapOf(one.id to keys.toString(), other.id to keys.toString())
+            assertEquals("$os: $one and $other", defaults + (one to keys) + (other to keys), Shortcuts.resolve(saved, os))
+            assertEquals(emptyMap<ShortcutAction, KeyCombo>(), Shortcuts.lost(saved, os))
+        }
+    }
+
+    /** Only a settings file changed by hand has this there, and it has always meant that both keep the keys. */
+    @Test
+    fun onWindowsADefaultStaysNextToTheSameKeysSavedForAnother() {
+        for (os in listOf(HostOs.Windows, HostOs.Other)) for (owner in ShortcutAction.entries.filter { it.defaultFor(os) != null }) for (action in ShortcutAction.entries - owner) {
+            val keys = owner.defaultFor(os)!!
+            assertEquals("$os: $action on the keys of $owner", defaults + (action to keys), Shortcuts.resolve(mapOf(action.id to keys.toString()), os))
+        }
+    }
+
     @Test
     fun theDefaultsDontClash() {
         for ((os, defaults) in listOf(HostOs.Windows to defaults, HostOs.MacOS to macDefaults)) {
