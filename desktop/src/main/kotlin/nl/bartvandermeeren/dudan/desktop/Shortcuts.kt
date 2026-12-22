@@ -3,35 +3,38 @@ package nl.bartvandermeeren.dudan.desktop
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
+import com.sun.jna.platform.mac.Carbon
 import java.awt.event.KeyEvent as AwtKey
 import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 
 /**
- * A key a shortcut can use, with its AWT code (what Compose reports while dudan has the focus) and its
- * Win32 virtual-key code (what RegisterHotKey takes for the quick question). They differ for punctuation.
+ * A key a shortcut can use, with its AWT code (what Compose reports while dudan has the focus), its
+ * Win32 virtual-key code (what RegisterHotKey takes for the quick question) and its Mac one (what
+ * RegisterEventHotKey takes). AWT and Win32 differ for punctuation. A Mac code is a place on the keyboard,
+ * the one where a US layout has the key, and Insert's is Help: a PC keyboard's Insert arrives as that.
  */
-enum class ShortcutKey(val label: String, val awt: Int, val win: Int) {
-    A("A", AwtKey.VK_A, 0x41), B("B", AwtKey.VK_B, 0x42), C("C", AwtKey.VK_C, 0x43), D("D", AwtKey.VK_D, 0x44),
-    E("E", AwtKey.VK_E, 0x45), F("F", AwtKey.VK_F, 0x46), G("G", AwtKey.VK_G, 0x47), H("H", AwtKey.VK_H, 0x48),
-    I("I", AwtKey.VK_I, 0x49), J("J", AwtKey.VK_J, 0x4A), K("K", AwtKey.VK_K, 0x4B), L("L", AwtKey.VK_L, 0x4C),
-    M("M", AwtKey.VK_M, 0x4D), N("N", AwtKey.VK_N, 0x4E), O("O", AwtKey.VK_O, 0x4F), P("P", AwtKey.VK_P, 0x50),
-    Q("Q", AwtKey.VK_Q, 0x51), R("R", AwtKey.VK_R, 0x52), S("S", AwtKey.VK_S, 0x53), T("T", AwtKey.VK_T, 0x54),
-    U("U", AwtKey.VK_U, 0x55), V("V", AwtKey.VK_V, 0x56), W("W", AwtKey.VK_W, 0x57), X("X", AwtKey.VK_X, 0x58),
-    Y("Y", AwtKey.VK_Y, 0x59), Z("Z", AwtKey.VK_Z, 0x5A),
-    Digit0("0", AwtKey.VK_0, 0x30), Digit1("1", AwtKey.VK_1, 0x31), Digit2("2", AwtKey.VK_2, 0x32), Digit3("3", AwtKey.VK_3, 0x33),
-    Digit4("4", AwtKey.VK_4, 0x34), Digit5("5", AwtKey.VK_5, 0x35), Digit6("6", AwtKey.VK_6, 0x36), Digit7("7", AwtKey.VK_7, 0x37),
-    Digit8("8", AwtKey.VK_8, 0x38), Digit9("9", AwtKey.VK_9, 0x39),
-    F1("F1", AwtKey.VK_F1, 0x70), F2("F2", AwtKey.VK_F2, 0x71), F3("F3", AwtKey.VK_F3, 0x72), F4("F4", AwtKey.VK_F4, 0x73),
-    F5("F5", AwtKey.VK_F5, 0x74), F6("F6", AwtKey.VK_F6, 0x75), F7("F7", AwtKey.VK_F7, 0x76), F8("F8", AwtKey.VK_F8, 0x77),
-    F9("F9", AwtKey.VK_F9, 0x78), F10("F10", AwtKey.VK_F10, 0x79), F11("F11", AwtKey.VK_F11, 0x7A), F12("F12", AwtKey.VK_F12, 0x7B),
-    Space("Space", AwtKey.VK_SPACE, 0x20), Enter("Enter", AwtKey.VK_ENTER, 0x0D), Tab("Tab", AwtKey.VK_TAB, 0x09),
-    Backspace("Backspace", AwtKey.VK_BACK_SPACE, 0x08), Delete("Delete", AwtKey.VK_DELETE, 0x2E), Insert("Insert", AwtKey.VK_INSERT, 0x2D),
-    Up("Up", AwtKey.VK_UP, 0x26), Down("Down", AwtKey.VK_DOWN, 0x28), Left("Left", AwtKey.VK_LEFT, 0x25), Right("Right", AwtKey.VK_RIGHT, 0x27),
-    Home("Home", AwtKey.VK_HOME, 0x24), End("End", AwtKey.VK_END, 0x23), PageUp("PageUp", AwtKey.VK_PAGE_UP, 0x21), PageDown("PageDown", AwtKey.VK_PAGE_DOWN, 0x22),
-    Comma(",", AwtKey.VK_COMMA, 0xBC), Period(".", AwtKey.VK_PERIOD, 0xBE), Minus("-", AwtKey.VK_MINUS, 0xBD), Equals("=", AwtKey.VK_EQUALS, 0xBB),
-    Slash("/", AwtKey.VK_SLASH, 0xBF), Backslash("\\", AwtKey.VK_BACK_SLASH, 0xDC), Semicolon(";", AwtKey.VK_SEMICOLON, 0xBA),
-    Quote("'", AwtKey.VK_QUOTE, 0xDE), OpenBracket("[", AwtKey.VK_OPEN_BRACKET, 0xDB), CloseBracket("]", AwtKey.VK_CLOSE_BRACKET, 0xDD),
-    BackQuote("`", AwtKey.VK_BACK_QUOTE, 0xC0), NumPlus("Num +", AwtKey.VK_ADD, 0x6B), NumMinus("Num -", AwtKey.VK_SUBTRACT, 0x6D);
+enum class ShortcutKey(val label: String, val awt: Int, val win: Int, val mac: Int) {
+    A("A", AwtKey.VK_A, 0x41, 0x00), B("B", AwtKey.VK_B, 0x42, 0x0B), C("C", AwtKey.VK_C, 0x43, 0x08), D("D", AwtKey.VK_D, 0x44, 0x02),
+    E("E", AwtKey.VK_E, 0x45, 0x0E), F("F", AwtKey.VK_F, 0x46, 0x03), G("G", AwtKey.VK_G, 0x47, 0x05), H("H", AwtKey.VK_H, 0x48, 0x04),
+    I("I", AwtKey.VK_I, 0x49, 0x22), J("J", AwtKey.VK_J, 0x4A, 0x26), K("K", AwtKey.VK_K, 0x4B, 0x28), L("L", AwtKey.VK_L, 0x4C, 0x25),
+    M("M", AwtKey.VK_M, 0x4D, 0x2E), N("N", AwtKey.VK_N, 0x4E, 0x2D), O("O", AwtKey.VK_O, 0x4F, 0x1F), P("P", AwtKey.VK_P, 0x50, 0x23),
+    Q("Q", AwtKey.VK_Q, 0x51, 0x0C), R("R", AwtKey.VK_R, 0x52, 0x0F), S("S", AwtKey.VK_S, 0x53, 0x01), T("T", AwtKey.VK_T, 0x54, 0x11),
+    U("U", AwtKey.VK_U, 0x55, 0x20), V("V", AwtKey.VK_V, 0x56, 0x09), W("W", AwtKey.VK_W, 0x57, 0x0D), X("X", AwtKey.VK_X, 0x58, 0x07),
+    Y("Y", AwtKey.VK_Y, 0x59, 0x10), Z("Z", AwtKey.VK_Z, 0x5A, 0x06),
+    Digit0("0", AwtKey.VK_0, 0x30, 0x1D), Digit1("1", AwtKey.VK_1, 0x31, 0x12), Digit2("2", AwtKey.VK_2, 0x32, 0x13), Digit3("3", AwtKey.VK_3, 0x33, 0x14),
+    Digit4("4", AwtKey.VK_4, 0x34, 0x15), Digit5("5", AwtKey.VK_5, 0x35, 0x17), Digit6("6", AwtKey.VK_6, 0x36, 0x16), Digit7("7", AwtKey.VK_7, 0x37, 0x1A),
+    Digit8("8", AwtKey.VK_8, 0x38, 0x1C), Digit9("9", AwtKey.VK_9, 0x39, 0x19),
+    F1("F1", AwtKey.VK_F1, 0x70, 0x7A), F2("F2", AwtKey.VK_F2, 0x71, 0x78), F3("F3", AwtKey.VK_F3, 0x72, 0x63), F4("F4", AwtKey.VK_F4, 0x73, 0x76),
+    F5("F5", AwtKey.VK_F5, 0x74, 0x60), F6("F6", AwtKey.VK_F6, 0x75, 0x61), F7("F7", AwtKey.VK_F7, 0x76, 0x62), F8("F8", AwtKey.VK_F8, 0x77, 0x64),
+    F9("F9", AwtKey.VK_F9, 0x78, 0x65), F10("F10", AwtKey.VK_F10, 0x79, 0x6D), F11("F11", AwtKey.VK_F11, 0x7A, 0x67), F12("F12", AwtKey.VK_F12, 0x7B, 0x6F),
+    Space("Space", AwtKey.VK_SPACE, 0x20, 0x31), Enter("Enter", AwtKey.VK_ENTER, 0x0D, 0x24), Tab("Tab", AwtKey.VK_TAB, 0x09, 0x30),
+    Backspace("Backspace", AwtKey.VK_BACK_SPACE, 0x08, 0x33), Delete("Delete", AwtKey.VK_DELETE, 0x2E, 0x75), Insert("Insert", AwtKey.VK_INSERT, 0x2D, 0x72),
+    Up("Up", AwtKey.VK_UP, 0x26, 0x7E), Down("Down", AwtKey.VK_DOWN, 0x28, 0x7D), Left("Left", AwtKey.VK_LEFT, 0x25, 0x7B), Right("Right", AwtKey.VK_RIGHT, 0x27, 0x7C),
+    Home("Home", AwtKey.VK_HOME, 0x24, 0x73), End("End", AwtKey.VK_END, 0x23, 0x77), PageUp("PageUp", AwtKey.VK_PAGE_UP, 0x21, 0x74), PageDown("PageDown", AwtKey.VK_PAGE_DOWN, 0x22, 0x79),
+    Comma(",", AwtKey.VK_COMMA, 0xBC, 0x2B), Period(".", AwtKey.VK_PERIOD, 0xBE, 0x2F), Minus("-", AwtKey.VK_MINUS, 0xBD, 0x1B), Equals("=", AwtKey.VK_EQUALS, 0xBB, 0x18),
+    Slash("/", AwtKey.VK_SLASH, 0xBF, 0x2C), Backslash("\\", AwtKey.VK_BACK_SLASH, 0xDC, 0x2A), Semicolon(";", AwtKey.VK_SEMICOLON, 0xBA, 0x29),
+    Quote("'", AwtKey.VK_QUOTE, 0xDE, 0x27), OpenBracket("[", AwtKey.VK_OPEN_BRACKET, 0xDB, 0x21), CloseBracket("]", AwtKey.VK_CLOSE_BRACKET, 0xDD, 0x1E),
+    BackQuote("`", AwtKey.VK_BACK_QUOTE, 0xC0, 0x32), NumPlus("Num +", AwtKey.VK_ADD, 0x6B, 0x45), NumMinus("Num -", AwtKey.VK_SUBTRACT, 0x6D, 0x4E);
 
     val isFunctionKey: Boolean get() = awt in AwtKey.VK_F1..AwtKey.VK_F12
 
@@ -60,6 +63,11 @@ data class KeyCombo(val key: ShortcutKey, val ctrl: Boolean = false, val alt: Bo
     /** RegisterHotKey's modifier flags. */
     val winModifiers: Int
         get() = (if (alt) GlobalShortcut.MOD_ALT else 0) or (if (ctrl) GlobalShortcut.MOD_CONTROL else 0) or (if (shift) GlobalShortcut.MOD_SHIFT else 0)
+
+    /** RegisterEventHotKey's modifier flags. */
+    val macModifiers: Int
+        get() = (if (alt) Carbon.optionKey else 0) or (if (ctrl) Carbon.controlKey else 0) or
+            (if (shift) Carbon.shiftKey else 0) or (if (meta) Carbon.cmdKey else 0)
 
     companion object {
         /** The saved form back; null for an empty or unknown one. */
