@@ -1231,6 +1231,21 @@ pub fn active_window_monitor(monitors: &[MonitorInfo]) -> Option<usize> {
     ))
 }
 
+/// Marked visible, but not on screen, such as on another virtual desktop.
+pub(crate) fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            std::ptr::addr_of_mut!(cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+}
+
 pub fn list_windows() -> Vec<WindowInfo> {
     struct State {
         fg: HWND,
@@ -1244,16 +1259,7 @@ pub fn list_windows() -> Vec<WindowInfo> {
         }
         // Task View leaves windows from other virtual desktops marked visible.
         // They are not candidates for voice focus, transcription hints or planner context.
-        let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            std::ptr::addr_of_mut!(cloaked).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-        {
+        if is_cloaked(hwnd) {
             return BOOL(1);
         }
         let mut pid = 0;

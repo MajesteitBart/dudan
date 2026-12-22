@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::{RemoteDesktop::*, StationsAndDesktops::*};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowDisplayAffinity};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
 
 pub const BLOCKED: &str = "capture_blocked";
 
@@ -149,12 +149,19 @@ fn query_unlocked_live() -> bool {
 }
 
 pub fn shareable(hwnd: HWND) -> bool {
+    affinity(hwnd) == 0
+}
+
+/// Such as Dudan's own overlay. A capture shows what is behind it.
+pub fn left_out_of_captures(hwnd: HWND) -> bool {
+    affinity(hwnd) == WDA_EXCLUDEFROMCAPTURE.0
+}
+
+fn affinity(hwnd: HWND) -> u32 {
     let mut affinity = 0u32;
-    unsafe {
-        match GetWindowDisplayAffinity(hwnd, &mut affinity) {
-            Ok(()) => affinity == 0,
-            Err(_) => true,
-        }
+    match unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) } {
+        Ok(()) => affinity,
+        Err(_) => 0,
     }
 }
 

@@ -93,7 +93,7 @@
     <string name="desktop_shortcut_reserved">%1$s is voor tekst bewerken of voor Windows.</string>
     <string name="desktop_shortcut_in_use">%1$s doet al: %2$s.</string>
     <string name="desktop_key_space">Spatie</string>
-    <string name="desktop_section_read_aloud">Voorlezen</string>
+    <string name="desktop_section_read_aloud">Stemmen</string>
     <string name="desktop_read_aloud_intro">dudan leest antwoorden voor met de stemmen van de telefoon, op deze pc: Kokoro voor Engels en Supertonic voor Nederlands en nog 30 talen. Je downloadt ze eenmalig.</string>
     <string name="desktop_read_aloud_auto">Nieuwe antwoorden voorlezen</string>
     <string name="desktop_read_aloud_auto_detail">Elk antwoord wordt voorgelezen zodra het binnen is. De luidspreker onder een antwoord leest het voor wanneer je wilt.</string>
@@ -116,7 +116,7 @@
     <string name="desktop_attach_files_detail">PDF, video, documenten of archieven</string>
     <string name="desktop_pick_files">Bestanden toevoegen</string>
     <string name="desktop_shortcuts_summary">Snelle vraag en venstertoetsen</string>
-    <string name="desktop_read_aloud_summary">Stemmen en automatisch voorlezen</string>
+    <string name="desktop_read_aloud_summary">Bellen en voorlezen</string>
     <string name="desktop_replies_files_summary">Rijke antwoorden en bestandsuploads</string>
     <string name="desktop_settings_group_desktop">Stem en sneltoetsen</string>
     <string name="desktop_video_open">Video openen</string>
@@ -217,6 +217,7 @@
     <string name="desktop_live_local_only">Alleen lokaal</string>
     <string name="desktop_live_decision_url">Keuzeserver-URL</string>
     <string name="desktop_live_decision_key">Keuze-API-sleutel</string>
+    <string name="desktop_live_jev_key">TypeSafe API-sleutel om knoppen te vinden (optioneel)</string>
     <string name="desktop_live_stt_provider">Spraakherkenning</string>
     <string name="desktop_live_mistral_key">Mistral API-sleutel (optioneel)</string>
     <string name="desktop_live_planner_model">Plannermodel</string>

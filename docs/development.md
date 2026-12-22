@@ -33,7 +33,7 @@ For an approved public release, fill in what's new, then use the `gh release cre
 
 ## Live calls on Android
 
-[Live calls](live-calls.md) covers the capability check, device permissions, call controls, cost and acceptance checks. The Android app uses an ordered data channel and an optional H.264 sender on the same connection as audio. The server owns the media credentials and session lease. For paired Android connections, enable [Live on the mobile relay](mobile-relay.md#live-calls). Windows uses its own call protocol.
+[Live calls](live-calls.md) covers the capability check, device permissions, call controls, cost and acceptance checks. Android and [Windows](windows.md#call-clark-and-share-a-window) compile the same call logic from `calls/`. Each app supplies its own WebRTC peer, with an ordered data channel and an optional H.264 sender on the same connection as audio. The server owns the media credentials and session lease. For paired connections, enable [Live on the mobile relay](mobile-relay.md#live-calls).
 
 ## Developing without a live agent
 

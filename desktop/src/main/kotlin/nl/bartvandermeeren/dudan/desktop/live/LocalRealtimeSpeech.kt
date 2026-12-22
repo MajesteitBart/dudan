@@ -7,6 +7,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 
+/**
+ * The offline speech model of an installed app. Live Test ships it inside the app. dudan's installer empties
+ * its own folder on every update, so there the model sits with the other voices.
+ */
+internal fun speechModelDir(executable: File, voices: File): File? =
+    listOf(File(executable.parentFile, "app/live-asr"), File(voices, "live-asr")).firstOrNull { it.isDirectory }
+
 /** Single-use, offline transcription. Only an explicit app switch may be previewed. */
 internal class LocalRealtimeSpeech(
     private val open: () -> LocalCueDecoder,

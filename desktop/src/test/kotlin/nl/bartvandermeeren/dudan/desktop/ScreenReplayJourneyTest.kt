@@ -21,8 +21,10 @@ import nl.bartvandermeeren.dudan.ui.DudanRoot
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.components.OverlayHost
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -168,6 +170,40 @@ class ScreenReplayJourneyTest {
         runOnIdle { vm.send() }
         waitUntil(timeoutMillis = 5_000) { mock.runs.isNotEmpty() && !frozen }
         assertFalse(shared)
+    }
+
+    @Test fun aCallElsewhereKeepsAnUnsentReplay() = journey { vm ->
+        runOnIdle { vm.attachReplay(60) }
+        waitForText("Frames: 60")
+        runOnIdle {
+            val here = vm.currentId.value
+            assertEquals(here, vm.openForCall("finished-call"))
+            assertEquals(here, vm.currentId.value)
+        }
+        assertTrue(frozen && vm.replay != null)
+        assertEquals(0, releases)
+    }
+
+    @Test fun aQuickQuestionComesBackWhenItsCallStartsInAnotherChat() = journey { vm ->
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) =
+                if (request.requestUrl!!.encodedPath != "/v1/capabilities") mock.dispatch(request)
+                else MockResponse().setBody("""{"features":{"live":{"version":1,"transport":"webrtc","agent":"Clark"}}}""")
+        }
+        runOnIdle { vm.attachReplay(60) }
+        waitForText("Frames: 60")
+        val here = vm.currentId.value
+        val quick = runOnIdle { QuickAsk(vm, scope) { null }.apply { newQuestion(); text = "Quick thought"; call {} } }
+        waitUntil(timeoutMillis = 10_000) { vm.calls.offer != null }
+        runOnIdle {
+            assertNotEquals(here, quick.sessionId)
+            assertEquals(here, vm.calls.offer!!.session())
+            assertEquals("", vm.composerText)
+            vm.calls.offer = null
+            quick.open()
+            assertEquals("Quick thought", quick.text)
+        }
+        assertTrue(frozen && vm.replay != null)
     }
 
     @Test fun newThreadOrAccountDropsPrivateReplays() = journey { vm ->

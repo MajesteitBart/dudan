@@ -818,7 +818,10 @@ class StreamingPlanner(
         }
         if (req.uiElements.isNotEmpty()) {
             appendLine("UI Automation controls on current window (prefer `click_el <id>` for exact coordinates):")
-            req.uiElements.take(60).forEach { el ->
+            if (req.uiElements.any { it.controlType == ScreenTarget.TEXT }) {
+                appendLine("Entries of type text were read from the picture, because this app describes little of itself. They can contain small spelling mistakes.")
+            }
+            req.uiElements.forEach { el ->
                 val focusTag = if (el.focused) " [focused]" else ""
                 val safeName = el.name.replace('\n', ' ').replace('"', '\'').take(64)
                 appendLine("[${el.id}] ${el.controlType} \"$safeName\" center=(${el.centerX},${el.centerY}) rect=(${el.x},${el.y} ${el.w}x${el.h})$focusTag")

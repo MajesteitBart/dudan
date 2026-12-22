@@ -77,11 +77,12 @@ data class KeyCombo(val key: ShortcutKey, val ctrl: Boolean = false, val alt: Bo
 }
 
 /**
- * What a shortcut does. The quick question is [global]: Windows passes it to dudan over every app. The
- * rest work while a dudan window has the focus. Esc always closes the top layer, and isn't one of them.
+ * What a shortcut does. The quick question and the call are [global]: Windows passes them to dudan over
+ * every app. A call has no keys until the user picks some, since it can start a paid call. The rest work while a dudan window has the focus. Esc always closes the top layer, and isn't one of them.
  */
 enum class ShortcutAction(val id: String, val default: KeyCombo?, val global: Boolean = false) {
     QuickAsk("quick_ask", KeyCombo(ShortcutKey.Space, ctrl = true, alt = true), global = true),
+    Call("call", null, global = true),
     NewChat("new_chat", KeyCombo(ShortcutKey.N, ctrl = true)),
     SearchChats("search_chats", KeyCombo(ShortcutKey.K, ctrl = true)),
     ToggleSidebar("toggle_sidebar", KeyCombo(ShortcutKey.B, ctrl = true)),

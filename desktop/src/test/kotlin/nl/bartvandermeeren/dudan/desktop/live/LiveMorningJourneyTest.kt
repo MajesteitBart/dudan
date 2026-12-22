@@ -43,11 +43,18 @@ class LiveMorningJourneyTest {
         val plans = CopyOnWriteArrayList<String>()
         val images = CopyOnWriteArrayList<List<String>>()
         val responses = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        /** Name of the control Jev picks, how sure it is and the chance that one click is enough. */
+        @Volatile var jev: Triple<String, Double, Double>? = null
+        /** The chance that the request says which one of several equal controls it means. */
+        @Volatile var jevWhich = 0.0
+        val jevRequests = CopyOnWriteArrayList<JsonObject>()
+        @Volatile var decisionDelayMs = 0L
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
             val body = Json.parseToJsonElement(Buffer().apply { req.body!!.writeTo(this) }.readUtf8()).jsonObject
             val result = when (req.url.encodedPath) {
                 "/v1/decisions" -> {
+                    Thread.sleep(decisionDelayMs)
                     val context = body.getValue("input").jsonPrimitive.content
                     prompts += context
                     val text = context.substringAfterLast("Latest utterance: ")
@@ -71,6 +78,13 @@ class LiveMorningJourneyTest {
                     val choices = body["questions"]!!.jsonArray.first().jsonObject["choices"]!!.jsonArray
                     check(choices.any { it.jsonObject["value"] == JsonPrimitive(choice) }) { context }
                     """{"answers":[{"name":"route","type":"choice","choice":"$choice"}]}"""
+                }
+                "/v1/systemone" -> {
+                    jevRequests += body
+                    val options = body["questions"]!!.jsonObject["target"]!!.jsonObject["criteria"]!!.jsonObject
+                    val (name, sure, single) = jev ?: Triple("No listed control", 0.9, 0.0)
+                    val choice = options.entries.first { name in it.value.jsonPrimitive.content }.key
+                    """{"answers":{"target":{"type":"choice","choice":"$choice","probabilities":{"$choice":$sure}},"single":{"type":"noul","noul":$single},"which":{"type":"noul","noul":$jevWhich}}}"""
                 }
                 "/v1/responses" -> {
                     val prompt = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray

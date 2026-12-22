@@ -211,6 +211,22 @@ data class UiElementListResult(
     @SerialName("timed_out") val timedOut: Boolean = false,
     @SerialName("uia_ms") val uiaMs: Long = 0L,
     @SerialName("capture_ms") val captureMs: Long = 0L,
+    /** Text read from the window's picture, when it was asked for. */
+    val words: List<UiWord> = emptyList(),
+)
+
+/** One word on screen, in the same pixels as the controls. */
+@Serializable
+data class UiWord(val text: String = "", val rect: HelperRect = HelperRect(), val line: Int = 0)
+
+@Serializable
+data class UiTextResult(
+    val hwnd: Long = 0L,
+    val words: List<UiWord> = emptyList(),
+    val covered: Boolean = false,
+    @SerialName("from_screen") val fromScreen: Boolean = false,
+    @SerialName("timed_out") val timedOut: Boolean = false,
+    @SerialName("text_ms") val textMs: Long = 0L,
 )
 
 @Serializable
@@ -384,6 +400,13 @@ interface LiveHelper {
         maxElements: Int = 60,
         timeoutMs: Long = 65L,
     ): UiElementListResult = UiElementListResult()
+    /** Text in one window, read on this PC. With [rect] it reads that spot as it is on screen now. */
+    suspend fun readUiText(
+        hwnd: Long? = null,
+        rect: HelperRect? = null,
+        enlarge: Float = 1f,
+        timeoutMs: Long = 200L,
+    ): UiTextResult = UiTextResult(timedOut = true)
     suspend fun findUiElement(
         query: String,
         hwnd: Long? = null,
@@ -1118,6 +1141,21 @@ class NativeHelperClient(
                 if (hwnd != null && hwnd > 0L) put("hwnd", hwnd)
                 put("max_elements", maxElements.coerceIn(1, 200))
                 put("timeout_ms", timeoutMs.coerceIn(20L, 250L))
+            },
+            timeoutMs = (timeoutMs + 500L).coerceAtLeast(1_000L),
+        )
+        return json.decodeFromJsonElement(data)
+    }
+
+    override suspend fun readUiText(hwnd: Long?, rect: HelperRect?, enlarge: Float, timeoutMs: Long): UiTextResult {
+        if (!isRunning || "ui_text" !in capabilities) return UiTextResult(timedOut = true)
+        val data = call(
+            buildJsonObject {
+                put("cmd", "read_ui_text")
+                if (hwnd != null && hwnd > 0L) put("hwnd", hwnd)
+                if (rect != null) put("rect", json.encodeToJsonElement(rect))
+                put("enlarge", enlarge)
+                put("timeout_ms", timeoutMs.coerceIn(20L, 600L))
             },
             timeoutMs = (timeoutMs + 500L).coerceAtLeast(1_000L),
         )

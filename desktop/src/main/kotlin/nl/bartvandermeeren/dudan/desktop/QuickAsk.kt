@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.outlined.Screenshot
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -66,6 +67,7 @@ import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.TurnOrigin
 import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.desktop.res.*
+import nl.bartvandermeeren.dudan.live.knownCall
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Notice
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
@@ -115,6 +117,8 @@ class QuickAsk(
     var openings by mutableIntStateOf(0)
         private set
     private var preparing: Job? = null
+    /** The question of a call that hasn't started. It comes back when the call is canceled or starts in another chat. */
+    private var held = ""
 
     /**
      * Grabs the screen and shows a new question. One already up goes away first, as the main window does for
@@ -154,7 +158,8 @@ class QuickAsk(
         val current = vm.engine.conversation(sessionId).value
         if (!(current.isNew && current.messages.isEmpty())) sessionId = vm.engine.startNew(ModelProfile.Assistant)
         if (visible) vm.quickOnScreen.value = sessionId
-        text = ""
+        text = held
+        held = ""
         attachScreen = false
         openings++
     }
@@ -192,6 +197,22 @@ class QuickAsk(
         const val HIDE_MS = 350L
     }
 
+    /** Calls in this chat. The main window only leaves its own chat, and gets an unsent question, once the call starts. */
+    fun call(showMain: () -> Unit) {
+        val id = sessionId
+        val question = text
+        held = question
+        close()
+        vm.calls.dial(showMain) {
+            vm.openForCall(id).also {
+                if (it == id) {
+                    held = ""
+                    if (question.isNotBlank()) vm.composerText = question
+                }
+            }
+        }
+    }
+
     /** Hands the chat to the main window, as the overlay hands off to the full app. */
     fun openInApp(showMain: () -> Unit) {
         vm.openSession(sessionId)
@@ -205,7 +226,7 @@ class QuickAsk(
  * apps behind it, holding [QuickAskPanel]. Sheets open over it in [overlay].
  */
 @Composable
-fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpenInApp: () -> Unit) {
+fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpenInApp: () -> Unit, onCall: () -> Unit = {}) {
     val settings by vm.settings.collectAsState()
     val prefs by vm.prefs.collectAsState()
     val links = remember(vm, onOpenInApp) {
@@ -221,7 +242,7 @@ fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpe
         CompositionLocalProvider(LocalOverlayHost provides overlay, LocalUriHandler provides links) {
             val shape = RoundedCornerShape(28.dp)
             Box(Modifier.fillMaxWidth().clip(shape).background(Palette.SheetSolid).border(GlassDefaults.Border, shape)) {
-                QuickAskPanel(quick, vm, onOpenInApp)
+                QuickAskPanel(quick, vm, onOpenInApp, onCall)
             }
             overlay.Layers()
         }
@@ -230,7 +251,7 @@ fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpe
 
 /** The quick question's content: the prompt bar, Ask about screen, and the answer above it. */
 @Composable
-fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit) {
+fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, onCall: () -> Unit = {}) {
     val settings by vm.settings.collectAsState()
     val conversation by remember(quick.sessionId) { quick.conversation }.collectAsState()
     val speakingId by vm.speaker.speakingId.collectAsState()
@@ -251,6 +272,10 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(start = 6.dp)) {
             DudanMark(size = 26.dp, working = conversation.isBusy, halo = true)
             Text(settings.assistantName, style = MaterialTheme.typography.titleSmall, color = Palette.TextPrimary, modifier = Modifier.weight(1f))
+            knownCall(vm)?.let { live ->
+                PlainIconButton(Icons.Rounded.Call, stringResource(Res.string.desktop_call_dial, live.agent.ifBlank { settings.assistantName }),
+                    onClick = onCall, size = 36.dp, iconSize = 18.dp)
+            }
             if (messages.isNotEmpty()) {
                 QuickAction(Icons.Rounded.Add, stringResource(Res.string.desktop_quick_new), onClick = quick::newQuestion)
                 QuickAction(Icons.AutoMirrored.Rounded.OpenInNew, stringResource(Res.string.desktop_quick_open_in_app), onClick = onOpenInApp)

@@ -7,6 +7,7 @@ mod overlay;
 mod privacy;
 mod protocol;
 mod synthetic_smoke;
+mod text;
 mod uia;
 
 use std::collections::VecDeque;
@@ -31,6 +32,7 @@ use crate::input::{
 };
 use crate::overlay::{OverlayHandle, OverlaySpec, OverlayTheme};
 use crate::protocol::{Command, Envelope, Response};
+use crate::text::TextService;
 use crate::uia::UiaService;
 
 const RPC_QUEUE_CAPACITY: usize = 256;
@@ -302,6 +304,7 @@ fn main() {
     };
     let capture = CaptureService::new();
     let uia = Arc::new(UiaService::new());
+    let text = Arc::new(TextService::new());
     let hooks = HookHandle::start(Arc::clone(&guard), hook_emit, "rctrl");
     let overlay = OverlayHandle::start(Arc::clone(&guard), stdout.hook_emitter());
     let mut theme = OverlayTheme::default();
@@ -410,27 +413,31 @@ fn main() {
     };
 
     let (vx, vy, vw, vh) = virtual_desktop_bounds();
+    let mut capabilities = vec![
+        "high_res_timer",
+        "input_activity",
+        "dxgi_multi_monitor_cache",
+        "snapshot_crop",
+        "ring_clear",
+        "authorize_turn",
+        "uia",
+        "uia_focus",
+        "excel_table",
+        "excel_bar_chart",
+        "arrange_window",
+        "launch_app",
+        "stroke",
+        "overlay_annotations",
+        "multi_monitor_overlay",
+    ];
+    if text.available() {
+        capabilities.push("ui_text");
+    }
     stdout.send(json!({
         "event": "ready",
         "guard_version": 1,
         "version": env!("CARGO_PKG_VERSION"),
-        "capabilities": [
-            "high_res_timer",
-            "input_activity",
-            "dxgi_multi_monitor_cache",
-            "snapshot_crop",
-            "ring_clear",
-            "authorize_turn",
-            "uia",
-            "uia_focus",
-            "excel_table",
-            "excel_bar_chart",
-            "arrange_window",
-            "launch_app",
-            "stroke",
-            "overlay_annotations",
-            "multi_monitor_overlay"
-        ],
+        "capabilities": capabilities,
         "virtual_screen": { "x": vx, "y": vy, "width": vw, "height": vh },
         "monitors": enumerate_monitors(),
     }));
@@ -539,6 +546,27 @@ fn main() {
                 } else {
                     continue;
                 }
+            }
+            Command::ReadUiText { hwnd, rect, enlarge, timeout_ms } => {
+                let (text, guard, capture) = (Arc::clone(&text), Arc::clone(&guard), Arc::clone(&capture));
+                let out_queue = stdout.rpc_queue();
+                // Reading takes tens of milliseconds, so it must not hold up a cancel on stdin.
+                let started = thread::Builder::new().name("dudan-live-text-rpc".into()).spawn(move || {
+                    let result = text.read(hwnd, rect, enlarge, timeout_ms);
+                    if matches!(&result, Err(error) if error == privacy::BLOCKED) {
+                        guard.abort();
+                        out_queue.block_stream(&capture);
+                    }
+                    let response = match result {
+                        Ok(data) => Response::ok(id, json!(data)),
+                        Err(msg) => Response::err(id, msg),
+                    };
+                    out_queue.send_rpc(json!(response));
+                });
+                if started.is_ok() {
+                    continue;
+                }
+                Response::err(id, "text recognition unavailable")
             }
             cmd @ (Command::ListUiElements { .. }
             | Command::FindUiElement { .. }

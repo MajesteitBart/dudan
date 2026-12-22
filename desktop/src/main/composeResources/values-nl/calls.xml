@@ -1,0 +1,23 @@
+<resources>
+    <string name="desktop_call_dial">Bel %1$s</string>
+    <string name="desktop_call_return">Terug naar gesprek</string>
+    <string name="desktop_call_start">Bellen</string>
+    <string name="desktop_call_screen">Scherm delen</string>
+    <string name="desktop_call_pick_screen">Kies een venster of beeldscherm</string>
+    <string name="desktop_call_pick_camera">Kies een camera</string>
+    <string name="desktop_call_display">Beeldscherm %1$d</string>
+    <string name="desktop_call_share">Delen</string>
+    <string name="desktop_call_empty">Geen bronnen beschikbaar. Controleer de machtigingen in Windows en probeer het opnieuw.</string>
+    <string name="desktop_call_privacy">Je camera en scherm staan bij de start uit. Als je deelt, kan %1$s meekijken zonder je pc te bedienen.</string>
+    <string name="desktop_call_sharing">Je deelt %1$s</string>
+    <string name="desktop_call_waiting">Video verbinden…</string>
+    <string name="desktop_call_devices">Microfoon en luidspreker</string>
+    <string name="desktop_call_devices_done">Klaar</string>
+    <string name="desktop_call_device_default">Standaard van Windows</string>
+    <string name="desktop_call_shortcut_detail">Belt %1$s in een nieuwe chat, vanuit elke app. Bellen kost geld.</string>
+    <string name="desktop_call_shortcut_taken">Een andere app gebruikt %1$s al. Kies andere toetsen.</string>
+    <string name="desktop_call_speaker">Luidspreker</string>
+    <string name="desktop_call_tray_mute">Microfoon dempen</string>
+    <string name="desktop_call_tray_unmute">Microfoon aanzetten</string>
+    <string name="desktop_call_device_failed">Dat apparaat werkte niet. Het gesprek gaat door via een ander.</string>
+</resources>

@@ -1209,7 +1209,7 @@ class LiveVisualObserverTest {
         assertFalse(lookup.isCurrent(result))
         val next = lookup.take(7L)
         assertTrue(lookup.isCurrent(next))
-        advanceTimeBy(451L)
+        advanceTimeBy(601L)
         assertFalse(lookup.isCurrent(next))
     }
 

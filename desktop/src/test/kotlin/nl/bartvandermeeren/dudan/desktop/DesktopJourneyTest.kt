@@ -344,8 +344,8 @@ class DesktopJourneyTest {
 
             // Settings: Read aloud, Keyboard shortcuts, and Text size (Appearance).
             onNodeWithContentDescription("Settings").performClick()
-            waitForText("Read aloud")
-            onNodeWithText("Read aloud").performClick()
+            waitForText("Voices")
+            onNodeWithText("Voices").performClick()
             waitForText("Read new replies aloud")
             onNodeWithText("Dutch and other languages").performScrollTo()
             onNodeWithText("Read new replies aloud").performMouseInput { moveTo(center) }

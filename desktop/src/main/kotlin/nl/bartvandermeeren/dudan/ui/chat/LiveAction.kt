@@ -25,6 +25,7 @@ import org.jetbrains.compose.resources.stringResource
 
 @Composable
 internal fun LiveAction(vm: MainViewModel, compact: Boolean = false) {
+    if (vm.calls.ongoing) return
     val prefs by vm.prefs.collectAsState()
     val session by vm.live.conversation.state.collectAsState()
     val state by vm.live.state.collectAsState()

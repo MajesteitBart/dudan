@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -74,6 +75,7 @@ fun KeyCombo.label(): String =
 private val ShortcutAction.title: StringResource
     get() = when (this) {
         ShortcutAction.QuickAsk -> Res.string.desktop_shortcut_quick_ask
+        ShortcutAction.Call -> Res.string.call_start
         ShortcutAction.NewChat -> Res.string.new_chat
         ShortcutAction.SearchChats -> Res.string.search_chats
         ShortcutAction.ToggleSidebar -> Res.string.desktop_shortcut_toggle_sidebar
@@ -134,8 +136,15 @@ fun ShortcutsSection(vm: MainViewModel, settings: AppSettings, shortcutTaken: Bo
                 vm = vm,
                 action = action,
                 combo = combo,
-                detail = if (action == ShortcutAction.QuickAsk) stringResource(Res.string.desktop_quick_ask_shortcut_detail, settings.assistantName) else null,
+                detail = when (action) {
+                    ShortcutAction.QuickAsk -> stringResource(Res.string.desktop_quick_ask_shortcut_detail, settings.assistantName)
+                    ShortcutAction.Call -> stringResource(Res.string.desktop_call_shortcut_detail, settings.assistantName)
+                    else -> null
+                },
             )
+            if (action == ShortcutAction.Call && combo != null && vm.calls.shortcutTaken && vm.recording != action) {
+                Notice(stringResource(Res.string.desktop_call_shortcut_taken, combo.label()), Palette.SparkAmber)
+            }
             if (action == ShortcutAction.QuickAsk && combo != null && shortcutTaken && vm.recording != action) {
                 Notice(stringResource(Res.string.desktop_quick_ask_taken, combo.label()), Palette.SparkAmber)
             }
@@ -217,7 +226,7 @@ private fun RecordingHint(vm: MainViewModel, action: ShortcutAction) {
 @Composable
 fun ReadAloudSection(vm: MainViewModel, settings: AppSettings) {
     val prefs by vm.prefs.collectAsState()
-    Section {
+    Section(title = stringResource(Res.string.action_read_aloud)) {
         Text(stringResource(Res.string.desktop_read_aloud_intro), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
         Toggle(stringResource(Res.string.desktop_read_aloud_auto), stringResource(Res.string.desktop_read_aloud_auto_detail), prefs.readAloud) { on ->
             vm.update { setReadAloud(on) }
@@ -275,7 +284,7 @@ private fun VoiceRow(
             }
             when (val s = state) {
                 ModelStore.State.Ready -> {
-                    VoicePicker(voices, selected, onSelect)
+                    VoicePicker(voices, selected, onSelect = onSelect)
                     val previewId = "preview:$selected"
                     val playing = speakingId == previewId
                     PlainIconButton(
@@ -310,7 +319,7 @@ private fun VoiceRow(
 }
 
 @Composable
-private fun VoicePicker(voices: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit) {
+internal fun VoicePicker(voices: List<Pair<String, String>>, selected: String, note: String? = null, onSelect: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
     val name = voices.firstOrNull { it.first == selected }?.second ?: voices.first().second
     Box {
@@ -324,7 +333,9 @@ private fun VoicePicker(voices: List<Pair<String, String>>, selected: String, on
             Text(name, style = MaterialTheme.typography.labelLarge, color = LocalAccent.current.soft)
             Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = LocalAccent.current.soft, modifier = Modifier.size(18.dp))
         }
-        GlassDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        GlassDropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = Modifier.heightIn(max = 360.dp)) {
+            if (note != null) Text(note, Modifier.widthIn(max = 260.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
             voices.forEach { (id, label) ->
                 DropdownMenuItem(
                     text = { Text(label, color = Palette.TextPrimary) },

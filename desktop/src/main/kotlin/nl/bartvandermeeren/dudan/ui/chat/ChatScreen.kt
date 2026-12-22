@@ -182,6 +182,7 @@ fun ChatPane(
                 onMenu = onMenu,
                 title = session?.chatTitle?.takeIf { it.isNotBlank() } ?: settings.assistantName,
             ) {
+                nl.bartvandermeeren.dudan.live.CallAction(vm)
                 if (dockedPanel != true) LiveAction(vm, compact = true)
                 if (dockedPanel == false) {
                     PlainIconButton(DudanIcons.NewChat, stringResource(Res.string.new_chat), onClick = { vm.newChat() }, size = 44.dp, iconSize = 23.dp)

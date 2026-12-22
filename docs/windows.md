@@ -25,7 +25,7 @@ dudan for Windows brings the same Hermes chats to a PC. It talks to Hermes the w
 - Ctrl+Alt+Space opens a quick question at the top of the screen: a small card that starts a new chat on the quick model each time. Ask about screen attaches the screen as it was when the card opened. The capture stays in memory and is dropped when the card closes. Esc or a click elsewhere puts the card away; the answer goes on, and Open in dudan continues the chat in the main window.
 - The first start asks for the server and key on one card, with a link to the Hermes side of the setup.
 - Closing the window keeps dudan in the tray, where the shortcut still works. When a reply arrives while you're elsewhere, a notification says so, and clicking it opens that chat. Quit is in the tray icon's menu.
-- Read aloud uses the phone's voices, running on the PC: Kokoro for English and Supertonic 3 for Dutch and 30 more languages, each a one-time download (350 and 401 MB) from Settings > Read aloud. dudan guesses each reply's language and picks the voice; Windows' language settles a reply that doesn't tell. The speaker under a reply reads it, Read new replies aloud reads every answer as it comes in, and Esc stops reading once nothing else is open. Clicking the speaker before the voice is in offers the download and reads the reply when it's done.
+- Read aloud uses the phone's voices, running on the PC: Kokoro for English and Supertonic 3 for Dutch and 30 more languages, each a one-time download (350 and 401 MB) from Settings > Voices. dudan guesses each reply's language and picks the voice; Windows' language settles a reply that doesn't tell. The speaker under a reply reads it, Read new replies aloud reads every answer as it comes in, and Esc stops reading once nothing else is open. Clicking the speaker before the voice is in offers the download and reads the reply when it's done.
 - Keyboard shortcuts are listed in Settings, and a click on one records new keys. The defaults: Ctrl+Alt+Space a quick question (everywhere in Windows), Ctrl+N a new chat, Ctrl+K search, Ctrl+B the chat list when no draft text is selected, Alt+Up and Alt+Down the previous and next chat, Ctrl+E settle or reopen, Ctrl+Shift+U read the latest reply or stop, Ctrl+= and Ctrl+- the text size and Ctrl+0 back to 100%, Ctrl+, Settings. Keys a text field needs (Ctrl+C, Ctrl+V, Ctrl+Z and the like) are refused, and so are letters without Ctrl or Alt.
 - Text size runs from 85% to 150%, for every dudan window. Six skies, eight accent colors and Reduce transparency, which also switches on with a Windows contrast theme. The title bar takes the sky's color on Windows 11.
 - English and Dutch, following Windows' language.
@@ -39,6 +39,20 @@ The PC needs to reach Hermes the way the phone does: on the tailnet, with the se
 Settings live in `%APPDATA%\dudan\settings.json`. The API key in it is encrypted with Windows' DPAPI, so only your Windows account can read it back. Set `DUDAN_HOME` to another folder to keep a second profile, for instance for testing.
 
 When another app already holds the quick question's keys, Settings > Keyboard shortcuts says so; pick other keys there, or ask from the tray icon's menu. Backspace while recording removes a shortcut. The voices go to `%LOCALAPPDATA%\dudan-voices`, outside the installed app and the roaming profile.
+
+## Call Clark and share a window
+
+Click the phone on **Today**, in a chat or in the quick question. You can also choose **Call** in the tray icon's menu, or set keys under **Settings > Keyboard shortcuts > Start Live call** to call from any app. The tray and the keys start a new chat. The phone appears when your Booper connection offers [Live calls](live-calls.md). Booper supplies the model, the voices and the OpenAI key. You can leave Dudan Live and its PC controls off.
+
+Starting a call stops any active PC control session and suspends the Live shortcut and always-on listener. After hangup, the shortcut and listener return to their previous settings. Start a new PC control session yourself when you need one.
+
+Review the cost and privacy details, then click **Start call**. Check **Don’t ask again for this connection** to start future paid calls with one click. To restore the prompt, open **Settings > Voices > Ask again before each Live call**. Permission is saved on this PC for this connection only.
+
+Choose a voice in that first confirmation or under **Settings > Voices > Live voice**. During a call, **Next call voice** sets it for future calls, because Live fixes the voice when a call starts. dudan remembers the voice per connection and uses the server's default if yours is no longer offered. **Speech language** sets calls to Dutch or English instead of automatic.
+
+Wait for **Connected**, then speak. Calls use the Windows default microphone and speaker. **Audio** switches either one during the call and remembers it for the next. If that device is unplugged at the next call, dudan uses the Windows default. Choose **Share screen**, select a window or display, and click **Share**. Ask Clark about what you see. **Camera** lets you select a webcam instead. Each call starts with both off. Switching sources replaces the previous picture. Sharing gives Clark a view without mouse or keyboard access.
+
+**Stop sharing** keeps voice connected. **Mute** silences your microphone. Minimizing the window keeps the call running and billable. Click the phone again to bring it back, or mute and hang up from the tray icon's menu. **Hang up** in the call window ends the call and returns you to the chat. Hanging up from the tray leaves the app you're using in front. If a lookup needs a saved picture, review the image before sending it or continue without one.
 
 ## Attach a screen replay
 
@@ -86,7 +100,9 @@ When **Allow screen control** is on, changed frames stay in local memory for up 
 
 Try “Open Notepad and type hello world.” Live can switch windows while you finish speaking. If it has to launch Notepad first, it waits for the window before typing. “Actually, switch to Chrome” can interrupt the current task as soon as the complete command comes through. You can also say “Nee, het andere scherm” to continue on another display. To interrupt with motion, shake the mouse back and forth. Live looks for three alternating strokes of at least 36 screen pixels each on the same axis within 650 ms. A nudge or a single sweep lets the task continue. Clicking, scrolling or pressing an ordinary key still interrupts immediately while Dudan controls input. A sentence you are still speaking at that moment is kept. Dudan acts on it once you finish, but never repeats a step your takeover cut off. Say it again if you want that step.
 
-For “Click Downloads,” Live can look up controls while you speak. It checks the target before clicking. If it can’t tell what opened, it inspects the result and reports what it sees. For “Draw a banana,” Live can use the pen tool to draw a series of strokes on a canvas. It can also open an installed copy of tldraw office.
+For “Click Downloads,” Live looks up the name while you speak. It combines the labels an app gives its controls with the text it reads from the window, so it can also click names in apps that describe little of themselves, such as a drawing canvas. Reading text happens on this PC with the recognition built into Windows and needs screen control to be on. It works for the languages installed under **Settings > Time & language > Language & region**. When an app describes few controls, the planner gets the text lines along with the screenshot. Right before clicking, Live reads the target again. If the name changed, two places have the same name, or the text and the label disagree, it doesn't click and looks at the whole screen instead.
+
+You don't have to use the exact name. With a TypeSafe API key under **Advanced**, Live asks TypeSafe's Jev model which control you mean, for requests like “Click the button to add one” or “Show the closed ones”. Jev gets your request, the window title and the names, types and places of the controls in that window. When an app describes little of itself, it also gets the text Live read from the window. It gets no screenshot. If a request needs more than one click, or Jev isn't sure, the planner takes over as usual. The same goes for “Edit an order” when every row has its own Edit button. “Edit the third order” does say which one. Names like Send, Delete and Pay still go through approval. Without the key, GPT-6 Luna helps with requests that start with a verb like “click” or “open”. If it can’t tell what opened, it inspects the result and reports what it sees. For “Draw a banana,” Live can use the pen tool to draw a series of strokes on a canvas. It can also open an installed copy of tldraw office.
 
 For tasks like summarizing a page in a new note, Live can send a source screenshot alongside the current screen to the planner. Live keeps working notes as it scrolls. It retains the source and notes across corrections and clears them on a new goal, voice cancellation, or ending screen sharing. If you ask for an Obsidian note and the window is missing, Live can open Obsidian and continue. If typing is interrupted, check the last line before asking it to continue.
 
@@ -128,7 +144,7 @@ Use **Open log folder** to find `live-traces` in the current profile. Each sessi
 - `input.takeover` records the event that actually interrupted control, even between batches. `input.control` covers Live shortcuts and stop controls. The model context and screenshots may still contain text you typed.
 - `images/` holds the exact images from model requests, once per distinct image. To reconstruct an image input, concatenate its `prefix` with the base64 encoding of its referenced `file`.
 
-Treat the folder as private. It contains plaintext transcripts, prompts, model output, UI Automation labels, window titles, typed text and screenshots. Request headers, microphone audio and configured API keys are excluded from text logs. Anything visible on screen can still appear in an image. Dudan keeps these files locally until you delete them. Resetting context clears working memory, not these recordings.
+Treat the folder as private. It contains plaintext transcripts, prompts, model output, UI Automation labels, text read from windows, window titles, typed text and screenshots. Request headers, microphone audio and configured API keys are excluded from text logs. Anything visible on screen can still appear in an image. Dudan keeps these files locally until you delete them. Resetting context clears working memory, not these recordings.
 
 ## Build
 
@@ -142,7 +158,7 @@ Building on Windows takes JDK 17 and Rust with the MSVC toolchain, because Gradl
 ./gradlew :desktop:test                      # unit tests
 ```
 
-`packageMsi` bundles a Java runtime and downloads the WiX toolset the first time. The build fetches sherpa-onnx's JVM and Windows jars into `desktop/libs` once, checked against their SHA-256. The version is `packageVersion` in `desktop/build.gradle.kts`.
+`packageMsi` bundles a Java runtime and downloads the WiX toolset the first time. The build fetches sherpa-onnx's JVM and Windows jars into `desktop/libs` once, checked against their SHA-256. The version is `packageVersion` in `desktop/build.gradle.kts`. Dudan Live Test, built with `desktop/packaging/build-live-test.ps1`, is a separate app with its own profile, but both share one version sequence. Give every new build of either app the next number, so the higher number is always the newer code.
 
 ### Publish a release
 

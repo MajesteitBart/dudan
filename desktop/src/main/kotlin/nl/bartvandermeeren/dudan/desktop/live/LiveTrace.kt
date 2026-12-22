@@ -40,7 +40,7 @@ internal class LiveTrace(private val scope: CoroutineScope, folder: File) {
         val path = directory.resolve("$prefix-" + UUID.randomUUID().toString().take(8))
         latest.value = path
         val keys = listOf(
-            prefs.openAiApiKey, prefs.sttApiKey, prefs.decisionApiKey, prefs.geminiApiKey,
+            prefs.openAiApiKey, prefs.sttApiKey, prefs.decisionApiKey, prefs.jevApiKey, prefs.geminiApiKey,
             prefs.chatGpt.accessToken, prefs.chatGpt.refreshToken,
         ).map(String::trim).filter(String::isNotBlank).distinct().sortedByDescending(String::length)
         val recording = TraceSession(scope, path, keys) {

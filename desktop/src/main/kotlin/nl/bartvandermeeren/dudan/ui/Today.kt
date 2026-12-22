@@ -203,6 +203,7 @@ internal fun Today(
                         color = Palette.TextPrimary,
                     )
                 }
+                nl.bartvandermeeren.dudan.live.CallAction(vm)
                 if (!wide || !panel) LiveAction(vm, compact = true)
                 IconButton(onClick = { vm.screen = Screen.Search }) {
                     Icon(Icons.Outlined.Search, stringResource(Res.string.today_search), tint = Palette.Icon)

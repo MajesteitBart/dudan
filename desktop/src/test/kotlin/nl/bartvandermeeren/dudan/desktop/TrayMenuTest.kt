@@ -70,6 +70,29 @@ class TrayMenuTest {
     }
 
     @Test
+    fun controlsACallWithoutItsWindow() = runDesktopComposeUiTest(width = 410, height = 460) {
+        val chosen = mutableListOf<String>()
+        setContent {
+            DudanTheme {
+                Box(Modifier.fillMaxSize()) {
+                    GlassBackdrop(Modifier.fillMaxSize(), dim = true)
+                    TrayMenu(
+                        quickKeys = "Ctrl+Alt+Space",
+                        onOpen = {}, onQuickAsk = {}, onLiveSettings = {}, onQuit = {},
+                        call = TrayCall("Robin", muted = false, onOpen = { chosen += "return" }, onMute = { chosen += "mute" }) { chosen += "end" },
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(14.dp).width(336.dp),
+                    )
+                }
+            }
+        }
+        shot("tray-menu-call")
+        onNodeWithText("Return to call").performClick()
+        onNodeWithText("Mute microphone").performClick()
+        onNodeWithText("Hang up").performClick()
+        assertEquals(listOf("return", "mute", "end"), chosen)
+    }
+
+    @Test
     fun unifiedTrayMenuActiveAndDutchCopy() {
         runDesktopComposeUiTest(width = 410, height = 320) {
             var toggled = 0

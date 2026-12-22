@@ -81,6 +81,7 @@ import nl.bartvandermeeren.dudan.desktop.SnoozeOption
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptOAuth
 import nl.bartvandermeeren.dudan.desktop.live.DecisionGate
+import nl.bartvandermeeren.dudan.desktop.live.JevTargetSelector
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
@@ -151,6 +152,7 @@ class MainViewModel internal constructor(
     ) { store.current() }
 
     val settings: StateFlow<AppSettings> = store.flow
+    internal val calls = nl.bartvandermeeren.dudan.live.DesktopCalls(this, scope, http)
 
     val work: StateFlow<Map<String, ChatWork>> = engine.liveWork()
         .stateIn(scope, SharingStarted.Eagerly, emptyMap())
@@ -254,17 +256,34 @@ class MainViewModel internal constructor(
         val id = engine.startNew(ModelProfile.Assistant)
         val origin = TurnOrigin(TurnOrigin.Surface.Assistant, screenshot = true, device = TurnOrigin.Device.Desktop)
         if (!engine.send(id, prompt, listOf(image), origin = origin)) return false
-        val previous = _currentId.value
-        if (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous)) {
-            parked[previous] = ParkedDraft(composerText, attachments.toList())
-            attachments.clear() // Keep uploaded files owned by the parked draft.
-        }
+        parkDraft()
         closeSearch()
         chatFilter = null
         followThreadLink(id)
         voicePanel = false
         focusComposer = true
         return true
+    }
+
+    private fun parkDraft() {
+        val previous = _currentId.value
+        if (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous)) {
+            parked[previous] = ParkedDraft(composerText, attachments.toList())
+            attachments.clear() // Keep uploaded files owned by the parked draft.
+        }
+    }
+
+    /**
+     * Opens the chat of a call, or a new one, and keeps what the user was still writing elsewhere. Leaving would
+     * cancel an upload or a message on its way out, or release a screen replay, so then the current chat stays. Returns the open chat.
+     */
+    internal fun openForCall(id: String? = null): String {
+        if (id != _currentId.value) {
+            if (preparingSend || uploadJobs.isNotEmpty() || replay != null) return _currentId.value
+            parkDraft()
+        }
+        if (id == null) newChat() else openSession(id)
+        return _currentId.value
     }
 
     internal var onLiveBringToFront: (() -> Unit)? = null
@@ -350,6 +369,7 @@ class MainViewModel internal constructor(
         diagnosticsDir = store.dir,
         decisionGate = DecisionGate(http),
         targetSelector = LunaTargetSelector(http),
+        jevSelector = JevTargetSelector(http),
         planner = StreamingPlanner(
             http = http,
             tokenResolver = { livePrefs ->
@@ -383,7 +403,7 @@ class MainViewModel internal constructor(
             },
         ),
         transcriber = SpeechTranscriber(http),
-        prefsProvider = { prefs.value.live },
+        prefsProvider = { calls.controlPrefs(prefs.value.live) },
         assistantNameProvider = { store.current().assistantName },
         onUpdateSpeed = { speed -> update { setLivePrefs { it.copy(cursorSpeed = speed) } } },
         handoff = liveHandoff,
@@ -591,6 +611,7 @@ class MainViewModel internal constructor(
             var previousServer: HermesApi.ServerConfig? = null
             var allChannels = false
             settings.collect { s ->
+                calls.connectionChanged(s.server.takeIf { s.isConfigured && s.harness == Harness.Booper })
                 if (previousServer != null && (previousServer != s.server || !canAttachReplay(s)) && replays.hasPins()) {
                     releaseReplays()
                 }
@@ -674,7 +695,7 @@ class MainViewModel internal constructor(
         scope.launch {
             engine.completedTurns.filterNotNull().collect { turn ->
                 if (marks.current.value.of(turn.sessionId).remoteSettled) marks.unsettle(turn.sessionId)
-                if (prefs.value.readAloud) speak(turn.messageId, turn.text, quiet = true, quick = quickOnScreen.value == turn.sessionId)
+                if (prefs.value.readAloud && !calls.ongoing) speak(turn.messageId, turn.text, quiet = true, quick = quickOnScreen.value == turn.sessionId)
             }
         }
         scope.launch {
@@ -682,7 +703,7 @@ class MainViewModel internal constructor(
         }
         scope.launch {
             prefs.map { it.live }.distinctUntilChanged().collect { livePrefs ->
-                live.applyPrefs(livePrefs)
+                live.applyPrefs(calls.controlPrefs(livePrefs))
             }
         }
         DesktopSpeaker.Engine.entries.forEach { engine ->
@@ -787,6 +808,10 @@ class MainViewModel internal constructor(
         val pin = replay
         if (reply.isEmpty() && quote == null && picked.isEmpty() && pin == null) return
         if (preparingSend) return
+        if (calls.ongoing && calls.current?.session == sessionId && engine.conversation(sessionId).value.isNew) {
+            calls.showWindow?.invoke()
+            return
+        }
         val server = replayServer
         val attachment = pin?.let {
             if (server == null || server != store.current().server || !canAttachReplay(store.current()) || !replays.hasPin(it.id)) {
@@ -1318,7 +1343,7 @@ class MainViewModel internal constructor(
 
     fun perform(action: ShortcutAction) {
         when (action) {
-            ShortcutAction.QuickAsk -> Unit
+            ShortcutAction.QuickAsk, ShortcutAction.Call -> Unit
             ShortcutAction.NewChat -> newChat()
             ShortcutAction.SearchChats -> screen = Screen.Search
             ShortcutAction.ToggleSidebar -> sidebarOpen = !sidebarOpen

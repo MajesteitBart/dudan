@@ -130,6 +130,7 @@ fun DudanRoot(vm: MainViewModel, overlay: OverlayHost, actions: ChatHostActions,
                     SetupScreen(vm, settings)
                 } else {
                     DudanScreens(vm, actions, shortcutTaken)
+                    nl.bartvandermeeren.dudan.live.CallPrompt(vm)
                 }
             }
             SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = 96.dp)) { data ->
