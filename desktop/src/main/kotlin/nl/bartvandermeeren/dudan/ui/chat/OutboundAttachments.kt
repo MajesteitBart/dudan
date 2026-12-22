@@ -48,6 +48,7 @@ import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.desktop.DesktopFiles
+import nl.bartvandermeeren.dudan.desktop.platform.LocalFileReveal
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.components.FileKind
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
@@ -237,8 +238,9 @@ private fun OutboundAttachmentItem(
                     Text(if (file.isMarkdown && onRead != null) stringResource(Res.string.attachment_read) + " \u00b7 $size" else size,
                         style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
                 }
-                if (state is AttachmentSaves.State.Saved) {
-                    TextButton(onClick = { DesktopFiles.showInFolder(state.file) }) {
+                val reveal = LocalFileReveal.current
+                if (state is AttachmentSaves.State.Saved && reveal != null) {
+                    TextButton(onClick = { reveal.show(state.file) }) {
                         Text(stringResource(Res.string.desktop_show_in_folder))
                     }
                 }

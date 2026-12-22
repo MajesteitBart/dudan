@@ -188,11 +188,6 @@ object DesktopFiles {
         return dialog.files.orEmpty().firstOrNull()
     }
 
-    /** Explorer with [file] selected. It doesn't open the file: what the agent made isn't run. */
-    fun showInFolder(file: File) {
-        runCatching { ProcessBuilder("explorer.exe", "/select,", file.absolutePath).start() }
-    }
-
     /** A picture on the clipboard (a screenshot taken with Win+Shift+S, say), as PNG bytes; null when there is none. */
     fun clipboardImage(): ByteArray? = runCatching {
         val clipboard = Toolkit.getDefaultToolkit().systemClipboard

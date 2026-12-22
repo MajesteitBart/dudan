@@ -47,6 +47,7 @@ import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.desktop.DesktopFiles
+import nl.bartvandermeeren.dudan.desktop.platform.LocalFileReveal
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.components.Attachment
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
@@ -178,8 +179,9 @@ internal fun MediaViewer(media: Media, onClose: () -> Unit, onUse: AcceptPhoto? 
                                                 Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, modifier = Modifier.size(18.dp))
                                                 Text(stringResource(Res.string.desktop_video_open), modifier = Modifier.padding(start = 6.dp))
                                             }
-                                            if (media is Media.Video) {
-                                                OutlinedButton(onClick = { DesktopFiles.showInFolder(file) }) {
+                                            val reveal = LocalFileReveal.current
+                                            if (media is Media.Video && reveal != null) {
+                                                OutlinedButton(onClick = { reveal.show(file) }) {
                                                     Icon(Icons.Outlined.FolderOpen, null, modifier = Modifier.size(18.dp))
                                                     Text(stringResource(Res.string.desktop_show_in_folder), modifier = Modifier.padding(start = 6.dp))
                                                 }
