@@ -18,6 +18,25 @@ interface SecretProtector {
     /** @throws SecretStoreException */
     fun unprotect(blob: ByteArray, label: String): ByteArray
 
+    /**
+     * Gets the key for [label] ready. Where the system may ask the user first, as the login keychain does, only this
+     * asks, and it waits for as long as the dialog is open: call it off the UI thread and never while holding a lock.
+     * [protect] and [unprotect] use what it found. They never wait, and fail at once after a refusal or without this
+     * call. After a failure, calling this again asks again.
+     *
+     * [create] makes a missing key, for a save. Without it a missing key is [SecretStoreException.Kind.Unreadable].
+     * DPAPI never asks and needs none of this.
+     *
+     * @throws SecretStoreException
+     */
+    fun open(label: String, create: Boolean) {}
+
+    /** Whether [protect] and [unprotect] can work for [label] now. Always, unless they need [open] first. */
+    fun isOpen(label: String): Boolean = true
+
+    /** Whether [blob] is one of this protector's own that takes [open] to read, so nobody is asked for anything else. */
+    fun needsOpen(blob: ByteArray): Boolean = false
+
     companion object {
         /** The label of everything secret in a profile: the keys in settings.json, the drafts and queues in followups.json. */
         const val PROFILE_LABEL = "dudan/profile/v1"
@@ -35,8 +54,11 @@ interface SecretProtector {
 
 /** Never an [Error]: a missing native library is wrapped too, so whoever saves a secret can catch it and show it. */
 class SecretStoreException(val kind: Kind, message: String, cause: Throwable? = null) : Exception(message, cause) {
+    /** Asking again can help, but only the user's own Try again does that. A key that is gone or damaged takes a new connection. */
+    val canRetry: Boolean get() = kind != Kind.Unreadable
+
     enum class Kind {
-        /** The blob can't be opened: another user's, damaged, or from another protector. */
+        /** The blob can't be opened: another user's, damaged, or from another protector. Or its key is gone or damaged. */
         Unreadable,
 
         /** The user refused access, or nobody could be asked now. Trying again can help. */
@@ -63,6 +85,10 @@ internal fun SecretProtector.protectText(text: String): String =
 /** Empty when the text can't be read back, for instance after copying the profile to another account. */
 internal fun SecretProtector.unprotectText(stored: String): String =
     if (stored.isEmpty()) "" else runCatching { String(unprotect(Base64.getDecoder().decode(stored), SecretProtector.PROFILE_LABEL), Charsets.UTF_8) }.getOrDefault("")
+
+/** [SecretProtector.needsOpen] for a text from a file. One that isn't Base64 is nobody's. */
+internal fun SecretProtector.needsOpen(stored: String): Boolean =
+    stored.isNotEmpty() && runCatching { needsOpen(Base64.getDecoder().decode(stored)) }.getOrDefault(false)
 
 /**
  * Windows: DPAPI for the signed-in account. It ignores the label on purpose. Passing it as DPAPI's entropy would

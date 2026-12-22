@@ -1,6 +1,10 @@
 package nl.bartvandermeeren.dudan.desktop.platform
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.text.Normalizer
 import nl.bartvandermeeren.dudan.desktop.LiveTestLauncher
 
 /**
@@ -51,4 +55,22 @@ internal class AppDirs(
         /** Read anew each time: the Live Test launcher sets its profile after classes have loaded. */
         fun current() = AppDirs(HostOs.current, System::getenv, liveTest = LiveTestLauncher.home)
     }
+}
+
+/**
+ * The one name of [folder], however it is reached: its path without symbolic links and in the spelling on disk. The
+ * settings make their folder at the first save, so the part that doesn't exist yet keeps its name, which is the path it
+ * will have. Anything else that can't be followed, such as a link to a disk that isn't there, is an [java.io.IOException]:
+ * its raw path would be a second name.
+ */
+internal fun realName(folder: File): String =
+    // macOS treats both ways to write "ü" as one name, but not every JDK does.
+    Normalizer.normalize(realPath(folder.toPath().toAbsolutePath()).toString(), Normalizer.Form.NFC)
+
+private fun realPath(path: Path): Path = try {
+    path.toRealPath()
+} catch (e: NoSuchFileException) {
+    val parent = path.parent
+    if (parent == null || Files.isSymbolicLink(path)) throw e
+    realPath(parent).resolve(path.fileName).normalize()
 }
