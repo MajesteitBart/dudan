@@ -2,16 +2,21 @@
 
 [Back to dudan](../README.md) | [Documentation](README.md) | [Contributing](../CONTRIBUTING.md)
 
-There is no Mac app yet. The desktop app is Kotlin with Compose Desktop, so most screens and all of `:core` can be shared. Add macOS support to `:desktop` and keep Windows working.
+There is no Mac app to install yet. The desktop app is Kotlin with Compose Desktop, so most screens and all of `:core` are shared. Add macOS support to `:desktop` and keep Windows working.
 
-These findings come from a run on Linux on 22 December 2026, at commit `cb0ada53`. Nobody has run it on a Mac yet. Linux and macOS both lack the Windows libraries, so expect the same first problems.
+It has run on one Mac so far, on 22 December 2026: macOS 27.3 on Apple silicon with JDK 17, from Gradle and against the mock server. Nobody has tried an Intel Mac, a real server or a packaged app.
 
 - `:core` and `:desktop` compile without an Android SDK or Rust.
-- All 121 `:core` tests pass.
-- With the mock running, 25 of the 441 `:desktop` tests fail. In 24 of them the app can't encrypt the API key, because that uses Windows DPAPI. The other one compares Windows paths.
-- The app hung before it showed a window, because the global shortcut needs Win32. It now starts without that shortcut.
+- With the mock and its upload service running, all `:core` and `:desktop` tests that run on a Mac passed. The rest of the `:desktop` tests need Windows or extra setup and are skipped.
+- The app connected to the mock and sent two messages in a row. A draft typed before quitting was back after a restart, with the chat. Typing and quitting were driven from inside the app: nobody has pressed Cmd+Q, clicked the Dock or the menu bar icon, or answered a keychain dialog yet.
 
-We then skipped the global shortcut and stubbed out the encryption in a throwaway copy. The app connected to the mock and the chat journeys passed. Two tests still failed: the Windows path comparison in `SingleInstanceTest`, and `MarkdownReaderTest`, which times out after **Retry**. We don't know why yet, or whether it also fails on Windows.
+What you would miss:
+
+- **Show in folder** does nothing yet.
+- Shortcuts use Ctrl and Alt, not Command and Option.
+- Quick Ask has no shortcut. Right-click dudan's icon in the menu bar to open it.
+- **System** always gives the dark theme.
+- Reading aloud, Dudan Live, the voice inbox and screen replay are left out. `desktop/platform/PlatformFeatures.kt` says which system has them.
 
 ## Start it today
 
@@ -25,7 +30,7 @@ The setup screen opens. On macOS you can connect from there. The app then keeps 
 
 On Linux you can't get past setup yet, because the app has nowhere to store the API key.
 
-## What is Windows-only
+## What differs from Windows
 
 Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 
@@ -39,10 +44,11 @@ Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 | Light or dark theme | `ui/theme/Theme.kt` | Reads the Windows registry and falls back to dark. |
 | Show in folder | `desktop/DesktopIo.kt` | Starts `explorer.exe`. |
 | Screenshots | `desktop/DesktopIo.kt` | Uses Java's `Robot`. macOS asks for Screen Recording permission. |
-| Read aloud | `desktop/build.gradle.kts` | Downloads only the Windows speech library. sherpa-onnx 1.13.8 also publishes `osx-aarch64` and `osx-x64` jars. Pin their SHA-256 too. |
+| Read aloud | `desktop/build.gradle.kts` | Left out. The build downloads only the Windows speech library. sherpa-onnx 1.13.8 also publishes `osx-aarch64` and `osx-x64` jars. Pin their SHA-256 too. |
 | Installer | `desktop/build.gradle.kts` | Only builds an MSI. Add a DMG target and an `.icns` icon. |
-| Voice inbox and screen replay | `desktop/VoiceInbox.kt`, `desktop/ScreenReplay.kt`, `desktop/VoiceReplayClient.kt` | Connect to Windows apps through DPAPI and `%LOCALAPPDATA%`. Hide them. |
-| Dudan Live | `desktop/live/`, `desktop/native/dudan-live-win/` | Needs a native Mac helper. See below. |
+| Quitting and the Dock | `desktop/Quit.kt` | Cmd+Q, **Quit** in the Dock and logging out do what **Quit dudan** in the menu does, so drafts are saved. A click on the Dock icon shows the window again. dudan asks macOS for the foreground, which Windows doesn't need. |
+| Voice inbox and screen replay | `desktop/VoiceInbox.kt`, `desktop/ScreenReplay.kt`, `desktop/VoiceReplayClient.kt` | Left out. They connect to Windows apps through DPAPI and `%LOCALAPPDATA%`. |
+| Dudan Live | `desktop/live/`, `desktop/native/dudan-live-win/` | Left out, with its buttons and settings. Needs a native Mac helper. See below. |
 
 ## Stored keys and the login keychain
 
@@ -74,7 +80,7 @@ The tests use a fake store. One test uses the real login keychain, and only when
 
 ## Suggested order
 
-1. **Start, connect and chat.** Skip the global shortcut on macOS, store secrets in the Keychain and use Mac folders. This makes a good first pull request. Afterwards, expect only the two test failures named above.
+1. **Start, connect and chat.** Done.
 2. **Feel at home.** Add Command shortcuts, the Quick Ask hotkey, the system theme and Show in Finder.
 3. **Read aloud and a DMG.** Sharing the DMG with others without a Gatekeeper warning takes an Apple Developer account for signing and notarization.
 4. **Dudan Live.** Open an issue first. This is by far the largest part and the Windows version still changes often.
