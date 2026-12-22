@@ -106,8 +106,8 @@ internal class ConnectionForm(private val vm: MainViewModel, private val scope: 
 
     val secretProblem: StateFlow<SecretStoreException?> get() = vm.store.secretProblem
 
-    /** The saved connection that [tryAgain] can bring back. Until then it's shown and can't be changed, so nothing typed gets lost to it. */
-    val saved: AppSettings? get() = vm.store.refusedConnection
+    /** Whether this shows the saved connection until [tryAgain] brings it back. It can't be changed meanwhile, so nothing typed gets lost to it. */
+    val locked: Boolean get() = vm.store.restores
 
     /** Not after a refusal by the login keychain: there is nowhere to save the key. */
     val canConnect: Boolean
@@ -156,7 +156,7 @@ internal class ConnectionForm(private val vm: MainViewModel, private val scope: 
         }
     }
 
-    /** Asks the login keychain again. A saved connection then takes the place of this form. Without one, what was typed stays. */
+    /** Asks the login keychain again. That brings the saved connection back if this is [locked]. Otherwise what was typed stays, and only [connect] saves it. */
     fun tryAgain() {
         test = TestState.Testing
         scope.launch {
@@ -188,31 +188,29 @@ internal fun rememberConnectionForm(vm: MainViewModel, settings: AppSettings): C
     return remember { ConnectionForm(vm, scope, settings) }
 }
 
-/** [ConnectionForm.saved], which goes with every answer of the login keychain. */
+/** [ConnectionForm.locked], which goes with every answer of the login keychain. */
 @Composable
-private fun ConnectionForm.savedNow(): AppSettings? {
+private fun ConnectionForm.lockedNow(): Boolean {
     val problem by secretProblem.collectAsState()
-    return remember(problem) { saved }
+    return remember(problem) { locked }
 }
 
 /** The address and key, then the two names side by side. Enter in any of them connects. */
 @Composable
 internal fun ConnectionFields(form: ConnectionForm) {
-    val saved = form.savedNow()
-    val locked = saved != null
-    val url = saved?.serverUrl ?: form.url
+    val locked = form.lockedNow()
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text(stringResource(Res.string.harness), style = MaterialTheme.typography.labelMedium, color = Palette.TextSecondary)
-        Segmented(Harness.entries.map { it to it.name }, saved?.harness ?: form.harness, form::selectHarness, enabled = !locked)
+        Segmented(Harness.entries.map { it to it.name }, form.harness, form::selectHarness, enabled = !locked)
         FormField(
-            url, { form.url = it; form.edited() }, stringResource(Res.string.server_url), readOnly = locked,
+            form.url, { form.url = it; form.edited() }, stringResource(Res.string.server_url), readOnly = locked,
             placeholder = form.harness.exampleUrl, keyboard = KeyboardType.Uri, onSubmit = form::connect,
         )
-        if (isInsecureRemote(url)) Notice(stringResource(Res.string.insecure_url_warning), Palette.SparkAmber)
-        FormField(saved?.apiKey ?: form.key, { form.key = it; form.edited() }, stringResource(Res.string.api_key), password = true, readOnly = locked, onSubmit = form::connect)
+        if (isInsecureRemote(form.url)) Notice(stringResource(Res.string.insecure_url_warning), Palette.SparkAmber)
+        FormField(form.key, { form.key = it; form.edited() }, stringResource(Res.string.api_key), password = true, readOnly = locked, onSubmit = form::connect)
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            FormField(saved?.userName ?: form.name, { form.name = it }, stringResource(Res.string.your_name), readOnly = locked, onSubmit = form::connect, modifier = Modifier.weight(1f))
-            FormField(saved?.assistantName ?: form.assistant, { form.assistant = it }, stringResource(Res.string.assistant_name), readOnly = locked, onSubmit = form::connect, modifier = Modifier.weight(1f))
+            FormField(form.name, { form.name = it }, stringResource(Res.string.your_name), readOnly = locked, onSubmit = form::connect, modifier = Modifier.weight(1f))
+            FormField(form.assistant, { form.assistant = it }, stringResource(Res.string.assistant_name), readOnly = locked, onSubmit = form::connect, modifier = Modifier.weight(1f))
         }
     }
 }
@@ -222,11 +220,11 @@ internal fun ConnectionFields(form: ConnectionForm) {
 internal fun ConnectionActions(form: ConnectionForm, label: String) {
     val problem by form.secretProblem.collectAsState()
     val refused = problem?.canRetry == true
-    val saved = form.savedNow()
+    val locked = form.lockedNow()
     val busy = form.test == TestState.Testing
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         problem?.takeUnless { busy }?.notice()?.let {
-            val restores = if (saved != null) " " + stringResource(Res.string.desktop_keychain_restores) else ""
+            val restores = if (locked) " " + stringResource(Res.string.desktop_keychain_restores) else ""
             Notice(stringResource(it.text, *it.args.toTypedArray()) + restores, Palette.Danger, error = true)
         }
         when (val t = form.test) {
@@ -339,7 +337,6 @@ internal fun FormField(
 @Composable
 fun SetupScreen(vm: MainViewModel, settings: AppSettings) {
     val form = rememberConnectionForm(vm, settings)
-    val harness = form.savedNow()?.harness ?: form.harness
     val chromeEnd = LocalWindowChrome.current.controlsWidth
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxWidth().padding(end = chromeEnd).height(WindowControlsHeight).align(Alignment.TopStart).windowDragRegion())
@@ -351,7 +348,7 @@ fun SetupScreen(vm: MainViewModel, settings: AppSettings) {
             DudanMark(size = 72.dp, halo = true)
             Spacer(Modifier.height(18.dp))
             Text(
-                stringResource(Res.string.setup_title, harness.name),
+                stringResource(Res.string.setup_title, form.harness.name),
                 style = MaterialTheme.typography.headlineMedium,
                 color = Palette.TextPrimary,
                 textAlign = TextAlign.Center,
@@ -359,7 +356,7 @@ fun SetupScreen(vm: MainViewModel, settings: AppSettings) {
             Spacer(Modifier.height(10.dp))
             Text(
                 // A word joiner after "://" keeps the example address on one line.
-                stringResource(Res.string.setup_intro, harness.name).replace("://", "://\u2060"),
+                stringResource(Res.string.setup_intro, form.harness.name).replace("://", "://\u2060"),
                 style = MaterialTheme.typography.bodyMedium,
                 color = Palette.TextSecondary,
                 textAlign = TextAlign.Center,
@@ -382,12 +379,12 @@ fun SetupScreen(vm: MainViewModel, settings: AppSettings) {
             Row(
                 Modifier
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable(role = Role.Button) { openExternalUrl(if (harness == Harness.Hermes) HERMES_SETUP_DOCS else BOOPER_SETUP_DOCS) }
+                    .clickable(role = Role.Button) { openExternalUrl(if (form.harness == Harness.Hermes) HERMES_SETUP_DOCS else BOOPER_SETUP_DOCS) }
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(stringResource(Res.string.desktop_setup_help, harness.name), style = MaterialTheme.typography.labelMedium, color = LocalAccent.current.soft)
+                Text(stringResource(Res.string.desktop_setup_help, form.harness.name), style = MaterialTheme.typography.labelMedium, color = LocalAccent.current.soft)
                 Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, tint = LocalAccent.current.soft, modifier = Modifier.size(14.dp))
             }
         }

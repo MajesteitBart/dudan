@@ -56,12 +56,9 @@ interface SecretProtector {
 }
 
 /** Never an [Error]: a missing native library is wrapped too, so whoever saves a secret can catch it and show it. */
-class SecretStoreException(val kind: Kind, message: String, cause: Throwable? = null, noKey: Boolean = false) : Exception(message, cause) {
+class SecretStoreException(val kind: Kind, message: String, cause: Throwable? = null) : Exception(message, cause) {
     /** Asking again can help, but only the user's own Try again does that. A key that is gone or damaged takes a new connection. */
     val canRetry: Boolean get() = kind != Kind.Unreadable
-
-    /** Whether that can bring back what is stored. Not when there was no key, and making one is what was refused. */
-    val canRestore: Boolean = canRetry && !noKey
 
     enum class Kind {
         /** The blob can't be opened: another user's, damaged, or from another protector. Or its key is gone or damaged. */

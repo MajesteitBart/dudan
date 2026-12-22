@@ -173,9 +173,19 @@ class KeychainProfileTest {
         assertEquals(Kind.Denied, refused.secretProblem.value?.kind)
         assertEquals(listOf("get"), store.calls)
         assertEquals("", refused.prefs.value.live.jevApiKey)
-        val text = file.readText()
+        val bytes = file.readBytes()
         assertEquals(Kind.Denied, refusal { refused.setLivePrefs { it.copy(jevApiKey = "typed over") } })
-        assertEquals(text, file.readText())
+        assertArrayEquals(bytes, file.readBytes())
+
+        // Now macOS gives the key, but there is no connection to bring back: the Jev key stays hidden until Connect.
+        // The key could seal a new one here, so only the hidden state refuses the edit.
+        store.onGet = {}
+        refused.retrySecrets()
+        assertNull(refused.secretProblem.value)
+        assertEquals(listOf("get", "get"), store.calls)
+        assertEquals("", refused.prefs.value.live.jevApiKey)
+        assertEquals(Kind.Unavailable, refusal { refused.setLivePrefs { it.copy(jevApiKey = "typed over") } })
+        assertArrayEquals(bytes, file.readBytes())
     }
 
     @Test
@@ -187,7 +197,7 @@ class KeychainProfileTest {
             assertEquals(kind, refused.secretProblem.value?.kind)
             assertFalse(refused.current().isConfigured)
             assertEquals("what isn't secret still shows", "http://clark:8652", refused.current().serverUrl)
-            assertEquals("http://clark:8652", refused.refusedConnection?.serverUrl)
+            assertTrue(refused.restores)
 
             // From here on macOS would allow it, but nobody pressed Try again.
             store.onGet = {}
@@ -216,7 +226,7 @@ class KeychainProfileTest {
             store.onGet = {}
             refused.retrySecrets()
             assertNull(refused.secretProblem.value)
-            assertNull(refused.refusedConnection)
+            assertFalse(refused.restores)
             assertEquals("once more for each", listOf("get", "get", "get"), store.calls)
             assertEquals("sk-1", refused.current().apiKey)
             assertEquals("sk-hermes", refused.current().connectionFor(Harness.Hermes).key)
@@ -230,7 +240,7 @@ class KeychainProfileTest {
         store.items.clear()
         val lost = start()
         assertTrue(lost.secretProblem.value?.cause is StoreError.Missing)
-        assertNull(lost.refusedConnection)
+        assertFalse(lost.restores)
         assertEquals("", lost.current().apiKey)
         lost.setTextScale(1f)
         val text = file.readText()
@@ -337,31 +347,64 @@ class KeychainProfileTest {
     }
 
     @Test
-    fun aRefusedNewKeyHasNothingToBringBack() = runBlocking {
+    fun tryAgainAfterARefusedSaveOnlyGetsTheKeyReady() = runBlocking {
         val items = store.items.toMap()
+        // Whether making a key was refused, or reading one that is back only since the start.
+        for (back in listOf(false, true)) {
+            store.items.clear()
+            store.onGet = {}
+            val lost = start()
+            val keys = CopyOnWriteArrayList<String>()
+            val watch = launch(Dispatchers.Unconfined) { lost.flow.collect { keys += it.apiKey } }
+            if (back) store.items += items
+            val refuse: (String) -> Unit = { throw StoreError.of(-128) }
+            if (back) store.onGet = refuse else store.onSet = refuse
+            assertEquals(Kind.Denied, refusal { connect(lost, "sk-2") })
+            assertFalse(lost.restores)
+
+            store.items += items
+            store.onGet = {}
+            store.onSet = {}
+            lost.retrySecrets()
+            assertNull(lost.secretProblem.value)
+            assertTrue(lost.secrets.isOpen(SecretProtector.PROFILE_LABEL))
+            lost.setTextScale(if (back) 1.35f else 0.9f)
+            assertEquals("", lost.current().apiKey)
+            assertEquals("a blank form doesn't write over it", Kind.Unavailable, refusal { connect(lost, "") })
+            assertEquals("", lost.current().apiKey)
+            assertEquals(listOf(""), keys)
+            watch.cancel()
+            assertEquals("sk-1", start().current().apiKey)
+        }
+    }
+
+    @Test
+    fun aKeyThatIsGoneByTheTimeOfTryAgainFreesTheForm() = runBlocking {
+        val items = store.items.toMap()
+        val refused = startRefused()
+        assertTrue(refused.restores)
         store.items.clear()
-        val lost = start()
-        store.onSet = { throw StoreError.of(-128) }
-        assertEquals(Kind.Denied, refusal { connect(lost, "sk-2") })
-        assertNull(lost.refusedConnection)
-        lost.retrySecrets()
-        assertTrue(lost.secretProblem.value?.cause is StoreError.Missing)
-
-        // The item came back meanwhile, and macOS refuses that one.
-        store.items += items
-        store.onSet = {}
-        store.onGet = { throw StoreError.of(-128) }
-        assertEquals(Kind.Denied, refusal { connect(lost, "sk-2") })
-        assertEquals("http://clark:8652", lost.refusedConnection?.serverUrl)
         store.onGet = {}
-        lost.retrySecrets()
-        assertEquals("sk-1", lost.current().apiKey)
+        refused.retrySecrets()
+        assertTrue(refused.secretProblem.value?.cause is StoreError.Missing)
+        assertFalse(refused.restores)
 
-        // Nor does a key bring anything back when nothing is stored under it.
-        file.delete()
-        val empty = startRefused()
-        assertEquals(Kind.Denied, refusal { connect(empty) })
-        assertNull(empty.refusedConnection)
+        // From here on someone may fill in another connection, so a later refusal doesn't bring the old one back.
+        store.items += items
+        store.onGet = { throw StoreError.of(-128) }
+        assertEquals(Kind.Denied, refusal { connect(refused, "sk-2") })
+        assertFalse(refused.restores)
+        store.onGet = {}
+        refused.retrySecrets()
+        assertEquals("", refused.current().apiKey)
+        connect(refused, "sk-2")
+        assertEquals("sk-2", refused.current().apiKey)
+
+        // Nor does a key bring a connection back when it only opens something else.
+        file.writeText(file.readText().replace(Regex("\"apiKey\": \"[^\"]+\""), "\"apiKey\": \"\""))
+        val other = startRefused()
+        assertEquals(Kind.Denied, other.secretProblem.value?.kind)
+        assertFalse(other.restores)
     }
 
     @Test
@@ -372,7 +415,7 @@ class KeychainProfileTest {
         store.onSet = { throw StoreError.of(-25293) }
         assertEquals(Kind.Denied, refusal { connect(settings) })
         assertEquals(Kind.Denied, settings.secretProblem.value?.kind)
-        assertNull("nothing was saved that could come back", settings.refusedConnection)
+        assertFalse("nothing was saved that could come back", settings.restores)
         assertFalse(file.exists())
         store.onSet = {}
         assertEquals(Kind.Denied, refusal { connect(settings) })

@@ -105,14 +105,14 @@ internal class Keychain(private val dataDir: File, private val store: ItemStore)
             // Another start made it a moment ago. If it can't be found now either, stop there instead of trying forever.
             read(account).let { if (it.missing) Answer(error = e) else it }
         } catch (e: StoreError) {
-            Answer(error = e, adding = true)
+            Answer(error = e)
         } finally {
             bytes.fill(0)
         }
     }
 
     /** What the store said about a label: a key or an error. */
-    private class Answer(private val key: SecretKey? = null, private val error: StoreError? = null, private val adding: Boolean = false) {
+    private class Answer(private val key: SecretKey? = null, private val error: StoreError? = null) {
         val found get() = key != null
         val missing get() = error is StoreError.Missing
 
@@ -123,9 +123,8 @@ internal class Keychain(private val dataDir: File, private val store: ItemStore)
                 Kind.Denied,
                 "macOS didn't let dudan use its key in the login keychain (${error.message}). Choose Try again, then allow dudan when macOS asks. A development run asks as java.",
                 error,
-                noKey = adding,
             )
-            is StoreError.Exists, is StoreError.Other -> SecretStoreException(Kind.Unavailable, "dudan can't use the login keychain (${error.message}).", error, noKey = adding)
+            is StoreError.Exists, is StoreError.Other -> SecretStoreException(Kind.Unavailable, "dudan can't use the login keychain (${error.message}).", error)
         }
     }
 

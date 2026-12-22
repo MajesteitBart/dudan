@@ -29,6 +29,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import nl.bartvandermeeren.dudan.chat.FollowUpQueue
+import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.desktop.secrets.FakeStore
 import nl.bartvandermeeren.dudan.desktop.secrets.Keychain
@@ -213,50 +214,62 @@ class KeychainNoticeTest {
     }
 
     @Test
-    fun setupNamesTheConnectionThatItShows() {
+    fun tryAgainAfterARefusedNewKeyLeavesTheFormToConnect() {
         saveOne()
         val items = store.items.toMap()
         store.items.clear()
         accepted = "sk-new"
         val settings = start()
+        val shown = shown(settings)
         runDesktopComposeUiTest(width = 720, height = 860) {
             show(settings)
             waitForText("dudan can't find its key in the login keychain")
             onNodeWithText("Hermes").performClick()
             field("Server URL").performTextReplacement(elsewhere.address)
             field("API key").performTextReplacement("sk-new")
-
-            // macOS refuses the new item. Nothing can come back then, so the form stays as it is and can still change.
             store.onSet = refuse
             onNodeWithText("Connect").performClick()
-            waitForText("macOS didn't let dudan use the login keychain")
-            onNodeWithText("Try again brings", substring = true).assertDoesNotExist()
-            onNodeWithText("Connect to Hermes").assertExists()
-            field("Your name").performTextReplacement("Someone")
-            onNodeWithText("Try again").performClick()
-            waitForText("dudan can't find its key in the login keychain")
-            field("Server URL").assertTextContains(elsewhere.address)
-            field("Your name").assertTextContains("Someone")
 
-            // The old item is back, and macOS refuses that one. Now there is a connection to bring back, and all of Setup is about it.
+            fun stillTheNewOne(name: String) {
+                onNodeWithText("Try again brings", substring = true).assertDoesNotExist()
+                onNodeWithText("Connect to Hermes").assertExists()
+                field("Server URL").assertTextContains(elsewhere.address)
+                field("API key").assertTextContains("sk-new".replace(Regex("."), "\u2022"))
+                field("Your name").assertTextContains(name)
+                assertFalse(settings.current().isConfigured)
+            }
+            waitForText("macOS didn't let dudan use the login keychain")
+            field("Your name").performTextReplacement("Someone")
+            stillTheNewOne("Someone")
+            shot("keychain-refused-new-key")
+
+            // The old item is back. First macOS refuses that one too, then it doesn't.
             store.items += items
             store.onSet = {}
             store.onGet = refuse
-            onNodeWithText("Connect").performClick()
-            waitForText("Try again brings your saved connection back.")
-            locked("Server URL").assertTextContains(server.address)
-            locked("Your name").assertTextContains("Bart")
-            onNodeWithText("Connect to Booper").assertExists()
-            onNodeWithText("Connect dudan to the Booper API server.", substring = true).assertExists()
-            onNodeWithText("Setting up Booper for dudan").assertExists()
-            onAllNodesWithText("Hermes", substring = true).assertCountEquals(1)
-            shot("keychain-refused-other-harness")
-
+            onNodeWithText("Try again").performClick()
+            waitUntil { store.calls == listOf("get", "set", "get") }
+            waitForText("macOS didn't let dudan use the login keychain")
+            stillTheNewOne("Someone")
             store.onGet = {}
             onNodeWithText("Try again").performClick()
+            waitUntil { onAllNodesWithText("login keychain", substring = true).fetchSemanticsNodes().isEmpty() && !onAllNodesWithText("Connect").fetchSemanticsNodes().isEmpty() }
+            assertTrue(settings.secrets.isOpen(SecretProtector.PROFILE_LABEL))
+            stillTheNewOne("Someone")
+            field("Your name").performTextReplacement("Someone else")
+            stillTheNewOne("Someone else")
+            assertEquals("nothing comes up by itself", listOf(server.address to ""), shown)
+
+            onNodeWithText("Connect").performClick()
             waitUntil { settings.current().isConfigured }
+            waitForIdle()
         }
-        assertEquals(server.address to "sk-saved", settings.current().run { serverUrl to apiKey })
+        assertEquals(listOf(server.address to "", elsewhere.address to "sk-new"), shown)
+        assertEquals("the old server hears nothing", 0, server.requestCount)
+        assertEquals("no key made over the one that came back", items.keys, store.items.keys)
+        val again = start().current()
+        assertEquals(listOf(elsewhere.address, "sk-new", "Someone else"), again.run { listOf(serverUrl, apiKey, userName) })
+        assertEquals("and the old connection is kept beside it", "sk-saved", again.connectionFor(Harness.Booper).key)
     }
 
     @Test

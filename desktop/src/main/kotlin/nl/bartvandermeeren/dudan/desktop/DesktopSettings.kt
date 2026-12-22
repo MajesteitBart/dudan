@@ -206,13 +206,20 @@ class DesktopSettings(val dir: File = defaultDir(), val secrets: SecretProtector
     val secretProblem: StateFlow<SecretStoreException?> = _secretProblem.asStateFlow()
 
     /**
-     * Whether the stored secrets read as "" here: during a [secretProblem], and after it until [saveSetup] has saved the
-     * connection it got the key for. The one that it replaces never shows up first, not with another save either.
+     * Whether the stored secrets read as "" here: from a start without their key until [saveSetup] has saved a
+     * connection. The one that it replaces never shows up first, not with another save either. Only a [retrySecrets] that
+     * [restores] ends it sooner.
      */
     @Volatile private var hidden = _secretProblem.value != null
 
-    /** The saved connection, without its key, that [retrySecrets] can bring back after a refusal. Null if there is none or nothing was refused. */
-    val refusedConnection: AppSettings? get() = current().takeIf { _secretProblem.value?.canRestore == true && secrets.needsOpen(stored.apiKey) }
+    /** Whether the key was refused at the start, and at every [retrySecrets] since. */
+    @Volatile private var refusedSinceStart = _secretProblem.value?.canRetry == true
+
+    /**
+     * Whether [retrySecrets] brings the saved connection back. Only after a refusal at the start: by a later one, someone
+     * may have filled in another connection, and that one has to stay.
+     */
+    val restores: Boolean get() = refusedSinceStart && secrets.needsOpen(stored.apiKey)
 
     private val _flow = MutableStateFlow(stored.toSettings())
     val flow: StateFlow<AppSettings> = _flow.asStateFlow()
@@ -245,17 +252,21 @@ class DesktopSettings(val dir: File = defaultDir(), val secrets: SecretProtector
 
     /**
      * [openSecrets] while [asking], off the caller's thread and outside [lock], so nothing else waits for the user. It runs
-     * to its end even when whoever asked is gone. A key opened by Try again shows everything stored, without a restart. One
-     * opened for a save ([create]) leaves that [hidden].
+     * to its end even when whoever asked is gone. A key that [restores] shows everything stored, without a restart. Any
+     * other leaves that [hidden].
      */
     private suspend fun ask(create: Boolean) = withContext(NonCancellable) {
+        val restores = restores
         val problem = withContext(Dispatchers.IO) { openSecrets(create) }
         lock.withLock {
             // With nothing to read, a key that isn't there is no problem: the first save makes it.
-            _secretProblem.value = problem?.takeUnless { it.cause is StoreError.Missing && !stored.isSealed() }
-            if (create && problem == null) return@withLock
-            hidden = _secretProblem.value != null
-            if (problem == null) publish()
+            val left = problem?.takeUnless { it.cause is StoreError.Missing && !stored.isSealed() }
+            if (left?.canRetry != true) refusedSinceStart = false
+            _secretProblem.value = left
+            if (left == null && restores) {
+                hidden = false
+                publish()
+            }
         }
     }
 
@@ -269,7 +280,7 @@ class DesktopSettings(val dir: File = defaultDir(), val secrets: SecretProtector
         secrets.isOpen(SecretProtector.PROFILE_LABEL)
     }
 
-    /** The user's Try again after a [secretProblem]. A second one meanwhile, from wherever, gets the answer to the first. */
+    /** The user's Try again after a [secretProblem]. It [restores] the saved connection, or only gets the key ready for the next [saveSetup]. A second one meanwhile gets the answer to the first. */
     suspend fun retrySecrets() {
         val seen = _secretProblem.value ?: return
         asking.withLock { if (_secretProblem.value === seen) ask(create = false) }
