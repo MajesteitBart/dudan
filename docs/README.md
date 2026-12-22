@@ -3,9 +3,13 @@
 [Back to dudan](../README.md)
 
 - [Setup](setup.md): connect Hermes, configure the assistant, enable phone control, send files and fix Hermes' skill list.
-- [Windows](windows.md): the PC app, its chat list, shortcuts and read-aloud, what it doesn't do yet, and how to build it.
+- [Contributing](../CONTRIBUTING.md): what to install, how to run the desktop app against the mock, and how to send a change.
+- [Windows](windows.md): the PC app, its chat list, shortcuts, read-aloud and Dudan Live, and how to build it.
+- [Clark assignments in Live](windows-live-handoff.md): hand work to Clark by voice and follow up on it.
+- [macOS](macos.md): what a Mac port needs and where to start.
 - [Dudan Live plan](../plan.md): the hands-free workflow, responsiveness targets and what to measure first.
 - [Development](development.md): build and sign an APK, use the mock server and find your way around the code.
+- [Live calls on Android](live-calls.md): call the agent from a chat, with camera and app sharing.
 - [Agent screen](agent-screen.md): view a remote agent's desktop and take or return control.
 - [Returned files](outbound-attachments.md): how to receive, verify and save files from Clark.
 - [Chat status sync](placement-sync.md): share settled, snoozed and reopened chats between Android and Windows.

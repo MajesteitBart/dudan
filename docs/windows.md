@@ -134,6 +134,8 @@ Treat the folder as private. It contains plaintext transcripts, prompts, model o
 
 dudan for Windows is the `:desktop` Gradle module, a Compose Multiplatform app on the JVM. It shares `:core` with the Android app: the Hermes client, the chat engine, OpenUI parsing and the schedule logic. Its screens are the Android app's, ported, and its strings and fonts are the Android app's files, copied in at build time.
 
+Building on Windows takes JDK 17 and Rust with the MSVC toolchain, because Gradle compiles the Live helper with `cargo`. It takes no Android SDK. [Contributing](../CONTRIBUTING.md) has the PowerShell commands, and [dudan on macOS](macos.md) covers building on other systems.
+
 ```
 ./gradlew :desktop:run                       # run from source
 ./gradlew :desktop:packageMsi                # desktop/build/compose/binaries/main/msi/dudan-<version>.msi
@@ -149,7 +151,7 @@ Windows releases live on GitHub beside the phone's, with the tag `windows-v<vers
 To develop without a live agent, run the mock server in English, with its Agent screen, and point a separate profile at it. A `DUDAN_HOME` profile runs beside an installed dudan instead of handing over to it, but another dudan holding Ctrl+Alt+Space keeps that shortcut, so Settings says it's taken:
 
 ```
-MOCK_LANG=en MOCK_DESKTOP=1 node tools/mock-hermes/server.mjs 8650
+MOCK_HOST=127.0.0.1 MOCK_LANG=en MOCK_DESKTOP=1 node tools/mock-hermes/server.mjs 8650
 DUDAN_HOME=/tmp/dudan-dev ./gradlew :desktop:run       # connect to http://127.0.0.1:8650, key dev-key-dudan-0000000000
 ```
 
@@ -178,6 +180,9 @@ It can't reach what Windows itself does: the tray, the global shortcut, the quic
 ## Code map
 
 - `core/`: the Android-free code both apps use. `chat/`, `openui/`, most of `data/` and the voice helpers that don't touch audio (`SpeechLanguage`, `SpeechText`, `WakePhrase`, `Endpointer`, `LanguageGuess`, `DutchText`, `SupertonicFiles`, `AudioQueue`, `VoiceSamples`). `VoiceModels` has the Kokoro and Supertonic downloads, voices and settings, so both apps fetch the same files and sound the same. `ChatEngine` takes the app's `TurnOrigin.Device`, so each turn tells Hermes whether the user is on their phone or their PC, and its `activity` says which chats it's working in.
-- `desktop/.../desktop/`: what's Windows-specific. `Main` sets up the windows, the global shortcut and the window's keys. `DesktopTray` puts dudan in the notification area and draws its menu itself, since Windows draws an AWT tray menu in the style of Windows 95. `GlobalShortcut` registers the quick question's keys with Win32 `RegisterHotKey`, and `QuickAsk` is the quick question. `Shortcuts` has the actions, their default keys and what may not be a shortcut. `DesktopSettings` keeps the settings file, `ChatMarks` the chat list's read, snoozed and settled state, and `ChatGroups` sorts the list into its groups. `DesktopIo` has the screen capture, the image file dialog, clipboard pictures and the single-instance guard, and `WindowChrome` colors the title bar.
+- `desktop/.../desktop/`: what's Windows-specific. `Main` sets up the windows, the global shortcut and the window's keys. `DesktopTray` puts dudan in the notification area and draws its menu itself, since Windows draws an AWT tray menu in the style of Windows 95. `GlobalShortcut` registers the quick question's keys with Win32 `RegisterHotKey`, and `QuickAsk` is the quick question. `Shortcuts` has the actions, their default keys and what may not be a shortcut. `DesktopSettings` keeps the settings file, `ChatMarks` the chat list's read, snoozed and settled state, and `ChatGroups` sorts the list into its groups. `DesktopIo` has the screen capture, the image file dialog, clipboard pictures and the single-instance guard, and `WindowChrome` colors the title bar and draws the window without the Windows caption.
+- `desktop/.../desktop/live/`: [Dudan Live](#voice-and-screen-controls). `LiveSessionController` runs the session. `RealtimeSpeech` and `MistralRealtimeSpeech` transcribe, `LiveConversation` keeps track of what you're saying, and `DecisionGate` and `ConversationDecisions` choose who a request is for. `LocalCommandGrammar` handles simple commands without a model, and `StreamingPlanner` plans the rest. `LiveApprovals` guards sensitive actions, `LiveHandoff` passes work to Clark, and `LiveTrace` writes debug recordings. `AgentBar` and `LiveControls`, one folder up, draw the bar and its controls.
+- `desktop/native/dudan-live-win/`: the Rust helper that captures the screen, reads controls, sends mouse and keyboard input and draws the overlay. `HelperClient` starts it and talks to it in JSON lines. [INTEGRATION.md](../desktop/native/dudan-live-win/INTEGRATION.md) has the rules for sending input.
+- `ScreenReplay`, `ReplayMcp` and `VoiceReplayClient`: [screen replays](#attach-a-screen-replay). `VoiceInbox` takes questions from a local voice app.
 - `desktop/.../voice/`: reading aloud. `ModelStore` downloads and checks a voice, `SherpaSpeech` runs Kokoro or Supertonic through sherpa-onnx and plays it with Java Sound while it's being made, and `DesktopSpeaker` picks the voice per reply.
 - `desktop/.../ui/`: the Android screens, ported, apart from the first start (`SetupScreen` in `settings/Connection`), which is made for a window. `MainViewModel` mirrors the phone's, so the ported screens read the same. `components/Overlay` shows sheets and dialogs as layers inside the window, where the phone uses windows of their own. `openui/` draws rich replies, `chat/AgentScreen` and `DesktopController` the Agent screen, and `data/DesktopKeys` turns the PC's keys into Agent screen input. `LocalWindowShown` stands in for the phone's lifecycle: what only matters while someone looks waits for it.
