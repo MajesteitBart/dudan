@@ -502,11 +502,21 @@ private fun QuickAskWindow(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -
                     // A running answer goes on, and the tray says when it's in.
                     if (e.oppositeWindow == null || e.oppositeWindow?.owner != window) quick.close()
                 }
+
+                override fun windowOpened(e: WindowEvent) {
+                    // The shortcut is pressed in another app, and macOS gives the keyboard to the active one only.
+                    // Not when the question was put away before its window came up.
+                    if (quick.visible && window.isShowing) askForeground()
+                }
             }
             window.addWindowFocusListener(focus)
+            if (HostOs.current == HostOs.MacOS) window.addWindowListener(focus)
             window.toFront()
             window.requestFocus()
-            onDispose { window.removeWindowFocusListener(focus) }
+            onDispose {
+                window.removeWindowFocusListener(focus)
+                window.removeWindowListener(focus)
+            }
         }
         QuickAskCard(quick, vm, overlay, onOpenInApp, onCall)
     }
