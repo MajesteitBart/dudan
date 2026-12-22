@@ -196,6 +196,52 @@ class ShortcutSettingsTest {
         }
     }
 
+    /** The row's notice when the keys are taken, and what dudan says when its window closes. */
+    private fun quickKeysNotices(locale: Locale, os: HostOs, taken: String, running: String) {
+        Locale.setDefault(locale)
+        store.useShortcuts(os, mapOf("quick_ask" to "Ctrl+Alt+K"))
+        vm.shortcutSupported = true
+        runDesktopComposeUiTest(width = 720, height = 900) {
+            var closing = ""
+            setContent {
+                closing = rememberTrayNotice(vm, os).value
+                DudanTheme {
+                    val settings by vm.settings.collectAsState()
+                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                        ShortcutsSection(vm, settings, shortcutTaken = true, os = os)
+                    }
+                }
+            }
+            waitForText(taken, substring = false)
+            assertEquals(running, closing)
+        }
+    }
+
+    @Test
+    fun theQuickQuestionsNoticesNameTheTrayOrTheMenuBar() {
+        val dutch = Locale.forLanguageTag("nl-NL")
+        quickKeysNotices(
+            Locale.US, HostOs.Windows,
+            taken = "Another app already uses Ctrl+Alt+K, so dudan can't. Pick other keys, or ask from the tray icon.",
+            running = "dudan keeps running in the tray. Press Ctrl+Alt+K to ask something.",
+        )
+        quickKeysNotices(
+            dutch, HostOs.Windows,
+            taken = "Een andere app gebruikt Ctrl+Alt+K al, dus dudan kan dat niet. Kies andere toetsen, of vraag het via het pictogram in het systeemvak.",
+            running = "dudan blijft actief in het systeemvak. Druk op Ctrl+Alt+K om iets te vragen.",
+        )
+        quickKeysNotices(
+            Locale.US, HostOs.MacOS,
+            taken = "Another app already uses ⌃⌥K, so dudan can't. Pick other keys, or ask from the menu bar icon.",
+            running = "dudan keeps running in the menu bar. Press ⌃⌥K to ask something.",
+        )
+        quickKeysNotices(
+            dutch, HostOs.MacOS,
+            taken = "Een andere app gebruikt ⌃⌥K al, dus dudan kan dat niet. Kies andere toetsen, of vraag het via het pictogram in de menubalk.",
+            running = "dudan blijft actief in de menubalk. Druk op ⌃⌥K om iets te vragen.",
+        )
+    }
+
     @Test
     fun theRecorderSpeaksOfCtrlAndWindowsOnWindows() {
         recorder(

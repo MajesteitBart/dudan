@@ -1396,6 +1396,12 @@ class MainViewModel internal constructor(
     /** Whether this system has shortcuts that work in every app. The quick question's keys do nothing where it hasn't. */
     var shortcutSupported by mutableStateOf(GlobalShortcut.isSupported())
 
+    /** Whether the system refused the quick question's keys for another reason than an app that has them. */
+    var shortcutFailed by mutableStateOf(false)
+
+    /** Keys the quick question had and couldn't let go of. That mostly lasts until dudan quits. */
+    var shortcutStuck by mutableStateOf<KeyCombo?>(null)
+
     /** The keys in use. A shortcut that can't work here holds none, since Settings has no keys to free for it. */
     val shortcutsInUse: Map<ShortcutAction, KeyCombo?>
         get() = prefs.value.shortcuts.filterKeys { it in shortcutActions && (shortcutSupported || !it.global) }

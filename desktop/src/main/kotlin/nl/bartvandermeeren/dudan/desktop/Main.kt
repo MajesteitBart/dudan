@@ -450,8 +450,8 @@ internal fun rememberShortcutTaken(
     vm: MainViewModel,
     onPress: () -> Unit,
     os: HostOs = HostOs.current,
-    create: (keys: KeyCombo, onAnswer: (ShortcutStart) -> Unit) -> GlobalShortcut =
-        { keys, onAnswer -> GlobalShortcut.create(keys, os, onAnswer, onPress = onPress) },
+    create: (keys: KeyCombo, onAnswer: (ShortcutStart) -> Unit, onStuck: () -> Unit) -> GlobalShortcut =
+        { keys, onAnswer, onStuck -> GlobalShortcut.create(keys, os, onAnswer, onStuck, onPress) },
 ): Boolean {
     val prefs by vm.prefs.collectAsState()
     val keys = prefs.shortcut(ShortcutAction.QuickAsk)?.takeIf { Shortcuts.savedProblem(ShortcutAction.QuickAsk, it, os) == null }
@@ -460,10 +460,13 @@ internal fun rememberShortcutTaken(
     DisposableEffect(keys, recording) {
         fun show(answer: ShortcutStart?) {
             taken = answer == ShortcutStart.HeldByAnotherApp
+            vm.shortcutFailed = answer == ShortcutStart.Failed
+            // They were free after all.
+            if (answer == ShortcutStart.Registered && vm.shortcutStuck == keys) vm.shortcutStuck = null
             // Without an answer, what the last one said about this system still holds.
             if (answer != null && answer != ShortcutStart.Pending) vm.shortcutSupported = answer != ShortcutStart.Unsupported
         }
-        val shortcut = keys?.takeUnless { recording }?.let { create(it, ::show) }
+        val shortcut = keys?.takeUnless { recording }?.let { asked -> create(asked, ::show) { vm.shortcutStuck = asked } }
         show(shortcut?.start())
         onDispose { shortcut?.stop() }
     }

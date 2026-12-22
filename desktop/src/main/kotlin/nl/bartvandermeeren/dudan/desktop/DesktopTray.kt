@@ -123,10 +123,14 @@ private fun quickKeysLabel(vm: MainViewModel, os: HostOs = HostOs.current): Stri
         ?.label(os)
 }
 
+/** The same as [stillRunning], for when there are keys to name. */
+private fun stillRunningWithKeys(os: HostOs): StringResource =
+    if (os == HostOs.MacOS) Res.string.desktop_menu_bar_running else Res.string.desktop_tray_running
+
 /** What to say when the window closes for the first time. A state, because the window keeps the close callback it started with. */
 @Composable
 internal fun rememberTrayNotice(vm: MainViewModel, os: HostOs = HostOs.current): State<String> =
-    rememberUpdatedState(quickKeysLabel(vm, os)?.let { stringResource(Res.string.desktop_tray_running, it) } ?: stringResource(stillRunning(os)))
+    rememberUpdatedState(quickKeysLabel(vm, os)?.let { stringResource(stillRunningWithKeys(os), it) } ?: stringResource(stillRunning(os)))
 
 private val MenuWidth = 336.dp
 /** Room around the card for its shadow; the window itself is transparent. */

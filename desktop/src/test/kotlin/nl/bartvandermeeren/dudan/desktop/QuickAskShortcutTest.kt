@@ -46,13 +46,13 @@ class QuickAskShortcutTest {
     /** What dudan says once its window closes, which names the keys when they work. */
     private var closing = ""
 
-    private fun onAMac(saved: Map<String, String>, check: ComposeUiTest.() -> Unit) {
-        Locale.setDefault(Locale.US)
+    private fun onAMac(saved: Map<String, String>, locale: Locale = Locale.US, check: ComposeUiTest.() -> Unit) {
+        Locale.setDefault(locale)
         store.useShortcuts(HostOs.MacOS, saved)
         runDesktopComposeUiTest(width = 720, height = 900) {
             setContent {
-                val taken = rememberShortcutTaken(vm, onPress = {}, os = HostOs.MacOS) { keys, onAnswer ->
-                    MacGlobalShortcut(keys.macModifiers, keys.key.mac, {}, onAnswer, carbon = carbon, mainThread = { waiting += it }, worker = Runnable::run)
+                val taken = rememberShortcutTaken(vm, onPress = {}, os = HostOs.MacOS) { keys, onAnswer, onStuck ->
+                    MacGlobalShortcut(keys.macModifiers, keys.key.mac, {}, onAnswer, onStuck, carbon = carbon, mainThread = { waiting += it }, worker = Runnable::run)
                 }
                 closing = rememberTrayNotice(vm, HostOs.MacOS).value
                 DudanTheme { Column { ShortcutsSection(vm, vm.settings.value, taken, HostOs.MacOS) } }
@@ -108,6 +108,73 @@ class QuickAskShortcutTest {
         mainThreadRuns(waiting.size)
         assertSays("already uses", false)
         assertEquals(1, carbon.keys.size)
+    }
+
+    /** Not every refusal is another app's doing, and other keys can still work. */
+    @Test
+    fun anotherRefusalNamesNobody() {
+        mapOf(
+            Locale.US to "dudan couldn't set up ⌃⌥K. Pick other keys, or ask from the menu bar icon.",
+            Locale.forLanguageTag("nl-NL") to "Het lukte dudan niet om ⌃⌥K in te stellen. Kies andere toetsen, of vraag het via het pictogram in de menubalk.",
+        ).forEach { (locale, text) ->
+            onAMac(mapOf("quick_ask" to "Ctrl+Alt+K"), locale) {
+                carbon.registers = { -9868 }
+                mainThreadRuns(1)
+                assertSays(text, true)
+                carbon.registers = { 0 }
+                runOnIdle { store.useShortcuts(HostOs.MacOS, mapOf("quick_ask" to "Ctrl+Alt+J")) }
+                waitForIdle()
+                assertSays(text, false)
+                mainThreadRuns(waiting.size)
+                assertSays("⌃⌥J.", false)
+                assertEquals(1, carbon.keys.size)
+            }
+            waiting.clear()
+            carbon.keys.clear()
+        }
+    }
+
+    @Test
+    fun keysThatStayBehindAreDudansOwnTrouble() {
+        mapOf(
+            Locale.US to "dudan couldn't let go of ⌃⌥K, so those keys may do nothing in any app. Quit dudan and open it again to free them.",
+            Locale.forLanguageTag("nl-NL") to
+                "Het lukte dudan niet om ⌃⌥K los te laten, dus die toetsen doen het misschien in geen enkele app. Sluit dudan af en open het opnieuw om ze vrij te geven.",
+        ).forEach { (locale, text) ->
+            vm.shortcutStuck = null
+            carbon.registers = { 0 }
+            carbon.unregisters = { -50 }
+            onAMac(mapOf("quick_ask" to "Ctrl+Alt+K"), locale) {
+                mainThreadRuns(1)
+                assertSays(text, false)
+                // Settings lets them go while it waits for new ones, and Esc asks for the same again.
+                runOnIdle { vm.startRecording(ShortcutAction.QuickAsk) }
+                waitForIdle()
+                mainThreadRuns(1)
+                carbon.registers = { -9878 }
+                runOnIdle { vm.stopRecording() }
+                waitForIdle()
+                mainThreadRuns(1)
+                assertSays(text, true)
+                listOf("already uses", "gebruikt ⌃⌥K al").forEach { assertSays(it, false) }
+
+                // Other keys work, and the old ones are still stuck.
+                carbon.registers = { 0 }
+                carbon.unregisters = { 0 }
+                runOnIdle { store.useShortcuts(HostOs.MacOS, mapOf("quick_ask" to "Ctrl+Alt+J")) }
+                waitForIdle()
+                mainThreadRuns(waiting.size)
+                assertSays(text, true)
+
+                // Until they turn out to be free.
+                runOnIdle { store.useShortcuts(HostOs.MacOS, mapOf("quick_ask" to "Ctrl+Alt+K")) }
+                waitForIdle()
+                assertSays(text, true)
+                mainThreadRuns(waiting.size)
+                assertSays(text, false)
+            }
+            waiting.clear()
+        }
     }
 
     @Test
@@ -170,7 +237,7 @@ class QuickAskShortcutTest {
         val taken = mutableListOf<KeyCombo>()
         runDesktopComposeUiTest(width = 720, height = 900) {
             setContent {
-                rememberShortcutTaken(vm, onPress = {}, os = HostOs.Windows) { keys, _ ->
+                rememberShortcutTaken(vm, onPress = {}, os = HostOs.Windows) { keys, _, _ ->
                     object : GlobalShortcut {
                         override fun start() = ShortcutStart.Registered.also { taken += keys }
                         override fun stop() = Unit

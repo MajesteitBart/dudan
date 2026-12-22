@@ -146,7 +146,8 @@ private fun StepButton(icon: androidx.compose.ui.graphics.vector.ImageVector, la
 /**
  * Every shortcut with its keys. A click on the keys waits for new ones; the window's key handler sends
  * them to [MainViewModel.record]. The quick question's keys work in every app, so another app may hold
- * them already: [shortcutTaken] says so. Saved keys a Mac doesn't take are shown with the reason.
+ * them already: [shortcutTaken] says so. Saved keys a Mac doesn't take are shown with the reason, and
+ * [MainViewModel] knows of other trouble the system gave.
  * On a system without such keys its row has none to show or change.
  */
 @Composable
@@ -177,11 +178,19 @@ fun ShortcutsSection(vm: MainViewModel, settings: AppSettings, shortcutTaken: Bo
                 }
                 if (action == ShortcutAction.QuickAsk && combo != null && vm.recording != action) {
                     val refused = Shortcuts.savedProblem(action, combo, os)
-                    if (refused != null) {
-                        Notice(problemText(vm, action, refused, combo, os), Palette.SparkAmber)
-                    } else if (shortcutTaken) {
-                        Notice(stringResource(Res.string.desktop_quick_ask_taken, combo.label(os)), Palette.SparkAmber)
+                    val taken = if (os == HostOs.MacOS) Res.string.desktop_quick_ask_taken_mac else Res.string.desktop_quick_ask_taken
+                    val text = when {
+                        refused != null -> problemText(vm, action, refused, combo, os)
+                        // dudan's own: the notice below says so.
+                        combo == vm.shortcutStuck -> null
+                        shortcutTaken -> stringResource(taken, combo.label(os))
+                        vm.shortcutFailed -> stringResource(Res.string.desktop_quick_ask_failed, combo.label(os))
+                        else -> null
                     }
+                    if (text != null) Notice(text, Palette.SparkAmber)
+                }
+                if (action == ShortcutAction.QuickAsk) {
+                    vm.shortcutStuck?.let { Notice(stringResource(Res.string.desktop_quick_ask_stuck, it.label(os)), Palette.SparkAmber) }
                 }
                 if (vm.recording == action) RecordingHint(vm, action, os)
                 // The row says None; this says who has its keys.
