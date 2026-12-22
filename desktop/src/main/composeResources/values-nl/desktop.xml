@@ -105,7 +105,7 @@
     <string name="desktop_shortcut_in_use">%1$s doet al: %2$s.</string>
     <string name="desktop_key_space">Spatie</string>
     <string name="desktop_section_read_aloud">Stemmen</string>
-    <string name="desktop_read_aloud_intro">dudan leest antwoorden voor met de stemmen van de telefoon, op deze pc: Kokoro voor Engels en Supertonic voor Nederlands en nog 30 talen. Je downloadt ze eenmalig.</string>
+    <string name="desktop_read_aloud_intro">dudan leest antwoorden voor met de stemmen van de telefoon, op deze computer: Kokoro voor Engels en Supertonic voor Nederlands en nog 30 talen. Je downloadt ze eenmalig.</string>
     <string name="desktop_read_aloud_auto">Nieuwe antwoorden voorlezen</string>
     <string name="desktop_read_aloud_auto_detail">Elk antwoord wordt voorgelezen zodra het binnen is. De luidspreker onder een antwoord leest het voor wanneer je wilt.</string>
     <string name="desktop_voice_english">Engels</string>
@@ -114,7 +114,7 @@
     <string name="desktop_voice_missing_english">Engels voorlezen gaat met de stem Kokoro, %1$d MB, eenmalig te downloaden.</string>
     <string name="desktop_voice_missing_other">Dit voorlezen gaat met de stem Supertonic, %1$d MB, eenmalig te downloaden.</string>
     <string name="desktop_voice_unsupported">Geen van de stemmen van dudan leest deze taal al voor.</string>
-    <string name="desktop_voice_failed">Het voorlezen stopte door een fout. Gebeurt dat vaker, kijk dan naar de geluidsuitvoer in Windows.</string>
+    <string name="desktop_voice_failed">Het voorlezen stopte door een fout. Gebeurt dat vaker, kijk dan naar de geluidsuitvoer in je systeeminstellingen.</string>
     <string name="desktop_voice_crashed">%1$s liet dudan de vorige keer bij het starten vastlopen, dus die staat nu uit.</string>
     <string name="desktop_voice_try_again">Opnieuw proberen</string>
     <string name="desktop_voice_cancel">Download stoppen</string>
