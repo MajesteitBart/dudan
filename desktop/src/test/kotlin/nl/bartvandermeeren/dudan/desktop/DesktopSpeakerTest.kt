@@ -26,9 +26,9 @@ class DesktopSpeakerTest {
     }
 
     @Test
-    fun theReplyDecidesItsLanguageAndWindowsSettlesTheRest() {
-        assertEquals("nl", DesktopSpeaker.languageOf("Ik heb de afspraak voor morgen om tien uur in je agenda gezet.", windowsLanguage = "en"))
-        assertEquals("en", DesktopSpeaker.languageOf("I put the meeting for tomorrow at ten in your calendar.", windowsLanguage = "nl"))
-        assertEquals("nl", DesktopSpeaker.languageOf("OK", windowsLanguage = "nl"))
+    fun theReplyDecidesItsLanguageAndTheSystemSettlesTheRest() {
+        assertEquals("nl", DesktopSpeaker.languageOf("Ik heb de afspraak voor morgen om tien uur in je agenda gezet.", systemLanguage = "en"))
+        assertEquals("en", DesktopSpeaker.languageOf("I put the meeting for tomorrow at ten in your calendar.", systemLanguage = "nl"))
+        assertEquals("nl", DesktopSpeaker.languageOf("OK", systemLanguage = "nl"))
     }
 }

@@ -25,8 +25,8 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 
 /**
- * A sherpa-onnx voice model on the PC, kept under [root]: the phone's ModelPackage without its wait for
- * Wi-Fi, since a PC's connection is rarely metered. It only downloads when the user asks.
+ * A sherpa-onnx voice model on this computer, kept under [root]: the phone's ModelPackage without its wait
+ * for Wi-Fi, since a computer's connection is rarely metered. It only downloads when the user asks.
  */
 class ModelStore(private val root: File, private val http: OkHttpClient, private val scope: CoroutineScope, val spec: ModelSpec, private val os: HostOs = HostOs.current) {
     sealed interface State {
