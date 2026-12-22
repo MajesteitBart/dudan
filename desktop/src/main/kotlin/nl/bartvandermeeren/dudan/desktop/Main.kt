@@ -50,6 +50,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.chat.BackgroundStatus
 import nl.bartvandermeeren.dudan.chat.PreparedImage
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
@@ -73,6 +74,9 @@ fun main(args: Array<String>) {
 }
 
 internal fun startDesktop() {
+    // Java pins a Mac app to the light look, title bar included. AWT reads this once, as it starts, so it comes first.
+    if (HostOs.current == HostOs.MacOS) System.setProperty("apple.awt.application.appearance", "system")
+
     var showFromOutside: () -> Unit = {}
     val instance = SingleInstance { SwingUtilities.invokeLater { showFromOutside() } }
     if (!instance.claim(showExisting = true)) return
