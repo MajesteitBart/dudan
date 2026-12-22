@@ -4,7 +4,7 @@
 
 ## Build
 
-Requires JDK 17 and the Android SDK (compileSdk 36). The first build downloads the sherpa-onnx AAR (Kokoro's runtime, 39 MB) from GitHub into `app/libs` and checks its SHA-256.
+Requires JDK 17 and the Android SDK (compileSdk 36). Point `ANDROID_HOME` at the SDK, or set `sdk.dir` in a git-ignored `local.properties`. For the desktop app alone you need [less](../CONTRIBUTING.md#what-you-need). The first build downloads the sherpa-onnx AAR (Kokoro's runtime, 39 MB) from GitHub into `app/libs` and checks its SHA-256.
 
 ```
 ./gradlew testDebugUnitTest      # protocol, reducer and parser tests in :app and :core
@@ -40,8 +40,10 @@ For an approved public release, fill in what's new, then use the `gh release cre
 `tools/mock-hermes/server.mjs` imitates the Hermes API server (sessions, runs with SSE, approvals, model options, skills with their SKILL.md, and jobs) with scripted replies:
 
 ```
-node tools/mock-hermes/server.mjs 8650
+MOCK_HOST=127.0.0.1 node tools/mock-hermes/server.mjs 8650
 ```
+
+Without `MOCK_HOST`, the mock listens on every network interface.
 
 In the emulator, connect to `http://10.0.2.2:8650` with key `dev-key-dudan-0000000000`. Messages containing "verwijder" or "delete" trigger an approval request. The mock answers in Dutch; start it with `MOCK_LANG=en` for English chats and replies, as in the README screenshots.
 

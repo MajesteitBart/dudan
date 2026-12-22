@@ -44,7 +44,7 @@ For UI verification, use the environment's shared device tools when available, o
 adb -s <serial> install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Use `tools/mock-hermes/server.mjs` for local development. Its arguments select the API and upload ports, for example `8650 8645`. It currently binds both listeners to `0.0.0.0`; restrict the binding to localhost for a local-only workflow before starting it, or follow the environment's permitted private-network arrangement. Use the prescribed persistent-server manager for a server left running for the user.
+Use `tools/mock-hermes/server.mjs` for local development. Its arguments select the API and upload ports, for example `8650 8645`. It binds both listeners to `0.0.0.0` by default. Set `MOCK_HOST=127.0.0.1` for a local-only workflow, or follow the environment's permitted private-network arrangement. Use the prescribed persistent-server manager for a server left running for the user.
 
 In the Android emulator connect to `http://10.0.2.2:8650`, key `dev-key-dudan-0000000000`. The upload service uses 8645. Verify HTTP responses after startup. The mock tests scripted protocol behavior; it cannot prove a real Hermes provider or the phone's tailnet connection works. For phone MCP debug, `adb -s <serial> forward tcp:18643 tcp:8643` exposes `http://127.0.0.1:18643/mcp`; it still needs the phone token.
 

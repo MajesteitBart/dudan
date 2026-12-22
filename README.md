@@ -6,7 +6,7 @@
 
 Your agent, one side-button press away.
 
-dudan connects to Booper or [Hermes Agent](https://github.com/NousResearch/hermes-agent) on Android. It defaults to Clark on Booper. Chat, talk hands-free, ask about what's on your screen, or send a file for the agent to work on. Your conversations live on the selected server.
+dudan connects to Booper or [Hermes Agent](https://github.com/NousResearch/hermes-agent) on Android and [Windows](docs/windows.md). It defaults to Clark on Booper. Chat, talk hands-free, ask about what's on your screen, or send a file for the agent to work on. Your conversations live on the selected server.
 
 <p align="center">
   <img src="docs/screenshots/overlay.jpg" alt="The assistant overlay over the home screen, with a spoken question and its answer" width="260">
@@ -70,14 +70,22 @@ Six backgrounds, eight accent colors, frosted glass and a layout that adapts to 
   <img src="docs/screenshots/foldable.jpg" alt="The chat list and a chart reply side by side on a foldable's inner screen" height="420">
 </p>
 
+## On your PC
+
+[dudan for Windows](docs/windows.md) opens the same chats. Press Ctrl+Alt+Space to ask a quick question over whatever you're doing. Turn on Dudan Live to control the PC with your voice.
+
+There is no Mac app yet. [dudan on macOS](docs/macos.md) lists what a port needs.
+
 ## Get started
 
-You'll need Android 12 or later on a 64-bit ARM phone, a Booper app channel or Hermes API server, and a private connection to the server. Use Tailscale for direct access or the optional [HTTPS chat relay](docs/mobile-relay.md) for Booper. Download the APK from the [latest release](https://github.com/MajesteitBart/dudan/releases/latest), or build it yourself.
+For the phone, you'll need Android 12 or later on a 64-bit ARM phone, a Booper app channel or Hermes API server, and a private connection to the server. Use Tailscale for direct access or the optional [HTTPS chat relay](docs/mobile-relay.md) for Booper. Download the newest `android-v` APK from the [releases page](https://github.com/MajesteitBart/dudan/releases), or build it yourself. The Windows installer is there too, under `windows-v`.
 
 For guided installation, [copy the setup prompt and let your agent prepare Hermes and walk you through the phone setup](skills/README.md#let-your-agent-set-it-up).
 
 - [Connect your harness and set up your phone](docs/setup.md)
+- [Install dudan for Windows](docs/windows.md#install-and-connect)
 - [Build the APK and develop locally](docs/development.md)
+- [Contribute a change](CONTRIBUTING.md)
 - [Upgrade an existing installation](docs/upgrading.md)
 - [Behavior, limitations and model credits](docs/reference.md)
 
