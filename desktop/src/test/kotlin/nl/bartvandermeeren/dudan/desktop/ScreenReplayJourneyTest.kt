@@ -39,6 +39,7 @@ class ScreenReplayJourneyTest {
     private val mock = LiveHandoffTest.Booper()
     private val pin = "f".repeat(64)
     private var gate: CompletableDeferred<Unit>? = null
+    private var releases = 0
     private var shared = false
     private var frozen = false
     private val replays = object : ReplayService {
@@ -50,6 +51,7 @@ class ScreenReplayJourneyTest {
         }
         override suspend fun release(id: String) {
             assertEquals(pin, id)
+            releases++
             shared = false
             frozen = false
         }
@@ -124,6 +126,29 @@ class ScreenReplayJourneyTest {
         onNodeWithText("Stop sharing all replays").performClick()
         waitForText("Stopped sharing all screen replays.")
         assertFalse(shared)
+    }
+
+    @Test fun stopSharingDiscardsAReplayStillBeingPrepared() = journey { vm ->
+        runOnIdle { vm.attachReplay(60) }
+        waitForText("Frames: 60")
+        runOnIdle { vm.send() }
+        waitForText("Answer 1")
+        assertTrue(shared)
+        gate = CompletableDeferred()
+        runOnIdle { vm.attachReplay(300) }
+        waitForText("Preparing screen replay")
+        shot("replay-pending")
+        onNodeWithContentDescription("Add").performClick()
+        shot("replay-cancel")
+        onNodeWithText("Stop sharing all replays").performClick()
+        waitForText("Stopped sharing all screen replays.")
+        assertFalse(shared)
+        runOnIdle { gate!!.complete(Unit) }
+        waitUntil(timeoutMillis = 5_000) { releases == 2 || vm.replay != null }
+        assertNull(vm.replay)
+        assertFalse(frozen)
+        assertFalse(vm.freezingReplay)
+        shot("replay-revoked")
     }
 
     @Test fun changingDraftDuringCaptureAndRefusedSendRevokeThePin() = journey { vm ->

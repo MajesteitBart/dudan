@@ -429,16 +429,23 @@ class MainViewModel internal constructor(
     internal fun canAttachReplay(config: AppSettings) =
         config.isConfigured && config.harness == Harness.Booper && replays.enabled
 
+    private var replayGeneration = 0L
+
+    private fun invalidateFreeze() {
+        replayGeneration++
+        freezingReplay = false
+    }
+
     internal fun attachReplay(seconds: Int) {
         val config = store.current()
         if (!canAttachReplay(config) || replay != null || preparingSend) return
-        val draft = draftGeneration
+        val generation = replayGeneration
         freezingReplay = true
         scope.launch {
             try {
                 val pin = replays.freeze(seconds)
                 val current = store.current()
-                if (draft != draftGeneration || !canAttachReplay(current) || current.server != config.server) {
+                if (generation != replayGeneration || !canAttachReplay(current) || current.server != config.server) {
                     replays.release(pin.id)
                     return@launch
                 }
@@ -448,9 +455,9 @@ class MainViewModel internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                if (draft == draftGeneration) _notices.trySend(Notice(Res.string.replay_unavailable))
+                if (generation == replayGeneration) _notices.trySend(Notice(Res.string.replay_unavailable))
             } finally {
-                if (draft == draftGeneration) freezingReplay = false
+                if (generation == replayGeneration) freezingReplay = false
             }
         }
     }
@@ -465,6 +472,7 @@ class MainViewModel internal constructor(
     internal fun hasSharedReplays() = replays.hasSharedPins()
 
     internal fun releaseReplays() {
+        invalidateFreeze()
         replay = null
         replayServer = null
         scope.launch {
@@ -744,7 +752,7 @@ class MainViewModel internal constructor(
 
     private fun clearAttachments() {
         draftGeneration++
-        freezingReplay = false
+        invalidateFreeze()
         removeReplay()
         pendingSend?.cancel()
         attachments.forEach { forgetUpload(it.id) }
