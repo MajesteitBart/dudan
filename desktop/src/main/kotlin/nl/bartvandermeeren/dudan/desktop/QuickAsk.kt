@@ -70,8 +70,10 @@ import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.live.knownCall
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Notice
+import nl.bartvandermeeren.dudan.ui.NoticeAction
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.components.pane
+import nl.bartvandermeeren.dudan.ui.notice
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.TextButton
@@ -120,6 +122,8 @@ class QuickAsk(
     private var preparing: Job? = null
     /** The question of a call that hasn't started. It comes back when the call is canceled or starts in another chat. */
     private var held = ""
+    /** A question on its way to setup, for the next opening only. Never its screen: by then another one is under the window. */
+    private var unsent = ""
 
     /**
      * Grabs the screen and shows a new question. One already up goes away first, as the main window does for
@@ -139,6 +143,9 @@ class QuickAsk(
 
     private fun show(shot: BufferedImage?) {
         newQuestion()
+        // Over what a call held, if any: only one of them can be waiting, since both close the card.
+        if (unsent.isNotEmpty()) text = unsent
+        unsent = ""
         visible = true
         vm.quickOnScreen.value = sessionId
         openings++
@@ -179,12 +186,23 @@ class QuickAsk(
         val question = text.trim()
         val shot = screen.takeIf { attachScreen }
         if (question.isEmpty() && shot == null) return
+        if (!vm.settings.value.isConfigured) return sendToSetup()
         vm.stopReading()
         val origin = TurnOrigin(TurnOrigin.Surface.Assistant, screenshot = shot != null, device = TurnOrigin.Device.Desktop)
         if (vm.engine.send(sessionId, question, listOfNotNull(shot), origin = origin)) {
             text = ""
             attachScreen = false
         }
+    }
+
+    /** Without a connection the server would only get an empty key. The main window has what it takes to get one, or to get it back. */
+    private fun sendToSetup() {
+        val open = NoticeAction(Res.string.desktop_tray_open) {
+            unsent = text
+            close()
+            vm.onLiveBringToFront?.invoke()
+        }
+        vm.quickNotice.value = vm.store.secretProblem.value?.notice(open) ?: Notice(Res.string.setup_title, listOf(vm.settings.value.harness.name), open)
     }
 
     fun stop() = vm.engine.stop(sessionId)

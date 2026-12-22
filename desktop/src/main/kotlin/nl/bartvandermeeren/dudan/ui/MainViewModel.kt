@@ -91,6 +91,8 @@ import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
 import nl.bartvandermeeren.dudan.desktop.liveWork
 import nl.bartvandermeeren.dudan.desktop.res.*
+import nl.bartvandermeeren.dudan.desktop.secrets.SecretStoreException
+import nl.bartvandermeeren.dudan.desktop.secrets.StoreError
 import nl.bartvandermeeren.dudan.ui.extras.PreferencePage
 import nl.bartvandermeeren.dudan.ui.chat.DraftQuote
 import nl.bartvandermeeren.dudan.ui.components.Attachment
@@ -112,6 +114,18 @@ import org.jetbrains.skia.Image as SkiaImage
 data class Notice(val text: StringResource, val args: List<Any> = emptyList(), val action: NoticeAction? = null)
 
 class NoticeAction(val label: StringResource, val run: () -> Unit)
+
+/** What to say about a [DesktopSettings.secretProblem]. */
+internal fun SecretStoreException.notice(action: NoticeAction? = null) = Notice(
+    when {
+        cause is StoreError.Missing -> Res.string.desktop_keychain_missing
+        cause is StoreError.Damaged -> Res.string.desktop_keychain_damaged
+        kind == SecretStoreException.Kind.Denied -> Res.string.desktop_keychain_refused
+        else -> Res.string.desktop_keychain_failed
+    },
+    listOf(cause?.message.orEmpty()),
+    action,
+)
 
 /**
  * The Windows app's counterpart of the phone's MainViewModel. It lives as long as the app,
@@ -141,7 +155,7 @@ class MainViewModel internal constructor(
 
     val skillCatalog = SkillCatalog(api, scope) { store.current().harness }
 
-    private val followUps = DesktopFollowUpStore(store.dir, store.secrets)
+    internal val followUps = DesktopFollowUpStore(store.dir, store.secrets)
 
     val engine = ChatEngine(
         api = api,
@@ -576,6 +590,15 @@ class MainViewModel internal constructor(
     private var toldMissingVoice = false
 
     val quickNotice = MutableStateFlow<Notice?>(null)
+
+    /**
+     * Try again after a [DesktopSettings.secretProblem], here and not in the form that asks: once the saved connection is
+     * back that form is gone. What couldn't be encrypted before is saved too, not only at its next edit.
+     */
+    internal fun retrySecrets(): Job = scope.launch {
+        store.retrySecrets()
+        withContext(Dispatchers.IO) { followUps.flush() }
+    }
 
     var recording by mutableStateOf<ShortcutAction?>(null)
         private set
