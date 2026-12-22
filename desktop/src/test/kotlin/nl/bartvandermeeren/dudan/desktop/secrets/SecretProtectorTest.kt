@@ -79,8 +79,10 @@ class SecretProtectorTest {
                 "otherConnections":{"Hermes":{"url":"http://hermes:8642","encryptedKey":"${old("second")}","assistant":"Scout"}},
                 "live":{"openAiApiKey":"${old("openai")}","chatGpt":{"refreshToken":"${old("refresh")}"}}}""",
         )
-        val draft = DesktopFollowUpStore(dir, secrets).apply { account = "me" }.draftKey("chat")!!
-        val queue = draft.removePrefix("draft:")
+        // SHA-256 of "me\nchat", written out so a changed key derivation can't pass by agreeing with itself.
+        val queue = "a4a7056826bc48820d4a4f8edd04916dfa520596cef687dbfad121649322cd83"
+        val draft = "draft:$queue"
+        assertEquals(draft, DesktopFollowUpStore(dir, secrets).apply { account = "me" }.draftKey("chat"))
         File(dir, "followups.json").writeText(
             """{"queues":{"$queue":"${old("""{"items":[{"id":"1","text":"Wacht €"}]}""")}"},"drafts":{"$draft":"${old("Concept ü")}"}}""",
         )
@@ -161,6 +163,38 @@ class SecretProtectorTest {
         store.writeDraft(draft, "Fifth version")
         store.forget("chat")
         assertEquals("a deleted chat leaves no draft", "", store.readDraft(draft))
+    }
+
+    @Test
+    fun whatCouldNotBeProtectedIsSavedOnceItCanBe() {
+        var refuses = false
+        val secrets = object : SecretProtector by TestProtector {
+            override fun protect(plain: ByteArray, label: String) = (if (refuses) Unsupported else TestProtector).protect(plain, label)
+        }
+        fun reopened() = DesktopFollowUpStore(dir, secrets).apply { account = "me" }
+        val store = reopened()
+        val draft = store.draftKey("chat")!!
+        store.write("chat", FollowUpQueue().enqueue("1", "First"))
+        refuses = true
+        store.writeDraft(draft, "Typed while it failed")
+        store.write("chat", FollowUpQueue().enqueue("1", "First").enqueue("2", "Second"))
+        assertEquals("the chat still sees both", listOf("First", "Second"), store.read("chat")!!.items.map { it.text })
+        assertNull("the file holds no queue that could send twice", reopened().read("chat"))
+
+        refuses = false
+        store.flush()
+        assertEquals("no new edit was needed", "Typed while it failed", reopened().readDraft(draft))
+        assertEquals(listOf("First", "Second"), reopened().read("chat")!!.items.map { it.text })
+
+        refuses = true
+        store.write("chat", FollowUpQueue().enqueue("3", "Third"))
+        store.write("chat", FollowUpQueue())
+        store.writeDraft(draft, "Gone again")
+        store.forget("chat")
+        refuses = false
+        store.flush()
+        assertNull("a queue that emptied meanwhile doesn't come back", reopened().read("chat"))
+        assertEquals("nor does the draft of a deleted chat", "", reopened().readDraft(draft))
     }
 
     @Test

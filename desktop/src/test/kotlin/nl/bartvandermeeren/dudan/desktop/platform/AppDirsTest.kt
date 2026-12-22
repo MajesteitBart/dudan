@@ -63,7 +63,10 @@ class AppDirsTest {
     fun otherSystemsFollowXdg() {
         assertEquals(File("/home/bart/.config/dudan"), dirs(HostOs.Other, "/home/bart", null).profile)
         assertEquals(File("/home/bart/.config/dudan"), dirs(HostOs.Other, "/home/bart", null, "XDG_CONFIG_HOME" to " ").profile)
-        assertEquals(File("/x/dudan/voices"), dirs(HostOs.Other, "/home/bart", null, "XDG_CONFIG_HOME" to "/x").voices)
+        assertEquals(File("/home/bart/.config/dudan"), dirs(HostOs.Other, "/home/bart", null, "XDG_CONFIG_HOME" to "config").profile)
+        // Absolute for the system the test runs on: on Windows "/x" has no drive, so it would count as relative.
+        val xdg = File("xdg").absoluteFile
+        assertEquals(File(xdg, "dudan/voices"), dirs(HostOs.Other, "/home/bart", null, "XDG_CONFIG_HOME" to xdg.path).voices)
     }
 
     @Test

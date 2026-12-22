@@ -28,8 +28,9 @@ class DesktopFollowUpStore(private val dir: File, private val secrets: SecretPro
     @Volatile private var stored: Stored = load()
     @Volatile private var dirty = false
 
-    /** Drafts that can't be encrypted, by draft key: only in memory, until a later edit can be or dudan quits. */
+    /** Drafts and queues that couldn't be encrypted, by their key in the file: in memory until [flush] can save them. */
     private val unsaved = ConcurrentHashMap<String, String>()
+    private val unsavedQueues = ConcurrentHashMap<String, String>()
 
     private fun load(): Stored = runCatching { json.decodeFromString<Stored>(file.readText()) }.getOrElse { Stored() }
 
@@ -42,8 +43,9 @@ class DesktopFollowUpStore(private val dir: File, private val secrets: SecretPro
 
     /**
      * Null when [text] can't be encrypted now. Typing and a running turn call this, so they go on without it, and
-     * the text never reaches the file as it is. The file then keeps the last draft it has, but no queue, because
-     * after a restart an older one could send a message again.
+     * the text never reaches the file as it is. It waits in memory, and every [flush] tries again. Until one
+     * succeeds the file keeps the last draft it has, but no queue, because after a restart an older one could send
+     * a message again.
      */
     private fun protect(text: String): String? = try {
         secrets.protectText(text)
@@ -83,6 +85,7 @@ class DesktopFollowUpStore(private val dir: File, private val secrets: SecretPro
         val k = key(sessionId)
         val dk = "draft:$k"
         unsaved.remove(dk)
+        unsavedQueues.remove(k)
         val next = stored.copy(queues = stored.queues - k, drafts = stored.drafts - dk)
         if (next != stored) {
             stored = next
@@ -92,8 +95,8 @@ class DesktopFollowUpStore(private val dir: File, private val secrets: SecretPro
     }
 
     override fun read(sessionId: String): FollowUpQueue? {
-        val blob = stored.queues[key(sessionId)] ?: return null
-        val plain = secrets.unprotectText(blob)
+        val k = key(sessionId)
+        val plain = unsavedQueues[k] ?: secrets.unprotectText(stored.queues[k] ?: return null)
         if (plain.isEmpty()) return null
         return runCatching { json.decodeFromString<FollowUpQueue>(plain) }.getOrNull()
     }
@@ -101,11 +104,14 @@ class DesktopFollowUpStore(private val dir: File, private val secrets: SecretPro
     @Synchronized
     override fun write(sessionId: String, queue: FollowUpQueue) {
         val k = key(sessionId)
+        unsavedQueues.remove(k)
         val next = if (queue.isEmpty && queue.runId == null) {
             stored.copy(queues = stored.queues - k)
         } else {
             val encoded = json.encodeToString(FollowUpQueue.serializer(), queue)
-            stored.copy(queues = protect(encoded)?.let { stored.queues + (k to it) } ?: (stored.queues - k))
+            val blob = protect(encoded)
+            if (blob == null) unsavedQueues[k] = encoded
+            stored.copy(queues = blob?.let { stored.queues + (k to it) } ?: (stored.queues - k))
         }
         if (next != stored) {
             stored = next
@@ -114,8 +120,21 @@ class DesktopFollowUpStore(private val dir: File, private val secrets: SecretPro
         }
     }
 
+    /** Another try for what couldn't be encrypted before, so it is saved once that works again and not only at its next edit. */
+    private fun retryUnsaved() {
+        if (unsaved.isEmpty() && unsavedQueues.isEmpty()) return
+        var next = stored
+        unsaved.forEach { (key, text) -> protect(text)?.let { next = next.copy(drafts = next.drafts + (key to it)); unsaved.remove(key) } }
+        unsavedQueues.forEach { (key, queue) -> protect(queue)?.let { next = next.copy(queues = next.queues + (key to it)); unsavedQueues.remove(key) } }
+        if (next != stored) {
+            stored = next
+            dirty = true
+        }
+    }
+
     @Synchronized
     fun flush() {
+        retryUnsaved()
         if (!dirty) return
         val snapshot = stored
         runCatching {

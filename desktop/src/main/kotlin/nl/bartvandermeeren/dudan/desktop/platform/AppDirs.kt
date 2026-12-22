@@ -23,7 +23,8 @@ internal class AppDirs(
         get() = home ?: when (os) {
             HostOs.Windows -> File(text("APPDATA") ?: (userHome + "\\AppData\\Roaming"), "dudan")
             HostOs.MacOS -> File(userHome, "Library/Application Support/dudan")
-            HostOs.Other -> File(text("XDG_CONFIG_HOME") ?: "$userHome/.config", "dudan")
+            // A relative XDG_CONFIG_HOME is invalid by its own rules, and would make the profile depend on where dudan was started.
+            HostOs.Other -> File(text("XDG_CONFIG_HOME")?.takeIf { File(it).isAbsolute } ?: "$userHome/.config", "dudan")
         }
 
     /**
