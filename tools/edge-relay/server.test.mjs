@@ -238,6 +238,19 @@ test("messages preserve a run started through another connection", async t => {
   assert.equal(messages.active_run_id, "external-run");
 });
 
+test("paired chat forwards a screen replay reference only in the turn instructions", async t => {
+  let upstream;
+  const { call } = await fixture(t, { handler: async (req, res, json) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    upstream = JSON.parse(data);
+    json({ run_id: "r1", session_id: "s1", status: "running" });
+  } });
+  const body = { session_id: "s1", input: "What changed?", instructions: "mcp__replay__screen_frame pin " + "a".repeat(64) };
+  assert.equal((await call("/v1/runs", "POST", body)).status, 200);
+  assert.deepEqual(upstream, body);
+});
+
 test("mobile chat, SSE, idempotency, completion, passive heartbeat, token refresh, revocation and wake ownership", async t => {
   const { call, phone, sent, received, tick, run, page } = await fixture(t);
   const register = token => call("/v1/push/devices", "POST", { token, platform: "android", instance: "test" });

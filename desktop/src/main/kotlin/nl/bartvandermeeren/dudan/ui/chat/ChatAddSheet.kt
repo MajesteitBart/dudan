@@ -17,6 +17,8 @@ import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.automirrored.outlined.StopScreenShare
 import androidx.compose.material.icons.outlined.ScreenshotMonitor
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
@@ -45,6 +47,8 @@ internal fun ChatAddSheet(
     onSkill: () -> Unit,
     modelName: String,
     onModel: () -> Unit,
+    onReplay: ((Int) -> Unit)?,
+    onReleaseReplays: (() -> Unit)?,
 ) {
     fun choose(action: () -> Unit) {
         onDismiss()
@@ -59,6 +63,15 @@ internal fun ChatAddSheet(
                 Source(Icons.Outlined.PhotoLibrary, stringResource(Res.string.desktop_attach_images)) { choose(actions.onPickImages) }
                 Source(Icons.Outlined.ScreenshotMonitor, stringResource(Res.string.desktop_attach_screenshot)) { choose(actions.onScreenshot) }
                 Source(Icons.Outlined.AttachFile, stringResource(Res.string.attach_files)) { choose(actions.onPickFiles) }
+            }
+            if (onReplay != null) {
+                Action(Icons.Outlined.History, stringResource(Res.string.replay_minute)) { choose { onReplay(60) } }
+                Action(Icons.Outlined.History, stringResource(Res.string.replay_five)) { choose { onReplay(300) } }
+            }
+            if (onReleaseReplays != null) {
+                Action(Icons.AutoMirrored.Outlined.StopScreenShare, stringResource(Res.string.replay_release), stringResource(Res.string.replay_release_detail)) {
+                    choose(onReleaseReplays)
+                }
             }
             Action(Icons.Outlined.FolderOpen, stringResource(Res.string.library_title), stringResource(Res.string.chat_view_library)) { choose(onLibrary) }
             Action(Icons.Outlined.AutoAwesome, stringResource(Res.string.chat_use_skill), stringResource(Res.string.attach_skill_detail)) { choose(onSkill) }

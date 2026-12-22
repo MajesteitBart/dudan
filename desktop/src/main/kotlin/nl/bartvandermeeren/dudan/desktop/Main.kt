@@ -93,6 +93,7 @@ internal fun startDesktop() {
     val vm = MainViewModel(store, appScope)
     val quick = QuickAsk(vm, appScope)
 
+    ScreenReplay.start()
     try {
         application {
         var mainVisible by remember { mutableStateOf(true) }
@@ -338,6 +339,7 @@ internal fun startDesktop() {
         if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) })
         }
     } finally {
+        ScreenReplay.stop()
         vm.live.stopService()
         inboxScope.cancel()
     }
