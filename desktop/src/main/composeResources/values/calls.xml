@@ -1,0 +1,14 @@
+<resources>
+    <string name="desktop_call_dial">Call %1$s</string>
+    <string name="desktop_call_return">Return to call</string>
+    <string name="desktop_call_start">Start call</string>
+    <string name="desktop_call_screen">Share screen</string>
+    <string name="desktop_call_pick_screen">Choose a window or display</string>
+    <string name="desktop_call_pick_camera">Choose a camera</string>
+    <string name="desktop_call_display">Display %1$d</string>
+    <string name="desktop_call_share">Share</string>
+    <string name="desktop_call_empty">No sources available. Check Windows permissions and try again.</string>
+    <string name="desktop_call_privacy">Camera and screen sharing start off. Sharing lets %1$s see your selection without controlling your PC.</string>
+    <string name="desktop_call_sharing">You’re sharing %1$s</string>
+    <string name="desktop_call_waiting">Connecting video…</string>
+</resources>

@@ -40,6 +40,18 @@ Settings live in `%APPDATA%\dudan\settings.json`. The API key in it is encrypted
 
 When another app already holds the quick question's keys, Settings > Keyboard shortcuts says so; pick other keys there, or ask from the tray icon's menu. Backspace while recording removes a shortcut. The voices go to `%LOCALAPPDATA%\dudan-voices`, outside the installed app and the roaming profile.
 
+## Call Clark and share a window
+
+Click the phone on **Today** or in a chat. It appears when your Booper connection offers [Live calls](live-calls.md). Booper supplies the voice, model and OpenAI key. You can leave Dudan Live and its PC controls off.
+
+Starting a call stops any active PC control session and suspends the Live shortcut and always-on listener. After hangup, the shortcut and listener return to their previous settings. Start a new PC control session yourself when you need one.
+
+Review the cost and privacy details, then click **Start call**. Check **Don’t ask again for this connection** to start future paid calls with one click. To restore the prompt, open **Settings > Voices > Ask again before each Live call**. Permission is saved on this PC for this connection only.
+
+Wait for **Connected**, then speak using the Windows default microphone and speakers. Choose **Share screen**, select a window or display, and click **Share**. Ask Clark about what you see. **Camera** lets you select a webcam instead. Each call starts with both off. Switching sources replaces the previous picture. Sharing gives Clark a view without mouse or keyboard access.
+
+**Stop sharing** keeps voice connected. **Mute** silences your microphone. Minimizing the window keeps the call running and billable. Click the phone again to bring it back. Use **Hang up** to end the call, then **Back to chat** to read the conversation. If a lookup needs a saved picture, review the image before sending it or continue without one.
+
 ## Attach a screen replay
 
 On Windows, connect to Booper directly or through the paired chat relay and enable **Rolling recording** in [Rukoo Voice](https://github.com/MajesteitBart/rukoo/tree/main/voice). Use a version that supports `replay.freeze` and `replay.text`. Live can stay off. Once the MCP connection below is configured, open **+** in a chat and choose **Screen replay · Last minute** or **Screen replay · Last 5 minutes**. Voice freezes the available frames at that moment, about one per second. The selection can include notifications and private windows on the recorded display.

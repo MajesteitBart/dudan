@@ -54,6 +54,7 @@ data class DesktopPrefs(
     val otherVoice: String = Supertonic.DEFAULT,
     /** Dudan Live settings and DPAPI-protected direct API keys. */
     val live: LivePrefs = LivePrefs(),
+    val callApprovals: Set<String> = emptySet(),
 ) {
     fun shortcut(action: ShortcutAction): KeyCombo? = shortcuts[action]
 }
@@ -158,6 +159,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val shortcuts: Map<String, String> = emptyMap(),
         val threadSort: String = ThreadSort.Activity.id,
         val readAloud: Boolean = false,
+        val callApprovals: Set<String> = emptySet(),
         val englishVoice: String = Kokoro.DEFAULT,
         val otherVoice: String = Supertonic.DEFAULT,
         val live: StoredLive = StoredLive(),
@@ -251,6 +253,10 @@ class DesktopSettings(val dir: File = defaultDir()) {
     suspend fun setTextScale(value: Float) = edit { it.copy(textScale = TEXT_SCALES.minBy { step -> kotlin.math.abs(step - value) }) }
 
     suspend fun setThreadSort(value: ThreadSort) = edit { it.copy(threadSort = value.id) }
+    suspend fun setCallApproval(account: String, approved: Boolean) = edit {
+        it.copy(callApprovals = if (approved) it.callApprovals + account else it.callApprovals - account)
+    }
+
     suspend fun setReadAloud(value: Boolean) = edit { it.copy(readAloud = value) }
     suspend fun setEnglishVoice(id: String) = edit { it.copy(englishVoice = Kokoro.voice(id).id) }
     suspend fun setOtherVoice(id: String) = edit { it.copy(otherVoice = Supertonic.voice(id).id) }
@@ -295,6 +301,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
             shortcuts = Shortcuts.resolve(saved),
             threadSort = ThreadSort.fromId(threadSort),
             readAloud = readAloud,
+            callApprovals = callApprovals,
             englishVoice = Kokoro.voice(englishVoice).id,
             otherVoice = Supertonic.voice(otherVoice).id,
             live = live.toLivePrefs(),

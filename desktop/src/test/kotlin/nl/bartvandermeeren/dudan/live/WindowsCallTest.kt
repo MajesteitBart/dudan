@@ -1,0 +1,262 @@
+package nl.bartvandermeeren.dudan.live
+
+import androidx.compose.ui.test.*
+import dev.onvoid.webrtc.*
+import dev.onvoid.webrtc.media.audio.HeadlessAudioDeviceModule
+import java.awt.image.BufferedImage
+import java.net.InetAddress
+import java.nio.file.Files
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.*
+import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.data.placementAccount
+import nl.bartvandermeeren.dudan.desktop.DesktopSettings
+import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
+import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
+import nl.bartvandermeeren.dudan.desktop.shot
+import nl.bartvandermeeren.dudan.desktop.waitForText
+import nl.bartvandermeeren.dudan.ui.DudanRoot
+import nl.bartvandermeeren.dudan.ui.DudanSurface
+import nl.bartvandermeeren.dudan.ui.MainViewModel
+import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
+import nl.bartvandermeeren.dudan.ui.components.OverlayHost
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+
+@OptIn(ExperimentalTestApi::class)
+class WindowsCallTest {
+    @Test
+    fun approvalIsExplicitAndBoundToTheConnection() {
+        assumeTrue(System.getProperty("os.name").startsWith("Windows"))
+        val previous = Locale.getDefault()
+        Locale.setDefault(Locale.US)
+        val profile = Files.createTempDirectory("dudan-calls").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val attempts = AtomicInteger()
+        val finishDial = CountDownLatch(1)
+        val controls = LivePrefs(enabled = true, activationMode = LiveActivationMode.AlwaysOn)
+        val mock = MockWebServer()
+        mock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl!!.encodedPath) {
+                "/v1/capabilities" -> MockResponse().setBody(
+                    """{"features":{"live":{"version":1,"transport":"webrtc","agent":"Robin","screen":true,"video":true}}}""")
+                "/api/sessions" -> if (request.method == "POST") {
+                    attempts.incrementAndGet()
+                    finishDial.await(10, TimeUnit.SECONDS)
+                    // Reject before opening any hardware.
+                    MockResponse().setResponseCode(409).setBody("{}")
+                } else MockResponse().setBody("""{"data":[]}""")
+                else -> MockResponse().setResponseCode(404).setBody("{}")
+            }
+        }
+        try {
+            mock.start(InetAddress.getByName("127.0.0.1"), 0)
+            val store = DesktopSettings(profile)
+            val url = "http://127.0.0.1:${mock.port}"
+            runBlocking { store.saveSetup(url, "test-credential", "Alex", "Robin", Harness.Booper) }
+            val account = store.current().server.placementAccount()
+            val vm = MainViewModel(store, scope)
+            runDesktopComposeUiTest(width = 1180, height = 780) {
+                val overlay = OverlayHost()
+                setContent { DudanRoot(vm, overlay, ChatHostActions(onPickImages = {}, onScreenshot = {}), false) }
+                fun dial() {
+                    waitUntil(timeoutMillis = 10_000) { onAllNodesWithContentDescription("Call Robin").fetchSemanticsNodes().isNotEmpty() }
+                    onNodeWithContentDescription("Call Robin").performClick()
+                }
+                dial()
+                waitForText("Call Robin?")
+                shot("windows-call-approval")
+                onNodeWithText("Don’t ask again", substring = true).performClick()
+                onNodeWithText("Cancel").performClick()
+                assertFalse(account in store.prefs.value.callApprovals)
+                assertEquals(0, attempts.get())
+                dial()
+                onNodeWithText("Don’t ask again", substring = true).performClick()
+                onNodeWithText("Start call").performClick()
+                waitUntil(timeoutMillis = 5_000) { attempts.get() == 1 }
+                assertTrue(vm.calls.ongoing)
+                assertFalse(vm.calls.controlPrefs(controls).enabled)
+                assertFalse(vm.calls.controlPrefs(controls.copy(activationMode = LiveActivationMode.PushToTalk)).enabled)
+                finishDial.countDown()
+                waitUntil(timeoutMillis = 10_000) { vm.calls.current?.state?.value?.phase == CallPhase.Ended && account in store.prefs.value.callApprovals }
+                assertFalse(vm.calls.ongoing)
+                assertEquals(controls, vm.calls.controlPrefs(controls))
+                runOnIdle { vm.calls.dismiss(vm.calls.current!!) }
+                dial()
+                waitUntil(timeoutMillis = 10_000) { attempts.get() == 2 }
+                assertEquals(2, attempts.get())
+            }
+            val reopened = DesktopSettings(profile)
+            assertTrue(account in reopened.prefs.value.callApprovals)
+            runBlocking {
+                reopened.saveSetup(url, "another-credential", "Alex", "Robin", Harness.Booper)
+                assertFalse(reopened.current().server.placementAccount() in reopened.prefs.value.callApprovals)
+                reopened.setCallApproval(account, false)
+            }
+            assertTrue(DesktopSettings(profile).prefs.value.callApprovals.isEmpty())
+        } finally {
+            scope.cancel()
+            finishDial.countDown()
+            mock.shutdown()
+            profile.deleteRecursively()
+            Locale.setDefault(previous)
+        }
+    }
+
+    @Test
+    fun onlySharesTheChosenWindowAndKeepsVoiceOnStop() {
+        val previous = Locale.getDefault()
+        Locale.setDefault(Locale.US)
+        val profile = Files.createTempDirectory("dudan-call-panel").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val vm = MainViewModel(DesktopSettings(profile), scope)
+        val fake = TestCall()
+        val call = LiveCall("private", "Robin", LiveCapability("Robin", true, true, false), "auto",
+            scope, fake, fake, now = { System.nanoTime() / 1_000_000 }, prepare = {}, onClosed = {})
+        val display = CallGrant.Desktop(0, false, "")
+        val window = CallGrant.Desktop(1, true, "Sales forecast")
+        var returned = false
+        try {
+            runDesktopComposeUiTest(width = 456, height = 536) {
+                val overlay = OverlayHost()
+                setContent {
+                    DudanSurface(vm, overlay) {
+                        CallPanel(call, sources = { listOf(display, window) }) { returned = true }
+                    }
+                }
+                runOnIdle { call.begin(fake); call.event(MediaEvent.TransportUp) }
+                waitForText("Connected")
+                shot("windows-call-voice")
+                onNodeWithText("Share screen").performClick()
+                waitForText(window.label)
+                onNodeWithText("Share").assertIsNotEnabled()
+                onNodeWithText(window.label).performClick()
+                shot("windows-call-picker")
+                assertNull(fake.target)
+                onNodeWithText("Share").performClick()
+                waitForText("Stop sharing")
+                assertEquals(window, fake.target)
+                shot("windows-call-sharing")
+                onNodeWithText("Mute").performClick()
+                waitForText("Unmute")
+                assertTrue(fake.silent)
+                onNodeWithText("Stop sharing").performClick()
+                waitUntil(timeoutMillis = 5000) { call.state.value.sharing == Sharing.None }
+                assertNull(fake.target)
+                assertTrue(call.state.value.connected)
+                runOnIdle { call.event(MediaEvent.Reconnecting) }
+                waitForText("Reconnecting")
+                onNodeWithText("Share screen").assertIsNotEnabled()
+                runOnIdle { call.event(MediaEvent.TransportUp) }
+                waitForText("Connected")
+                onNodeWithText("Hang up").performClick()
+                waitForText("Back to chat")
+                onNodeWithText("Back to chat").performClick()
+                assertTrue(returned)
+                assertEquals(1, fake.ends)
+            }
+        } finally {
+            scope.cancel()
+            profile.deleteRecursively()
+            Locale.setDefault(previous)
+        }
+    }
+
+    private class TestCall : CallPeer, CallResources, CallApi {
+        var target: CallGrant? = null
+        var silent = false
+        var ends = 0
+        override fun foreground(kind: Sharing) = Unit
+        override fun chooseOutput(id: Int) = false
+        override fun release() = Unit
+        override suspend fun offer(video: Boolean) = "offer"
+        override suspend fun answer(sdp: String) = true
+        override suspend fun mute(muted: Boolean) { silent = muted }
+        override suspend fun share(kind: Sharing, grant: CallGrant?): VideoFeed? {
+            target = grant
+            return grant?.let { VideoFeed(it).apply {
+                preview.value = BufferedImage(400, 200, BufferedImage.TYPE_INT_RGB).apply {
+                    createGraphics().apply {
+                        color = java.awt.Color.WHITE
+                        fillRect(0, 0, 400, 200)
+                        color = java.awt.Color(0x2c74d2)
+                        for (i in 1..5) fillRect(i * 64, 170 - i * 27, 38, i * 27)
+                        dispose()
+                    }
+                }
+            } }
+        }
+        override suspend fun level() = 0.3f
+        override suspend fun close() = Unit
+        override suspend fun start(offer: String, language: String, key: String) = Negotiated("call", "answer", 1800)
+        override suspend fun heartbeat(id: String, source: Sharing, firstPlayout: Long?, audioActive: Boolean, revision: Int) =
+            Pulse("connected", 1800, emptyList(), null, emptyList())
+        override suspend fun end(id: String) { ends++ }
+        override suspend fun cancelStart(key: String) = Unit
+        override suspend fun reference(id: String, request: PictureRequest, jpeg: ByteArray?) = Unit
+        override suspend fun stop(id: String, work: String) = false
+    }
+
+    /** Exercise both sides of negotiation without opening a microphone, speaker, camera or desktop. */
+    @Test
+    fun windowsNegotiatesAnEmptyVideoSenderAndOrderedEvents() {
+        assumeTrue(System.getProperty("os.name").startsWith("Windows"))
+        runBlocking {
+            val connected = CompletableDeferred<Unit>()
+            val local = WindowsPeer(::HeadlessAudioDeviceModule) { if (it == MediaEvent.TransportUp) connected.complete(Unit) }
+            val audio = HeadlessAudioDeviceModule()
+            val factory = PeerConnectionFactory(audio)
+            val gathered = CompletableDeferred<Unit>()
+            val events = CompletableDeferred<RTCDataChannel>()
+            val remote = factory.createPeerConnection(RTCConfiguration(), object : PeerConnectionObserver {
+                override fun onIceCandidate(candidate: RTCIceCandidate) = Unit
+                override fun onIceGatheringChange(state: RTCIceGatheringState) {
+                    if (state == RTCIceGatheringState.COMPLETE) gathered.complete(Unit)
+                }
+                override fun onDataChannel(dataChannel: RTCDataChannel) { events.complete(dataChannel) }
+            })
+            try {
+                withTimeout(20_000) {
+                    val offer = local.offer(true)
+                    assertTrue(usableOffer(offer) && "m=video " in offer && "a=sendonly" in offer)
+                    applyDescription { remote.setRemoteDescription(RTCSessionDescription(RTCSdpType.OFFER, offer), it) }
+                    applyDescription { remote.setLocalDescription(it) }
+                    gathered.await()
+                    assertTrue(local.answer(remote.localDescription.sdp))
+                    connected.await()
+                    val channel = events.await()
+                    assertEquals("oai-events", channel.label)
+                    assertTrue(channel.isOrdered)
+                    local.mute(true)
+                    local.mute(false)
+                    assertEquals(0f, local.level(), 0.01f)
+                    channel.send(RTCDataChannelBuffer(java.nio.ByteBuffer.wrap("""{"type":"session.closed"}""".toByteArray()), false))
+                    while (!local.finalized) delay(25)
+                    channel.dispose()
+                }
+            } finally {
+                local.close()
+                remote.close()
+                factory.dispose()
+                audio.dispose()
+            }
+        }
+    }
+
+    private suspend fun applyDescription(set: (SetSessionDescriptionObserver) -> Unit) {
+        val done = CompletableDeferred<Unit>()
+        set(object : SetSessionDescriptionObserver {
+            override fun onSuccess() { done.complete(Unit) }
+            override fun onFailure(error: String) { done.completeExceptionally(IllegalStateException(error)) }
+        })
+        done.await()
+    }
+}

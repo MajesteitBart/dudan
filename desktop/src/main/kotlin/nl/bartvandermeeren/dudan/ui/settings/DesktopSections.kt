@@ -46,6 +46,8 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.data.placementAccount
 import nl.bartvandermeeren.dudan.desktop.DesktopSettings
 import nl.bartvandermeeren.dudan.desktop.KeyCombo
 import nl.bartvandermeeren.dudan.desktop.ShortcutAction
@@ -218,6 +220,12 @@ private fun RecordingHint(vm: MainViewModel, action: ShortcutAction) {
 fun ReadAloudSection(vm: MainViewModel, settings: AppSettings) {
     val prefs by vm.prefs.collectAsState()
     Section {
+        val account = remember(settings.server) { settings.server.placementAccount() }
+        if (settings.harness == Harness.Booper && account in prefs.callApprovals) {
+            TextButton(onClick = { vm.update { setCallApproval(account, false) } }) {
+                Text(stringResource(Res.string.call_ask_again))
+            }
+        }
         Text(stringResource(Res.string.desktop_read_aloud_intro), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
         Toggle(stringResource(Res.string.desktop_read_aloud_auto), stringResource(Res.string.desktop_read_aloud_auto_detail), prefs.readAloud) { on ->
             vm.update { setReadAloud(on) }

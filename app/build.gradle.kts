@@ -45,6 +45,7 @@ tasks.named("preBuild") { dependsOn(fetchSherpa) }
 android {
     namespace = "nl.bartvandermeeren.dudan"
     compileSdk = 36
+    sourceSets["main"].kotlin.srcDir(rootProject.file("calls/src/main/kotlin"))
     sourceSets["main"].kotlin.srcDir(if (pushResources == null) "src/plain/kotlin" else "src/fcm/kotlin")
     if (pushResources != null) {
         sourceSets["main"].res.srcDir(file(pushResources))

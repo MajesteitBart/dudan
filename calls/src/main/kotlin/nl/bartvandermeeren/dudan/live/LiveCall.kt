@@ -1,6 +1,5 @@
 package nl.bartvandermeeren.dudan.live
 
-import android.content.Intent
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -246,7 +245,7 @@ internal class LiveCall(
         }
     }
 
-    fun share(kind: Sharing, grant: Intent? = null) {
+    fun share(kind: Sharing, grant: CallGrant? = null) {
         if (current.finished) return
         if (kind != Sharing.None && (!current.connected || !current.video || current.switching ||
                 (kind.camera && !capability.video) || (kind == Sharing.Screen && (grant == null || !capability.screen)))) return

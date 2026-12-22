@@ -151,6 +151,7 @@ class MainViewModel internal constructor(
     ) { store.current() }
 
     val settings: StateFlow<AppSettings> = store.flow
+    internal val calls = nl.bartvandermeeren.dudan.live.DesktopCalls(this, scope, http)
 
     val work: StateFlow<Map<String, ChatWork>> = engine.liveWork()
         .stateIn(scope, SharingStarted.Eagerly, emptyMap())
@@ -383,7 +384,7 @@ class MainViewModel internal constructor(
             },
         ),
         transcriber = SpeechTranscriber(http),
-        prefsProvider = { prefs.value.live },
+        prefsProvider = { calls.controlPrefs(prefs.value.live) },
         assistantNameProvider = { store.current().assistantName },
         onUpdateSpeed = { speed -> update { setLivePrefs { it.copy(cursorSpeed = speed) } } },
         handoff = liveHandoff,
@@ -591,6 +592,7 @@ class MainViewModel internal constructor(
             var previousServer: HermesApi.ServerConfig? = null
             var allChannels = false
             settings.collect { s ->
+                calls.connectionChanged(s.server.takeIf { s.isConfigured && s.harness == Harness.Booper })
                 if (previousServer != null && (previousServer != s.server || !canAttachReplay(s)) && replays.hasPins()) {
                     releaseReplays()
                 }
@@ -674,7 +676,7 @@ class MainViewModel internal constructor(
         scope.launch {
             engine.completedTurns.filterNotNull().collect { turn ->
                 if (marks.current.value.of(turn.sessionId).remoteSettled) marks.unsettle(turn.sessionId)
-                if (prefs.value.readAloud) speak(turn.messageId, turn.text, quiet = true, quick = quickOnScreen.value == turn.sessionId)
+                if (prefs.value.readAloud && !calls.ongoing) speak(turn.messageId, turn.text, quiet = true, quick = quickOnScreen.value == turn.sessionId)
             }
         }
         scope.launch {
@@ -682,7 +684,7 @@ class MainViewModel internal constructor(
         }
         scope.launch {
             prefs.map { it.live }.distinctUntilChanged().collect { livePrefs ->
-                live.applyPrefs(livePrefs)
+                live.applyPrefs(calls.controlPrefs(livePrefs))
             }
         }
         DesktopSpeaker.Engine.entries.forEach { engine ->
@@ -787,6 +789,10 @@ class MainViewModel internal constructor(
         val pin = replay
         if (reply.isEmpty() && quote == null && picked.isEmpty() && pin == null) return
         if (preparingSend) return
+        if (calls.ongoing && calls.current?.session == sessionId && engine.conversation(sessionId).value.isNew) {
+            calls.showWindow?.invoke()
+            return
+        }
         val server = replayServer
         val attachment = pin?.let {
             if (server == null || server != store.current().server || !canAttachReplay(store.current()) || !replays.hasPin(it.id)) {

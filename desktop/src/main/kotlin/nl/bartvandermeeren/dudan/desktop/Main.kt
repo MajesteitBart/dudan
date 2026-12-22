@@ -189,7 +189,7 @@ internal fun startDesktop() {
                 at, vm,
                 onOpen = ::showMain,
                 onQuickAsk = quick::open,
-                onToggleLive = {
+                onToggleLive = if (vm.calls.ongoing) null else { ->
                     if (!vm.prefs.value.live.enabled) {
                         vm.openLiveSettings()
                     } else {
@@ -202,9 +202,12 @@ internal fun startDesktop() {
                     inboxScope.cancel()
                     tray.remove()
                     vm.flushDrafts()
-                    kotlinx.coroutines.runBlocking { vm.marks.flush() }
-                    instance.release()
-                    exitApplication()
+                    appScope.launch {
+                        vm.calls.shutdown()
+                        vm.marks.flush()
+                        instance.release()
+                        exitApplication()
+                    }
                 },
                 onDismiss = { trayMenuAt = null },
             )
@@ -335,6 +338,7 @@ internal fun startDesktop() {
             }
         }
 
+        nl.bartvandermeeren.dudan.live.CallWindow(vm, ::showMain)
         LiveControlWindows(vm)
         if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) })
         }

@@ -4,7 +4,9 @@ Open a chat or choose **New chat**, then tap the phone. Review the price and pri
 
 The choice applies to the chat, the Today widget and the assistant overlay on this connection. To clear it, open **Settings > Voices > Ask again before each Live call**. An update from a version that had no checkbox asks once for your choice. Requests from other apps still require confirmation.
 
-Live requires Booper to advertise `features.live.version: 1` and `transport: webrtc`. Connect directly or use a [paired phone enabled for Live](mobile-relay.md#live-calls). If a paired Booper relay cannot offer Live, you can choose hands-free or cancel. Older direct servers and Hermes open hands-free directly. The phone never needs an OpenAI key. Windows Live has its own setup.
+Live requires Booper to advertise `features.live.version: 1` and `transport: webrtc`. Connect directly or use a [paired phone enabled for Live](mobile-relay.md#live-calls). If a paired Booper relay cannot offer Live, you can choose hands-free or cancel. Older direct servers and Hermes open hands-free directly. The phone never needs an OpenAI key.
+
+[Windows calls](windows.md#call-clark-and-share-a-window) use the same Booper connection. Dudan Live for PC control has its own setup.
 
 ## Open Live with Android Assistant
 

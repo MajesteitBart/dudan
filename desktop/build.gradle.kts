@@ -19,6 +19,7 @@ java {
 }
 
 kotlin {
+    sourceSets["main"].kotlin.srcDir(rootProject.file("calls/src/main/kotlin"))
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
     }
@@ -35,6 +36,7 @@ val sharedResources by tasks.registering(Sync::class) {
             "values/browse_refresh.xml", "values-nl/browse_refresh.xml",
             "values/chat_refresh.xml", "values-nl/chat_refresh.xml",
             "values/inbox.xml", "values-nl/inbox.xml",
+            "values/live.xml", "values-nl/live.xml",
             "values/media.xml", "values-nl/media.xml",
             "values/outbound_attachments.xml", "values-nl/outbound_attachments.xml",
             "values/skill_reader.xml", "values-nl/skill_reader.xml",
@@ -131,6 +133,11 @@ dependencies {
     implementation(libs.kotlinx.coroutines.swing)
     implementation(libs.haze)
     implementation(libs.jna.platform)
+    val rtc = "dev.onvoid.webrtc:webrtc-java:1.0.2"
+    implementation(rtc) { isTransitive = false }
+    if (OperatingSystem.current().isWindows) {
+        runtimeOnly("$rtc:windows-x86_64") { isTransitive = false }
+    }
     implementation("org.jsoup:jsoup:1.24.1")
     implementation(libs.commonmark)
     implementation(libs.commonmark.ext.gfm.tables)
