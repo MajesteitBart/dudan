@@ -83,6 +83,9 @@ class QuickAskTest {
         onUi { quick.close() }
         assertNull(quick.screen)
         assertNull(quick.screenPreview)
+        openOver(Color.RED)
+        assertFalse("the notice was about the other question", quick.needsSetup)
+        onUi { quick.close() }
         connect()
         openOver(Color.BLUE)
         assertEquals("", quick.text)
@@ -98,7 +101,7 @@ class QuickAskTest {
         vm.onLiveBringToFront = { broughtForward++; quick.close() }
         openOver(Color.RED)
         askAboutScreen("What's this?")
-        onUi { vm.quickNotice.value!!.action!!.run() }
+        onUi { quick.openSetup() }
         assertEquals(1, broughtForward)
         assertFalse(quick.visible)
         assertNull(quick.screen)
@@ -111,7 +114,7 @@ class QuickAskTest {
         assertEquals("put away the second time", "", quick.text)
 
         askAboutScreen("What's this?")
-        onUi { vm.quickNotice.value!!.action!!.run() }
+        onUi { quick.openSetup() }
         connect()
         openOver(Color.BLUE)
         onUi { quick.send() }

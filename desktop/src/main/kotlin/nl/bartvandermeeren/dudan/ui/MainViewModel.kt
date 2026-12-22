@@ -116,7 +116,7 @@ data class Notice(val text: StringResource, val args: List<Any> = emptyList(), v
 class NoticeAction(val label: StringResource, val run: () -> Unit)
 
 /** What to say about a [DesktopSettings.secretProblem]. */
-internal fun SecretStoreException.notice(action: NoticeAction? = null) = Notice(
+internal fun SecretStoreException.notice() = Notice(
     when {
         cause is StoreError.Missing -> Res.string.desktop_keychain_missing
         cause is StoreError.Damaged -> Res.string.desktop_keychain_damaged
@@ -124,7 +124,6 @@ internal fun SecretStoreException.notice(action: NoticeAction? = null) = Notice(
         else -> Res.string.desktop_keychain_failed
     },
     listOf(cause?.message.orEmpty()),
-    action,
 )
 
 /**

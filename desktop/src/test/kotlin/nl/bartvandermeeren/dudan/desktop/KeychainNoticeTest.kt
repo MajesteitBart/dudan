@@ -296,7 +296,7 @@ class KeychainNoticeTest {
             onNodeWithText("login keychain", substring = true).assertDoesNotExist()
             shot("keychain-not-saved")
         }
-        askInVain(settings, "Connect to Booper")
+        askInVain(settings)
         assertEquals("the old connection stays away", listOf(server.address to ""), shown)
 
         assertTrue(blocked.delete())
@@ -365,7 +365,7 @@ class KeychainNoticeTest {
     }
 
     /** Asks about the screen while [settings] have no connection, and goes to setup from there. */
-    private fun askInVain(settings: DesktopSettings, says: String, shot: String? = null, back: ComposeUiTest.(QuickAsk, MainViewModel) -> Unit = { _, _ -> }) {
+    private fun askInVain(settings: DesktopSettings, shot: String? = null, back: ComposeUiTest.(QuickAsk, MainViewModel) -> Unit = { _, _ -> }) {
         val vm = MainViewModel(settings, scope)
         var broughtForward = 0
         vm.onLiveBringToFront = { broughtForward++ }
@@ -376,15 +376,20 @@ class KeychainNoticeTest {
             runOnIdle { quick.open() }
             waitUntil { quick.screen != null }
             runOnIdle { quick.attachScreen = true; quick.text = "What's on my screen?"; quick.send() }
-            waitForText(says)
+            waitForText("Connect to Booper")
+            onNodeWithText("eychain", substring = true).assertDoesNotExist()
             onNodeWithText("Try again").assertDoesNotExist()
             shot?.let { shot(it) }
             repeat(2) {
                 onNodeWithText("Open dudan").performClick()
                 waitForIdle()
                 assertFalse(quick.visible)
-                runOnIdle { quick.open(); quick.send() }
-                waitForText(says)
+                runOnIdle { quick.open() }
+                waitUntil { quick.visible }
+                waitForIdle()
+                onNodeWithText("Connect to Booper").assertDoesNotExist()
+                runOnIdle { quick.send() }
+                waitForText("Connect to Booper")
                 assertEquals("What's on my screen?", quick.text)
                 assertFalse(quick.attachScreen)
             }
@@ -397,20 +402,20 @@ class KeychainNoticeTest {
 
     @Test
     fun quickAskNeverSendsWithoutAConnection() {
-        askInVain(start(), "Connect to Booper")
+        askInVain(start())
         saveOne()
         val account = store.items.keys.single()
         val key = store.items.getValue(account)
         store.items.clear()
-        askInVain(start(), "dudan can't find its key in the login keychain")
+        askInVain(start())
         store.items[account] = ByteArray(3)
-        askInVain(start(), "Delete this item in Keychain Access, then connect again: ${store.service}, $account")
+        askInVain(start())
         store.items[account] = key
         store.onGet = { throw StoreError.of(-25291) }
-        askInVain(start(), "dudan can't use the login keychain right now")
+        askInVain(start())
         store.onGet = refuse
         val settings = start()
-        askInVain(settings, "macOS didn't let dudan use the login keychain", "keychain-quick-ask") { quick, vm ->
+        askInVain(settings, "keychain-quick-ask") { quick, vm ->
             // Setup got the key back meanwhile.
             store.onGet = {}
             vm.retrySecrets()
@@ -418,6 +423,42 @@ class KeychainNoticeTest {
             runOnIdle { quick.send() }
             assertEquals("", quick.text)
             assertEquals("What's on my screen?", quick.conversation.value.messages.first().text)
+        }
+    }
+
+    @Test
+    fun anOpenCardFollowsTheConnectionAndNeverSpeaksOfTheKey() {
+        saveOne()
+        val account = store.items.keys.single()
+        store.items[account] = ByteArray(3)
+        val settings = start()
+        val vm = MainViewModel(settings, scope)
+        val quick = QuickAsk(vm, scope, grab = { null })
+        runDesktopComposeUiTest(width = 460, height = 360) {
+            setContent { QuickAskCard(quick, vm, OverlayHost(), onOpenInApp = {}) }
+            fun onlySaysConnect() {
+                waitForIdle()
+                onNodeWithText("Connect to Booper").assertExists()
+                onNodeWithText("Open dudan").assertExists()
+                onNodeWithText("eychain", substring = true).assertDoesNotExist()
+                onNodeWithText(account, substring = true).assertDoesNotExist()
+            }
+            runOnIdle { quick.open(); quick.text = "Is it there yet?"; quick.send() }
+            onlySaysConnect()
+
+            // The user deleted the damaged item, and Connect in the main window made a good one.
+            store.items.clear()
+            runBlocking { assertTrue(settings.openForSave()) }
+            onlySaysConnect()
+
+            runBlocking { settings.saveSetup(server.address, "sk-saved", "Bart", "Clark") }
+            // At once, not when the notice would have gone by itself.
+            waitForIdle()
+            onNodeWithText("Connect to Booper").assertDoesNotExist()
+            onNodeWithText("Open dudan").assertDoesNotExist()
+            assertEquals("Is it there yet?", quick.text)
+            runOnIdle { quick.send() }
+            assertEquals("Is it there yet?", quick.conversation.value.messages.first().text)
         }
     }
 
