@@ -9,16 +9,22 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.desktop.res.*
+import nl.bartvandermeeren.dudan.desktop.secrets.SecretProtector
+import nl.bartvandermeeren.dudan.desktop.secrets.TestProtector
 import nl.bartvandermeeren.dudan.desktop.secrets.Unsupported
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.settings.ConnectionForm
 import nl.bartvandermeeren.dudan.ui.settings.TestState
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import org.jetbrains.compose.resources.getString
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /** Setup's connection test against a server that takes a moment to answer. */
@@ -79,19 +85,31 @@ class ConnectionTest {
 
     @Test
     fun aKeyThatCannotBeStoredFailsTheConnectionAndIsShown() {
-        server.enqueue(MockResponse().setBody("""{"model": "test-model"}"""))
-        val refusing = MainViewModel(DesktopSettings(dir, Unsupported), scope)
+        repeat(2) { server.enqueue(MockResponse().setBody("""{"model": "test-model"}""")) }
+        var secrets: SecretProtector = Unsupported
+        val refusing = MainViewModel(DesktopSettings(dir, object : SecretProtector {
+            override fun protect(plain: ByteArray, label: String) = secrets.protect(plain, label)
+            override fun unprotect(blob: ByteArray, label: String) = secrets.unprotect(blob, label)
+        }), scope)
         lateinit var form: ConnectionForm
+        fun connect(): TestState {
+            onSwing { form.connect() }
+            val until = System.currentTimeMillis() + 5_000
+            while (form.test == TestState.Testing && System.currentTimeMillis() < until) Thread.sleep(20)
+            return form.test
+        }
         onSwing {
             form = ConnectionForm(refusing, scope, AppSettings())
             form.url = server.url("/").toString()
             form.key = "tested-key"
-            form.connect()
         }
-        val until = System.currentTimeMillis() + 5_000
-        while (form.test == TestState.Testing && System.currentTimeMillis() < until) Thread.sleep(20)
-        assertEquals(TestState.Failed("dudan can't store keys on this system yet."), form.test)
+        assertEquals(TestState.Failed(runBlocking { getString(Res.string.desktop_key_store_failed) }), connect())
+        assertNull("the login keychain's own notice", form.secretProblem.value)
         assertFalse(File(dir, "settings.json").exists())
+        // What was typed is still there to try again with.
+        secrets = TestProtector
+        assertEquals(TestState.Ok("test-model"), connect())
+        assertEquals("tested-key", refusing.store.current().apiKey)
     }
 
     @Test

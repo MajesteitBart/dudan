@@ -109,6 +109,7 @@
     <string name="desktop_voice_try_again">Try again</string>
     <string name="desktop_voice_cancel">Stop download</string>
     <string name="desktop_setup_key_note">The key is encrypted and stays on this PC.</string>
+    <string name="desktop_key_store_failed">dudan can\'t store your key safely on this computer.</string>
     <string name="desktop_setup_help">Setting up %1$s for dudan</string>
     <string name="desktop_connection_not_saved">dudan connected, but couldn\'t save the connection: %1$s</string>
     <string name="desktop_keychain_refused">macOS didn\'t let dudan use the login keychain, so it can\'t read or save your API key. Choose Try again, then allow dudan when macOS asks.</string>

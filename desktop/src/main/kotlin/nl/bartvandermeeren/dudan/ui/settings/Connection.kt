@@ -82,6 +82,7 @@ import nl.bartvandermeeren.dudan.ui.notice
 import nl.bartvandermeeren.dudan.ui.openui.openExternalUrl
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
+import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
 
 internal sealed interface TestState {
@@ -151,7 +152,10 @@ internal class ConnectionForm(private val vm: MainViewModel, private val scope: 
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (mine == attempt) test = TestState.Failed(e.userMessage(selected))
+                // A store that isn't there only names what's missing, in English. One that refused says what to do.
+                val noStore = (e as? SecretStoreException)?.kind == SecretStoreException.Kind.Unavailable
+                val message = if (noStore) getString(Res.string.desktop_key_store_failed) else e.userMessage(selected)
+                if (mine == attempt) test = TestState.Failed(message)
             }
         }
     }
