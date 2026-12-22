@@ -6,20 +6,58 @@ import com.sun.jna.platform.win32.WinDef
 import com.sun.jna.platform.win32.WinUser
 import java.util.concurrent.CountDownLatch
 import javax.swing.SwingUtilities
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 
 /** How [GlobalShortcut.start] went: the keys are ours, another app has them, or this system has no global shortcuts. */
 enum class ShortcutStart { Registered, HeldByAnotherApp, Unsupported }
 
 /**
- * A system-wide shortcut through Win32 RegisterHotKey, so dudan hears it over every other app, the way
- * the phone's side button reaches the assistant. Windows delivers the press as WM_HOTKEY to the thread
+ * A system-wide shortcut, so dudan hears it over every other app, the way the phone's side button reaches
+ * the assistant.
+ */
+interface GlobalShortcut {
+    /** Takes the keys. The UI thread waits for the answer, so there always has to be one. */
+    fun start(): ShortcutStart
+
+    /** Lets the keys go, if they were taken. */
+    fun stop()
+
+    companion object {
+        /** The version for [os], with [combo] in that system's own codes. A press runs [onPress] on the UI thread. */
+        fun create(combo: KeyCombo, os: HostOs = HostOs.current, onPress: () -> Unit): GlobalShortcut = when (os) {
+            // Command comes from a Mac's profile. Windows has no such key, and "Cmd+Space" without it would take Space itself.
+            HostOs.Windows -> if (combo.meta) UnsupportedGlobalShortcut else WindowsGlobalShortcut(combo.winModifiers, combo.key.win, onPress)
+            HostOs.MacOS, HostOs.Other -> UnsupportedGlobalShortcut
+        }
+
+        /** Whether [start] could work here at all, before there are keys to try it with. */
+        fun isSupported(os: HostOs = HostOs.current): Boolean = when (os) {
+            HostOs.Windows -> WindowsGlobalShortcut.isSupported()
+            HostOs.MacOS, HostOs.Other -> false
+        }
+
+        // RegisterHotKey's modifier flags.
+        const val MOD_ALT = 0x0001
+        const val MOD_CONTROL = 0x0002
+        const val MOD_SHIFT = 0x0004
+    }
+}
+
+/** For a system dudan has no version for: it takes no keys and loads nothing. */
+object UnsupportedGlobalShortcut : GlobalShortcut {
+    override fun start() = ShortcutStart.Unsupported
+    override fun stop() = Unit
+}
+
+/**
+ * The Windows version, through Win32 RegisterHotKey. Windows delivers the press as WM_HOTKEY to the thread
  * that registered it, so that thread runs its own message loop until [stop].
  */
-open class GlobalShortcut(
-    private val modifiers: Int = MOD_CONTROL or MOD_ALT,
+open class WindowsGlobalShortcut(
+    private val modifiers: Int = GlobalShortcut.MOD_CONTROL or GlobalShortcut.MOD_ALT,
     private val key: Int = VK_SPACE,
     private val onPress: () -> Unit,
-) {
+) : GlobalShortcut {
     @Volatile private var threadId = 0
     private var thread: Thread? = null
 
@@ -31,7 +69,7 @@ open class GlobalShortcut(
     }
 
     /** Registers the shortcut. The UI thread waits for the answer, so whatever [register] throws still has to give one. */
-    fun start(): ShortcutStart {
+    override fun start(): ShortcutStart {
         stop()
         val ready = CountDownLatch(1)
         var result = ShortcutStart.Unsupported
@@ -62,7 +100,7 @@ open class GlobalShortcut(
     }
 
     /** Ends the message loop, which unregisters the shortcut. */
-    fun stop() {
+    override fun stop() {
         val running = thread ?: return
         User32.INSTANCE.PostThreadMessage(threadId, WinUser.WM_QUIT, WinDef.WPARAM(0), WinDef.LPARAM(0))
         running.join(1_000)
@@ -71,13 +109,9 @@ open class GlobalShortcut(
 
     companion object {
         private const val HOTKEY_ID = 1
-        const val MOD_ALT = 0x0001
-        const val MOD_CONTROL = 0x0002
-        const val MOD_SHIFT = 0x0004
         private const val MOD_NOREPEAT = 0x4000
         const val VK_SPACE = 0x20
 
-        /** Whether [start] could work here at all, before there are keys to try it with. */
         fun isSupported(): Boolean = try {
             User32.INSTANCE != null
         } catch (_: LinkageError) {

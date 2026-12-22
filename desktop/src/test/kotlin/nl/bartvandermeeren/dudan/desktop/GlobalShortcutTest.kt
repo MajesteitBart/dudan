@@ -2,12 +2,32 @@ package nl.bartvandermeeren.dudan.desktop
 
 import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GlobalShortcutTest {
+    private val combo = KeyCombo(ShortcutKey.Space, ctrl = true, alt = true)
+
+    @Test
+    fun eachSystemGetsItsOwnVersion() {
+        assertTrue(GlobalShortcut.create(combo, HostOs.Windows) {} is WindowsGlobalShortcut)
+        // No native code at all behind this one, so there is nothing that can fail to load.
+        assertSame(UnsupportedGlobalShortcut, GlobalShortcut.create(combo, HostOs.Other) {})
+        assertEquals(ShortcutStart.Unsupported, UnsupportedGlobalShortcut.start())
+        UnsupportedGlobalShortcut.stop()
+    }
+
+    @Test
+    fun windowsLeavesAMacsCommandKeysAlone() {
+        assertSame(UnsupportedGlobalShortcut, GlobalShortcut.create(KeyCombo(ShortcutKey.Space, meta = true), HostOs.Windows) {})
+        assertSame(UnsupportedGlobalShortcut, GlobalShortcut.create(combo.copy(meta = true), HostOs.Windows) {})
+    }
+
     /** [answer] stands in for Win32, so this runs on every system and takes no real keys. */
-    private fun shortcut(answer: () -> Boolean) = object : GlobalShortcut(onPress = {}) {
+    private fun shortcut(answer: () -> Boolean) = object : WindowsGlobalShortcut(onPress = {}) {
         override fun register() = answer()
     }
 
@@ -30,8 +50,11 @@ class GlobalShortcutTest {
 
     /** Without keys nothing is started, and Settings still has to know. */
     @Test
-    fun whetherItIsSupportedIsKnownWithoutStartingIt() =
-        assertEquals(HostOs.current == HostOs.Windows, GlobalShortcut.isSupported())
+    fun whetherItIsSupportedIsKnownWithoutStartingIt() {
+        // Windows asks for Win32 itself, which only a PC has.
+        assertEquals(HostOs.current == HostOs.Windows, GlobalShortcut.isSupported(HostOs.Windows))
+        assertFalse(GlobalShortcut.isSupported(HostOs.Other))
+    }
 
     @Test(timeout = 1_000)
     fun keysAnotherAppHoldsAreNotUnsupported() {

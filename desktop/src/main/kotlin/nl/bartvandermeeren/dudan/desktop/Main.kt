@@ -155,7 +155,7 @@ internal fun startDesktop() {
         val recordingQuick = vm.recording == ShortcutAction.QuickAsk
         var shortcutTaken by remember { mutableStateOf(false) }
         DisposableEffect(quickKeys, recordingQuick) {
-            val shortcut = quickKeys?.takeUnless { recordingQuick }?.let { GlobalShortcut(it.winModifiers, it.key.win, onPress = quick::open) }
+            val shortcut = quickKeys?.takeUnless { recordingQuick }?.let { GlobalShortcut.create(it, onPress = quick::open) }
             val started = shortcut?.start()
             shortcutTaken = started == ShortcutStart.HeldByAnotherApp
             if (started != null) vm.shortcutSupported = started != ShortcutStart.Unsupported
@@ -166,7 +166,7 @@ internal fun startDesktop() {
         val recording = vm.recording != null
         DisposableEffect(callKeys, recording) {
             val shortcut = callKeys?.takeUnless { recording }
-                ?.let { GlobalShortcut(it.winModifiers, it.key.win) { vm.calls.dialNew(::showMain) } }
+                ?.let { GlobalShortcut.create(it) { vm.calls.dialNew(::showMain) } }
             vm.calls.shortcutTaken = shortcut?.start() == ShortcutStart.HeldByAnotherApp
             onDispose { shortcut?.stop() }
         }
