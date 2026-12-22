@@ -84,6 +84,7 @@ class QuickAskTest {
         assertNull(quick.screen)
         assertNull(quick.screenPreview)
         openOver(Color.RED)
+        assertEquals("", quick.text)
         assertFalse("the notice was about the other question", quick.needsSetup)
         onUi { quick.close() }
         connect()
