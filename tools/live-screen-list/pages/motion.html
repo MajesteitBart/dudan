@@ -1,0 +1,37 @@
+<!doctype html><html lang="nl"><meta charset="utf-8"><title>Beweging</title>
+<style>body{margin:0;font:15px "Segoe UI";background:#fff;overflow:hidden}body.dark{background:#15171c}button{position:absolute;width:150px;height:38px;border:1px solid #b8bdc9;border-radius:7px;background:#f6f7f9;color:#20242e;font:inherit}.dark button{background:#262a33;color:#e8eaee;border-color:#434956}</style>
+<script>
+// One target among lookalikes. After a correct click everything moves to new places at a random moment.
+// In one round out of three the target swaps with a lookalike shortly after appearing.
+const target = 'Goedkeuren', others = ['Goedgekeurd', 'Afkeuren', 'Goedkeuring', 'Bekijken', 'Terugsturen', 'Afgekeurd'];
+const between = (a, b) => a + Math.random() * (b - a), rounds = []; let round, buttons = [], timer, swap;
+const places = [...Array(24)].map((_, i) => [40 + (i % 6) * 205, 90 + Math.floor(i / 6) * 170]);
+function scatter() {
+  const free = [...places].sort(() => Math.random() - .5);
+  buttons.forEach((b, i) => { b.style.left = free[i][0] + between(0, 40) + 'px'; b.style.top = free[i][1] + between(0, 60) + 'px'; });
+}
+function appear() {
+  document.body.className = rounds.length % 2 ? 'dark' : '';
+  buttons.forEach((b, i) => { b.textContent = i ? others[i - 1] : target; });
+  scatter();
+  round = { changed: performance.now(), hit: 0, wrong: [], empty: [], swapped: false }; rounds.push(round);
+  const mine = round;
+  if (Math.random() < 1 / 3) swap = setTimeout(() => {
+    if (mine.hit) return;
+    const [a, b] = [buttons[0].style, buttons[1 + Math.floor(Math.random() * others.length)].style];
+    [a.left, a.top, b.left, b.top] = [b.left, b.top, a.left, a.top]; mine.swapped = true; mine.changed = performance.now();
+  }, between(20, 160));
+  timer = setTimeout(rest, 2500);
+}
+function rest() { clearTimeout(timer); clearTimeout(swap); buttons.forEach(b => b.textContent = 'Even wachten'); setTimeout(appear, between(250, 600)); }
+function begin() {
+  for (let i = 0; i <= others.length; i++) { const b = document.createElement('button'); document.body.append(b); buttons.push(b); }
+  addEventListener('mousedown', e => {
+    if (!round || round.hit) return;
+    if (e.target === buttons[0]) { round.hit = performance.now(); rest(); }
+    else if (e.target.tagName === 'BUTTON') round.wrong.push(Math.round(performance.now() - round.changed)); else round.empty.push(Math.round(performance.now() - round.changed));
+  });
+  scatter(); rest();
+}
+function results() { return rounds.filter(r => r.hit || performance.now() - r.changed > 2400); }
+</script></html>

@@ -5,6 +5,7 @@
 - [Setup](setup.md): connect Hermes, configure the assistant, enable phone control, send files and fix Hermes' skill list.
 - [Windows](windows.md): the PC app, its chat list, shortcuts and read-aloud, what it doesn't do yet, and how to build it.
 - [Dudan Live plan](../plan.md): the hands-free workflow, responsiveness targets and what to measure first.
+- [Live screen list test](../tools/live-screen-list/README.md): how fast and how reliably a PC can find and click a named control by itself.
 - [Development](development.md): build and sign an APK, use the mock server and find your way around the code.
 - [Agent screen](agent-screen.md): view a remote agent's desktop and take or return control.
 - [Returned files](outbound-attachments.md): how to receive, verify and save files from Clark.

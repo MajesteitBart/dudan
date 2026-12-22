@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Orders</title>
+<style>body{margin:0;font:13px "Segoe UI";color:#1f2430;background:#fff}header{display:flex;gap:8px;padding:12px 20px;background:#f3f4f7;border-bottom:1px solid #d9dce3}td,th{padding:7px 14px;border-bottom:1px solid #eceef2;text-align:left}button{font:inherit;padding:4px 10px;border:1px solid #c6cad3;border-radius:5px;background:#fff}a{color:#1d4ed8}.icon{width:28px;padding:4px 0}</style>
+<header><button>New order</button><button>Save</button><button>Save as</button><button>Approve all</button><button>Export</button><button class="icon" aria-label="Filter orders">▽</button><button class="icon" aria-label="Print">⎙</button><input type="search" placeholder="Search orders"></header>
+<table><tr><th>Order</th><th>Customer</th><th>Amount</th><th>Status</th><th></th><th></th><th></th></tr></table>
+<script>
+const names = ['Van Dijk Fietsen', 'Bakker & Zn', 'Northwind', 'Contoso', 'De Groene Winkel', 'Fabrikam', 'Atelier Noord', 'Blue Yonder', 'Jansen Bouw', 'Tailspin', 'Studio Zuid', 'Wingtip'];
+names.forEach((n, i) => document.querySelector('table').insertAdjacentHTML('beforeend', `<tr><td><a href="#order-${1041 + i}">Order ${1041 + i}</a></td><td><a href="#customer-${i}">${n}</a></td><td>€ ${(137 * (i + 3)) % 900},50</td><td>${i % 3 ? 'Waiting' : 'Approved'}</td><td><button id="open${i}">Open</button></td><td><button id="approve${i}">Approve</button></td><td><button class="icon" id="delete${i}" aria-label="Delete order ${1041 + i}">🗑</button></td></tr>`));
+</script></html>

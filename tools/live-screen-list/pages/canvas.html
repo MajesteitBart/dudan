@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Drawing</title><style>body{margin:0;overflow:hidden}canvas{display:block}</style><canvas></canvas>
+<script>
+// Everything here is painted, so accessibility labels have nothing to offer.
+const c = document.querySelector('canvas'), g = c.getContext('2d'); c.width = innerWidth; c.height = innerHeight;
+g.fillStyle = '#fafafa'; g.fillRect(0, 0, c.width, c.height);
+const items = [['Select', 20, 14, 76, 34, '#e8edff'], ['Pencil', 104, 14, 76, 34, '#fff'], ['Rectangle', 188, 14, 96, 34, '#fff'], ['Arrow', 292, 14, 76, 34, '#fff'], ['Undo', 420, 14, 70, 34, '#fff'], ['Redo', 498, 14, 70, 34, '#fff'], ['Share', 1150, 14, 90, 34, '#4f46e5', '#fff'],
+  ['Web shop', 120, 180, 170, 80, '#fef3c7'], ['Payment service', 430, 180, 190, 80, '#dbeafe'], ['Order database', 760, 180, 190, 80, '#dcfce7'], ['Email queue', 430, 400, 190, 80, '#fee2e2'], ['Warehouse', 760, 400, 190, 80, '#ede9fe']];
+for (const [name, x, y, w, h, fill, ink = '#1f2937'] of items) { g.fillStyle = fill; g.strokeStyle = '#94a3b8'; g.beginPath(); g.roundRect(x, y, w, h, 8); g.fill(); g.stroke(); g.fillStyle = ink; g.font = '15px "Segoe UI"'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(name, x + w / 2, y + h / 2); }
+window.__truth = () => items.map(([name, x, y, w, h]) => ({ name, seen: true, goal: name, rects: [[x, y, x + w, y + h]] }));
+</script></html>
