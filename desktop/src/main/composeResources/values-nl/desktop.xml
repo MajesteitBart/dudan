@@ -91,9 +91,13 @@
     <string name="desktop_shortcut_none">Geen</string>
     <string name="desktop_shortcut_press">Druk op toetsen</string>
     <string name="desktop_shortcut_recording">Druk op de nieuwe toetsen. Esc annuleert, Backspace verwijdert de sneltoets.</string>
+    <string name="desktop_shortcut_recording_mac">Druk op de nieuwe toetsen. Esc annuleert, Delete verwijdert de sneltoets.</string>
     <string name="desktop_shortcut_needs_modifier">%1$s heeft Ctrl of Alt nodig, zodat typen hem niet afvuurt.</string>
+    <string name="desktop_shortcut_needs_modifier_mac">%1$s heeft Command of Control nodig, zodat typen hem niet afvuurt.</string>
     <string name="desktop_shortcut_needs_modifier_global">%1$s heeft Ctrl of Alt nodig: anders pakt hij de toets af van elke app.</string>
+    <string name="desktop_shortcut_needs_modifier_global_mac">%1$s heeft Command of Control nodig: anders pakt hij de toets af van elke app.</string>
     <string name="desktop_shortcut_reserved">%1$s is voor tekst bewerken of voor Windows.</string>
+    <string name="desktop_shortcut_reserved_mac">%1$s is voor tekst bewerken of voor macOS.</string>
     <string name="desktop_shortcut_in_use">%1$s doet al: %2$s.</string>
     <string name="desktop_key_space">Spatie</string>
     <string name="desktop_section_read_aloud">Stemmen</string>

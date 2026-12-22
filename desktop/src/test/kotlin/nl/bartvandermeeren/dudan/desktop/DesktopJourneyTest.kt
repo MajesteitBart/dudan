@@ -360,7 +360,7 @@ class DesktopJourneyTest {
             onNodeWithContentDescription(if (mac) "New chat: ⌘N" else "New chat: Ctrl+N").performScrollTo().performClick()
             waitUntil(timeoutMillis = 5_000) { vm.recording == ShortcutAction.NewChat }
             onNodeWithContentDescription("New chat: Press keys").performKeyInput { withKeyDown(CommandKey) { pressKey(Key.C) } }
-            val refused = if (mac) "⌘C is for editing text or for Windows." else "Ctrl+C is for editing text or for Windows."
+            val refused = if (mac) "⌘C is for editing text or for macOS." else "Ctrl+C is for editing text or for Windows."
             waitForText(refused)
             onNodeWithText(refused).performScrollTo()
             shot("journey-18-shortcut-refused")

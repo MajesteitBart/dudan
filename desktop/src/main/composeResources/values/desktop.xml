@@ -92,9 +92,13 @@
     <string name="desktop_shortcut_none">None</string>
     <string name="desktop_shortcut_press">Press keys</string>
     <string name="desktop_shortcut_recording">Press the new keys. Esc cancels, Backspace removes the shortcut.</string>
+    <string name="desktop_shortcut_recording_mac">Press the new keys. Esc cancels, Delete removes the shortcut.</string>
     <string name="desktop_shortcut_needs_modifier">%1$s needs Ctrl or Alt, so typing doesn\'t set it off.</string>
+    <string name="desktop_shortcut_needs_modifier_mac">%1$s needs Command or Control, so typing doesn\'t set it off.</string>
     <string name="desktop_shortcut_needs_modifier_global">%1$s needs Ctrl or Alt: on its own it would take the key from every app.</string>
+    <string name="desktop_shortcut_needs_modifier_global_mac">%1$s needs Command or Control: on its own it would take the key from every app.</string>
     <string name="desktop_shortcut_reserved">%1$s is for editing text or for Windows.</string>
+    <string name="desktop_shortcut_reserved_mac">%1$s is for editing text or for macOS.</string>
     <string name="desktop_shortcut_in_use">%1$s already does: %2$s.</string>
     <string name="desktop_key_space">Space</string>
     <string name="desktop_section_read_aloud">Voices</string>

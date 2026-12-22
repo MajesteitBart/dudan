@@ -238,13 +238,20 @@ private fun ShortcutTitle(title: String, detail: String?, modifier: Modifier) {
 @Composable
 private fun RecordingHint(vm: MainViewModel, action: ShortcutAction, os: HostOs) {
     val problem = vm.recordingProblem
+    val mac = os == HostOs.MacOS
     val text = when (problem?.first) {
-        null -> stringResource(Res.string.desktop_shortcut_recording)
+        null -> stringResource(if (mac) Res.string.desktop_shortcut_recording_mac else Res.string.desktop_shortcut_recording)
         ShortcutProblem.NeedsModifier -> stringResource(
-            if (action.global) Res.string.desktop_shortcut_needs_modifier_global else Res.string.desktop_shortcut_needs_modifier,
+            when {
+                action.global -> if (mac) Res.string.desktop_shortcut_needs_modifier_global_mac else Res.string.desktop_shortcut_needs_modifier_global
+                else -> if (mac) Res.string.desktop_shortcut_needs_modifier_mac else Res.string.desktop_shortcut_needs_modifier
+            },
             problem.second.label(os),
         )
-        ShortcutProblem.Reserved -> stringResource(Res.string.desktop_shortcut_reserved, problem.second.label(os))
+        ShortcutProblem.Reserved -> stringResource(
+            if (mac) Res.string.desktop_shortcut_reserved_mac else Res.string.desktop_shortcut_reserved,
+            problem.second.label(os),
+        )
         ShortcutProblem.InUse -> {
             val owner = vm.shortcutsInUse.entries.firstOrNull { it.value == problem.second }?.key
             stringResource(Res.string.desktop_shortcut_in_use, problem.second.label(os), owner?.let { stringResource(it.title) }.orEmpty())
