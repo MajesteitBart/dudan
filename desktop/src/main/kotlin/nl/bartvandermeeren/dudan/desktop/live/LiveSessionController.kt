@@ -58,6 +58,7 @@ class LiveSessionController(
     private val handoff: LiveHandoff? = null,
     speechFactory: ((String, (SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
     targetSelector: LunaTargetSelector? = null,
+    jevSelector: JevTargetSelector? = null,
     diagnosticsDir: File? = null,
     researchClient: OkHttpClient? = null,
     private val cueModelDir: File? = System.getProperty("jpackage.app-path")?.let { File(File(it).parentFile, "app/live-asr") },
@@ -196,6 +197,8 @@ class LiveSessionController(
     private val lunaTargetSelector: LunaTargetSelector by lazy {
         targetSelector ?: LunaTargetSelector(OkHttpClient())
     }
+
+    private val jevTargetSelector: JevTargetSelector by lazy { jevSelector ?: JevTargetSelector(OkHttpClient()) }
 
     internal data class Overlay(
         val state: String,
@@ -1872,7 +1875,9 @@ class LiveSessionController(
         }
         checkExecutionCurrent(execGen)
 
-        if (targetName != null && prefetchedUia != null &&
+        // "Show the closed ones" names no control either, but Jev can tell which one does it and whether that is all.
+        val oneClick = prefs.jevApiKey.isNotBlank() && step.correctionNote.isBlank() && mayBeOneClick(effectiveGoal, decision.intent)
+        if ((targetName != null || oneClick) && prefetchedUia != null &&
             (prefetchedUia.elements.isNotEmpty() || prefetchedUia.words.isNotEmpty())
         ) {
             if (tryFastUiaTargetClick(
@@ -2059,7 +2064,7 @@ class LiveSessionController(
 
     private suspend fun tryFastUiaTargetClick(
         uiList: UiElementListResult,
-        targetPhrase: String,
+        targetPhrase: String?,
         effectiveGoal: String,
         taskTitle: String,
         prefs: LivePrefs,
@@ -2069,8 +2074,8 @@ class LiveSessionController(
         execGen: Long,
     ): Boolean {
         var screen = ScreenTargets(uiList)
-        var pick = screen.find(targetPhrase)
-        if (pick.refusal == Refusal.Missing && uiList.words.isNotEmpty() && isDirectClick(effectiveGoal)) {
+        var pick = targetPhrase?.let(screen::find) ?: TargetPick(refusal = Refusal.Missing)
+        if (targetPhrase != null && pick.refusal == Refusal.Missing && uiList.words.isNotEmpty() && isDirectClick(effectiveGoal)) {
             controls.enlarged(uiList)?.let {
                 screen = ScreenTargets(it)
                 pick = screen.find(targetPhrase)
@@ -2082,8 +2087,19 @@ class LiveSessionController(
         var route = "uia_exact"
         val target = when {
             pick.target != null -> pick.target ?: return false
-            // Two places fit, or the label lags behind the screen. The planner looks at the picture or asks.
-            pick.refusal != Refusal.Missing || prefs.openAiApiKey.isBlank() -> return false
+            // The label lags behind the screen. The planner looks at the picture.
+            pick.refusal == Refusal.Contradiction -> return false
+            prefs.jevApiKey.isNotBlank() -> {
+                val controls = (screen.controls + screen.textOnly).map { it.element }
+                val choice = jevTargetSelector.select(effectiveGoal, uiList, controls, prefs.jevApiKey)
+                checkExecutionCurrent(execGen)
+                if (choice == null || targetPhrase == null && choice.oneClick < JevTargetSelector.MIN_ONE_CLICK) return false
+                selectionMs = choice.latencyMs
+                route = "uia_jev"
+                screen.byId(choice.controlId)?.takeIf { !it.contradicts() } ?: return false
+            }
+            // Two places fit. The planner looks at the picture or asks.
+            targetPhrase == null || pick.refusal != Refusal.Missing || prefs.openAiApiKey.isBlank() -> return false
             // Give Luna the most relevant controls if the name was not on screen.
             else -> {
                 val candidates = (screen.controls + screen.textOnly).map { it.element }.forSelection(targetPhrase)

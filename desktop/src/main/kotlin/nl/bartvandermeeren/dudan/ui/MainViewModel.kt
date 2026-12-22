@@ -81,6 +81,7 @@ import nl.bartvandermeeren.dudan.desktop.SnoozeOption
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptAuth
 import nl.bartvandermeeren.dudan.desktop.live.ChatGptOAuth
 import nl.bartvandermeeren.dudan.desktop.live.DecisionGate
+import nl.bartvandermeeren.dudan.desktop.live.JevTargetSelector
 import nl.bartvandermeeren.dudan.desktop.live.LiveHandoffBinding
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
@@ -350,6 +351,7 @@ class MainViewModel internal constructor(
         diagnosticsDir = store.dir,
         decisionGate = DecisionGate(http),
         targetSelector = LunaTargetSelector(http),
+        jevSelector = JevTargetSelector(http),
         planner = StreamingPlanner(
             http = http,
             tokenResolver = { livePrefs ->

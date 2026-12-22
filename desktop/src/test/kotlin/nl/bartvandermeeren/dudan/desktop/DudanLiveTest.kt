@@ -489,6 +489,7 @@ class DudanLiveTest {
                     decisionProvider = DecisionProvider.JevClef,
                     decisionEndpoint = "https://clef.example.test/decide",
                     decisionApiKey = "clef-secret-444",
+                    jevApiKey = "jev-secret-555",
                     sttProvider = SttProvider.Mistral,
                     sttApiKey = "mistral-secret-333",
                     cursorSpeed = CursorSpeed.Instant,
@@ -501,6 +502,7 @@ class DudanLiveTest {
             assertFalse("OpenAI key leaked in plaintext", "sk-live-secret-openai-999" in raw)
             assertFalse("test-stored-key" in raw)
             assertFalse("Decision key leaked in plaintext", "clef-secret-444" in raw)
+            assertFalse("Jev key leaked in plaintext", "jev-secret-555" in raw)
             assertFalse("Mistral key leaked in plaintext", "mistral-secret-333" in raw)
 
             val reloaded = DesktopSettings(dir).prefs.value.live
@@ -519,6 +521,7 @@ class DudanLiveTest {
             assertEquals(DecisionProvider.JevClef, reloaded.decisionProvider)
             assertEquals("https://clef.example.test/decide", reloaded.decisionEndpoint)
             assertEquals("clef-secret-444", reloaded.decisionApiKey)
+            assertEquals("jev-secret-555", reloaded.jevApiKey)
             assertEquals(SttProvider.Mistral, reloaded.sttProvider)
             assertEquals("mistral-secret-333", reloaded.sttApiKey)
             assertEquals(CursorSpeed.Instant, reloaded.cursorSpeed)

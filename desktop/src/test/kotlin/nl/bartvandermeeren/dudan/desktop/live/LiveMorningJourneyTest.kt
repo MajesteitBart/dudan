@@ -43,6 +43,9 @@ class LiveMorningJourneyTest {
         val plans = CopyOnWriteArrayList<String>()
         val images = CopyOnWriteArrayList<List<String>>()
         val responses = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        /** Name of the control Jev picks, how sure it is and the chance that one click is enough. */
+        @Volatile var jev: Triple<String, Double, Double>? = null
+        val jevRequests = CopyOnWriteArrayList<JsonObject>()
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
             val body = Json.parseToJsonElement(Buffer().apply { req.body!!.writeTo(this) }.readUtf8()).jsonObject
@@ -71,6 +74,13 @@ class LiveMorningJourneyTest {
                     val choices = body["questions"]!!.jsonArray.first().jsonObject["choices"]!!.jsonArray
                     check(choices.any { it.jsonObject["value"] == JsonPrimitive(choice) }) { context }
                     """{"answers":[{"name":"route","type":"choice","choice":"$choice"}]}"""
+                }
+                "/v1/systemone" -> {
+                    jevRequests += body
+                    val options = body["questions"]!!.jsonObject["target"]!!.jsonObject["criteria"]!!.jsonObject
+                    val (name, sure, single) = jev ?: Triple("No listed control", 0.9, 0.0)
+                    val choice = options.entries.first { name in it.value.jsonPrimitive.content }.key
+                    """{"answers":{"target":{"type":"choice","choice":"$choice","probabilities":{"$choice":$sure}},"single":{"type":"noul","noul":$single}}}"""
                 }
                 "/v1/responses" -> {
                     val prompt = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray

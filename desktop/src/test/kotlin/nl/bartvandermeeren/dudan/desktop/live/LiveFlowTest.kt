@@ -1,6 +1,8 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import kotlinx.coroutines.*
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.Script
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.TranscriptReplay
@@ -18,16 +20,16 @@ class LiveFlowTest {
         while (!condition()) delay(5)
     }
 
-    private fun journey(helper: LiveHelper, block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit) =
+    private fun journey(helper: LiveHelper, jevKey: String = "", block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit) =
         runBlocking {
             val scope = CoroutineScope(coroutineContext + SupervisorJob())
             val script = Script()
             val http = OkHttpClient.Builder().addInterceptor(script).build()
-            val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+            val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture", jevApiKey = jevKey)
             lateinit var speech: TranscriptReplay
             val live = LiveSessionController(
                 scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
-                prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http),
+                prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http), jevSelector = JevTargetSelector(http),
                 speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
             try {
@@ -197,6 +199,83 @@ class LiveFlowTest {
             until { live.approval.value != null || base.actions.any { it.startsWith("click:") } }
             assertFalse(base.actions.any { it.startsWith("click:") })
             assertFalse("type text" in script.plans.single()) // Not offered either, so the planner uses the picture.
+        }
+    }
+
+    private fun issuePage() = FakeLiveHelper(capabilities = setOf("uia", "authorize_turn")).apply {
+        listOf("New issue", "Closed (24)", "Delete all").forEachIndexed { i, name ->
+            uiElements.add(HelperUiElement(i + 1, name, "button", HelperRect(100, 100 + 60 * i, 120, 30), 160, 115 + 60 * i))
+        }
+    }
+
+    @Test fun jevClicksWhatARequestMeansWithoutThePlanner() {
+        // One names no control at all. The other asks for a click, so it does not have to be the whole job.
+        for ((request, pick) in listOf(
+            "Show the ones that are finished" to Triple("Closed", 0.95, 0.6),
+            "Click the button to add one" to Triple("New issue", 0.95, 0.05),
+        )) {
+            val base = issuePage()
+            journey(base, jevKey = "fixture") { live, script, speech ->
+                script.jev = pick
+                script.responses.add("done \"Here it is.\"")
+                speech.finish(request)
+                until { live.state.value.lastTelemetry?.route == "uia_jev" }
+                val y = base.uiElements.first { pick.first in it.name }.centerY
+                assertEquals(listOf("click:160,$y:left:1"), base.actions.filter { it.startsWith("click:") })
+                assertEquals(1, script.plans.size) // Only to describe the result.
+            }
+        }
+    }
+
+    @Test fun jevLeavesItToThePlannerWhenItIsUnsureTooLittleOrRisky() {
+        for (pick in listOf(Triple("Closed", 0.6, 0.9), Triple("Closed", 0.95, 0.1), Triple("Delete all", 0.99, 0.9), null)) {
+            val base = issuePage()
+            journey(base, jevKey = "fixture") { live, script, speech ->
+                script.jev = pick
+                script.responses.add("ask \"Which one?\"")
+                speech.finish("Show the ones that are finished")
+                until { live.conversation.state.value.pendingQuestion == "Which one?" }
+                assertEquals(1, script.jevRequests.size)
+                assertFalse("$pick", base.actions.any { it.startsWith("click:") })
+            }
+        }
+    }
+
+    @Test fun jevIsNotAskedForANameOnScreenOrWithoutAKey() {
+        val named = issuePage()
+        journey(named, jevKey = "fixture") { live, script, speech ->
+            script.responses.add("done \"The form is open.\"")
+            speech.finish("Click New issue")
+            until { live.state.value.lastTelemetry?.route == "uia_exact" }
+            assertTrue(script.jevRequests.isEmpty())
+        }
+        journey(issuePage()) { live, script, speech ->
+            script.responses.add("ask \"Which one?\"")
+            speech.finish("Show the ones that are finished")
+            until { live.conversation.state.value.pendingQuestion == "Which one?" }
+            assertTrue(script.jevRequests.isEmpty())
+        }
+    }
+
+    @Test fun aTaskWithACorrectionIsNeverOneClick() {
+        val memory = LiveMemory()
+        assertTrue(mayBeOneClick(memory.steer("start", "Show the closed ones")!!.instruction, ConversationIntent.Start))
+        assertFalse(mayBeOneClick(memory.steer("correct", "And sort them")!!.instruction, ConversationIntent.Start))
+        assertFalse(mayBeOneClick("Show the closed ones", ConversationIntent.Correct))
+    }
+
+    @Test fun jevSeesNamesAndPlacesInTheWindowAndNothingElse() {
+        val base = issuePage()
+        base.uiWindowRect = HelperRect(100, 40, 1280, 720)
+        journey(base, jevKey = "fixture") { live, script, speech ->
+            script.responses.add("ask \"Which one?\"")
+            speech.finish("Show the ones that are finished")
+            until { live.conversation.state.value.pendingQuestion == "Which one?" }
+            val sent = script.jevRequests.single()
+            assertEquals(setOf("model", "state", "questions"), sent.keys)
+            assertEquals(setOf("request", "window"), sent["state"]!!.jsonObject.keys)
+            val options = sent["questions"]!!.jsonObject["target"]!!.jsonObject["criteria"]!!.jsonObject
+            assertEquals("[button] Closed (24) @0,120 120x30", options["c2"]!!.jsonPrimitive.content)
         }
     }
 
