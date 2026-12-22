@@ -84,6 +84,8 @@ data class LivePrefs(
     val decisionProvider: DecisionProvider = DecisionProvider.OpenAiDecisions,
     val decisionEndpoint: String = "",
     val decisionApiKey: String = "",
+    /** TypeSafe key. With it, Jev picks the control for a request that does not name one. */
+    val jevApiKey: String = "",
     val sttProvider: SttProvider = SttProvider.OpenAi,
     val sttApiKey: String = "",
     val plannerModel: String = DEFAULT_PLANNER_MODEL,

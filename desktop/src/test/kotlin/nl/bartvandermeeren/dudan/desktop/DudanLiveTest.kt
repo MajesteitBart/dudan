@@ -223,6 +223,17 @@ internal class FakeLiveHelper(
         )
     }
 
+    /** What a picture of the screen would show. Reading a spot returns the words inside it. */
+    @Volatile var words: List<UiWord> = emptyList()
+    @Volatile var covered = false
+    val textReads = CopyOnWriteArrayList<HelperRect?>()
+
+    override suspend fun readUiText(hwnd: Long?, rect: HelperRect?, enlarge: Float, timeoutMs: Long): UiTextResult {
+        textReads.add(rect)
+        val shown = words.filter { rect == null || it.rect.center in rect }
+        return UiTextResult(hwnd = hwnd ?: listUiElements(null, 1, 1).hwnd, words = shown, covered = rect != null && covered)
+    }
+
     override suspend fun validateUiElement(
         hwnd: Long?,
         x: Int?,
@@ -478,6 +489,7 @@ class DudanLiveTest {
                     decisionProvider = DecisionProvider.JevClef,
                     decisionEndpoint = "https://clef.example.test/decide",
                     decisionApiKey = "clef-secret-444",
+                    jevApiKey = "jev-secret-555",
                     sttProvider = SttProvider.Mistral,
                     sttApiKey = "mistral-secret-333",
                     cursorSpeed = CursorSpeed.Instant,
@@ -490,6 +502,7 @@ class DudanLiveTest {
             assertFalse("OpenAI key leaked in plaintext", "sk-live-secret-openai-999" in raw)
             assertFalse("test-stored-key" in raw)
             assertFalse("Decision key leaked in plaintext", "clef-secret-444" in raw)
+            assertFalse("Jev key leaked in plaintext", "jev-secret-555" in raw)
             assertFalse("Mistral key leaked in plaintext", "mistral-secret-333" in raw)
 
             val reloaded = DesktopSettings(dir).prefs.value.live
@@ -508,6 +521,7 @@ class DudanLiveTest {
             assertEquals(DecisionProvider.JevClef, reloaded.decisionProvider)
             assertEquals("https://clef.example.test/decide", reloaded.decisionEndpoint)
             assertEquals("clef-secret-444", reloaded.decisionApiKey)
+            assertEquals("jev-secret-555", reloaded.jevApiKey)
             assertEquals(SttProvider.Mistral, reloaded.sttProvider)
             assertEquals("mistral-secret-333", reloaded.sttApiKey)
             assertEquals(CursorSpeed.Instant, reloaded.cursorSpeed)

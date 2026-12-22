@@ -112,6 +112,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val decisionEndpoint: String = "",
         /** DPAPI-encrypted, Base64. */
         val decisionApiKey: String = "",
+        /** DPAPI-encrypted, Base64. */
+        val jevApiKey: String = "",
         val sttProvider: String = SttProvider.OpenAi.id,
         /** DPAPI-encrypted, Base64. */
         val sttApiKey: String = "",
@@ -327,6 +329,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         decisionProvider = DecisionProvider.fromId(decisionProvider),
         decisionEndpoint = decisionEndpoint,
         decisionApiKey = unprotect(decisionApiKey),
+        jevApiKey = unprotect(jevApiKey),
         sttProvider = SttProvider.fromId(sttProvider),
         sttApiKey = unprotect(sttApiKey),
         plannerModel = plannerModel.ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
@@ -365,6 +368,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         decisionProvider = decisionProvider.id,
         decisionEndpoint = decisionEndpoint.trim(),
         decisionApiKey = protect(decisionApiKey.trim()),
+        jevApiKey = protect(jevApiKey.trim()),
         sttProvider = sttProvider.id,
         sttApiKey = protect(sttApiKey.trim()),
         plannerModel = plannerModel.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },

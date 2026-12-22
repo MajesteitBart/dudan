@@ -1,6 +1,8 @@
 package nl.bartvandermeeren.dudan.desktop.live
 
 import kotlinx.coroutines.*
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import nl.bartvandermeeren.dudan.desktop.FakeLiveHelper
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.Script
 import nl.bartvandermeeren.dudan.desktop.live.LiveMorningJourneyTest.TranscriptReplay
@@ -18,16 +20,16 @@ class LiveFlowTest {
         while (!condition()) delay(5)
     }
 
-    private fun journey(helper: LiveHelper, block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit) =
+    private fun journey(helper: LiveHelper, jevKey: String = "", block: suspend (LiveSessionController, Script, TranscriptReplay) -> Unit) =
         runBlocking {
             val scope = CoroutineScope(coroutineContext + SupervisorJob())
             val script = Script()
             val http = OkHttpClient.Builder().addInterceptor(script).build()
-            val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture")
+            val prefs = LivePrefs(enabled = true, openAiApiKey = "fixture", jevApiKey = jevKey)
             lateinit var speech: TranscriptReplay
             val live = LiveSessionController(
                 scope, helper, DecisionGate(http), StreamingPlanner(http, preferWebSocket = false), SpeechTranscriber(http),
-                prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http),
+                prefsProvider = { prefs }, targetSelector = LunaTargetSelector(http), jevSelector = JevTargetSelector(http),
                 speechFactory = { _, emit -> TranscriptReplay(emit).also { speech = it } },
             )
             try {
@@ -114,6 +116,224 @@ class LiveFlowTest {
             assertTrue(script.prompts.isEmpty())
             assertFalse(base.actions.any { it.startsWith("click:") })
         }
+    }
+
+    private fun painted(text: String, x: Int, y: Int) =
+        text.split(' ').runningFold(UiWord("", HelperRect(x, y, 0, 14))) { last, word ->
+            UiWord(word, HelperRect(last.rect.x + last.rect.width + 5, y, 8 * word.length, 14))
+        }.drop(1)
+
+    @Test fun aPaintedNameIsClickedWithoutThePlannerButOnlyWhenAskedToClick() {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        base.words = painted("Email queue", 400, 300)
+        journey(base) { live, script, speech ->
+            script.responses.add("done \"The email queue is selected.\"")
+            speech.finish("Click Email queue")
+            until { live.state.value.lastTelemetry?.route == "text_exact" }
+            val (x, y) = base.actions.single { it.startsWith("click:") }.split(':')[1].split(',').map(String::toInt)
+            assertTrue(base.words.any { (x to y) in it.rect })
+            assertTrue(base.textReads.any { it != null }) // Read once more on the spot, right before the click.
+            assertEquals(1, script.plans.size) // Only to describe the result.
+        }
+        // Text alone doesn't show that something opens, and a risky name always goes past the planner and approval.
+        for ((shown, request) in listOf("Email queue" to "Open Email queue", "Delete all" to "Click Delete all")) {
+            val other = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+            other.words = painted(shown, 400, 300)
+            journey(other) { live, script, speech ->
+                script.responses.add("ask \"Which one?\"")
+                speech.finish(request)
+                until { live.conversation.state.value.pendingQuestion == "Which one?" }
+                assertFalse(request, other.actions.any { it.startsWith("click:") })
+            }
+        }
+    }
+
+    @Test fun anOutdatedLabelOrAChangedButtonIsNotClicked() {
+        val button = HelperUiElement(1, "Vernieuwen", "button", HelperRect(400, 300, 150, 40), 475, 320)
+        val steady = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        steady.uiElements.add(button)
+        steady.words = painted("Vernieuwen", 420, 313)
+        journey(steady) { live, script, speech ->
+            script.responses.add("done \"De lijst is vernieuwd.\"")
+            speech.finish("Klik op Vernieuwen")
+            until { live.state.value.lastTelemetry?.route == "uia_exact" }
+            assertEquals(1, steady.actions.count { it.startsWith("click:") })
+        }
+        // The screen already says something else than the label.
+        val lagging = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        lagging.uiElements.add(button)
+        lagging.words = painted("Vernieuwing", 420, 313)
+        // Both agree at first. The button changes after it was found.
+        val changing = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        changing.uiElements.add(button)
+        changing.words = painted("Vernieuwen", 420, 313)
+        changing.validateUiHandler = { hwnd, _, _, _, _ ->
+            changing.words = painted("Afsluiten", 420, 313)
+            ValidateUiElementResult(valid = true, hwnd = hwnd ?: 1L, element = button)
+        }
+        for (base in listOf(lagging, changing)) journey(base) { live, script, speech ->
+            script.responses.add("ask \"Welke knop?\"")
+            speech.finish("Klik op Vernieuwen")
+            until { live.conversation.state.value.pendingQuestion == "Welke knop?" }
+            assertFalse(base.actions.any { it.startsWith("click:") })
+        }
+    }
+
+    @Test fun thePlannerCanClickTextFromThePictureAndItIsCheckedAgain() {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        base.words = painted("Order database", 700, 200)
+        journey(base) { live, script, speech ->
+            script.responses.add("click_el 1 \"Order database\"")
+            speech.finish("Select the box where the orders are stored")
+            until { base.actions.any { it.startsWith("click:") } }
+            assertTrue(base.textReads.any { it != null })
+        }
+    }
+
+    @Test fun textThatLooksLikeASendButtonStillNeedsApprovalWhileSending() {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        base.words = painted("Post", 700, 200)
+        journey(base) { live, script, speech ->
+            script.responses.add("click_el 1 \"Post\"")
+            speech.finish("Send the proposal to Sam")
+            until { live.approval.value != null || base.actions.any { it.startsWith("click:") } }
+            assertFalse(base.actions.any { it.startsWith("click:") })
+            assertFalse("type text" in script.plans.single()) // Not offered either, so the planner uses the picture.
+        }
+    }
+
+    private fun issuePage() = FakeLiveHelper(capabilities = setOf("uia", "authorize_turn")).apply {
+        listOf("New issue", "Closed (24)", "Delete all").forEachIndexed { i, name ->
+            uiElements.add(HelperUiElement(i + 1, name, "button", HelperRect(100, 100 + 60 * i, 120, 30), 160, 115 + 60 * i))
+        }
+    }
+
+    @Test fun jevClicksWhatARequestMeansWithoutThePlanner() {
+        // One names no control at all. The other asks for a click, so it does not have to be the whole job.
+        for ((request, pick) in listOf(
+            "Show the ones that are finished" to Triple("Closed", 0.95, 0.6),
+            "Click the button to add one" to Triple("New issue", 0.95, 0.05),
+        )) {
+            val base = issuePage()
+            journey(base, jevKey = "fixture") { live, script, speech ->
+                script.jev = pick
+                script.responses.add("done \"Here it is.\"")
+                speech.finish(request)
+                until { live.state.value.lastTelemetry?.route == "uia_jev" }
+                val y = base.uiElements.first { pick.first in it.name }.centerY
+                assertEquals(listOf("click:160,$y:left:1"), base.actions.filter { it.startsWith("click:") })
+                assertEquals(1, script.plans.size) // Only to describe the result.
+            }
+        }
+    }
+
+    @Test fun jevStillGetsTheControlsAfterASlowDecision() {
+        journey(issuePage(), jevKey = "fixture") { live, script, speech ->
+            script.jev = Triple("Closed", 0.95, 0.6)
+            script.decisionDelayMs = 700 // Longer than a list of controls stays valid.
+            script.responses.add("done \"Here it is.\"")
+            speech.finish("Show the ones that are finished")
+            until { live.state.value.lastTelemetry?.route == "uia_jev" }
+        }
+    }
+
+    @Test fun jevLeavesItToThePlannerWhenItIsUnsureTooLittleOrRisky() {
+        for (pick in listOf(Triple("Closed", 0.6, 0.9), Triple("Closed", 0.95, 0.1), Triple("Delete all", 0.99, 0.9), null)) {
+            val base = issuePage()
+            journey(base, jevKey = "fixture") { live, script, speech ->
+                script.jev = pick
+                script.responses.add("ask \"Which one?\"")
+                speech.finish("Show the ones that are finished")
+                until { live.conversation.state.value.pendingQuestion == "Which one?" }
+                assertEquals(1, script.jevRequests.size)
+                assertFalse("$pick", base.actions.any { it.startsWith("click:") })
+            }
+        }
+    }
+
+    @Test fun jevIsNotAskedForANameOnScreenOrWithoutAKey() {
+        val named = issuePage()
+        journey(named, jevKey = "fixture") { live, script, speech ->
+            script.responses.add("done \"The form is open.\"")
+            speech.finish("Click New issue")
+            until { live.state.value.lastTelemetry?.route == "uia_exact" }
+            assertTrue(script.jevRequests.isEmpty())
+        }
+        journey(issuePage()) { live, script, speech ->
+            script.responses.add("ask \"Which one?\"")
+            speech.finish("Show the ones that are finished")
+            until { live.conversation.state.value.pendingQuestion == "Which one?" }
+            assertTrue(script.jevRequests.isEmpty())
+        }
+    }
+
+    @Test fun oneOfSeveralEqualButtonsIsNeverAGuess() {
+        fun rows() = FakeLiveHelper(capabilities = setOf("uia", "authorize_turn")).apply {
+            repeat(3) { uiElements.add(HelperUiElement(it + 1, "Edit", "button", HelperRect(900, 100 + 60 * it, 60, 30), 930, 115 + 60 * it)) }
+        }
+        // Its name is all the request says, so there is nothing for Jev to add.
+        for ((request, asked) in listOf("Click Edit" to 0, "Change an order" to 1)) {
+            val base = rows()
+            journey(base, jevKey = "fixture") { live, script, speech ->
+                script.jev = Triple("Edit", 0.95, 0.9)
+                script.responses.add("ask \"Which order?\"")
+                speech.finish(request)
+                until { live.conversation.state.value.pendingQuestion == "Which order?" }
+                assertEquals(request, asked, script.jevRequests.size)
+                assertFalse(request, base.actions.any { it.startsWith("click:") })
+            }
+        }
+        val base = rows()
+        journey(base, jevKey = "fixture") { live, script, speech ->
+            script.jev = Triple("@800,60 ", 0.95, 0.9)
+            script.jevWhich = 0.9
+            base.uiWindowRect = HelperRect(100, 100, 1280, 720)
+            script.responses.add("done \"The order is open.\"")
+            speech.finish("Change the second order")
+            until { live.state.value.lastTelemetry?.route == "uia_jev" }
+            assertEquals(listOf("click:930,175:left:1"), base.actions.filter { it.startsWith("click:") })
+        }
+    }
+
+    @Test fun aTaskWithACorrectionIsNeverOneClick() {
+        val memory = LiveMemory()
+        assertTrue(mayBeOneClick(memory.steer("start", "Show the closed ones")!!.instruction, ConversationIntent.Start))
+        assertFalse(mayBeOneClick(memory.steer("correct", "And sort them")!!.instruction, ConversationIntent.Start))
+        assertFalse(mayBeOneClick("Show the closed ones", ConversationIntent.Correct))
+    }
+
+    @Test fun jevSeesNamesAndPlacesInTheWindowAndNothingElse() {
+        val base = issuePage()
+        base.uiWindowRect = HelperRect(100, 40, 1280, 720)
+        journey(base, jevKey = "fixture") { live, script, speech ->
+            script.responses.add("ask \"Which one?\"")
+            speech.finish("Show the ones that are finished")
+            until { live.conversation.state.value.pendingQuestion == "Which one?" }
+            val sent = script.jevRequests.single()
+            assertEquals(setOf("model", "state", "questions"), sent.keys)
+            assertEquals(setOf("request", "window"), sent["state"]!!.jsonObject.keys)
+            val options = sent["questions"]!!.jsonObject["target"]!!.jsonObject["criteria"]!!.jsonObject
+            assertEquals("[button] Closed (24) @0,120 120x30", options["c2"]!!.jsonPrimitive.content)
+        }
+    }
+
+    @Test fun textIsOnlyReadWhenItCanMatter() = runBlocking {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "ui_text"))
+        base.words = painted("Reports", 10, 10)
+        val lookup = LiveControlsLookup(base)
+        assertEquals(1, lookup.query(0L)!!.words.size) // No labels at all.
+        base.uiElements.addAll(List(12) { HelperUiElement(it + 1, "Item $it", "button") })
+        assertTrue(lookup.query(0L)!!.words.isEmpty())
+        assertEquals(1, lookup.query(0L, TextUse.Always)!!.words.size)
+        assertEquals(2, base.textReads.size)
+    }
+
+    @Test fun textIsNotReadWhileTheScreenIsNotShared() = runBlocking {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "ui_text"))
+        base.words = painted("Reports", 10, 10)
+        assertTrue(LiveControlsLookup(base, mayReadText = { false }).query(0L)!!.words.isEmpty())
+        assertTrue(base.textReads.isEmpty())
+        assertEquals(1, LiveControlsLookup(base).query(0L)!!.words.size)
     }
 
     @Test fun unchangedOpenIsCheckedWithoutReplayingEvenIfTheReadOnlyModelSuggestsIt() {

@@ -58,6 +58,7 @@ class LiveSessionController(
     private val handoff: LiveHandoff? = null,
     speechFactory: ((String, (SpeechEvent) -> Unit) -> RealtimeSpeech)? = null,
     targetSelector: LunaTargetSelector? = null,
+    jevSelector: JevTargetSelector? = null,
     diagnosticsDir: File? = null,
     researchClient: OkHttpClient? = null,
     private val cueModelDir: File? = System.getProperty("jpackage.app-path")?.let { File(File(it).parentFile, "app/live-asr") },
@@ -191,11 +192,13 @@ class LiveSessionController(
         pcmSourceFactory = { openAlwaysOnPcmSource(prefsProvider().microphoneDevice) },
     )
     val grammar = LocalCommandGrammar()
-    private val controls = LiveControlsLookup(helper)
+    private val controls: LiveControlsLookup = LiveControlsLookup(helper, mayReadText = { !conversation.active || conversation.state.value.sharing })
 
     private val lunaTargetSelector: LunaTargetSelector by lazy {
         targetSelector ?: LunaTargetSelector(OkHttpClient())
     }
+
+    private val jevTargetSelector: JevTargetSelector by lazy { jevSelector ?: JevTargetSelector(OkHttpClient()) }
 
     internal data class Overlay(
         val state: String,
@@ -1563,6 +1566,7 @@ class LiveSessionController(
         val history = mutableListOf<String>()
         val checkedMonitors = mutableSetOf<Int>()
         var currentUiElements: List<HelperUiElement> = emptyList()
+        var currentTargets: ScreenTargets? = null
         var currentWindowRect: HelperRect? = null
         var totalCaptureMs = 0L
         var firstTokenMs = 0L
@@ -1859,18 +1863,23 @@ class LiveSessionController(
 
         // ==================== TIER 2.5: Fast UIA + Luna Target Selector (~180-250 ms) ====================
         val targetName = if (waitingForWindow) null else directControlName(effectiveGoal)
-        val prefetchedUia = if (targetName != null && decision.risk != ActionRisk.Irreversible &&
+        // "Show the closed ones" names no control either, but Jev can tell which one does it and whether that is all.
+        val oneClick = prefs.jevApiKey.isNotBlank() && step.correctionNote.isBlank() && mayBeOneClick(effectiveGoal, decision.intent)
+        val prefetchedUia = if (!waitingForWindow && decision.risk != ActionRisk.Irreversible &&
             !isConsequentialUtterance(effectiveGoal) &&
             (targetMonitor == null || targetMonitor == cursor.activeWindowMonitor)
         ) {
-            controls.take(cursor.foregroundHwnd)
+            // Otherwise the planner still uses a scan that started while the request was being understood.
+            controls.take(cursor.foregroundHwnd, startNow = targetName != null || oneClick)
         } else {
             controls.clear()
             null
         }
         checkExecutionCurrent(execGen)
 
-        if (targetName != null && prefetchedUia != null && prefetchedUia.elements.isNotEmpty()) {
+        if ((targetName != null || oneClick) && prefetchedUia != null &&
+            (prefetchedUia.elements.isNotEmpty() || prefetchedUia.words.isNotEmpty())
+        ) {
             if (tryFastUiaTargetClick(
                     uiList = prefetchedUia,
                     targetPhrase = targetName,
@@ -2055,7 +2064,7 @@ class LiveSessionController(
 
     private suspend fun tryFastUiaTargetClick(
         uiList: UiElementListResult,
-        targetPhrase: String,
+        targetPhrase: String?,
         effectiveGoal: String,
         taskTitle: String,
         prefs: LivePrefs,
@@ -2064,99 +2073,104 @@ class LiveSessionController(
         turnStarted: Long,
         execGen: Long,
     ): Boolean {
-        // An exact, unique name can go straight to Windows for validation.
-        val exactMatches = uiList.elements.filter { it.name.equals(targetPhrase, ignoreCase = true) }
-        if (exactMatches.size > 1) return false
-        if (exactMatches.size == 1) {
-            val el = exactMatches.single()
-            if (!CommandDslParser.isRiskyLabel(el.name)) {
-                val check = runCatching {
-                    helper.validateUiElement(
-                        hwnd = uiList.hwnd.takeIf { it != 0L },
-                        x = el.centerX,
-                        y = el.centerY,
-                        name = el.name,
-                        controlType = el.controlType,
-                        timeoutMs = 45L,
-                    )
-                }.onFailure { if (it is CancellationException) throw it }.getOrNull()
-                if (check != null && check.valid) {
-                    val tx = check.element?.centerX ?: el.centerX
-                    val ty = check.element?.centerY ?: el.centerY
-                    return executeValidatedUiaClick(
-                        x = tx,
-                        y = ty,
-                        label = el.name,
-                        route = "uia_exact",
-                        effectiveGoal = effectiveGoal,
-                        taskTitle = taskTitle,
-                        prefs = prefs,
-                        sttMs = sttMs,
-                        captureMs = uiList.uiaMs + check.uiaMs,
-                        decisionMs = decision.latencyMs,
-                        turnStarted = turnStarted,
-                        execGen = execGen,
-                        before = uiList,
-                    )
-                }
+        var screen = ScreenTargets(uiList)
+        var pick = targetPhrase?.let(screen::find) ?: TargetPick(refusal = Refusal.Missing)
+        if (targetPhrase != null && pick.refusal == Refusal.Missing && uiList.words.isNotEmpty() && isDirectClick(effectiveGoal)) {
+            controls.enlarged(uiList)?.let {
+                screen = ScreenTargets(it)
+                pick = screen.find(targetPhrase)
             }
+            checkExecutionCurrent(execGen)
         }
-
-        // Give Luna the most relevant controls if there was no exact match.
-        if (prefs.openAiApiKey.isBlank()) return false
-        if (exactMatches.isNotEmpty()) return false
-        val candidates = uiList.elements.forSelection(targetPhrase)
-        val sel = lunaTargetSelector.select(
-            goal = effectiveGoal,
-            controls = candidates,
-            prefs = prefs,
-            activeWindow = uiList.activeWindow,
-            recentActions = memory.recent(),
-        )
-        checkExecutionCurrent(execGen)
-        if (sel.provider == "openai-decisions") {
-            val estTokens = ((effectiveGoal.length + candidates.size * 36 + 140) / 4L).coerceAtLeast(64L)
-            budget.recordDecisionCall(inputTokens = estTokens, latencyMs = sel.latencyMs)
-        }
-        when (sel.outcome) {
-            TargetSelectionOutcome.Control -> {
-                if (sel.confidence < 0.72) return false
-                val el = uiList.elements.firstOrNull { it.id.toString() == sel.controlId } ?: return false
-                if (CommandDslParser.isRiskyLabel(el.name)) return false
-                if (uiList.elements.any { it.id != el.id && it.name.equals(el.name, ignoreCase = true) }) return false
-                val check = runCatching {
-                    helper.validateUiElement(
-                        hwnd = uiList.hwnd.takeIf { it != 0L },
-                        x = el.centerX,
-                        y = el.centerY,
-                        name = el.name,
-                        controlType = el.controlType,
-                        timeoutMs = 50L,
-                    )
-                }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: return false
-                if (!check.valid) return false
-                val tx = check.element?.centerX ?: el.centerX
-                val ty = check.element?.centerY ?: el.centerY
-                return executeValidatedUiaClick(
-                    x = tx,
-                    y = ty,
-                    label = el.name,
-                    route = "uia_luna",
-                    effectiveGoal = effectiveGoal,
-                    taskTitle = taskTitle,
+        LiveTrace.current()?.event("target.pick", "found" to pick.target?.element?.controlType, "refusal" to pick.refusal?.name)
+        var selectionMs = 0L
+        var route = "uia_exact"
+        val target = when {
+            pick.target != null -> pick.target ?: return false
+            // The label lags behind the screen, or the name is there twice and the request says no more than that name.
+            // The planner looks at the picture or asks.
+            pick.refusal != Refusal.Missing -> return false
+            prefs.jevApiKey.isNotBlank() -> {
+                val controls = (screen.controls + screen.textOnly).map { it.element }
+                val choice = jevTargetSelector.select(effectiveGoal, uiList, controls, prefs.jevApiKey)
+                checkExecutionCurrent(execGen)
+                if (choice == null || targetPhrase == null && choice.oneClick < JevTargetSelector.MIN_ONE_CLICK) return false
+                selectionMs = choice.latencyMs
+                route = "uia_jev"
+                screen.byId(choice.controlId)?.takeIf { !it.contradicts() } ?: return false
+            }
+            targetPhrase == null || prefs.openAiApiKey.isBlank() -> return false
+            // Give Luna the most relevant controls if the name was not on screen.
+            else -> {
+                val candidates = (screen.controls + screen.textOnly).map { it.element }.forSelection(targetPhrase)
+                val sel = lunaTargetSelector.select(
+                    goal = effectiveGoal,
+                    controls = candidates,
                     prefs = prefs,
-                    sttMs = sttMs,
-                    captureMs = uiList.uiaMs + check.uiaMs,
-                    decisionMs = decision.latencyMs + sel.latencyMs,
-                    turnStarted = turnStarted,
-                    execGen = execGen,
-                    before = uiList,
+                    activeWindow = uiList.activeWindow,
+                    recentActions = memory.recent(),
                 )
+                checkExecutionCurrent(execGen)
+                if (sel.provider == "openai-decisions") {
+                    val estTokens = ((effectiveGoal.length + candidates.size * 36 + 140) / 4L).coerceAtLeast(64L)
+                    budget.recordDecisionCall(inputTokens = estTokens, latencyMs = sel.latencyMs)
+                }
+                if (sel.outcome != TargetSelectionOutcome.Control || sel.confidence < 0.72) return false
+                selectionMs = sel.latencyMs
+                route = "uia_luna"
+                val chosen = sel.controlId?.toIntOrNull()?.let(screen::byId) ?: return false
+                // A control list describes affordances. A repeated name does not say which one was meant.
+                if (screen.find(chosen.element.name).target?.element?.id != chosen.element.id) return false
+                chosen
             }
-            // A control list describes affordances. It cannot prove a requested action happened.
-            else -> return false
         }
+        if (CommandDslParser.isRiskyLabel(target.element.name) || CommandDslParser.isRiskyLabel(target.text)) return false
+        // Text alone does not show that something is a control, so only click it when asked to click.
+        if (target.onlyText && !isDirectClick(effectiveGoal)) return false
+        val point = confirmTarget(target, uiList.hwnd) ?: return false
+        checkExecutionCurrent(execGen)
+        return executeValidatedUiaClick(
+            x = point.first,
+            y = point.second,
+            label = target.element.name,
+            route = if (target.onlyText) route.replace("uia", "text") else route,
+            effectiveGoal = effectiveGoal,
+            taskTitle = taskTitle,
+            prefs = prefs,
+            sttMs = sttMs,
+            captureMs = uiList.uiaMs,
+            decisionMs = decision.latencyMs + selectionMs,
+            turnStarted = turnStarted,
+            execGen = execGen,
+            before = uiList,
+        )
     }
+
+    /** Where to click, once Windows and the screen itself both still agree that this is the target. */
+    private suspend fun confirmTarget(target: ScreenTarget, hwnd: Long): Pair<Int, Int>? {
+        val el = target.element
+        var point = target.point
+        if (!target.onlyText) {
+            val check = runCatching {
+                helper.validateUiElement(
+                    hwnd = (el.hwnd.takeIf { it != 0L } ?: hwnd).takeIf { it != 0L },
+                    x = point.first,
+                    y = point.second,
+                    name = el.name,
+                    controlType = el.controlType,
+                    timeoutMs = 50L,
+                )
+            }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+            if (check == null || !check.valid) return null
+            // Follow a control that moved a little since it was read.
+            if (point == el.centerX to el.centerY) check.element?.let { point = it.centerX to it.centerY }
+        }
+        val shown = runCatching { helper.stillShows(target) }
+            .onFailure { if (it is CancellationException) throw it }.getOrDefault(!target.onlyText)
+        LiveTrace.current()?.event("target.check", "type" to el.controlType, "shown" to shown)
+        return point.takeIf { shown }
+    }
+
 
     private suspend fun executeValidatedUiaClick(
         x: Int,
@@ -2251,7 +2265,7 @@ class LiveSessionController(
         repeat(2) { attempt ->
             if (attempt > 0) delay(75)
             checkExecutionCurrent(execGen)
-            val after = controls.query(0L) ?: return@repeat
+            val after = controls.query(0L, TextUse.Never) ?: return@repeat
             if (after.activeWindow != before.activeWindow && after.activeWindow.contains(label, ignoreCase = true)) {
                 return liveText("Opened $label", "$label geopend") to ConversationState.ReplyKind.Completed
             }
@@ -3118,7 +3132,7 @@ class LiveSessionController(
             }
             val list = prefetched ?: lookup?.await()
             frame to list?.takeIf {
-                (it.timedOut && it.elements.isEmpty()) ||
+                (it.timedOut && it.elements.isEmpty() && it.words.isEmpty()) ||
                     frame.foregroundHwnd == 0L || it.hwnd == frame.foregroundHwnd
             }
         }
@@ -3140,6 +3154,7 @@ class LiveSessionController(
             appendLog(liveText("UI Automation timed out. Continuing with the screenshot.", "UI Automation reageerde te laat. Ik ga verder met de schermafbeelding."))
         }
         run.currentUiElements = uiaResult?.elements.orEmpty()
+        run.currentTargets = uiaResult?.let(::ScreenTargets)
         run.currentWindowRect = uiaResult?.windowRect
 
         checkExecutionCurrent(run.execGen)
@@ -3160,7 +3175,7 @@ class LiveSessionController(
             excludedMonitors = rejectedMonitors,
             checkedMonitors = run.checkedMonitors.toSet(),
             correctionNote = run.correctionNote,
-            uiElements = run.currentUiElements.map { it.toSummary() },
+            uiElements = run.currentTargets?.forPlanner(run.effectiveGoal, withText = !run.sendingMessage).orEmpty().map { it.toSummary() },
             visualSummary = if (conversation.active) conversation.visuals.describeWhatChanged(15) else "",
             sourceJpeg = run.task.sourceFor(frame),
             taskNotes = run.task.notes,
@@ -3221,7 +3236,7 @@ class LiveSessionController(
     // Compare the actual click or keystroke, independent of how it was described.
     private fun PlannerRunState.inputKey(cmd: LiveCommand, frame: HelperFrame): LiveCommand = when (cmd) {
         is LiveCommand.Click -> LiveCommand.Click(cmd.x, cmd.y, cmd.button, cmd.count)
-        is LiveCommand.ClickElement -> currentUiElements.firstOrNull { it.id == cmd.elementId }?.let {
+        is LiveCommand.ClickElement -> currentTargets?.byId(cmd.elementId)?.element?.let {
             val (x, y) = frame.toImagePoint(it.centerX, it.centerY) ?: return@let null
             LiveCommand.Click(x, y, cmd.button, cmd.count)
         } ?: cmd
@@ -3489,29 +3504,17 @@ class LiveSessionController(
         // Resolve and re-validate UIA target before executing ClickElement.
         var resolvedElementPoint: Pair<Int, Int>? = null
         var resolvedElementLabel: String? = null
+        var clicksOnlyText = false
         if (cmd is LiveCommand.ClickElement) {
-            val el = run.currentUiElements.firstOrNull { it.id == cmd.elementId }
-            if (el == null) {
+            val target = run.currentTargets?.byId(cmd.elementId)
+            val point = target?.let { confirmTarget(it, frame.foregroundHwnd) }
+            if (point == null) {
                 replanAfterTargetChange(run, rawLine)
                 return
             }
-            val check = runCatching {
-                helper.validateUiElement(
-                    hwnd = el.hwnd.takeIf { it != 0L } ?: frame.foregroundHwnd.takeIf { it != 0L },
-                    x = el.centerX,
-                    y = el.centerY,
-                    name = el.name,
-                    controlType = el.controlType,
-                    timeoutMs = 50L,
-                )
-            }.onFailure { if (it is CancellationException) throw it }.getOrNull()
-            val uiaSupported = "uia" in helper.capabilities
-            if ((check == null && uiaSupported) || (check != null && !check.valid && (check.reason != null || uiaSupported))) {
-                replanAfterTargetChange(run, rawLine)
-                return
-            }
-            resolvedElementPoint = check?.element?.let { it.centerX to it.centerY } ?: (el.centerX to el.centerY)
-            resolvedElementLabel = el.name
+            resolvedElementPoint = point
+            resolvedElementLabel = target.element.name
+            clicksOnlyText = target.onlyText
         }
 
         run.sawAnyActionInTurn = true
@@ -3519,9 +3522,10 @@ class LiveSessionController(
         try {
             val timedSend = run.sendingMessage && cmd.isMessageSend(resolvedElementLabel)
             // Only known preparation steps may bypass the irreversible-task gate. A planner
-            // label cannot establish what a coordinate click or an app shortcut will do.
+            // label cannot establish what a coordinate click or an app shortcut will do. Neither can text
+            // read from the picture, because Windows has not confirmed that there is a control.
             val preparing = run.sendingMessage && when (cmd) {
-                is LiveCommand.ClickElement -> !resolvedElementLabel.isNullOrBlank()
+                is LiveCommand.ClickElement -> !resolvedElementLabel.isNullOrBlank() && !clicksOnlyText
                 is LiveCommand.Press -> NAVIGATION_CHORD.matches(cmd.chord)
                 is LiveCommand.TypeText -> cmd.text.none { it == '\n' || it == '\r' }
                 else -> false
@@ -3756,7 +3760,7 @@ class LiveSessionController(
         val current = helper.guardedSnapshot(run.actionGen, LIVE_FRAME_WIDTH, LIVE_FRAME_QUALITY, true, frame.monitorIndex)
         checkExecutionCurrent(run.execGen)
         val currentUi = if ("uia" in helper.capabilities && run.currentUiElements.isNotEmpty()) {
-            controls.query(current.foregroundHwnd)?.elements.orEmpty()
+            controls.query(current.foregroundHwnd, TextUse.Never)?.elements.orEmpty()
         } else {
             emptyList()
         }

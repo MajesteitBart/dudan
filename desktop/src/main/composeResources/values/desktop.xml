@@ -218,6 +218,7 @@
     <string name="desktop_live_local_only">Local only</string>
     <string name="desktop_live_decision_url">Decision server URL</string>
     <string name="desktop_live_decision_key">Decision API key</string>
+    <string name="desktop_live_jev_key">TypeSafe API key for finding buttons (optional)</string>
     <string name="desktop_live_stt_provider">Speech recognition</string>
     <string name="desktop_live_mistral_key">Mistral API key (optional)</string>
     <string name="desktop_live_planner_model">Planner model</string>

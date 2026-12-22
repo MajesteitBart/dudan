@@ -217,6 +217,7 @@
     <string name="desktop_live_local_only">Alleen lokaal</string>
     <string name="desktop_live_decision_url">Keuzeserver-URL</string>
     <string name="desktop_live_decision_key">Keuze-API-sleutel</string>
+    <string name="desktop_live_jev_key">TypeSafe API-sleutel om knoppen te vinden (optioneel)</string>
     <string name="desktop_live_stt_provider">Spraakherkenning</string>
     <string name="desktop_live_mistral_key">Mistral API-sleutel (optioneel)</string>
     <string name="desktop_live_planner_model">Plannermodel</string>

@@ -10,7 +10,8 @@ use base64::Engine;
 use jpeg_encoder::{ColorType, Encoder};
 use serde_json::json;
 use windows::core::{Interface, BOOL};
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
@@ -28,10 +29,15 @@ use windows::Win32::Graphics::Gdi::{
     GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
 };
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetWindow, GetWindowRect, IsHungAppWindow, IsIconic, IsWindowVisible, WindowFromPoint, GA_ROOT,
+    GW_HWNDPREV,
+};
 
 use crate::hooks::EventEmitter;
-use crate::input::{active_window_info, cursor_pos, list_windows};
+use crate::input::{active_window_info, cursor_pos, is_cloaked, list_windows};
 use crate::privacy::{self, BLOCKED};
 use crate::protocol::{FramePayload, MonitorInfo, RectDto, RingMeta};
 
@@ -414,13 +420,104 @@ impl DxgiMonitor {
 }
 
 /// Fast GDI BitBlt capture for any virtual-desktop rectangle (respects WDA_EXCLUDEFROMCAPTURE on Win10 2004+).
-fn capture_gdi_rect(
+pub(crate) fn capture_gdi_rect(
     x: i32,
     y: i32,
     width: i32,
     height: i32,
     out_bgra: &mut Vec<u8>,
     layered: bool,
+) -> Result<(u32, u32), String> {
+    let raster = if layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
+    draw_to_bgra(width, height, out_bgra, |mem_dc, screen_dc, w, h| unsafe {
+        BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), x, y, raster).map_err(|_| "BitBlt failed".to_string())
+    })
+}
+
+/// The part of the screen this window fills, without its invisible borders, or none while anything else is on top of it.
+pub(crate) fn in_full_view(hwnd: HWND) -> Option<RECT> {
+    let own = frame(hwnd)?;
+    let (w, h) = (own.right - own.left, own.bottom - own.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    // Windows' own dialogs are missing from the list of windows, but are what you would hit.
+    for (x, y) in (0..25).map(|i| (own.left + w * (2 * (i % 5) + 1) / 10, own.top + h * (2 * (i / 5) + 1) / 10)) {
+        if !hits(hwnd, x, y) {
+            return None;
+        }
+    }
+    let (mut above, mut steps) = (hwnd, 0);
+    while let Ok(next) = unsafe { GetWindow(above, GW_HWNDPREV) } {
+        // Windows that change places during this walk could keep it going forever.
+        steps += 1;
+        if steps > 2000 {
+            return None;
+        }
+        above = next;
+        if unsafe { !IsWindowVisible(above).as_bool() || IsIconic(above).as_bool() }
+            || is_cloaked(above)
+            || privacy::left_out_of_captures(above)
+        {
+            continue;
+        }
+        if frame(above).is_some_and(|r| overlap(&own, &r)) {
+            return None;
+        }
+    }
+    Some(own)
+}
+
+/// Is this window, or one of its own children, what you would hit here?
+pub(crate) fn hits(hwnd: HWND, x: i32, y: i32) -> bool {
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        hit == hwnd || GetAncestor(hit, GA_ROOT) == hwnd
+    }
+}
+
+fn overlap(a: &RECT, b: &RECT) -> bool {
+    a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
+}
+
+fn frame(hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .or_else(|_| GetWindowRect(hwnd, &mut r))
+    }
+    .ok()
+    .map(|()| r)
+}
+
+/// The window's own picture, starting at its top left corner. Windows in front of it stay out.
+pub(crate) fn capture_window(hwnd: HWND, out_bgra: &mut Vec<u8>) -> Result<(u32, u32), String> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.map_err(|_| "window unavailable".to_string())?;
+    // PrintWindow waits for the app itself, so a frozen one would hold up every later read.
+    if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+        return Err("window not responding".to_string());
+    }
+    draw_to_bgra(r.right - r.left, r.bottom - r.top, out_bgra, |mem_dc, _, _, _| {
+        // 2 is PW_RENDERFULLCONTENT, which also covers browsers and other GPU-drawn windows.
+        if unsafe { PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)) }.as_bool() {
+            Ok(())
+        } else {
+            Err("PrintWindow failed".to_string())
+        }
+    })
+}
+
+pub(crate) fn draw_to_bgra(
+    width: i32,
+    height: i32,
+    out_bgra: &mut Vec<u8>,
+    draw: impl FnOnce(HDC, HDC, i32, i32) -> Result<(), String>,
 ) -> Result<(u32, u32), String> {
     let w = width.max(1);
     let h = height.max(1);
@@ -454,20 +551,9 @@ fn capture_gdi_rect(
                 format!("CreateDIBSection failed: {e}")
             })?;
         let old = SelectObject(mem_dc, hbm.into());
-        let blt_ok = BitBlt(
-            mem_dc,
-            0,
-            0,
-            w,
-            h,
-            Some(screen_dc),
-            x,
-            y,
-            if layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY },
-        )
-        .is_ok();
+        let drawn = draw(mem_dc, screen_dc, w, h);
         let total = (w as usize) * (h as usize) * 4;
-        if blt_ok && !bits.is_null() {
+        if drawn.is_ok() && !bits.is_null() {
             out_bgra.resize(total, 0);
             std::ptr::copy_nonoverlapping(bits as *const u8, out_bgra.as_mut_ptr(), total);
         }
@@ -475,10 +561,7 @@ fn capture_gdi_rect(
         let _ = DeleteObject(hbm.into());
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);
-        if !blt_ok {
-            return Err("BitBlt failed".to_string());
-        }
-        Ok((w as u32, h as u32))
+        drawn.map(|()| (w as u32, h as u32))
     }
 }
 
@@ -1149,6 +1232,16 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
     };
+
+    #[test]
+    fn windows_side_by_side_do_not_cover_each_other() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let page = r(0, 0, 2560, 1392);
+        assert!(!overlap(&page, &r(0, 1392, 2560, 1440))); // The taskbar below a maximized window.
+        assert!(!overlap(&page, &r(-1440, 0, 0, 1000)));
+        assert!(!overlap(&page, &r(100, 100, 100, 100)));
+        assert!(overlap(&page, &r(2500, 1300, 2700, 1500)));
+    }
 
     #[test]
     fn ticket_validates_id_generation_and_expiry() {

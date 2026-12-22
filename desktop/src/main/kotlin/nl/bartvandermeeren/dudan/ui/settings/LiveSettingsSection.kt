@@ -96,6 +96,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
     var openAiKey by rememberSaveable(live.openAiApiKey) { mutableStateOf(live.openAiApiKey) }
     var decisionUrl by rememberSaveable(live.decisionEndpoint) { mutableStateOf(live.decisionEndpoint) }
     var decisionKey by rememberSaveable(live.decisionApiKey) { mutableStateOf(live.decisionApiKey) }
+    var jevKey by rememberSaveable(live.jevApiKey) { mutableStateOf(live.jevApiKey) }
     var sttKey by rememberSaveable(live.sttApiKey) { mutableStateOf(live.sttApiKey) }
     var plannerModel by rememberSaveable(live.plannerModel) { mutableStateOf(live.plannerModel) }
     var plannerBaseUrl by rememberSaveable(live.plannerBaseUrl) { mutableStateOf(live.plannerBaseUrl) }
@@ -108,6 +109,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
     val keysDirty = openAiKey != live.openAiApiKey ||
         decisionUrl != live.decisionEndpoint ||
         decisionKey != live.decisionApiKey ||
+        jevKey != live.jevApiKey ||
         sttKey != live.sttApiKey ||
         plannerModel != live.plannerModel ||
         plannerBaseUrl != live.plannerBaseUrl
@@ -119,6 +121,7 @@ fun LiveSettingsSection(vm: MainViewModel) {
                     openAiApiKey = openAiKey.trim(),
                     decisionEndpoint = decisionUrl.trim(),
                     decisionApiKey = decisionKey.trim(),
+                    jevApiKey = jevKey.trim(),
                     sttApiKey = sttKey.trim(),
                     plannerModel = plannerModel.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
                     plannerBaseUrl = plannerBaseUrl.trim().ifBlank { LivePrefs.DEFAULT_OPENAI_BASE_URL },
@@ -633,6 +636,14 @@ fun LiveSettingsSection(vm: MainViewModel) {
                         onSubmit = { saveAllFields() },
                     )
                 }
+
+                FormField(
+                    value = jevKey,
+                    onChange = { jevKey = it },
+                    label = stringResource(Res.string.desktop_live_jev_key),
+                    password = true,
+                    onSubmit = { saveAllFields() },
+                )
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(stringResource(Res.string.desktop_live_stt_provider), style = MaterialTheme.typography.labelMedium, color = Palette.TextSecondary)

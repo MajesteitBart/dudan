@@ -147,6 +147,16 @@ pub enum Command {
         #[serde(default)]
         timeout_ms: Option<u64>,
     },
+    ReadUiText {
+        #[serde(default)]
+        hwnd: Option<i64>,
+        #[serde(default)]
+        rect: Option<RectDto>,
+        #[serde(default)]
+        enlarge: Option<f32>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
     ValidateUiElement {
         #[serde(default)]
         hwnd: Option<i64>,
