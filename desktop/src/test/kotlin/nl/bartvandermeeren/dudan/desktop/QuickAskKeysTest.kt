@@ -8,7 +8,6 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runDesktopComposeUiTest
-import java.awt.event.KeyEvent
 import java.nio.file.Files
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
@@ -51,7 +50,7 @@ class QuickAskKeysTest {
     }
 
     private val mac = HostOs.current == HostOs.MacOS
-    private val shown = if (mac) "⌃⌥Space" else "Ctrl+Alt+Space"
+    private val shown = if (mac) "⌥⇧⌘Space" else "Ctrl+Alt+Space"
     private val keys = "Ask a quick question: $shown"
     private val newChat = "New chat: " + if (mac) "⌘N" else "Ctrl+N"
 
@@ -81,10 +80,10 @@ class QuickAskKeysTest {
     /** Keys that do nothing are free for another shortcut, and taken again on a system where they work. */
     @Test
     fun onlyWorkingKeysAreTaken() = shortcuts(supported = false) { vm ->
-        val quickKeys = KeyCombo(ShortcutKey.Space, ctrl = true, alt = true)
+        val quickKeys = ShortcutAction.QuickAsk.defaultFor(HostOs.current)!!
         fun recordForNewChat() = runOnUiThread {
             vm.startRecording(ShortcutAction.NewChat)
-            vm.record(KeyEvent.VK_SPACE, ctrl = true, alt = true, shift = false)
+            quickKeys.run { vm.record(key.awt, ctrl, alt, shift, meta) }
         }
         runOnUiThread { vm.shortcutSupported = true }
         recordForNewChat()
@@ -95,7 +94,7 @@ class QuickAskKeysTest {
         recordForNewChat()
         assertEquals(null, vm.recordingProblem)
         waitUntil(timeoutMillis = 5_000) { vm.prefs.value.shortcut(ShortcutAction.NewChat) == quickKeys }
-        assertEquals(ShortcutAction.NewChat, vm.shortcutFor(KeyEvent.VK_SPACE, ctrl = true, alt = true, shift = false))
+        assertEquals(ShortcutAction.NewChat, quickKeys.run { vm.shortcutFor(key.awt, ctrl, alt, shift, meta) })
     }
 
     /** The view model is there before the window tries the keys, so it can't take them on a system without global shortcuts. */
@@ -110,6 +109,8 @@ class QuickAskKeysTest {
     @Test
     fun theNoticeAfterClosingTheWindowNamesTheKeysOfThatMoment() = runDesktopComposeUiTest {
         val vm = MainViewModel(store, scope).apply { shortcutSupported = true }
+        // Windows' own, whatever system this runs on.
+        runBlocking { store.setShortcut(ShortcutAction.QuickAsk, ShortcutAction.QuickAsk.defaultFor(HostOs.Windows)) }
         lateinit var close: () -> String
         setContent {
             val notice = rememberTrayNotice(vm, HostOs.Windows)

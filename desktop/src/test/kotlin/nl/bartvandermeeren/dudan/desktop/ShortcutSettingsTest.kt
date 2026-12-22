@@ -76,7 +76,7 @@ class ShortcutSettingsTest {
     @Test
     fun aMacShowsTheSignsOfItsMenus() {
         assertEquals(
-            listOf("⌃⌥Space", "⌘N", "⌘K", "⌘B", "⌥⌘↑", "⌥⌘↓", "⌘E", "⇧⌘U", "⌘=", "⌘-", "⌘0", "⌘,"),
+            listOf("⌥⇧⌘Space", "⌘N", "⌘K", "⌘B", "⌥⌘↑", "⌥⌘↓", "⌘E", "⇧⌘U", "⌘=", "⌘-", "⌘0", "⌘,"),
             labels(Locale.US, HostOs.MacOS, ShortcutAction.entries.mapNotNull { it.defaultFor(HostOs.MacOS)?.toString() }),
         )
         assertEquals(
@@ -86,6 +86,22 @@ class ShortcutSettingsTest {
                 listOf("Ctrl+Alt+Shift+Cmd+K", "Ctrl+T", "Ctrl+Alt+Space", "Alt+Cmd+Left", "Alt+Cmd+Right", "Ctrl+Backspace", "Ctrl+Delete", "F5", "Cmd+Num +"),
             ),
         )
+    }
+
+    /** While Quick Ask had no keys on a Mac, the recorder could give another shortcut the ones it has now. That choice stays. */
+    @Test
+    fun quickAskHasNoKeysWhenAnotherShortcutHasItsDefault() {
+        Locale.setDefault(Locale.US)
+        val keys = ShortcutAction.QuickAsk.defaultFor(HostOs.MacOS)!!
+        store.useShortcuts(HostOs.MacOS, mapOf("new_chat" to keys.toString()))
+        vm.shortcutSupported = true
+        assertNull(vm.prefs.value.shortcut(ShortcutAction.QuickAsk))
+        assertEquals(ShortcutAction.NewChat, vm.shortcutFor(keys.key.awt, keys.ctrl, keys.alt, keys.shift, keys.meta))
+        runDesktopComposeUiTest(width = 720, height = 900) {
+            setContent { DudanTheme { Column { ShortcutsSection(vm, vm.settings.value, shortcutTaken = false, os = HostOs.MacOS) } } }
+            onNodeWithContentDescription("New chat: ⌥⇧⌘Space").assertExists()
+            onNodeWithContentDescription("Ask a quick question: None").assertExists()
+        }
     }
 
     /** Records in [os]'s way and checks each text under the row; every key press is refused, so nothing is saved. */

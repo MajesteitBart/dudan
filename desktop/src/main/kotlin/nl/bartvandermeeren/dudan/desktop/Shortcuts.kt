@@ -122,7 +122,9 @@ enum class ShortcutAction(val id: String, private val default: KeyCombo?, val gl
      * default out, so reading and saving must both ask here.
      */
     fun defaultFor(os: HostOs): KeyCombo? = when {
-        os != HostOs.MacOS || this == QuickAsk -> default
+        os != HostOs.MacOS -> default
+        // Ctrl+Option+Space changes the input source there, and with Command it's VoiceOver's. Option+Cmd+Space searches in Finder.
+        this == QuickAsk -> default?.copy(ctrl = false, shift = true, meta = true)
         // A call costs money, so it has no keys until the user picks some, on any system.
         this == Call -> null
         this == PreviousChat || this == NextChat -> default?.copy(meta = true)

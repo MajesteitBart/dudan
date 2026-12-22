@@ -62,7 +62,7 @@ class ShortcutsTest {
             "text_bigger" to "Ctrl+=", "text_smaller" to "Ctrl+-", "text_reset" to "Ctrl+0", "settings" to "Ctrl+,",
         )
         val mac = mapOf(
-            "quick_ask" to "Ctrl+Alt+Space", "new_chat" to "Cmd+N", "search_chats" to "Cmd+K", "toggle_sidebar" to "Cmd+B",
+            "quick_ask" to "Alt+Shift+Cmd+Space", "new_chat" to "Cmd+N", "search_chats" to "Cmd+K", "toggle_sidebar" to "Cmd+B",
             "previous_chat" to "Alt+Cmd+Up", "next_chat" to "Alt+Cmd+Down", "settle_chat" to "Cmd+E", "read_aloud" to "Shift+Cmd+U",
             "text_bigger" to "Cmd+=", "text_smaller" to "Cmd+-", "text_reset" to "Cmd+0", "settings" to "Cmd+,",
         )
