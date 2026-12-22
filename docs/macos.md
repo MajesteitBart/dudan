@@ -2,9 +2,9 @@
 
 [Back to dudan](../README.md) | [Documentation](README.md) | [Contributing](../CONTRIBUTING.md)
 
-There is no Mac app to install yet. The desktop app is Kotlin with Compose Desktop, so most screens and all of `:core` are shared. Add macOS support to `:desktop` and keep Windows working.
+There is no Mac app to download yet, but you can build one for yourself: see [dudan for Mac](mac.md). The desktop app is Kotlin with Compose Desktop, so most screens and all of `:core` are shared. Add macOS support to `:desktop` and keep Windows working.
 
-It has run on one Mac so far, on 22 December 2026: macOS 27.3 on Apple silicon with JDK 17, from Gradle and against the mock server. Nobody has tried an Intel Mac, a real server or a packaged app.
+It has run on one Mac so far, on 22 December 2026: macOS 27.3 on Apple silicon with JDK 17, from Gradle and as an installed app, both against the mock server. Nobody has tried an Intel Mac or a real server.
 
 - `:core` and `:desktop` compile without an Android SDK or Rust.
 - With the mock and its upload service running, all `:core` and `:desktop` tests that run on a Mac passed. The rest of the `:desktop` tests need Windows or extra setup and are skipped.
@@ -42,7 +42,7 @@ Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 | Show in folder | `desktop/platform/FileReveal.kt` | Reads **Show in Finder** and selects the file with `open -R`. |
 | Screenshots | `desktop/DesktopIo.kt` | Uses Java's `Robot`. macOS asks for Screen Recording permission. |
 | Read aloud | `desktop/build.gradle.kts`, `voice/` | On. The build fetches sherpa-onnx's library for your Mac into `desktop/libs` and checks its SHA-256. The voices are separate: download them in **Settings > Voices**, 350 MB for English and 401 MB for Dutch and other languages. Nobody has listened to them on a Mac yet. |
-| Installer | `desktop/build.gradle.kts` | Only builds an MSI. Add a DMG target with `desktop/packaging/dudan.icns` as its [icon](branding.md#regenerate-the-desktop-icons). |
+| Installer | `desktop/build.gradle.kts` | `macDmg` builds a DMG with [dudan for Mac](mac.md), without a developer's signature. Finder shows a version one higher than dudan's own. [Build the Mac app](development.md#build-the-mac-app) has the details. |
 | Quitting and the Dock | `desktop/Quit.kt` | Cmd+Q, **Quit** in the Dock and logging out do what **Quit dudan** in the menu does, so drafts are saved. A click on the Dock icon shows the window again. dudan asks macOS for the foreground, which Windows doesn't need. |
 | Voice inbox and screen replay | `desktop/VoiceInbox.kt`, `desktop/ScreenReplay.kt`, `desktop/VoiceReplayClient.kt` | Left out. They connect to Windows apps through DPAPI and `%LOCALAPPDATA%`. |
 | Dudan Live | `desktop/live/`, `desktop/native/dudan-live-win/` | Left out, with its buttons and settings. Needs a native Mac helper. See below. |
@@ -80,7 +80,7 @@ The tests use a fake store. One test uses the real login keychain, and only when
 
 1. **Start, connect and chat.** Done.
 2. **Feel at home.** Done.
-3. **Read aloud and a DMG.** Reading aloud is in and needs a listening test. Sharing the DMG with others without a Gatekeeper warning takes an Apple Developer account for signing and notarization.
+3. **Read aloud and a DMG.** Both are in. Reading aloud needs a listening test. Sharing the DMG with others without a Gatekeeper warning takes an Apple Developer account for signing and notarization.
 4. **Dudan Live.** Open an issue first. This is by far the largest part and the Windows version still changes often.
 
 Put each platform difference behind a small interface with a Windows and a macOS version. Existing Windows profiles must keep opening after the change. Ask the maintainer to check Windows before merging if you don't have a PC.

@@ -158,11 +158,11 @@ Building on Windows takes JDK 17 and Rust with the MSVC toolchain, because Gradl
 ./gradlew :desktop:test                      # unit tests
 ```
 
-`packageMsi` bundles a Java runtime and downloads the WiX toolset the first time. The build fetches sherpa-onnx's JVM and Windows jars into `desktop/libs` once. Every build checks their SHA-256 and replaces a damaged one. The version is `packageVersion` in `desktop/build.gradle.kts`. Dudan Live Test, built with `desktop/packaging/build-live-test.ps1`, is a separate app with its own profile, but both share one version sequence. Give every new build of either app the next number, so the higher number is always the newer code.
+`packageMsi` bundles a Java runtime and downloads the WiX toolset the first time. The build fetches sherpa-onnx's JVM and Windows jars into `desktop/libs` once. Every build checks their SHA-256 and replaces a damaged one. The version is the default in `productVersion` in `desktop/build.gradle.kts`. Dudan Live Test, built with `desktop/packaging/build-live-test.ps1`, is a separate app with its own profile, but both share one version sequence. Give every new build of either app the next number, so the higher number is always the newer code.
 
 ### Publish a release
 
-Windows releases live on GitHub beside the phone's, with the tag `windows-v<version>`, the title `dudan for Windows v<version>`, and two files: `dudan-<version>.msi` and `SHA256SUMS`. Raise `packageVersion` and merge that to `main`; Windows Installer only replaces an installed dudan with a higher version. Then, on `main`, run the tests, `./gradlew :desktop:packageMsi`, and publish the MSI with its checksum as a pre-release.
+Windows releases live on GitHub beside the phone's, with the tag `windows-v<version>`, the title `dudan for Windows v<version>`, and two files: `dudan-<version>.msi` and `SHA256SUMS`. Raise the default in `productVersion` in `desktop/build.gradle.kts` and merge that to `main`; Windows Installer only replaces an installed dudan with a higher version. Then, on `main`, run the tests, `./gradlew :desktop:packageMsi`, and publish the MSI with its checksum as a pre-release.
 
 To develop without a live agent, run the mock server in English, with its Agent screen, and point a separate profile at it. A `DUDAN_HOME` profile runs beside an installed dudan instead of handing over to it, but another dudan holding Ctrl+Alt+Space keeps that shortcut, so Settings says it's taken:
 

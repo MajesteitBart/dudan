@@ -40,7 +40,7 @@ node desktop/packaging/generate-icons.mjs
 | Output | Use |
 | --- | --- |
 | `desktop/packaging/dudan.ico` | Windows app and installer |
-| `desktop/packaging/dudan.icns` | Mac app. Nothing uses it yet; the DMG will. |
+| `desktop/packaging/dudan.icns` | Mac app, in the DMG that [`macDmg`](development.md#build-the-mac-app) builds. |
 | `app-*.png` in `desktop/src/main/resources/icons/` | Window icons: Windows taskbar and Alt-Tab |
 | `tray-*.png` in the same folder | Windows and Linux tray |
 | `tray-mac-18.png` and `tray-mac-36.png` in the same folder | Mac menu bar, on a normal and a Retina display |

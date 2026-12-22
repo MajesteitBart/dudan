@@ -74,7 +74,7 @@ Six backgrounds, eight accent colors, frosted glass and a layout that adapts to 
 
 [dudan for Windows](docs/windows.md) opens the same chats. Click the phone to [call Clark and share a window, display or webcam](docs/windows.md#call-clark-and-share-a-window). Press Ctrl+Alt+Space to ask a quick question over whatever you're doing. Turn on Dudan Live to control the PC with your voice.
 
-There is no Mac app yet. [dudan on macOS](docs/macos.md) lists what a port needs.
+There is no Mac app to download yet. You can build [dudan for Mac](docs/mac.md) for yourself. [dudan on macOS](docs/macos.md) lists what the port still needs.
 
 ## Get started
 
