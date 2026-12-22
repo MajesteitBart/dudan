@@ -76,5 +76,12 @@ open class GlobalShortcut(
         const val MOD_SHIFT = 0x0004
         private const val MOD_NOREPEAT = 0x4000
         const val VK_SPACE = 0x20
+
+        /** Whether [start] could work here at all, before there are keys to try it with. */
+        fun isSupported(): Boolean = try {
+            User32.INSTANCE != null
+        } catch (_: LinkageError) {
+            false
+        }
     }
 }

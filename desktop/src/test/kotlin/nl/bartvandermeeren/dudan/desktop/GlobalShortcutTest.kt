@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.desktop
 
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -26,6 +27,11 @@ class GlobalShortcutTest {
             shortcut.stop()
         }
     }
+
+    /** Without keys nothing is started, and Settings still has to know. */
+    @Test
+    fun whetherItIsSupportedIsKnownWithoutStartingIt() =
+        assertEquals(HostOs.current == HostOs.Windows, GlobalShortcut.isSupported())
 
     @Test(timeout = 1_000)
     fun keysAnotherAppHoldsAreNotUnsupported() {

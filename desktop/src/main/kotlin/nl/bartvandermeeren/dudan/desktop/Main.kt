@@ -61,7 +61,6 @@ import nl.bartvandermeeren.dudan.ui.components.LocalWindowShown
 import nl.bartvandermeeren.dudan.ui.components.OverlayHost
 import nl.bartvandermeeren.dudan.ui.components.WindowChromeState
 import nl.bartvandermeeren.dudan.ui.components.WindowControlsTotalWidth
-import nl.bartvandermeeren.dudan.ui.settings.label
 import nl.bartvandermeeren.dudan.ui.theme.rememberSystemDarkTheme
 import androidx.compose.ui.graphics.Color
 import nl.bartvandermeeren.dudan.voice.SpeechText
@@ -148,12 +147,11 @@ internal fun startDesktop() {
         val quickKeys = prefs.shortcut(ShortcutAction.QuickAsk)
         val recordingQuick = vm.recording == ShortcutAction.QuickAsk
         var shortcutTaken by remember { mutableStateOf(false) }
-        var shortcutSupported by remember { mutableStateOf(true) }
         DisposableEffect(quickKeys, recordingQuick) {
             val shortcut = quickKeys?.takeUnless { recordingQuick }?.let { GlobalShortcut(it.winModifiers, it.key.win, onPress = quick::open) }
             val started = shortcut?.start()
             shortcutTaken = started == ShortcutStart.HeldByAnotherApp
-            if (started != null) shortcutSupported = started != ShortcutStart.Unsupported
+            if (started != null) vm.shortcutSupported = started != ShortcutStart.Unsupported
             onDispose { shortcut?.stop() }
         }
         val callKeys = prefs.shortcut(ShortcutAction.Call)
@@ -221,8 +219,7 @@ internal fun startDesktop() {
         }
 
         val mainState = rememberWindowState(size = DpSize(1180.dp, 820.dp), position = WindowPosition(Alignment.Center))
-        val trayRunning = quickKeys?.let { stringResource(Res.string.desktop_tray_running, it.label()) } ?: stringResource(Res.string.desktop_tray_running_plain)
-        val trayRunningPlain = stringResource(Res.string.desktop_tray_running_plain)
+        val trayNotice = rememberTrayNotice(vm)
         val pickTitle = stringResource(Res.string.desktop_pick_images)
         val pickFilesTitle = stringResource(Res.string.desktop_pick_files)
         fun hideToTray() {
@@ -230,8 +227,7 @@ internal fun startDesktop() {
             mainVisible = false
             if (!toldAboutTray) {
                 toldAboutTray = true
-                // Chosen here, not above: every ::hideToTray equals the first, so the window keeps that one and the texts it started with.
-                tray.notify(LiveTestLauncher.displayName, if (shortcutSupported) trayRunning else trayRunningPlain)
+                tray.notify(LiveTestLauncher.displayName, trayNotice.value)
             }
         }
         Window(

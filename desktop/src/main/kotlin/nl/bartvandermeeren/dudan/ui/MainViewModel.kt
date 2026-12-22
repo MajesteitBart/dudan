@@ -70,6 +70,7 @@ import nl.bartvandermeeren.dudan.desktop.DesktopFollowUpStore
 import nl.bartvandermeeren.dudan.desktop.DesktopInfo
 import nl.bartvandermeeren.dudan.desktop.DesktopPrefs
 import nl.bartvandermeeren.dudan.desktop.DesktopSettings
+import nl.bartvandermeeren.dudan.desktop.GlobalShortcut
 import nl.bartvandermeeren.dudan.desktop.KeyCombo
 import nl.bartvandermeeren.dudan.desktop.ReplayPin
 import nl.bartvandermeeren.dudan.desktop.ReplayService
@@ -1390,8 +1391,12 @@ class MainViewModel internal constructor(
     /** The shortcuts Settings lists and [shortcutFor] hears. Without reading aloud, its keys go on to whatever has the focus. */
     val shortcutActions: List<ShortcutAction> = ShortcutAction.entries.filter { it != ShortcutAction.ReadAloud || features.readAloud }
 
-    /** The keys in use. A shortcut that isn't offered holds none, since there's no row to free them in. */
-    val shortcutsInUse: Map<ShortcutAction, KeyCombo?> get() = prefs.value.shortcuts.filterKeys { it in shortcutActions }
+    /** Whether this system has shortcuts that work in every app. The quick question's keys do nothing where it hasn't. */
+    var shortcutSupported by mutableStateOf(GlobalShortcut.isSupported())
+
+    /** The keys in use. A shortcut that can't work here holds none, since Settings has no keys to free for it. */
+    val shortcutsInUse: Map<ShortcutAction, KeyCombo?>
+        get() = prefs.value.shortcuts.filterKeys { it in shortcutActions && (shortcutSupported || !it.global) }
 
     fun shortcutFor(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean): ShortcutAction? =
         shortcutActions.firstOrNull { !it.global && prefs.value.shortcut(it)?.matches(awtCode, ctrl, alt, shift) == true }

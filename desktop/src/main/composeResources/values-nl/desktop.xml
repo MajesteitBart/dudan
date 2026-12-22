@@ -22,6 +22,7 @@
     <string name="desktop_pick_images">Afbeeldingen toevoegen</string>
     <string name="desktop_quick_ask_shortcut_detail">Opent een klein venster boven waar je mee bezig bent, zodat je %1$s iets vraagt en verdergaat.</string>
     <string name="desktop_quick_ask_taken">Een andere app gebruikt %1$s al, dus dudan kan dat niet. Kies andere toetsen, of vraag het via het pictogram in het systeemvak.</string>
+    <string name="desktop_quick_ask_unsupported">Deze sneltoets is nog niet beschikbaar op dit systeem. Klik met rechts op het pictogram van dudan om iets te vragen.</string>
     <string name="desktop_quick_open_in_app">Openen in dudan</string>
     <string name="desktop_quick_new">Nieuwe vraag</string>
     <string name="desktop_quick_hint">Vraag het %1$s · Esc sluit</string>
@@ -30,6 +31,7 @@
     <string name="desktop_reply_ready">%1$s heeft geantwoord</string>
     <string name="desktop_tray_running">dudan blijft actief in het systeemvak. Druk op %1$s om iets te vragen.</string>
     <string name="desktop_tray_running_plain">dudan blijft actief in het systeemvak, waar het pictogram een snelle vraag opent.</string>
+    <string name="desktop_menu_bar_running_plain">dudan blijft actief in de menubalk, waar het pictogram een snelle vraag opent.</string>
     <string name="desktop_ok">OK</string>
     <string name="desktop_section_replies">Antwoorden</string>
     <string name="desktop_agent_keys_hint">Klik op het scherm om erop te werken. Zolang jij de besturing hebt, gaan je toetsenbord en scrollwiel naar het bureaublad van de agent.</string>
