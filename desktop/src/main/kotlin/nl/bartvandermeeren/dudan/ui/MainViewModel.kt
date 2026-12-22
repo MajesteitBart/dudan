@@ -139,6 +139,7 @@ class MainViewModel internal constructor(
     private val scope: CoroutineScope,
     private val replays: ReplayService,
     val features: PlatformFeatures = PlatformFeatures.current,
+    reader: DesktopSpeaker? = null,
 ) {
     constructor(store: DesktopSettings, scope: CoroutineScope, features: PlatformFeatures = PlatformFeatures.current) :
         this(store, scope, ScreenReplay, features)
@@ -582,7 +583,7 @@ class MainViewModel internal constructor(
     private val windowFocused = MutableStateFlow(false)
     val quickOnScreen = MutableStateFlow<String?>(null)
 
-    val speaker = DesktopSpeaker(
+    val speaker = reader ?: DesktopSpeaker(
         kokoro = ModelStore(DesktopSettings.voicesDir(), http, scope, Kokoro.MODEL),
         supertonic = ModelStore(DesktopSettings.voicesDir(), http, scope, Supertonic.MODEL),
         englishVoice = { prefs.value.englishVoice },

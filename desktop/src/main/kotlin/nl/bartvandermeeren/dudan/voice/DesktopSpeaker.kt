@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * reply. Windows' own voices sound far worse, so there's no fallback to them: a voice that isn't
  * downloaded yet is reported instead, and the user can get it.
  */
-class DesktopSpeaker(
+open class DesktopSpeaker(
     val kokoro: ModelStore,
     val supertonic: ModelStore,
     private val englishVoice: () -> String,
@@ -74,20 +74,29 @@ class DesktopSpeaker(
         // Ids repeat (reading a reply again, a preview twice), so the callback checks this request's token.
         val mine = ++token
         _speakingId.value = id
-        val speech = if (engine == Engine.Kokoro) kokoroSpeech else supertonicSpeech
-        val started = speech.speak(text, voice, language) { outcome ->
-            if (token != mine) return@speak
+        val started = play(engine, text, voice, language) { outcome ->
+            if (token != mine) return@play
             _speakingId.value = null
             if (outcome == SherpaSpeech.Outcome.Failed) _failed.value++
         }
         if (!started) _speakingId.value = null
     }
 
+    /** The part that needs a downloaded voice and a sound output. Tests replace it. */
+    internal open fun play(engine: Engine, text: String, voice: String, language: String, onDone: (SherpaSpeech.Outcome) -> Unit): Boolean =
+        (if (engine == Engine.Kokoro) kokoroSpeech else supertonicSpeech).speak(text, voice, language, onDone)
+
     fun stop() {
         token++
         kokoroSpeech.stop()
         supertonicSpeech.stop()
         _speakingId.value = null
+    }
+
+    /** See [ModelStore.quitting]. */
+    fun quitting() {
+        kokoro.quitting()
+        supertonic.quitting()
     }
 
     sealed interface Choice {

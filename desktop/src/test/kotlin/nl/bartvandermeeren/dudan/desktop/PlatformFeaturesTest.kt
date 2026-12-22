@@ -59,13 +59,14 @@ import org.junit.Before
 import org.junit.Test
 
 /**
- * What a Mac leaves out, each time beside Windows, where it's there. The profile has no key: nothing here
- * depends on how this system keeps a secret.
+ * What a Mac and any other system leave out, each time beside Windows, where it's all there. The profile has
+ * no key: nothing here depends on how this system keeps a secret.
  */
 @OptIn(ExperimentalTestApi::class)
 class PlatformFeaturesTest {
     private val windows = PlatformFeatures.of(HostOs.Windows)
     private val mac = PlatformFeatures.of(HostOs.MacOS)
+    private val other = PlatformFeatures.of(HostOs.Other)
     private val profile = Files.createTempDirectory("dudan-features").toFile()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val store = DesktopSettings(profile)
@@ -81,8 +82,8 @@ class PlatformFeaturesTest {
         Locale.setDefault(locale)
     }
 
-    /** Draws [content] with each system's features. */
-    private fun onBoth(content: ComposeUiTest.(vm: MainViewModel, offered: Boolean) -> Unit) = listOf(windows, mac).forEach { features ->
+    /** Draws [content] with each system's features. What only Windows has is "offered"; a Mac reads aloud too, so that goes by the features. */
+    private fun onEach(content: ComposeUiTest.(vm: MainViewModel, offered: Boolean) -> Unit) = listOf(windows, mac, other).forEach { features ->
         runDesktopComposeUiTest(width = 1180, height = 900) { content(MainViewModel(store, scope, features), features == windows) }
     }
 
@@ -90,38 +91,38 @@ class PlatformFeaturesTest {
         assertEquals(text, offered, onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty())
 
     @Test
-    fun onlyWindowsHasLiveReadingAloudTheVoiceInboxScreenReplayAndCalls() {
+    fun onlyWindowsHasLiveTheVoiceInboxScreenReplayAndCallsAndAMacReadsAloudToo() {
         assertEquals(PlatformFeatures(live = true, readAloud = true, voiceInbox = true, screenReplay = true, calls = true), windows)
         val none = PlatformFeatures(live = false, readAloud = false, voiceInbox = false, screenReplay = false, calls = false)
-        assertEquals(none, mac)
-        assertEquals(none, PlatformFeatures.of(HostOs.Other))
+        assertEquals(none.copy(readAloud = true), mac)
+        assertEquals(none, other)
     }
 
     @Test
-    fun settingsAndItsShortcutsLeaveThemOut() = onBoth { vm, offered ->
+    fun settingsAndItsShortcutsLeaveThemOut() = onEach { vm, offered ->
         setContent {
             val settings by vm.settings.collectAsState()
             DudanSurface(vm, OverlayHost()) { SettingsScreen(vm, settings, onBack = {}) }
         }
         waitForText("Keyboard shortcuts")
         assertOffered("Dudan Live", offered)
-        assertOffered("Voices", offered)
-        assertOffered("Voice and shortcuts", offered)
+        assertOffered("Voices", vm.features.readAloud)
+        assertOffered("Voice and shortcuts", vm.features.readAloud)
         onNodeWithText("Keyboard shortcuts").performClick()
         waitForText("Reset all")
         assertOffered("Settle or reopen this chat", true)
-        assertOffered("Read the latest reply aloud, or stop", offered)
+        assertOffered("Read the latest reply aloud, or stop", vm.features.readAloud)
     }
 
     @Test
-    fun searchFindsNoPageForThem() = onBoth { vm, offered ->
+    fun searchFindsNoPageForThem() = onEach { vm, offered ->
         vm.browseTargets.activeQuery = "voice"
         setContent { DudanSurface(vm, OverlayHost()) { SearchScreen(vm, onBack = {}) } }
         waitForIdle()
         assertOffered("Dudan Live", offered)
-        assertOffered("Voices", offered)
-        // On Windows it's in the group "Voice and shortcuts".
-        assertOffered("Keyboard shortcuts", offered)
+        assertOffered("Voices", vm.features.readAloud)
+        // Beside the Voices page it's in the group "Voice and shortcuts".
+        assertOffered("Keyboard shortcuts", vm.features.readAloud)
         vm.browseTargets.activeQuery = "keyboard"
         waitForText("Keyboard shortcuts")
     }
@@ -138,7 +139,7 @@ class PlatformFeaturesTest {
         server.start(InetAddress.getByName("127.0.0.1"), 0)
         try {
             runBlocking { store.saveSetup(server.url("/").toString(), "", "Alex", "Nova") }
-            onBoth { vm, offered ->
+            onEach { vm, offered ->
                 setContent {
                     val settings by vm.settings.collectAsState()
                     DudanSurface(vm, OverlayHost()) {
@@ -149,7 +150,7 @@ class PlatformFeaturesTest {
                 waitForText("Here is the draft.")
                 onNodeWithContentDescription("Copy").assertExists()
                 fun shown(label: String) = onAllNodes(hasContentDescription(label)).fetchSemanticsNodes().isNotEmpty()
-                assertEquals(offered, shown("Read aloud"))
+                assertEquals(vm.features.readAloud, shown("Read aloud"))
                 assertEquals(offered, shown("Set up Live"))
             }
         } finally {
@@ -157,7 +158,7 @@ class PlatformFeaturesTest {
         }
     }
 
-    /** The reply comes in while the profile says to read replies aloud, which on Windows would offer to download a voice. */
+    /** The reply comes in while the profile says to read replies aloud, which on Windows and a Mac would offer to download a voice. */
     @Test
     fun aQuickQuestionIsAnsweredWithoutReadingItAloud() {
         val server = MockWebServer()
@@ -181,7 +182,7 @@ class PlatformFeaturesTest {
                 store.setReadAloud(true)
             }
             runDesktopComposeUiTest(width = 760, height = 640) {
-                val vm = MainViewModel(store, scope, mac)
+                val vm = MainViewModel(store, scope, other)
                 // newQuestion, not open: open grabs the real screen.
                 val quick = QuickAsk(vm, scope).apply { newQuestion() }
                 setContent { QuickAskCard(quick, vm, OverlayHost(), onOpenInApp = {}) }
@@ -224,12 +225,12 @@ class PlatformFeaturesTest {
             shortcutFor(KeyEvent.VK_U, ctrl = true, alt = false, shift = true) to shortcutFor(KeyEvent.VK_N, ctrl = true, alt = false, shift = false)
         }
         assertEquals(ShortcutAction.ReadAloud to ShortcutAction.NewChat, pressed(windows))
-        assertEquals(null to ShortcutAction.NewChat, pressed(mac))
+        assertEquals(null to ShortcutAction.NewChat, pressed(other))
     }
 
     /** Its row is the only place to free them, so without one they can't be taken either. */
     @Test
-    fun theKeysForReadingAloudAreFreeForAnotherShortcut() = onBoth { vm, offered ->
+    fun theKeysForReadingAloudAreFreeForAnotherShortcut() = onEach { vm, _ ->
         store.useShortcuts(HostOs.Windows)
         val keys = KeyCombo(ShortcutKey.U, ctrl = true, shift = true)
         setContent { DudanSurface(vm, OverlayHost()) { ShortcutsSection(vm, vm.settings.value, shortcutTaken = false) } }
@@ -238,7 +239,7 @@ class PlatformFeaturesTest {
             vm.startRecording(ShortcutAction.SettleChat)
             vm.record(KeyEvent.VK_U, ctrl = true, alt = false, shift = true)
         }
-        if (offered) {
+        if (vm.features.readAloud) {
             assertEquals(ShortcutProblem.InUse to keys, vm.recordingProblem)
             waitForText("Read the latest reply aloud, or stop", substring = true)
         } else {
@@ -268,7 +269,7 @@ class PlatformFeaturesTest {
     @Test
     fun aSavedReadAloudReadsNothingAndOffersNoDownload() {
         runBlocking { store.setReadAloud(true) }
-        val vm = MainViewModel(store, scope, mac)
+        val vm = MainViewModel(store, scope, other)
         SwingUtilities.invokeAndWait { vm.toggleSpeak("reply", "Here is the draft of your schedule.") }
         assertNull(vm.speaker.speakingId.value)
         assertNull(runBlocking { withTimeoutOrNull(300) { vm.notices.first() } })
@@ -340,17 +341,75 @@ class PlatformFeaturesTest {
         }
     }
 
-    /** The voices page says it holds calls only where there are calls; a Mac without reading aloud doesn't offer it yet. */
+    /**
+     * The Voices page itself, for a Booper connection that offers calls and whose approval came from Windows:
+     * a Mac shows reading aloud there and nothing about calls, and never asks the server about them. The page's
+     * summary is only in Search, so [theVoicesPageMentionsCallsOnlyWhereThereAreCalls] checks that one.
+     */
+    @Test
+    fun aMacsVoicesPageOnlyReadsAloud() {
+        val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl!!.encodedPath
+                if (path == "/v1/capabilities" && request.getHeader("Cache-Control") == "no-store") asked += path
+                return MockResponse().setBody(
+                    if (path == "/v1/capabilities") """{"features":{"live":{"version":1,"transport":"webrtc","agent":"Clark","voices":["marin"]}}}"""
+                    else """{"data":[]}""",
+                )
+            }
+        }
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val booper = DesktopSettings(File(profile, "booper-voices"))
+        try {
+            runBlocking {
+                booper.saveSetup(server.url("/").toString(), "demo-only", "Alex", "Clark", Harness.Booper)
+                booper.setCallApproval(booper.current().server.placementAccount(), true)
+            }
+            listOf(windows, mac).forEach { features ->
+                asked.clear()
+                val calls = features == windows
+                runDesktopComposeUiTest(width = 1180, height = 900) {
+                    val vm = MainViewModel(booper, scope, features)
+                    setContent {
+                        val settings by vm.settings.collectAsState()
+                        DudanSurface(vm, OverlayHost()) { SettingsScreen(vm, settings, onBack = {}) }
+                    }
+                    waitForText("Voices")
+                    onNodeWithText("Voices").performClick()
+                    waitForText("Read new replies aloud")
+                    // The approval, and the two choices the server's answer brings: call_voice and speech_language.
+                    val call = listOf("Ask again before each Live call", "Live voice", "Speech language")
+                    if (calls) {
+                        call.forEach { waitForText(it) }
+                    } else {
+                        // Long enough for a request to reach the server, had one been made.
+                        Thread.sleep(500)
+                        waitForIdle()
+                        call.forEach { assertOffered(it, false) }
+                    }
+                }
+                assertEquals(features.toString(), calls, asked.isNotEmpty())
+            }
+            assertEquals("the approval stays saved", true, booper.prefs.value.callApprovals.isNotEmpty())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    /** The voices page says it holds calls only where there are calls: a Mac reads aloud there, and that's all it says. */
     @Test
     fun theVoicesPageMentionsCallsOnlyWhereThereAreCalls() {
         assertEquals(Res.string.desktop_read_aloud_summary, PreferencePage.Voices.summary(windows))
         assertEquals(Res.string.desktop_read_aloud_summary_plain, PreferencePage.Voices.summary(mac))
         assertEquals(Res.string.desktop_read_aloud_summary_plain, PreferencePage.Voices.summary(windows.copy(calls = false)))
-        onBoth { vm, offered ->
+        onEach { vm, offered ->
             vm.browseTargets.activeQuery = "voices"
             setContent { DudanSurface(vm, OverlayHost()) { SearchScreen(vm, onBack = {}) } }
             waitForIdle()
             assertOffered("Calls and reading aloud", offered)
+            assertOffered("Reading aloud", vm.features.readAloud && !vm.features.calls)
         }
     }
 }

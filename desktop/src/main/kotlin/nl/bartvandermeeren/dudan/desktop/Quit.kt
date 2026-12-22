@@ -78,7 +78,7 @@ internal fun quitOnce(
             each({ inbox.cancel() })
             val saving = thread(isDaemon = true, name = "dudan-save") { each(vm::flushDrafts, { runBlocking { flushMarks() } }) }
             if (!calling) {
-                each(live::stopService, removeTray, { saving.join() }, release, exit)
+                each(live::stopService, removeTray, { saving.join() }, vm.speaker::quitting, release, exit)
             } else {
                 val hangingUp = call.scope.launch { withTimeoutOrNull(call.limit) { runCatching { call.hangUp() } } }
                 each(live::stopService, removeTray)
@@ -89,7 +89,7 @@ internal fun quitOnce(
                         flushMarks()
                     } catch (_: Exception) {
                     }
-                    each(release, exit)
+                    each(vm.speaker::quitting, release, exit)
                 }
             }
         }

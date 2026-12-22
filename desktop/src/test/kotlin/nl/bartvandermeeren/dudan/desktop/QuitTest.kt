@@ -2,6 +2,7 @@ package nl.bartvandermeeren.dudan.desktop
 
 import java.awt.desktop.QuitEvent
 import java.awt.desktop.QuitResponse
+import java.io.File
 import java.net.InetAddress
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
@@ -34,11 +35,18 @@ import nl.bartvandermeeren.dudan.desktop.live.LiveSessionController
 import nl.bartvandermeeren.dudan.desktop.live.LunaTargetSelector
 import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
+import nl.bartvandermeeren.dudan.desktop.platform.PlatformFeatures
 import nl.bartvandermeeren.dudan.desktop.secrets.SecretProtector
 import nl.bartvandermeeren.dudan.desktop.secrets.SecretStoreException
 import nl.bartvandermeeren.dudan.desktop.secrets.TestProtector
 import nl.bartvandermeeren.dudan.live.DesktopCalls
 import nl.bartvandermeeren.dudan.ui.MainViewModel
+import nl.bartvandermeeren.dudan.voice.DesktopSpeaker
+import nl.bartvandermeeren.dudan.voice.Kokoro
+import nl.bartvandermeeren.dudan.voice.ModelSpec
+import nl.bartvandermeeren.dudan.voice.ModelStore
+import nl.bartvandermeeren.dudan.voice.Supertonic
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -221,6 +229,39 @@ class QuitTest {
         assertEquals(emptyList<String>(), done)
         ended.countDown()
         until("the exit") { done == listOf("tray", "release", "exit") }
+    }
+
+    /**
+     * The next dudan can start as soon as the profile is free, before this one has ended and run its exit hooks.
+     * With a call running the profile is let go later, after the hang-up, and the voice is let go just before it there too.
+     */
+    @Test
+    fun aVoiceThatIsStillLoadingDoesNotLookCrashedToTheNextDudan() {
+        fun nextFinds(os: HostOs, calling: Boolean): ModelStore.State {
+            val root = File(profile, "voices-$os-$calling")
+            fun voice(model: ModelSpec) = ModelStore(root, OkHttpClient(), scope, ModelSpec(model.folder, model.name, url = null, sizeBytes = 0, required = emptyList()), os)
+            val installed = voice(Kokoro.MODEL).dir.apply { mkdirs() }
+            File(installed, ".complete").writeText(Kokoro.MODEL.name)
+            val speaker = DesktopSpeaker(voice(Kokoro.MODEL), voice(Supertonic.MODEL), { Kokoro.DEFAULT }, { Supertonic.DEFAULT }, "en")
+            val started = latch()
+            val loading = latch()
+            val load = thread(isDaemon = true) { speaker.kokoro.guardLoad { started.countDown(); loading.await() } }
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            val found = AtomicReference<ModelStore.State>()
+            val call = QuitCall({}, { calling }, { delay(50) }, scope, limit = 60_000)
+            onUi {
+                val vm = MainViewModel(settings, scope, ScreenReplay, PlatformFeatures.of(os), speaker)
+                quitOnce(vm, inbox, {}, { found.set(voice(Kokoro.MODEL).state.value) }, {}, patience = 60_000, force = {}, call = call)()
+            }
+            until("the release") { found.get() != null }
+            loading.countDown()
+            load.join()
+            return found.get()
+        }
+        for (calling in listOf(false, true)) {
+            assertEquals("calling: $calling", ModelStore.State.Ready, nextFinds(HostOs.MacOS, calling))
+            assertEquals("as before on Windows, calling: $calling", ModelStore.State.Crashed, nextFinds(HostOs.Windows, calling))
+        }
     }
 
     /** Cmd+Q can come while the tray's Quit is still at it. */
