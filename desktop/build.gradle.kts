@@ -199,6 +199,8 @@ tasks.test {
     // LoginKeychainTest makes one item in the real macOS login keychain under this service name and deletes it.
     providers.gradleProperty("dudan.keychain").orNull?.let { systemProperty("dudan.keychain", it) }
     systemProperty("dudan.shots", layout.buildDirectory.dir("ui-shots").get().asFile.path)
+    // MacIconsTest opens this file itself; without this, Gradle would reuse the old result after a change to it.
+    inputs.file("packaging/dudan.icns")
     // Off Windows, keep what a test opens without a profile of its own, such as the voices, out of the real one.
     if (!OperatingSystem.current().isWindows) environment("DUDAN_HOME", layout.buildDirectory.dir("test-profile").get().asFile.path)
     // Tests bring their own store for secrets. Should one ever reach the login keychain, it stays off the app's own item.

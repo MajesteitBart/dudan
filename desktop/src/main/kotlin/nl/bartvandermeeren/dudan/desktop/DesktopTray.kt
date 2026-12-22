@@ -85,7 +85,8 @@ class DesktopTray(image: Image, tooltip: String, private val onOpen: () -> Unit,
 
     init {
         icon?.apply {
-            isImageAutoSize = true
+            // On a Mac this would stretch the 18 pt picture to the height of the menu bar.
+            isImageAutoSize = HostOs.current != HostOs.MacOS
             // A double click, or a click on a notification. On macOS Java sends it for the press of a right click and nothing else.
             if (HostOs.current != HostOs.MacOS) addActionListener { onOpen() }
             addMouseListener(object : MouseAdapter() {

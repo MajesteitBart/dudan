@@ -78,6 +78,7 @@ fun main(args: Array<String>) {
 internal fun startDesktop() {
     // Java pins a Mac app to the light look, title bar included. AWT reads this once, as it starts, so it comes first.
     if (HostOs.current == HostOs.MacOS) System.setProperty("apple.awt.application.appearance", "system")
+    if (HostOs.current == HostOs.MacOS) System.setProperty("apple.awt.enableTemplateImages", "true") // Read once, when AWT makes the menu bar icon.
 
     var showFromOutside: () -> Unit = {}
     val instance = SingleInstance { SwingUtilities.invokeLater { showFromOutside() } }
@@ -140,7 +141,7 @@ internal fun startDesktop() {
             notifiedSession = null
             showMain()
         }
-        val tray = remember { DesktopTray(DesktopIcons.trayImage(), LiveTestLauncher.displayName, onOpen = ::openFromTray, onMenu = { trayMenuAt = it }) }
+        val tray = remember { DesktopTray(DesktopIcons.trayImage(HostOs.current), LiveTestLauncher.displayName, onOpen = ::openFromTray, onMenu = { trayMenuAt = it }) }
         DisposableEffect(tray) { onDispose { tray.remove() } }
 
         val quit = remember {
