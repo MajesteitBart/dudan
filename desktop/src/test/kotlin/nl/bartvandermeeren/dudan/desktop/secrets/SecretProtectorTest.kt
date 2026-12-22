@@ -152,6 +152,7 @@ class SecretProtectorTest {
 
         refuses = false
         store.writeDraft(draft, "Third version")
+        assertEquals("Third version", store.readDraft(draft))
         assertEquals("Third version", DesktopFollowUpStore(dir, secrets).readDraft(draft))
         refuses = true
         store.writeDraft(draft, "Fourth version")

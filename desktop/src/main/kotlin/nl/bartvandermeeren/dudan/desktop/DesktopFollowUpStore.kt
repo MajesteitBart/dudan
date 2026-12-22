@@ -28,7 +28,7 @@ class DesktopFollowUpStore(private val dir: File, private val secrets: SecretPro
     @Volatile private var stored: Stored = load()
     @Volatile private var dirty = false
 
-    /** Drafts that can't be encrypted now, by draft key. They stay in memory until they can be, or until dudan quits. */
+    /** Drafts that can't be encrypted, by draft key: only in memory, until a later edit can be or dudan quits. */
     private val unsaved = ConcurrentHashMap<String, String>()
 
     private fun load(): Stored = runCatching { json.decodeFromString<Stored>(file.readText()) }.getOrElse { Stored() }
