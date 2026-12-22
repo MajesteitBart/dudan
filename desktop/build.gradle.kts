@@ -167,6 +167,8 @@ tasks.test {
     systemProperty("dudan.shots", layout.buildDirectory.dir("ui-shots").get().asFile.path)
     // Off Windows, keep what a test opens without a profile of its own, such as the voices, out of the real one.
     if (!OperatingSystem.current().isWindows) environment("DUDAN_HOME", layout.buildDirectory.dir("test-profile").get().asFile.path)
+    // Tests bring their own store for secrets. Should one ever reach the login keychain, it stays off the app's own item.
+    environment("DUDAN_KEYCHAIN_SERVICE", "nl.bvdm.dudan.test")
 }
 
 val liveTestVersion = providers.gradleProperty("dudan.liveTestVersion").orNull
