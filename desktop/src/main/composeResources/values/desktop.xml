@@ -29,6 +29,7 @@
     <string name="desktop_quick_hint">Ask %1$s · Esc to close</string>
     <string name="desktop_profile_assistant_detail">Used for quick questions, also when you continue them in the main window. Pick something quick.</string>
     <string name="desktop_reduce_transparency_detail">Solid panels instead of frosted glass. Also on with a Windows contrast theme.</string>
+    <string name="desktop_reduce_transparency_detail_mac">Solid panels instead of frosted glass. Also on with Reduce transparency or Increase contrast in macOS.</string>
     <string name="desktop_reply_ready">%1$s answered</string>
     <string name="desktop_tray_running">dudan keeps running in the tray. Press %1$s to ask something.</string>
     <string name="desktop_tray_running_plain">dudan keeps running in the tray, where its icon opens a quick question.</string>
@@ -122,6 +123,7 @@
     <string name="desktop_show_key">Show key</string>
     <string name="desktop_hide_key">Hide key</string>
     <string name="desktop_show_in_folder">Show in folder</string>
+    <string name="desktop_show_in_finder">Show in Finder</string>
     <string name="desktop_attach_files">Files</string>
     <string name="desktop_attach_files_detail">PDF, video, documents or archives</string>
     <string name="desktop_pick_files">Add files</string>

@@ -183,7 +183,7 @@ internal fun MediaViewer(media: Media, onClose: () -> Unit, onUse: AcceptPhoto? 
                                             if (media is Media.Video && reveal != null) {
                                                 OutlinedButton(onClick = { reveal.show(file) }) {
                                                     Icon(Icons.Outlined.FolderOpen, null, modifier = Modifier.size(18.dp))
-                                                    Text(stringResource(Res.string.desktop_show_in_folder), modifier = Modifier.padding(start = 6.dp))
+                                                    Text(stringResource(reveal.label), modifier = Modifier.padding(start = 6.dp))
                                                 }
                                             }
                                         }

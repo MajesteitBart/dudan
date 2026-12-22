@@ -1,11 +1,30 @@
 package nl.bartvandermeeren.dudan.desktop.platform
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.runDesktopComposeUiTest
+import java.nio.file.Files
+import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import nl.bartvandermeeren.dudan.desktop.DesktopSettings
+import nl.bartvandermeeren.dudan.desktop.shot
+import nl.bartvandermeeren.dudan.desktop.waitForText
+import nl.bartvandermeeren.dudan.ui.DudanSurface
+import nl.bartvandermeeren.dudan.ui.MainViewModel
+import nl.bartvandermeeren.dudan.ui.components.OverlayHost
+import nl.bartvandermeeren.dudan.ui.extras.PreferencePage
+import nl.bartvandermeeren.dudan.ui.settings.SettingsScreen
 import nl.bartvandermeeren.dudan.ui.theme.DudanTheme
 import nl.bartvandermeeren.dudan.ui.theme.LocalDark
 import nl.bartvandermeeren.dudan.ui.theme.LocalReduceTransparency
@@ -160,6 +179,44 @@ class SystemAppearanceTest {
             assertEquals(true, broken)
             assertEquals(false, solid)
             mainClock.advanceTimeBy(5_100)
+        }
+    }
+
+    /** Settings names the system's own setting, and shows the look it asks for. */
+    @Test
+    fun settingsSayWhatElseTurnsTransparencyOff() {
+        val windows = object : SystemAppearance { override fun dark() = false }
+        val mac = MacAppearance(theme = { SystemTheme.LIGHT }, displayOption = { it.endsWith("IncreaseContrast") })
+        listOf(
+            Triple(windows, "en-US", "Solid panels instead of frosted glass. Also on with a Windows contrast theme."),
+            Triple(windows, "nl-NL", "Effen panelen in plaats van matglas. Staat ook aan met een contrastthema van Windows."),
+            Triple(mac, "en-US", "Solid panels instead of frosted glass. Also on with Reduce transparency or Increase contrast in macOS."),
+            Triple(mac, "nl-NL", "Effen panelen in plaats van matglas. Staat ook aan met Verminder doorzichtigheid of Verhoog contrast in macOS."),
+        ).forEach { (system, language, detail) ->
+            val locale = Locale.getDefault()
+            val profile = Files.createTempDirectory("dudan-appearance").toFile()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+            Locale.setDefault(Locale.forLanguageTag(language))
+            try {
+                runDesktopComposeUiTest(width = 900, height = 900) {
+                    val store = DesktopSettings(profile)
+                    runBlocking { store.setThemeMode("system") }
+                    val vm = MainViewModel(store, scope)
+                    vm.browseTargets.preference = PreferencePage.Appearance
+                    setContent {
+                        CompositionLocalProvider(LocalSystemAppearance provides system) {
+                            DudanSurface(vm, remember { OverlayHost() }) { SettingsScreen(vm, vm.settings.collectAsState().value, onBack = {}) }
+                        }
+                    }
+                    waitForText(detail)
+                    onNodeWithText(detail).performScrollTo()
+                    shot("appearance-${if (system === mac) "mac" else "windows"}-$language")
+                }
+            } finally {
+                scope.cancel()
+                profile.deleteRecursively()
+                Locale.setDefault(locale)
+            }
         }
     }
 

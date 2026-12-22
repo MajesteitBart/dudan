@@ -83,6 +83,7 @@ import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.LocalDark
 import nl.bartvandermeeren.dudan.ui.theme.LocalHarness
+import nl.bartvandermeeren.dudan.ui.theme.LocalSystemAppearance
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import nl.bartvandermeeren.dudan.ui.theme.Sky
 import org.jetbrains.compose.resources.stringResource
@@ -178,7 +179,7 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit,
                                     TextSizeRow(vm, prefs.textScale)
                                     Toggle(
                                         stringResource(Res.string.reduce_transparency),
-                                        stringResource(Res.string.desktop_reduce_transparency_detail),
+                                        stringResource(LocalSystemAppearance.current.reduceTransparencyDetail),
                                         settings.reduceTransparency,
                                     ) { on ->
                                         vm.update { setReduceTransparency(on) }

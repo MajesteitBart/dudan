@@ -6,6 +6,10 @@ import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.WinReg
 import java.awt.Toolkit
 import nl.bartvandermeeren.dudan.desktop.WindowChrome
+import nl.bartvandermeeren.dudan.desktop.res.Res
+import nl.bartvandermeeren.dudan.desktop.res.desktop_reduce_transparency_detail
+import nl.bartvandermeeren.dudan.desktop.res.desktop_reduce_transparency_detail_mac
+import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.skiko.SystemTheme
 import org.jetbrains.skiko.currentSystemTheme
 
@@ -19,6 +23,9 @@ interface SystemAppearance {
 
     /** Panels should be solid instead of see-through. */
     fun reduceTransparency(): Boolean = false
+
+    /** What Settings says under Reduce transparency, with the system's own name for [reduceTransparency]. */
+    val reduceTransparencyDetail: StringResource get() = Res.string.desktop_reduce_transparency_detail
 
     /** Movement that is only for show should stay away. */
     fun reduceMotion(): Boolean = false
@@ -65,6 +72,8 @@ internal class MacAppearance(
     /** Accessibility > Display. Increase contrast is the nearest thing to a Windows contrast theme. */
     override fun reduceTransparency(): Boolean =
         displayOption("accessibilityDisplayShouldReduceTransparency") || displayOption("accessibilityDisplayShouldIncreaseContrast")
+
+    override val reduceTransparencyDetail get() = Res.string.desktop_reduce_transparency_detail_mac
 
     override fun reduceMotion(): Boolean = displayOption("accessibilityDisplayShouldReduceMotion")
 }

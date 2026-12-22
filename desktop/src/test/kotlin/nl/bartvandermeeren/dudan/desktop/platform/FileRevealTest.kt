@@ -19,6 +19,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.desktop.waitForText
@@ -34,6 +35,7 @@ import nl.bartvandermeeren.dudan.ui.theme.LocalSystemAppearance
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import org.jetbrains.compose.resources.getString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -72,6 +74,23 @@ class FileRevealTest {
     }
 
     @Test
+    fun theButtonNamesTheFileManager() {
+        val locale = Locale.getDefault()
+        fun label(os: HostOs, language: String): String {
+            Locale.setDefault(Locale.forLanguageTag(language))
+            return runBlocking { getString(reveal(os)!!.label) }
+        }
+        try {
+            assertEquals("Show in folder", label(HostOs.Windows, "en-US"))
+            assertEquals("Tonen in map", label(HostOs.Windows, "nl-NL"))
+            assertEquals("Show in Finder", label(HostOs.MacOS, "en-US"))
+            assertEquals("Toon in Finder", label(HostOs.MacOS, "nl-NL"))
+        } finally {
+            Locale.setDefault(locale)
+        }
+    }
+
+    @Test
     fun aSystemWithoutAKnownFileManagerHasNone() = assertNull(reveal(HostOs.Other))
 
     @Test
@@ -104,10 +123,10 @@ class FileRevealTest {
                     }
                 }
             }
-            onAllNodesWithText("Show in folder").assertCountEquals(0)
+            onAllNodesWithText("Show in Finder").assertCountEquals(0)
             runOnIdle { saves.start(api, file, target) }
-            waitForText("Show in folder")
-            onNodeWithText("Show in folder").performClick()
+            waitForText("Show in Finder")
+            onNodeWithText("Show in Finder").performClick()
             assertEquals(target.absolutePath, started.single().last())
         } finally {
             scope.cancel()
@@ -131,8 +150,8 @@ class FileRevealTest {
                 }
             }
         }
-        waitForText("Show in folder")
-        onNodeWithText("Show in folder").performClick()
+        waitForText("Show in Finder")
+        onNodeWithText("Show in Finder").performClick()
         assertEquals(video.absolutePath, started.single().last())
     }
 

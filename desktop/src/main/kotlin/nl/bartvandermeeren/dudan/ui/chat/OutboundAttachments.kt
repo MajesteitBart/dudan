@@ -241,7 +241,7 @@ private fun OutboundAttachmentItem(
                 val reveal = LocalFileReveal.current
                 if (state is AttachmentSaves.State.Saved && reveal != null) {
                     TextButton(onClick = { reveal.show(state.file) }) {
-                        Text(stringResource(Res.string.desktop_show_in_folder))
+                        Text(stringResource(reveal.label))
                     }
                 }
                 TextButton(

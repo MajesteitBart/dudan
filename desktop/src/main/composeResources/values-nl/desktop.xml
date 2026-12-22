@@ -28,6 +28,7 @@
     <string name="desktop_quick_hint">Vraag het %1$s · Esc sluit</string>
     <string name="desktop_profile_assistant_detail">Voor snelle vragen, ook als je ze in het hoofdvenster voortzet. Kies iets snels.</string>
     <string name="desktop_reduce_transparency_detail">Effen panelen in plaats van matglas. Staat ook aan met een contrastthema van Windows.</string>
+    <string name="desktop_reduce_transparency_detail_mac">Effen panelen in plaats van matglas. Staat ook aan met Verminder doorzichtigheid of Verhoog contrast in macOS.</string>
     <string name="desktop_reply_ready">%1$s heeft geantwoord</string>
     <string name="desktop_tray_running">dudan blijft actief in het systeemvak. Druk op %1$s om iets te vragen.</string>
     <string name="desktop_tray_running_plain">dudan blijft actief in het systeemvak, waar het pictogram een snelle vraag opent.</string>
@@ -121,6 +122,7 @@
     <string name="desktop_show_key">Sleutel tonen</string>
     <string name="desktop_hide_key">Sleutel verbergen</string>
     <string name="desktop_show_in_folder">Tonen in map</string>
+    <string name="desktop_show_in_finder">Toon in Finder</string>
     <string name="desktop_attach_files">Bestanden</string>
     <string name="desktop_attach_files_detail">PDF, video, documenten of archieven</string>
     <string name="desktop_pick_files">Bestanden toevoegen</string>
