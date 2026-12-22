@@ -160,8 +160,9 @@ object DesktopFiles {
         return SAFE_VIDEO_MIME_EXT[clean] ?: SAFE_IMAGE_MIME_EXT[clean] ?: "bin"
     }
 
-    /** Writes Windows Mark-of-the-Web (ZoneId=3) onto a downloaded temporary file on NTFS. */
+    /** Writes Windows Mark-of-the-Web (ZoneId=3) onto a downloaded temporary file on NTFS. Elsewhere it would be a file of its own beside it. */
     fun markFromWeb(file: File) {
+        if (HostOs.current != HostOs.Windows) return
         runCatching {
             File(file.absolutePath + ":Zone.Identifier").writeText("[ZoneTransfer]\r\nZoneId=3\r\n")
         }
