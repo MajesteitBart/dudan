@@ -86,8 +86,8 @@ class DesktopTray(image: Image, tooltip: String, private val onOpen: () -> Unit,
     init {
         icon?.apply {
             isImageAutoSize = true
-            // A double click, or a click on a notification.
-            addActionListener { onOpen() }
+            // A double click, or a click on a notification. On macOS Java sends it for the press of a right click and nothing else.
+            if (HostOs.current != HostOs.MacOS) addActionListener { onOpen() }
             addMouseListener(object : MouseAdapter() {
                 override fun mouseReleased(e: MouseEvent) {
                     when {
