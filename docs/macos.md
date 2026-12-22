@@ -42,7 +42,7 @@ Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 | Show in folder | `desktop/platform/FileReveal.kt` | Reads **Show in Finder** and selects the file with `open -R`. |
 | Screenshots | `desktop/DesktopIo.kt` | Uses Java's `Robot`. macOS asks for Screen Recording permission. |
 | Read aloud | `desktop/build.gradle.kts`, `voice/` | On. The build fetches sherpa-onnx's library for your Mac into `desktop/libs` and checks its SHA-256. The voices are separate: download them in **Settings > Voices**, 350 MB for English and 401 MB for Dutch and other languages. Nobody has listened to them on a Mac yet. |
-| Installer | `desktop/build.gradle.kts` | Only builds an MSI. Add a DMG target and an `.icns` icon. |
+| Installer | `desktop/build.gradle.kts` | Only builds an MSI. Add a DMG target with `desktop/packaging/dudan.icns` as its [icon](branding.md#regenerate-the-desktop-icons). |
 | Quitting and the Dock | `desktop/Quit.kt` | Cmd+Q, **Quit** in the Dock and logging out do what **Quit dudan** in the menu does, so drafts are saved. A click on the Dock icon shows the window again. dudan asks macOS for the foreground, which Windows doesn't need. |
 | Voice inbox and screen replay | `desktop/VoiceInbox.kt`, `desktop/ScreenReplay.kt`, `desktop/VoiceReplayClient.kt` | Left out. They connect to Windows apps through DPAPI and `%LOCALAPPDATA%`. |
 | Dudan Live | `desktop/live/`, `desktop/native/dudan-live-win/` | Left out, with its buttons and settings. Needs a native Mac helper. See below. |
