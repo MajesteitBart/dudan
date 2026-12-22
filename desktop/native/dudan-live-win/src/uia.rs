@@ -10,9 +10,10 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
-    IUIAutomationElement, TreeScope_Children, TreeScope_Element,
+    IUIAutomationElement, TreeScope_Children, TreeScope_Descendants, TreeScope_Element,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
@@ -32,6 +33,11 @@ use crate::input::{process_name_for_hwnd, virtual_desktop_bounds, window_title};
 use crate::privacy;
 use crate::protocol::{RectDto, UiElementDto};
 
+const TRANSACTION_TIMEOUT_MS: u32 = 60;
+/// A page with thousands of controls can't list them in one go, and keeps working on the question long after
+/// nobody waits for it. Use the slower walk there for a while instead of asking again.
+static SLOW_WINDOW: Mutex<Option<(i64, Instant)>> = Mutex::new(None);
+const SLOW_WINDOW_FOR: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_ELEMENTS: usize = 60;
 const MAX_ELEMENTS_CAP: usize = 200;
 const DEFAULT_BUDGET_MS: u64 = 65;
@@ -297,7 +303,7 @@ impl UiaService {
     }
 }
 
-fn resolve_and_guard_target_hwnd(
+pub(crate) fn resolve_and_guard_target_hwnd(
     hwnd_opt: Option<i64>,
 ) -> Result<(HWND, String, String, RectDto), String> {
     if !privacy::unlocked() {
@@ -425,7 +431,7 @@ unsafe fn create_automation() -> Option<IUIAutomation> {
     {
         // Cap individual cross-process COM provider calls so sluggish apps cannot freeze us.
         let _ = auto2.SetConnectionTimeout(50);
-        let _ = auto2.SetTransactionTimeout(60);
+        let _ = auto2.SetTransactionTimeout(TRANSACTION_TIMEOUT_MS);
         if let Ok(auto) = auto2.cast::<IUIAutomation>() {
             return Some(auto);
         }
@@ -447,6 +453,22 @@ unsafe fn build_cache_request(
     req.SetTreeScope(TreeScope_Element)?;
     Ok(req)
 }
+
+/// Every type `control_type_label` knows. Naming them keeps text and layout out of the answer.
+const CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 12] = [
+    UIA_ButtonControlTypeId,
+    UIA_SplitButtonControlTypeId,
+    UIA_HyperlinkControlTypeId,
+    UIA_TabItemControlTypeId,
+    UIA_MenuItemControlTypeId,
+    UIA_EditControlTypeId,
+    UIA_ListItemControlTypeId,
+    UIA_CheckBoxControlTypeId,
+    UIA_RadioButtonControlTypeId,
+    UIA_ComboBoxControlTypeId,
+    UIA_TreeItemControlTypeId,
+    UIA_DocumentControlTypeId,
+];
 
 #[allow(non_upper_case_globals)]
 pub fn control_type_label(id: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
@@ -604,6 +626,48 @@ unsafe fn focused_in_window(
     None
 }
 
+/// One request for every visible control. Asking container by container spends the whole budget on
+/// round trips: a normal web page then shows about 15 of its 100 controls.
+unsafe fn all_at_once(
+    auto: &IUIAutomation,
+    root: &IUIAutomationElement,
+    request: &IUIAutomationCacheRequest,
+    hwnd: i64,
+    desk: (i32, i32, i32, i32),
+    max_elements: usize,
+    budget: Duration,
+) -> Option<(Vec<UiElementDto>, bool)> {
+    let of_type = |t: &UIA_CONTROLTYPE_ID| auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(t.0));
+    let mut wanted = of_type(&CONTROL_TYPES[0]).ok()?;
+    for kind in &CONTROL_TYPES[1..] {
+        wanted = auto.CreateOrCondition(&wanted, &of_type(kind).ok()?).ok()?;
+    }
+    let visible = auto.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false)).ok()?;
+    let wanted = auto.CreateAndCondition(&wanted, &visible).ok()?;
+    let limits = auto.cast::<IUIAutomation2>().ok()?;
+    // Leave time for the slower route when this one gets no answer.
+    limits.SetTransactionTimeout(budget.as_millis() as u32 * 3 / 4).ok()?;
+    let found = root.FindAllBuildCache(TreeScope_Descendants, &wanted, request);
+    let _ = limits.SetTransactionTimeout(TRANSACTION_TIMEOUT_MS);
+    let found = found.ok()?;
+    let mut elements: Vec<UiElementDto> = Vec::new();
+    let mut seen = HashSet::new();
+    for i in 0..found.Length().ok()? {
+        let Some((mut dto, _)) = found.GetElement(i).ok().and_then(|e| extract_cached_element(&e, hwnd, desk)) else {
+            continue;
+        };
+        if elements.len() >= max_elements {
+            return Some((elements, true));
+        }
+        let r = dto.rect;
+        if seen.insert((dto.control_type.clone(), dto.name.clone(), r.x, r.y, r.width, r.height)) {
+            dto.id = (elements.len() + 1) as u32;
+            elements.push(dto);
+        }
+    }
+    (!elements.is_empty()).then_some((elements, false))
+}
+
 unsafe fn collect_window_elements(
     auto: &IUIAutomation,
     hwnd: HWND,
@@ -719,6 +783,33 @@ unsafe fn collect_window_elements(
         });
     };
 
+    // Set before asking, because a request that overruns may never come back to this thread.
+    let ask_all = !SLOW_WINDOW.lock().unwrap().is_some_and(|(slow, at)| slow == hwnd_val && at.elapsed() < SLOW_WINDOW_FOR);
+    let answer = ask_all.then(|| {
+        *SLOW_WINDOW.lock().unwrap() = Some((hwnd_val, Instant::now()));
+        let answer = all_at_once(auto, &root, &elem_req, hwnd_val, desk, max_elements, budget);
+        if answer.is_some() && started.elapsed() < budget {
+            *SLOW_WINDOW.lock().unwrap() = None;
+        }
+        answer
+    });
+    if let Some((elements, truncated)) = answer.flatten() {
+        let ms = started.elapsed().as_millis() as u64;
+        return Ok(UiElementsResult {
+            hwnd: hwnd_val,
+            active_window: title,
+            active_process: process,
+            window_rect: win_rect,
+            total: elements.len(),
+            elements,
+            truncated,
+            timed_out: false,
+            uia_ms: ms,
+            capture_ms: ms,
+        });
+    }
+
+    // The app could not answer in one go. Walk its containers and keep what arrives in time.
     let mut elements: Vec<UiElementDto> = Vec::with_capacity(max_elements.min(64));
     let mut seen: HashSet<(String, String, i32, i32, i32, i32)> = HashSet::new();
     let mut queue: VecDeque<(IUIAutomationElement, u8)> = VecDeque::with_capacity(128);
@@ -1122,6 +1213,12 @@ unsafe fn run_validate_element(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asks_for_exactly_the_types_it_can_name() {
+        assert!(CONTROL_TYPES.iter().all(|t| control_type_label(*t).is_some()));
+        assert_eq!((50_000..50_050).filter(|t| control_type_label(UIA_CONTROLTYPE_ID(*t)).is_some()).count(), CONTROL_TYPES.len());
+    }
 
     #[test]
     fn maps_all_interactive_control_types_and_ignores_static_text() {

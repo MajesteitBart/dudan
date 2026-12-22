@@ -833,7 +833,7 @@ internal class LiveConversation(
                 return@launchRoute
             }
             if (state.value.sharing && !acting() && !addressed.containsMatchIn(remaining)) {
-                controls?.prepare(this, remaining)
+                controls?.prepare(this, remaining, always = true)
             }
             // Freeze the source before routing can wait on the network or a second clause switches apps.
             val toClark = addressed.containsMatchIn(remaining)

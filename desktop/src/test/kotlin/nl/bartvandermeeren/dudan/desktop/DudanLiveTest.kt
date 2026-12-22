@@ -223,6 +223,17 @@ internal class FakeLiveHelper(
         )
     }
 
+    /** What a picture of the screen would show. Reading a spot returns the words inside it. */
+    @Volatile var words: List<UiWord> = emptyList()
+    @Volatile var covered = false
+    val textReads = CopyOnWriteArrayList<HelperRect?>()
+
+    override suspend fun readUiText(hwnd: Long?, rect: HelperRect?, enlarge: Float, timeoutMs: Long): UiTextResult {
+        textReads.add(rect)
+        val shown = words.filter { rect == null || it.rect.center in rect }
+        return UiTextResult(hwnd = hwnd ?: listUiElements(null, 1, 1).hwnd, words = shown, covered = rect != null && covered)
+    }
+
     override suspend fun validateUiElement(
         hwnd: Long?,
         x: Int?,

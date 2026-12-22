@@ -10,7 +10,7 @@ use base64::Engine;
 use jpeg_encoder::{ColorType, Encoder};
 use serde_json::json;
 use windows::core::{Interface, BOOL};
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
@@ -28,7 +28,9 @@ use windows::Win32::Graphics::Gdi::{
     GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
 };
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow};
 
 use crate::hooks::EventEmitter;
 use crate::input::{active_window_info, cursor_pos, list_windows};
@@ -414,13 +416,43 @@ impl DxgiMonitor {
 }
 
 /// Fast GDI BitBlt capture for any virtual-desktop rectangle (respects WDA_EXCLUDEFROMCAPTURE on Win10 2004+).
-fn capture_gdi_rect(
+pub(crate) fn capture_gdi_rect(
     x: i32,
     y: i32,
     width: i32,
     height: i32,
     out_bgra: &mut Vec<u8>,
     layered: bool,
+) -> Result<(u32, u32), String> {
+    let raster = if layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
+    draw_to_bgra(width, height, out_bgra, |mem_dc, screen_dc, w, h| unsafe {
+        BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), x, y, raster).map_err(|_| "BitBlt failed".to_string())
+    })
+}
+
+/// The window's own picture, starting at its top left corner. Windows in front of it stay out.
+pub(crate) fn capture_window(hwnd: HWND, out_bgra: &mut Vec<u8>) -> Result<(u32, u32), String> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.map_err(|_| "window unavailable".to_string())?;
+    // PrintWindow waits for the app itself, so a frozen one would hold up every later read.
+    if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+        return Err("window not responding".to_string());
+    }
+    draw_to_bgra(r.right - r.left, r.bottom - r.top, out_bgra, |mem_dc, _, _, _| {
+        // 2 is PW_RENDERFULLCONTENT, which also covers browsers and other GPU-drawn windows.
+        if unsafe { PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)) }.as_bool() {
+            Ok(())
+        } else {
+            Err("PrintWindow failed".to_string())
+        }
+    })
+}
+
+pub(crate) fn draw_to_bgra(
+    width: i32,
+    height: i32,
+    out_bgra: &mut Vec<u8>,
+    draw: impl FnOnce(HDC, HDC, i32, i32) -> Result<(), String>,
 ) -> Result<(u32, u32), String> {
     let w = width.max(1);
     let h = height.max(1);
@@ -454,20 +486,9 @@ fn capture_gdi_rect(
                 format!("CreateDIBSection failed: {e}")
             })?;
         let old = SelectObject(mem_dc, hbm.into());
-        let blt_ok = BitBlt(
-            mem_dc,
-            0,
-            0,
-            w,
-            h,
-            Some(screen_dc),
-            x,
-            y,
-            if layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY },
-        )
-        .is_ok();
+        let drawn = draw(mem_dc, screen_dc, w, h);
         let total = (w as usize) * (h as usize) * 4;
-        if blt_ok && !bits.is_null() {
+        if drawn.is_ok() && !bits.is_null() {
             out_bgra.resize(total, 0);
             std::ptr::copy_nonoverlapping(bits as *const u8, out_bgra.as_mut_ptr(), total);
         }
@@ -475,10 +496,7 @@ fn capture_gdi_rect(
         let _ = DeleteObject(hbm.into());
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);
-        if !blt_ok {
-            return Err("BitBlt failed".to_string());
-        }
-        Ok((w as u32, h as u32))
+        drawn.map(|()| (w as u32, h as u32))
     }
 }
 

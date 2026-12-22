@@ -5,13 +5,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Reading controls can overlap speech and classification. Only final instructions can use them. */
+/** When to read the window's text next to its labels. Someone who names a target should not wait for the second one. */
+internal enum class TextUse { Never, WhenSparse, Always }
+
+/** Reading controls and text can overlap speech and classification. Only final instructions can use them. */
 internal class LiveControlsLookup(
     private val helper: LiveHelper,
+    private val mayReadText: () -> Boolean = { true },
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private class Probe(
@@ -25,9 +30,10 @@ internal class LiveControlsLookup(
     private var taken: UiElementListResult? = null
     private var takenAt = 0L
 
+    /** With [always], also for requests that don't name a control, because the planner can use the list too. */
     @Synchronized
-    fun prepare(scope: CoroutineScope, text: String) {
-        if ("uia" !in helper.capabilities || directControlName(text) == null) return
+    fun prepare(scope: CoroutineScope, text: String, always: Boolean = false) {
+        if ("uia" !in helper.capabilities || !always && directControlName(text) == null) return
         val now = clock()
         val previous = prepared
         // Coalesce partial transcripts. A new frame invalidates reuse, but never starts
@@ -36,7 +42,7 @@ internal class LiveControlsLookup(
             (previous.screen == screen || previous.result.isActive)
         ) return
         previous?.result?.cancel()
-        prepared = Probe(scope.async { query(0L) }, now, screen)
+        prepared = Probe(scope.async { query(0L, if (directControlName(text) != null) TextUse.Always else TextUse.WhenSparse) }, now, screen)
     }
 
     @Synchronized
@@ -72,7 +78,8 @@ internal class LiveControlsLookup(
         return result
     }
 
-    suspend fun take(hwnd: Long): UiElementListResult? {
+    /** With [startNow] off, only a scan that was already running or finished. */
+    suspend fun take(hwnd: Long, startNow: Boolean = true): UiElementListResult? {
         val probe = synchronized(this) {
             prepared.also { prepared = null }?.takeIf {
                 it.screen == screen && !it.result.isCancelled && clock() - it.started in 0L..MAX_AGE_MS
@@ -87,24 +94,56 @@ internal class LiveControlsLookup(
             }
             accept(result, hwnd, probe.started, probe.screen)?.let { return it }
         }
+        if (!startNow) return null
         val version = synchronized(this) { screen }
         val started = clock()
-        return accept(query(hwnd), hwnd, started, version)
+        return accept(query(hwnd, TextUse.Always), hwnd, started, version)
     }
 
     /** A slow app must not hold screenshot planning behind the helper's transport timeout. */
-    suspend fun query(hwnd: Long): UiElementListResult? {
-        val trace = LiveTrace.current() ?: return readControls(hwnd)
+    suspend fun query(hwnd: Long, use: TextUse = TextUse.WhenSparse): UiElementListResult? = coroutineScope {
         val start = System.nanoTime()
-        val result = readControls(hwnd)
-        trace.event("uia.lookup", "elapsedMs" to (System.nanoTime() - start) / 1_000_000,
-            "timeout" to result?.timedOut, "count" to result?.elements?.size)
-        return result
+        val reading = if (use == TextUse.Always && mayReadText()) async { readText(hwnd) } else null
+        val labels = readControls(hwnd)
+        val text = when {
+            reading != null -> reading.await()
+            use == TextUse.WhenSparse && mayReadText() && labels?.isSparse != false -> readText(hwnd)
+            else -> null
+        }
+        val result = when {
+            text == null || text.words.isEmpty() -> labels
+            labels == null -> UiElementListResult(hwnd = text.hwnd, words = text.words)
+            // The two were read at the same time, but only belong together when they show the same window.
+            labels.hwnd != 0L && labels.hwnd != text.hwnd -> labels
+            else -> labels.copy(hwnd = text.hwnd, words = text.words)
+        }
+        LiveTrace.current()?.event("uia.lookup", "elapsedMs" to (System.nanoTime() - start) / 1_000_000,
+            "timeout" to result?.timedOut, "count" to result?.elements?.size,
+            "words" to text?.words?.size, "textMs" to text?.textMs)
+        result
     }
 
+    /** Small print is only readable enlarged. Slower, so only for a name that the first look did not find. */
+    suspend fun enlarged(before: UiElementListResult): UiElementListResult? =
+        if (!mayReadText()) null
+        else readText(before.hwnd, enlarge = 1.5f, timeoutMs = 400L)?.takeIf { it.words.isNotEmpty() }
+            ?.let { before.copy(words = it.words) }
+
+    private suspend fun readText(hwnd: Long, enlarge: Float = 1f, timeoutMs: Long = TEXT_MS): UiTextResult? =
+        if ("ui_text" !in helper.capabilities) null
+        else try {
+            withTimeoutOrNull(timeoutMs + 30L) {
+                helper.readUiText(hwnd.takeIf { it != 0L }, enlarge = enlarge, timeoutMs = timeoutMs)
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            null
+        }
+
     private suspend fun readControls(hwnd: Long): UiElementListResult? = try {
-        withTimeoutOrNull(95L) {
-            helper.listUiElements(hwnd.takeIf { it != 0L }, maxElements = 60, timeoutMs = 65L)
+        withTimeoutOrNull(LABELS_MS + 30L) {
+            helper.listUiElements(hwnd.takeIf { it != 0L }, maxElements = 200, timeoutMs = LABELS_MS)
         } ?: UiElementListResult(hwnd = hwnd, timedOut = true)
     } catch (timeout: TimeoutCancellationException) {
         currentCoroutineContext().ensureActive()
@@ -116,7 +155,11 @@ internal class LiveControlsLookup(
     }
 
     private companion object {
-        const val MAX_AGE_MS = 450L
+        const val MAX_AGE_MS = 600L
+
+        // Enough for a full web page. The helper asks for everything at once, so most answer much sooner.
+        const val LABELS_MS = 250L
+        const val TEXT_MS = 220L
     }
 }
 

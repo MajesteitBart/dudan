@@ -116,6 +116,109 @@ class LiveFlowTest {
         }
     }
 
+    private fun painted(text: String, x: Int, y: Int) =
+        text.split(' ').runningFold(UiWord("", HelperRect(x, y, 0, 14))) { last, word ->
+            UiWord(word, HelperRect(last.rect.x + last.rect.width + 5, y, 8 * word.length, 14))
+        }.drop(1)
+
+    @Test fun aPaintedNameIsClickedWithoutThePlannerButOnlyWhenAskedToClick() {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        base.words = painted("Email queue", 400, 300)
+        journey(base) { live, script, speech ->
+            script.responses.add("done \"The email queue is selected.\"")
+            speech.finish("Click Email queue")
+            until { live.state.value.lastTelemetry?.route == "text_exact" }
+            val (x, y) = base.actions.single { it.startsWith("click:") }.split(':')[1].split(',').map(String::toInt)
+            assertTrue(base.words.any { (x to y) in it.rect })
+            assertTrue(base.textReads.any { it != null }) // Read once more on the spot, right before the click.
+            assertEquals(1, script.plans.size) // Only to describe the result.
+        }
+        // Text alone doesn't show that something opens, and a risky name always goes past the planner and approval.
+        for ((shown, request) in listOf("Email queue" to "Open Email queue", "Delete all" to "Click Delete all")) {
+            val other = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+            other.words = painted(shown, 400, 300)
+            journey(other) { live, script, speech ->
+                script.responses.add("ask \"Which one?\"")
+                speech.finish(request)
+                until { live.conversation.state.value.pendingQuestion == "Which one?" }
+                assertFalse(request, other.actions.any { it.startsWith("click:") })
+            }
+        }
+    }
+
+    @Test fun anOutdatedLabelOrAChangedButtonIsNotClicked() {
+        val button = HelperUiElement(1, "Vernieuwen", "button", HelperRect(400, 300, 150, 40), 475, 320)
+        val steady = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        steady.uiElements.add(button)
+        steady.words = painted("Vernieuwen", 420, 313)
+        journey(steady) { live, script, speech ->
+            script.responses.add("done \"De lijst is vernieuwd.\"")
+            speech.finish("Klik op Vernieuwen")
+            until { live.state.value.lastTelemetry?.route == "uia_exact" }
+            assertEquals(1, steady.actions.count { it.startsWith("click:") })
+        }
+        // The screen already says something else than the label.
+        val lagging = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        lagging.uiElements.add(button)
+        lagging.words = painted("Vernieuwing", 420, 313)
+        // Both agree at first. The button changes after it was found.
+        val changing = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        changing.uiElements.add(button)
+        changing.words = painted("Vernieuwen", 420, 313)
+        changing.validateUiHandler = { hwnd, _, _, _, _ ->
+            changing.words = painted("Afsluiten", 420, 313)
+            ValidateUiElementResult(valid = true, hwnd = hwnd ?: 1L, element = button)
+        }
+        for (base in listOf(lagging, changing)) journey(base) { live, script, speech ->
+            script.responses.add("ask \"Welke knop?\"")
+            speech.finish("Klik op Vernieuwen")
+            until { live.conversation.state.value.pendingQuestion == "Welke knop?" }
+            assertFalse(base.actions.any { it.startsWith("click:") })
+        }
+    }
+
+    @Test fun thePlannerCanClickTextFromThePictureAndItIsCheckedAgain() {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        base.words = painted("Order database", 700, 200)
+        journey(base) { live, script, speech ->
+            script.responses.add("click_el 1 \"Order database\"")
+            speech.finish("Select the box where the orders are stored")
+            until { base.actions.any { it.startsWith("click:") } }
+            assertTrue(base.textReads.any { it != null })
+        }
+    }
+
+    @Test fun textThatLooksLikeASendButtonStillNeedsApprovalWhileSending() {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "ui_text", "authorize_turn"))
+        base.words = painted("Post", 700, 200)
+        journey(base) { live, script, speech ->
+            script.responses.add("click_el 1 \"Post\"")
+            speech.finish("Send the proposal to Sam")
+            until { live.approval.value != null || base.actions.any { it.startsWith("click:") } }
+            assertFalse(base.actions.any { it.startsWith("click:") })
+            assertFalse("type text" in script.plans.single()) // Not offered either, so the planner uses the picture.
+        }
+    }
+
+    @Test fun textIsOnlyReadWhenItCanMatter() = runBlocking {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "ui_text"))
+        base.words = painted("Reports", 10, 10)
+        val lookup = LiveControlsLookup(base)
+        assertEquals(1, lookup.query(0L)!!.words.size) // No labels at all.
+        base.uiElements.addAll(List(12) { HelperUiElement(it + 1, "Item $it", "button") })
+        assertTrue(lookup.query(0L)!!.words.isEmpty())
+        assertEquals(1, lookup.query(0L, TextUse.Always)!!.words.size)
+        assertEquals(2, base.textReads.size)
+    }
+
+    @Test fun textIsNotReadWhileTheScreenIsNotShared() = runBlocking {
+        val base = FakeLiveHelper(capabilities = setOf("uia", "ui_text"))
+        base.words = painted("Reports", 10, 10)
+        assertTrue(LiveControlsLookup(base, mayReadText = { false }).query(0L)!!.words.isEmpty())
+        assertTrue(base.textReads.isEmpty())
+        assertEquals(1, LiveControlsLookup(base).query(0L)!!.words.size)
+    }
+
     @Test fun unchangedOpenIsCheckedWithoutReplayingEvenIfTheReadOnlyModelSuggestsIt() {
         val base = FakeLiveHelper(capabilities = setOf("uia"))
         base.uiElements.add(HelperUiElement(1, "Reports", "button", centerX = 100, centerY = 200))
