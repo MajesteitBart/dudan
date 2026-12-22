@@ -224,6 +224,7 @@ data class UiTextResult(
     val hwnd: Long = 0L,
     val words: List<UiWord> = emptyList(),
     val covered: Boolean = false,
+    @SerialName("from_screen") val fromScreen: Boolean = false,
     @SerialName("timed_out") val timedOut: Boolean = false,
     @SerialName("text_ms") val textMs: Long = 0L,
 )

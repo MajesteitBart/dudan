@@ -221,11 +221,11 @@ internal suspend fun LiveHelper.stillShows(target: ScreenTarget): Boolean {
     if ("ui_text" !in capabilities) return !target.onlyText
     val expected = ScreenNames.runs(target.words, target.element.name).firstOrNull()
         ?: target.words.takeIf { it.size <= MAX_CHECKED_WORDS }.orEmpty()
-    val rect = if (expected.isEmpty()) target.element.rect else union(expected).let {
-        HelperRect(it.x - CHECK_MARGIN, it.y - CHECK_MARGIN, it.width + 2 * CHECK_MARGIN, it.height + 2 * CHECK_MARGIN)
-    }
+    val spot = if (expected.isEmpty()) target.element.rect else union(expected)
     // A control the size of a page has no single name to check. Windows has already confirmed it.
-    if (expected.isEmpty() && rect.width.toLong() * rect.height > MAX_ICON_AREA) return true
+    if (expected.isEmpty() && spot.width.toLong() * spot.height > MAX_ICON_AREA) return true
+    // Cut out exactly along a link, "Betalingen" reads as "Betalinqer".
+    val rect = HelperRect(spot.x - CHECK_MARGIN, spot.y - CHECK_MARGIN, spot.width + 2 * CHECK_MARGIN, spot.height + 2 * CHECK_MARGIN)
     val now = readUiText(target.element.hwnd, rect, timeoutMs = 120L)
     if (now.covered) return false
     val shown = now.words.joinToString(" ") { it.text }

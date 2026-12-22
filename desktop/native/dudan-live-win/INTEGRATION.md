@@ -24,7 +24,7 @@ Capture uses DXGI Desktop Duplication with GDI `BitBlt` fallback across monitors
 
 `read_ui_text` is available when the helper reports the `ui_text` capability, which needs a Windows recognition language. It never sends input and nothing leaves the PC.
 
-- Without `rect` it reads the window's own picture, so windows in front of it stay out. Use this to find something. `enlarge` (1 to 2) makes small print readable and costs time.
+- Without `rect` it reads the whole window. While nothing is on top of the window, it reads the screen (`from_screen`), because some browsers, such as Zen, can leave the page out of the picture they make of themselves. Otherwise it reads that picture, so windows in front stay out. Use this to find something. `enlarge` (1 to 2) makes small print readable and costs time.
 - With `rect` it reads that spot as it is on screen now. Use this as the last check before a click. `covered` means another window, such as an open menu, is in front.
 
 Positions are screen pixels, like the controls. Windows assumes a tilted page when words are scattered over a window, so the helper corrects for `TextAngle`. Leaving that out puts words up to 100 pixels off.

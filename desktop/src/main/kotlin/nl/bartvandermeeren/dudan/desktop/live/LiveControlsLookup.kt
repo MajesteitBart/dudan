@@ -119,7 +119,7 @@ internal class LiveControlsLookup(
         }
         LiveTrace.current()?.event("uia.lookup", "elapsedMs" to (System.nanoTime() - start) / 1_000_000,
             "timeout" to result?.timedOut, "count" to result?.elements?.size,
-            "words" to text?.words?.size, "textMs" to text?.textMs)
+            "words" to text?.words?.size, "textMs" to text?.textMs, "fromScreen" to text?.fromScreen)
         result
     }
 

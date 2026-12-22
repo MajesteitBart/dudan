@@ -10,7 +10,8 @@ use base64::Engine;
 use jpeg_encoder::{ColorType, Encoder};
 use serde_json::json;
 use windows::core::{Interface, BOOL};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
@@ -30,10 +31,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetWindow, GetWindowRect, IsHungAppWindow, IsIconic, IsWindowVisible, WindowFromPoint, GA_ROOT,
+    GW_HWNDPREV,
+};
 
 use crate::hooks::EventEmitter;
-use crate::input::{active_window_info, cursor_pos, list_windows};
+use crate::input::{active_window_info, cursor_pos, is_cloaked, list_windows};
 use crate::privacy::{self, BLOCKED};
 use crate::protocol::{FramePayload, MonitorInfo, RectDto, RingMeta};
 
@@ -428,6 +432,67 @@ pub(crate) fn capture_gdi_rect(
     draw_to_bgra(width, height, out_bgra, |mem_dc, screen_dc, w, h| unsafe {
         BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), x, y, raster).map_err(|_| "BitBlt failed".to_string())
     })
+}
+
+/// The part of the screen this window fills, without its invisible borders, or none while anything else is on top of it.
+pub(crate) fn in_full_view(hwnd: HWND) -> Option<RECT> {
+    let own = frame(hwnd)?;
+    let (w, h) = (own.right - own.left, own.bottom - own.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    // Windows' own dialogs are missing from the list of windows, but are what you would hit.
+    for (x, y) in (0..25).map(|i| (own.left + w * (2 * (i % 5) + 1) / 10, own.top + h * (2 * (i / 5) + 1) / 10)) {
+        if !hits(hwnd, x, y) {
+            return None;
+        }
+    }
+    let (mut above, mut steps) = (hwnd, 0);
+    while let Ok(next) = unsafe { GetWindow(above, GW_HWNDPREV) } {
+        // Windows that change places during this walk could keep it going forever.
+        steps += 1;
+        if steps > 2000 {
+            return None;
+        }
+        above = next;
+        if unsafe { !IsWindowVisible(above).as_bool() || IsIconic(above).as_bool() }
+            || is_cloaked(above)
+            || privacy::left_out_of_captures(above)
+        {
+            continue;
+        }
+        if frame(above).is_some_and(|r| overlap(&own, &r)) {
+            return None;
+        }
+    }
+    Some(own)
+}
+
+/// Is this window, or one of its own children, what you would hit here?
+pub(crate) fn hits(hwnd: HWND, x: i32, y: i32) -> bool {
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        hit == hwnd || GetAncestor(hit, GA_ROOT) == hwnd
+    }
+}
+
+fn overlap(a: &RECT, b: &RECT) -> bool {
+    a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
+}
+
+fn frame(hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .or_else(|_| GetWindowRect(hwnd, &mut r))
+    }
+    .ok()
+    .map(|()| r)
 }
 
 /// The window's own picture, starting at its top left corner. Windows in front of it stay out.
@@ -1167,6 +1232,16 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
     };
+
+    #[test]
+    fn windows_side_by_side_do_not_cover_each_other() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let page = r(0, 0, 2560, 1392);
+        assert!(!overlap(&page, &r(0, 1392, 2560, 1440))); // The taskbar below a maximized window.
+        assert!(!overlap(&page, &r(-1440, 0, 0, 1000)));
+        assert!(!overlap(&page, &r(100, 100, 100, 100)));
+        assert!(overlap(&page, &r(2500, 1300, 2700, 1500)));
+    }
 
     #[test]
     fn ticket_validates_id_generation_and_expiry() {

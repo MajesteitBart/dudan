@@ -107,6 +107,7 @@ class ScreenTargetsTest {
         val helper = FakeLiveHelper(capabilities = setOf("ui_text"))
         assertFalse(helper.stillShows(painted))
         assertTrue(helper.stillShows(labelled)) // An icon has no text. Windows has confirmed the control itself.
+        assertEquals(HelperRect(-4, -4, 38, 38), helper.textReads.last()) // Letters at the edge need room to be read.
         assertFalse(FakeLiveHelper().stillShows(painted))
     }
 }

@@ -7,11 +7,10 @@ use serde::Serialize;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
 
-use crate::capture::{capture_gdi_rect, capture_window};
+use crate::capture::{capture_gdi_rect, capture_window, hits, in_full_view};
 use crate::privacy;
 use crate::protocol::RectDto;
 use crate::uia::resolve_and_guard_target_hwnd;
@@ -21,8 +20,10 @@ const MAX_BUDGET_MS: u64 = 600;
 const MAX_WORDS: usize = 800;
 /// A whole window is read in this many strips at once, about three times faster than in one piece.
 const STRIPS: usize = 4;
-/// Strips overlap by a line of text, so a line on a cut is complete in one of them.
-const OVERLAP: usize = 30;
+/// Strips overlap by a line of text, so a line on a cut is complete in both of them.
+const OVERLAP: usize = 38;
+/// Two strips can place the same line a few pixels apart. Both keep the lines this near a cut, so none falls in between.
+const SLACK: i32 = 8;
 /// Windows finds no text in a tightly cropped control. It needs a margin in the control's own colour.
 const MARGIN: usize = 40;
 
@@ -39,6 +40,8 @@ pub struct UiTextResult {
     pub words: Vec<WordDto>,
     /// The middle of the requested rectangle shows another window, such as an open menu.
     pub covered: bool,
+    /// Read from the screen, instead of from the picture that the window makes of itself.
+    pub from_screen: bool,
     pub timed_out: bool,
     pub text_ms: u64,
 }
@@ -48,7 +51,7 @@ struct Job {
     window: RectDto,
     rect: Option<RectDto>,
     enlarge: f32,
-    reply: mpsc::Sender<Result<Vec<WordDto>, String>>,
+    reply: mpsc::Sender<Result<(Vec<WordDto>, bool), String>>,
 }
 
 /// One thread owns the recognition engine, so a slow read never delays input, labels or a cancel.
@@ -82,6 +85,7 @@ impl TextService {
             hwnd: hwnd.0 as usize as i64,
             words: Vec::new(),
             covered,
+            from_screen: false,
             timed_out: false,
             text_ms: 0,
         };
@@ -103,7 +107,7 @@ impl TextService {
                 .send(job)
                 .map_err(|_| "text recognition stopped")?;
             match answer.recv_timeout(budget) {
-                Ok(words) => result.words = words?,
+                Ok(read) => (result.words, result.from_screen) = read?,
                 Err(_) => result.timed_out = true,
             }
         }
@@ -144,17 +148,10 @@ fn spawn_worker() -> Option<mpsc::Sender<Job>> {
 
 /// Is this window, or one of its own children, what you would hit in the middle of the rectangle?
 fn shows(hwnd: HWND, rect: &RectDto) -> bool {
-    let middle = POINT {
-        x: rect.x + rect.width / 2,
-        y: rect.y + rect.height / 2,
-    };
-    unsafe {
-        let hit = WindowFromPoint(middle);
-        hit == hwnd || GetAncestor(hit, GA_ROOT) == hwnd
-    }
+    hits(hwnd, rect.x + rect.width / 2, rect.y + rect.height / 2)
 }
 
-fn read(engines: &[OcrEngine], job: &Job) -> Result<Vec<WordDto>, String> {
+fn read(engines: &[OcrEngine], job: &Job) -> Result<(Vec<WordDto>, bool), String> {
     if !privacy::unlocked() {
         return Err(privacy::BLOCKED.into());
     }
@@ -162,9 +159,21 @@ fn read(engines: &[OcrEngine], job: &Job) -> Result<Vec<WordDto>, String> {
     if let Some(r) = job.rect {
         let (w, h) = capture_gdi_rect(r.x, r.y, r.width, r.height, &mut pixels, true)?;
         let (sheet, w, h) = add_margin(&pixels, w as usize, h as usize);
-        return recognize(&engines[0], &sheet, w, h, job.enlarge, (r.x - MARGIN as i32, r.y - MARGIN as i32));
+        return recognize(&engines[0], &sheet, w, h, job.enlarge, (r.x - MARGIN as i32, r.y - MARGIN as i32))
+            .map(|words| (words, true));
     }
-    let (w, h) = capture_window(HWND(job.hwnd as *mut _), &mut pixels)?;
+    let hwnd = HWND(job.hwnd as *mut _);
+    // Some browsers, such as Zen, often leave the page out of the window's own picture. The screen does have it,
+    // as long as nothing was on top before and after the copy.
+    let seen = in_full_view(hwnd).and_then(|r| {
+        let size = capture_gdi_rect(r.left, r.top, r.right - r.left, r.bottom - r.top, &mut pixels, true).ok()?;
+        (in_full_view(hwnd) == Some(r)).then_some((size, (r.left, r.top)))
+    });
+    let from_screen = seen.is_some();
+    let ((w, h), corner) = match seen {
+        Some(seen) => seen,
+        None => (capture_window(hwnd, &mut pixels)?, (job.window.x, job.window.y)),
+    };
     let (w, h) = (w as usize, h as usize);
     let parts: Vec<_> = thread::scope(|scope| {
         let readers: Vec<_> = engines
@@ -174,28 +183,63 @@ fn read(engines: &[OcrEngine], job: &Job) -> Result<Vec<WordDto>, String> {
                 let (from, to) = (h * i / engines.len(), h * (i + 1) / engines.len());
                 let (top, bottom) = (from.saturating_sub(OVERLAP), (to + OVERLAP).min(h));
                 let strip = &pixels[top * w * 4..bottom * w * 4];
-                let origin = (job.window.x, job.window.y + top as i32);
-                let own = job.window.y + from as i32..job.window.y + to as i32;
+                let origin = (corner.0, corner.1 + top as i32);
+                let own = corner.1 + from as i32..corner.1 + to as i32;
                 scope.spawn(move || {
-                    recognize(engine, strip, w, bottom - top, job.enlarge, origin).map(|mut words| {
-                        words.retain(|x| own.contains(&(x.rect.y + x.rect.height / 2)));
-                        words
-                    })
+                    recognize(engine, strip, w, bottom - top, job.enlarge, origin)
+                        .map(|words| lines_between(words, own.start - SLACK, own.end + SLACK))
                 })
             })
             .collect();
         readers.into_iter().map(|r| r.join().unwrap_or_else(|_| Err("text recognition failed".into()))).collect()
     });
-    let (mut words, mut next) = (Vec::new(), 0);
-    for part in parts {
-        // Line numbers start again in every strip. Keep them unique across the window.
-        let part = part?;
-        let last = part.iter().map(|x| x.line + 1).max().unwrap_or(0);
-        words.extend(part.into_iter().map(|x| WordDto { line: x.line + next, ..x }));
-        next += last;
-    }
+    let mut words = join(parts.into_iter().collect::<Result<_, _>>()?);
     words.truncate(MAX_WORDS);
-    Ok(words)
+    Ok((words, from_screen))
+}
+
+/// Whole lines only. The words of one line have different heights, so choosing word by word tears a line on a cut apart.
+fn lines_between(words: Vec<WordDto>, from: i32, to: i32) -> Vec<Vec<WordDto>> {
+    let mut lines: Vec<Vec<WordDto>> = Vec::new();
+    for word in words {
+        match lines.last_mut() {
+            Some(line) if line[0].line == word.line => line.push(word),
+            _ => lines.push(vec![word]),
+        }
+    }
+    lines.retain(|line| {
+        let top = line.iter().map(|x| x.rect.y).min().unwrap_or(0);
+        let bottom = line.iter().map(|x| x.rect.y + x.rect.height).max().unwrap_or(0);
+        (from..to).contains(&((top + bottom) / 2))
+    });
+    lines
+}
+
+/// Puts the strips together. A line that two strips read stays one line, with every word once.
+fn join(parts: Vec<Vec<Vec<WordDto>>>) -> Vec<WordDto> {
+    let mut lines: Vec<Vec<WordDto>> = Vec::new();
+    for line in parts.into_iter().flatten() {
+        let known = lines.iter().position(|old| old.iter().any(|a| line.iter().any(|b| same_place(&a.rect, &b.rect))));
+        match known.map(|at| &mut lines[at]) {
+            Some(old) => {
+                let new: Vec<_> = line.into_iter().filter(|b| !old.iter().any(|a| same_place(&a.rect, &b.rect))).collect();
+                old.extend(new);
+                old.sort_by_key(|x| x.rect.x);
+            }
+            None => lines.push(line),
+        }
+    }
+    let numbered = lines.into_iter().enumerate();
+    numbered.flat_map(|(at, line)| line.into_iter().map(move |x| WordDto { line: at as u32, ..x })).collect()
+}
+
+fn same_place(a: &RectDto, b: &RectDto) -> bool {
+    let inside = |(x, y): (i32, i32), r: &RectDto| (r.x..=r.x + r.width).contains(&x) && (r.y..=r.y + r.height).contains(&y);
+    inside(middle(a), b) || inside(middle(b), a)
+}
+
+fn middle(r: &RectDto) -> (i32, i32) {
+    (r.x + r.width / 2, r.y + r.height / 2)
 }
 
 fn recognize(
@@ -320,6 +364,28 @@ fn step(at: usize, scale: f32, size: usize) -> (usize, usize, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_on_a_cut_stays_one_line() {
+        let word = |text: &str, x, y, height, line| WordDto { text: text.into(), rect: RectDto { x, y, width: 60, height }, line };
+        // "Weekly" reaches below the line and "overview" doesn't, so their middles are on either side of a cut at 213.
+        let line = |n| vec![word("Weekly", 10, 206, 18, n), word("overview", 80, 206, 12, n)];
+        let upper = [vec![word("Report", 10, 40, 16, 0)], line(1)].concat();
+        // The strip below misses a word, sees another one and places the line a pixel higher.
+        let lower = vec![word("overview", 80, 205, 12, 0), word("today", 150, 205, 12, 0), word("Notes", 10, 300, 16, 1)];
+        for cut in 195..235 {
+            let parts = vec![
+                lines_between(upper.clone(), -SLACK, cut + SLACK),
+                lines_between([line(0), lower[2..].to_vec()].concat(), cut - SLACK, 400),
+            ];
+            let words = join(parts);
+            assert_eq!(words.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(), ["Report", "Weekly", "overview", "Notes"], "{cut}");
+            assert_eq!(words.iter().map(|x| x.line).collect::<Vec<_>>(), [0, 1, 1, 2], "{cut}");
+        }
+        let words = join(vec![lines_between(upper, 0, 221), lines_between(lower, 205, 400)]);
+        assert_eq!(words.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(), ["Report", "Weekly", "overview", "today", "Notes"]);
+        assert_eq!(words.iter().map(|x| x.line).collect::<Vec<_>>(), [0, 1, 1, 1, 2]);
+    }
 
     #[test]
     fn positions_are_turned_back_around_the_middle() {

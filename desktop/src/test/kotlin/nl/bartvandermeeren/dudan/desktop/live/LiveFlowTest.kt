@@ -227,6 +227,16 @@ class LiveFlowTest {
         }
     }
 
+    @Test fun jevStillGetsTheControlsAfterASlowDecision() {
+        journey(issuePage(), jevKey = "fixture") { live, script, speech ->
+            script.jev = Triple("Closed", 0.95, 0.6)
+            script.decisionDelayMs = 700 // Longer than a list of controls stays valid.
+            script.responses.add("done \"Here it is.\"")
+            speech.finish("Show the ones that are finished")
+            until { live.state.value.lastTelemetry?.route == "uia_jev" }
+        }
+    }
+
     @Test fun jevLeavesItToThePlannerWhenItIsUnsureTooLittleOrRisky() {
         for (pick in listOf(Triple("Closed", 0.6, 0.9), Triple("Closed", 0.95, 0.1), Triple("Delete all", 0.99, 0.9), null)) {
             val base = issuePage()
@@ -254,6 +264,34 @@ class LiveFlowTest {
             speech.finish("Show the ones that are finished")
             until { live.conversation.state.value.pendingQuestion == "Which one?" }
             assertTrue(script.jevRequests.isEmpty())
+        }
+    }
+
+    @Test fun oneOfSeveralEqualButtonsIsNeverAGuess() {
+        fun rows() = FakeLiveHelper(capabilities = setOf("uia", "authorize_turn")).apply {
+            repeat(3) { uiElements.add(HelperUiElement(it + 1, "Edit", "button", HelperRect(900, 100 + 60 * it, 60, 30), 930, 115 + 60 * it)) }
+        }
+        // Its name is all the request says, so there is nothing for Jev to add.
+        for ((request, asked) in listOf("Click Edit" to 0, "Change an order" to 1)) {
+            val base = rows()
+            journey(base, jevKey = "fixture") { live, script, speech ->
+                script.jev = Triple("Edit", 0.95, 0.9)
+                script.responses.add("ask \"Which order?\"")
+                speech.finish(request)
+                until { live.conversation.state.value.pendingQuestion == "Which order?" }
+                assertEquals(request, asked, script.jevRequests.size)
+                assertFalse(request, base.actions.any { it.startsWith("click:") })
+            }
+        }
+        val base = rows()
+        journey(base, jevKey = "fixture") { live, script, speech ->
+            script.jev = Triple("@800,60 ", 0.95, 0.9)
+            script.jevWhich = 0.9
+            base.uiWindowRect = HelperRect(100, 100, 1280, 720)
+            script.responses.add("done \"The order is open.\"")
+            speech.finish("Change the second order")
+            until { live.state.value.lastTelemetry?.route == "uia_jev" }
+            assertEquals(listOf("click:930,175:left:1"), base.actions.filter { it.startsWith("click:") })
         }
     }
 

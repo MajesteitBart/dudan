@@ -38,7 +38,7 @@ class JevTargetSelector(
     private val client = http.newBuilder().retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
         .callTimeout(700, TimeUnit.MILLISECONDS).build()
 
-    /** Null when nothing fits, Jev is not sure or there is no answer in time. */
+    /** Null when nothing fits, several fit equally well, Jev is not sure or there is no answer in time. */
     suspend fun select(request: String, list: UiElementListResult, controls: List<HelperUiElement>, apiKey: String): JevPick? {
         val shown = controls.filter { it.name.isNotBlank() }.take(MAX_CONTROLS)
         if (shown.isEmpty()) return null
@@ -65,6 +65,10 @@ class JevTargetSelector(
                     put("type", "noul")
                     put("instructions", SINGLE)
                 }
+                putJsonObject("which") {
+                    put("type", "noul")
+                    put("instructions", WHICH)
+                }
             }
         }
         val call = Request.Builder().url(endpoint).header("Authorization", "Bearer ${apiKey.trim()}")
@@ -78,9 +82,11 @@ class JevTargetSelector(
                     val choice = target.getValue("choice").jsonPrimitive.content
                     val sure = target.getValue("probabilities").jsonObject.getValue(choice).jsonPrimitive.double
                     val single = answers.getValue("single").jsonObject.getValue("noul").jsonPrimitive.double
-                    LiveTrace.current()?.event("target.jev", "choice" to choice, "confidence" to sure, "oneClick" to single)
-                    if (choice == NONE || sure < MIN_CONFIDENCE) null
-                    else JevPick(shown[choice.removePrefix("c").toInt() - 1].id, sure, single, (System.nanoTime() - started) / 1_000_000)
+                    val which = answers.getValue("which").jsonObject.getValue("noul").jsonPrimitive.double
+                    LiveTrace.current()?.event("target.jev", "choice" to choice, "confidence" to sure, "oneClick" to single, "which" to which)
+                    val control = if (choice == NONE || sure < MIN_CONFIDENCE) null else shown[choice.removePrefix("c").toInt() - 1]
+                    if (control == null || which < MIN_WHICH && controls.any { it.repeats(control) }) null
+                    else JevPick(control.id, sure, single, (System.nanoTime() - started) / 1_000_000)
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -90,12 +96,18 @@ class JevTargetSelector(
         }
     }
 
+    /** The same name somewhere else, such as a button in every row. */
+    private fun HelperUiElement.repeats(other: HelperUiElement) = id != other.id && name.equals(other.name, ignoreCase = true) &&
+        rect.center !in other.rect && other.rect.center !in rect
+
     companion object {
         const val MODEL = "jev-1.16.0"
         const val MIN_CONFIDENCE = 0.72
 
         /** Of 56 requests that need more than a click, none passed both limits. Where Jev did pick a control, they scored 0.16 at most. */
         const val MIN_ONE_CLICK = 0.25
+        /** Without this Jev takes the first of six equal buttons. "Edit an order" scores 0.04 at most, "edit the third order" at least 0.69. */
+        const val MIN_WHICH = 0.5
         private const val MAX_CONTROLS = 250 // The service accepts 255 options.
         private const val NONE = "none"
         private const val TARGET = "Which single control should be clicked now to do what `request` asks? Judge by meaning, in Dutch or " +
@@ -103,5 +115,7 @@ class JevTargetSelector(
             "controls in one row have about the same y. Choose none when no listed control does this."
         private const val SINGLE = "Is `request` finished after one click on one control in this window? No when it also needs typing, " +
             "dragging, drawing, scrolling, reading, several steps or another app."
+        private const val WHICH = "Several controls can have the same name, such as the same button in every row of a table. Does `request` " +
+            "itself say which one it means, by a name, number, place or property? No when it would fit each of them equally well."
     }
 }

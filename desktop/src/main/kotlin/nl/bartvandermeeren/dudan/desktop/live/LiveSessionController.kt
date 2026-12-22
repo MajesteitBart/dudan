@@ -1863,20 +1863,20 @@ class LiveSessionController(
 
         // ==================== TIER 2.5: Fast UIA + Luna Target Selector (~180-250 ms) ====================
         val targetName = if (waitingForWindow) null else directControlName(effectiveGoal)
+        // "Show the closed ones" names no control either, but Jev can tell which one does it and whether that is all.
+        val oneClick = prefs.jevApiKey.isNotBlank() && step.correctionNote.isBlank() && mayBeOneClick(effectiveGoal, decision.intent)
         val prefetchedUia = if (!waitingForWindow && decision.risk != ActionRisk.Irreversible &&
             !isConsequentialUtterance(effectiveGoal) &&
             (targetMonitor == null || targetMonitor == cursor.activeWindowMonitor)
         ) {
-            // Without a named control the planner still uses a scan that started while the request was being understood.
-            controls.take(cursor.foregroundHwnd, startNow = targetName != null)
+            // Otherwise the planner still uses a scan that started while the request was being understood.
+            controls.take(cursor.foregroundHwnd, startNow = targetName != null || oneClick)
         } else {
             controls.clear()
             null
         }
         checkExecutionCurrent(execGen)
 
-        // "Show the closed ones" names no control either, but Jev can tell which one does it and whether that is all.
-        val oneClick = prefs.jevApiKey.isNotBlank() && step.correctionNote.isBlank() && mayBeOneClick(effectiveGoal, decision.intent)
         if ((targetName != null || oneClick) && prefetchedUia != null &&
             (prefetchedUia.elements.isNotEmpty() || prefetchedUia.words.isNotEmpty())
         ) {
@@ -2087,8 +2087,9 @@ class LiveSessionController(
         var route = "uia_exact"
         val target = when {
             pick.target != null -> pick.target ?: return false
-            // The label lags behind the screen. The planner looks at the picture.
-            pick.refusal == Refusal.Contradiction -> return false
+            // The label lags behind the screen, or the name is there twice and the request says no more than that name.
+            // The planner looks at the picture or asks.
+            pick.refusal != Refusal.Missing -> return false
             prefs.jevApiKey.isNotBlank() -> {
                 val controls = (screen.controls + screen.textOnly).map { it.element }
                 val choice = jevTargetSelector.select(effectiveGoal, uiList, controls, prefs.jevApiKey)
@@ -2098,8 +2099,7 @@ class LiveSessionController(
                 route = "uia_jev"
                 screen.byId(choice.controlId)?.takeIf { !it.contradicts() } ?: return false
             }
-            // Two places fit. The planner looks at the picture or asks.
-            targetPhrase == null || pick.refusal != Refusal.Missing || prefs.openAiApiKey.isBlank() -> return false
+            targetPhrase == null || prefs.openAiApiKey.isBlank() -> return false
             // Give Luna the most relevant controls if the name was not on screen.
             else -> {
                 val candidates = (screen.controls + screen.textOnly).map { it.element }.forSelection(targetPhrase)
