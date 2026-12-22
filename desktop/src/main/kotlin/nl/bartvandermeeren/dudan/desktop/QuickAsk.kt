@@ -329,7 +329,7 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
                             canRetry = message.id == conversation.retryId,
                             assistantName = settings.assistantName,
                             speaking = speakingId == message.id,
-                            onSpeak = { vm.toggleSpeak(message.id, message.text, quick = true) },
+                            onSpeak = if (vm.features.readAloud) ({ vm.toggleSpeak(message.id, message.text, quick = true) }) else null,
                             onRetry = { vm.engine.retry(quick.sessionId) },
                             onApproval = { vm.engine.resolveApproval(quick.sessionId, it) },
                             attachments = { OutboundAttachments(vm.api, quick.sessionId, message.attachments, saves) },

@@ -130,7 +130,7 @@ fun ShortcutsSection(vm: MainViewModel, settings: AppSettings, shortcutTaken: Bo
     DisposableEffect(Unit) { onDispose { vm.stopRecording() } }
     Section {
         Text(stringResource(Res.string.desktop_shortcuts_intro), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
-        ShortcutAction.entries.forEach { action ->
+        vm.shortcutActions.forEach { action ->
             val combo = prefs.shortcut(action)
             ShortcutRow(
                 vm = vm,
@@ -212,7 +212,7 @@ private fun RecordingHint(vm: MainViewModel, action: ShortcutAction) {
         )
         ShortcutProblem.Reserved -> stringResource(Res.string.desktop_shortcut_reserved, problem.second.label())
         ShortcutProblem.InUse -> {
-            val owner = vm.prefs.value.shortcuts.entries.firstOrNull { it.value == problem.second }?.key
+            val owner = vm.shortcutsInUse.entries.firstOrNull { it.value == problem.second }?.key
             stringResource(Res.string.desktop_shortcut_in_use, problem.second.label(), owner?.let { stringResource(it.title) }.orEmpty())
         }
     }

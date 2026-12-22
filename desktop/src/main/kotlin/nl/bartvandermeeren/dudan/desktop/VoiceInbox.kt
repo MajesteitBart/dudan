@@ -23,6 +23,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.desktop.platform.AppDirs
+import nl.bartvandermeeren.dudan.desktop.platform.PlatformFeatures
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
 
 /**
@@ -41,7 +42,9 @@ internal object VoiceInbox {
     private const val TTL = 30_000L
     private val CLEANUP_EXTS = setOf("seen", "ack", "tmp", "claim")
 
-    internal fun directory(): File? = AppDirs.current().voiceInbox
+    /** Null where the inbox has no producer, also with a DUDAN_HOME that has a folder for it: then [listen] does nothing. */
+    internal fun directory(features: PlatformFeatures = PlatformFeatures.current): File? =
+        if (features.voiceInbox) AppDirs.current().voiceInbox else null
 
     suspend fun listen(accept: suspend (String, PreparedImage) -> Boolean) {
         val dir = directory()?.takeIf { it.isAbsolute } ?: return

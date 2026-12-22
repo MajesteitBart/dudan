@@ -140,7 +140,8 @@ fun SearchScreen(vm: MainViewModel, onBack: () -> Unit) {
         if (query.isBlank()) emptyList() else cache?.entries?.values.orEmpty()
             .filter { it.matches(query) }.sortedByDescending { it.seconds }
     }
-    val pages = if (query.isBlank()) emptyList() else PreferencePage.entries.filter { it.matches(query) }
+    val offered = PreferencePage.offered(vm.features)
+    val pages = if (query.isBlank()) emptyList() else offered.filter { it.matches(query, offered) }
     val links = listOf(
         Triple(Res.string.scheduled_tasks, Icons.Outlined.Schedule, Screen.Jobs),
         Triple(Res.string.library_title, Icons.Outlined.PhotoLibrary, Screen.Library),

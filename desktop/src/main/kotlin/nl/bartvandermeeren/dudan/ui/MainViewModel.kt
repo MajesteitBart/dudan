@@ -90,6 +90,7 @@ import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
 import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
 import nl.bartvandermeeren.dudan.desktop.liveWork
+import nl.bartvandermeeren.dudan.desktop.platform.PlatformFeatures
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.desktop.secrets.SecretStoreException
 import nl.bartvandermeeren.dudan.desktop.secrets.StoreError
@@ -134,8 +135,10 @@ class MainViewModel internal constructor(
     val store: DesktopSettings,
     private val scope: CoroutineScope,
     private val replays: ReplayService,
+    val features: PlatformFeatures = PlatformFeatures.current,
 ) {
-    constructor(store: DesktopSettings, scope: CoroutineScope) : this(store, scope, ScreenReplay)
+    constructor(store: DesktopSettings, scope: CoroutineScope, features: PlatformFeatures = PlatformFeatures.current) :
+        this(store, scope, ScreenReplay, features)
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -723,7 +726,7 @@ class MainViewModel internal constructor(
         scope.launch {
             speaker.failed.collect { if (it > 0) tell(Notice(Res.string.desktop_voice_failed), speakingQuick) }
         }
-        scope.launch {
+        if (features.live) scope.launch {
             prefs.map { it.live }.distinctUntilChanged().collect { livePrefs ->
                 live.applyPrefs(calls.controlPrefs(livePrefs))
             }
@@ -1314,7 +1317,9 @@ class MainViewModel internal constructor(
         speaker.preview(engine, voice, settings.value.userName)
     }
 
+    /** Every reply to read comes through here, and so does the offer to download a voice: neither happens where reading aloud is off. */
     private fun speak(id: String, text: String, quiet: Boolean = false, quick: Boolean = false) {
+        if (!features.readAloud) return
         when (val result = speaker.speak(id, text)) {
             DesktopSpeaker.Result.Started -> {
                 pendingSpeech = null
@@ -1380,8 +1385,14 @@ class MainViewModel internal constructor(
         }
     }
 
+    /** The shortcuts Settings lists and [shortcutFor] hears. Without reading aloud, its keys go on to whatever has the focus. */
+    val shortcutActions: List<ShortcutAction> = ShortcutAction.entries.filter { it != ShortcutAction.ReadAloud || features.readAloud }
+
+    /** The keys in use. A shortcut that isn't offered holds none, since there's no row to free them in. */
+    val shortcutsInUse: Map<ShortcutAction, KeyCombo?> get() = prefs.value.shortcuts.filterKeys { it in shortcutActions }
+
     fun shortcutFor(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean): ShortcutAction? =
-        prefs.value.shortcuts.entries.firstOrNull { (action, combo) -> !action.global && combo?.matches(awtCode, ctrl, alt, shift) == true }?.key
+        shortcutActions.firstOrNull { !it.global && prefs.value.shortcut(it)?.matches(awtCode, ctrl, alt, shift) == true }
 
     fun startRecording(action: ShortcutAction) {
         recording = action
@@ -1402,7 +1413,7 @@ class MainViewModel internal constructor(
             return stopRecording()
         }
         val combo = KeyCombo(key, ctrl, alt, shift)
-        val problem = Shortcuts.problem(action, combo, prefs.value.shortcuts)
+        val problem = Shortcuts.problem(action, combo, shortcutsInUse)
         if (problem != null) {
             recordingProblem = problem to combo
             return

@@ -93,7 +93,7 @@ internal fun startDesktop() {
     val vm = MainViewModel(store, appScope)
     val quick = QuickAsk(vm, appScope)
 
-    ScreenReplay.start()
+    if (vm.features.screenReplay) ScreenReplay.start()
     try {
         application {
         var mainVisible by remember { mutableStateOf(true) }
@@ -201,14 +201,14 @@ internal fun startDesktop() {
                 at, vm,
                 onOpen = ::showMain,
                 onQuickAsk = quick::open,
-                onToggleLive = if (vm.calls.ongoing) null else { ->
+                onToggleLive = if (!vm.features.live || vm.calls.ongoing) null else ({
                     if (!vm.prefs.value.live.enabled) {
                         vm.openLiveSettings()
                     } else {
                         vm.live.toggleLiveSession(true, vm.prefs.value.live.shareScreenOnStart)
                     }
-                },
-                onLiveSettings = { vm.openLiveSettings() },
+                }),
+                onLiveSettings = if (!vm.features.live) null else ({ vm.openLiveSettings() }),
                 onCall = { vm.calls.dialNew(::showMain) },
                 onQuit = {
                     vm.live.stopService()
@@ -354,7 +354,7 @@ internal fun startDesktop() {
         }
 
         nl.bartvandermeeren.dudan.live.CallWindow(vm, ::showMain)
-        LiveControlWindows(vm)
+        if (vm.features.live) LiveControlWindows(vm)
         if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) }, onCall = { quick.call(::showMain) })
         }
     } finally {

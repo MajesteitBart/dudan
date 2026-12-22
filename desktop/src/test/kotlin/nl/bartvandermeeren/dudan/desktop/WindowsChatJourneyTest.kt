@@ -40,6 +40,8 @@ import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.MessageState
 import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.TurnOrigin
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
+import nl.bartvandermeeren.dudan.desktop.platform.PlatformFeatures
 import nl.bartvandermeeren.dudan.ui.DudanRoot
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
@@ -260,7 +262,7 @@ class WindowsChatJourneyTest {
     @Test
     fun dutchChatControls() = runDesktopComposeUiTest(width = 980, height = 700) {
         Locale.setDefault(Locale.forLanguageTag("nl-NL"))
-        val vm = MainViewModel(store, scope)
+        val vm = MainViewModel(store, scope, PlatformFeatures.of(HostOs.Windows))
         setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
         waitForText("Gesnoozed", substring = false)
         waitForText("Afgerond", substring = false)
