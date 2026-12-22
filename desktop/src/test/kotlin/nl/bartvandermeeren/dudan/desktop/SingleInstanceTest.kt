@@ -12,6 +12,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class SingleInstanceTest {
@@ -42,13 +43,20 @@ class SingleInstanceTest {
     @Test
     fun eachAccountAndProfileIsADudanOfItsOwn() {
         val installed = SingleInstance.identityOf("Bart", null)
-        val profile = SingleInstance.identityOf("Bart", "E:/tmp/dudan-dev")
+        val folder = File("build", "dudan-dev")
+        val profile = SingleInstance.identityOf("Bart", folder.path)
         assertTrue(profile != installed)
         assertTrue(SingleInstance.identityOf("Sanne", null) != installed)
         // The same folder, written another way, is the same profile, and a blank one is none.
-        assertTrue(profile == SingleInstance.identityOf("bart", "e:\\TMP\\dudan-dev"))
+        assertTrue(profile == SingleInstance.identityOf("bart", folder.absolutePath.uppercase()))
         assertTrue(installed == SingleInstance.identityOf("Bart", " "))
         assertTrue(SingleInstance.portFor(installed) in 48652 until 49652)
+    }
+
+    @Test
+    fun aWindowsProfileIsTheSameWithEitherSlash() {
+        assumeTrue(HostOs.current == HostOs.Windows)
+        assertTrue(SingleInstance.identityOf("Bart", "E:/tmp/dudan-dev") == SingleInstance.identityOf("bart", "e:\\TMP\\dudan-dev"))
     }
 
     @Test
