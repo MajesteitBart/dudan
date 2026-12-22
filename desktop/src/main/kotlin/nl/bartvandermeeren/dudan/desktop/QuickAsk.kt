@@ -67,6 +67,7 @@ import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.TurnOrigin
 import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.desktop.res.*
+import nl.bartvandermeeren.dudan.live.knownCall
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Notice
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
@@ -193,13 +194,14 @@ class QuickAsk(
         const val HIDE_MS = 350L
     }
 
-    /** Calls in this chat. An unsent question waits in its prompt bar. */
+    /** Calls in this chat. The main window only leaves its own chat, and gets an unsent question, once the call starts. */
     fun call(showMain: () -> Unit) {
+        val id = sessionId
         val question = text
-        vm.openSession(sessionId)
-        if (question.isNotBlank()) vm.composerText = question
         close()
-        vm.calls.dial(showMain) { sessionId }
+        vm.calls.dial(showMain) {
+            vm.openForCall(id).also { if (it == id && question.isNotBlank()) vm.composerText = question }
+        }
     }
 
     /** Hands the chat to the main window, as the overlay hands off to the full app. */
@@ -261,7 +263,7 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(start = 6.dp)) {
             DudanMark(size = 26.dp, working = conversation.isBusy, halo = true)
             Text(settings.assistantName, style = MaterialTheme.typography.titleSmall, color = Palette.TextPrimary, modifier = Modifier.weight(1f))
-            vm.calls.known(settings.server)?.let { live ->
+            knownCall(vm)?.let { live ->
                 PlainIconButton(Icons.Rounded.Call, stringResource(Res.string.desktop_call_dial, live.agent.ifBlank { settings.assistantName }),
                     onClick = onCall, size = 36.dp, iconSize = 18.dp)
             }

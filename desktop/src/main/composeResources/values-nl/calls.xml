@@ -19,4 +19,5 @@
     <string name="desktop_call_speaker">Luidspreker</string>
     <string name="desktop_call_tray_mute">Microfoon dempen</string>
     <string name="desktop_call_tray_unmute">Microfoon aanzetten</string>
+    <string name="desktop_call_device_failed">Dat apparaat werkte niet. Het gesprek gaat door via een ander.</string>
 </resources>

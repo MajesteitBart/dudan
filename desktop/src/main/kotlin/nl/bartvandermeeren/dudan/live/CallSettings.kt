@@ -6,7 +6,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.CancellationException
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.HermesApi
@@ -50,16 +49,7 @@ internal fun CallSettings(vm: MainViewModel, settings: AppSettings) {
     if (settings.harness != Harness.Booper || !settings.isConfigured) return
     val server = settings.server
     val prefs by vm.prefs.collectAsState()
-    LaunchedEffect(server) {
-        if (vm.calls.known(server) == null) try {
-            vm.calls.discover(server)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // The other settings still work offline.
-        }
-    }
-    val live = vm.calls.known(server)
+    val live = knownCall(vm)
     val account = remember(server) { server.placementAccount() }
     val approved = account in prefs.callApprovals
     if (live == null && !approved) return

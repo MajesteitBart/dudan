@@ -28,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -58,6 +59,7 @@ import java.awt.event.MouseEvent
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import nl.bartvandermeeren.dudan.desktop.res.*
+import nl.bartvandermeeren.dudan.live.knownCall
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.components.DudanIcons
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
@@ -134,7 +136,7 @@ fun TrayMenuWindow(
     val session by vm.live.conversation.state.collectAsState()
     val running = vm.calls.current
     val callState = running?.state?.collectAsState()?.value?.takeUnless { it.finished }
-    val offered = vm.calls.known(settings.server)
+    val offered = knownCall(vm)
     val call = when {
         running != null && callState != null -> TrayCall(running.name, callState.muted.takeIf { callState.connectedAt != null }, onCall,
             running::toggleMute) { running.end() }
@@ -145,9 +147,15 @@ fun TrayMenuWindow(
     val cardHeight = BaseMenuHeight + MenuItemHeight * extraRows
     val size = DpSize(MenuWidth + MenuMargin * 2, cardHeight + MenuMargin * 2)
     val position = remember(at, extraRows) { menuPosition(at, size) }
+    val dialog = rememberDialogState(position = position, size = size)
+    // A call can connect, or a server answer, while the menu is open.
+    LaunchedEffect(position, size) {
+        dialog.size = size
+        dialog.position = position
+    }
     DialogWindow(
         onCloseRequest = onDismiss,
-        state = rememberDialogState(position = position, size = size),
+        state = dialog,
         title = "dudan",
         undecorated = true,
         transparent = true,

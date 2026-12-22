@@ -61,7 +61,6 @@ internal fun CallAction(vm: MainViewModel) {
             onClick = { calls.showWindow?.invoke() }, size = 44.dp, iconSize = 22.dp, tint = Palette.Success)
         return
     }
-    val session by vm.currentId.collectAsState()
     val shown = LocalWindowShown.current
     val server = settings.server
     LaunchedEffect(server, shown) {
@@ -77,7 +76,7 @@ internal fun CallAction(vm: MainViewModel) {
     val live = calls.known(server) ?: return
     val name = live.agent.ifBlank { settings.assistantName }
     PlainIconButton(Icons.Rounded.Call, stringResource(Res.string.desktop_call_dial, name),
-        onClick = { calls.dial(showMain = {}) { session } }, size = 44.dp, iconSize = 22.dp)
+        onClick = { calls.dial(showMain = {}) { vm.currentId.value } }, size = 44.dp, iconSize = 22.dp)
 }
 
 /** The first call on a connection explains the cost. Calls from the overlay, tray and shortcut land here too. */
@@ -86,8 +85,6 @@ internal fun CallPrompt(vm: MainViewModel) {
     val calls = vm.calls
     val offer = calls.offer ?: return
     val settings by vm.settings.collectAsState()
-    val session by vm.currentId.collectAsState()
-    LaunchedEffect(offer, session) { if (offer.session != session) calls.offer = null }
     val name = offer.capability.agent.ifBlank { settings.assistantName }
     var save by remember(offer) { mutableStateOf(false) }
     GlassDialog(
@@ -110,10 +107,28 @@ internal fun CallPrompt(vm: MainViewModel) {
         confirmButton = {
             Button({
                 calls.offer = null
-                calls.begin(offer.server, offer.session, offer.capability, save)
+                calls.begin(offer.server, offer.session(), offer.capability, save)
             }) { Text(stringResource(Res.string.desktop_call_start)) }
         },
     )
+}
+
+/** What the server offers, asked here when the main window hasn't yet, as after starting offline. */
+@Composable
+internal fun knownCall(vm: MainViewModel): LiveCapability? {
+    val settings by vm.settings.collectAsState()
+    val server = settings.server
+    LaunchedEffect(server) {
+        if (!settings.isConfigured || settings.harness != Harness.Booper || vm.calls.known(server) != null) return@LaunchedEffect
+        try {
+            vm.calls.discover(server)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Everything besides calling still works offline.
+        }
+    }
+    return vm.calls.known(server)
 }
 
 @Composable
@@ -139,14 +154,14 @@ internal fun CallWindow(vm: MainViewModel, showMain: () -> Unit) {
         DudanSurface(vm, remember { OverlayHost() }) {
             CallPanel(
                 call,
-                audio = CallAudioPicker(prefs.callAudio, ::callDevices) { calls.useAudio(call, it) },
+                audio = CallAudioPicker(prefs.callAudio, ::callDevices, { calls.useMicrophone(call, it) }, { calls.useSpeaker(call, it) }),
                 voice = { CallVoiceRow(vm, server, call.capability, duringCall = true) },
             ) { asked ->
                 // Only take the screen when the user was looking at the call.
                 val front = asked || window.isFocused
                 calls.dismiss(call)
                 if (front) {
-                    vm.openSession(call.session)
+                    vm.openForCall(call.session)
                     showMain()
                 }
             }
@@ -154,7 +169,8 @@ internal fun CallWindow(vm: MainViewModel, showMain: () -> Unit) {
     }
 }
 
-internal class CallAudioPicker(val current: CallAudio, val devices: suspend () -> CallDevices, val choose: (CallAudio) -> Unit)
+internal class CallAudioPicker(val current: CallAudio, val devices: suspend () -> CallDevices,
+                               val microphone: (String) -> Unit, val speaker: (String) -> Unit)
 
 @Composable
 internal fun CallPanel(
@@ -298,13 +314,9 @@ private fun AudioDevices(audio: CallAudioPicker, close: () -> Unit) {
                 val devices = found
                 if (devices == null) LinearProgressIndicator()
                 else {
-                    DeviceGroup(stringResource(Res.string.desktop_live_microphone), devices.microphones, audio.current.microphone) {
-                        audio.choose(audio.current.copy(microphone = it))
-                    }
+                    DeviceGroup(stringResource(Res.string.desktop_live_microphone), devices.microphones, audio.current.microphone, audio.microphone)
                     Spacer(Modifier.height(10.dp))
-                    DeviceGroup(stringResource(Res.string.desktop_call_speaker), devices.speakers, audio.current.speaker) {
-                        audio.choose(audio.current.copy(speaker = it))
-                    }
+                    DeviceGroup(stringResource(Res.string.desktop_call_speaker), devices.speakers, audio.current.speaker, audio.speaker)
                 }
             }
         },
@@ -319,7 +331,7 @@ private fun DeviceGroup(title: String, names: List<String>, chosen: String, choo
     Text(title, style = MaterialTheme.typography.labelLarge, color = Palette.TextSecondary)
     Column(Modifier.selectableGroup()) {
         (listOf("") + names).forEach { name ->
-            Row(Modifier.fillMaxWidth().selectable(selected == name, role = Role.RadioButton) { if (selected != name) choose(name) }
+            Row(Modifier.fillMaxWidth().selectable(selected == name, role = Role.RadioButton) { choose(name) }
                 .heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
                 RadioButton(selected == name, null)
                 Spacer(Modifier.width(10.dp))
@@ -379,7 +391,8 @@ private fun CallNotice.message() = when (this) {
     CallNotice.NoPicture -> Res.string.call_without_image
     CallNotice.Stopped -> Res.string.call_stopped
     CallNotice.StopFailed -> Res.string.call_stop_error
-    else -> Res.string.call_denied
+    CallNotice.AudioRoute -> Res.string.desktop_call_device_failed
+    CallNotice.Refused -> Res.string.call_denied
 }
 
 @Composable

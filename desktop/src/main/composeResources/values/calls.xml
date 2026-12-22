@@ -19,4 +19,5 @@
     <string name="desktop_call_speaker">Speaker</string>
     <string name="desktop_call_tray_mute">Mute microphone</string>
     <string name="desktop_call_tray_unmute">Unmute microphone</string>
+    <string name="desktop_call_device_failed">That device didn’t work. The call goes on with another one.</string>
 </resources>

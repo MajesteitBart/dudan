@@ -52,7 +52,7 @@ Choose a voice in that first confirmation or under **Settings > Voices > Live vo
 
 Wait for **Connected**, then speak. Calls use the Windows default microphone and speaker. **Audio** switches either one during the call and remembers it for the next. If that device is unplugged at the next call, dudan uses the Windows default. Choose **Share screen**, select a window or display, and click **Share**. Ask Clark about what you see. **Camera** lets you select a webcam instead. Each call starts with both off. Switching sources replaces the previous picture. Sharing gives Clark a view without mouse or keyboard access.
 
-**Stop sharing** keeps voice connected. **Mute** silences your microphone. Minimizing the window keeps the call running and billable. Click the phone again to bring it back, or mute and hang up from the tray icon's menu. **Hang up** ends the call and returns you to the chat. If a lookup needs a saved picture, review the image before sending it or continue without one.
+**Stop sharing** keeps voice connected. **Mute** silences your microphone. Minimizing the window keeps the call running and billable. Click the phone again to bring it back, or mute and hang up from the tray icon's menu. **Hang up** in the call window ends the call and returns you to the chat. Hanging up from the tray leaves the app you're using in front. If a lookup needs a saved picture, review the image before sending it or continue without one.
 
 ## Attach a screen replay
 

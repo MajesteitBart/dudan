@@ -14,10 +14,12 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
+import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.placementAccount
 import nl.bartvandermeeren.dudan.desktop.CallAudio
 import nl.bartvandermeeren.dudan.desktop.DesktopSettings
+import nl.bartvandermeeren.dudan.desktop.QuickAsk
 import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.shot
@@ -26,6 +28,7 @@ import nl.bartvandermeeren.dudan.ui.DudanRoot
 import nl.bartvandermeeren.dudan.ui.DudanSurface
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
+import nl.bartvandermeeren.dudan.ui.components.Attachment
 import nl.bartvandermeeren.dudan.ui.components.OverlayHost
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -141,7 +144,8 @@ class WindowsCallTest {
                 setContent {
                     DudanSurface(vm, overlay) {
                         CallPanel(call, sources = { listOf(display, window) },
-                            audio = CallAudioPicker(audio, { CallDevices(listOf("Desk mic"), listOf("Headset", "Screen")) }) { audio = it }) { returned = true }
+                            audio = CallAudioPicker(audio, { CallDevices(listOf("Desk mic"), listOf("Headset", "Screen")) },
+                                { audio = audio.copy(microphone = it) }, { audio = audio.copy(speaker = it) })) { returned = true }
                     }
                 }
                 runOnIdle { call.begin(fake); call.event(MediaEvent.TransportUp) }
@@ -155,6 +159,8 @@ class WindowsCallTest {
                 shot("windows-call-audio")
                 assertEquals(CallAudio(speaker = "Headset"), audio)
                 onNodeWithText("Done").performClick()
+                runOnIdle { call.notice(CallNotice.AudioRoute) }
+                waitForText("That device didn’t work", timeout = 3_000)
                 onNodeWithText("Share screen").performClick()
                 waitForText(window.label)
                 onNodeWithText("Share").assertIsNotEnabled()
@@ -201,13 +207,14 @@ class WindowsCallTest {
         val profile = Files.createTempDirectory("dudan-call-voice").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         val opened = java.util.concurrent.LinkedBlockingQueue<String>()
+        val voices = java.util.concurrent.atomic.AtomicReference(""""coral","marin"""")
         val mock = MockWebServer()
         mock.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.requestUrl!!.encodedPath
                 return when {
                     path == "/v1/capabilities" -> MockResponse().setBody(
-                        """{"features":{"live":{"version":1,"transport":"webrtc","agent":"Robin","voices":["coral","marin"]}}}""")
+                        """{"features":{"live":{"version":1,"transport":"webrtc","agent":"Robin","voices":[${voices.get()}]}}}""")
                     path.endsWith("/live") && request.method == "POST" -> {
                         opened.add(path + " " + request.body.readUtf8())
                         MockResponse().setResponseCode(429).setBody("{}")
@@ -240,13 +247,12 @@ class WindowsCallTest {
                 assertEquals(1, asked.get())
                 assertTrue(opened.isEmpty())
                 val offer = calls.offer!!
-                assertEquals(vm.currentId.value, offer.session)
-                runOnIdle { calls.offer = null; calls.begin(offer.server, offer.session, offer.capability, true) }
+                runOnIdle { calls.offer = null; calls.begin(offer.server, offer.session(), offer.capability, true) }
                 val first = started()!!
-                assertTrue(first, offer.session in first && "\"voice\":\"coral\"" in first && "\"language\":\"nl\"" in first)
+                assertTrue(first, vm.currentId.value in first && "\"voice\":\"coral\"" in first && "\"language\":\"nl\"" in first)
                 waitUntil(timeoutMillis = 10_000) { calls.current?.state?.value?.phase == CallPhase.Ended && account in store.prefs.value.callApprovals }
                 // A voice the server dropped falls back to its default.
-                runBlocking { store.setCallVoice(account, "retired") }
+                voices.set(""""marin"""")
                 runOnIdle { calls.dismiss(calls.current!!); calls.dialNew { asked.incrementAndGet() } }
                 val second = started()!!
                 assertFalse(second, "\"voice\"" in second)
@@ -258,6 +264,67 @@ class WindowsCallTest {
             profile.deleteRecursively()
             Locale.setDefault(previous)
         }
+    }
+
+    @Test
+    fun callingKeepsWhatTheUserWasWriting() {
+        assumeTrue(System.getProperty("os.name").startsWith("Windows"))
+        val previous = Locale.getDefault()
+        Locale.setDefault(Locale.US)
+        val profile = Files.createTempDirectory("dudan-call-draft").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val mock = MockWebServer()
+        mock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = MockResponse().setBody(
+                if (request.requestUrl!!.encodedPath == "/v1/capabilities")
+                    """{"features":{"live":{"version":1,"transport":"webrtc","agent":"Robin"}}}""" else """{"data":[]}""")
+        }
+        try {
+            mock.start(InetAddress.getByName("127.0.0.1"), 0)
+            val store = DesktopSettings(profile)
+            runBlocking { store.saveSetup("http://127.0.0.1:${mock.port}", "test-credential", "Alex", "Robin", Harness.Booper) }
+            val vm = MainViewModel(store, scope)
+            val photo = Attachment(7, image = PreparedImage(byteArrayOf(1), "data:image/png;base64,AQ=="))
+            runDesktopComposeUiTest(width = 900, height = 700) {
+                setContent { DudanRoot(vm, OverlayHost(), ChatHostActions(onPickImages = {}, onScreenshot = {}), false) }
+                val written = vm.currentId.value
+                val quick = runOnIdle { QuickAsk(vm, scope) { null }.apply { newQuestion(); text = "Quick thought" } }
+                runOnIdle { vm.composerText = "Unsent plan"; vm.attachments.add(photo); quick.call {} }
+                waitForText("Call Robin?")
+                onNodeWithText("Cancel").performClick()
+                runOnIdle {
+                    assertEquals(listOf(written, "Unsent plan"), listOf(vm.currentId.value, vm.composerText))
+                    assertEquals(listOf(photo), vm.attachments.toList())
+                    quick.call {}
+                }
+                waitUntil(timeoutMillis = 10_000) { vm.calls.offer != null }
+                runOnIdle {
+                    assertEquals(quick.sessionId, vm.calls.offer!!.session())
+                    assertEquals(listOf(quick.sessionId, "Quick thought"), listOf(vm.currentId.value, vm.composerText))
+                    vm.calls.offer = null
+                    vm.newChat()
+                    assertEquals(listOf(written, "Unsent plan"), listOf(vm.currentId.value, vm.composerText))
+                    assertEquals(listOf(photo), vm.attachments.toList())
+                }
+            }
+        } finally {
+            scope.cancel()
+            mock.shutdown()
+            profile.deleteRecursively()
+            Locale.setDefault(previous)
+        }
+    }
+
+    /** A device can fail after the old stream stopped. The call must come back on one that works. */
+    @Test
+    fun aFailedDeviceFallsBackToSound() {
+        val tried = mutableListOf<String>()
+        fun switch(vararg broken: String) = firstWorking("New headset", "Desk") { tried += it; check(it !in broken) }
+        assertEquals("New headset", switch())
+        assertEquals("Desk", switch("New headset"))
+        assertEquals("", switch("New headset", "Desk"))
+        assertNull(switch("New headset", "Desk", ""))
+        assertEquals(listOf("New headset", "New headset", "Desk", "New headset", "Desk", "", "New headset", "Desk", ""), tried)
     }
 
     private class TestCall : CallPeer, CallResources, CallApi {

@@ -149,9 +149,10 @@ internal fun startDesktop() {
             onDispose { shortcut?.stop() }
         }
         val callKeys = prefs.shortcut(ShortcutAction.Call)
-        val recordingCall = vm.recording == ShortcutAction.Call
-        DisposableEffect(callKeys, recordingCall) {
-            val shortcut = callKeys?.takeUnless { recordingCall }
+        // Any recording lets go of these keys: pressing them to try another action must not start a paid call.
+        val recording = vm.recording != null
+        DisposableEffect(callKeys, recording) {
+            val shortcut = callKeys?.takeUnless { recording }
                 ?.let { GlobalShortcut(it.winModifiers, it.key.win) { vm.calls.dialNew(::showMain) } }
             vm.calls.shortcutTaken = shortcut != null && !shortcut.start()
             onDispose { shortcut?.stop() }

@@ -256,17 +256,34 @@ class MainViewModel internal constructor(
         val id = engine.startNew(ModelProfile.Assistant)
         val origin = TurnOrigin(TurnOrigin.Surface.Assistant, screenshot = true, device = TurnOrigin.Device.Desktop)
         if (!engine.send(id, prompt, listOf(image), origin = origin)) return false
-        val previous = _currentId.value
-        if (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous)) {
-            parked[previous] = ParkedDraft(composerText, attachments.toList())
-            attachments.clear() // Keep uploaded files owned by the parked draft.
-        }
+        parkDraft()
         closeSearch()
         chatFilter = null
         followThreadLink(id)
         voicePanel = false
         focusComposer = true
         return true
+    }
+
+    private fun parkDraft() {
+        val previous = _currentId.value
+        if (composerText.isNotEmpty() || attachments.isNotEmpty() || quotes.containsKey(previous)) {
+            parked[previous] = ParkedDraft(composerText, attachments.toList())
+            attachments.clear() // Keep uploaded files owned by the parked draft.
+        }
+    }
+
+    /**
+     * Opens the chat of a call, or a new one, and keeps what the user was still writing elsewhere. Leaving would
+     * cancel an upload or a message on its way out, so then the current chat stays. Returns the open chat.
+     */
+    internal fun openForCall(id: String? = null): String {
+        if (id != _currentId.value) {
+            if (preparingSend || uploadJobs.isNotEmpty()) return _currentId.value
+            parkDraft()
+        }
+        if (id == null) newChat() else openSession(id)
+        return _currentId.value
     }
 
     internal var onLiveBringToFront: (() -> Unit)? = null

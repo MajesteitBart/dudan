@@ -14,20 +14,21 @@ import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.placementAccount
 import nl.bartvandermeeren.dudan.desktop.CallAudio
+import nl.bartvandermeeren.dudan.desktop.DesktopSettings
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import okhttp3.OkHttpClient
 
-/** A call that waits for the user to approve its cost. */
-internal class CallOffer(val server: HermesApi.ServerConfig, val session: String, val capability: LiveCapability)
+/** A call that waits for the user to approve its cost. [session] opens its chat, so canceling leaves the user where they were. */
+internal class CallOffer(val server: HermesApi.ServerConfig, val capability: LiveCapability, val session: () -> String)
 
 /** Owned by the application so minimizing or changing chats never redials a paid call. */
 internal class DesktopCalls(
     private val vm: MainViewModel,
     private val scope: CoroutineScope,
     private val http: OkHttpClient,
-    private val media: (CallAudio, (MediaEvent) -> Unit) -> CallPeer = { audio, notify -> WindowsPeer(routes = audio, notify = notify) },
+    private val media: (CallAudio, (MediaEvent) -> Unit) -> CallPeer = { audio, notify -> WindowsPeer(remembered = audio, notify = notify) },
 ) {
     var current by mutableStateOf<LiveCall?>(null)
         private set
@@ -65,7 +66,7 @@ internal class DesktopCalls(
         val server = settings.server
         dialing = scope.launch {
             val live = try {
-                if (!settings.isConfigured || settings.harness != Harness.Booper) null else known(server) ?: discover(server)
+                if (!settings.isConfigured || settings.harness != Harness.Booper) null else discover(server)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -79,27 +80,29 @@ internal class DesktopCalls(
                 vm.notify(Res.string.call_unavailable)
                 return@launch
             }
-            val id = session()
-            if (server.placementAccount() in vm.prefs.value.callApprovals) begin(server, id, live, false)
+            if (server.placementAccount() in vm.prefs.value.callApprovals) begin(server, session(), live, false)
             else {
-                offer = CallOffer(server, id, live)
+                offer = CallOffer(server, live, session)
                 showMain()
             }
         }
     }
 
-    /** A call from the shortcut or the tray starts in a fresh chat, and keeps an unsent draft where it is. */
+    /** A call from the shortcut or the tray starts in a fresh chat. */
     fun dialNew(showMain: () -> Unit) = dial(showMain) {
         val here = vm.conversation.value
-        if (!here.isNew || here.messages.isNotEmpty()) vm.newChat()
+        if (!here.isNew || here.messages.isNotEmpty()) vm.openForCall()
         vm.currentId.value
     }
 
-    fun useAudio(call: LiveCall, audio: CallAudio) {
+    fun useMicrophone(call: LiveCall, name: String) = useDevice(call, { it.useMicrophone(name) }) { setCallMicrophone(name) }
+    fun useSpeaker(call: LiveCall, name: String) = useDevice(call, { it.useSpeaker(name) }) { setCallSpeaker(name) }
+
+    private fun useDevice(call: LiveCall, move: suspend (WindowsPeer) -> Boolean, save: suspend DesktopSettings.() -> Unit) {
         val media = peer as? WindowsPeer ?: return
         scope.launch {
             if (current !== call || call.state.value.finished) return@launch
-            if (media.route(audio)) vm.update { setCallAudio(audio) } else call.notice(CallNotice.AudioRoute)
+            if (move(media)) vm.update(save) else call.notice(CallNotice.AudioRoute)
         }
     }
 

@@ -274,7 +274,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         it.copy(callVoices = if (voice == null) it.callVoices - account else it.callVoices + (account to voice))
     }
     suspend fun setCallLanguage(value: String) = edit { it.copy(callLanguage = value) }
-    suspend fun setCallAudio(value: CallAudio) = edit { it.copy(callMicrophone = value.microphone, callSpeaker = value.speaker) }
+    suspend fun setCallMicrophone(name: String) = edit { it.copy(callMicrophone = name) }
+    suspend fun setCallSpeaker(name: String) = edit { it.copy(callSpeaker = name) }
 
     suspend fun setReadAloud(value: Boolean) = edit { it.copy(readAloud = value) }
     suspend fun setEnglishVoice(id: String) = edit { it.copy(englishVoice = Kokoro.voice(id).id) }
