@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import java.awt.event.KeyEvent as AwtKey
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 
 /**
  * A key a shortcut can use, with its AWT code (what Compose reports while dudan has the focus) and its
@@ -37,17 +38,21 @@ enum class ShortcutKey(val label: String, val awt: Int, val win: Int) {
     }
 }
 
-/** A key with its modifiers, as Settings shows and saves it: "Ctrl+Alt+Space". */
-data class KeyCombo(val key: ShortcutKey, val ctrl: Boolean = false, val alt: Boolean = false, val shift: Boolean = false) {
+/**
+ * A key with its modifiers, as it's saved: "Ctrl+Alt+Space", on every system. [alt] is a Mac's Option key.
+ * [meta] is its Command key and never the Windows key, which dudan ignores.
+ */
+data class KeyCombo(val key: ShortcutKey, val ctrl: Boolean = false, val alt: Boolean = false, val shift: Boolean = false, val meta: Boolean = false) {
     override fun toString(): String = buildString {
         if (ctrl) append("Ctrl+")
         if (alt) append("Alt+")
         if (shift) append("Shift+")
+        if (meta) append("Cmd+")
         append(key.label)
     }
 
-    fun matches(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean): Boolean =
-        key.awt == awtCode && this.ctrl == ctrl && this.alt == alt && this.shift == shift
+    fun matches(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean, meta: Boolean = false): Boolean =
+        key.awt == awtCode && this.ctrl == ctrl && this.alt == alt && this.shift == shift && this.meta == meta
 
     /** RegisterHotKey's modifier flags. */
     val winModifiers: Int
@@ -62,16 +67,18 @@ data class KeyCombo(val key: ShortcutKey, val ctrl: Boolean = false, val alt: Bo
             var ctrl = false
             var alt = false
             var shift = false
+            var meta = false
             while (true) {
                 when {
                     rest.startsWith("Ctrl+", ignoreCase = true) -> { ctrl = true; rest = rest.substring(5) }
                     rest.startsWith("Alt+", ignoreCase = true) -> { alt = true; rest = rest.substring(4) }
                     rest.startsWith("Shift+", ignoreCase = true) -> { shift = true; rest = rest.substring(6) }
+                    rest.startsWith("Cmd+", ignoreCase = true) -> { meta = true; rest = rest.substring(4) }
                     else -> break
                 }
             }
             val key = ShortcutKey.fromLabel(rest) ?: return null
-            return KeyCombo(key, ctrl, alt, shift)
+            return KeyCombo(key, ctrl, alt, shift, meta)
         }
     }
 }
@@ -104,9 +111,14 @@ enum class ShortcutAction(val id: String, val default: KeyCombo?, val global: Bo
 enum class ShortcutProblem { NeedsModifier, Reserved, InUse }
 
 object Shortcuts {
-    /** The combo each action has: its own when the user set one (none counts), else the default. */
-    fun resolve(saved: Map<String, String>): Map<ShortcutAction, KeyCombo?> =
-        ShortcutAction.entries.associateWith { action -> if (action.id in saved) KeyCombo.parse(saved.getValue(action.id)) else action.default }
+    /**
+     * The combo each action has: its own when the user set one (none counts), else the default. One with
+     * Command, in a profile that came from a Mac, is none on another system: no key there can press it.
+     */
+    fun resolve(saved: Map<String, String>, os: HostOs = HostOs.current): Map<ShortcutAction, KeyCombo?> =
+        ShortcutAction.entries.associateWith { action ->
+            if (action.id in saved) KeyCombo.parse(saved.getValue(action.id))?.takeUnless { it.meta && os != HostOs.MacOS } else action.default
+        }
 
     /**
      * Whether [combo] can do [action] next to the [current] shortcuts. Shortcuts that work while typing need

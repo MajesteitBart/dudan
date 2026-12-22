@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import java.awt.event.KeyEvent
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -8,6 +9,10 @@ import org.junit.Test
 
 class ShortcutsTest {
     private val defaults = Shortcuts.resolve(emptyMap())
+
+    /** Every way to hold the [names] down, as the saved form writes them: "", "Ctrl+", "Ctrl+Alt+" and so on. */
+    private fun prefixes(vararg names: String): List<String> =
+        names.fold(listOf("")) { made, name -> made + made.map { "$it$name+" } }
 
     @Test
     fun combosRoundTripThroughTheirSavedForm() {
@@ -21,6 +26,31 @@ class ShortcutsTest {
         assertEquals("Ctrl+Alt+Space", KeyCombo(ShortcutKey.Space, ctrl = true, alt = true).toString())
         assertNull(KeyCombo.parse(""))
         assertNull(KeyCombo.parse("Ctrl+Hyper"))
+    }
+
+    @Test
+    fun whatAWindowsProfileCanHoldReadsAndWritesTheSame() {
+        val seen = mutableSetOf<String>()
+        for (key in ShortcutKey.entries) for (prefix in prefixes("Ctrl", "Alt", "Shift")) {
+            val saved = prefix + key.label
+            val combo = KeyCombo.parse(saved)!!
+            assertEquals(saved, combo.toString())
+            assertEquals(KeyCombo(key, "Ctrl" in prefix, "Alt" in prefix, "Shift" in prefix), combo)
+            seen += saved
+        }
+        assertEquals(ShortcutKey.entries.size * 8, seen.size)
+        assertTrue("Num +" in seen && "Ctrl+Alt+Shift+Num -" in seen)
+    }
+
+    @Test
+    fun commandIsSavedLastAsCmd() {
+        for (key in ShortcutKey.entries) for (prefix in prefixes("Ctrl", "Alt", "Shift", "Cmd")) {
+            assertEquals(prefix + key.label, KeyCombo.parse(prefix + key.label).toString())
+        }
+        assertEquals("Shift+Cmd+U", KeyCombo(ShortcutKey.U, shift = true, meta = true).toString())
+        assertEquals("Alt+Cmd+Up", KeyCombo(ShortcutKey.Up, alt = true, meta = true).toString())
+        assertEquals("Shift+Cmd+U", KeyCombo.parse("cmd+shift+u").toString())
+        listOf("Cmd+", "Cmd+Hyper", "Cmd", "Meta+N", "Win+N", "⌘N").forEach { assertNull(it, KeyCombo.parse(it)) }
     }
 
     @Test
@@ -39,6 +69,15 @@ class ShortcutsTest {
         assertEquals(KeyCombo(ShortcutKey.N, ctrl = true, shift = true), resolved[ShortcutAction.NewChat])
         assertNull(resolved[ShortcutAction.ReadAloud])
         assertEquals(ShortcutAction.QuickAsk.default, resolved[ShortcutAction.QuickAsk])
+    }
+
+    @Test
+    fun aProfileFromAMacHasNoCommandShortcutsOnWindows() {
+        // As before Command could be saved, when this was unknown text. Its Ctrl+Alt alone must not reach RegisterHotKey.
+        val resolved = Shortcuts.resolve(mapOf("quick_ask" to "Ctrl+Alt+Cmd+Space", "new_chat" to "Cmd+T", "settle_chat" to "Ctrl+S"), HostOs.Windows)
+        assertNull(resolved[ShortcutAction.QuickAsk])
+        assertNull(resolved[ShortcutAction.NewChat])
+        assertEquals("Ctrl+S", resolved[ShortcutAction.SettleChat].toString())
     }
 
     @Test
@@ -74,5 +113,7 @@ class ShortcutsTest {
         assertTrue(combo.matches(KeyEvent.VK_U, ctrl = true, alt = false, shift = true))
         assertTrue(!combo.matches(KeyEvent.VK_U, ctrl = true, alt = false, shift = false))
         assertTrue(!combo.matches(KeyEvent.VK_U, ctrl = true, alt = true, shift = true))
+        assertTrue(!combo.matches(KeyEvent.VK_U, ctrl = true, alt = false, shift = true, meta = true))
+        assertTrue(!combo.copy(meta = true).matches(KeyEvent.VK_U, ctrl = true, alt = false, shift = true))
     }
 }
