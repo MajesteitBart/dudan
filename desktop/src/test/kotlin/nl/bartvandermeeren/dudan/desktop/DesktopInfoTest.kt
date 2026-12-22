@@ -27,6 +27,16 @@ class DesktopInfoTest {
         assertEquals("dudan" to "computer", DesktopInfo.appName(HostOs.Other) to DesktopInfo.computer(HostOs.Other))
     }
 
+    @Test
+    fun anInstalledAppShowsDudansOwnVersionAndAGradleRunSaysDev() {
+        assertEquals("0.2.10", DesktopInfo.version(HostOs.Windows, "0.2.10", null))
+        assertEquals("only a Mac app has a second number", "0.2.10", DesktopInfo.version(HostOs.Windows, "0.2.10", "9.9.9"))
+        assertEquals("a Mac app counts higher than dudan", "0.2.10", DesktopInfo.version(HostOs.MacOS, "1.2.10", "0.2.10"))
+        assertEquals("1.2.10", DesktopInfo.version(HostOs.MacOS, "1.2.10", " "))
+        assertEquals("a Gradle run on a Mac gets the real number too", "dev", DesktopInfo.version(HostOs.MacOS, null, "0.2.10"))
+        assertEquals("dev", DesktopInfo.version(HostOs.Windows, "", null))
+    }
+
     /** Through the app's own view model: the engine alone would say it's a Windows PC. */
     @Test
     fun aTurnTellsTheAgentWhichComputerItCameFrom() {
