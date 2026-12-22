@@ -62,16 +62,9 @@ If you choose Deny or close the dialog, setup opens and says that macOS didn't l
 
 ### Development profiles
 
-Every `DUDAN_HOME` gets an item of its own, and it stays behind when you delete the folder. `DUDAN_KEYCHAIN_SERVICE` gives the items of throwaway profiles another name, so you can't mix them up with the real one. Use the same name each time you start a profile, or it won't find its key.
+Every `DUDAN_HOME` gets an item of its own. Give each throwaway profile its own unique `DUDAN_KEYCHAIN_SERVICE`, such as `nl.bvdm.dudan.dev`, and use that name only for that profile, each time you start it. When you create the profile, write down that name and the new item's exact account, as Keychain Access shows them.
 
-Delete the item by its name and its account, while the folder is still there. The first command works out the account from the folder's path:
-
-```sh
-account="dudan/profile/v1:$(printf 'dudan/keychain/account/v1\0%s' "$(realpath /tmp/dudan-dev)" | shasum -a 256 | cut -c1-16)"
-security delete-generic-password -s nl.bvdm.dudan.dev -a "$account"
-```
-
-Always give the account. With only the name, `security` takes the first item it finds, and that can be another profile's.
+Removing the folder leaves the item behind. To remove the item too, quit dudan first. In Keychain Access, remove only the item that matches both the name and the account you wrote down. If you aren't sure, leave it in place. Without its key, the profile's encrypted data can't be read any more.
 
 The tests use a fake store. One test uses the real login keychain, and only when you ask for it. It opens no dialog and deletes its item again:
 
