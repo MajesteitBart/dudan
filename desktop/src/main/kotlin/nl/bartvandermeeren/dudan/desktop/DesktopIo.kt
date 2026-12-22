@@ -22,6 +22,9 @@ import java.net.Socket
 import javax.imageio.ImageIO
 import kotlin.concurrent.thread
 import nl.bartvandermeeren.dudan.chat.PreparedImage
+import nl.bartvandermeeren.dudan.desktop.platform.AppDirs
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
+import nl.bartvandermeeren.dudan.desktop.platform.realName
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
 
 /** The screen under the mouse pointer, at its full resolution. */
@@ -270,9 +273,11 @@ class SingleInstance(
         private const val SHOW = "dudan:show"
         private const val SHOWN = "dudan:shown"
 
-        internal fun defaultIdentity(): String = identityOf(
-            System.getProperty("user.name"), LiveTestLauncher.home?.path ?: System.getenv("DUDAN_HOME"),
-        )
+        internal fun defaultIdentity(): String {
+            val user = System.getProperty("user.name")
+            return if (HostOs.current == HostOs.Windows) identityOf(user, LiveTestLauncher.home?.path ?: System.getenv("DUDAN_HOME"))
+            else identityOf(user, AppDirs.current().profile)
+        }
 
         // A separate range also prevents contacting a stable instance on a hash collision.
         internal fun defaultPort(identity: String): Int = portFor(identity) + if (LiveTestLauncher.home != null) 1000 else 0
@@ -280,6 +285,13 @@ class SingleInstance(
         /** The Windows account and the DUDAN_HOME profile, if any; the same folder written another way is the same profile. */
         fun identityOf(user: String?, home: String?): String =
             user.orEmpty().lowercase() + "|" + home?.takeIf { it.isNotBlank() }?.let { java.io.File(it).absolutePath.lowercase() }.orEmpty()
+
+        /**
+         * Off Windows: the account and the folder itself, the default one too. A link to it or its path in DUDAN_HOME is
+         * the same profile, as it is for the login keychain. One that can't be followed keeps its path.
+         */
+        internal fun identityOf(user: String?, profile: java.io.File): String =
+            user.orEmpty().lowercase() + "|" + runCatching { realName(profile) }.getOrElse { profile.absolutePath }
 
         /** One of a thousand ports from the fixed one up, picked by [identity]. */
         fun portFor(identity: String): Int = PORT + Math.floorMod(identity.hashCode(), 1000)
