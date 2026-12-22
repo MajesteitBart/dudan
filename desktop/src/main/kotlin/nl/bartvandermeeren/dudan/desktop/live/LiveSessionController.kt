@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import nl.bartvandermeeren.dudan.desktop.DesktopSettings
 import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.desktop.liveText
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
@@ -61,7 +62,7 @@ class LiveSessionController(
     jevSelector: JevTargetSelector? = null,
     diagnosticsDir: File? = null,
     researchClient: OkHttpClient? = null,
-    private val cueModelDir: File? = System.getProperty("jpackage.app-path")?.let { File(File(it).parentFile, "app/live-asr") },
+    private val cueModelDir: File? = System.getProperty("jpackage.app-path")?.let { speechModelDir(File(it), DesktopSettings.voicesDir()) },
 ) {
     private val diagnostics = diagnosticsDir?.let { LiveDiagnostics(scope, it) }
     internal val debugTrace = diagnosticsDir?.let { LiveTrace(scope, it) }

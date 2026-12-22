@@ -282,4 +282,20 @@ class LocalRealtimeSpeechTest {
             assertTrue(p.audio.isEmpty())
         }
     }
+
+    @Test
+    fun theModelSurvivesAnUpdateOutsideTheInstalledApp() {
+        val root = java.nio.file.Files.createTempDirectory("dudan-model").toFile()
+        try {
+            val exe = java.io.File(root, "dudan/dudan.exe")
+            val voices = java.io.File(root, "dudan-voices")
+            assertNull(speechModelDir(exe, voices))
+            val kept = java.io.File(voices, "live-asr").apply { mkdirs() }
+            assertEquals(kept, speechModelDir(exe, voices))
+            val bundled = java.io.File(root, "dudan/app/live-asr").apply { mkdirs() }
+            assertEquals(bundled, speechModelDir(exe, voices))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }
