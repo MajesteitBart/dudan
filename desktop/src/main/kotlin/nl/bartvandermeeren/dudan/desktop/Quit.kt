@@ -111,6 +111,11 @@ internal fun followSystem(quit: () -> Unit, reopen: () -> Unit) {
     desktopFor(Desktop.Action.APP_EVENT_REOPENED)?.addAppEventListener(AppReopenedListener { reopen() })
 }
 
+/** On macOS a window comes to the front of its own app only, so behind another app dudan has to ask for the foreground too. */
+internal fun askForeground() {
+    desktopFor(Desktop.Action.APP_REQUEST_FOREGROUND)?.requestForeground(false)
+}
+
 /** Java calls it on the UI thread, and performQuit ends the process right there. */
 internal fun quitHandler(quit: () -> Unit) = QuitHandler { _, response ->
     quit()

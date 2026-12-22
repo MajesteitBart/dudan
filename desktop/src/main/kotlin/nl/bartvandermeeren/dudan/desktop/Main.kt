@@ -105,6 +105,7 @@ internal fun startDesktop() {
 
         fun showMain() {
             mainVisible = true
+            askForeground()
             (mainWindow as? java.awt.Frame)?.let { if (it.extendedState and java.awt.Frame.ICONIFIED != 0) it.extendedState = java.awt.Frame.NORMAL }
             mainWindow?.toFront()
             mainWindow?.requestFocus()
