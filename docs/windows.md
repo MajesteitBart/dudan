@@ -158,7 +158,7 @@ Building on Windows takes JDK 17 and Rust with the MSVC toolchain, because Gradl
 ./gradlew :desktop:test                      # unit tests
 ```
 
-`packageMsi` bundles a Java runtime and downloads the WiX toolset the first time. The build fetches sherpa-onnx's JVM and Windows jars into `desktop/libs` once, checked against their SHA-256. The version is `packageVersion` in `desktop/build.gradle.kts`. Dudan Live Test, built with `desktop/packaging/build-live-test.ps1`, is a separate app with its own profile, but both share one version sequence. Give every new build of either app the next number, so the higher number is always the newer code.
+`packageMsi` bundles a Java runtime and downloads the WiX toolset the first time. The build fetches sherpa-onnx's JVM and Windows jars into `desktop/libs` once. Every build checks their SHA-256 and replaces a damaged one. The version is `packageVersion` in `desktop/build.gradle.kts`. Dudan Live Test, built with `desktop/packaging/build-live-test.ps1`, is a separate app with its own profile, but both share one version sequence. Give every new build of either app the next number, so the higher number is always the newer code.
 
 ### Publish a release
 

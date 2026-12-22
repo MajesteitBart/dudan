@@ -12,7 +12,7 @@ It has run on one Mac so far, on 22 December 2026: macOS 27.3 on Apple silicon w
 
 What you would miss:
 
-- Reading aloud, Dudan Live, the voice inbox and screen replay are left out. `desktop/platform/PlatformFeatures.kt` says which system has them.
+- Dudan Live, the voice inbox and screen replay are left out. `desktop/platform/PlatformFeatures.kt` says which system has them.
 - Calls with Clark and the video you share in them are left out too, with their buttons, tray rows, shortcut and settings. dudan doesn't ask the server whether it offers calls.
 
 ## Start it today
@@ -41,7 +41,7 @@ Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 | Light or dark theme | `desktop/platform/SystemAppearance.kt`, `desktop/Main.kt` | Follows macOS within about five seconds. Reduce transparency and Increase contrast in macOS also turn on solid panels. The title bar, menus and file dialogs follow macOS and not dudan's own theme, so Light in dudan on a dark Mac has a dark title bar. Using dudan's saved theme for them is a possible later step. |
 | Show in folder | `desktop/platform/FileReveal.kt` | Reads **Show in Finder** and selects the file with `open -R`. |
 | Screenshots | `desktop/DesktopIo.kt` | Uses Java's `Robot`. macOS asks for Screen Recording permission. |
-| Read aloud | `desktop/build.gradle.kts` | Left out. The build downloads only the Windows speech library. sherpa-onnx 1.13.8 also publishes `osx-aarch64` and `osx-x64` jars. Pin their SHA-256 too. |
+| Read aloud | `desktop/build.gradle.kts`, `voice/` | On. The build fetches sherpa-onnx's library for your Mac into `desktop/libs` and checks its SHA-256. The voices are separate: download them in **Settings > Voices**, 350 MB for English and 401 MB for Dutch and other languages. Nobody has listened to them on a Mac yet. |
 | Installer | `desktop/build.gradle.kts` | Only builds an MSI. Add a DMG target and an `.icns` icon. |
 | Quitting and the Dock | `desktop/Quit.kt` | Cmd+Q, **Quit** in the Dock and logging out do what **Quit dudan** in the menu does, so drafts are saved. A click on the Dock icon shows the window again. dudan asks macOS for the foreground, which Windows doesn't need. |
 | Voice inbox and screen replay | `desktop/VoiceInbox.kt`, `desktop/ScreenReplay.kt`, `desktop/VoiceReplayClient.kt` | Left out. They connect to Windows apps through DPAPI and `%LOCALAPPDATA%`. |
@@ -80,7 +80,7 @@ The tests use a fake store. One test uses the real login keychain, and only when
 
 1. **Start, connect and chat.** Done.
 2. **Feel at home.** Done.
-3. **Read aloud and a DMG.** Sharing the DMG with others without a Gatekeeper warning takes an Apple Developer account for signing and notarization.
+3. **Read aloud and a DMG.** Reading aloud is in and needs a listening test. Sharing the DMG with others without a Gatekeeper warning takes an Apple Developer account for signing and notarization.
 4. **Dudan Live.** Open an issue first. This is by far the largest part and the Windows version still changes often.
 
 Put each platform difference behind a small interface with a Windows and a macOS version. Existing Windows profiles must keep opening after the change. Ask the maintainer to check Windows before merging if you don't have a PC.
