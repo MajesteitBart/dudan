@@ -51,6 +51,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import java.awt.image.BufferedImage
@@ -66,6 +67,7 @@ import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.TurnOrigin
 import nl.bartvandermeeren.dudan.data.ModelProfile
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.live.knownCall
 import nl.bartvandermeeren.dudan.ui.MainViewModel
@@ -248,7 +250,7 @@ class QuickAsk(
  * apps behind it, holding [QuickAskPanel]. Sheets open over it in [overlay].
  */
 @Composable
-fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpenInApp: () -> Unit, onCall: () -> Unit = {}) {
+fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpenInApp: () -> Unit, onCall: () -> Unit = {}, os: HostOs = HostOs.current) {
     val settings by vm.settings.collectAsState()
     val prefs by vm.prefs.collectAsState()
     val links = remember(vm, onOpenInApp) {
@@ -264,7 +266,7 @@ fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpe
         CompositionLocalProvider(LocalOverlayHost provides overlay, LocalUriHandler provides links, LocalProfileDir provides vm.store.dir) {
             val shape = RoundedCornerShape(28.dp)
             Box(Modifier.fillMaxWidth().clip(shape).background(Palette.SheetSolid).border(GlassDefaults.Border, shape)) {
-                QuickAskPanel(quick, vm, onOpenInApp, onCall)
+                QuickAskPanel(quick, vm, onOpenInApp, onCall, os)
             }
             overlay.Layers()
         }
@@ -273,13 +275,16 @@ fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpe
 
 /** The quick question's content: the prompt bar, Ask about screen, and the answer above it. */
 @Composable
-fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, onCall: () -> Unit = {}) {
+fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, onCall: () -> Unit = {}, os: HostOs = HostOs.current) {
     val settings by vm.settings.collectAsState()
     val conversation by remember(quick.sessionId) { quick.conversation }.collectAsState()
     val speakingId by vm.speaker.speakingId.collectAsState()
     val saves = rememberAttachmentSaves()
     val focus = remember { FocusRequester() }
-    LaunchedEffect(quick.openings) { runCatching { focus.requestFocus() } }
+    // The prompt bar makes its field during the first layout. Asked before that, as effects are, nothing takes the focus.
+    // Only a Mac waits for it so far: the change hasn't been tried on Windows.
+    var laidOut by remember { mutableStateOf(os != HostOs.MacOS) }
+    LaunchedEffect(quick.openings, laidOut) { if (laidOut) runCatching { focus.requestFocus() } }
     val messages = conversation.messages
     val listState = rememberLazyListState()
     val last = messages.lastOrNull()
@@ -351,6 +356,7 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
             onSend = quick::send,
             onStop = quick::stop,
             focusRequester = focus,
+            modifier = Modifier.onPlaced { laidOut = true },
             modelPicker = {
                 if (shot != null) ScreenChip(attached = quick.attachScreen, onClick = { quick.attachScreen = !quick.attachScreen })
             },

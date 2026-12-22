@@ -1,5 +1,9 @@
 package nl.bartvandermeeren.dudan.desktop
 
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.runDesktopComposeUiTest
 import java.awt.Color
 import java.awt.image.BufferedImage
 import java.io.File
@@ -14,7 +18,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.ui.MainViewModel
+import nl.bartvandermeeren.dudan.ui.components.OverlayHost
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -200,5 +206,15 @@ class QuickAskTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    /** The field is only there after the first layout, and what asks for the cursor before that asks in vain. */
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun onAMacTheFieldHasTheCursorAsItOpens() = runDesktopComposeUiTest(width = 720, height = 560) {
+        val vm = MainViewModel(DesktopSettings(dir), scope)
+        val quick = runOnUiThread { QuickAsk(vm, scope, grab = { null }).apply { open() } }
+        setContent { QuickAskCard(quick, vm, OverlayHost(), onOpenInApp = {}, os = HostOs.MacOS) }
+        onNode(hasSetTextAction()).assertIsFocused()
     }
 }
