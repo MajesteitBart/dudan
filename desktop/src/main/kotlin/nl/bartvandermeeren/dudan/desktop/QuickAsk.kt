@@ -78,6 +78,7 @@ import androidx.compose.material3.TextButton
 import kotlinx.coroutines.delay
 import nl.bartvandermeeren.dudan.ui.chat.AssistantMessageItem
 import nl.bartvandermeeren.dudan.ui.chat.BackgroundResultItem
+import nl.bartvandermeeren.dudan.ui.chat.LocalProfileDir
 import nl.bartvandermeeren.dudan.ui.chat.OutboundAttachments
 import nl.bartvandermeeren.dudan.ui.chat.rememberAttachmentSaves
 import nl.bartvandermeeren.dudan.ui.chat.UserMessageItem
@@ -239,7 +240,7 @@ fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpe
         )
     }
     DudanTheme(settings.reduceTransparency, Accent.from(settings.accent), Sky.from(settings.sky), prefs.textScale, settings.harness, settings.themeMode) {
-        CompositionLocalProvider(LocalOverlayHost provides overlay, LocalUriHandler provides links) {
+        CompositionLocalProvider(LocalOverlayHost provides overlay, LocalUriHandler provides links, LocalProfileDir provides vm.store.dir) {
             val shape = RoundedCornerShape(28.dp)
             Box(Modifier.fillMaxWidth().clip(shape).background(Palette.SheetSolid).border(GlassDefaults.Border, shape)) {
                 QuickAskPanel(quick, vm, onOpenInApp, onCall)

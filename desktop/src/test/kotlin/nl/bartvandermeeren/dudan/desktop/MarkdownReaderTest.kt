@@ -23,6 +23,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalTestApi::class)
@@ -71,6 +72,7 @@ class MarkdownReaderTest {
             shot("reader-retry")
             onNodeWithText("Retry").performClick()
             waitForText("Project plan")
+            assertTrue("the temporary copy goes in this profile", File(profile, "cache/attachments").isDirectory)
             shot("reader-open")
             fun cite(text: String) {
                 onNode(hasText(text) and !isSelectable()).performMouseInput {

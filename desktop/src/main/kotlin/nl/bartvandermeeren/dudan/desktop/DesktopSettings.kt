@@ -27,6 +27,7 @@ import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
 import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.SttProvider
+import nl.bartvandermeeren.dudan.desktop.platform.AppDirs
 import nl.bartvandermeeren.dudan.voice.Kokoro
 import nl.bartvandermeeren.dudan.voice.Supertonic
 
@@ -68,9 +69,9 @@ data class DesktopPrefs(
 }
 
 /**
- * The Windows app's settings, in settings.json under %APPDATA%\dudan (or DUDAN_HOME, for a test
- * profile). The API key is encrypted with DPAPI, so only this Windows account can read it back, as the
- * phone keeps it under an Android Keystore key.
+ * The desktop app's settings, in settings.json under %APPDATA%\dudan (or DUDAN_HOME, for a test
+ * profile; see [AppDirs]). The API key is encrypted with DPAPI, so only this Windows account can read it
+ * back, as the phone keeps it under an Android Keystore key.
  */
 class DesktopSettings(val dir: File = defaultDir()) {
     @Serializable
@@ -428,23 +429,10 @@ class DesktopSettings(val dir: File = defaultDir()) {
         /** Saved in place of an effort when the user leaves it to Hermes, as on the phone. */
         private const val HERMES_EFFORT = "default"
 
-        fun defaultDir(): File {
-            LiveTestLauncher.home?.let { return it }
-            System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it) }
-            val appData = System.getenv("APPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Roaming")
-            return File(appData, "dudan")
-        }
+        fun defaultDir(): File = AppDirs.current().profile
 
-        /**
-         * Where the voice models go: hundreds of megabytes that shouldn't roam with a Windows profile, so under
-         * %LOCALAPPDATA%, beside the folder the installer owns. A DUDAN_HOME profile keeps its own.
-         */
-        fun voicesDir(): File {
-            LiveTestLauncher.home?.let { return File(it, "voices") }
-            System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it, "voices") }
-            val local = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Local")
-            return File(local, "dudan-voices")
-        }
+        /** Where the voice models go. A DUDAN_HOME profile keeps its own. */
+        fun voicesDir(): File = AppDirs.current().voices
 
         // UTF-8 both ways: Java 17 on Windows decodes with windows-1252 by default.
         private fun protect(secret: String): String =

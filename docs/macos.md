@@ -31,7 +31,7 @@ Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 | --- | --- | --- |
 | Quick Ask shortcut | `desktop/GlobalShortcut.kt` | Not available, so the app starts without it. Needs a macOS global hotkey. |
 | Stored keys and queued messages | `desktop/DesktopSettings.kt`, `desktop/DesktopFollowUpStore.kt` | DPAPI is missing. Use the Keychain. |
-| Profile and voice folders | `DesktopSettings.defaultDir()` and `voicesDir()` | Without `DUDAN_HOME`, falls back to a path with `\AppData\` in it. Use `~/Library/Application Support`. |
+| Profile and voice folders | `desktop/platform/AppDirs.kt` | Uses `~/Library/Application Support/dudan`, with the voices in its `voices` folder, or `DUDAN_HOME`. |
 | Shortcuts in the window | `desktop/Shortcuts.kt`, `desktop/Main.kt` | Only checks Ctrl, Alt and Shift. Mac users expect Command. |
 | Title bar | `desktop/WindowChrome.kt` | Skipped when the Windows libraries are missing, so you get the system title bar. |
 | Light or dark theme | `ui/theme/Theme.kt` | Reads the Windows registry and falls back to dark. |
