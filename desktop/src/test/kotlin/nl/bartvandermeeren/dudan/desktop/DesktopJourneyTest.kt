@@ -356,16 +356,19 @@ class DesktopJourneyTest {
 
             onNodeWithText("Keyboard shortcuts").performClick()
             waitForText("Reset all")
-            onNodeWithContentDescription("New chat: Ctrl+N").performScrollTo().performClick()
+            val mac = HostOs.current == HostOs.MacOS
+            onNodeWithContentDescription(if (mac) "New chat: ⌘N" else "New chat: Ctrl+N").performScrollTo().performClick()
             waitUntil(timeoutMillis = 5_000) { vm.recording == ShortcutAction.NewChat }
-            onNodeWithContentDescription("New chat: Press keys").performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.C) } }
-            waitForText("Ctrl+C is for editing text or for Windows.")
-            onNodeWithText("Ctrl+C is for editing text or for Windows.").performScrollTo()
+            onNodeWithContentDescription("New chat: Press keys").performKeyInput { withKeyDown(CommandKey) { pressKey(Key.C) } }
+            val refused = if (mac) "⌘C is for editing text or for Windows." else "Ctrl+C is for editing text or for Windows."
+            waitForText(refused)
+            onNodeWithText(refused).performScrollTo()
             shot("journey-18-shortcut-refused")
-            onNodeWithContentDescription("New chat: Press keys").performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.T) } }
-            waitUntil(timeoutMillis = 5_000) { vm.prefs.value.shortcut(ShortcutAction.NewChat) == KeyCombo(ShortcutKey.T, ctrl = true) }
+            onNodeWithContentDescription("New chat: Press keys").performKeyInput { withKeyDown(CommandKey) { pressKey(Key.T) } }
+            val picked = KeyCombo(ShortcutKey.T, ctrl = !mac, meta = mac)
+            waitUntil(timeoutMillis = 5_000) { vm.prefs.value.shortcut(ShortcutAction.NewChat) == picked }
             assertEquals(null, vm.recording)
-            assertEquals(KeyCombo(ShortcutKey.T, ctrl = true), DesktopSettings(profile).prefs.value.shortcut(ShortcutAction.NewChat))
+            assertEquals(picked, DesktopSettings(profile).prefs.value.shortcut(ShortcutAction.NewChat))
 
             // Bigger text from Appearance, then back in the chat from the keyboard.
             onNodeWithText("Appearance").performClick()
@@ -381,13 +384,13 @@ class DesktopJourneyTest {
             onNodeWithText("Office space in Amsterdam").performClick()
             waitForText("Agent screen", substring = false, timeout = 15_000)
             composer().performClick()
-            composer().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.Equals) } }
+            composer().performKeyInput { withKeyDown(CommandKey) { pressKey(Key.Equals) } }
             waitUntil(timeoutMillis = 5_000) { vm.prefs.value.textScale == 1.35f }
             shot("journey-20-bigger-chat")
-            composer().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.Zero) } }
+            composer().performKeyInput { withKeyDown(CommandKey) { pressKey(Key.Zero) } }
             waitUntil(timeoutMillis = 5_000) { vm.prefs.value.textScale == 1f }
             // The new shortcut starts a chat; the old one types on.
-            composer().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.T) } }
+            composer().performKeyInput { withKeyDown(CommandKey) { pressKey(Key.T) } }
             waitForText(", Alex")
         } finally {
             scope.cancel()

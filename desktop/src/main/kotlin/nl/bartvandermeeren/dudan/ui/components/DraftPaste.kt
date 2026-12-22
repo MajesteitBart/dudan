@@ -1,15 +1,16 @@
 package nl.bartvandermeeren.dudan.ui.components
 
-import java.awt.Toolkit
+import java.awt.datatransfer.Clipboard
 import java.awt.datatransfer.DataFlavor
 import javax.swing.text.MutableAttributeSet
 import javax.swing.text.html.HTML
 import javax.swing.text.html.HTMLEditorKit
 import javax.swing.text.html.parser.ParserDelegator
+import nl.bartvandermeeren.dudan.desktop.DesktopFiles
 
 /** Use the selection, never the surrounding page. Leave non-HTML pastes to the text field. */
-internal fun clipboardMarkdown(): String? = runCatching {
-    val clipboard = Toolkit.getDefaultToolkit().systemClipboard
+internal fun clipboardMarkdown(from: () -> Clipboard = DesktopFiles.systemClipboard): String? = runCatching {
+    val clipboard = from()
     val html = listOf(DataFlavor.selectionHtmlFlavor, DataFlavor.fragmentHtmlFlavor)
         .firstOrNull(clipboard::isDataFlavorAvailable) ?: return null
     val source = clipboard.getData(html) as? String ?: return null

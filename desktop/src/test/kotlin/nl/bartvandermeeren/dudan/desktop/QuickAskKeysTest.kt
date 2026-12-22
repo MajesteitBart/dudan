@@ -50,7 +50,10 @@ class QuickAskKeysTest {
         Locale.setDefault(locale)
     }
 
-    private val keys = "Ask a quick question: Ctrl+Alt+Space"
+    private val mac = HostOs.current == HostOs.MacOS
+    private val shown = if (mac) "⌃⌥Space" else "Ctrl+Alt+Space"
+    private val keys = "Ask a quick question: $shown"
+    private val newChat = "New chat: " + if (mac) "⌘N" else "Ctrl+N"
 
     private fun shortcuts(supported: Boolean, check: ComposeUiTest.(MainViewModel) -> Unit) = runDesktopComposeUiTest(width = 1180, height = 1200) {
         val vm = MainViewModel(store, scope).apply { screen = Screen.Settings; shortcutSupported = supported }
@@ -72,7 +75,7 @@ class QuickAskKeysTest {
     fun settingsSaysSoWhereTheyDoNot() = shortcuts(supported = false) {
         onNodeWithText("This shortcut isn't available on this system yet. Right-click dudan's icon to ask something.").assertExists()
         onNode(hasContentDescription("Ask a quick question", substring = true)).assertDoesNotExist()
-        onNode(hasContentDescription("New chat: Ctrl+N")).assertExists()
+        onNode(hasContentDescription(newChat)).assertExists()
     }
 
     /** Keys that do nothing are free for another shortcut, and taken again on a system where they work. */
@@ -86,7 +89,7 @@ class QuickAskKeysTest {
         runOnUiThread { vm.shortcutSupported = true }
         recordForNewChat()
         assertEquals(ShortcutProblem.InUse to quickKeys, vm.recordingProblem)
-        waitForText("Ctrl+Alt+Space already does: Ask a quick question.")
+        waitForText("$shown already does: Ask a quick question.")
 
         runOnUiThread { vm.shortcutSupported = false }
         recordForNewChat()

@@ -92,6 +92,7 @@ import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
 import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
 import nl.bartvandermeeren.dudan.desktop.liveWork
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.platform.PlatformFeatures
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.desktop.secrets.SecretStoreException
@@ -1399,8 +1400,8 @@ class MainViewModel internal constructor(
     val shortcutsInUse: Map<ShortcutAction, KeyCombo?>
         get() = prefs.value.shortcuts.filterKeys { it in shortcutActions && (shortcutSupported || !it.global) }
 
-    fun shortcutFor(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean): ShortcutAction? =
-        shortcutActions.firstOrNull { !it.global && prefs.value.shortcut(it)?.matches(awtCode, ctrl, alt, shift) == true }
+    fun shortcutFor(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean, meta: Boolean = false): ShortcutAction? =
+        shortcutActions.firstOrNull { !it.global && prefs.value.shortcut(it)?.matches(awtCode, ctrl, alt, shift, meta) == true }
 
     fun startRecording(action: ShortcutAction) {
         recording = action
@@ -1412,16 +1413,16 @@ class MainViewModel internal constructor(
         recordingProblem = null
     }
 
-    fun record(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean) {
+    fun record(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean, meta: Boolean = false, os: HostOs = HostOs.current) {
         val action = recording ?: return
         if (awtCode == java.awt.event.KeyEvent.VK_ESCAPE) return stopRecording()
         val key = ShortcutKey.fromAwt(awtCode) ?: return
-        if ((key == ShortcutKey.Backspace || key == ShortcutKey.Delete) && !ctrl && !alt && !shift) {
+        if ((key == ShortcutKey.Backspace || key == ShortcutKey.Delete) && !ctrl && !alt && !shift && !meta) {
             update { setShortcut(action, null) }
             return stopRecording()
         }
-        val combo = KeyCombo(key, ctrl, alt, shift)
-        val problem = Shortcuts.problem(action, combo, shortcutsInUse)
+        val combo = KeyCombo(key, ctrl, alt, shift, meta)
+        val problem = Shortcuts.problem(action, combo, shortcutsInUse, os)
         if (problem != null) {
             recordingProblem = problem to combo
             return

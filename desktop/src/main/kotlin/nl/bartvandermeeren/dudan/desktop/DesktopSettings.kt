@@ -27,6 +27,7 @@ import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.SttProvider
 import nl.bartvandermeeren.dudan.desktop.platform.AppDirs
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.secrets.SecretProtector
 import nl.bartvandermeeren.dudan.desktop.secrets.SecretStoreException
 import nl.bartvandermeeren.dudan.desktop.secrets.StoreError
@@ -359,7 +360,7 @@ class DesktopSettings(val dir: File = defaultDir(), val secrets: SecretProtector
     suspend fun setShortcut(action: ShortcutAction, combo: KeyCombo?) = edit {
         val rest = it.shortcuts - action.id
         it.copy(
-            shortcuts = if (combo == action.default) rest else rest + (action.id to (combo?.toString() ?: "")),
+            shortcuts = if (combo == action.defaultFor(HostOs.current)) rest else rest + (action.id to (combo?.toString() ?: "")),
             // Any choice for the quick question replaces the old on/off switch.
             quickAskShortcut = it.quickAskShortcut || action == ShortcutAction.QuickAsk,
         )

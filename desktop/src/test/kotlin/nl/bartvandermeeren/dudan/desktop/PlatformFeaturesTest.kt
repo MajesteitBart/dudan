@@ -219,6 +219,7 @@ class PlatformFeaturesTest {
 
     @Test
     fun theKeysForReadingAloudAreLeftAlone() {
+        store.useShortcuts(HostOs.Windows)
         fun pressed(features: PlatformFeatures) = MainViewModel(store, scope, features).run {
             shortcutFor(KeyEvent.VK_U, ctrl = true, alt = false, shift = true) to shortcutFor(KeyEvent.VK_N, ctrl = true, alt = false, shift = false)
         }
@@ -229,6 +230,7 @@ class PlatformFeaturesTest {
     /** Its row is the only place to free them, so without one they can't be taken either. */
     @Test
     fun theKeysForReadingAloudAreFreeForAnotherShortcut() = onBoth { vm, offered ->
+        store.useShortcuts(HostOs.Windows)
         val keys = KeyCombo(ShortcutKey.U, ctrl = true, shift = true)
         setContent { DudanSurface(vm, OverlayHost()) { ShortcutsSection(vm, vm.settings.value, shortcutTaken = false) } }
         waitForText("Reset all")

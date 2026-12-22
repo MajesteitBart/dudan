@@ -15,6 +15,7 @@ import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.nativeKeyCode
@@ -28,6 +29,7 @@ import androidx.compose.ui.window.rememberWindowState
 import java.awt.Dimension
 import java.awt.GraphicsEnvironment
 import java.awt.MouseInfo
+import java.awt.datatransfer.Clipboard
 import java.awt.datatransfer.DataFlavor
 import java.awt.dnd.DnDConstants
 import java.awt.dnd.DropTarget
@@ -241,7 +243,7 @@ internal fun startDesktop() {
             state = mainState,
             title = LiveTestLauncher.displayName,
             icon = null,
-            onPreviewKeyEvent = { event -> mainWindowKeys(event, vm, overlay) },
+            onPreviewKeyEvent = { event -> mainWindowKeys(event, vm, overlay, onClose = ::hideToTray) },
         ) {
             var frameless by remember(window) { mutableStateOf(false) }
             var maximized by remember(window) { mutableStateOf(WindowChrome.isMaximized(window)) }
@@ -364,14 +366,30 @@ internal fun startDesktop() {
  * The main window's keys. While Settings waits for a shortcut, every key goes there. Esc closes the top
  * layer, then Settings, then clears the chat search, then stops reading aloud. Ctrl+V with a picture on
  * the clipboard attaches it. The rest are the shortcuts from Settings.
+ *
+ * On a Mac it's Command instead of Ctrl. Back is Command+[ there, since Option+Left moves by word, and
+ * Command+W calls [onClose], as the window's close button does.
  */
-internal fun mainWindowKeys(event: KeyEvent, vm: MainViewModel, overlay: OverlayHost): Boolean {
-    if (event.type != KeyEventType.KeyDown) return false
+internal fun mainWindowKeys(
+    event: KeyEvent,
+    vm: MainViewModel,
+    overlay: OverlayHost,
+    os: HostOs = HostOs.current,
+    clipboard: () -> Clipboard = DesktopFiles.systemClipboard,
+    onClose: () -> Unit = {},
+): Boolean {
+    if (event.type != KeyEventType.KeyDown) return event.isTypedWithCtrl(os)
+    val meta = event.isMacCommandPressed(os)
+    val command = event.macCommandKey(os)
     if (vm.recording != null) {
-        vm.record(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed)
-        return true
+        vm.record(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed, meta, os)
+        return command !in macOSKeys
     }
-    val shortcut = vm.shortcutFor(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed)
+    if (command in macOSKeys) return false
+    val shortcut = vm.shortcutFor(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed, meta)
+    val back = if (os == HostOs.MacOS) command == Key.LeftBracket else event.isAltPressed && event.key == Key.DirectionLeft
+    // On a Mac, Shift and Option with Command+V ask for plain text, so those never attach what else was copied.
+    val paste = if (os == HostOs.MacOS) command == Key.V else event.isCtrlPressed && event.key == Key.V
     return when {
         event.key == Key.Escape -> overlay.dismissTop() ||
             (vm.screen != Screen.Chat).also {
@@ -380,7 +398,7 @@ internal fun mainWindowKeys(event: KeyEvent, vm: MainViewModel, overlay: Overlay
             (vm.screen == Screen.Chat && vm.canReturnToThread).also { if (it) vm.returnToThread() } ||
             vm.closeSearch() ||
             vm.stopSpeaking()
-        event.isAltPressed && event.key == Key.DirectionLeft -> when {
+        back -> when {
             vm.screen != Screen.Chat -> {
                 vm.screen = if (vm.browseTargets.returnToResults) Screen.Search else Screen.Chat
                 true
@@ -391,27 +409,47 @@ internal fun mainWindowKeys(event: KeyEvent, vm: MainViewModel, overlay: Overlay
             }
             else -> false
         }
+        command == Key.W -> {
+            onClose()
+            true
+        }
         // Ctrl+B formats a selection. With just a caret it still toggles the sidebar.
         shortcut == ShortcutAction.ToggleSidebar && vm.composerSelection &&
-            event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && event.key == Key.B -> false
+            event.isCommandPressed(os) && !event.isAltPressed && !event.isShiftPressed && event.key == Key.B -> false
         shortcut != null -> {
             vm.perform(shortcut)
             true
         }
-        event.isCtrlPressed && event.key == Key.V && vm.screen == Screen.Chat -> {
-            val files = DesktopFiles.clipboardAllFiles()
+        paste && vm.screen == Screen.Chat -> {
+            val files = DesktopFiles.clipboardAllFiles(clipboard)
             if (files.isNotEmpty()) {
                 vm.addFiles(files)
                 return true
             }
             // Text pastes go on to the prompt bar; only a picture is taken here.
-            val png = DesktopFiles.clipboardImage() ?: return false
+            val png = DesktopFiles.clipboardImage(clipboard) ?: return false
             vm.attachLater { withContext(Dispatchers.Default) { ImageCodec.prepare(png) } }
             true
         }
         else -> false
     }
 }
+
+/** Quit, hide and minimize with Command are macOS's own: dudan never takes them, whatever the settings file says. */
+private val macOSKeys = setOf<Key?>(Key.Q, Key.H, Key.M)
+
+/** Command only counts on a Mac. On Windows the same flag is the Windows key, which shortcuts ignore. */
+private fun KeyEvent.isMacCommandPressed(os: HostOs): Boolean = os == HostOs.MacOS && isMetaPressed
+
+/** The key pressed with Command and no other modifier; null for any other press, and always null off a Mac. */
+private fun KeyEvent.macCommandKey(os: HostOs): Key? =
+    key.takeIf { isMacCommandPressed(os) && !isCtrlPressed && !isAltPressed && !isShiftPressed }
+
+/**
+ * The character that follows a key pressed with Ctrl. On a Mac, Java reports a real one for digits and some
+ * signs, and the text field would type it after a shortcut such as Ctrl+1.
+ */
+private fun KeyEvent.isTypedWithCtrl(os: HostOs): Boolean = os == HostOs.MacOS && type == KeyEventType.Unknown && isCtrlPressed
 
 /**
  * The quick question's window: no frame, always on top, at the top of the screen the pointer is on.
@@ -455,14 +493,20 @@ private fun QuickAskWindow(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -
     }
 }
 
-/** Esc puts the quick question away; of the shortcuts, it takes New chat, reading aloud and the text size. */
-private fun quickWindowKeys(event: KeyEvent, quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost): Boolean {
-    if (event.type != KeyEventType.KeyDown) return false
+/** Esc puts the quick question away, as Command+W does on a Mac; of the shortcuts, it takes New chat, reading aloud and the text size. */
+internal fun quickWindowKeys(event: KeyEvent, quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, os: HostOs = HostOs.current): Boolean {
+    if (event.type != KeyEventType.KeyDown) return event.isTypedWithCtrl(os)
     if (event.key == Key.Escape) {
         if (!overlay.dismissTop()) quick.close()
         return true
     }
-    return when (vm.shortcutFor(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed)) {
+    val command = event.macCommandKey(os)
+    if (command in macOSKeys) return false
+    if (command == Key.W) {
+        quick.close()
+        return true
+    }
+    return when (vm.shortcutFor(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed, event.isMacCommandPressed(os))) {
         ShortcutAction.NewChat -> quick.newQuestion()
         ShortcutAction.ReadAloud -> vm.toggleSpeakLatest(quick.sessionId, quick = true)
         ShortcutAction.TextBigger -> vm.stepTextSize(1)

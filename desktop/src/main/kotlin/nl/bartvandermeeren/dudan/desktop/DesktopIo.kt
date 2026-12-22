@@ -11,6 +11,7 @@ import java.awt.MouseInfo
 import java.awt.Rectangle
 import java.awt.Robot
 import java.awt.Toolkit
+import java.awt.datatransfer.Clipboard
 import java.awt.datatransfer.DataFlavor
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
@@ -67,6 +68,9 @@ object DesktopFiles {
     private val imageExtensions = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
 
     fun isImage(file: File) = file.isFile && file.extension.lowercase() in imageExtensions
+
+    /** The clipboard a paste reads. Tests hand in one of their own and leave the user's alone. */
+    val systemClipboard: () -> Clipboard = { Toolkit.getDefaultToolkit().systemClipboard }
 
     /** Windows' own file dialog for pictures; empty when cancelled. */
     fun pickImages(owner: Frame?, title: String): List<File> {
@@ -189,8 +193,8 @@ object DesktopFiles {
     }
 
     /** A picture on the clipboard (a screenshot taken with Win+Shift+S, say), as PNG bytes; null when there is none. */
-    fun clipboardImage(): ByteArray? = runCatching {
-        val clipboard = Toolkit.getDefaultToolkit().systemClipboard
+    fun clipboardImage(from: () -> Clipboard = systemClipboard): ByteArray? = runCatching {
+        val clipboard = from()
         if (!clipboard.isDataFlavorAvailable(DataFlavor.imageFlavor)) return null
         val image = clipboard.getData(DataFlavor.imageFlavor) as? java.awt.Image ?: return null
         val buffered = BufferedImage(image.getWidth(null), image.getHeight(null), BufferedImage.TYPE_INT_ARGB)
@@ -202,8 +206,8 @@ object DesktopFiles {
     fun clipboardFiles(): List<File> = clipboardAllFiles().filter(::isImage)
 
     /** Any files copied in Explorer, for Ctrl+V (images go to the model, other files upload). */
-    fun clipboardAllFiles(): List<File> = runCatching {
-        val clipboard = Toolkit.getDefaultToolkit().systemClipboard
+    fun clipboardAllFiles(from: () -> Clipboard = systemClipboard): List<File> = runCatching {
+        val clipboard = from()
         if (!clipboard.isDataFlavorAvailable(DataFlavor.javaFileListFlavor)) return emptyList()
         (clipboard.getData(DataFlavor.javaFileListFlavor) as? List<*>).orEmpty().filterIsInstance<File>().filter(File::isFile)
     }.getOrDefault(emptyList())

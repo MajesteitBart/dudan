@@ -116,15 +116,15 @@ internal fun stillRunning(os: HostOs = HostOs.current): StringResource =
 
 /** The quick question's keys as the texts about the tray name them, or null when there are none that work here. */
 @Composable
-private fun quickKeysLabel(vm: MainViewModel): String? {
+private fun quickKeysLabel(vm: MainViewModel, os: HostOs = HostOs.current): String? {
     val prefs by vm.prefs.collectAsState()
-    return prefs.shortcut(ShortcutAction.QuickAsk)?.takeIf { vm.shortcutSupported }?.label()
+    return prefs.shortcut(ShortcutAction.QuickAsk)?.takeIf { vm.shortcutSupported }?.label(os)
 }
 
 /** What to say when the window closes for the first time. A state, because the window keeps the close callback it started with. */
 @Composable
 internal fun rememberTrayNotice(vm: MainViewModel, os: HostOs = HostOs.current): State<String> =
-    rememberUpdatedState(quickKeysLabel(vm)?.let { stringResource(Res.string.desktop_tray_running, it) } ?: stringResource(stillRunning(os)))
+    rememberUpdatedState(quickKeysLabel(vm, os)?.let { stringResource(Res.string.desktop_tray_running, it) } ?: stringResource(stillRunning(os)))
 
 private val MenuWidth = 336.dp
 /** Room around the card for its shadow; the window itself is transparent. */

@@ -7,6 +7,7 @@ import kotlinx.coroutines.runBlocking
 import nl.bartvandermeeren.dudan.data.ModelChoice
 import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.data.ReasoningEffort
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -149,10 +150,26 @@ class DesktopSettingsTest {
         assertEquals("F3", again.otherVoice)
         assertEquals(KeyCombo(ShortcutKey.T, ctrl = true), again.shortcut(ShortcutAction.NewChat))
         assertNull(again.shortcut(ShortcutAction.ReadAloud))
-        assertEquals(ShortcutAction.QuickAsk.default, again.shortcut(ShortcutAction.QuickAsk))
+        assertEquals(ShortcutAction.QuickAsk.defaultFor(HostOs.current), again.shortcut(ShortcutAction.QuickAsk))
 
         store.resetShortcuts()
-        assertEquals(ShortcutAction.NewChat.default, DesktopSettings(dir).prefs.value.shortcut(ShortcutAction.NewChat))
+        assertEquals(ShortcutAction.NewChat.defaultFor(HostOs.current), DesktopSettings(dir).prefs.value.shortcut(ShortcutAction.NewChat))
+    }
+
+    /** The shortcuts in settings.json, without the white space. */
+    private fun savedShortcuts() =
+        Regex("\"shortcuts\": (\\{[^}]*})").find(File(dir, "settings.json").readText())!!.groupValues[1].replace(Regex("\\s"), "")
+
+    @Test
+    fun onlyShortcutsThatDifferFromThisSystemsDefaultsAreSaved() = runBlocking {
+        val store = DesktopSettings(dir)
+        ShortcutAction.entries.forEach { store.setShortcut(it, KeyCombo(ShortcutKey.F2, ctrl = true)) }
+        ShortcutAction.entries.forEach { store.setShortcut(it, it.defaultFor(HostOs.current)) }
+        assertEquals("{}", savedShortcuts())
+        // The same bytes on every system, and a choice with Ctrl stays, on a Mac too.
+        store.setShortcut(ShortcutAction.NewChat, KeyCombo(ShortcutKey.T, ctrl = true, shift = true))
+        assertEquals("""{"new_chat":"Ctrl+Shift+T"}""", savedShortcuts())
+        assertEquals("Ctrl+Shift+T", DesktopSettings(dir).prefs.value.shortcut(ShortcutAction.NewChat).toString())
     }
 
     @Test
@@ -161,8 +178,8 @@ class DesktopSettingsTest {
         File(dir, "settings.json").writeText("""{"serverUrl": "http://clark:8642", "quickAskShortcut": false}""")
         val store = DesktopSettings(dir)
         assertNull(store.prefs.value.shortcut(ShortcutAction.QuickAsk))
-        store.setShortcut(ShortcutAction.QuickAsk, ShortcutAction.QuickAsk.default)
-        assertEquals(ShortcutAction.QuickAsk.default, DesktopSettings(dir).prefs.value.shortcut(ShortcutAction.QuickAsk))
+        store.setShortcut(ShortcutAction.QuickAsk, ShortcutAction.QuickAsk.defaultFor(HostOs.current))
+        assertEquals(ShortcutAction.QuickAsk.defaultFor(HostOs.current), DesktopSettings(dir).prefs.value.shortcut(ShortcutAction.QuickAsk))
     }
 
     @Test
