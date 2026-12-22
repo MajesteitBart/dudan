@@ -95,6 +95,7 @@ internal class DesktopCalls(
         vm.currentId.value
     }
 
+    val audioInUse get() = (peer as? WindowsPeer)?.active ?: CallAudio()
     fun useMicrophone(call: LiveCall, name: String) = useDevice(call, { it.useMicrophone(name) }) { setCallMicrophone(name) }
     fun useSpeaker(call: LiveCall, name: String) = useDevice(call, { it.useSpeaker(name) }) { setCallSpeaker(name) }
 

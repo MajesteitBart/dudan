@@ -117,6 +117,8 @@ class QuickAsk(
     var openings by mutableIntStateOf(0)
         private set
     private var preparing: Job? = null
+    /** The question of a call that hasn't started. It comes back when the call is canceled. */
+    private var held = ""
 
     /**
      * Grabs the screen and shows a new question. One already up goes away first, as the main window does for
@@ -156,7 +158,8 @@ class QuickAsk(
         val current = vm.engine.conversation(sessionId).value
         if (!(current.isNew && current.messages.isEmpty())) sessionId = vm.engine.startNew(ModelProfile.Assistant)
         if (visible) vm.quickOnScreen.value = sessionId
-        text = ""
+        text = held
+        held = ""
         attachScreen = false
         openings++
     }
@@ -198,8 +201,10 @@ class QuickAsk(
     fun call(showMain: () -> Unit) {
         val id = sessionId
         val question = text
+        held = question
         close()
         vm.calls.dial(showMain) {
+            held = ""
             vm.openForCall(id).also { if (it == id && question.isNotBlank()) vm.composerText = question }
         }
     }

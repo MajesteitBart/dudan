@@ -275,11 +275,11 @@ class MainViewModel internal constructor(
 
     /**
      * Opens the chat of a call, or a new one, and keeps what the user was still writing elsewhere. Leaving would
-     * cancel an upload or a message on its way out, so then the current chat stays. Returns the open chat.
+     * cancel an upload or a message on its way out, or release a screen replay, so then the current chat stays. Returns the open chat.
      */
     internal fun openForCall(id: String? = null): String {
         if (id != _currentId.value) {
-            if (preparingSend || uploadJobs.isNotEmpty()) return _currentId.value
+            if (preparingSend || uploadJobs.isNotEmpty() || replay != null) return _currentId.value
             parkDraft()
         }
         if (id == null) newChat() else openSession(id)

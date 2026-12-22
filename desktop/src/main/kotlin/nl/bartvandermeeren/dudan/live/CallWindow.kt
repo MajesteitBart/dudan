@@ -149,12 +149,11 @@ internal fun CallWindow(vm: MainViewModel, showMain: () -> Unit) {
             calls.showWindow = { windowState.isMinimized = false; window.toFront(); window.requestFocus() }
             onDispose { calls.showWindow = null }
         }
-        val prefs by vm.prefs.collectAsState()
         val server = remember(call) { vm.settings.value.server }
         DudanSurface(vm, remember { OverlayHost() }) {
             CallPanel(
                 call,
-                audio = CallAudioPicker(prefs.callAudio, ::callDevices, { calls.useMicrophone(call, it) }, { calls.useSpeaker(call, it) }),
+                audio = CallAudioPicker(calls.audioInUse, ::callDevices, { calls.useMicrophone(call, it) }, { calls.useSpeaker(call, it) }),
                 voice = { CallVoiceRow(vm, server, call.capability, duringCall = true) },
             ) { asked ->
                 // Only take the screen when the user was looking at the call.

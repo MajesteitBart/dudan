@@ -170,6 +170,18 @@ class ScreenReplayJourneyTest {
         assertFalse(shared)
     }
 
+    @Test fun aCallElsewhereKeepsAnUnsentReplay() = journey { vm ->
+        runOnIdle { vm.attachReplay(60) }
+        waitForText("Frames: 60")
+        runOnIdle {
+            val here = vm.currentId.value
+            assertEquals(here, vm.openForCall("finished-call"))
+            assertEquals(here, vm.currentId.value)
+        }
+        assertTrue(frozen && vm.replay != null)
+        assertEquals(0, releases)
+    }
+
     @Test fun newThreadOrAccountDropsPrivateReplays() = journey { vm ->
         runOnIdle { vm.attachReplay(60) }
         waitForText("Frames: 60")

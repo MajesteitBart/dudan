@@ -295,6 +295,8 @@ class WindowsCallTest {
                 runOnIdle {
                     assertEquals(listOf(written, "Unsent plan"), listOf(vm.currentId.value, vm.composerText))
                     assertEquals(listOf(photo), vm.attachments.toList())
+                    quick.open()
+                    assertEquals("Quick thought", quick.text)
                     quick.call {}
                 }
                 waitUntil(timeoutMillis = 10_000) { vm.calls.offer != null }

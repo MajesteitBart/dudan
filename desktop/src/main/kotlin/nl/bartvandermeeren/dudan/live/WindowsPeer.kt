@@ -1,5 +1,8 @@
 package nl.bartvandermeeren.dudan.live
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import dev.onvoid.webrtc.*
 import dev.onvoid.webrtc.media.MediaDevices
 import dev.onvoid.webrtc.media.MediaType
@@ -32,7 +35,8 @@ internal class WindowsPeer(
     private val worker = Dispatchers.IO.limitedParallelism(1)
     private var audio: AudioDeviceModuleBase? = null
     /** What the call really uses. The remembered device can be missing. */
-    private var active = CallAudio()
+    var active by mutableStateOf(CallAudio())
+        private set
     private var factory: PeerConnectionFactory? = null
     private var peer: RTCPeerConnection? = null
     private var mic: AudioTrack? = null
