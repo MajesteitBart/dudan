@@ -12,7 +12,6 @@ It has run on one Mac so far, on 22 December 2026: macOS 27.3 on Apple silicon w
 
 What you would miss:
 
-- Shortcuts use Ctrl and Alt, not Command and Option.
 - Quick Ask has no shortcut. Right-click dudan's icon in the menu bar to open it.
 - Reading aloud, Dudan Live, the voice inbox and screen replay are left out. `desktop/platform/PlatformFeatures.kt` says which system has them.
 - Calls with Clark and the video you share in them are left out too, with their buttons, tray rows, shortcut and settings. dudan doesn't ask the server whether it offers calls.
@@ -38,7 +37,7 @@ Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 | Quick Ask shortcut | `desktop/GlobalShortcut.kt` | Not available, so the app starts without it. Needs a macOS global hotkey. |
 | Stored keys and queued messages | `desktop/secrets/` | Encrypted with a key from the [login keychain](#stored-keys-and-the-login-keychain) instead of DPAPI. |
 | Profile and voice folders | `desktop/platform/AppDirs.kt` | Uses `~/Library/Application Support/dudan`, with the voices in its `voices` folder, or `DUDAN_HOME`. |
-| Shortcuts in the window | `desktop/Shortcuts.kt`, `desktop/Main.kt` | Only checks Ctrl, Alt and Shift. Mac users expect Command. |
+| Shortcuts in the window | `desktop/Shortcuts.kt`, `desktop/Main.kt` | Use Command where Windows has Ctrl, and show as ⌃⌥⇧⌘. Option alone isn't enough, since it types characters. When a feature comes to the Mac later and another action already has its keys, that action keeps them. The new one shows None, with the name of the other. |
 | Title bar | `desktop/WindowChrome.kt` | Skipped when the Windows libraries are missing, so you get the system title bar. |
 | Light or dark theme | `desktop/platform/SystemAppearance.kt`, `desktop/Main.kt` | Follows macOS within about five seconds. Reduce transparency and Increase contrast in macOS also turn on solid panels. The title bar, menus and file dialogs follow macOS and not dudan's own theme, so Light in dudan on a dark Mac has a dark title bar. Using dudan's saved theme for them is a possible later step. |
 | Show in folder | `desktop/platform/FileReveal.kt` | Reads **Show in Finder** and selects the file with `open -R`. |
@@ -48,7 +47,7 @@ Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 | Quitting and the Dock | `desktop/Quit.kt` | Cmd+Q, **Quit** in the Dock and logging out do what **Quit dudan** in the menu does, so drafts are saved. A click on the Dock icon shows the window again. dudan asks macOS for the foreground, which Windows doesn't need. |
 | Voice inbox and screen replay | `desktop/VoiceInbox.kt`, `desktop/ScreenReplay.kt`, `desktop/VoiceReplayClient.kt` | Left out. They connect to Windows apps through DPAPI and `%LOCALAPPDATA%`. |
 | Dudan Live | `desktop/live/`, `desktop/native/dudan-live-win/` | Left out, with its buttons and settings. Needs a native Mac helper. See below. |
-| Calls and video sharing | `live/`, `calls/` | Left out. The build ships WebRTC's native library only for Windows, and sharing a window uses Win32. An approval in a profile copied from Windows stays saved. |
+| Calls and video sharing | `live/`, `calls/` | Left out. The build ships WebRTC's native library only for Windows, and sharing a window uses Win32. An approval in a profile copied from Windows stays saved, and so do the keys of its shortcut, until **Reset all** in **Settings > Keyboard shortcuts** clears every saved shortcut, the call's too. Reset all leaves the approval as it is. Those keys are free on a Mac for any other action. Back on Windows, check the call's shortcut before you press keys you gave another action on the Mac. The call can take a local action's keys without a warning, even inside dudan. If Quick Ask has them too, one of the two global shortcuts can fail to register. |
 
 ## Stored keys and the login keychain
 
@@ -81,7 +80,7 @@ The tests use a fake store. One test uses the real login keychain, and only when
 ## Suggested order
 
 1. **Start, connect and chat.** Done.
-2. **Feel at home.** Add Command shortcuts and the Quick Ask hotkey.
+2. **Feel at home.** Add the Quick Ask hotkey.
 3. **Read aloud and a DMG.** Sharing the DMG with others without a Gatekeeper warning takes an Apple Developer account for signing and notarization.
 4. **Dudan Live.** Open an issue first. This is by far the largest part and the Windows version still changes often.
 
