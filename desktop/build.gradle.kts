@@ -209,14 +209,24 @@ tasks.test {
 
 val liveTestVersion = providers.gradleProperty("dudan.liveTestVersion").orNull
 val liveTest = liveTestVersion != null
+val productVersion = liveTestVersion ?: "0.2.26"
+val isMac = OperatingSystem.current().isMacOsX
+
+// macOS packaging refuses a version that starts with 0, so a Mac bundle counts one major higher: 0.2.26 is 1.2.26,
+// and 1.0.0 will be 2.0.0. The plugin checks for three numbers itself, because an MSI needs them.
+fun macBundleVersion(version: String) = version.replace(Regex("""^\d{1,9}""")) { "${it.value.toInt() + 1}" }
+
 compose.desktop {
     application {
         mainClass = "nl.bartvandermeeren.dudan.desktop." + if (liveTest) "LiveTestLauncher" else "MainKt"
+        // Settings shows this one instead of the bundle's.
+        if (isMac) jvmArgs("-Ddudan.version=$productVersion")
 
         nativeDistributions {
+            // No Dmg: its packageDmg task controls Finder through osascript. macDmg below makes the Mac's DMG.
             targetFormats(TargetFormat.Msi)
             packageName = if (liveTest) "Dudan Live Test" else "dudan"
-            packageVersion = liveTestVersion ?: "0.2.26"
+            packageVersion = productVersion
             description = "Your Hermes agent, one shortcut away"
             vendor = "Bart van der Meeren"
             copyright = "MIT License"
@@ -233,6 +243,52 @@ compose.desktop {
                 // Keep it: Windows Installer recognizes updates by this id.
                 upgradeUuid = if (liveTest) "649ea46a-b1c6-40b3-a13a-9236a2896e52" else "6f0d3f4e-2a51-4c3b-9d38-7b1e5a9c2d14"
             }
+
+            macOS {
+                // Keep it: macOS remembers permissions by this id, and dudan's keychain items have the same name.
+                bundleID = "nl.bvdm.dudan"
+                packageVersion = macBundleVersion(productVersion)
+                iconFile.set(project.file("packaging/dudan.icns"))
+                appCategory = "public.app-category.productivity"
+                minimumSystemVersion = "13.0"
+                infoPlist {
+                    // macOS shows it when dudan first connects to a server on the home network.
+                    extraKeysRawXml = "<key>NSLocalNetworkUsageDescription</key><string>dudan connects to your agent's server on your own network.</string>"
+                }
+            }
         }
+    }
+}
+
+// dudan.app and a link to Applications in a compressed image. The app has no developer's signature.
+if (isMac && !liveTest) {
+    tasks.register<Exec>("macDmg") {
+        group = "compose desktop"
+        description = "Builds dudan.app and puts it in a DMG."
+        dependsOn("createDistributable")
+        val app = layout.buildDirectory.dir("compose/binaries/main/app/dudan.app")
+        val arch = if (System.getProperty("os.arch") == "aarch64") "arm64" else "x64"
+        val dmg = layout.buildDirectory.file("dmg/dudan-$productVersion-macos-$arch.dmg")
+        inputs.dir(app)
+        outputs.file(dmg)
+        // The staging folder doesn't outlive the script, so nothing that empties build/ can follow its link to the real
+        // Applications. Each run makes the image in a folder of its own and names it when it is complete, so a script
+        // that fails leaves none under that name. A kill -9, or a failure before the script starts, can leave things behind.
+        val script = $$"""
+            set -e
+            out=$(dirname "$2")
+            rm -f "$2"
+            mkdir -p "$out" "$3"
+            part=$(mktemp -d "$out/.part.XXXXXX")
+            trap 'rm -rf "$part"' EXIT
+            stage=$(mktemp -d "$3/stage.XXXXXX")
+            trap 'rm -rf "$part" "$stage"' EXIT
+            chmod 755 "$stage"
+            ditto "$1" "$stage/dudan.app"
+            ln -s /Applications "$stage/Applications"
+            hdiutil create -volname dudan -srcfolder "$stage" -fs HFS+ -format UDZO "$part/image.dmg"
+            mv "$part/image.dmg" "$2"
+        """.trimIndent()
+        commandLine("/bin/sh", "-c", script, "macDmg", app.get().asFile.path, dmg.get().asFile.path, temporaryDir.path)
     }
 }
