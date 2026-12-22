@@ -117,7 +117,7 @@ class QuickAsk(
     var openings by mutableIntStateOf(0)
         private set
     private var preparing: Job? = null
-    /** The question of a call that hasn't started. It comes back when the call is canceled. */
+    /** The question of a call that hasn't started. It comes back when the call is canceled or starts in another chat. */
     private var held = ""
 
     /**
@@ -204,8 +204,12 @@ class QuickAsk(
         held = question
         close()
         vm.calls.dial(showMain) {
-            held = ""
-            vm.openForCall(id).also { if (it == id && question.isNotBlank()) vm.composerText = question }
+            vm.openForCall(id).also {
+                if (it == id) {
+                    held = ""
+                    if (question.isNotBlank()) vm.composerText = question
+                }
+            }
         }
     }
 
