@@ -67,6 +67,7 @@ import nl.bartvandermeeren.dudan.desktop.ChatMarks
 import nl.bartvandermeeren.dudan.desktop.ChatWork
 import nl.bartvandermeeren.dudan.desktop.DesktopFiles
 import nl.bartvandermeeren.dudan.desktop.DesktopFollowUpStore
+import nl.bartvandermeeren.dudan.desktop.DesktopInfo
 import nl.bartvandermeeren.dudan.desktop.DesktopPrefs
 import nl.bartvandermeeren.dudan.desktop.DesktopSettings
 import nl.bartvandermeeren.dudan.desktop.KeyCombo
@@ -164,6 +165,7 @@ class MainViewModel internal constructor(
         scope = scope,
         skills = skillCatalog::skills,
         device = TurnOrigin.Device.Desktop,
+        computer = DesktopInfo.computer(),
         store = followUps,
     ) { store.current() }
 

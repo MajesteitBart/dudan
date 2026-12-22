@@ -107,7 +107,7 @@
     <string name="desktop_voice_crashed">%1$s liet dudan de vorige keer bij het starten vastlopen, dus die staat nu uit.</string>
     <string name="desktop_voice_try_again">Opnieuw proberen</string>
     <string name="desktop_voice_cancel">Download stoppen</string>
-    <string name="desktop_setup_key_note">De sleutel wordt versleuteld en blijft op deze pc.</string>
+    <string name="desktop_setup_key_note">De sleutel wordt versleuteld en blijft op deze computer.</string>
     <string name="desktop_key_store_failed">dudan kan je sleutel niet veilig bewaren op deze computer.</string>
     <string name="desktop_setup_help">%1$s klaarzetten voor dudan</string>
     <string name="desktop_connection_not_saved">dudan kreeg verbinding, maar kon die niet bewaren: %1$s</string>

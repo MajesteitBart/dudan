@@ -60,6 +60,8 @@ class ChatEngine(
     private val skills: suspend () -> List<SkillInfo> = { emptyList() },
     /** The app this engine runs in, which every turn tells Hermes; see [TurnOrigin]. */
     private val device: TurnOrigin.Device = TurnOrigin.Device.Phone,
+    /** What the desktop app runs on, in the agent's words. */
+    private val computer: String = TurnInstructions.WINDOWS_PC,
     private val store: FollowUpStore? = null,
     private val currentSettings: suspend () -> AppSettings,
 ) {
@@ -933,7 +935,7 @@ class ChatEngine(
                 val reference = if (turn.origin.device == TurnOrigin.Device.Phone && settings.phoneControl &&
                     turn.review == null && turn.runId == null && turn.batch?.body == null) UUID.randomUUID().toString() else null
                 turn.widgetTarget = reference?.let { it to settings.server }
-                val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage, reference)
+                val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage, reference, computer)
                 suspend fun requestInstructions(): String {
                     val base = withSkills(instructions, turn.text)
                     val replay = turn.replay ?: return base
@@ -1315,7 +1317,7 @@ class ChatEngine(
      * A review's instructions leave out Phone control: that setting belongs to each phone, and another
      * dudan reviewing the same result has to send the same request to join the run.
      */
-    private fun reviewInstructions(turn: Turn, rich: Boolean) = TurnInstructions.build(turn.origin, phoneControl = null, richReplies = rich)
+    private fun reviewInstructions(turn: Turn, rich: Boolean) = TurnInstructions.build(turn.origin, phoneControl = null, richReplies = rich, computer = computer)
 
     private fun remember(turn: Turn, request: ReviewRequest) {
         turn.review = request
