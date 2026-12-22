@@ -148,19 +148,8 @@ internal fun startDesktop() {
         }
         LaunchedEffect(Unit) { followSystem(quit, reopen = ::showMain) }
 
-        // The quick question's keys (Ctrl+Alt+Space unless changed), unless removed or another app holds them.
-        // While Settings waits for new ones, the old ones are let go, so pressing them reaches the window.
-        val prefs by store.prefs.collectAsState()
-        val quickKeys = prefs.shortcut(ShortcutAction.QuickAsk)
-        val recordingQuick = vm.recording == ShortcutAction.QuickAsk
-        var shortcutTaken by remember { mutableStateOf(false) }
-        DisposableEffect(quickKeys, recordingQuick) {
-            val shortcut = quickKeys?.takeUnless { recordingQuick }?.let { GlobalShortcut.create(it, onPress = quick::open) }
-            val started = shortcut?.start()
-            shortcutTaken = started == ShortcutStart.HeldByAnotherApp
-            if (started != null) vm.shortcutSupported = started != ShortcutStart.Unsupported
-            onDispose { shortcut?.stop() }
-        }
+        val shortcutTaken = rememberShortcutTaken(vm, onPress = quick::open)
+        val prefs by vm.prefs.collectAsState()
         val callKeys = prefs.shortcut(ShortcutAction.Call)?.takeIf { vm.features.calls }
         // Any recording lets go of these keys: pressing them to try another action must not start a paid call.
         val recording = vm.recording != null
@@ -450,6 +439,36 @@ private fun KeyEvent.macCommandKey(os: HostOs): Key? =
  * signs, and the text field would type it after a shortcut such as Ctrl+1.
  */
 private fun KeyEvent.isTypedWithCtrl(os: HostOs): Boolean = os == HostOs.MacOS && type == KeyEventType.Unknown && isCtrlPressed
+
+/**
+ * Takes the quick question's keys (the default ones unless changed), unless they were removed or aren't allowed.
+ * While Settings waits for new ones, the old ones are let go, so pressing them reaches the window.
+ * Gives whether another app holds them; [vm] keeps what else came out of it.
+ */
+@Composable
+internal fun rememberShortcutTaken(
+    vm: MainViewModel,
+    onPress: () -> Unit,
+    os: HostOs = HostOs.current,
+    create: (keys: KeyCombo, onAnswer: (ShortcutStart) -> Unit) -> GlobalShortcut =
+        { keys, onAnswer -> GlobalShortcut.create(keys, os, onAnswer, onPress = onPress) },
+): Boolean {
+    val prefs by vm.prefs.collectAsState()
+    val keys = prefs.shortcut(ShortcutAction.QuickAsk)?.takeIf { Shortcuts.savedProblem(ShortcutAction.QuickAsk, it, os) == null }
+    val recording = vm.recording == ShortcutAction.QuickAsk
+    var taken by remember { mutableStateOf(false) }
+    DisposableEffect(keys, recording) {
+        fun show(answer: ShortcutStart?) {
+            taken = answer == ShortcutStart.HeldByAnotherApp
+            // Without an answer, what the last one said about this system still holds.
+            if (answer != null && answer != ShortcutStart.Pending) vm.shortcutSupported = answer != ShortcutStart.Unsupported
+        }
+        val shortcut = keys?.takeUnless { recording }?.let { create(it, ::show) }
+        show(shortcut?.start())
+        onDispose { shortcut?.stop() }
+    }
+    return taken
+}
 
 /**
  * The quick question's window: no frame, always on top, at the top of the screen the pointer is on.

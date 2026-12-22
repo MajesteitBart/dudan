@@ -98,7 +98,7 @@ data class KeyCombo(val key: ShortcutKey, val ctrl: Boolean = false, val alt: Bo
 internal fun KeyEvent.isCommandPressed(os: HostOs): Boolean = if (os == HostOs.MacOS) isMetaPressed && !isCtrlPressed else isCtrlPressed
 
 /**
- * What a shortcut does. The quick question and the call are [global]: Windows passes them to dudan over
+ * What a shortcut does. The quick question and the call are [global]: the system passes them to dudan over
  * every app. A call has no keys until the user picks some, since it can start a paid call. The rest work while a dudan window has the focus. Esc always closes the top layer, and isn't one of them.
  */
 enum class ShortcutAction(val id: String, private val default: KeyCombo?, val global: Boolean = false) {
@@ -192,6 +192,14 @@ object Shortcuts {
         if (current.any { (other, existing) -> other != action && existing == combo }) return ShortcutProblem.InUse
         return null
     }
+
+    /**
+     * Why a Mac doesn't take the saved keys of a [global][ShortcutAction.global] action. A profile from Windows, or a
+     * file someone edited, can have keys the recorder refuses there: Alt+E types a character, and Cmd+Q quits every
+     * app. They stay in the file. Windows takes whatever is saved, as it always did.
+     */
+    fun savedProblem(action: ShortcutAction, combo: KeyCombo, os: HostOs = HostOs.current): ShortcutProblem? =
+        if (os == HostOs.MacOS && action.global) problem(action, combo, emptyMap(), os) else null
 
     /** The action that already has [combo], for the "in use" message. */
     fun owner(combo: KeyCombo, current: Map<ShortcutAction, KeyCombo?>): ShortcutAction? = current.entries.firstOrNull { it.value == combo }?.key

@@ -14,6 +14,7 @@ class GlobalShortcutTest {
     @Test
     fun eachSystemGetsItsOwnVersion() {
         assertTrue(GlobalShortcut.create(combo, HostOs.Windows) {} is WindowsGlobalShortcut)
+        assertTrue(GlobalShortcut.create(combo, HostOs.MacOS) {} is MacGlobalShortcut)
         // No native code at all behind this one, so there is nothing that can fail to load.
         assertSame(UnsupportedGlobalShortcut, GlobalShortcut.create(combo, HostOs.Other) {})
         assertEquals(ShortcutStart.Unsupported, UnsupportedGlobalShortcut.start())
@@ -53,6 +54,7 @@ class GlobalShortcutTest {
     fun whetherItIsSupportedIsKnownWithoutStartingIt() {
         // Windows asks for Win32 itself, which only a PC has.
         assertEquals(HostOs.current == HostOs.Windows, GlobalShortcut.isSupported(HostOs.Windows))
+        assertTrue(GlobalShortcut.isSupported(HostOs.MacOS))
         assertFalse(GlobalShortcut.isSupported(HostOs.Other))
     }
 

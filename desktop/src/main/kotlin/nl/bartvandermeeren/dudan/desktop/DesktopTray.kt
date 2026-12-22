@@ -118,7 +118,9 @@ internal fun stillRunning(os: HostOs = HostOs.current): StringResource =
 @Composable
 private fun quickKeysLabel(vm: MainViewModel, os: HostOs = HostOs.current): String? {
     val prefs by vm.prefs.collectAsState()
-    return prefs.shortcut(ShortcutAction.QuickAsk)?.takeIf { vm.shortcutSupported }?.label(os)
+    return prefs.shortcut(ShortcutAction.QuickAsk)
+        ?.takeIf { vm.shortcutSupported && Shortcuts.savedProblem(ShortcutAction.QuickAsk, it, os) == null }
+        ?.label(os)
 }
 
 /** What to say when the window closes for the first time. A state, because the window keeps the close callback it started with. */

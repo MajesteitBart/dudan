@@ -8,32 +8,48 @@ import java.util.concurrent.CountDownLatch
 import javax.swing.SwingUtilities
 import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 
-/** How [GlobalShortcut.start] went: the keys are ours, another app has them, or this system has no global shortcuts. */
-enum class ShortcutStart { Registered, HeldByAnotherApp, Unsupported }
+/**
+ * How [GlobalShortcut.start] went: the keys are ours, another app has them, the system refused them for another
+ * reason, this system has no global shortcuts, or the answer is still to come.
+ */
+enum class ShortcutStart { Registered, HeldByAnotherApp, Failed, Unsupported, Pending }
 
 /**
  * A system-wide shortcut, so dudan hears it over every other app, the way the phone's side button reaches
  * the assistant.
  */
 interface GlobalShortcut {
-    /** Takes the keys. The UI thread waits for the answer, so there always has to be one. */
+    /** Takes the keys. The UI thread waits for this, so a version that can't answer at once says [ShortcutStart.Pending]. */
     fun start(): ShortcutStart
 
     /** Lets the keys go, if they were taken. */
     fun stop()
 
     companion object {
-        /** The version for [os], with [combo] in that system's own codes. A press runs [onPress] on the UI thread. */
-        fun create(combo: KeyCombo, os: HostOs = HostOs.current, onPress: () -> Unit): GlobalShortcut = when (os) {
+        /**
+         * The version for [os], with [combo] in that system's own codes. A press runs [onPress] on the UI thread. So does
+         * [onAnswer] with the answer after a [ShortcutStart.Pending], unless [stop] came first, and [onStuck] when the
+         * system kept the keys after [stop].
+         */
+        fun create(
+            combo: KeyCombo,
+            os: HostOs = HostOs.current,
+            onAnswer: (ShortcutStart) -> Unit = {},
+            onStuck: () -> Unit = {},
+            onPress: () -> Unit,
+        ): GlobalShortcut = when (os) {
             // Command comes from a Mac's profile. Windows has no such key, and "Cmd+Space" without it would take Space itself.
             HostOs.Windows -> if (combo.meta) UnsupportedGlobalShortcut else WindowsGlobalShortcut(combo.winModifiers, combo.key.win, onPress)
-            HostOs.MacOS, HostOs.Other -> UnsupportedGlobalShortcut
+            HostOs.MacOS -> MacGlobalShortcut(combo.macModifiers, combo.key.mac, onPress, onAnswer, onStuck)
+            HostOs.Other -> UnsupportedGlobalShortcut
         }
 
         /** Whether [start] could work here at all, before there are keys to try it with. */
         fun isSupported(os: HostOs = HostOs.current): Boolean = when (os) {
             HostOs.Windows -> WindowsGlobalShortcut.isSupported()
-            HostOs.MacOS, HostOs.Other -> false
+            // Every macOS has Carbon. Loading it just to be sure would hold up the UI thread, and [start] finds out anyway.
+            HostOs.MacOS -> true
+            HostOs.Other -> false
         }
 
         // RegisterHotKey's modifier flags.
