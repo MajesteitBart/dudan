@@ -39,6 +39,9 @@ enum class ThreadSort(val id: String) {
     }
 }
 
+/** Windows device names for a call. Empty follows Windows, and so does a device that isn't plugged in. */
+data class CallAudio(val microphone: String = "", val speaker: String = "")
+
 /** The settings only the Windows app has: shortcuts, the text size, the chat list's order and reading aloud. */
 data class DesktopPrefs(
     /** Multiplies every text size; see [DesktopSettings.TEXT_SCALES]. */
@@ -55,6 +58,11 @@ data class DesktopPrefs(
     /** Dudan Live settings and DPAPI-protected direct API keys. */
     val live: LivePrefs = LivePrefs(),
     val callApprovals: Set<String> = emptySet(),
+    /** The Live voice for each connection. A connection without one uses the server's default. */
+    val callVoices: Map<String, String> = emptyMap(),
+    /** "nl", "en", or empty to let the call follow the speaker. */
+    val callLanguage: String = "",
+    val callAudio: CallAudio = CallAudio(),
 ) {
     fun shortcut(action: ShortcutAction): KeyCombo? = shortcuts[action]
 }
@@ -162,6 +170,10 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val threadSort: String = ThreadSort.Activity.id,
         val readAloud: Boolean = false,
         val callApprovals: Set<String> = emptySet(),
+        val callVoices: Map<String, String> = emptyMap(),
+        val callLanguage: String = "",
+        val callMicrophone: String = "",
+        val callSpeaker: String = "",
         val englishVoice: String = Kokoro.DEFAULT,
         val otherVoice: String = Supertonic.DEFAULT,
         val live: StoredLive = StoredLive(),
@@ -258,6 +270,11 @@ class DesktopSettings(val dir: File = defaultDir()) {
     suspend fun setCallApproval(account: String, approved: Boolean) = edit {
         it.copy(callApprovals = if (approved) it.callApprovals + account else it.callApprovals - account)
     }
+    suspend fun setCallVoice(account: String, voice: String?) = edit {
+        it.copy(callVoices = if (voice == null) it.callVoices - account else it.callVoices + (account to voice))
+    }
+    suspend fun setCallLanguage(value: String) = edit { it.copy(callLanguage = value) }
+    suspend fun setCallAudio(value: CallAudio) = edit { it.copy(callMicrophone = value.microphone, callSpeaker = value.speaker) }
 
     suspend fun setReadAloud(value: Boolean) = edit { it.copy(readAloud = value) }
     suspend fun setEnglishVoice(id: String) = edit { it.copy(englishVoice = Kokoro.voice(id).id) }
@@ -304,6 +321,9 @@ class DesktopSettings(val dir: File = defaultDir()) {
             threadSort = ThreadSort.fromId(threadSort),
             readAloud = readAloud,
             callApprovals = callApprovals,
+            callVoices = callVoices,
+            callLanguage = callLanguage,
+            callAudio = CallAudio(callMicrophone, callSpeaker),
             englishVoice = Kokoro.voice(englishVoice).id,
             otherVoice = Supertonic.voice(otherVoice).id,
             live = live.toLivePrefs(),

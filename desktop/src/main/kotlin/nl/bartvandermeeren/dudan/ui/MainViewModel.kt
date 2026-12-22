@@ -1326,7 +1326,7 @@ class MainViewModel internal constructor(
 
     fun perform(action: ShortcutAction) {
         when (action) {
-            ShortcutAction.QuickAsk -> Unit
+            ShortcutAction.QuickAsk, ShortcutAction.Call -> Unit
             ShortcutAction.NewChat -> newChat()
             ShortcutAction.SearchChats -> screen = Screen.Search
             ShortcutAction.ToggleSidebar -> sidebarOpen = !sidebarOpen

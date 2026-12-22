@@ -16,6 +16,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.Call
+import androidx.compose.material.icons.outlined.CallEnd
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.MicOff
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Tune
@@ -120,6 +124,7 @@ fun TrayMenuWindow(
     onQuickAsk: () -> Unit,
     onToggleLive: (() -> Unit)? = null,
     onLiveSettings: (() -> Unit)? = null,
+    onCall: () -> Unit = {},
     onQuit: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -127,7 +132,16 @@ fun TrayMenuWindow(
     val prefs by vm.prefs.collectAsState()
     val liveState by vm.live.state.collectAsState()
     val session by vm.live.conversation.state.collectAsState()
-    val extraRows = (if (onToggleLive != null) 1 else 0) + (if (onLiveSettings != null) 1 else 0)
+    val running = vm.calls.current
+    val callState = running?.state?.collectAsState()?.value?.takeUnless { it.finished }
+    val offered = vm.calls.known(settings.server)
+    val call = when {
+        running != null && callState != null -> TrayCall(running.name, callState.muted.takeIf { callState.connectedAt != null }, onCall,
+            running::toggleMute) { running.end() }
+        running == null && offered != null -> TrayCall(offered.agent.ifBlank { settings.assistantName }, onOpen = onCall)
+        else -> null
+    }
+    val extraRows = (call?.rows ?: 0) + (if (onToggleLive != null) 1 else 0) + (if (onLiveSettings != null) 1 else 0)
     val cardHeight = BaseMenuHeight + MenuItemHeight * extraRows
     val size = DpSize(MenuWidth + MenuMargin * 2, cardHeight + MenuMargin * 2)
     val position = remember(at, extraRows) { menuPosition(at, size) }
@@ -179,11 +193,19 @@ fun TrayMenuWindow(
                     liveStatus = liveBadge,
                     onToggleLive = onToggleLive?.let { cb -> { onDismiss(); cb() } },
                     onLiveSettings = onLiveSettings?.let { cb -> { onDismiss(); cb() } },
+                    call = call,
+                    onDone = onDismiss,
                     onQuit = { onDismiss(); onQuit() },
                 )
             }
         }
     }
+}
+
+/** Start a call, or control the running one without its window. [muted] is null until there is a microphone to mute. */
+internal class TrayCall(val name: String, val muted: Boolean? = null, val onOpen: () -> Unit,
+                        val onMute: () -> Unit = {}, val onHangUp: (() -> Unit)? = null) {
+    val rows get() = 1 + (if (muted != null) 1 else 0) + (if (onHangUp != null) 1 else 0)
 }
 
 /** The menu's card: open dudan, a quick question with its keys, unified Live toggle, Live settings, and quit. */
@@ -198,6 +220,8 @@ internal fun TrayMenu(
     liveStatus: String? = null,
     onToggleLive: (() -> Unit)? = null,
     onLiveSettings: (() -> Unit)? = null,
+    call: TrayCall? = null,
+    onDone: () -> Unit = {},
 ) {
     val shape = RoundedCornerShape(16.dp)
     Column(
@@ -211,6 +235,17 @@ internal fun TrayMenu(
     ) {
         TrayMenuItem(icon = { DudanMark(size = 20.dp) }, label = stringResource(Res.string.desktop_tray_open), onClick = onOpen)
         TrayMenuItem(icon = { ItemIcon(Icons.Outlined.Bolt) }, label = stringResource(Res.string.desktop_tray_quick_ask), keys = quickKeys, onClick = onQuickAsk)
+        if (call != null) {
+            val active = call.onHangUp != null
+            TrayMenuItem(icon = { ItemIcon(Icons.Outlined.Call) },
+                label = if (active) stringResource(Res.string.desktop_call_return) else stringResource(Res.string.desktop_call_dial, call.name),
+                onClick = { onDone(); call.onOpen() })
+            if (call.muted != null) TrayMenuItem(icon = { ItemIcon(if (call.muted) Icons.Outlined.Mic else Icons.Outlined.MicOff) },
+                label = stringResource(if (call.muted) Res.string.desktop_call_tray_unmute else Res.string.desktop_call_tray_mute),
+                onClick = { onDone(); call.onMute() })
+            if (call.onHangUp != null) TrayMenuItem(icon = { ItemIcon(Icons.Outlined.CallEnd) },
+                label = stringResource(Res.string.call_hang_up), onClick = { onDone(); call.onHangUp.invoke() })
+        }
         if (onToggleLive != null) {
             TrayMenuItem(
                 icon = { ItemIcon(if (liveActive) Icons.Outlined.Stop else DudanIcons.Live) },

@@ -186,7 +186,10 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit,
                                 }
                             }
                             PreferencePage.Live -> LiveSettingsSection(vm)
-                            PreferencePage.Voices -> ReadAloudSection(vm, settings)
+                            PreferencePage.Voices -> {
+                                nl.bartvandermeeren.dudan.live.CallSettings(vm, settings)
+                                ReadAloudSection(vm, settings)
+                            }
                             PreferencePage.Shortcuts -> ShortcutsSection(vm, settings, shortcutTaken)
                             PreferencePage.Replies -> Section {
                                 key(settings.harness, settings.server) { RepliesAndFilesSettings(vm, settings) }

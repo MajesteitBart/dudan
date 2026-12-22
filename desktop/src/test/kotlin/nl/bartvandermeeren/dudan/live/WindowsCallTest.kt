@@ -1,5 +1,8 @@
 package nl.bartvandermeeren.dudan.live
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import dev.onvoid.webrtc.*
 import dev.onvoid.webrtc.media.audio.HeadlessAudioDeviceModule
@@ -13,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.placementAccount
+import nl.bartvandermeeren.dudan.desktop.CallAudio
 import nl.bartvandermeeren.dudan.desktop.DesktopSettings
 import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
@@ -47,7 +51,7 @@ class WindowsCallTest {
         mock.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl!!.encodedPath) {
                 "/v1/capabilities" -> MockResponse().setBody(
-                    """{"features":{"live":{"version":1,"transport":"webrtc","agent":"Robin","screen":true,"video":true}}}""")
+                    """{"features":{"live":{"version":1,"transport":"webrtc","agent":"Robin","screen":true,"video":true,"voices":["coral","marin"],"default_voice":"marin"}}}""")
                 "/api/sessions" -> if (request.method == "POST") {
                     attempts.incrementAndGet()
                     finishDial.await(10, TimeUnit.SECONDS)
@@ -73,6 +77,11 @@ class WindowsCallTest {
                 }
                 dial()
                 waitForText("Call Robin?")
+                onNodeWithText("Server default (Marin)").performClick()
+                waitForText("Coral")
+                shot("windows-call-voices")
+                onNodeWithText("Coral").performClick()
+                waitUntil(timeoutMillis = 5_000) { store.prefs.value.callVoices[account] == "coral" }
                 shot("windows-call-approval")
                 onNodeWithText("Don’t ask again", substring = true).performClick()
                 onNodeWithText("Cancel").performClick()
@@ -96,6 +105,7 @@ class WindowsCallTest {
             }
             val reopened = DesktopSettings(profile)
             assertTrue(account in reopened.prefs.value.callApprovals)
+            assertEquals("coral", reopened.prefs.value.callVoices[account])
             runBlocking {
                 reopened.saveSetup(url, "another-credential", "Alex", "Robin", Harness.Booper)
                 assertFalse(reopened.current().server.placementAccount() in reopened.prefs.value.callApprovals)
@@ -124,17 +134,27 @@ class WindowsCallTest {
         val display = CallGrant.Desktop(0, false, "")
         val window = CallGrant.Desktop(1, true, "Sales forecast")
         var returned = false
+        var audio by mutableStateOf(CallAudio(speaker = "Unplugged headset"))
         try {
             runDesktopComposeUiTest(width = 456, height = 536) {
                 val overlay = OverlayHost()
                 setContent {
                     DudanSurface(vm, overlay) {
-                        CallPanel(call, sources = { listOf(display, window) }) { returned = true }
+                        CallPanel(call, sources = { listOf(display, window) },
+                            audio = CallAudioPicker(audio, { CallDevices(listOf("Desk mic"), listOf("Headset", "Screen")) }) { audio = it }) { returned = true }
                     }
                 }
                 runOnIdle { call.begin(fake); call.event(MediaEvent.TransportUp) }
                 waitForText("Connected")
                 shot("windows-call-voice")
+                onNodeWithText("Audio").performClick()
+                waitForText("Desk mic")
+                // A device that is gone shows as the Windows default, for both the microphone and the speaker.
+                onAllNodesWithText("Windows default").assertCountEquals(2)
+                onNodeWithText("Headset").performClick()
+                shot("windows-call-audio")
+                assertEquals(CallAudio(speaker = "Headset"), audio)
+                onNodeWithText("Done").performClick()
                 onNodeWithText("Share screen").performClick()
                 waitForText(window.label)
                 onNodeWithText("Share").assertIsNotEnabled()
@@ -147,7 +167,11 @@ class WindowsCallTest {
                 shot("windows-call-sharing")
                 onNodeWithText("Mute").performClick()
                 waitForText("Unmute")
+                waitForText("Mic muted")
+                shot("windows-call-muted")
                 assertTrue(fake.silent)
+                onNodeWithText("Unmute").performClick()
+                waitForText("Connected")
                 onNodeWithText("Stop sharing").performClick()
                 waitUntil(timeoutMillis = 5000) { call.state.value.sharing == Sharing.None }
                 assertNull(fake.target)
@@ -158,13 +182,79 @@ class WindowsCallTest {
                 runOnIdle { call.event(MediaEvent.TransportUp) }
                 waitForText("Connected")
                 onNodeWithText("Hang up").performClick()
-                waitForText("Back to chat")
-                onNodeWithText("Back to chat").performClick()
-                assertTrue(returned)
+                waitUntil(timeoutMillis = 5_000) { returned }
                 assertEquals(1, fake.ends)
             }
         } finally {
             scope.cancel()
+            profile.deleteRecursively()
+            Locale.setDefault(previous)
+        }
+    }
+
+    /** From the shortcut to the request that opens the call, without media hardware. */
+    @Test
+    fun shortcutCallsInAFreshChatWithTheChosenVoiceAndLanguage() {
+        assumeTrue(System.getProperty("os.name").startsWith("Windows"))
+        val previous = Locale.getDefault()
+        Locale.setDefault(Locale.US)
+        val profile = Files.createTempDirectory("dudan-call-voice").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val opened = java.util.concurrent.LinkedBlockingQueue<String>()
+        val mock = MockWebServer()
+        mock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl!!.encodedPath
+                return when {
+                    path == "/v1/capabilities" -> MockResponse().setBody(
+                        """{"features":{"live":{"version":1,"transport":"webrtc","agent":"Robin","voices":["coral","marin"]}}}""")
+                    path.endsWith("/live") && request.method == "POST" -> {
+                        opened.add(path + " " + request.body.readUtf8())
+                        MockResponse().setResponseCode(429).setBody("{}")
+                    }
+                    path == "/api/sessions" && request.method == "POST" -> MockResponse().setBody("{}")
+                    else -> MockResponse().setBody("""{"data":[]}""")
+                }
+            }
+        }
+        try {
+            mock.start(InetAddress.getByName("127.0.0.1"), 0)
+            val store = DesktopSettings(profile)
+            runBlocking { store.saveSetup("http://127.0.0.1:${mock.port}", "test-credential", "Alex", "Robin", Harness.Booper) }
+            val server = store.current().server
+            val account = server.placementAccount()
+            runBlocking {
+                store.setCallVoice(account, "coral")
+                store.setCallLanguage("nl")
+            }
+            val vm = MainViewModel(store, scope)
+            val fake = TestCall()
+            val calls = DesktopCalls(vm, scope, okhttp3.OkHttpClient()) { _, _ -> fake }
+            val asked = AtomicInteger()
+            runDesktopComposeUiTest(width = 900, height = 700) {
+                setContent { DudanRoot(vm, OverlayHost(), ChatHostActions(onPickImages = {}, onScreenshot = {}), false) }
+                fun started() = opened.poll(10, TimeUnit.SECONDS)
+                runOnIdle { calls.dialNew { asked.incrementAndGet() } }
+                waitUntil(timeoutMillis = 10_000) { calls.offer != null }
+                // Nothing is billed before the user agrees, and only the first call asks.
+                assertEquals(1, asked.get())
+                assertTrue(opened.isEmpty())
+                val offer = calls.offer!!
+                assertEquals(vm.currentId.value, offer.session)
+                runOnIdle { calls.offer = null; calls.begin(offer.server, offer.session, offer.capability, true) }
+                val first = started()!!
+                assertTrue(first, offer.session in first && "\"voice\":\"coral\"" in first && "\"language\":\"nl\"" in first)
+                waitUntil(timeoutMillis = 10_000) { calls.current?.state?.value?.phase == CallPhase.Ended && account in store.prefs.value.callApprovals }
+                // A voice the server dropped falls back to its default.
+                runBlocking { store.setCallVoice(account, "retired") }
+                runOnIdle { calls.dismiss(calls.current!!); calls.dialNew { asked.incrementAndGet() } }
+                val second = started()!!
+                assertFalse(second, "\"voice\"" in second)
+                assertEquals(1, asked.get())
+            }
+        } finally {
+            scope.cancel()
+            mock.shutdown()
             profile.deleteRecursively()
             Locale.setDefault(previous)
         }
@@ -177,7 +267,7 @@ class WindowsCallTest {
         override fun foreground(kind: Sharing) = Unit
         override fun chooseOutput(id: Int) = false
         override fun release() = Unit
-        override suspend fun offer(video: Boolean) = "offer"
+        override suspend fun offer(video: Boolean) = "v=0"
         override suspend fun answer(sdp: String) = true
         override suspend fun mute(muted: Boolean) { silent = muted }
         override suspend fun share(kind: Sharing, grant: CallGrant?): VideoFeed? {

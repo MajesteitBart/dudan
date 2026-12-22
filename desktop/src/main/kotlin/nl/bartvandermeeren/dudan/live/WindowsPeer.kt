@@ -4,6 +4,7 @@ import dev.onvoid.webrtc.*
 import dev.onvoid.webrtc.media.MediaDevices
 import dev.onvoid.webrtc.media.MediaType
 import dev.onvoid.webrtc.media.audio.*
+import nl.bartvandermeeren.dudan.desktop.CallAudio
 import java.nio.ByteBuffer
 import java.util.UUID
 import kotlinx.coroutines.*
@@ -11,9 +12,17 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
+internal data class CallDevices(val microphones: List<String>, val speakers: List<String>)
+
+internal suspend fun callDevices(): CallDevices = withContext(Dispatchers.IO) {
+    CallDevices(MediaDevices.getAudioCaptureDevices().map { it.name }.distinct(),
+        MediaDevices.getAudioRenderDevices().map { it.name }.distinct())
+}
+
 /** One native peer per explicit dial. All device changes and disposal run serially off the UI thread. */
 internal class WindowsPeer(
     private val devices: () -> AudioDeviceModuleBase = { AudioDeviceModule() },
+    private var routes: CallAudio = CallAudio(),
     private val notify: (MediaEvent) -> Unit,
 ) : CallPeer {
     private val worker = Dispatchers.IO.limitedParallelism(1)
@@ -75,6 +84,11 @@ internal class WindowsPeer(
             notify(MediaEvent.AudioError)
             error("Audio unavailable")
         }
+        if (adm is AudioDeviceModule) {
+            // A saved device that has been unplugged leaves the call on the Windows default.
+            if (routes.microphone.isNotEmpty()) runCatching { microphone(routes.microphone)?.let(adm::setRecordingDevice) }
+            if (routes.speaker.isNotEmpty()) runCatching { speaker(routes.speaker)?.let(adm::setPlayoutDevice) }
+        }
         val rtc = PeerConnectionFactory(adm).also { factory = it }
         val pc = rtc.createPeerConnection(RTCConfiguration(), observer).also { peer = it }
         val source = rtc.createAudioSource(AudioOptions().apply {
@@ -117,6 +131,47 @@ internal class WindowsPeer(
 
     override suspend fun mute(muted: Boolean) = withContext(worker) {
         if (!closed) checkNotNull(mic).isEnabled = !muted
+    }
+
+    private fun microphone(name: String) = if (name.isEmpty()) MediaDevices.getDefaultAudioCaptureDevice()
+        else MediaDevices.getAudioCaptureDevices().firstOrNull { it.name == name }
+    private fun speaker(name: String) = if (name.isEmpty()) MediaDevices.getDefaultAudioRenderDevice()
+        else MediaDevices.getAudioRenderDevices().firstOrNull { it.name == name }
+
+    /** Moves a running call to other devices. False keeps or restores the ones it had. */
+    suspend fun route(next: CallAudio): Boolean = withContext(worker) {
+        val adm = audio
+        if (closed || adm == null) return@withContext false
+        val previous = routes
+        val moved = (next.microphone == previous.microphone || record(adm, next.microphone)) &&
+            (next.speaker == previous.speaker || play(adm, next.speaker))
+        if (moved) routes = next
+        else {
+            if (next.microphone != previous.microphone) record(adm, previous.microphone)
+            if (next.speaker != previous.speaker) play(adm, previous.speaker)
+        }
+        moved
+    }
+
+    // Windows only accepts another device while the stream is stopped.
+    private fun record(adm: AudioDeviceModuleBase, name: String): Boolean {
+        val device = microphone(name) ?: return false
+        return runCatching {
+            adm.stopRecording()
+            adm.setRecordingDevice(device)
+            adm.initRecording()
+            adm.startRecording()
+        }.isSuccess
+    }
+
+    private fun play(adm: AudioDeviceModuleBase, name: String): Boolean {
+        val device = speaker(name) ?: return false
+        return runCatching {
+            adm.stopPlayout()
+            adm.setPlayoutDevice(device)
+            adm.initPlayout()
+            adm.startPlayout()
+        }.isSuccess
     }
 
     override suspend fun share(kind: Sharing, grant: CallGrant?): VideoFeed? = withContext(worker) {

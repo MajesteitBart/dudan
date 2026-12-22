@@ -11,4 +11,12 @@
     <string name="desktop_call_privacy">Camera and screen sharing start off. Sharing lets %1$s see your selection without controlling your PC.</string>
     <string name="desktop_call_sharing">You’re sharing %1$s</string>
     <string name="desktop_call_waiting">Connecting video…</string>
+    <string name="desktop_call_devices">Microphone and speaker</string>
+    <string name="desktop_call_devices_done">Done</string>
+    <string name="desktop_call_device_default">Windows default</string>
+    <string name="desktop_call_shortcut_detail">Calls %1$s in a new chat from any app. Calls are paid.</string>
+    <string name="desktop_call_shortcut_taken">Another app already uses %1$s. Pick other keys.</string>
+    <string name="desktop_call_speaker">Speaker</string>
+    <string name="desktop_call_tray_mute">Mute microphone</string>
+    <string name="desktop_call_tray_unmute">Unmute microphone</string>
 </resources>

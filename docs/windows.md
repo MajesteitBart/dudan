@@ -25,7 +25,7 @@ dudan for Windows brings the same Hermes chats to a PC. It talks to Hermes the w
 - Ctrl+Alt+Space opens a quick question at the top of the screen: a small card that starts a new chat on the quick model each time. Ask about screen attaches the screen as it was when the card opened. The capture stays in memory and is dropped when the card closes. Esc or a click elsewhere puts the card away; the answer goes on, and Open in dudan continues the chat in the main window.
 - The first start asks for the server and key on one card, with a link to the Hermes side of the setup.
 - Closing the window keeps dudan in the tray, where the shortcut still works. When a reply arrives while you're elsewhere, a notification says so, and clicking it opens that chat. Quit is in the tray icon's menu.
-- Read aloud uses the phone's voices, running on the PC: Kokoro for English and Supertonic 3 for Dutch and 30 more languages, each a one-time download (350 and 401 MB) from Settings > Read aloud. dudan guesses each reply's language and picks the voice; Windows' language settles a reply that doesn't tell. The speaker under a reply reads it, Read new replies aloud reads every answer as it comes in, and Esc stops reading once nothing else is open. Clicking the speaker before the voice is in offers the download and reads the reply when it's done.
+- Read aloud uses the phone's voices, running on the PC: Kokoro for English and Supertonic 3 for Dutch and 30 more languages, each a one-time download (350 and 401 MB) from Settings > Voices. dudan guesses each reply's language and picks the voice; Windows' language settles a reply that doesn't tell. The speaker under a reply reads it, Read new replies aloud reads every answer as it comes in, and Esc stops reading once nothing else is open. Clicking the speaker before the voice is in offers the download and reads the reply when it's done.
 - Keyboard shortcuts are listed in Settings, and a click on one records new keys. The defaults: Ctrl+Alt+Space a quick question (everywhere in Windows), Ctrl+N a new chat, Ctrl+K search, Ctrl+B the chat list when no draft text is selected, Alt+Up and Alt+Down the previous and next chat, Ctrl+E settle or reopen, Ctrl+Shift+U read the latest reply or stop, Ctrl+= and Ctrl+- the text size and Ctrl+0 back to 100%, Ctrl+, Settings. Keys a text field needs (Ctrl+C, Ctrl+V, Ctrl+Z and the like) are refused, and so are letters without Ctrl or Alt.
 - Text size runs from 85% to 150%, for every dudan window. Six skies, eight accent colors and Reduce transparency, which also switches on with a Windows contrast theme. The title bar takes the sky's color on Windows 11.
 - English and Dutch, following Windows' language.
@@ -42,15 +42,17 @@ When another app already holds the quick question's keys, Settings > Keyboard sh
 
 ## Call Clark and share a window
 
-Click the phone on **Today** or in a chat. It appears when your Booper connection offers [Live calls](live-calls.md). Booper supplies the voice, model and OpenAI key. You can leave Dudan Live and its PC controls off.
+Click the phone on **Today**, in a chat or in the quick question. You can also choose **Call** in the tray icon's menu, or set keys under **Settings > Keyboard shortcuts > Start Live call** to call from any app. The tray and the keys start a new chat. The phone appears when your Booper connection offers [Live calls](live-calls.md). Booper supplies the model, the voices and the OpenAI key. You can leave Dudan Live and its PC controls off.
 
 Starting a call stops any active PC control session and suspends the Live shortcut and always-on listener. After hangup, the shortcut and listener return to their previous settings. Start a new PC control session yourself when you need one.
 
 Review the cost and privacy details, then click **Start call**. Check **Don’t ask again for this connection** to start future paid calls with one click. To restore the prompt, open **Settings > Voices > Ask again before each Live call**. Permission is saved on this PC for this connection only.
 
-Wait for **Connected**, then speak using the Windows default microphone and speakers. Choose **Share screen**, select a window or display, and click **Share**. Ask Clark about what you see. **Camera** lets you select a webcam instead. Each call starts with both off. Switching sources replaces the previous picture. Sharing gives Clark a view without mouse or keyboard access.
+Choose a voice in that first confirmation or under **Settings > Voices > Live voice**. During a call, **Next call voice** sets it for future calls, because Live fixes the voice when a call starts. dudan remembers the voice per connection and uses the server's default if yours is no longer offered. **Speech language** sets calls to Dutch or English instead of automatic.
 
-**Stop sharing** keeps voice connected. **Mute** silences your microphone. Minimizing the window keeps the call running and billable. Click the phone again to bring it back. Use **Hang up** to end the call, then **Back to chat** to read the conversation. If a lookup needs a saved picture, review the image before sending it or continue without one.
+Wait for **Connected**, then speak. Calls use the Windows default microphone and speaker. **Audio** switches either one during the call and remembers it for the next. If that device is unplugged at the next call, dudan uses the Windows default. Choose **Share screen**, select a window or display, and click **Share**. Ask Clark about what you see. **Camera** lets you select a webcam instead. Each call starts with both off. Switching sources replaces the previous picture. Sharing gives Clark a view without mouse or keyboard access.
+
+**Stop sharing** keeps voice connected. **Mute** silences your microphone. Minimizing the window keeps the call running and billable. Click the phone again to bring it back, or mute and hang up from the tray icon's menu. **Hang up** ends the call and returns you to the chat. If a lookup needs a saved picture, review the image before sending it or continue without one.
 
 ## Attach a screen replay
 
@@ -156,7 +158,7 @@ Building on Windows takes JDK 17 and Rust with the MSVC toolchain, because Gradl
 ./gradlew :desktop:test                      # unit tests
 ```
 
-`packageMsi` bundles a Java runtime and downloads the WiX toolset the first time. The build fetches sherpa-onnx's JVM and Windows jars into `desktop/libs` once, checked against their SHA-256. The version is `packageVersion` in `desktop/build.gradle.kts`.
+`packageMsi` bundles a Java runtime and downloads the WiX toolset the first time. The build fetches sherpa-onnx's JVM and Windows jars into `desktop/libs` once, checked against their SHA-256. The version is `packageVersion` in `desktop/build.gradle.kts`. Dudan Live Test, built with `desktop/packaging/build-live-test.ps1`, is a separate app with its own profile, but both share one version sequence. Give every new build of either app the next number, so the higher number is always the newer code.
 
 ### Publish a release
 

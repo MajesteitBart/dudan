@@ -148,6 +148,14 @@ internal fun startDesktop() {
             shortcutTaken = shortcut != null && !shortcut.start()
             onDispose { shortcut?.stop() }
         }
+        val callKeys = prefs.shortcut(ShortcutAction.Call)
+        val recordingCall = vm.recording == ShortcutAction.Call
+        DisposableEffect(callKeys, recordingCall) {
+            val shortcut = callKeys?.takeUnless { recordingCall }
+                ?.let { GlobalShortcut(it.winModifiers, it.key.win) { vm.calls.dialNew(::showMain) } }
+            vm.calls.shortcutTaken = shortcut != null && !shortcut.start()
+            onDispose { shortcut?.stop() }
+        }
 
         // A reply that comes in while dudan isn't looking at that chat gets a notification; the tray icon opens it.
         LaunchedEffect(Unit) {
@@ -197,6 +205,7 @@ internal fun startDesktop() {
                     }
                 },
                 onLiveSettings = { vm.openLiveSettings() },
+                onCall = { vm.calls.dialNew(::showMain) },
                 onQuit = {
                     vm.live.stopService()
                     inboxScope.cancel()
@@ -340,7 +349,7 @@ internal fun startDesktop() {
 
         nl.bartvandermeeren.dudan.live.CallWindow(vm, ::showMain)
         LiveControlWindows(vm)
-        if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) })
+        if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) }, onCall = { quick.call(::showMain) })
         }
     } finally {
         ScreenReplay.stop()
@@ -407,7 +416,7 @@ internal fun mainWindowKeys(event: KeyEvent, vm: MainViewModel, overlay: Overlay
  * It's transparent around the card, and it goes away with Esc or when another window takes the focus.
  */
 @Composable
-private fun QuickAskWindow(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit) {
+private fun QuickAskWindow(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, onCall: () -> Unit) {
     val overlay = remember { OverlayHost() }
     val width = 720.dp
     val position = remember {
@@ -440,7 +449,7 @@ private fun QuickAskWindow(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -
             window.requestFocus()
             onDispose { window.removeWindowFocusListener(focus) }
         }
-        QuickAskCard(quick, vm, overlay, onOpenInApp)
+        QuickAskCard(quick, vm, overlay, onOpenInApp, onCall)
     }
 }
 
