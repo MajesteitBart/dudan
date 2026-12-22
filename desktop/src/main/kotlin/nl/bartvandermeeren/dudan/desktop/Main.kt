@@ -137,6 +137,11 @@ internal fun startDesktop() {
         val tray = remember { DesktopTray(DesktopIcons.trayImage(), LiveTestLauncher.displayName, onOpen = ::openFromTray, onMenu = { trayMenuAt = it }) }
         DisposableEffect(tray) { onDispose { tray.remove() } }
 
+        val quit = remember {
+            quitOnce(vm, inboxScope, tray::remove, instance::release, ::exitApplication, call = QuitCall(vm.calls::stopNewCalls, { vm.calls.ongoing }, vm.calls::shutdown, appScope))
+        }
+        LaunchedEffect(Unit) { followSystem(quit, reopen = ::showMain) }
+
         // The quick question's keys (Ctrl+Alt+Space unless changed), unless removed or another app holds them.
         // While Settings waits for new ones, the old ones are let go, so pressing them reaches the window.
         val prefs by store.prefs.collectAsState()
@@ -210,18 +215,7 @@ internal fun startDesktop() {
                 }),
                 onLiveSettings = if (!vm.features.live) null else ({ vm.openLiveSettings() }),
                 onCall = { vm.calls.dialNew(::showMain) },
-                onQuit = {
-                    vm.live.stopService()
-                    inboxScope.cancel()
-                    tray.remove()
-                    vm.flushDrafts()
-                    appScope.launch {
-                        vm.calls.shutdown()
-                        vm.marks.flush()
-                        instance.release()
-                        exitApplication()
-                    }
-                },
+                onQuit = quit,
                 onDismiss = { trayMenuAt = null },
             )
         }
@@ -358,6 +352,7 @@ internal fun startDesktop() {
         if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) }, onCall = { quick.call(::showMain) })
         }
     } finally {
+        // Only for an error in the code above. After quit, application() or the system's quit ends the process before this.
         ScreenReplay.stop()
         vm.live.stopService()
         inboxScope.cancel()
