@@ -23,7 +23,7 @@ function plain(value) {
 
 /** What a chat is filed by: its name and the first things its owner said. Spoken chats often open with just a greeting. */
 async function subject(id, name, read) {
-  const page = await read(`/api/sessions/${id}/messages?order=oldest&limit=20`);
+  const page = await read(`/api/sessions/${id}/messages?order=oldest&limit=20`, 8 << 20);
   const said = (Array.isArray(page?.data) ? page.data : []).filter(message => message?.role === "user")
     .map(message => plain(message.content)).filter(text => text.length > 20); // Shorter is mostly a greeting.
   return [plain(name), ...said].filter(Boolean).slice(0, 5).join("\n").slice(0, 900);
@@ -110,7 +110,7 @@ export function titleCache({ file, generate, projects, classify, read }) {
   // Titles first: filing a long list of older chats must not hold up the name of a new one.
   const titles = new Map(), filings = new Map();
   // Filing can fail by itself, and then titles go on.
-  const retryAfter = new Map();
+  const retryAfter = new Map(), unreadable = new Map();
   let active, closed = false;
   async function drain() {
     if (active || closed) return;
@@ -156,9 +156,15 @@ export function titleCache({ file, generate, projects, classify, read }) {
         // A filed chat stays put until its name or the project list changes. One without a project gets another
         // look once it has grown.
         const chat = ["project", projects, row.id, row.started_at, name], filed = keyOf(chat);
-        row.project = lookup.get(filed)?.title ?? labelFor(page, filings, [...chat, row.last_active ?? null], async store => {
+        const project = lookup.get(filed)?.title;
+        if (project) row.project = project;
+        if (project || Date.now() < (unreadable.get(filed) ?? 0)) continue;
+        row.project = labelFor(page, filings, [...chat, row.last_active ?? null], async store => {
+          // A message that came in meanwhile can have queued this chat twice. The first answer stands.
+          if (lookup.get(filed)) return;
           let topic;
-          try { topic = await subject(row.id, name, read); } catch { return; } // Asked again with the next list.
+          try { topic = await subject(row.id, name, read); } catch { return void unreadable.set(filed, Date.now() + 600000); }
+          if (closed) return;
           const answer = topic && String(await classify(topic)).replace(/ \[end of text\]\s*$/u, "").trim();
           if (!Object.hasOwn(projects, answer)) store(null);
           else if (!closed) save.run(filed, answer);
