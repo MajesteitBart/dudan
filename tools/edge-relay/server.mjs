@@ -1,7 +1,7 @@
 import { liveAction, liveFeature, validLive } from "./live.mjs";
 import { placementStore } from "./placements.mjs";
 import { skillFiles, credentialText } from "./skill-files.mjs";
-import { titleCache, localTitleModel } from "./titles.mjs";
+import { titleCache, localProjectModel, localTitleModel, projectList } from "./titles.mjs";
 import { taskSettings } from "./task-settings.mjs";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
@@ -316,6 +316,7 @@ if (import.meta.main) {
   process.umask(0o077);
   const env = process.env;
   const json = file => JSON.parse(readFileSync(file, "utf8"));
+  const projects = env.DUDAN_PROJECT_FILE ? projectList(json(env.DUDAN_PROJECT_FILE)) : undefined;
   const app = relay({
     apiKey: env.DUDAN_API_KEY, devices: json(env.DUDAN_DEVICE_FILE),
     port: Number(env.DUDAN_API_PORT), file: env.DUDAN_RELAY_DB,
@@ -328,7 +329,8 @@ if (import.meta.main) {
     privateWake: env.DUDAN_PRIVATE_WAKE === "1",
     titleDevices: env.DUDAN_TITLE_DEVICES?.split(",").filter(Boolean),
     titles: env.DUDAN_TITLE_HOME && env.DUDAN_TITLE_DB ?
-      { file: env.DUDAN_TITLE_DB, generate: localTitleModel(env.DUDAN_TITLE_HOME) } : null,
+      { file: env.DUDAN_TITLE_DB, generate: localTitleModel(env.DUDAN_TITLE_HOME),
+        projects, classify: projects && localProjectModel(env.DUDAN_TITLE_HOME, projects) } : null,
     skillRoot: env.DUDAN_SKILL_ROOT,
     skillFileDevices: env.DUDAN_SKILL_FILE_DEVICES?.split(",").filter(Boolean),
     taskPromptDevices: env.DUDAN_TASK_PROMPT_DEVICES?.split(",").filter(Boolean),

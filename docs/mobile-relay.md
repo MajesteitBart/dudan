@@ -51,6 +51,7 @@ These operator steps grant access to chats. Use a private directory outside the 
 | `DUDAN_TITLE_DEVICES` | Optional | Device IDs, separated by commas, that may see local titles on untitled Dudan chats. Empty by default. |
 | `DUDAN_TITLE_HOME` | Optional | Private Linux directory with Qwen3 1.7B Q8_0 as `model.gguf` and llama.cpp b8070 under `bin/`. Requires Python 3 and memfd. |
 | `DUDAN_TITLE_DB` | Optional | Private SQLite file for generated labels and hashed keys. The relay uses the opening preview in memory and leaves original messages and manual titles alone. |
+| `DUDAN_PROJECT_FILE` | Optional | Private JSON file with your projects. Requires the three title settings above. See [File chats under projects](#file-chats-under-projects). |
 | `DUDAN_TASK_DEVICES` | Optional | Comma-separated device IDs allowed to read scheduled task summaries. Leave unset to show only existing result chats. |
 | `DUDAN_UPLOAD_DEVICES` | Optional | Comma-separated device IDs from the registry that may upload files. Leave unset to disable uploads. |
 | `DUDAN_LIVE_DEVICE` | Optional | One enrolled device ID allowed to place billable Live calls on this profile. Off by default. |
@@ -96,6 +97,21 @@ To revoke access, remove the phone's ID from the registry and restart the relay.
 Enable Live on the upstream Booper first. Set `DUDAN_LIVE_DEVICE` to the approved enrollment ID and restart the relay. Custom launchers pass this value as `liveDevice` to `relay`. The app uses its existing paired HTTPS connection. Only this device sees Live in capabilities and can start, control or end a call. Camera, screen sharing and confirmed still images also require `DUDAN_IMAGE_DEVICES`. Each still must fit within the edge's 2 MiB JSON limit after encoding. The relay forwards the built-in voice list and optional voice choice for each new call. The upstream server validates the chosen voice. Audio and video travel over WebRTC.
 
 To check availability without starting a call, tap the phone in a new chat on a connection that has never accepted Live and cancel at the [first-call prompt](live-calls.md). End any active call before removing the setting and restarting the relay.
+
+### File chats under projects
+
+The local title model can also file each chat under one of your projects. Nothing leaves the private host and it uses no agent tokens. List each project with a few words on what belongs there, up to 20 projects and 3,000 characters in all:
+
+```json
+{
+  "Website": "Public site: homepage, pricing, help articles, campaigns.",
+  "Home": "Family, house, school holidays, groceries and trips."
+}
+```
+
+Set `DUDAN_PROJECT_FILE` to its absolute path, add each phone and PC to `DUDAN_TITLE_DEVICES`, and restart the relay. An invalid file stops the relay from starting. The model reads a chat's title, or its opening question while it has none, and can only answer with a name from the list or none. The descriptions matter: name the topics, people and products you write about. A chat that fits nothing stays under **Other chats**. Scheduled tasks are never filed.
+
+Older chats are filed in the background, a few seconds each, after the titles of new ones. Refresh the list to see progress. A chat with a new title is filed again. Changing the list files every chat again. If the upstream server sends its own `project` on a session, the relay keeps it.
 
 ### Sync the inbox with Windows
 

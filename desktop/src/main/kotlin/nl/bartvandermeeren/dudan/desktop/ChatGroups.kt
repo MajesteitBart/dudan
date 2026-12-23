@@ -8,11 +8,13 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 import nl.bartvandermeeren.dudan.chat.ChatEngine
+import nl.bartvandermeeren.dudan.chat.ChatSection
+import nl.bartvandermeeren.dudan.chat.chatSections
 import nl.bartvandermeeren.dudan.chat.matchesWords
 import nl.bartvandermeeren.dudan.data.SessionSummary
 
-/** A running turn stays in Working, even if the chat was previously put away. */
-enum class ChatGroup { Active, Working, Snoozed, Settled }
+/** A running turn stays in Working, even if the chat was previously put away. The list shows the groups in this order. */
+enum class ChatGroup { Working, Active, Snoozed, Settled }
 
 // Some older generated names included the language instruction. Only strip a leading
 // label for display, never rename the server chat or replace a meaningful custom title.
@@ -73,8 +75,17 @@ data class ChatGroups(
         return ChatGroups(active.keep(), working.keep(), snoozed.keep(), settled.keep())
     }
 
+    /** The inbox and Settled divide into projects. Running chats and reminders have an order of their own. */
+    fun sections(group: ChatGroup): List<ChatSection<ChatRow>> = when (group) {
+        ChatGroup.Active, ChatGroup.Settled -> chatSections(rows(group)) { it.session }
+        else -> listOf(ChatSection(ChatSection.Kind.Other, null, false, rows(group)))
+    }
+
     /** The rows in the order the list shows them, including only [shown] groups; Alt+Up and Alt+Down walk it. */
-    fun visible(shown: Set<ChatGroup>): List<ChatRow> = ChatGroup.entries.filter { it in shown }.flatMap(::rows)
+    fun visible(shown: Set<ChatGroup>, toggled: Set<String> = emptySet()): List<ChatRow> =
+        ChatGroup.entries.filter { it in shown }.flatMap { group ->
+            sections(group).filter { it.isOpen(group, toggled) }.flatMap { it.rows }
+        }
 
     companion object {
         /** Sorts [sessions] into groups. Pinned chats lead every group; the rest follow [sort]. */
@@ -142,6 +153,12 @@ data class ChatGroups(
         private const val CLOCK_SLACK_S = 1.0
     }
 }
+
+fun ChatSection<*>.keyIn(group: ChatGroup) = "$group:$key"
+
+/** The inbox starts with its sections open and Settled with them closed; [toggled] holds the ones changed since. */
+fun ChatSection<*>.isOpen(group: ChatGroup, toggled: Set<String>) =
+    !headed || (keyIn(group) in toggled) == (group == ChatGroup.Settled)
 
 /** The short times beside a chat, as T3 Code shows them: "now", "5m", "4h", "3d", "2w", then a date. */
 object ChatTimes {

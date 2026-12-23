@@ -833,7 +833,7 @@ class ChatEngine(
         }
     }
 
-    /** Names arrive after the initial list. Avoid a spinner, a reorder, or overwriting a manual rename. */
+    /** Names and projects arrive after the initial list. Avoid a spinner, a reorder, or overwriting a manual rename. */
     private suspend fun refreshTitles(client: HermesApi, source: String?) {
         for (pause in listOf(2_000L, 4_000L, 8_000L, 16_000L, 30_000L)) {
             delay(pause)
@@ -842,15 +842,16 @@ class ChatEngine(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                return // Titles are optional. Keep the current chat list on a network failure.
+                return // Labels are optional. Keep the current chat list on a network failure.
             }
-            val named = page.sessions.filter { !it.title.isNullOrBlank() }.associateBy { it.id }
+            val labeled = page.sessions.associateBy { it.id }
             _sessions.update { state ->
                 state.copy(items = state.items.map { chat ->
-                    val match = named[chat.id]
-                    if (chat.title.isNullOrBlank() && match != null && !chat.local &&
-                        chat.startedAt == match.startedAt && chat.preview == match.preview) chat.copy(title = match.title)
-                    else chat
+                    val match = labeled[chat.id]
+                    if (match != null && !chat.local && chat.startedAt == match.startedAt && chat.preview == match.preview) {
+                        chat.copy(title = chat.title.takeUnless { it.isNullOrBlank() } ?: match.title,
+                            project = match.project)
+                    } else chat
                 })
             }
             if (!page.titlesPending) return

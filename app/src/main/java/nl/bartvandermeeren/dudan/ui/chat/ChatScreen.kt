@@ -177,12 +177,6 @@ fun ChatPane(
         if (empty) {
             today(Modifier.weight(1f).fillMaxWidth(), chooseModel)
         } else {
-            val clark by vm.clarkAvatar.collectAsStateWithLifecycle()
-            val avatar = clark.header(
-                speakingNow = speakingId != null && messages.any { it.id == speakingId },
-                approval = messages.lastOrNull()?.approval != null,
-                streaming = conversation.isBusy,
-            )
             TopBar(
                 dockedPanel = dockedPanel,
                 hasUpdates = dockedPanel != true && vm.marks.any { (id, mark) ->
@@ -191,7 +185,7 @@ fun ChatPane(
                 onMenu = onMenu,
                 onModel = chooseModel,
                 identity = {
-                    ChatIdentity(session?.displayTitle, settings.assistantName, avatar, activeModel, catalog)
+                    ChatIdentity(session?.displayTitle, settings.assistantName, activeModel, catalog)
                 },
             ) {
                 if (!conversation.isBusy && !vm.preparingSend) LiveCallButton(actions.onLive)
@@ -350,7 +344,7 @@ private fun TopBar(
         Box(
             Modifier.weight(1f)
                 .clickable(role = SemanticRole.Button, onClickLabel = stringResource(R.string.chat_choose_model), onClick = onModel)
-                .heightIn(min = 48.dp),
+                .heightIn(min = 48.dp).padding(start = 4.dp),
             contentAlignment = Alignment.CenterStart,
         ) { identity() }
         actions()

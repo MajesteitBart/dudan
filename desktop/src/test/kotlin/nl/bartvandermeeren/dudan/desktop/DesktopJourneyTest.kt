@@ -129,7 +129,7 @@ class DesktopJourneyTest {
             shot("journey-07-older-chat")
 
             // Settings: Appearance opens on wide windows; accent sticks
-            onNodeWithContentDescription("Settings").performClick()
+            section("Settings")
             waitForText("Appearance")
             onNodeWithContentDescription("Teal").performScrollTo().performClick()
             waitUntil(timeoutMillis = 5_000) { vm.settings.value.accent == "Teal" }
@@ -322,12 +322,13 @@ class DesktopJourneyTest {
             scrollListTo(hasText("Drizzle schema for the inbox"))
             onNodeWithText("Drizzle schema for the inbox").performMouseInput { rightClick() }
             onNodeWithText("Settle").performClick()
-            waitForText("Settled", substring = false)
+            waitForListed("Settled")
             scrollListTo(hasText("Autumn school break"))
             onNodeWithText("Autumn school break").performMouseInput { rightClick() }
             onNodeWithText("Snooze").performClick()
             onNodeWithText("Tomorrow").performClick()
-            waitForText("Snoozed", substring = false)
+            waitForListed("Snoozed")
+            waitForListed("Settled")
             onNodeWithText("Settled", substring = false).performClick()
             waitUntil(timeoutMillis = 5_000) { vm.chatGroups.value.settled.any { it.session.displayTitle == "Drizzle schema for the inbox" } }
             shot("journey-15-chat-list")
@@ -343,7 +344,7 @@ class DesktopJourneyTest {
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Chat }
 
             // Settings: Read aloud, Keyboard shortcuts, and Text size (Appearance).
-            onNodeWithContentDescription("Settings").performClick()
+            section("Settings")
             waitForText("Voices")
             onNodeWithText("Voices").performClick()
             waitForText("Read new replies aloud")

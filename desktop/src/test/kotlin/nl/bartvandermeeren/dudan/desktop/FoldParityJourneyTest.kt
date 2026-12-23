@@ -6,10 +6,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.test.ExperimentalTestApi
-import androidx.compose.ui.test.assertIsSelected
-import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -99,7 +96,7 @@ class FoldParityJourneyTest {
             runOnIdle { vm.composerText = "" }
 
             // Switch to Light theme via Settings -> Appearance and verify Today & Chat in Light mode.
-            onNodeWithContentDescription("Settings").performClick()
+            section("Settings")
             waitForText("Appearance")
             waitForText("Theme")
             shot("fold-13-settings-appearance-dark")
@@ -127,14 +124,11 @@ class FoldParityJourneyTest {
             waitForText("Shall I put it in your calendar?", timeout = 15_000)
             shot("fold-04-chat-light")
 
-            // The header logo also says Chats. Exercise the tab in both sidebar layouts.
-            val chats = hasContentDescription("Chats") and isSelectable()
-            onNode(chats).assertIsSelected()
-            onNodeWithContentDescription("Settings").performClick()
-            onNodeWithContentDescription("Settings").assertIsSelected()
-            onNode(chats).performClick()
+            // Leave for a section and come back through the same menu, in both sidebar layouts.
+            section("Settings")
+            waitForText("Appearance")
+            section("Chats")
             waitForText("Shall I put it in your calendar?")
-            onNode(chats).assertIsSelected()
             onNodeWithContentDescription("Read aloud").assertExists()
             onNode(hasText("can make mistakes", substring = true)).assertDoesNotExist()
 
@@ -195,7 +189,7 @@ class FoldParityJourneyTest {
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Chat }
 
             // Skills screen + Skill files + Use in chat.
-            onNodeWithContentDescription("Skills").performClick()
+            section("Skills")
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Skills }
             waitForText("github-pr-workflow", timeout = 15_000)
             waitForText("Use in chat", timeout = 15_000)
@@ -209,7 +203,7 @@ class FoldParityJourneyTest {
             runOnIdle { vm.composerText = "" }
 
             // Scheduled tasks + TaskDetails + JobEditor.
-            onNodeWithContentDescription("Tasks").performClick()
+            section("Tasks")
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Jobs }
             waitForText("Recent results", timeout = 15_000)
             shot("fold-11-jobs")
@@ -224,7 +218,7 @@ class FoldParityJourneyTest {
             // Library screen (Media / Files and photos) + detail view.
             onNodeWithContentDescription("Back").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Chat }
-            onNodeWithContentDescription("Media").performClick()
+            section("Media")
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Library }
             waitUntil(timeoutMillis = 15_000) { onAllNodesWithText("Searching", substring = true).fetchSemanticsNodes().isEmpty() }
             shot("fold-07-library")
@@ -276,7 +270,7 @@ class FoldParityJourneyTest {
     }
 
     @Test
-    fun compactWindowBottomTabsAndDutchLocale() = runDesktopComposeUiTest(width = 520, height = 780) {
+    fun compactWindowBottomBar() = runDesktopComposeUiTest(width = 520, height = 780) {
         val profile = Files.createTempDirectory("dudan-fold-compact").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         try {
@@ -292,15 +286,14 @@ class FoldParityJourneyTest {
             }
             waitUntil(timeoutMillis = 10_000) { vm.sessions.value.loadedOnce }
             waitForText(", Alex")
-            // Open compact chat list -> shows the bottom tabs.
+            // Open compact chat list -> shows the bottom bar.
             onNodeWithContentDescription("Chats").performClick()
             waitForText("Autumn school break")
-            onNodeWithContentDescription("Tasks").assertExists()
-            onNodeWithContentDescription("Settings").assertExists()
-            shot("fold-18-compact-tabs")
+            onNodeWithText("New chat").assertExists()
+            shot("fold-18-compact-bar")
 
             // Open Settings in compact mode (list first, then Appearance).
-            onNodeWithContentDescription("Settings").performClick()
+            section("Settings")
             waitForText("Appearance")
             shot("fold-18b-compact-settings")
         } finally {
@@ -323,7 +316,7 @@ class FoldParityJourneyTest {
             }
             waitUntil(timeoutMillis = 10_000) { vm.sessions.value.loadedOnce }
             waitForText(", Alex")
-            waitForText("Gesnoozed")
+            waitForListed("Geplande taken")
             shot("fold-19-dutch-today")
         } finally {
             scope.cancel()

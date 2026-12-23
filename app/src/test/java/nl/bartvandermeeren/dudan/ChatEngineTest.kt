@@ -98,15 +98,16 @@ class ChatEngineTest {
 
     @Test fun delayedTitlesOnlyReplaceMatchingUntitledChats() = runBlocking {
         server.enqueue(MockResponse().setBody("""{"titles_pending":true,"data":[
-          {"id":"a","preview":"first"}, {"id":"b","preview":"other","title":"Mine"}, {"id":"c","preview":"old"}
+          {"id":"a","preview":"first"}, {"id":"b","preview":"other","title":"Mine","project":"Old"}, {"id":"c","preview":"old"}
         ]}"""))
         server.enqueue(MockResponse().setBody("""{"data":[
-          {"id":"c","preview":"changed","title":"Wrong"}, {"id":"a","preview":"first","title":"A short name"},
+          {"id":"c","preview":"changed","title":"Wrong","project":"Wrong"}, {"id":"a","preview":"first","title":"A short name","project":"Garden"},
           {"id":"b","preview":"other","title":"Wrong"}
         ]}"""))
         engine.refreshSessions()
         val updated = withTimeout(8_000) { engine.sessions.first { it.items.firstOrNull()?.title == "A short name" } }
         assertEquals(listOf("A short name", "Mine", null), updated.items.map { it.title })
+        assertEquals(listOf("Garden", null, null), updated.items.map { it.project })
         assertEquals(2, server.requestCount)
     }
 

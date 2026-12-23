@@ -40,7 +40,7 @@ class ChatGroupsTest {
     }
 
     @Test
-    fun workingChatsFollowInboxWithNoDuplicateOrSnoozeClock() {
+    fun workingChatsLeadTheListWithNoDuplicateOrSnoozeClock() {
         val sessions = listOf(chat("open", 60.0), chat("running", 30.0), chat("snoozed", 600.0), chat("settled", 3600.0), chat("snoozedAndRunning", 10.0))
         val marks = ServerMarks(
             baseline = nowS - 10_000,
@@ -55,10 +55,23 @@ class ChatGroupsTest {
         assertEquals(listOf("open"), groups.active.map { it.session.id })
         assertEquals(listOf("snoozedAndRunning", "running"), groups.working.map { it.session.id })
         assertEquals(null, groups.working.first().snoozedUntil)
-        assertEquals(listOf("open", "snoozedAndRunning", "running", "snoozed", "settled"),
+        assertEquals(listOf("snoozedAndRunning", "running", "open", "snoozed", "settled"),
             groups.visible(ChatGroup.entries.toSet()).map { it.session.id })
         assertEquals(listOf("snoozed"), groups.snoozed.map { it.session.id })
         assertEquals(listOf("settled"), groups.settled.map { it.session.id })
+    }
+
+    @Test
+    fun movingThroughTheListFollowsItsSectionsAndSkipsClosedOnes() {
+        val sessions = listOf(chat("task", 5.0).copy(jobId = "j"), chat("loose", 10.0), chat("site", 20.0).copy(project = "Website"),
+            chat("shed", 30.0).copy(project = "Garden"), chat("old", 40.0).copy(project = "Garden"), chat("done", 50.0))
+        val marks = ServerMarks(chats = listOf("old", "done").associateWith { ChatMark(settled = nowS) })
+        val groups = ChatGroups.arrange(sessions, marks, emptyMap(), now, ThreadSort.Activity)
+        fun order(vararg toggled: String) = groups.visible(ChatGroup.entries.toSet(), toggled.toSet()).map { it.session.id }
+        assertEquals(listOf("shed", "site", "loose", "task"), order())
+        val garden = groups.sections(ChatGroup.Active).first().keyIn(ChatGroup.Active)
+        assertEquals(listOf("site", "loose", "task"), order(garden))
+        assertEquals(listOf("shed", "site", "loose", "task", "old"), order(groups.sections(ChatGroup.Settled).first().keyIn(ChatGroup.Settled)))
     }
 
     @Test

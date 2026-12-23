@@ -6,6 +6,7 @@
     <string name="inbox_name">Inbox</string>
     <string name="inbox_snoozed">Gesnoozed</string>
     <string name="inbox_settled">Afgerond</string>
+    <string name="inbox_other">Overige gesprekken</string>
     <string name="inbox_settle">Afronden</string>
     <string name="inbox_snooze">Snooze</string>
     <string name="inbox_filter">Gesprekken filteren</string>

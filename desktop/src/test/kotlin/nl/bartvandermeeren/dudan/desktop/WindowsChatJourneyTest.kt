@@ -181,6 +181,7 @@ class WindowsChatJourneyTest {
             onAllNodesWithText("Autumn school break").onFirst().performClick()
             waitForText("Shall I put it in your calendar?")
             shot("windows-chat")
+            waitForListed("Snoozed")
             onNodeWithText("Snoozed").performClick()
             waitForText(snoozed)
             shot("windows-snoozed")
@@ -262,9 +263,11 @@ class WindowsChatJourneyTest {
         Locale.setDefault(Locale.forLanguageTag("nl-NL"))
         val vm = MainViewModel(store, scope)
         setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
+        waitForListed("Geplande taken")
+        onNodeWithText("Gesnoozed").assertDoesNotExist()
+        onNodeWithContentDescription("Opties voor chatlijst").performClick()
         waitForText("Gesnoozed", substring = false)
         waitForText("Afgerond", substring = false)
-        onNodeWithContentDescription("Opties voor chatlijst").performClick()
         onNodeWithText("Alle gesprekken").performClick()
         onNodeWithText("Live instellen").performClick()
         waitForText("Dudan Live aanzetten")
@@ -281,7 +284,7 @@ class WindowsChatJourneyTest {
             }
         }
         waitForText("Autumn school break")
-        waitForText("The autumn break for region Central runs from Saturday 17 October to Sunday 25 October 2026.", substring = false)
+        onNodeWithText("The autumn break for region Central", substring = true).assertDoesNotExist()
         onNodeWithText("Autumn school break").performClick()
         waitForText("Shall I put it in your calendar?")
         composer().performTextInput("Which days should I take off?")

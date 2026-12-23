@@ -55,6 +55,8 @@ data class SessionSummary(
     val local: Boolean = false,
     /** Clark counts runs separately. A scheduled result can exist without any runs. */
     val runCount: Int? = null,
+    /** The project the server filed this chat under. Null when it files none, or found no match. */
+    val project: String? = null,
 ) {
     // A server or manual title always wins. The preview can be the beginning of a
     // structured annotation request, including bundle ids and tool instructions.
@@ -95,6 +97,7 @@ data class SessionSummary(
                 messageCount = o.int("message_count") ?: 0,
                 runCount = o.int("run_count"),
                 jobId = o.str("job_id")?.takeIf { it.isNotBlank() },
+                project = o.str("project")?.trim()?.takeIf { it.isNotEmpty() },
             )
         }
     }

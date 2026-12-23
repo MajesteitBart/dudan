@@ -31,10 +31,5 @@ class ClarkAvatarTest {
             listOf(it.preview, it.idle, it.thinking, it.checking, it.listening, it.ready, it.speaking)
         }
         assertEquals(14, artwork.distinct().size)
-        val purple = ClarkAvatar.Purple
-        assertEquals(R.drawable.clark_purple_speaking, purple.header(true, false, false))
-        assertEquals(R.drawable.clark_purple_checking, purple.header(false, true, true))
-        assertEquals(R.drawable.clark_purple_thinking, purple.header(false, false, true))
-        assertEquals(R.drawable.clark_purple_idle, purple.header(false, false, false))
     }
 }

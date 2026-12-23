@@ -25,6 +25,7 @@
 // Questions with "op de achtergrond" or "in the background" start a detached subagent, the way
 // Hermes' delegate_task does: the run ends at once and the worker's result lands in the transcript
 // MOCK_BACKGROUND_MS later (default 20000), without a new turn.
+// MOCK_PROJECTS=1 adds a fuller chat list, filed under projects the way the relay files chats.
 // From the Android emulator the host is http://10.0.2.2:<port>.
 
 import http from "node:http";
@@ -126,6 +127,35 @@ function seed() {
     ],
   });
   if (DESKTOP) sessions.set(DESKTOP_SESSION, seedDesktopConversation(LANG, rowId, t));
+  if (process.env.MOCK_PROJECTS === "1") seedProjects(t);
+}
+
+function seedProjects(t) {
+  const chats = LANG === "en" ? [
+    ["Website", "Homepage copy for spring", "Rewrite the homepage for the spring campaign"],
+    ["Website", "Broken links on the pricing page and the older help articles", "Which links are broken?"],
+    ["Client portal", "Invoice export fails on Safari", "Why does the invoice export fail?"],
+    ["Client portal", "Release notes 4.2", "Draft the release notes"],
+    ["Home", "Birthday trip with the kids", "Where can we go with three kids?"],
+    [null, "How does DNS caching work?", "How does DNS caching work?"],
+  ] : [
+    ["Website", "Homepagetekst voor het voorjaar", "Herschrijf de homepage voor de voorjaarscampagne"],
+    ["Website", "Kapotte links op de prijspagina en in de oudere helpartikelen", "Welke links zijn kapot?"],
+    ["Klantportaal", "Factuurexport werkt niet in Safari", "Waarom werkt de factuurexport niet?"],
+    ["Klantportaal", "Release notes 4.2", "Schrijf de release notes"],
+    ["Thuis", "Verjaardagsuitje met de kinderen", "Waar kunnen we heen met drie kinderen?"],
+    [null, "Hoe werkt DNS-caching?", "Hoe werkt DNS-caching?"],
+  ];
+  chats.forEach(([project, title, question], i) => {
+    const at = t - 7200 * (i + 1);
+    sessions.set(`dudan_seed_project_${i}`, {
+      meta: { id: `dudan_seed_project_${i}`, source: "api_server", title, project, started_at: at, last_active: at + 60, pinned: false, message_count: 2 },
+      messages: [
+        { id: rowId(), role: "user", content: question, timestamp: at },
+        { id: rowId(), role: "assistant", content: SEED_TEXT.holidayAnswer, timestamp: at + 14 },
+      ],
+    });
+  });
 }
 seed();
 

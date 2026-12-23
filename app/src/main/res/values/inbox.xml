@@ -6,6 +6,7 @@
     <string name="inbox_name">Inbox</string>
     <string name="inbox_snoozed">Snoozed</string>
     <string name="inbox_settled">Settled</string>
+    <string name="inbox_other">Other chats</string>
     <string name="inbox_settle">Settle</string>
     <string name="inbox_snooze">Snooze</string>
     <string name="inbox_filter">Filter chats</string>

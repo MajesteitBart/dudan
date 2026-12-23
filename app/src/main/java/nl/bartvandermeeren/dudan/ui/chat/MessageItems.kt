@@ -3,6 +3,7 @@ package nl.bartvandermeeren.dudan.ui.chat
 import nl.bartvandermeeren.dudan.ui.components.threadText
 import nl.bartvandermeeren.dudan.ui.components.LocalThreadTitles
 import android.content.Intent
+import android.view.accessibility.AccessibilityManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
@@ -11,6 +12,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +27,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,6 +57,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -64,9 +69,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role as SemanticRole
 import androidx.compose.ui.text.font.FontWeight
@@ -202,7 +210,7 @@ private fun MessageImage(ref: ImageRef, index: Int, count: Int, onPhoto: ((Image
  * below the text. The side-key overlay leaves it empty, since Save file needs an activity for the
  * document picker. A scheduled task's result gets a label above it; [chatTitle] is the open chat's
  * title, which the label doesn't repeat. [canRetry] offers Retry on a failed or stopped answer; see
- * [nl.bartvandermeeren.dudan.chat.Conversation.retryId].
+ * [nl.bartvandermeeren.dudan.chat.Conversation.retryId]. Tapping the answer shows or hides what to do with it.
  */
 @Composable
 fun AssistantMessageItem(
@@ -220,9 +228,17 @@ fun AssistantMessageItem(
     onPersonalTask: ((String) -> Unit)? = null,
     attachments: @Composable () -> Unit = {},
 ) {
+    val finished = message.state == MessageState.Done && message.text.isNotBlank()
+    var tapped by rememberSaveable(message.id) { mutableStateOf(false) }
+    // Only a tap moves the list. Scrolling back to an answer that is still open must not.
+    var reveal by remember { mutableStateOf(false) }
+    // TalkBack has no plain tap to offer here, so it finds the actions in place.
+    val exploring = touchExploration()
     Column(
         modifier
             .fillMaxWidth()
+            // Links, buttons and text selection inside the answer take their own touches first.
+            .pointerInput(finished) { if (finished) detectTapGestures { tapped = !tapped; reveal = tapped } }
             .padding(horizontal = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -267,10 +283,26 @@ fun AssistantMessageItem(
             }
             else -> Unit
         }
-        if (message.state == MessageState.Done && message.text.isNotBlank()) {
-            ActionRow(message.text, speaking, onSpeak, onPersonalTask, replyTime)
+        if (finished && (tapped || speaking || exploring)) {
+            val view = remember { BringIntoViewRequester() }
+            val below = with(LocalDensity.current) { 80.dp.toPx() }
+            ActionRow(message.text, speaking, onSpeak, onPersonalTask, replyTime, Modifier.bringIntoViewRequester(view))
+            // Under the last answer the row would open behind the composer.
+            LaunchedEffect(reveal) { if (reveal) { view.bringIntoView(Rect(0f, 0f, 1f, below)); reveal = false } }
         }
     }
+}
+
+@Composable
+private fun touchExploration(): Boolean {
+    val manager = LocalContext.current.getSystemService(AccessibilityManager::class.java)
+    var on by remember { mutableStateOf(manager.isTouchExplorationEnabled) }
+    DisposableEffect(manager) {
+        val listener = AccessibilityManager.TouchExplorationStateChangeListener { on = it }
+        manager.addTouchExplorationStateChangeListener(listener)
+        onDispose { manager.removeTouchExplorationStateChangeListener(listener) }
+    }
+    return on
 }
 
 // A scheduled result already shows its own timestamp in the task link.
@@ -671,6 +703,7 @@ private fun ErrorRow(message: String, onRetry: (() -> Unit)?) {
 @Composable
 private fun ActionRow(
     reply: String, speaking: Boolean, onSpeak: () -> Unit, onPersonalTask: ((String) -> Unit)?, replyTime: Long?,
+    modifier: Modifier,
 ) {
     val tint = Palette.TextTertiary.copy(alpha = .82f)
     val iconSize = 17.dp
@@ -684,7 +717,7 @@ private fun ActionRow(
             copied = false
         }
     }
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = modifier.fillMaxWidth().height(48.dp)) {
         PlainIconButton(
             if (copied) Icons.Rounded.Check else Icons.Outlined.ContentCopy,
             stringResource(R.string.action_copy),

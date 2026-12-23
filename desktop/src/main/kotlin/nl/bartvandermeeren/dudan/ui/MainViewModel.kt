@@ -530,12 +530,13 @@ class MainViewModel internal constructor(
     val searchQuery = MutableStateFlow("")
     var searchOpen by mutableStateOf(false)
     var chatFilter by mutableStateOf<ChatGroup?>(null)
-    var expandedFolder by mutableStateOf<ChatGroup?>(null)
+    var openFolders by mutableStateOf(emptySet<ChatGroup>())
+    var toggledSections by mutableStateOf(emptySet<String>())
 
     fun visibleGroups(query: String): Set<ChatGroup> = when {
         chatFilter != null -> setOfNotNull(chatFilter)
         query.isNotBlank() -> ChatGroup.entries.toSet()
-        else -> setOfNotNull(ChatGroup.Active, ChatGroup.Working, expandedFolder)
+        else -> openFolders + ChatGroup.Active + ChatGroup.Working
     }
 
     fun closeSearch(): Boolean {
@@ -629,7 +630,8 @@ class MainViewModel internal constructor(
                 if (previousServer != null && previousServer != s.server) {
                     engine.reset()
                     closeSearch()
-                    expandedFolder = null
+                    openFolders = emptySet()
+                    toggledSections = emptySet()
                     chatFilter = null
                     skillCatalog.reset()
                     modelCatalog.value = null
@@ -1258,7 +1260,7 @@ class MainViewModel internal constructor(
     }
 
     fun openNearby(step: Int) {
-        val rows = chatGroups.value.visible(visibleGroups(searchQuery.value))
+        val rows = chatGroups.value.visible(visibleGroups(searchQuery.value), toggledSections)
         if (rows.isEmpty()) return
         val index = rows.indexOfFirst { it.session.id == _currentId.value }
         val next = if (index < 0) (if (step > 0) 0 else rows.lastIndex) else (index + step).coerceIn(0, rows.lastIndex)

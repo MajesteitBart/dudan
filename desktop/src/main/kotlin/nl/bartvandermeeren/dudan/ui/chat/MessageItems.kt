@@ -2,12 +2,17 @@ package nl.bartvandermeeren.dudan.ui.chat
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -58,6 +63,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role as SemanticRole
 import androidx.compose.ui.text.font.FontWeight
@@ -234,9 +241,13 @@ fun AssistantMessageItem(
     formReply: String? = null,
     attachments: @Composable () -> Unit = {},
 ) {
+    val pointer = remember { MutableInteractionSource() }
+    val hovered by pointer.collectIsHoveredAsState()
+    var focused by remember { mutableStateOf(false) }
     Column(
         modifier
             .fillMaxWidth()
+            .hoverable(pointer)
             .padding(horizontal = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -286,7 +297,9 @@ fun AssistantMessageItem(
             else -> Unit
         }
         if (message.state == MessageState.Done && message.text.isNotBlank()) {
-            ActionRow(message.text, speaking, onSpeak)
+            // The row keeps its place, so nothing moves under the pointer when it appears.
+            val shown by animateFloatAsState(if (hovered || focused || speaking) 1f else 0f, tween(120), label = "Message actions")
+            ActionRow(message.text, speaking, onSpeak, Modifier.onFocusChanged { focused = it.hasFocus }.graphicsLayer { alpha = shown })
         }
     }
 }
@@ -696,7 +709,7 @@ private fun ErrorRow(message: String, onRetry: (() -> Unit)?) {
 }
 
 @Composable
-private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit) {
+private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit, modifier: Modifier) {
     val text = remember(reply) { OpenUiText.expand(reply) }
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) {
@@ -705,7 +718,7 @@ private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit) {
             copied = false
         }
     }
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().height(44.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = modifier.fillMaxWidth().height(44.dp)) {
         PlainIconButton(
             if (copied) Icons.Rounded.Check else Icons.Outlined.ContentCopy,
             stringResource(Res.string.action_copy),

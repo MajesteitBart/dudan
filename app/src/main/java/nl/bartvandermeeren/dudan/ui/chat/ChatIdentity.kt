@@ -1,8 +1,6 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
-import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
@@ -18,7 +16,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -34,7 +31,7 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 
 @Composable
 internal fun ChatIdentity(
-    title: String?, assistant: String, @DrawableRes avatar: Int, model: ModelChoice, catalog: ModelCatalog?,
+    title: String?, assistant: String, model: ModelChoice, catalog: ModelCatalog?,
 ) {
     val subject = title?.takeIf { it.isNotBlank() } ?: assistant
     val effort = (catalog?.supported(model) ?: model).effort
@@ -46,8 +43,6 @@ internal fun ChatIdentity(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Image(painterResource(avatar), contentDescription = assistant.takeUnless { subject.equals(it, ignoreCase = true) },
-            modifier = Modifier.size(32.dp))
         Text(subject, modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium,
             color = Palette.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
