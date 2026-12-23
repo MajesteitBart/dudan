@@ -3,6 +3,7 @@ package nl.bartvandermeeren.dudan.desktop
 import java.io.File
 import kotlin.system.exitProcess
 import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
+import nl.bartvandermeeren.dudan.desktop.platform.AppDirs
 
 /** Separate jpackage entry point. Never adopt an inherited stable or development profile. */
 internal object LiveTestLauncher {
@@ -20,18 +21,18 @@ internal object LiveTestLauncher {
             // GUI launchers can display an error dialog for an uncaught exception.
             exitProcess(runCatching { smoke(args[1]) }.fold({ 0 }, { 1 }))
         }
-        home = profile()
+        // Fails without %LOCALAPPDATA%, so off Windows too: it must never open another profile.
+        home = requireNotNull(profile())
         startDesktop()
     }
 
-    private fun profile(): File {
-        val local = File(requireNotNull(System.getenv("LOCALAPPDATA")))
+    private fun profile(): File? = AppDirs.current().localAppData?.let { local ->
         require(local.isAbsolute)
-        return File(local, "Dudan Live Test")
+        File(local, "Dudan Live Test")
     }
 
     private fun smoke(expectedVersion: String) {
-        home = profile()
+        home = checkNotNull(profile())
         check(executable.name == "$NAME.exe" && executable.isFile)
         check(expectedVersion.matches(Regex("""\d+\.\d+\.\d+""")) && DesktopInfo.version == expectedVersion)
         val root = File(System.getenv("LOCALAPPDATA"), NAME)

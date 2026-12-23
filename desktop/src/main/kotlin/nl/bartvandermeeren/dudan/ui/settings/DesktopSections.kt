@@ -121,7 +121,7 @@ private fun StepButton(icon: androidx.compose.ui.graphics.vector.ImageVector, la
 /**
  * Every shortcut with its keys. A click on the keys waits for new ones; the window's key handler sends
  * them to [MainViewModel.record]. The quick question's keys work in every app, so another app may hold
- * them already: [shortcutTaken] says so.
+ * them already: [shortcutTaken] says so. On a system without such keys its row has none to show or change.
  */
 @Composable
 fun ShortcutsSection(vm: MainViewModel, settings: AppSettings, shortcutTaken: Boolean) {
@@ -130,25 +130,29 @@ fun ShortcutsSection(vm: MainViewModel, settings: AppSettings, shortcutTaken: Bo
     DisposableEffect(Unit) { onDispose { vm.stopRecording() } }
     Section {
         Text(stringResource(Res.string.desktop_shortcuts_intro), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
-        ShortcutAction.entries.forEach { action ->
-            val combo = prefs.shortcut(action)
-            ShortcutRow(
-                vm = vm,
-                action = action,
-                combo = combo,
-                detail = when (action) {
-                    ShortcutAction.QuickAsk -> stringResource(Res.string.desktop_quick_ask_shortcut_detail, settings.assistantName)
-                    ShortcutAction.Call -> stringResource(Res.string.desktop_call_shortcut_detail, settings.assistantName)
-                    else -> null
-                },
-            )
-            if (action == ShortcutAction.Call && combo != null && vm.calls.shortcutTaken && vm.recording != action) {
-                Notice(stringResource(Res.string.desktop_call_shortcut_taken, combo.label()), Palette.SparkAmber)
+        vm.shortcutActions.forEach { action ->
+            if (action == ShortcutAction.QuickAsk && !vm.shortcutSupported) {
+                ShortcutTitle(stringResource(action.title), stringResource(Res.string.desktop_quick_ask_unsupported), Modifier.padding(vertical = 2.dp))
+            } else {
+                val combo = prefs.shortcut(action)
+                ShortcutRow(
+                    vm = vm,
+                    action = action,
+                    combo = combo,
+                    detail = when (action) {
+                        ShortcutAction.QuickAsk -> stringResource(Res.string.desktop_quick_ask_shortcut_detail, settings.assistantName)
+                        ShortcutAction.Call -> stringResource(Res.string.desktop_call_shortcut_detail, settings.assistantName)
+                        else -> null
+                    },
+                )
+                if (action == ShortcutAction.Call && combo != null && vm.calls.shortcutTaken && vm.recording != action) {
+                    Notice(stringResource(Res.string.desktop_call_shortcut_taken, combo.label()), Palette.SparkAmber)
+                }
+                if (action == ShortcutAction.QuickAsk && combo != null && shortcutTaken && vm.recording != action) {
+                    Notice(stringResource(Res.string.desktop_quick_ask_taken, combo.label()), Palette.SparkAmber)
+                }
+                if (vm.recording == action) RecordingHint(vm, action)
             }
-            if (action == ShortcutAction.QuickAsk && combo != null && shortcutTaken && vm.recording != action) {
-                Notice(stringResource(Res.string.desktop_quick_ask_taken, combo.label()), Palette.SparkAmber)
-            }
-            if (vm.recording == action) RecordingHint(vm, action)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             TextButton(onClick = {
@@ -168,10 +172,7 @@ private fun ShortcutRow(vm: MainViewModel, action: ShortcutAction, combo: KeyCom
     val title = stringResource(action.title)
     val keys = if (recording) stringResource(Res.string.desktop_shortcut_press) else combo?.label() ?: stringResource(Res.string.desktop_shortcut_none)
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary)
-            if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
-        }
+        ShortcutTitle(title, detail, Modifier.weight(1f).padding(end = 12.dp))
         Box(
             Modifier
                 .widthIn(min = 120.dp)
@@ -202,6 +203,14 @@ private fun ShortcutRow(vm: MainViewModel, action: ShortcutAction, combo: KeyCom
 }
 
 @Composable
+private fun ShortcutTitle(title: String, detail: String?, modifier: Modifier) {
+    Column(modifier) {
+        Text(title, style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary)
+        if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
+    }
+}
+
+@Composable
 private fun RecordingHint(vm: MainViewModel, action: ShortcutAction) {
     val problem = vm.recordingProblem
     val text = when (problem?.first) {
@@ -212,7 +221,7 @@ private fun RecordingHint(vm: MainViewModel, action: ShortcutAction) {
         )
         ShortcutProblem.Reserved -> stringResource(Res.string.desktop_shortcut_reserved, problem.second.label())
         ShortcutProblem.InUse -> {
-            val owner = vm.prefs.value.shortcuts.entries.firstOrNull { it.value == problem.second }?.key
+            val owner = vm.shortcutsInUse.entries.firstOrNull { it.value == problem.second }?.key
             stringResource(Res.string.desktop_shortcut_in_use, problem.second.label(), owner?.let { stringResource(it.title) }.orEmpty())
         }
     }

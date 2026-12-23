@@ -13,6 +13,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import nl.bartvandermeeren.dudan.desktop.LiveTestLauncher
+import nl.bartvandermeeren.dudan.desktop.platform.AppDirs
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.NonCancellable
@@ -1532,10 +1533,9 @@ class NativeHelperClient(
             }
 
             // 3. Bundled classpath resource extracted once to %LOCALAPPDATA%\dudan\bin\.
-            NativeHelperClient::class.java.getResourceAsStream("/native/$EXE_NAME")?.let { stream ->
-                val localApp = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
-                    ?: (System.getProperty("user.home") + "\\AppData\\Local")
-                val targetDir = File(localApp, "dudan\\bin").apply { mkdirs() }
+            val targetDir = AppDirs.current().helperBin
+            if (targetDir != null) NativeHelperClient::class.java.getResourceAsStream("/native/$EXE_NAME")?.let { stream ->
+                targetDir.mkdirs()
                 val target = File(targetDir, EXE_NAME)
                 val tmp = File(targetDir, "$EXE_NAME.tmp")
                 val extracted = runCatching {

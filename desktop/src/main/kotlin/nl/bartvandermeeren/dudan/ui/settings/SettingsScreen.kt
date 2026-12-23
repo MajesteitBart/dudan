@@ -119,9 +119,9 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit,
             BrowseSearch(query, stringResource(Res.string.refresh_settings_search)) { query = it }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 Column(Modifier.fillMaxSize().verticalScroll(directoryScroll).padding(bottom = 24.dp)) {
-                    SettingsDirectory(query, settings, prefs, selected, ::pick)
+                    SettingsDirectory(vm.features, query, settings, prefs, selected, ::pick)
                     Text(
-                        "dudan for Windows ${DesktopInfo.version}",
+                        "${DesktopInfo.appName()} ${DesktopInfo.version}",
                         modifier = Modifier.padding(24.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = Palette.TextTertiary,
