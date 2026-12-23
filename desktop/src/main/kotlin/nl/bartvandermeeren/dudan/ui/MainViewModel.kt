@@ -1389,7 +1389,8 @@ class MainViewModel internal constructor(
     }
 
     /** The shortcuts Settings lists and [shortcutFor] hears. Without reading aloud, its keys go on to whatever has the focus. */
-    val shortcutActions: List<ShortcutAction> = ShortcutAction.entries.filter { it != ShortcutAction.ReadAloud || features.readAloud }
+    val shortcutActions: List<ShortcutAction> =
+        ShortcutAction.entries.filter { (it != ShortcutAction.ReadAloud || features.readAloud) && (it != ShortcutAction.Call || features.calls) }
 
     /** Whether this system has shortcuts that work in every app. The quick question's keys do nothing where it hasn't. */
     var shortcutSupported by mutableStateOf(GlobalShortcut.isSupported())

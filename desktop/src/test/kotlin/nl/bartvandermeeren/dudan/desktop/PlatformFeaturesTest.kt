@@ -1,6 +1,8 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.runtime.collectAsState
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -25,6 +27,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.data.placementAccount
 import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.platform.PlatformFeatures
 import nl.bartvandermeeren.dudan.ui.DudanSurface
@@ -32,9 +36,16 @@ import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
 import nl.bartvandermeeren.dudan.ui.components.OverlayHost
+import nl.bartvandermeeren.dudan.desktop.res.Res
+import nl.bartvandermeeren.dudan.desktop.res.desktop_read_aloud_summary
+import nl.bartvandermeeren.dudan.desktop.res.desktop_read_aloud_summary_plain
+import nl.bartvandermeeren.dudan.ui.extras.PreferencePage
 import nl.bartvandermeeren.dudan.ui.extras.SearchScreen
 import nl.bartvandermeeren.dudan.ui.settings.SettingsScreen
 import nl.bartvandermeeren.dudan.ui.settings.ShortcutsSection
+import nl.bartvandermeeren.dudan.live.CallAction
+import nl.bartvandermeeren.dudan.live.CallSettings
+import nl.bartvandermeeren.dudan.live.knownCall
 import nl.bartvandermeeren.dudan.ui.theme.DudanTheme
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -79,9 +90,9 @@ class PlatformFeaturesTest {
         assertEquals(text, offered, onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty())
 
     @Test
-    fun onlyWindowsHasLiveReadingAloudTheVoiceInboxAndScreenReplay() {
-        assertEquals(PlatformFeatures(live = true, readAloud = true, voiceInbox = true, screenReplay = true), windows)
-        val none = PlatformFeatures(live = false, readAloud = false, voiceInbox = false, screenReplay = false)
+    fun onlyWindowsHasLiveReadingAloudTheVoiceInboxScreenReplayAndCalls() {
+        assertEquals(PlatformFeatures(live = true, readAloud = true, voiceInbox = true, screenReplay = true, calls = true), windows)
+        val none = PlatformFeatures(live = false, readAloud = false, voiceInbox = false, screenReplay = false, calls = false)
         assertEquals(none, mac)
         assertEquals(none, PlatformFeatures.of(HostOs.Other))
     }
@@ -259,5 +270,85 @@ class PlatformFeaturesTest {
         SwingUtilities.invokeAndWait { vm.toggleSpeak("reply", "Here is the draft of your schedule.") }
         assertNull(vm.speaker.speakingId.value)
         assertNull(runBlocking { withTimeoutOrNull(300) { vm.notices.first() } })
+    }
+
+    /**
+     * A Booper connection that offers calls, with this connection's approval saved as a profile from Windows has it.
+     * On Windows the phone, its settings and its shortcut row are there; on a Mac nothing, and the server is never asked.
+     */
+    @Test
+    fun callsAreNeitherShownNorAskedFor() {
+        val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl!!.encodedPath
+                // The same address tells the rest of dudan what the server can do. Only the question about calls says no-store.
+                if (path == "/v1/capabilities" && request.getHeader("Cache-Control") == "no-store") asked += path
+                return MockResponse().setBody(
+                    if (path == "/v1/capabilities") """{"features":{"live":{"version":1,"transport":"webrtc","agent":"Clark","voices":["marin"]}}}"""
+                    else """{"data":[]}""",
+                )
+            }
+        }
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val booper = DesktopSettings(File(profile, "booper"))
+        try {
+            runBlocking {
+                booper.saveSetup(server.url("/").toString(), "demo-only", "Alex", "Clark", Harness.Booper)
+                booper.setCallApproval(booper.current().server.placementAccount(), true)
+            }
+            listOf(windows, mac).forEach { features ->
+                asked.clear()
+                val offered = features == windows
+                runDesktopComposeUiTest(width = 1180, height = 900) {
+                    val vm = MainViewModel(booper, scope, features)
+                    setContent {
+                        val settings by vm.settings.collectAsState()
+                        DudanSurface(vm, OverlayHost()) {
+                            Column {
+                                Text(if (knownCall(vm) != null) "Calls offered" else "No calls")
+                                CallAction(vm)
+                                CallSettings(vm, settings)
+                                ShortcutsSection(vm, settings, shortcutTaken = false)
+                            }
+                        }
+                    }
+                    waitForText("Reset all")
+                    if (offered) {
+                        waitForText("Calls offered")
+                        waitForText("Ask again before each Live call")
+                        waitUntil(timeoutMillis = 5_000) { onAllNodes(hasContentDescription("Call Clark")).fetchSemanticsNodes().isNotEmpty() }
+                    } else {
+                        // Long enough for a request to reach the server, had one been made.
+                        Thread.sleep(500)
+                        waitForIdle()
+                        assertOffered("No calls", true)
+                        assertOffered("Ask again before each Live call", false)
+                        onNodeWithContentDescription("Call Clark").assertDoesNotExist()
+                    }
+                    assertOffered("Start Live call", offered)
+                    assertEquals(offered, ShortcutAction.Call in vm.shortcutActions)
+                }
+                assertEquals(features.toString(), offered, asked.isNotEmpty())
+            }
+            assertEquals("the approval stays saved", true, booper.prefs.value.callApprovals.isNotEmpty())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    /** The voices page says it holds calls only where there are calls; a Mac without reading aloud doesn't offer it yet. */
+    @Test
+    fun theVoicesPageMentionsCallsOnlyWhereThereAreCalls() {
+        assertEquals(Res.string.desktop_read_aloud_summary, PreferencePage.Voices.summary(windows))
+        assertEquals(Res.string.desktop_read_aloud_summary_plain, PreferencePage.Voices.summary(mac))
+        assertEquals(Res.string.desktop_read_aloud_summary_plain, PreferencePage.Voices.summary(windows.copy(calls = false)))
+        onBoth { vm, offered ->
+            vm.browseTargets.activeQuery = "voices"
+            setContent { DudanSurface(vm, OverlayHost()) { SearchScreen(vm, onBack = {}) } }
+            waitForIdle()
+            assertOffered("Calls and reading aloud", offered)
+        }
     }
 }

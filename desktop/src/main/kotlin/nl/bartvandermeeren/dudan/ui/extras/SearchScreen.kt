@@ -141,7 +141,7 @@ fun SearchScreen(vm: MainViewModel, onBack: () -> Unit) {
             .filter { it.matches(query) }.sortedByDescending { it.seconds }
     }
     val offered = PreferencePage.offered(vm.features)
-    val pages = if (query.isBlank()) emptyList() else offered.filter { it.matches(query, offered) }
+    val pages = if (query.isBlank()) emptyList() else offered.filter { it.matches(query, offered, vm.features) }
     val links = listOf(
         Triple(Res.string.scheduled_tasks, Icons.Outlined.Schedule, Screen.Jobs),
         Triple(Res.string.library_title, Icons.Outlined.PhotoLibrary, Screen.Library),
@@ -285,7 +285,7 @@ fun SearchScreen(vm: MainViewModel, onBack: () -> Unit) {
                 }
                 if (active == null || active == Res.string.settings) {
                     results(Res.string.settings, pages, limit, expanded) { page ->
-                        Result(page.icon, stringResource(page.title), stringResource(page.summary), page.color) {
+                        Result(page.icon, stringResource(page.title), stringResource(page.summary(vm.features)), page.color) {
                             select { targets.preference = page; vm.screen = Screen.Settings }
                         }
                     }

@@ -17,6 +17,7 @@ What you would miss:
 - Quick Ask has no shortcut. Right-click dudan's icon in the menu bar to open it.
 - **System** always gives the dark theme.
 - Reading aloud, Dudan Live, the voice inbox and screen replay are left out. `desktop/platform/PlatformFeatures.kt` says which system has them.
+- Calls with Clark and the video you share in them are left out too, with their buttons, tray rows, shortcut and settings. dudan doesn't ask the server whether it offers calls.
 
 ## Start it today
 
@@ -49,6 +50,7 @@ Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 | Quitting and the Dock | `desktop/Quit.kt` | Cmd+Q, **Quit** in the Dock and logging out do what **Quit dudan** in the menu does, so drafts are saved. A click on the Dock icon shows the window again. dudan asks macOS for the foreground, which Windows doesn't need. |
 | Voice inbox and screen replay | `desktop/VoiceInbox.kt`, `desktop/ScreenReplay.kt`, `desktop/VoiceReplayClient.kt` | Left out. They connect to Windows apps through DPAPI and `%LOCALAPPDATA%`. |
 | Dudan Live | `desktop/live/`, `desktop/native/dudan-live-win/` | Left out, with its buttons and settings. Needs a native Mac helper. See below. |
+| Calls and video sharing | `live/`, `calls/` | Left out. The build ships WebRTC's native library only for Windows, and sharing a window uses Win32. An approval in a profile copied from Windows stays saved. |
 
 ## Stored keys and the login keychain
 

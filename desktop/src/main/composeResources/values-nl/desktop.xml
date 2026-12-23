@@ -126,6 +126,7 @@
     <string name="desktop_pick_files">Bestanden toevoegen</string>
     <string name="desktop_shortcuts_summary">Snelle vraag en venstertoetsen</string>
     <string name="desktop_read_aloud_summary">Bellen en voorlezen</string>
+    <string name="desktop_read_aloud_summary_plain">Voorlezen</string>
     <string name="desktop_replies_files_summary">Rijke antwoorden en bestandsuploads</string>
     <string name="desktop_settings_group_desktop">Stem en sneltoetsen</string>
     <string name="desktop_video_open">Video openen</string>

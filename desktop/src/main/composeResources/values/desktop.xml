@@ -127,6 +127,7 @@
     <string name="desktop_pick_files">Add files</string>
     <string name="desktop_shortcuts_summary">Quick Ask and window keys</string>
     <string name="desktop_read_aloud_summary">Calls and reading aloud</string>
+    <string name="desktop_read_aloud_summary_plain">Reading aloud</string>
     <string name="desktop_replies_files_summary">Rich replies and file uploads</string>
     <string name="desktop_settings_group_desktop">Voice and shortcuts</string>
     <string name="desktop_video_open">Open video</string>

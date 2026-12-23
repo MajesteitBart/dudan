@@ -61,12 +61,16 @@ internal enum class PreferencePage(
     Replies(Res.string.section_replies_files, Res.string.desktop_replies_files_summary, Res.string.refresh_services, Icons.Outlined.Tune, BrowseViolet),
     History(Res.string.section_history, Res.string.refresh_history, Res.string.refresh_services, Icons.Outlined.History, BrowseGreen);
 
+    /** What the page holds with these [features]: without calls the voices are only for reading aloud. */
+    fun summary(features: PlatformFeatures): StringResource =
+        if (this == Voices && !features.calls) Res.string.desktop_read_aloud_summary_plain else summary
+
     /** Among the [offered] pages. Without the two voice pages, "Voice and shortcuts" would promise what isn't there. */
     fun group(offered: List<PreferencePage>): StringResource =
         if (this == Shortcuts && Live !in offered && Voices !in offered) Res.string.refresh_preferences else group
 
     @Composable
-    fun matches(query: String, offered: List<PreferencePage>): Boolean {
+    fun matches(query: String, offered: List<PreferencePage>, features: PlatformFeatures): Boolean {
         val extra = when (this) {
             Appearance -> listOf(
                 stringResource(Res.string.refresh_light),
@@ -79,7 +83,7 @@ internal enum class PreferencePage(
             Live -> "dudan live chatgpt astra openai gemini decisions jev clef hotkey voice screen"
             else -> ""
         }
-        return browseMatches(query, stringResource(title), stringResource(summary), stringResource(group(offered)), extra)
+        return browseMatches(query, stringResource(title), stringResource(summary(features)), stringResource(group(offered)), extra)
     }
 
     companion object {
@@ -121,14 +125,15 @@ private fun PreferencePage.status(settings: AppSettings, prefs: DesktopPrefs): S
 
 @Composable
 internal fun SettingsDirectory(
-    offered: List<PreferencePage>,
+    features: PlatformFeatures,
     query: String,
     settings: AppSettings,
     prefs: DesktopPrefs,
     selected: PreferencePage?,
     onPick: (PreferencePage) -> Unit,
 ) {
-    val matches = offered.filter { it.matches(query, offered) }
+    val offered = PreferencePage.offered(features)
+    val matches = offered.filter { it.matches(query, offered, features) }
     if (matches.isEmpty()) Text(stringResource(Res.string.browse_empty), modifier = Modifier.padding(24.dp), color = Palette.TextSecondary)
     matches.groupBy { it.group(offered) }.forEach { (group, pages) ->
         Text(
