@@ -3,6 +3,7 @@ package nl.bartvandermeeren.dudan.desktop
 import java.awt.Color
 import java.awt.image.BufferedImage
 import java.io.File
+import java.net.InetAddress
 import java.nio.file.Files
 import java.util.Base64
 import javax.imageio.ImageIO
@@ -12,7 +13,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.ui.MainViewModel
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -122,5 +128,77 @@ class QuickAskTest {
         val sent = quick.conversation.value.messages.first()
         assertEquals("What's this?", sent.text)
         assertEquals("only what the user attaches now", 0, sent.images.size)
+    }
+
+    @Test
+    fun aCallAndOpenDudanEachKeepTheQuestionForOnce() {
+        vm.onLiveBringToFront = { quick.close() }
+        // Without a Booper connection the call never starts, as when it is canceled: the question waits for the next opening.
+        openOver(Color.RED)
+        onUi { quick.text = "Call about this"; quick.attachScreen = true; quick.call(showMain = {}) }
+        assertFalse(quick.visible)
+        assertNull(quick.screen)
+        openOver(Color.BLUE)
+        assertEquals("Call about this", quick.text)
+        onUi { quick.close() }
+        openOver(Color.RED)
+        assertEquals("put away the second time", "", quick.text)
+
+        askAboutScreen("What's this?")
+        onUi { quick.openSetup() }
+        openOver(Color.BLUE)
+        assertEquals("What's this?", quick.text)
+        assertFalse(quick.needsSetup)
+        // A call from the question Open dudan brought back holds it once more.
+        onUi { quick.call(showMain = {}) }
+        openOver(Color.RED)
+        assertEquals("What's this?", quick.text)
+        onUi { quick.close() }
+        openOver(Color.BLUE)
+        assertEquals("", quick.text)
+
+        connect()
+        onUi { quick.text = "Once more"; quick.call(showMain = {}) }
+        openOver(Color.RED)
+        onUi { quick.send() }
+        val sent = quick.conversation.value.messages.first()
+        assertEquals("Once more", sent.text)
+        assertEquals("only what the user attaches now", 0, sent.images.size)
+    }
+
+    /**
+     * A call that starts in this chat takes the question to the main window once. The offer's own callback picks the chat
+     * here, as Call does once the user approves, so no call starts: nothing but a capability answer on this machine.
+     */
+    @Test
+    fun aCallInThisChatTakesTheQuestionOnceAndTheNextOpeningIsEmpty() {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = MockResponse().setBody(
+                if (request.requestUrl!!.encodedPath == "/v1/capabilities")
+                    """{"features":{"live":{"version":1,"transport":"webrtc","agent":"Clark"}}}""" else """{"data":[]}""")
+        }
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            runBlocking { settings.saveSetup("http://127.0.0.1:${server.port}", "sk-test", "Bart", "Clark", Harness.Booper) }
+            openOver(Color.RED)
+            onUi { quick.text = "Call about this"; quick.attachScreen = true; quick.call(showMain = {}) }
+            val until = System.currentTimeMillis() + 10_000
+            while (vm.calls.offer == null && System.currentTimeMillis() < until) Thread.sleep(20)
+            val here = quick.sessionId
+            onUi {
+                assertEquals("the call goes to this chat", here, vm.calls.offer!!.session())
+                vm.calls.offer = null
+            }
+            assertEquals(here, vm.currentId.value)
+            assertEquals("in the main window, once", "Call about this", vm.composerText)
+
+            openOver(Color.BLUE)
+            assertEquals("the main window has it now", "", quick.text)
+            assertFalse(quick.attachScreen)
+            assertEquals("Call about this", vm.composerText)
+        } finally {
+            server.shutdown()
+        }
     }
 }
