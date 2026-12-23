@@ -43,15 +43,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
-import androidx.compose.material.icons.outlined.FilterList
+import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -133,6 +135,7 @@ import nl.bartvandermeeren.dudan.data.inboxRows
 import nl.bartvandermeeren.dudan.ui.Destination
 import nl.bartvandermeeren.dudan.ui.DestinationBar
 import nl.bartvandermeeren.dudan.ui.Screen
+import nl.bartvandermeeren.dudan.ui.GroupSheet
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
 import nl.bartvandermeeren.dudan.ui.components.GlassDialog
@@ -178,7 +181,7 @@ fun Sidebar(
         val scope = rememberCoroutineScope()
         var filter by rememberSaveable { mutableStateOf<InboxGroup?>(null) }
         var revealed by remember { mutableStateOf<String?>(null) }
-        var showFilters by remember { mutableStateOf(false) }
+        var showOptions by remember { mutableStateOf(false) }
         val host = remember { SnackbarHostState() }
         var change by remember { mutableStateOf<Move?>(null) }
         val context = LocalContext.current
@@ -254,7 +257,7 @@ fun Sidebar(
             }
             // Running chats and reminders have an order of their own.
             if (visibleGroup != InboxGroup.Inbox && visibleGroup != InboxGroup.Settled) return chatRows(visibleRows, indent)
-            for (section in chatSections(visibleRows) { it.session }) {
+            for (section in chatSections(visibleRows, { it.mark.group }) { it.session }) {
                 val key = "$visibleGroup:${section.key}"
                 val open = !section.headed || (key in toggled) == (visibleGroup == InboxGroup.Settled)
                 if (section.headed) item(key = key) {
@@ -264,7 +267,8 @@ fun Sidebar(
                         ChatSection.Kind.Scheduled -> stringResource(R.string.scheduled_tasks)
                     }
                     SectionHeading(title, section.rows.size, open, section.rows.any { it.mark.unread != null },
-                        Modifier.animateItem().padding(start = indent)) { toggle(key) }
+                        Modifier.animateItem().padding(start = indent),
+                        onEdit = section.project?.let { { vm.groupSheet = GroupSheet.Edit(it) } }) { toggle(key) }
                 }
                 if (open) chatRows(section.rows, indent, filed = true)
             }
@@ -287,23 +291,29 @@ fun Sidebar(
             if (key in toggled) chats(group, indent = 16.dp)
         }
 
-        val filterMenu: @Composable () -> Unit = {
+        val optionsMenu: @Composable () -> Unit = {
             if (sessions.loading && !sessions.loadedOnce) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
             Box {
-                val description = stringResource(R.string.inbox_filter)
+                val description = stringResource(R.string.inbox_options)
                 val activity = vm.screen == Screen.Activity
-                PlainIconButton(Icons.Outlined.FilterList, description, { showFilters = true }, iconSize = 21.dp,
+                PlainIconButton(Icons.Rounded.MoreVert, description, { showOptions = true }, iconSize = 21.dp,
                     tint = if (activity || filter != null) LocalAccent.current.soft else Palette.Icon)
-                GlassDropdownMenu(showFilters, { showFilters = false }) {
+                GlassDropdownMenu(showOptions, { showOptions = false }) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.group_new)) },
+                        leadingIcon = { Icon(Icons.Outlined.CreateNewFolder, null) },
+                        onClick = { showOptions = false; vm.groupSheet = GroupSheet.Edit(null) },
+                    )
+                    HorizontalDivider(color = Palette.Hairline)
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.activity)) },
-                        onClick = { showFilters = false; onActivity() },
+                        onClick = { showOptions = false; onActivity() },
                     )
                     listOf(null, InboxGroup.Inbox, InboxGroup.Snoozed, InboxGroup.Settled).forEach { target ->
                         DropdownMenuItem(
                             text = { Text(stringResource(target?.label ?: R.string.inbox_open_all)) },
                             trailingIcon = { if (filter == target) Icon(Icons.Rounded.Check, null) },
-                            onClick = { showFilters = false; filter = target },
+                            onClick = { showOptions = false; filter = target },
                         )
                     }
                 }
@@ -311,7 +321,7 @@ fun Sidebar(
         }
         Column(modifier.fillMaxHeight().background(Palette.Background)) {
             SidebarHeader(docked, onChats = { filter = null; onChats() },
-                onSearch = onSearch, filterMenu = filterMenu)
+                onSearch = onSearch, optionsMenu = optionsMenu)
             RefreshList(sessions.loading, vm::refreshSessions, Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(), state = list,
@@ -397,15 +407,28 @@ private fun Folder(group: InboxGroup, count: Int, open: Boolean, modifier: Modif
     }
 }
 
-/** A project, the chats without one, or the scheduled tasks. Closed, it says how many chats it holds and whether one is new. */
+/** A group, the chats without one, or the scheduled tasks. Closed, it says how many chats it holds and whether one is new. */
 @Composable
-private fun SectionHeading(title: String, count: Int, open: Boolean, unread: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun SectionHeading(
+    title: String, count: Int, open: Boolean, unread: Boolean, modifier: Modifier, onEdit: (() -> Unit)?, onClick: () -> Unit,
+) {
     val unreadLabel = stringResource(R.string.activity_new)
+    val haptics = LocalHapticFeedback.current
     Row(
         modifier.fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .clickable(role = Role.Button, onClickLabel = stringResource(if (open) R.string.action_collapse else R.string.action_expand),
-                onClick = onClick)
+            .combinedClickable(
+                role = Role.Button,
+                onClickLabel = stringResource(if (open) R.string.action_collapse else R.string.action_expand),
+                onLongClickLabel = onEdit?.let { stringResource(R.string.group_edit) },
+                onLongClick = onEdit?.let { edit ->
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        edit()
+                    }
+                },
+                onClick = onClick,
+            )
             .semantics { heading() }
             // The space goes above the title, so it reads with the chats under it.
             .heightIn(min = 48.dp).padding(start = 12.dp, top = 14.dp, end = 12.dp),
@@ -435,7 +458,7 @@ internal fun SidebarHeader(
     docked: Boolean,
     onChats: () -> Unit,
     onSearch: (() -> Unit)?,
-    filterMenu: (@Composable () -> Unit)? = null,
+    optionsMenu: (@Composable () -> Unit)? = null,
 ) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = if (docked) 12.dp else 20.dp, end = 6.dp),
@@ -451,7 +474,6 @@ internal fun SidebarHeader(
                 }
             }
             Spacer(Modifier.weight(1f))
-            filterMenu?.invoke()
         } else {
             Text(chats, Modifier.weight(1f).semantics { heading() },
                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
@@ -463,7 +485,7 @@ internal fun SidebarHeader(
                 PlainIconButton(Icons.Rounded.Search, search, onClick = onSearch, iconSize = 22.dp, tint = Palette.Icon)
             }
         }
-        if (!docked) filterMenu?.invoke()
+        optionsMenu?.invoke()
     }
 }
 
@@ -482,6 +504,16 @@ internal fun LongPressLabel(label: String, content: @Composable () -> Unit) {
         state = rememberTooltipState(),
         content = content,
     )
+}
+
+/** What a chat with a name like "Hello" is about, or null when its name will do or nothing better is known. */
+@Composable
+internal fun topicTitle(vm: MainViewModel, topics: ChatTopics, session: SessionSummary?, name: String, open: Boolean): String? {
+    if (session?.needsTopic(name) != true) return null
+    val chat = if (open || session.local) vm.engine.conversation(session.id).collectAsStateWithLifecycle().value else null
+    return key(topics, session.id) {
+        produceState(topics.cached(session), session, chat?.messages) { value = topics.load(session, chat) }.value
+    }
 }
 
 @Composable
@@ -509,12 +541,7 @@ private fun SessionItem(
     val canMove = row.group == InboxGroup.Inbox
     val session = row.session
     val name = row.title.ifBlank { stringResource(R.string.untitled_chat) }
-    val title = if (session?.needsTopic(row.title) != true) name else {
-        val chat = if (current || session.local) vm.engine.conversation(session.id).collectAsStateWithLifecycle().value else null
-        key(topics, session.id) {
-            produceState(topics.cached(session), session, chat?.messages) { value = topics.load(session, chat) }.value
-        } ?: name
-    }
+    val title = topicTitle(vm, topics, session, row.title, current) ?: name
     val unreadLabel = stringResource(R.string.activity_new)
     val options = stringResource(R.string.activity_options, title)
     val open = canMove && revealed
@@ -595,6 +622,7 @@ private fun SessionItem(
                     onClick = { menu = false; onMove(null) },
                 )
             }
+            GroupMenuItem(vm, row.id, title) { menu = false }
             ChatMarkMenu(vm, row.id, row.title) { menu = false }
             if (session != null) {
                 DropdownMenuItem(

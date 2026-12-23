@@ -2,14 +2,20 @@ package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -388,6 +394,71 @@ class DesktopJourneyTest {
             // The new shortcut starts a chat; the old one types on.
             composer().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.T) } }
             waitForText(", Alex")
+        } finally {
+            scope.cancel()
+            profile.deleteRecursively()
+        }
+    }
+
+    /** Makes a group from the list's menu, adds a chat from its own menu, then renames the group and removes it. */
+    @Test
+    fun ownGroups() = runDesktopComposeUiTest(width = 1180, height = 780) {
+        val profile = Files.createTempDirectory("dudan-groups").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        try {
+            val store = DesktopSettings(profile)
+            kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Alex", "") }
+            val vm = MainViewModel(store, scope)
+            setContent { DudanRoot(vm, OverlayHost(), ChatHostActions(onPickImages = {}, onScreenshot = {}), shortcutTaken = false) }
+            val desk = "Office space in Amsterdam"
+            val school = "Autumn school break"
+            val schema = "Drizzle schema for the inbox"
+            waitUntil(timeoutMillis = 10_000) { vm.sessions.value.items.count { it.displayTitle in setOf(desk, school, schema) } == 3 }
+            fun group(name: String) = vm.allChats.value.sections(ChatGroup.Active).firstOrNull { it.project == name }
+                ?.rows?.map { it.session.displayTitle }?.toSet()
+
+            onNodeWithContentDescription("Chat list options").performClick()
+            onNodeWithText("New group").performClick()
+            waitForText("Choose the chats that belong in it.")
+            onNodeWithText("Create group").assertIsNotEnabled()
+            field("Name").performTextInput("Moving  house")
+            fun choice(title: String) = isToggleable() and hasText(title)
+            for (title in listOf(desk, school)) {
+                scrollListTo(choice(title))
+                onNode(choice(title)).performClick()
+            }
+            shot("journey-21-new-group")
+            onNodeWithText("Create group").performClick()
+            waitUntil(timeoutMillis = 5_000) { group("Moving house") == setOf(desk, school) }
+
+            scrollListTo(hasText(schema))
+            onNodeWithText(schema).performMouseInput { rightClick() }
+            onNodeWithText("Move to group").performClick()
+            waitForText("New group")
+            shot("journey-22-move-to-group")
+            onNode(hasText("Moving house") and hasAnyAncestor(isPopup())).performClick()
+            waitUntil(timeoutMillis = 5_000) { group("Moving house") == setOf(desk, school, schema) }
+            waitForText("Moved to Moving house")
+
+            scrollListTo(hasText("Moving house"))
+            onNodeWithText("Moving house", substring = false).performMouseInput { rightClick() }
+            onNodeWithText("Edit group").performClick()
+            waitForText("Remove group")
+            field("Name").performTextReplacement("New home")
+            onNode(choice(school)).assertIsOn().performClick()
+            shot("journey-23-edit-group")
+            onNodeWithText("Save").performClick()
+            waitUntil(timeoutMillis = 5_000) { group("New home") == setOf(desk, schema) && group("Moving house") == null }
+
+            scrollListTo(hasText("New home"))
+            onNodeWithText("New home").performMouseInput { rightClick() }
+            onNodeWithText("Edit group").performClick()
+            waitForText("Remove group")
+            onNodeWithText("Remove group").performClick()
+            waitForText("Remove “New home”?")
+            onAllNodesWithText("Remove group").onLast().performClick()
+            waitUntil(timeoutMillis = 5_000) { group("New home") == null && vm.marks.current.value.chats.values.all { it.group.isNullOrEmpty() } }
+            assertEquals(null, vm.groupEdit)
         } finally {
             scope.cancel()
             profile.deleteRecursively()

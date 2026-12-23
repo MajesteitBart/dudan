@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -25,6 +26,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,7 +50,12 @@ fun GlassSheet(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Uni
         contentWindowInsets = { WindowInsets(0) },
     ) {
         BlurBehindWindow()
-        Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
+        // A tall sheet ends below the status bar and the camera.
+        val top = WindowInsets.statusBars.getTop(LocalDensity.current)
+        Column(Modifier.layout { measurable, constraints ->
+            val content = measurable.measure(constraints.copy(maxHeight = (constraints.maxHeight - top).coerceAtLeast(constraints.minHeight)))
+            layout(content.width, content.height) { content.place(0, 0) }
+        }.navigationBarsPadding().padding(bottom = 12.dp)) {
             BottomSheetDefaults.DragHandle(Modifier.align(Alignment.CenterHorizontally))
             content()
         }

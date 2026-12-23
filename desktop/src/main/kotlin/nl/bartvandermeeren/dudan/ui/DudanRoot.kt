@@ -49,6 +49,7 @@ import nl.bartvandermeeren.dudan.desktop.res.desktop_link_failed
 import nl.bartvandermeeren.dudan.chat.ChatTopics
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
+import nl.bartvandermeeren.dudan.ui.chat.GroupEditor
 import nl.bartvandermeeren.dudan.ui.chat.Sidebar
 import nl.bartvandermeeren.dudan.ui.components.GlassBackdrop
 import nl.bartvandermeeren.dudan.ui.components.LocalHazeState
@@ -202,6 +203,7 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
 
         Column(Modifier.fillMaxSize()) {
             val topics = remember(settings.server) { ChatTopics(vm.api.forServer(settings.server)) }
+            GroupEditor(vm, topics)
             val chatList: @Composable () -> Unit = {
                 pages.SaveableStateProvider("inbox") {
                     Sidebar(

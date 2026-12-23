@@ -29,9 +29,11 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Link
@@ -123,6 +125,7 @@ import nl.bartvandermeeren.dudan.desktop.keyIn
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.Destination
 import nl.bartvandermeeren.dudan.ui.DestinationBar
+import nl.bartvandermeeren.dudan.ui.GroupEdit
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
@@ -209,7 +212,7 @@ fun Sidebar(
                                 list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == entry.key }?.let { list.animateScrollToItem(it.index) }
                             }
                         }
-                        is ListEntry.Section -> SectionHeading(entry.section, entry.open) {
+                        is ListEntry.Section -> SectionHeading(entry.section, entry.open, onEdit = entry.section.project?.let { { vm.groupEdit = GroupEdit(it) } }) {
                             vm.toggledSections = if (entry.key in vm.toggledSections) vm.toggledSections - entry.key else vm.toggledSections + entry.key
                         }
                         ListEntry.Empty -> if (sessions.loadedOnce && !sessions.loading && sessions.error == null) Text(
@@ -356,6 +359,8 @@ private fun ChatListOptions(vm: MainViewModel, onActivity: () -> Unit, loading: 
             )
         }
         GlassDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            MenuEntry(Icons.Outlined.CreateNewFolder, stringResource(Res.string.group_new)) { open = false; vm.groupEdit = GroupEdit(null) }
+            HorizontalDivider(color = Palette.Hairline)
             DropdownMenuItem(
                 text = { Text(stringResource(Res.string.desktop_refresh)) },
                 enabled = !loading,
@@ -429,13 +434,23 @@ private fun Folder(group: ChatGroup, count: Int, open: Boolean, onClick: () -> U
     }
 }
 
-/** A project, the chats without one, or the scheduled tasks. Closed, it says how many chats it holds and whether one is new. */
+/**
+ * A group, the chats without one, or the scheduled tasks. Closed, it says how many chats it holds and whether one is new.
+ * With [onEdit], a right-click or Shift+F10 opens a menu to change the group.
+ */
 @Composable
-private fun SectionHeading(section: ChatSection<ChatRow>, open: Boolean, onClick: () -> Unit) {
+private fun SectionHeading(section: ChatSection<ChatRow>, open: Boolean, onEdit: (() -> Unit)?, onClick: () -> Unit) {
     val unreadLabel = stringResource(Res.string.activity_new)
+    val edit = stringResource(Res.string.group_edit)
+    var menu by remember { mutableStateOf(false) }
+    if (onEdit != null) GlassDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        MenuEntry(Icons.Outlined.DriveFileRenameOutline, edit) { menu = false; onEdit() }
+    }
     Row(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
+            .then(if (onEdit == null) Modifier else Modifier.contextMenu { menu = true }
+                .semantics { customActions = listOf(CustomAccessibilityAction(edit) { onEdit(); true }) })
             .clickable(
                 role = Role.Button,
                 onClickLabel = stringResource(if (open) Res.string.action_collapse else Res.string.action_expand),
@@ -482,11 +497,31 @@ private fun Chevron(open: Boolean) {
     )
 }
 
+/** Opens a row's menu on a right-click or Shift+F10. */
+@OptIn(ExperimentalComposeUiApi::class)
+private fun Modifier.contextMenu(open: () -> Unit) = this
+    .onPreviewKeyEvent {
+        if (it.type == KeyEventType.KeyDown && it.key == Key.F10 && it.isShiftPressed) {
+            open()
+            true
+        } else false
+    }
+    .onPointerEvent(PointerEventType.Press) { if (it.buttons.isSecondaryPressed) open() }
+
+/** What a chat with a name like "Hello" is about, or null when its name will do or nothing better is known. */
+@Composable
+internal fun topicTitle(vm: MainViewModel, topics: ChatTopics, session: SessionSummary, open: Boolean): String? {
+    if (!session.needsTopic(session.chatTitle)) return null
+    val chat = if (open || session.local) vm.engine.conversation(session.id).collectAsState().value else null
+    return key(topics, session.id) {
+        produceState(topics.cached(session), session, chat?.messages) { value = topics.load(session, chat) }.value
+    }
+}
+
 /**
  * One chat with its title, and its status while it works or is snoozed.
  * Unread chats wear an accent dot and heavier title; right-click or Shift+F10 opens its menu.
  */
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun ChatRowItem(
     vm: MainViewModel,
@@ -505,12 +540,7 @@ private fun ChatRowItem(
     var menu by remember { mutableStateOf(false) }
     val accent = LocalAccent.current.soft
     val name = session.chatTitle.ifBlank { stringResource(Res.string.untitled_chat) }
-    val title = if (!session.needsTopic(session.chatTitle)) name else {
-        val chat = if (selected || session.local) vm.engine.conversation(session.id).collectAsState().value else null
-        key(topics, session.id) {
-            produceState(topics.cached(session), session, chat?.messages) { value = topics.load(session, chat) }.value
-        } ?: name
-    }
+    val title = topicTitle(vm, topics, session, selected) ?: name
     val status = statusLine(row, live?.state, now)
     val unreadLabel = stringResource(Res.string.activity_new)
     val options = stringResource(Res.string.activity_options, title)
@@ -520,19 +550,13 @@ private fun ChatRowItem(
                 .fillMaxWidth()
                 .padding(vertical = 1.dp)
                 .pane(RoundedCornerShape(16.dp), if (selected) accent.copy(alpha = .14f) else Color.Transparent)
-                .onPreviewKeyEvent {
-                    if (it.type == KeyEventType.KeyDown && it.key == Key.F10 && it.isShiftPressed) {
-                        menu = true
-                        true
-                    } else false
-                }
+                .contextMenu { menu = true }
                 .clickable(role = Role.Button, onClick = onClick)
                 .semantics {
                     this.selected = selected
                     customActions = listOf(CustomAccessibilityAction(options) { menu = true; true })
                 }
                 .heightIn(min = 44.dp)
-                .onPointerEvent(PointerEventType.Press) { if (it.buttons.isSecondaryPressed) menu = true }
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -608,11 +632,11 @@ private fun statusLine(row: ChatRow, workState: WorkState?, now: Long): String? 
     return null
 }
 
-private enum class MenuPage { Main, Snooze }
+private enum class MenuPage { Main, Snooze, Group }
 
 /**
  * A chat's menu, from a right click on its row or from the chat's own ⋯:
- * settle, snooze, save/mute, copy thread link, pin, read state, rename, delete.
+ * settle, snooze, move to a group, save/mute, copy thread link, pin, read state, rename, delete.
  */
 @Composable
 fun ChatMenu(
@@ -654,6 +678,7 @@ fun ChatMenu(
                             MenuEntry(Icons.Outlined.Snooze, stringResource(Res.string.desktop_snooze), more = true) { page = MenuPage.Snooze }
                         }
                     }
+                    MenuEntry(Icons.Outlined.Folder, stringResource(Res.string.group_move), more = true) { page = MenuPage.Group }
                     MenuEntry(
                         if (mark?.saved == true) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
                         stringResource(if (mark?.saved == true) Res.string.activity_unsave else Res.string.activity_save),
@@ -683,6 +708,23 @@ fun ChatMenu(
                 if (deleteId != null) {
                     MenuEntry(Icons.Outlined.Delete, stringResource(Res.string.delete)) { close(); confirmDelete = true }
                 }
+            }
+            MenuPage.Group -> if (session != null) {
+                val filing = remember(marks) { vm.filing() }
+                val current = filing.of(session.id)
+                @Composable
+                fun choice(name: String?, label: String) = DropdownMenuItem(
+                    text = { Text(label, color = Palette.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    trailingIcon = {
+                        if (name.equals(current, ignoreCase = true)) Icon(Icons.Rounded.Check, null, tint = LocalAccent.current.soft, modifier = Modifier.size(18.dp))
+                    },
+                    onClick = { close(); vm.moveToGroup(session.id, name, label) },
+                )
+                filing.names.forEach { choice(it, it) }
+                // Without a group, the result of a scheduled task goes back to the other ones.
+                choice(null, stringResource(if (session.jobId != null) Res.string.scheduled_tasks else Res.string.inbox_other))
+                HorizontalDivider(color = Palette.Hairline)
+                MenuEntry(Icons.Outlined.CreateNewFolder, stringResource(Res.string.group_new)) { close(); vm.groupEdit = GroupEdit(null, session.id) }
             }
             MenuPage.Snooze -> if (session != null) {
                 listOf(

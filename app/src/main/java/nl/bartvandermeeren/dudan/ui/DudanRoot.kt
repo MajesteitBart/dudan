@@ -53,6 +53,7 @@ import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.chat.ChatTopics
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
+import nl.bartvandermeeren.dudan.ui.chat.GroupSheets
 import nl.bartvandermeeren.dudan.ui.chat.Sidebar
 import nl.bartvandermeeren.dudan.ui.chat.SidebarTools
 import nl.bartvandermeeren.dudan.ui.extras.ActivityScreen
@@ -446,6 +447,7 @@ private fun DudanScreens(vm: MainViewModel) {
                     }
                 }
             }
+            GroupSheets(vm, topics)
             if (tab != null) DestinationBar(tab, ::today) { target ->
                 focus.clearFocus()
                 if (target == Screen.Chat) inbox() else vm.screen = target

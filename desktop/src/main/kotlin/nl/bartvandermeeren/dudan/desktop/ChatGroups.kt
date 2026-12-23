@@ -49,6 +49,8 @@ data class ChatRow(
     val unread: Boolean,
     val activity: ChatEngine.Activity? = null,
     val snoozedUntil: Long? = null,
+    /** Where the user put it; see [ChatMark.group]. */
+    val filed: String? = null,
 )
 
 data class ChatGroups(
@@ -75,9 +77,9 @@ data class ChatGroups(
         return ChatGroups(active.keep(), working.keep(), snoozed.keep(), settled.keep())
     }
 
-    /** The inbox and Settled divide into projects. Running chats and reminders have an order of their own. */
+    /** The inbox and Settled divide into groups. Running chats and reminders have an order of their own. */
     fun sections(group: ChatGroup): List<ChatSection<ChatRow>> = when (group) {
-        ChatGroup.Active, ChatGroup.Settled -> chatSections(rows(group)) { it.session }
+        ChatGroup.Active, ChatGroup.Settled -> chatSections(rows(group), { it.filed }) { it.session }
         else -> listOf(ChatSection(ChatSection.Kind.Other, null, false, rows(group)))
     }
 
@@ -107,7 +109,7 @@ data class ChatGroups(
                         isSettled(session, mark) -> ChatGroup.Settled
                         else -> ChatGroup.Active
                     }
-                    ChatRow(session, group, isUnread(session, mark, marks.baseline), running, snoozed)
+                    ChatRow(session, group, isUnread(session, mark, marks.baseline), running, snoozed, mark.group)
                 }
                 .sortedWith(comparator(sort))
             return ChatGroups(

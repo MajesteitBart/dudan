@@ -75,6 +75,24 @@ class ChatGroupsTest {
     }
 
     @Test
+    fun groupsTheUserMakesSurviveARestart() {
+        val sessions = listOf(chat("trip", 10.0), chat("site", 20.0).copy(project = "Website"), chat("wrong", 30.0).copy(project = "Website"))
+        val marks = ChatMarks(dir, scope).apply { use("http://clark:8642") }
+        marks.toggleSaved("trip")
+        marks.file(mapOf("trip" to "Holiday", "old" to "Holiday", "wrong" to ""))
+        kotlinx.coroutines.runBlocking { marks.flush() }
+        val again = ChatMarks(dir, scope).apply { use("http://clark:8642") }
+        assertTrue(again.current.value.of("trip").saved)
+        assertEquals(listOf("Holiday", "Website"), again.current.value.filing(sessions).names)
+        assertEquals(setOf("trip", "old"), again.current.value.grouped())
+        val groups = ChatGroups.arrange(sessions, again.current.value, emptyMap(), now, ThreadSort.Activity)
+        assertEquals(listOf("Holiday" to listOf("trip"), "Website" to listOf("site"), null to listOf("wrong")),
+            groups.sections(ChatGroup.Active).map { section -> section.project to section.rows.map { it.session.chatTitle } })
+        again.file(mapOf("trip" to null, "old" to null, "wrong" to null))
+        assertEquals(setOf("trip"), again.current.value.chats.keys)
+    }
+
+    @Test
     fun labelsUseTheSameReadableTitleForSearchAndDisplay() {
         val generated = chat("one", 10.0, "Dutch title: “Begroting december”").copy(preview = "Controleer de facturen")
         val manual = chat("two", 20.0, "Draft Dutch title: final wording")

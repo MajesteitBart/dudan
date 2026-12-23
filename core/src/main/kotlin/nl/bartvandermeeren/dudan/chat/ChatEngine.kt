@@ -61,6 +61,8 @@ class ChatEngine(
     /** The app this engine runs in, which every turn tells Hermes; see [TurnOrigin]. */
     private val device: TurnOrigin.Device = TurnOrigin.Device.Phone,
     private val store: FollowUpStore? = null,
+    /** The chats that stay listed when newer ones push them off the server's first page: those in a group of the user's. */
+    private val kept: suspend (HermesApi.ServerConfig) -> Set<String> = { emptySet() },
     private val currentSettings: suspend () -> AppSettings,
 ) {
     // A settings change cancels all old account work, including pending status and steering calls.
@@ -207,6 +209,7 @@ class ChatEngine(
         watches.clear()
         announced.clear()
         conversations.clear()
+        absent.clear()
         _sessions.value = SessionsState()
         syncActivity()
     }
@@ -806,6 +809,9 @@ class ChatEngine(
     // ---- Session list ---------------------------------------------------------------------------
 
     private var sessionRefresh: Job? = null
+    private var listedSource: String? = null
+    /** Kept chats the server doesn't have, so they are looked for once. */
+    private val absent = mutableSetOf<String>()
 
     fun refreshSessions() {
         sessionRefresh?.cancel()
@@ -819,10 +825,13 @@ class ChatEngine(
                 }
                 val source = if (s.showAllChannels) null else "api_server"
                 val listing = api.sessionListing(source)
-                val sorted = listing.sessions.sortedWith(
-                    compareByDescending<SessionSummary> { it.pinned }.thenByDescending { it.lastActive ?: 0.0 },
-                )
-                _sessions.value = SessionsState(sorted, loading = false, error = null, loadedOnce = true)
+                val missing = if (listing.hasMore) keptChats(s.server) - listing.sessions.mapTo(hashSetOf()) { it.id } else emptySet()
+                // The server lists by last activity, so what was known about a chat further down still holds.
+                val known = if (source == listedSource) _sessions.value.items.filter { it.id in missing && !it.local } else emptyList()
+                if (source != listedSource) absent.clear()
+                listedSource = source
+                _sessions.value = SessionsState(listed(listing.sessions + known), loading = false, error = null, loadedOnce = true)
+                findOlder(api.forServer(s.server), source, missing - known.mapTo(hashSetOf()) { it.id } - absent)
                 if (listing.titlesPending) refreshTitles(api.forServer(s.server), source)
             } catch (e: CancellationException) {
                 throw e
@@ -831,6 +840,30 @@ class ChatEngine(
                 _sessions.update { it.copy(loading = false, error = message, loadedOnce = true) }
             }
         }
+    }
+
+    private fun listed(chats: List<SessionSummary>) =
+        chats.sortedWith(compareByDescending<SessionSummary> { it.pinned }.thenByDescending { it.lastActive ?: 0.0 })
+
+    private suspend fun keptChats(server: HermesApi.ServerConfig): Set<String> = try {
+        kept(server)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        emptySet() // Locked storage must not take the chat list down.
+    }
+
+    private suspend fun findOlder(client: HermesApi, source: String?, wanted: Set<String>) {
+        if (wanted.isEmpty()) return
+        val found = try {
+            client.libraryChats(source, wanted).filter { it.id in wanted }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return // The next refresh tries again.
+        }
+        absent += wanted - found.mapTo(hashSetOf()) { it.id }
+        _sessions.update { state -> state.copy(items = listed((state.items + found).distinctBy { it.id })) }
     }
 
     /** Names and projects arrive after the initial list. Avoid a spinner, a reorder, or overwriting a manual rename. */
@@ -884,27 +917,34 @@ class ChatEngine(
     }
 
     fun renameSession(sessionId: String, title: String) {
+        val before = _sessions.value.items.firstOrNull { it.id == sessionId }
         _sessions.update { state -> state.copy(items = state.items.map { if (it.id == sessionId) it.copy(title = title) else it }) }
         scope.launch {
             runCatching { api.updateSession(sessionId, title = title) }.onFailure { e ->
                 if (e is CancellationException) throw e
                 val message = e.userMessage(currentSettings().harness)
                 _sessions.update { it.copy(error = message) }
+                restore(before) { it.copy(title = before?.title) }
                 refreshSessions()
             }
         }
     }
 
+    /** Takes back a change the server refused. A refresh alone would keep it for a chat further down the list. */
+    private fun restore(before: SessionSummary?, change: (SessionSummary) -> SessionSummary) =
+        _sessions.update { state -> state.copy(items = listed(state.items.map { if (it.id == before?.id) change(it) else it })) }
+
     fun setPinned(sessionId: String, pinned: Boolean) {
+        val before = _sessions.value.items.firstOrNull { it.id == sessionId }
         _sessions.update { state ->
             state.copy(
-                items = state.items.map { if (it.id == sessionId) it.copy(pinned = pinned) else it }
-                    .sortedWith(compareByDescending<SessionSummary> { it.pinned }.thenByDescending { it.lastActive ?: 0.0 }),
+                items = listed(state.items.map { if (it.id == sessionId) it.copy(pinned = pinned) else it }),
             )
         }
         scope.launch {
             runCatching { api.updateSession(sessionId, pinned = pinned) }.onFailure { e ->
                 if (e is CancellationException) throw e
+                restore(before) { it.copy(pinned = before?.pinned == true) }
                 refreshSessions()
             }
         }
