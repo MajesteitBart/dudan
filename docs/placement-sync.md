@@ -1,6 +1,6 @@
 # Sync chat status between Android and Windows
 
-A paired [relay](mobile-relay.md) can share settled, snoozed and reopened chats. Read state, saved chats, titles and mute settings stay out of this exchange. Direct connections and older relays keep using local status.
+A paired [relay](mobile-relay.md) can share settled, snoozed and reopened chats. Read state, saved chats, titles, groups and mute settings stay out of this exchange. Direct connections and older relays keep using local status.
 
 Windows keeps each connection's status under a key derived from the server URL and credential. Older entries keyed only by URL stay on disk. A new credential at the same address can belong to a different account, so Windows leaves those entries unassigned.
 

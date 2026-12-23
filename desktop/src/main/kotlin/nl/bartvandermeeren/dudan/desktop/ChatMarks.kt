@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.desktop
 
+import nl.bartvandermeeren.dudan.chat.ChatFiling
 import nl.bartvandermeeren.dudan.data.Placement
 import nl.bartvandermeeren.dudan.data.PlacementJournal
 import nl.bartvandermeeren.dudan.data.PlacementRequest
@@ -39,10 +40,12 @@ data class ChatMark(
     val muted: Boolean = false,
     val changed: Long = 0L,
     val title: String = "",
+    /** The group the user put the chat in, empty for none. Null leaves it to the server. */
+    val group: String? = null,
 ) {
     val isEmpty: Boolean
         get() = seen == null && !unread && settled == null && settledCount == null &&
-            !remoteSettled && snoozedUntil == null && !saved && !muted
+            !remoteSettled && snoozedUntil == null && !saved && !muted && group == null
 }
 
 /** One server's marks. Chats active after [baseline] that were never on screen count as unread. */
@@ -53,6 +56,11 @@ data class ServerMarks(
     val journal: PlacementJournal = PlacementJournal(),
 ) {
     fun of(id: String): ChatMark = chats[id] ?: ChatMark()
+
+    fun grouped(): Set<String> = chats.filterValues { !it.group.isNullOrEmpty() }.keys
+
+    fun filing(sessions: List<SessionSummary>) =
+        ChatFiling(chats.mapNotNull { (id, mark) -> mark.group?.let { id to it } }.toMap(), sessions)
 }
 
 /**
@@ -114,6 +122,10 @@ class ChatMarks(private val dir: File, private val scope: CoroutineScope) {
     fun toggleMuted(id: String, title: String = "") = update(id, title) {
         it.copy(muted = !it.muted, changed = System.currentTimeMillis())
     }
+
+    /** Puts chats in groups, by ID; see [ChatFiling]. */
+    fun file(groups: Map<String, String?>) =
+        change { marks -> groups.entries.fold(marks) { all, (id, group) -> all.updated(id, "") { it.copy(group = group) } } }
 
     fun settle(id: String, lastActive: Double?, messageCount: Int? = null) =
         move(id, Placement(messageCount = messageCount), lastActive)
@@ -183,11 +195,13 @@ class ChatMarks(private val dir: File, private val scope: CoroutineScope) {
 
     fun forget(id: String) = change { it.copy(chats = it.chats - id) }
 
-    private fun update(id: String, title: String = "", transform: (ChatMark) -> ChatMark) = change { marks ->
-        val old = marks.of(id)
+    private fun update(id: String, title: String = "", transform: (ChatMark) -> ChatMark) = change { it.updated(id, title, transform) }
+
+    private fun ServerMarks.updated(id: String, title: String, transform: (ChatMark) -> ChatMark): ServerMarks {
+        val old = of(id)
         val raw = transform(old)
         val next = if (raw.isEmpty) ChatMark() else raw.copy(title = title.ifBlank { old.title }.take(100))
-        marks.copy(chats = if (next.isEmpty) marks.chats - id else marks.chats + (id to next))
+        return copy(chats = if (next.isEmpty) chats - id else chats + (id to next))
     }
 
     private fun change(transform: (ServerMarks) -> ServerMarks) {

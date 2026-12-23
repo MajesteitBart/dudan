@@ -12,6 +12,8 @@ import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SnoozeFor
 import nl.bartvandermeeren.dudan.data.WorkState
 import nl.bartvandermeeren.dudan.data.atTime
+import nl.bartvandermeeren.dudan.data.file
+import nl.bartvandermeeren.dudan.data.grouped
 import nl.bartvandermeeren.dudan.data.inboxRows
 import nl.bartvandermeeren.dudan.data.updateMark
 import org.junit.Assert.*
@@ -72,6 +74,17 @@ class InboxRowsTest {
         assertEquals("b", groups.getValue(InboxGroup.Settled).single().id)
         assertEquals("c", groups.getValue(InboxGroup.Inbox).single().id)
         assertEquals(4, groups.values.flatten().size)
+    }
+
+    @Test fun aGroupIsStoredBesideTheOtherMarks() {
+        val filed = mapOf("a" to settled).file(mapOf("a" to "Holiday", "old" to "Holiday", "out" to ""))
+        assertEquals(filed, Json.decodeFromString<Marks>(Json.encodeToString(filed)))
+        assertEquals(settled.copy(group = "Holiday"), filed["a"])
+        assertEquals(setOf("a", "old"), filed.grouped())
+        assertEquals("a", inboxRows(listOf(chat), filed, emptyMap()).getValue(InboxGroup.Settled).single().id)
+        assertEquals("Holiday", filed.getValue("a").received(Arrival.Reply, 10).group)
+        // Back to the server's filing. A mark that says nothing else goes away.
+        assertEquals(mapOf("a" to settled), filed.file(filed.mapValues { null }))
     }
 
     @Test fun remoteMessagesWakeSettledChatsButRenamingDoesNot() {

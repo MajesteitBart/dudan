@@ -48,6 +48,7 @@ import nl.bartvandermeeren.dudan.desktop.res.Res
 import nl.bartvandermeeren.dudan.desktop.res.desktop_link_failed
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
+import nl.bartvandermeeren.dudan.ui.chat.GroupEditor
 import nl.bartvandermeeren.dudan.ui.chat.Sidebar
 import nl.bartvandermeeren.dudan.ui.components.GlassBackdrop
 import nl.bartvandermeeren.dudan.ui.components.LocalHazeState
@@ -129,6 +130,7 @@ fun DudanRoot(vm: MainViewModel, overlay: OverlayHost, actions: ChatHostActions,
                     SetupScreen(vm, settings)
                 } else {
                     DudanScreens(vm, actions, shortcutTaken)
+                    GroupEditor(vm)
                     nl.bartvandermeeren.dudan.live.CallPrompt(vm)
                 }
             }

@@ -37,7 +37,7 @@ For an approved public release, fill in what's new, then use the `gh release cre
 
 ## Chat list and messages
 
-The chat list shows titles only: Working, then the inbox by project, then Snoozed and Settled when they hold chats. `chatSections` in `:core` divides the inbox and Settled for both apps, from the `project` and `job_id` on each session row. A server that sends no `project` gives one plain list with scheduled tasks below it. Sections and folders you open or close stay that way until the app restarts.
+The chat list shows titles only: Working, then the inbox by project, then Snoozed and Settled when they hold chats. `chatSections` in `:core` divides the inbox and Settled for both apps, from the `project` and `job_id` on each session row. A group the user chose comes first: it is stored as `group` on the chat’s mark, beside mute and saved, where an empty value means no group and none leaves the chat to the server. `ChatFiling` works out what a move, a rename or a removal changes. A chat in a group stays listed after newer ones push it off the server’s first page: the engine’s `kept` names those chats, and `refreshSessions` looks further down for the ones it doesn’t know yet. A server that sends no `project` gives one plain list with scheduled tasks below it. Sections and folders you open or close stay that way until the app restarts.
 
 Tap an answer on Android to show its time and copy, share, task and read-aloud actions. Tap again to hide them. They always show while TalkBack explores by touch and while the answer is read aloud. On Windows they appear under the pointer or keyboard focus.
 

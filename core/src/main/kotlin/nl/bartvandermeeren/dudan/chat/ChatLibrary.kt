@@ -37,15 +37,18 @@ fun matchesWords(query: String, vararg fields: String?): Boolean {
     return query.split(split).all { text.contains(it, ignoreCase = true) }
 }
 
-/** Full discovery is explicit. Normal chat refresh and notification polling keep their existing limits. */
-suspend fun HermesApi.libraryChats(source: String?): List<SessionSummary> {
+/**
+ * Full discovery is explicit. Normal chat refresh and notification polling keep their existing limits.
+ * With [wanted] it stops as soon as it has those chats.
+ */
+suspend fun HermesApi.libraryChats(source: String?, wanted: Set<String>? = null): List<SessionSummary> {
     val sessions = linkedMapOf<String, SessionSummary>()
     var offset = 0
     do {
         val page = sessionListing(source, 100, offset)
         val before = sessions.size
         for (chat in page.sessions) sessions[chat.id] = chat
-        if (!page.hasMore) break
+        if (!page.hasMore || (wanted != null && sessions.keys.containsAll(wanted))) break
         if (before == sessions.size) throw IOException("Repeated chat page")
         offset += page.sessions.size
     } while (true)

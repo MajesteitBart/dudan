@@ -9,7 +9,7 @@
     <string name="inbox_other">Overige gesprekken</string>
     <string name="inbox_settle">Afronden</string>
     <string name="inbox_snooze">Snooze</string>
-    <string name="inbox_filter">Gesprekken filteren</string>
+    <string name="inbox_options">Opties voor gesprekkenlijst</string>
     <string name="inbox_restore">Terug in inbox</string>
     <string name="inbox_later_feedback">Gesnoozed tot %1$s</string>
     <string name="inbox_undo">Ongedaan maken</string>
@@ -21,6 +21,17 @@
     <string name="inbox_until">Tot %1$s</string>
     <string name="inbox_empty_folder">Geen gesprekken</string>
     <string name="inbox_open_all">Alle gesprekken</string>
+    <string name="group_new">Nieuwe groep</string>
+    <string name="group_edit">Groep bewerken</string>
+    <string name="group_move">Naar groep verplaatsen</string>
+    <string name="group_moved">Verplaatst naar %1$s</string>
+    <string name="group_name">Naam</string>
+    <string name="group_pick">Kies de gesprekken die erin horen.</string>
+    <string name="group_automatic">Gesprekken komen hier automatisch in. Jouw wijzigingen blijven staan.</string>
+    <string name="group_create">Groep maken</string>
+    <string name="group_remove">Groep verwijderen</string>
+    <string name="group_remove_title">‘%1$s’ verwijderen?</string>
+    <string name="group_remove_body">De gesprekken erin blijven bewaard.</string>
     <string name="copy_thread_link">Link naar chat kopiëren</string>
     <string name="thread_link_copied">Link naar chat gekopieerd</string>
 </resources>

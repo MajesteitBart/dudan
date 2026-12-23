@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -62,7 +63,8 @@ class AppContainer(context: Context) {
     val skillCatalog = SkillCatalog(api, appScope) { settingsSnapshot.value.harness }
 
     internal val followUps = AndroidFollowUpStore(appContext)
-    val engine = ChatEngine(api, appScope, skills = skillCatalog::skills, store = followUps) { settings.current() }
+    val engine = ChatEngine(api, appScope, skills = skillCatalog::skills, store = followUps,
+        kept = { ChatInbox(appContext).observe(PushWakes.accountOf(it)).first().grouped() }) { settings.current() }
 
     internal val work = engine.liveWork().stateIn(appScope, SharingStarted.Eagerly, emptyMap())
 

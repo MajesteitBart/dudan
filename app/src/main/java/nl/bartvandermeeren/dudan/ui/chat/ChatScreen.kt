@@ -566,6 +566,7 @@ private fun ConversationMenu(vm: MainViewModel, session: nl.bartvandermeeren.dud
                 leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) },
                 onClick = { open = false; vm.screen = nl.bartvandermeeren.dudan.ui.Screen.ChatFiles },
             )
+            if (session != null) GroupMenuItem(vm, session.id, session.displayTitle) { open = false }
             ChatMarkMenu(vm, vm.currentId.value, session?.displayTitle.orEmpty()) { open = false }
             if (session != null) {
                 DropdownMenuItem(

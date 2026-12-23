@@ -9,7 +9,7 @@
     <string name="inbox_other">Other chats</string>
     <string name="inbox_settle">Settle</string>
     <string name="inbox_snooze">Snooze</string>
-    <string name="inbox_filter">Filter chats</string>
+    <string name="inbox_options">Chat list options</string>
     <string name="inbox_restore">Move to inbox</string>
     <string name="inbox_later_feedback">Snoozed until %1$s</string>
     <string name="inbox_undo">Undo</string>
@@ -21,6 +21,17 @@
     <string name="inbox_until">Until %1$s</string>
     <string name="inbox_empty_folder">No chats here</string>
     <string name="inbox_open_all">All chats</string>
+    <string name="group_new">New group</string>
+    <string name="group_edit">Edit group</string>
+    <string name="group_move">Move to group</string>
+    <string name="group_moved">Moved to %1$s</string>
+    <string name="group_name">Name</string>
+    <string name="group_pick">Choose the chats that belong in it.</string>
+    <string name="group_automatic">Chats are added here automatically. Your changes stay.</string>
+    <string name="group_create">Create group</string>
+    <string name="group_remove">Remove group</string>
+    <string name="group_remove_title">Remove “%1$s”?</string>
+    <string name="group_remove_body">The chats in it are kept.</string>
     <string name="copy_thread_link">Copy thread link</string>
     <string name="thread_link_copied">Thread link copied</string>
 </resources>
