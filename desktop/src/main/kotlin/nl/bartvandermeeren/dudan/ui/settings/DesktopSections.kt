@@ -52,6 +52,8 @@ import nl.bartvandermeeren.dudan.desktop.KeyCombo
 import nl.bartvandermeeren.dudan.desktop.ShortcutAction
 import nl.bartvandermeeren.dudan.desktop.ShortcutKey
 import nl.bartvandermeeren.dudan.desktop.ShortcutProblem
+import nl.bartvandermeeren.dudan.desktop.Shortcuts
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
@@ -67,10 +69,33 @@ import nl.bartvandermeeren.dudan.voice.Supertonic
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 
-/** A combo as Settings, the tray and the help texts show it, with the space bar named in the user's language. */
+/**
+ * A combo as Settings, the tray and the help texts show it, with the space bar named in the user's language.
+ * A Mac shows the signs its menus use, in their order: ⌃⌥⇧⌘. The saved form is the same on every system.
+ */
 @Composable
-fun KeyCombo.label(): String =
-    if (key == ShortcutKey.Space) toString().removeSuffix(ShortcutKey.Space.label) + stringResource(Res.string.desktop_key_space) else toString()
+fun KeyCombo.label(os: HostOs = HostOs.current): String {
+    val space = stringResource(Res.string.desktop_key_space)
+    if (os != HostOs.MacOS) return if (key == ShortcutKey.Space) toString().removeSuffix(ShortcutKey.Space.label) + space else toString()
+    return buildString {
+        if (ctrl) append('⌃')
+        if (alt) append('⌥')
+        if (shift) append('⇧')
+        if (meta) append('⌘')
+        append(
+            when (key) {
+                ShortcutKey.Space -> space
+                ShortcutKey.Up -> "↑"
+                ShortcutKey.Down -> "↓"
+                ShortcutKey.Left -> "←"
+                ShortcutKey.Right -> "→"
+                ShortcutKey.Backspace -> "⌫"
+                ShortcutKey.Delete -> "⌦"
+                else -> key.label
+            },
+        )
+    }
+}
 
 private val ShortcutAction.title: StringResource
     get() = when (this) {
@@ -121,34 +146,44 @@ private fun StepButton(icon: androidx.compose.ui.graphics.vector.ImageVector, la
 /**
  * Every shortcut with its keys. A click on the keys waits for new ones; the window's key handler sends
  * them to [MainViewModel.record]. The quick question's keys work in every app, so another app may hold
- * them already: [shortcutTaken] says so.
+ * them already: [shortcutTaken] says so. On a system without such keys its row has none to show or change.
  */
 @Composable
-fun ShortcutsSection(vm: MainViewModel, settings: AppSettings, shortcutTaken: Boolean) {
+fun ShortcutsSection(vm: MainViewModel, settings: AppSettings, shortcutTaken: Boolean, os: HostOs = HostOs.current) {
     val prefs by vm.prefs.collectAsState()
     // Leaving Settings mid-recording mustn't leave the window swallowing keys.
     DisposableEffect(Unit) { onDispose { vm.stopRecording() } }
     Section {
         Text(stringResource(Res.string.desktop_shortcuts_intro), style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
-        ShortcutAction.entries.forEach { action ->
-            val combo = prefs.shortcut(action)
-            ShortcutRow(
-                vm = vm,
-                action = action,
-                combo = combo,
-                detail = when (action) {
-                    ShortcutAction.QuickAsk -> stringResource(Res.string.desktop_quick_ask_shortcut_detail, settings.assistantName)
-                    ShortcutAction.Call -> stringResource(Res.string.desktop_call_shortcut_detail, settings.assistantName)
-                    else -> null
-                },
-            )
-            if (action == ShortcutAction.Call && combo != null && vm.calls.shortcutTaken && vm.recording != action) {
-                Notice(stringResource(Res.string.desktop_call_shortcut_taken, combo.label()), Palette.SparkAmber)
+        vm.shortcutActions.forEach { action ->
+            if (action == ShortcutAction.QuickAsk && !vm.shortcutSupported) {
+                ShortcutTitle(stringResource(action.title), stringResource(Res.string.desktop_quick_ask_unsupported), Modifier.padding(vertical = 2.dp))
+            } else {
+                val combo = prefs.shortcut(action)
+                ShortcutRow(
+                    vm = vm,
+                    action = action,
+                    combo = combo,
+                    detail = when (action) {
+                        ShortcutAction.QuickAsk -> stringResource(Res.string.desktop_quick_ask_shortcut_detail, settings.assistantName)
+                        ShortcutAction.Call -> stringResource(Res.string.desktop_call_shortcut_detail, settings.assistantName)
+                        else -> null
+                    },
+                    os = os,
+                )
+                if (action == ShortcutAction.Call && combo != null && vm.calls.shortcutTaken && vm.recording != action) {
+                    Notice(stringResource(Res.string.desktop_call_shortcut_taken, combo.label(os)), Palette.SparkAmber)
+                }
+                if (action == ShortcutAction.QuickAsk && combo != null && shortcutTaken && vm.recording != action) {
+                    Notice(stringResource(Res.string.desktop_quick_ask_taken, combo.label(os)), Palette.SparkAmber)
+                }
+                if (vm.recording == action) RecordingHint(vm, action, os)
+                // The row says None; this says who has its keys.
+                prefs.shortcutsLost[action]?.takeIf { vm.recording != action }?.let { keys ->
+                    val owner = Shortcuts.owner(keys, prefs.shortcuts)?.let { stringResource(it.title) }.orEmpty()
+                    Notice(stringResource(Res.string.desktop_shortcut_in_use, keys.label(os), owner), Palette.SparkAmber)
+                }
             }
-            if (action == ShortcutAction.QuickAsk && combo != null && shortcutTaken && vm.recording != action) {
-                Notice(stringResource(Res.string.desktop_quick_ask_taken, combo.label()), Palette.SparkAmber)
-            }
-            if (vm.recording == action) RecordingHint(vm, action)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             TextButton(onClick = {
@@ -160,18 +195,15 @@ fun ShortcutsSection(vm: MainViewModel, settings: AppSettings, shortcutTaken: Bo
 }
 
 @Composable
-private fun ShortcutRow(vm: MainViewModel, action: ShortcutAction, combo: KeyCombo?, detail: String?) {
+private fun ShortcutRow(vm: MainViewModel, action: ShortcutAction, combo: KeyCombo?, detail: String?, os: HostOs) {
     val recording = vm.recording == action
     val accent = LocalAccent.current
     val focus = remember { FocusRequester() }
     LaunchedEffect(recording) { if (recording) runCatching { focus.requestFocus() } }
     val title = stringResource(action.title)
-    val keys = if (recording) stringResource(Res.string.desktop_shortcut_press) else combo?.label() ?: stringResource(Res.string.desktop_shortcut_none)
+    val keys = if (recording) stringResource(Res.string.desktop_shortcut_press) else combo?.label(os) ?: stringResource(Res.string.desktop_shortcut_none)
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary)
-            if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
-        }
+        ShortcutTitle(title, detail, Modifier.weight(1f).padding(end = 12.dp))
         Box(
             Modifier
                 .widthIn(min = 120.dp)
@@ -202,18 +234,33 @@ private fun ShortcutRow(vm: MainViewModel, action: ShortcutAction, combo: KeyCom
 }
 
 @Composable
-private fun RecordingHint(vm: MainViewModel, action: ShortcutAction) {
+private fun ShortcutTitle(title: String, detail: String?, modifier: Modifier) {
+    Column(modifier) {
+        Text(title, style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary)
+        if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
+    }
+}
+
+@Composable
+private fun RecordingHint(vm: MainViewModel, action: ShortcutAction, os: HostOs) {
     val problem = vm.recordingProblem
+    val mac = os == HostOs.MacOS
     val text = when (problem?.first) {
-        null -> stringResource(Res.string.desktop_shortcut_recording)
+        null -> stringResource(if (mac) Res.string.desktop_shortcut_recording_mac else Res.string.desktop_shortcut_recording)
         ShortcutProblem.NeedsModifier -> stringResource(
-            if (action.global) Res.string.desktop_shortcut_needs_modifier_global else Res.string.desktop_shortcut_needs_modifier,
-            problem.second.label(),
+            when {
+                action.global -> if (mac) Res.string.desktop_shortcut_needs_modifier_global_mac else Res.string.desktop_shortcut_needs_modifier_global
+                else -> if (mac) Res.string.desktop_shortcut_needs_modifier_mac else Res.string.desktop_shortcut_needs_modifier
+            },
+            problem.second.label(os),
         )
-        ShortcutProblem.Reserved -> stringResource(Res.string.desktop_shortcut_reserved, problem.second.label())
+        ShortcutProblem.Reserved -> stringResource(
+            if (mac) Res.string.desktop_shortcut_reserved_mac else Res.string.desktop_shortcut_reserved,
+            problem.second.label(os),
+        )
         ShortcutProblem.InUse -> {
-            val owner = vm.prefs.value.shortcuts.entries.firstOrNull { it.value == problem.second }?.key
-            stringResource(Res.string.desktop_shortcut_in_use, problem.second.label(), owner?.let { stringResource(it.title) }.orEmpty())
+            val owner = vm.shortcutsInUse.entries.firstOrNull { it.value == problem.second }?.key
+            stringResource(Res.string.desktop_shortcut_in_use, problem.second.label(os), owner?.let { stringResource(it.title) }.orEmpty())
         }
     }
     Notice(text, if (problem == null) LocalAccent.current.soft else Palette.SparkAmber)

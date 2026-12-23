@@ -47,6 +47,7 @@ import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.desktop.DesktopFiles
+import nl.bartvandermeeren.dudan.desktop.platform.LocalFileReveal
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.components.Attachment
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
@@ -88,6 +89,7 @@ internal typealias AcceptPhoto = (Long?, Image, String) -> Boolean
 internal fun MediaViewer(media: Media, onClose: () -> Unit, onUse: AcceptPhoto? = null) {
     var retry by remember(media) { mutableIntStateOf(0) }
     var back by remember(media) { mutableStateOf(onClose) }
+    val profile = LocalProfileDir.current
     Overlay(onDismiss = { back() }, scrim = Color.Black.copy(alpha = 0.85f), fullBleed = true) {
         val accent = LocalAccent.current.soft
         val base = Color(0xff080b11)
@@ -109,7 +111,7 @@ internal fun MediaViewer(media: Media, onClose: () -> Unit, onUse: AcceptPhoto? 
                                     video = withContext(Dispatchers.IO) { media.local() }
                                     if (video == null) failure = Res.string.media_missing
                                 }
-                                is Media.ReturnedVideo -> withVerifiedFile(media.api, media.file) { temp ->
+                                is Media.ReturnedVideo -> withVerifiedFile(profile, media.api, media.file) { temp ->
                                     withContext(Dispatchers.Main) { video = temp }
                                     awaitCancellation()
                                 }
@@ -177,10 +179,11 @@ internal fun MediaViewer(media: Media, onClose: () -> Unit, onUse: AcceptPhoto? 
                                                 Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, modifier = Modifier.size(18.dp))
                                                 Text(stringResource(Res.string.desktop_video_open), modifier = Modifier.padding(start = 6.dp))
                                             }
-                                            if (media is Media.Video) {
-                                                OutlinedButton(onClick = { DesktopFiles.showInFolder(file) }) {
+                                            val reveal = LocalFileReveal.current
+                                            if (media is Media.Video && reveal != null) {
+                                                OutlinedButton(onClick = { reveal.show(file) }) {
                                                     Icon(Icons.Outlined.FolderOpen, null, modifier = Modifier.size(18.dp))
-                                                    Text(stringResource(Res.string.desktop_show_in_folder), modifier = Modifier.padding(start = 6.dp))
+                                                    Text(stringResource(reveal.label), modifier = Modifier.padding(start = 6.dp))
                                                 }
                                             }
                                         }

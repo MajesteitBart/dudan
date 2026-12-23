@@ -29,9 +29,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,6 +60,7 @@ import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.live.knownCall
 import nl.bartvandermeeren.dudan.ui.MainViewModel
@@ -69,6 +72,7 @@ import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.DudanTheme
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import nl.bartvandermeeren.dudan.ui.theme.Sky
+import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 
 /**
@@ -82,8 +86,8 @@ class DesktopTray(image: Image, tooltip: String, private val onOpen: () -> Unit,
     init {
         icon?.apply {
             isImageAutoSize = true
-            // A double click, or a click on a notification.
-            addActionListener { onOpen() }
+            // A double click, or a click on a notification. On macOS Java sends it for the press of a right click and nothing else.
+            if (HostOs.current != HostOs.MacOS) addActionListener { onOpen() }
             addMouseListener(object : MouseAdapter() {
                 override fun mouseReleased(e: MouseEvent) {
                     when {
@@ -105,6 +109,22 @@ class DesktopTray(image: Image, tooltip: String, private val onOpen: () -> Unit,
         icon?.let { runCatching { SystemTray.getSystemTray().remove(it) } }
     }
 }
+
+/** What dudan says once its window closes and there are no keys to name: where its icon still is. */
+internal fun stillRunning(os: HostOs = HostOs.current): StringResource =
+    if (os == HostOs.MacOS) Res.string.desktop_menu_bar_running_plain else Res.string.desktop_tray_running_plain
+
+/** The quick question's keys as the texts about the tray name them, or null when there are none that work here. */
+@Composable
+private fun quickKeysLabel(vm: MainViewModel, os: HostOs = HostOs.current): String? {
+    val prefs by vm.prefs.collectAsState()
+    return prefs.shortcut(ShortcutAction.QuickAsk)?.takeIf { vm.shortcutSupported }?.label(os)
+}
+
+/** What to say when the window closes for the first time. A state, because the window keeps the close callback it started with. */
+@Composable
+internal fun rememberTrayNotice(vm: MainViewModel, os: HostOs = HostOs.current): State<String> =
+    rememberUpdatedState(quickKeysLabel(vm, os)?.let { stringResource(Res.string.desktop_tray_running, it) } ?: stringResource(stillRunning(os)))
 
 private val MenuWidth = 336.dp
 /** Room around the card for its shadow; the window itself is transparent. */
@@ -194,7 +214,7 @@ fun TrayMenuWindow(
                         stringResource(Res.string.pref_off)
                 }
                 TrayMenu(
-                    quickKeys = prefs.shortcut(ShortcutAction.QuickAsk)?.label(),
+                    quickKeys = quickKeysLabel(vm),
                     onOpen = { onDismiss(); onOpen() },
                     onQuickAsk = { onDismiss(); onQuickAsk() },
                     liveActive = session.active,

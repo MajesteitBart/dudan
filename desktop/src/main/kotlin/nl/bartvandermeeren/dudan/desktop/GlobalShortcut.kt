@@ -7,12 +7,15 @@ import com.sun.jna.platform.win32.WinUser
 import java.util.concurrent.CountDownLatch
 import javax.swing.SwingUtilities
 
+/** How [GlobalShortcut.start] went: the keys are ours, another app has them, or this system has no global shortcuts. */
+enum class ShortcutStart { Registered, HeldByAnotherApp, Unsupported }
+
 /**
  * A system-wide shortcut through Win32 RegisterHotKey, so dudan hears it over every other app, the way
  * the phone's side button reaches the assistant. Windows delivers the press as WM_HOTKEY to the thread
  * that registered it, so that thread runs its own message loop until [stop].
  */
-class GlobalShortcut(
+open class GlobalShortcut(
     private val modifiers: Int = MOD_CONTROL or MOD_ALT,
     private val key: Int = VK_SPACE,
     private val onPress: () -> Unit,
@@ -20,17 +23,27 @@ class GlobalShortcut(
     @Volatile private var threadId = 0
     private var thread: Thread? = null
 
-    /** Registers the shortcut; false when another app already holds it. */
-    fun start(): Boolean {
+    /** Win32's part of [start], on the thread that will hear the keys; false when another app already holds them. Tests replace it. */
+    internal open fun register(): Boolean {
+        threadId = Kernel32.INSTANCE.GetCurrentThreadId()
+        // MOD_NOREPEAT: holding the keys down opens the window once.
+        return User32.INSTANCE.RegisterHotKey(null, HOTKEY_ID, modifiers or MOD_NOREPEAT, key)
+    }
+
+    /** Registers the shortcut. The UI thread waits for the answer, so whatever [register] throws still has to give one. */
+    fun start(): ShortcutStart {
         stop()
         val ready = CountDownLatch(1)
-        var registered = false
+        var result = ShortcutStart.Unsupported
         thread = Thread({
-            threadId = Kernel32.INSTANCE.GetCurrentThreadId()
-            // MOD_NOREPEAT: holding the keys down opens the window once.
-            registered = User32.INSTANCE.RegisterHotKey(null, HOTKEY_ID, modifiers or MOD_NOREPEAT, key)
-            ready.countDown()
-            if (!registered) return@Thread
+            try {
+                result = if (register()) ShortcutStart.Registered else ShortcutStart.HeldByAnotherApp
+            } catch (_: LinkageError) {
+                // The Win32 libraries are missing: this system stays Unsupported. Anything else still releases the caller below.
+            } finally {
+                ready.countDown()
+            }
+            if (result != ShortcutStart.Registered) return@Thread
             val msg = WinUser.MSG()
             try {
                 while (User32.INSTANCE.GetMessage(msg, null, 0, 0) > 0) {
@@ -44,8 +57,8 @@ class GlobalShortcut(
             start()
         }
         ready.await()
-        if (!registered) thread = null
-        return registered
+        if (result != ShortcutStart.Registered) thread = null
+        return result
     }
 
     /** Ends the message loop, which unregisters the shortcut. */
@@ -63,5 +76,12 @@ class GlobalShortcut(
         const val MOD_SHIFT = 0x0004
         private const val MOD_NOREPEAT = 0x4000
         const val VK_SPACE = 0x20
+
+        /** Whether [start] could work here at all, before there are keys to try it with. */
+        fun isSupported(): Boolean = try {
+            User32.INSTANCE != null
+        } catch (_: LinkageError) {
+            false
+        }
     }
 }

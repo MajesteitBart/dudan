@@ -1,6 +1,10 @@
 package nl.bartvandermeeren.dudan.desktop
 
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import java.awt.event.KeyEvent as AwtKey
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 
 /**
  * A key a shortcut can use, with its AWT code (what Compose reports while dudan has the focus) and its
@@ -37,17 +41,21 @@ enum class ShortcutKey(val label: String, val awt: Int, val win: Int) {
     }
 }
 
-/** A key with its modifiers, as Settings shows and saves it: "Ctrl+Alt+Space". */
-data class KeyCombo(val key: ShortcutKey, val ctrl: Boolean = false, val alt: Boolean = false, val shift: Boolean = false) {
+/**
+ * A key with its modifiers, as it's saved: "Ctrl+Alt+Space", on every system. [alt] is a Mac's Option key.
+ * [meta] is its Command key and never the Windows key, which dudan ignores.
+ */
+data class KeyCombo(val key: ShortcutKey, val ctrl: Boolean = false, val alt: Boolean = false, val shift: Boolean = false, val meta: Boolean = false) {
     override fun toString(): String = buildString {
         if (ctrl) append("Ctrl+")
         if (alt) append("Alt+")
         if (shift) append("Shift+")
+        if (meta) append("Cmd+")
         append(key.label)
     }
 
-    fun matches(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean): Boolean =
-        key.awt == awtCode && this.ctrl == ctrl && this.alt == alt && this.shift == shift
+    fun matches(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean, meta: Boolean = false): Boolean =
+        key.awt == awtCode && this.ctrl == ctrl && this.alt == alt && this.shift == shift && this.meta == meta
 
     /** RegisterHotKey's modifier flags. */
     val winModifiers: Int
@@ -62,25 +70,30 @@ data class KeyCombo(val key: ShortcutKey, val ctrl: Boolean = false, val alt: Bo
             var ctrl = false
             var alt = false
             var shift = false
+            var meta = false
             while (true) {
                 when {
                     rest.startsWith("Ctrl+", ignoreCase = true) -> { ctrl = true; rest = rest.substring(5) }
                     rest.startsWith("Alt+", ignoreCase = true) -> { alt = true; rest = rest.substring(4) }
                     rest.startsWith("Shift+", ignoreCase = true) -> { shift = true; rest = rest.substring(6) }
+                    rest.startsWith("Cmd+", ignoreCase = true) -> { meta = true; rest = rest.substring(4) }
                     else -> break
                 }
             }
             val key = ShortcutKey.fromLabel(rest) ?: return null
-            return KeyCombo(key, ctrl, alt, shift)
+            return KeyCombo(key, ctrl, alt, shift, meta)
         }
     }
 }
+
+/** Whether the key that copies and pastes in every app is down: Command on a Mac, Ctrl elsewhere. */
+internal fun KeyEvent.isCommandPressed(os: HostOs): Boolean = if (os == HostOs.MacOS) isMetaPressed && !isCtrlPressed else isCtrlPressed
 
 /**
  * What a shortcut does. The quick question and the call are [global]: Windows passes them to dudan over
  * every app. A call has no keys until the user picks some, since it can start a paid call. The rest work while a dudan window has the focus. Esc always closes the top layer, and isn't one of them.
  */
-enum class ShortcutAction(val id: String, val default: KeyCombo?, val global: Boolean = false) {
+enum class ShortcutAction(val id: String, private val default: KeyCombo?, val global: Boolean = false) {
     QuickAsk("quick_ask", KeyCombo(ShortcutKey.Space, ctrl = true, alt = true), global = true),
     Call("call", null, global = true),
     NewChat("new_chat", KeyCombo(ShortcutKey.N, ctrl = true)),
@@ -95,6 +108,19 @@ enum class ShortcutAction(val id: String, val default: KeyCombo?, val global: Bo
     TextReset("text_reset", KeyCombo(ShortcutKey.Digit0, ctrl = true)),
     OpenSettings("settings", KeyCombo(ShortcutKey.Comma, ctrl = true));
 
+    /**
+     * Its keys until the user picks others. A Mac has Command where Windows has Ctrl. Option with an arrow
+     * moves the text cursor there, so the previous and next chat take Command as well. Saving leaves the
+     * default out, so reading and saving must both ask here.
+     */
+    fun defaultFor(os: HostOs): KeyCombo? = when {
+        os != HostOs.MacOS || this == QuickAsk -> default
+        // A call costs money, so it has no keys until the user picks some, on any system.
+        this == Call -> null
+        this == PreviousChat || this == NextChat -> default?.copy(meta = true)
+        else -> default?.copy(ctrl = false, meta = true)
+    }
+
     companion object {
         fun fromId(id: String): ShortcutAction? = entries.firstOrNull { it.id == id }
     }
@@ -104,19 +130,57 @@ enum class ShortcutAction(val id: String, val default: KeyCombo?, val global: Bo
 enum class ShortcutProblem { NeedsModifier, Reserved, InUse }
 
 object Shortcuts {
-    /** The combo each action has: its own when the user set one (none counts), else the default. */
-    fun resolve(saved: Map<String, String>): Map<ShortcutAction, KeyCombo?> =
-        ShortcutAction.entries.associateWith { action -> if (action.id in saved) KeyCombo.parse(saved.getValue(action.id)) else action.default }
+    /**
+     * The combo each action has: its own when the user set one (none counts), else the default. One with
+     * Command, in a profile that came from a Mac, is none on another system: no key there can press it.
+     *
+     * On a Mac one action can lose its keys to another that has them too, see [rank]. It then has none, and
+     * what's saved stays as it is. Everywhere else both keep them. A Mac has no calls yet, so a call has no
+     * keys there, and keys saved for one on Windows are free for any other action.
+     */
+    fun resolve(saved: Map<String, String>, os: HostOs = HostOs.current): Map<ShortcutAction, KeyCombo?> {
+        val wanted = wanted(saved, os)
+        if (os != HostOs.MacOS) return wanted
+        return wanted.mapValues { (action, keys) -> keys.takeIf { wanted.none { (other, its) -> its == keys && rank(other, saved) < rank(action, saved) } } }
+    }
+
+    /** The keys that actions lost to another in [resolve], so Settings can say which one has them. */
+    fun lost(saved: Map<String, String>, os: HostOs = HostOs.current): Map<ShortcutAction, KeyCombo> {
+        val resolved = resolve(saved, os)
+        return buildMap { wanted(saved, os).forEach { (action, keys) -> if (keys != null && resolved[action] == null) put(action, keys) } }
+    }
+
+    /** What each action would have if no other had the same keys. */
+    private fun wanted(saved: Map<String, String>, os: HostOs): Map<ShortcutAction, KeyCombo?> =
+        ShortcutAction.entries.associateWith { action ->
+            if (action == ShortcutAction.Call && os == HostOs.MacOS) null
+            else if (action.id in saved) KeyCombo.parse(saved.getValue(action.id))?.takeUnless { it.meta && os != HostOs.MacOS } else action.defaultFor(os)
+        }
+
+    /**
+     * Who keeps the same keys on a Mac: the lowest, or both when equal. A saved choice goes before a default.
+     * The quick question and read aloud came to the Mac after the rest, in that order. Until then their keys,
+     * saved in a profile from Windows, were free there, so whoever has them now was given them later.
+     */
+    private fun rank(action: ShortcutAction, saved: Map<String, String>): Int = when {
+        action.id !in saved -> 3
+        action == ShortcutAction.ReadAloud -> 2
+        action == ShortcutAction.QuickAsk -> 1
+        else -> 0
+    }
 
     /**
      * Whether [combo] can do [action] next to the [current] shortcuts. Shortcuts that work while typing need
      * Ctrl or Alt, except the function keys, and leave the text field's own keys alone. A global one needs
-     * Ctrl or Alt even on a function key, since it takes the key away from every other app.
+     * Ctrl or Alt even on a function key, since it takes the key away from every other app. On a Mac that's
+     * Ctrl or Command, since Option types characters there.
      */
-    fun problem(action: ShortcutAction, combo: KeyCombo, current: Map<ShortcutAction, KeyCombo?>): ShortcutProblem? {
-        val modified = combo.ctrl || combo.alt
+    fun problem(action: ShortcutAction, combo: KeyCombo, current: Map<ShortcutAction, KeyCombo?>, os: HostOs = HostOs.current): ShortcutProblem? {
+        val mac = os == HostOs.MacOS
+        // First, so Option with an arrow is refused for what it does and not for typing something.
+        if (combo in if (mac) macReserved else reserved) return ShortcutProblem.Reserved
+        val modified = combo.ctrl || if (mac) combo.meta else combo.alt
         if (!modified && (action.global || !combo.key.isFunctionKey)) return ShortcutProblem.NeedsModifier
-        if (combo in reserved) return ShortcutProblem.Reserved
         if (current.any { (other, existing) -> other != action && existing == combo }) return ShortcutProblem.InUse
         return null
     }
@@ -136,5 +200,35 @@ object Shortcuts {
         add(KeyCombo(ShortcutKey.F4, alt = true))
         add(KeyCombo(ShortcutKey.Tab, alt = true))
         add(KeyCombo(ShortcutKey.Space, alt = true))
+    }
+
+    /**
+     * The same for a Mac. Option and Command together with an arrow aren't in it: Compose's text field takes
+     * them for Command with that arrow alone, which stays the text's own. A text field there also knows a few
+     * Ctrl letters from Unix; those can be picked too, as Ctrl+H can on Windows.
+     */
+    private val macReserved: Set<KeyCombo> = buildSet {
+        listOf(ShortcutKey.A, ShortcutKey.C, ShortcutKey.V, ShortcutKey.X, ShortcutKey.Z, ShortcutKey.Y).forEach { add(KeyCombo(it, meta = true)) }
+        add(KeyCombo(ShortcutKey.Z, shift = true, meta = true))
+        // By word with Option, by line or to the end with Command; Shift selects.
+        listOf(ShortcutKey.Backspace, ShortcutKey.Delete, ShortcutKey.Left, ShortcutKey.Right, ShortcutKey.Up, ShortcutKey.Down).forEach {
+            add(KeyCombo(it, alt = true))
+            add(KeyCombo(it, alt = true, shift = true))
+            add(KeyCombo(it, meta = true))
+            add(KeyCombo(it, shift = true, meta = true))
+        }
+        // Quit, close, hide and minimize, then switching apps and Spotlight.
+        listOf(ShortcutKey.Q, ShortcutKey.W, ShortcutKey.H, ShortcutKey.M, ShortcutKey.Tab, ShortcutKey.Space).forEach { add(KeyCombo(it, meta = true)) }
+        // Log out, lock the screen, hide the other apps, and the app before.
+        add(KeyCombo(ShortcutKey.Q, shift = true, meta = true))
+        add(KeyCombo(ShortcutKey.Q, ctrl = true, meta = true))
+        add(KeyCombo(ShortcutKey.H, alt = true, meta = true))
+        add(KeyCombo(ShortcutKey.Tab, shift = true, meta = true))
+        // The emoji picker, Finder search and another of macOS's own. It doesn't stop a global shortcut from taking them.
+        add(KeyCombo(ShortcutKey.Space, ctrl = true, meta = true))
+        add(KeyCombo(ShortcutKey.Space, alt = true, meta = true))
+        add(KeyCombo(ShortcutKey.Space, shift = true, meta = true))
+        // Back, which the main window handles itself.
+        add(KeyCombo(ShortcutKey.OpenBracket, meta = true))
     }
 }
