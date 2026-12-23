@@ -224,7 +224,8 @@ fun AssistantMessageItem(
     canRetry: Boolean,
     assistantName: String,
     speaking: Boolean,
-    onSpeak: () -> Unit,
+    /** Null where nothing can read aloud, which leaves the speaker out. */
+    onSpeak: (() -> Unit)?,
     onRetry: () -> Unit,
     onApproval: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -696,7 +697,7 @@ private fun ErrorRow(message: String, onRetry: (() -> Unit)?) {
 }
 
 @Composable
-private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit) {
+private fun ActionRow(reply: String, speaking: Boolean, onSpeak: (() -> Unit)?) {
     val text = remember(reply) { OpenUiText.expand(reply) }
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) {
@@ -714,7 +715,7 @@ private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit) {
             iconSize = 20.dp,
         )
         Spacer(Modifier.weight(1f))
-        PlainIconButton(
+        if (onSpeak != null) PlainIconButton(
             if (speaking) Icons.Outlined.Stop else Icons.AutoMirrored.Outlined.VolumeUp,
             stringResource(if (speaking) Res.string.action_stop_reading else Res.string.action_read_aloud),
             onClick = onSpeak,

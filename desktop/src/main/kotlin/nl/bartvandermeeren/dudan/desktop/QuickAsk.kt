@@ -51,6 +51,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import java.awt.image.BufferedImage
@@ -66,10 +67,12 @@ import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.TurnOrigin
 import nl.bartvandermeeren.dudan.data.ModelProfile
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.live.knownCall
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Notice
+import nl.bartvandermeeren.dudan.ui.NoticeAction
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.components.pane
 import androidx.compose.material.icons.outlined.Info
@@ -78,6 +81,7 @@ import androidx.compose.material3.TextButton
 import kotlinx.coroutines.delay
 import nl.bartvandermeeren.dudan.ui.chat.AssistantMessageItem
 import nl.bartvandermeeren.dudan.ui.chat.BackgroundResultItem
+import nl.bartvandermeeren.dudan.ui.chat.LocalProfileDir
 import nl.bartvandermeeren.dudan.ui.chat.OutboundAttachments
 import nl.bartvandermeeren.dudan.ui.chat.rememberAttachmentSaves
 import nl.bartvandermeeren.dudan.ui.chat.UserMessageItem
@@ -113,12 +117,16 @@ class QuickAsk(
     var screenPreview by mutableStateOf<ImageBitmap?>(null)
         private set
     var attachScreen by mutableStateOf(false)
+    /** Whether a question had no connection to go to. The card says so for as long as there is none. */
+    var needsSetup by mutableStateOf(false)
     /** Bumped on every opening, so the window takes the keyboard focus again. */
     var openings by mutableIntStateOf(0)
         private set
     private var preparing: Job? = null
     /** The question of a call that hasn't started. It comes back when the call is canceled or starts in another chat. */
     private var held = ""
+    /** A question on its way to setup, for the next opening only. Never its screen: by then another one is under the window. */
+    private var unsent = ""
 
     /**
      * Grabs the screen and shows a new question. One already up goes away first, as the main window does for
@@ -138,6 +146,9 @@ class QuickAsk(
 
     private fun show(shot: BufferedImage?) {
         newQuestion()
+        // Over what a call held, if any: only one of them can be waiting, since both close the card.
+        if (unsent.isNotEmpty()) text = unsent
+        unsent = ""
         visible = true
         vm.quickOnScreen.value = sessionId
         openings++
@@ -161,6 +172,7 @@ class QuickAsk(
         text = held
         held = ""
         attachScreen = false
+        needsSetup = false
         openings++
     }
 
@@ -178,12 +190,24 @@ class QuickAsk(
         val question = text.trim()
         val shot = screen.takeIf { attachScreen }
         if (question.isEmpty() && shot == null) return
+        // The server would only get an empty key.
+        if (!vm.settings.value.isConfigured) {
+            needsSetup = true
+            return
+        }
         vm.stopReading()
         val origin = TurnOrigin(TurnOrigin.Surface.Assistant, screenshot = shot != null, device = TurnOrigin.Device.Desktop)
         if (vm.engine.send(sessionId, question, listOfNotNull(shot), origin = origin)) {
             text = ""
             attachScreen = false
         }
+    }
+
+    /** Brings the main window forward, where Setup says what is wrong and what to do about it. The card never does: it may be up while that changes. */
+    fun openSetup() {
+        unsent = text
+        close()
+        vm.onLiveBringToFront?.invoke()
     }
 
     fun stop() = vm.engine.stop(sessionId)
@@ -226,7 +250,7 @@ class QuickAsk(
  * apps behind it, holding [QuickAskPanel]. Sheets open over it in [overlay].
  */
 @Composable
-fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpenInApp: () -> Unit, onCall: () -> Unit = {}) {
+fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpenInApp: () -> Unit, onCall: () -> Unit = {}, os: HostOs = HostOs.current) {
     val settings by vm.settings.collectAsState()
     val prefs by vm.prefs.collectAsState()
     val links = remember(vm, onOpenInApp) {
@@ -239,10 +263,10 @@ fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpe
         )
     }
     DudanTheme(settings.reduceTransparency, Accent.from(settings.accent), Sky.from(settings.sky), prefs.textScale, settings.harness, settings.themeMode) {
-        CompositionLocalProvider(LocalOverlayHost provides overlay, LocalUriHandler provides links) {
+        CompositionLocalProvider(LocalOverlayHost provides overlay, LocalUriHandler provides links, LocalProfileDir provides vm.store.dir) {
             val shape = RoundedCornerShape(28.dp)
             Box(Modifier.fillMaxWidth().clip(shape).background(Palette.SheetSolid).border(GlassDefaults.Border, shape)) {
-                QuickAskPanel(quick, vm, onOpenInApp, onCall)
+                QuickAskPanel(quick, vm, onOpenInApp, onCall, os)
             }
             overlay.Layers()
         }
@@ -251,13 +275,16 @@ fun QuickAskCard(quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, onOpe
 
 /** The quick question's content: the prompt bar, Ask about screen, and the answer above it. */
 @Composable
-fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, onCall: () -> Unit = {}) {
+fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, onCall: () -> Unit = {}, os: HostOs = HostOs.current) {
     val settings by vm.settings.collectAsState()
     val conversation by remember(quick.sessionId) { quick.conversation }.collectAsState()
     val speakingId by vm.speaker.speakingId.collectAsState()
     val saves = rememberAttachmentSaves()
     val focus = remember { FocusRequester() }
-    LaunchedEffect(quick.openings) { runCatching { focus.requestFocus() } }
+    // The prompt bar makes its field during the first layout. Asked before that, as effects are, nothing takes the focus.
+    // Only a Mac waits for it so far: the change hasn't been tried on Windows.
+    var laidOut by remember { mutableStateOf(os != HostOs.MacOS) }
+    LaunchedEffect(quick.openings, laidOut) { if (laidOut) runCatching { focus.requestFocus() } }
     val messages = conversation.messages
     val listState = rememberLazyListState()
     val last = messages.lastOrNull()
@@ -281,6 +308,10 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
                 QuickAction(Icons.AutoMirrored.Rounded.OpenInNew, stringResource(Res.string.desktop_quick_open_in_app), onClick = onOpenInApp)
             }
         }
+        if (quick.needsSetup && !settings.isConfigured) {
+            val setup = remember(quick, settings.harness) { Notice(Res.string.setup_title, listOf(settings.harness.name), NoticeAction(Res.string.desktop_tray_open, quick::openSetup)) }
+            QuickNotice(setup, onDone = { quick.needsSetup = false })
+        }
         vm.quickNotice.collectAsState().value?.let { notice -> QuickNotice(notice, onDone = { vm.quickNotice.value = null }) }
         if (messages.isNotEmpty()) CompositionLocalProvider(LocalOpenUiHost provides openUiHost) {
             LazyColumn(
@@ -303,7 +334,7 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
                             canRetry = message.id == conversation.retryId,
                             assistantName = settings.assistantName,
                             speaking = speakingId == message.id,
-                            onSpeak = { vm.toggleSpeak(message.id, message.text, quick = true) },
+                            onSpeak = if (vm.features.readAloud) ({ vm.toggleSpeak(message.id, message.text, quick = true) }) else null,
                             onRetry = { vm.engine.retry(quick.sessionId) },
                             onApproval = { vm.engine.resolveApproval(quick.sessionId, it) },
                             attachments = { OutboundAttachments(vm.api, quick.sessionId, message.attachments, saves) },
@@ -325,6 +356,7 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
             onSend = quick::send,
             onStop = quick::stop,
             focusRequester = focus,
+            modifier = Modifier.onPlaced { laidOut = true },
             modelPicker = {
                 if (shot != null) ScreenChip(attached = quick.attachScreen, onClick = { quick.attachScreen = !quick.attachScreen })
             },

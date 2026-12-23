@@ -16,6 +16,21 @@ The Android app (`:app`) builds on `:core`, the code it shares with the Windows 
 
 Release signing reads `signing.properties` and `signing/dudan-release.jks`. Both are git-ignored and only exist on the build machine. Keep a copy of the keystore: Android only accepts updates signed with the same key, so losing it means uninstalling and setting the app up again. Without `signing.properties`, release builds fall back to the debug key.
 
+## Build the Mac app
+
+On a Mac with JDK 17:
+
+```
+./gradlew :desktop:createDistributable   # desktop/build/compose/binaries/main/app/dudan.app
+./gradlew :desktop:macDmg                # the app in desktop/build/dmg/dudan-<version>-macos-arm64.dmg
+```
+
+The DMG holds `dudan.app` and a link to Applications. The app has its own Java and runs only on the kind of processor you build it on. Without signing settings, Compose signs it ad hoc on Apple silicon: it needs no certificate, and every build is a new app to macOS. [dudan for Mac](mac.md) says what that means for the person who installs it.
+
+- **There is no `packageDmg`, on purpose.** JDK 17 arranges the DMG's window by controlling Finder through `osascript`. That can bring up a permission question. `macDmg` uses `hdiutil` alone, so its window is plain. `targetFormats` lists only the MSI: a Mac needs nothing there to build the app.
+- **Version.** Raise `productVersion` in `desktop/build.gradle.kts` for both systems. macOS packaging refuses a version that starts with 0, so the bundle counts one major higher. Settings and the DMG's name show the real version.
+- **Try it on a separate profile.** Start `dudan.app/Contents/MacOS/dudan` from Terminal with `DUDAN_HOME` and `DUDAN_KEYCHAIN_SERVICE`, as in [dudan for Mac](mac.md#your-data). The keychain item then belongs to that build, and macOS can ask before another program deletes it. It does no harm if it stays, as [Remove](mac.md#remove) explains.
+
 ## Publish a release
 
 Releases live on GitHub with the tag `android-v<version>`, the title `dudan v<version>`, and two files: `dudan-release-arm64-v8a-v<version>-<commit>.apk` and `SHA256SUMS`. Raise `versionName` and `versionCode` in `app/build.gradle.kts`, merge that to `main`, then on the build machine with the keystore:

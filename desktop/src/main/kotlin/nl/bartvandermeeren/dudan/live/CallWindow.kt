@@ -52,7 +52,7 @@ import org.jetbrains.skia.Image as SkiaImage
 
 @Composable
 internal fun CallAction(vm: MainViewModel) {
-    if (!System.getProperty("os.name").startsWith("Windows")) return
+    if (!vm.features.calls) return
     val settings by vm.settings.collectAsState()
     if (!settings.isConfigured || settings.harness != Harness.Booper) return
     val calls = vm.calls
@@ -113,9 +113,10 @@ internal fun CallPrompt(vm: MainViewModel) {
     )
 }
 
-/** What the server offers, asked here when the main window hasn't yet, as after starting offline. */
+/** What the server offers, asked here when the main window hasn't yet, as after starting offline. Without calls here nobody asks. */
 @Composable
 internal fun knownCall(vm: MainViewModel): LiveCapability? {
+    if (!vm.features.calls) return null
     val settings by vm.settings.collectAsState()
     val server = settings.server
     LaunchedEffect(server) {

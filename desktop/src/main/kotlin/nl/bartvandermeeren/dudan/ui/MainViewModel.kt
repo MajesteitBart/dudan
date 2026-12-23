@@ -67,8 +67,10 @@ import nl.bartvandermeeren.dudan.desktop.ChatMarks
 import nl.bartvandermeeren.dudan.desktop.ChatWork
 import nl.bartvandermeeren.dudan.desktop.DesktopFiles
 import nl.bartvandermeeren.dudan.desktop.DesktopFollowUpStore
+import nl.bartvandermeeren.dudan.desktop.DesktopInfo
 import nl.bartvandermeeren.dudan.desktop.DesktopPrefs
 import nl.bartvandermeeren.dudan.desktop.DesktopSettings
+import nl.bartvandermeeren.dudan.desktop.GlobalShortcut
 import nl.bartvandermeeren.dudan.desktop.KeyCombo
 import nl.bartvandermeeren.dudan.desktop.ReplayPin
 import nl.bartvandermeeren.dudan.desktop.ReplayService
@@ -90,7 +92,11 @@ import nl.bartvandermeeren.dudan.desktop.live.NativeHelperClient
 import nl.bartvandermeeren.dudan.desktop.live.SpeechTranscriber
 import nl.bartvandermeeren.dudan.desktop.live.StreamingPlanner
 import nl.bartvandermeeren.dudan.desktop.liveWork
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
+import nl.bartvandermeeren.dudan.desktop.platform.PlatformFeatures
 import nl.bartvandermeeren.dudan.desktop.res.*
+import nl.bartvandermeeren.dudan.desktop.secrets.SecretStoreException
+import nl.bartvandermeeren.dudan.desktop.secrets.StoreError
 import nl.bartvandermeeren.dudan.ui.extras.PreferencePage
 import nl.bartvandermeeren.dudan.ui.chat.DraftQuote
 import nl.bartvandermeeren.dudan.ui.components.Attachment
@@ -113,6 +119,17 @@ data class Notice(val text: StringResource, val args: List<Any> = emptyList(), v
 
 class NoticeAction(val label: StringResource, val run: () -> Unit)
 
+/** What to say about a [DesktopSettings.secretProblem]. */
+internal fun SecretStoreException.notice() = Notice(
+    when {
+        cause is StoreError.Missing -> Res.string.desktop_keychain_missing
+        cause is StoreError.Damaged -> Res.string.desktop_keychain_damaged
+        kind == SecretStoreException.Kind.Denied -> Res.string.desktop_keychain_refused
+        else -> Res.string.desktop_keychain_failed
+    },
+    listOf(cause?.message.orEmpty()),
+)
+
 /**
  * The Windows app's counterpart of the phone's MainViewModel. It lives as long as the app,
  * in the tray too, and owns the one chat engine the main window and Quick Ask share.
@@ -121,8 +138,11 @@ class MainViewModel internal constructor(
     val store: DesktopSettings,
     private val scope: CoroutineScope,
     private val replays: ReplayService,
+    val features: PlatformFeatures = PlatformFeatures.current,
+    reader: DesktopSpeaker? = null,
 ) {
-    constructor(store: DesktopSettings, scope: CoroutineScope) : this(store, scope, ScreenReplay)
+    constructor(store: DesktopSettings, scope: CoroutineScope, features: PlatformFeatures = PlatformFeatures.current) :
+        this(store, scope, ScreenReplay, features)
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -141,13 +161,14 @@ class MainViewModel internal constructor(
 
     val skillCatalog = SkillCatalog(api, scope) { store.current().harness }
 
-    private val followUps = DesktopFollowUpStore(store.dir)
+    internal val followUps = DesktopFollowUpStore(store.dir, store.secrets)
 
     val engine = ChatEngine(
         api = api,
         scope = scope,
         skills = skillCatalog::skills,
         device = TurnOrigin.Device.Desktop,
+        computer = DesktopInfo.computer(),
         store = followUps,
     ) { store.current() }
 
@@ -562,7 +583,7 @@ class MainViewModel internal constructor(
     private val windowFocused = MutableStateFlow(false)
     val quickOnScreen = MutableStateFlow<String?>(null)
 
-    val speaker = DesktopSpeaker(
+    val speaker = reader ?: DesktopSpeaker(
         kokoro = ModelStore(DesktopSettings.voicesDir(), http, scope, Kokoro.MODEL),
         supertonic = ModelStore(DesktopSettings.voicesDir(), http, scope, Supertonic.MODEL),
         englishVoice = { prefs.value.englishVoice },
@@ -576,6 +597,15 @@ class MainViewModel internal constructor(
     private var toldMissingVoice = false
 
     val quickNotice = MutableStateFlow<Notice?>(null)
+
+    /**
+     * Try again after a [DesktopSettings.secretProblem], here and not in the form that asks: once the saved connection is
+     * back that form is gone. What couldn't be encrypted before is saved too, not only at its next edit.
+     */
+    internal fun retrySecrets(): Job = scope.launch {
+        store.retrySecrets()
+        withContext(Dispatchers.IO) { followUps.flush() }
+    }
 
     var recording by mutableStateOf<ShortcutAction?>(null)
         private set
@@ -701,7 +731,7 @@ class MainViewModel internal constructor(
         scope.launch {
             speaker.failed.collect { if (it > 0) tell(Notice(Res.string.desktop_voice_failed), speakingQuick) }
         }
-        scope.launch {
+        if (features.live) scope.launch {
             prefs.map { it.live }.distinctUntilChanged().collect { livePrefs ->
                 live.applyPrefs(calls.controlPrefs(livePrefs))
             }
@@ -1292,7 +1322,9 @@ class MainViewModel internal constructor(
         speaker.preview(engine, voice, settings.value.userName)
     }
 
+    /** Every reply to read comes through here, and so does the offer to download a voice: neither happens where reading aloud is off. */
     private fun speak(id: String, text: String, quiet: Boolean = false, quick: Boolean = false) {
+        if (!features.readAloud) return
         when (val result = speaker.speak(id, text)) {
             DesktopSpeaker.Result.Started -> {
                 pendingSpeech = null
@@ -1358,8 +1390,25 @@ class MainViewModel internal constructor(
         }
     }
 
-    fun shortcutFor(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean): ShortcutAction? =
-        prefs.value.shortcuts.entries.firstOrNull { (action, combo) -> !action.global && combo?.matches(awtCode, ctrl, alt, shift) == true }?.key
+    /** The shortcuts Settings lists and [shortcutFor] hears. Without reading aloud, its keys go on to whatever has the focus. */
+    val shortcutActions: List<ShortcutAction> =
+        ShortcutAction.entries.filter { (it != ShortcutAction.ReadAloud || features.readAloud) && (it != ShortcutAction.Call || features.calls) }
+
+    /** Whether this system has shortcuts that work in every app. The quick question's keys do nothing where it hasn't. */
+    var shortcutSupported by mutableStateOf(GlobalShortcut.isSupported())
+
+    /** Whether the system refused the quick question's keys for another reason than an app that has them. */
+    var shortcutFailed by mutableStateOf(false)
+
+    /** Keys the quick question had and couldn't let go of. That mostly lasts until dudan quits. */
+    var shortcutStuck by mutableStateOf<KeyCombo?>(null)
+
+    /** The keys in use. A shortcut that can't work here holds none, since Settings has no keys to free for it. */
+    val shortcutsInUse: Map<ShortcutAction, KeyCombo?>
+        get() = prefs.value.shortcuts.filterKeys { it in shortcutActions && (shortcutSupported || !it.global) }
+
+    fun shortcutFor(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean, meta: Boolean = false): ShortcutAction? =
+        shortcutActions.firstOrNull { !it.global && prefs.value.shortcut(it)?.matches(awtCode, ctrl, alt, shift, meta) == true }
 
     fun startRecording(action: ShortcutAction) {
         recording = action
@@ -1371,16 +1420,16 @@ class MainViewModel internal constructor(
         recordingProblem = null
     }
 
-    fun record(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean) {
+    fun record(awtCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean, meta: Boolean = false, os: HostOs = HostOs.current) {
         val action = recording ?: return
         if (awtCode == java.awt.event.KeyEvent.VK_ESCAPE) return stopRecording()
         val key = ShortcutKey.fromAwt(awtCode) ?: return
-        if ((key == ShortcutKey.Backspace || key == ShortcutKey.Delete) && !ctrl && !alt && !shift) {
+        if ((key == ShortcutKey.Backspace || key == ShortcutKey.Delete) && !ctrl && !alt && !shift && !meta) {
             update { setShortcut(action, null) }
             return stopRecording()
         }
-        val combo = KeyCombo(key, ctrl, alt, shift)
-        val problem = Shortcuts.problem(action, combo, prefs.value.shortcuts)
+        val combo = KeyCombo(key, ctrl, alt, shift, meta)
+        val problem = Shortcuts.problem(action, combo, shortcutsInUse, os)
         if (problem != null) {
             recordingProblem = problem to combo
             return

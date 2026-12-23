@@ -1,8 +1,5 @@
 package nl.bartvandermeeren.dudan.ui.theme
 
-import com.sun.jna.platform.win32.Advapi32Util
-import com.sun.jna.platform.win32.WinReg
-import java.awt.Toolkit
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -26,6 +23,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.desktop.platform.SystemAppearance
 
 val LocalDark = staticCompositionLocalOf { true }
 
@@ -152,10 +150,13 @@ private fun dudanColors(accent: Accent) = (if (LocalDark.current) darkColorSchem
 
 /**
  * True when translucent effects should turn into solid panels: the user asked for less transparency,
- * or Windows' contrast theme is active.
+ * or the system does, for instance with a Windows contrast theme.
  */
 val LocalReduceTransparency = staticCompositionLocalOf { false }
 val LocalHarness = staticCompositionLocalOf { Harness.Default }
+
+/** Where the system's own look is read from; a test provides another. */
+val LocalSystemAppearance = staticCompositionLocalOf { SystemAppearance.current }
 
 /** [textScale] is Settings' text size: it scales every text, as Windows' own text size does. */
 @Composable
@@ -168,7 +169,7 @@ fun DudanTheme(
     themeMode: String = "dark",
     content: @Composable () -> Unit,
 ) {
-    val reduced = reduceTransparency || rememberSystemHighContrast()
+    val reduced = reduceTransparency || rememberSystemReduceTransparency()
     val systemDark = rememberSystemDarkTheme(themeMode == "system")
     val dark = when (themeMode) {
         "light" -> false
@@ -189,48 +190,41 @@ fun DudanTheme(
 }
 
 /** Resolves dark/light for window chrome without needing an inner composition. */
-fun resolveDarkTheme(themeMode: String?): Boolean = when (themeMode) {
+fun resolveDarkTheme(themeMode: String?, system: SystemAppearance = SystemAppearance.current): Boolean = when (themeMode) {
     "light" -> false
-    "system" -> windowsDarkTheme()
+    "system" -> system.darkOrDefault()
     else -> true
 }
 
 @Composable
 internal fun rememberSystemDarkTheme(watch: Boolean): Boolean {
-    var dark by remember { mutableStateOf(windowsDarkTheme()) }
+    val system = LocalSystemAppearance.current
+    var dark by remember { mutableStateOf(system.darkOrDefault()) }
     LaunchedEffect(watch) {
         if (!watch) return@LaunchedEffect
-        dark = windowsDarkTheme()
+        dark = system.darkOrDefault()
         while (true) {
             delay(5_000)
-            dark = windowsDarkTheme()
+            dark = system.darkOrDefault()
         }
     }
     return dark
 }
 
-private fun windowsDarkTheme(): Boolean = runCatching {
-    val key = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
-    if (Advapi32Util.registryValueExists(WinReg.HKEY_CURRENT_USER, key, "AppsUseLightTheme")) {
-        Advapi32Util.registryGetIntValue(WinReg.HKEY_CURRENT_USER, key, "AppsUseLightTheme") == 0
-    } else true
-}.getOrDefault(true)
+private fun SystemAppearance.darkOrDefault(): Boolean = runCatching { dark() }.getOrDefault(true)
 
-/**
- * Windows' contrast themes (Settings > Accessibility > Contrast themes). AWT reports the setting but
- * not its changes, so it's read again every few seconds.
- */
+/** Read again every few seconds: not every system reports its changes. */
 @Composable
-private fun rememberSystemHighContrast(): Boolean {
-    var on by remember { mutableStateOf(windowsHighContrast()) }
+private fun rememberSystemReduceTransparency(): Boolean {
+    val system = LocalSystemAppearance.current
+    var on by remember { mutableStateOf(system.reduceTransparencyOrDefault()) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(5_000)
-            on = windowsHighContrast()
+            on = system.reduceTransparencyOrDefault()
         }
     }
     return on
 }
 
-private fun windowsHighContrast(): Boolean =
-    Toolkit.getDefaultToolkit().getDesktopProperty("win.highContrast.on") as? Boolean ?: false
+private fun SystemAppearance.reduceTransparencyOrDefault(): Boolean = runCatching { reduceTransparency() }.getOrDefault(false)

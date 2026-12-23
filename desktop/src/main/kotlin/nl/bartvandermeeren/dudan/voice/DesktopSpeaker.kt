@@ -6,18 +6,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Reads replies aloud on the PC with the phone's voices, picked the way the phone's Automatic picks them:
+ * Reads replies aloud on this computer with the phone's voices, picked the way the phone's Automatic picks them:
  * Kokoro for English, Supertonic 3 for Dutch and the other languages it has. The language is guessed per
- * reply. Windows' own voices sound far worse, so there's no fallback to them: a voice that isn't
- * downloaded yet is reported instead, and the user can get it.
+ * reply. There's no fallback to the system's own voices, which sound far worse on Windows: a voice that
+ * isn't downloaded yet is reported instead, and the user can get it.
  */
-class DesktopSpeaker(
+open class DesktopSpeaker(
     val kokoro: ModelStore,
     val supertonic: ModelStore,
     private val englishVoice: () -> String,
     private val otherVoice: () -> String,
-    /** Windows' display language, which settles a reply that doesn't tell its own. */
-    private val windowsLanguage: String = Locale.getDefault().language,
+    /** The system's language, which settles a reply that doesn't tell its own. */
+    private val systemLanguage: String = Locale.getDefault().language,
 ) {
     enum class Engine { Kokoro, Supertonic }
 
@@ -47,7 +47,7 @@ class DesktopSpeaker(
     fun speak(id: String, markdown: String): Result {
         val text = SpeechText.withPauses(SpeechText.fromMarkdown(markdown))
         if (text.isBlank()) return Result.Empty
-        val language = languageOf(text, windowsLanguage)
+        val language = languageOf(text, systemLanguage)
         return when (val choice = choose(language, kokoro.isReady, supertonic.isReady)) {
             is Choice.Use -> {
                 say(id, text, language, choice.engine, if (choice.engine == Engine.Kokoro) englishVoice() else otherVoice())
@@ -60,13 +60,13 @@ class DesktopSpeaker(
 
     /** Settings' sample of [voice] on [engine], greeting [name]. */
     fun preview(engine: Engine, voice: String, name: String) {
-        val language = if (engine == Engine.Kokoro) "en" else windowsLanguage.takeIf { it in Supertonic.LANGUAGES } ?: "nl"
+        val language = if (engine == Engine.Kokoro) "en" else systemLanguage.takeIf { it in Supertonic.LANGUAGES } ?: "nl"
         say("preview:$voice", VoiceSamples.text(language, name), language, engine, voice)
     }
 
     /** Loads the voice the next reply most likely needs, so it starts without the load's few seconds. */
     fun warmUp() {
-        if (windowsLanguage == "en" || !supertonic.isReady) kokoroSpeech.warmUp(englishVoice()) else supertonicSpeech.warmUp(otherVoice())
+        if (systemLanguage == "en" || !supertonic.isReady) kokoroSpeech.warmUp(englishVoice()) else supertonicSpeech.warmUp(otherVoice())
     }
 
     private fun say(id: String, text: String, language: String, engine: Engine, voice: String) {
@@ -74,20 +74,29 @@ class DesktopSpeaker(
         // Ids repeat (reading a reply again, a preview twice), so the callback checks this request's token.
         val mine = ++token
         _speakingId.value = id
-        val speech = if (engine == Engine.Kokoro) kokoroSpeech else supertonicSpeech
-        val started = speech.speak(text, voice, language) { outcome ->
-            if (token != mine) return@speak
+        val started = play(engine, text, voice, language) { outcome ->
+            if (token != mine) return@play
             _speakingId.value = null
             if (outcome == SherpaSpeech.Outcome.Failed) _failed.value++
         }
         if (!started) _speakingId.value = null
     }
 
+    /** The part that needs a downloaded voice and a sound output. Tests replace it. */
+    internal open fun play(engine: Engine, text: String, voice: String, language: String, onDone: (SherpaSpeech.Outcome) -> Unit): Boolean =
+        (if (engine == Engine.Kokoro) kokoroSpeech else supertonicSpeech).speak(text, voice, language, onDone)
+
     fun stop() {
         token++
         kokoroSpeech.stop()
         supertonicSpeech.stop()
         _speakingId.value = null
+    }
+
+    /** See [ModelStore.quitting]. */
+    fun quitting() {
+        kokoro.quitting()
+        supertonic.quitting()
     }
 
     sealed interface Choice {
@@ -109,9 +118,9 @@ class DesktopSpeaker(
             else -> Choice.Unsupported
         }
 
-        /** The language code to read [text] in; a tie, or text that doesn't tell, goes to Windows' language. */
-        fun languageOf(text: String, windowsLanguage: String): String =
-            LanguageGuess.guess(text, listOf(windowsLanguage, "en").filter { it.isNotBlank() }.distinct())
-                ?: windowsLanguage.ifBlank { "en" }
+        /** The language code to read [text] in; a tie, or text that doesn't tell, goes to the system's language. */
+        fun languageOf(text: String, systemLanguage: String): String =
+            LanguageGuess.guess(text, listOf(systemLanguage, "en").filter { it.isNotBlank() }.distinct())
+                ?: systemLanguage.ifBlank { "en" }
     }
 }

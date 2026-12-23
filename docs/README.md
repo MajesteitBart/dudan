@@ -6,7 +6,8 @@
 - [Contributing](../CONTRIBUTING.md): what to install, how to run the desktop app against the mock, and how to send a change.
 - [Windows](windows.md): the PC app, its chat list, shortcuts, read-aloud and Dudan Live, and how to build it.
 - [Clark assignments in Live](windows-live-handoff.md): hand work to Clark by voice and follow up on it.
-- [macOS](macos.md): what a Mac port needs and where to start.
+- [dudan for Mac](mac.md): install, update and remove the app you built on a Mac, and what macOS asks.
+- [macOS](macos.md): what differs from Windows, and what the Mac port still needs.
 - [Dudan Live plan](../plan.md): the hands-free workflow, responsiveness targets and what to measure first.
 - [Development](development.md): build and sign an APK, use the mock server and find your way around the code.
 - [Live calls on Android](live-calls.md): call the agent from a chat, with camera and app sharing.
