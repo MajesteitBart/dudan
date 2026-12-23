@@ -48,6 +48,7 @@ import nl.bartvandermeeren.dudan.desktop.res.Res
 import nl.bartvandermeeren.dudan.desktop.res.desktop_link_failed
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
+import nl.bartvandermeeren.dudan.ui.chat.LocalProfileDir
 import nl.bartvandermeeren.dudan.chat.SidebarPreviews
 import nl.bartvandermeeren.dudan.ui.chat.Sidebar
 import nl.bartvandermeeren.dudan.ui.components.GlassBackdrop
@@ -91,7 +92,12 @@ fun DudanSurface(vm: MainViewModel, overlay: OverlayHost, content: @Composable (
             val links = remember(vm) {
                 chatLinks(vm::followThreadLink) { vm.notify(Res.string.desktop_link_failed) }
             }
-            CompositionLocalProvider(LocalHazeState provides haze, LocalOverlayHost provides overlay, LocalUriHandler provides links) {
+            CompositionLocalProvider(
+                LocalHazeState provides haze,
+                LocalOverlayHost provides overlay,
+                LocalUriHandler provides links,
+                LocalProfileDir provides vm.store.dir,
+            ) {
                 content()
                 overlay.Layers()
                 WindowControls(

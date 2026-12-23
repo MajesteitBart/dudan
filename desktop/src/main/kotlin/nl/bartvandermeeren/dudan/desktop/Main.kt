@@ -15,6 +15,7 @@ import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.nativeKeyCode
@@ -28,6 +29,7 @@ import androidx.compose.ui.window.rememberWindowState
 import java.awt.Dimension
 import java.awt.GraphicsEnvironment
 import java.awt.MouseInfo
+import java.awt.datatransfer.Clipboard
 import java.awt.datatransfer.DataFlavor
 import java.awt.dnd.DnDConstants
 import java.awt.dnd.DropTarget
@@ -50,6 +52,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.chat.BackgroundStatus
 import nl.bartvandermeeren.dudan.chat.PreparedImage
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
@@ -61,7 +64,6 @@ import nl.bartvandermeeren.dudan.ui.components.LocalWindowShown
 import nl.bartvandermeeren.dudan.ui.components.OverlayHost
 import nl.bartvandermeeren.dudan.ui.components.WindowChromeState
 import nl.bartvandermeeren.dudan.ui.components.WindowControlsTotalWidth
-import nl.bartvandermeeren.dudan.ui.settings.label
 import nl.bartvandermeeren.dudan.ui.theme.rememberSystemDarkTheme
 import androidx.compose.ui.graphics.Color
 import nl.bartvandermeeren.dudan.voice.SpeechText
@@ -74,6 +76,10 @@ fun main(args: Array<String>) {
 }
 
 internal fun startDesktop() {
+    // Java pins a Mac app to the light look, title bar included. AWT reads this once, as it starts, so it comes first.
+    if (HostOs.current == HostOs.MacOS) System.setProperty("apple.awt.application.appearance", "system")
+    if (HostOs.current == HostOs.MacOS) System.setProperty("apple.awt.enableTemplateImages", "true") // Read once, when AWT makes the menu bar icon.
+
     var showFromOutside: () -> Unit = {}
     val instance = SingleInstance { SwingUtilities.invokeLater { showFromOutside() } }
     if (!instance.claim(showExisting = true)) return
@@ -93,7 +99,7 @@ internal fun startDesktop() {
     val vm = MainViewModel(store, appScope)
     val quick = QuickAsk(vm, appScope)
 
-    ScreenReplay.start()
+    if (vm.features.screenReplay) ScreenReplay.start()
     try {
         application {
         var mainVisible by remember { mutableStateOf(true) }
@@ -106,6 +112,7 @@ internal fun startDesktop() {
 
         fun showMain() {
             mainVisible = true
+            askForeground()
             (mainWindow as? java.awt.Frame)?.let { if (it.extendedState and java.awt.Frame.ICONIFIED != 0) it.extendedState = java.awt.Frame.NORMAL }
             mainWindow?.toFront()
             mainWindow?.requestFocus()
@@ -134,27 +141,23 @@ internal fun startDesktop() {
             notifiedSession = null
             showMain()
         }
-        val tray = remember { DesktopTray(DesktopIcons.trayImage(), LiveTestLauncher.displayName, onOpen = ::openFromTray, onMenu = { trayMenuAt = it }) }
+        val tray = remember { DesktopTray(DesktopIcons.trayImage(HostOs.current), LiveTestLauncher.displayName, onOpen = ::openFromTray, onMenu = { trayMenuAt = it }) }
         DisposableEffect(tray) { onDispose { tray.remove() } }
 
-        // The quick question's keys (Ctrl+Alt+Space unless changed), unless removed or another app holds them.
-        // While Settings waits for new ones, the old ones are let go, so pressing them reaches the window.
-        val prefs by store.prefs.collectAsState()
-        val quickKeys = prefs.shortcut(ShortcutAction.QuickAsk)
-        val recordingQuick = vm.recording == ShortcutAction.QuickAsk
-        var shortcutTaken by remember { mutableStateOf(false) }
-        DisposableEffect(quickKeys, recordingQuick) {
-            val shortcut = quickKeys?.takeUnless { recordingQuick }?.let { GlobalShortcut(it.winModifiers, it.key.win, onPress = quick::open) }
-            shortcutTaken = shortcut != null && !shortcut.start()
-            onDispose { shortcut?.stop() }
+        val quit = remember {
+            quitOnce(vm, inboxScope, tray::remove, instance::release, ::exitApplication, call = QuitCall(vm.calls::stopNewCalls, { vm.calls.ongoing }, vm.calls::shutdown, appScope))
         }
-        val callKeys = prefs.shortcut(ShortcutAction.Call)
+        LaunchedEffect(Unit) { followSystem(quit, reopen = ::showMain) }
+
+        val shortcutTaken = rememberShortcutTaken(vm, onPress = quick::open)
+        val prefs by vm.prefs.collectAsState()
+        val callKeys = prefs.shortcut(ShortcutAction.Call)?.takeIf { vm.features.calls }
         // Any recording lets go of these keys: pressing them to try another action must not start a paid call.
         val recording = vm.recording != null
         DisposableEffect(callKeys, recording) {
             val shortcut = callKeys?.takeUnless { recording }
-                ?.let { GlobalShortcut(it.winModifiers, it.key.win) { vm.calls.dialNew(::showMain) } }
-            vm.calls.shortcutTaken = shortcut != null && !shortcut.start()
+                ?.let { GlobalShortcut.create(it) { vm.calls.dialNew(::showMain) } }
+            vm.calls.shortcutTaken = shortcut?.start() == ShortcutStart.HeldByAnotherApp
             onDispose { shortcut?.stop() }
         }
 
@@ -198,33 +201,22 @@ internal fun startDesktop() {
                 at, vm,
                 onOpen = ::showMain,
                 onQuickAsk = quick::open,
-                onToggleLive = if (vm.calls.ongoing) null else { ->
+                onToggleLive = if (!vm.features.live || vm.calls.ongoing) null else ({
                     if (!vm.prefs.value.live.enabled) {
                         vm.openLiveSettings()
                     } else {
                         vm.live.toggleLiveSession(true, vm.prefs.value.live.shareScreenOnStart)
                     }
-                },
-                onLiveSettings = { vm.openLiveSettings() },
+                }),
+                onLiveSettings = if (!vm.features.live) null else ({ vm.openLiveSettings() }),
                 onCall = { vm.calls.dialNew(::showMain) },
-                onQuit = {
-                    vm.live.stopService()
-                    inboxScope.cancel()
-                    tray.remove()
-                    vm.flushDrafts()
-                    appScope.launch {
-                        vm.calls.shutdown()
-                        vm.marks.flush()
-                        instance.release()
-                        exitApplication()
-                    }
-                },
+                onQuit = quit,
                 onDismiss = { trayMenuAt = null },
             )
         }
 
         val mainState = rememberWindowState(size = DpSize(1180.dp, 820.dp), position = WindowPosition(Alignment.Center))
-        val trayRunning = quickKeys?.let { stringResource(Res.string.desktop_tray_running, it.label()) } ?: stringResource(Res.string.desktop_tray_running_plain)
+        val trayNotice = rememberTrayNotice(vm)
         val pickTitle = stringResource(Res.string.desktop_pick_images)
         val pickFilesTitle = stringResource(Res.string.desktop_pick_files)
         fun hideToTray() {
@@ -232,7 +224,7 @@ internal fun startDesktop() {
             mainVisible = false
             if (!toldAboutTray) {
                 toldAboutTray = true
-                tray.notify(LiveTestLauncher.displayName, trayRunning)
+                tray.notify(LiveTestLauncher.displayName, trayNotice.value)
             }
         }
         Window(
@@ -241,7 +233,7 @@ internal fun startDesktop() {
             state = mainState,
             title = LiveTestLauncher.displayName,
             icon = null,
-            onPreviewKeyEvent = { event -> mainWindowKeys(event, vm, overlay) },
+            onPreviewKeyEvent = { event -> mainWindowKeys(event, vm, overlay, onClose = ::hideToTray) },
         ) {
             var frameless by remember(window) { mutableStateOf(false) }
             var maximized by remember(window) { mutableStateOf(WindowChrome.isMaximized(window)) }
@@ -349,10 +341,11 @@ internal fun startDesktop() {
         }
 
         nl.bartvandermeeren.dudan.live.CallWindow(vm, ::showMain)
-        LiveControlWindows(vm)
+        if (vm.features.live) LiveControlWindows(vm)
         if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) }, onCall = { quick.call(::showMain) })
         }
     } finally {
+        // Only for an error in the code above. After quit, application() or the system's quit ends the process before this.
         ScreenReplay.stop()
         vm.live.stopService()
         inboxScope.cancel()
@@ -363,14 +356,30 @@ internal fun startDesktop() {
  * The main window's keys. While Settings waits for a shortcut, every key goes there. Esc closes the top
  * layer, then Settings, then clears the chat search, then stops reading aloud. Ctrl+V with a picture on
  * the clipboard attaches it. The rest are the shortcuts from Settings.
+ *
+ * On a Mac it's Command instead of Ctrl. Back is Command+[ there, since Option+Left moves by word, and
+ * Command+W calls [onClose], as the window's close button does.
  */
-internal fun mainWindowKeys(event: KeyEvent, vm: MainViewModel, overlay: OverlayHost): Boolean {
-    if (event.type != KeyEventType.KeyDown) return false
+internal fun mainWindowKeys(
+    event: KeyEvent,
+    vm: MainViewModel,
+    overlay: OverlayHost,
+    os: HostOs = HostOs.current,
+    clipboard: () -> Clipboard = DesktopFiles.systemClipboard,
+    onClose: () -> Unit = {},
+): Boolean {
+    if (event.type != KeyEventType.KeyDown) return event.isTypedWithCtrl(os)
+    val meta = event.isMacCommandPressed(os)
+    val command = event.macCommandKey(os)
     if (vm.recording != null) {
-        vm.record(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed)
-        return true
+        vm.record(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed, meta, os)
+        return command !in macOSKeys
     }
-    val shortcut = vm.shortcutFor(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed)
+    if (command in macOSKeys) return false
+    val shortcut = vm.shortcutFor(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed, meta)
+    val back = if (os == HostOs.MacOS) command == Key.LeftBracket else event.isAltPressed && event.key == Key.DirectionLeft
+    // On a Mac, Shift and Option with Command+V ask for plain text, so those never attach what else was copied.
+    val paste = if (os == HostOs.MacOS) command == Key.V else event.isCtrlPressed && event.key == Key.V
     return when {
         event.key == Key.Escape -> overlay.dismissTop() ||
             (vm.screen != Screen.Chat).also {
@@ -379,7 +388,7 @@ internal fun mainWindowKeys(event: KeyEvent, vm: MainViewModel, overlay: Overlay
             (vm.screen == Screen.Chat && vm.canReturnToThread).also { if (it) vm.returnToThread() } ||
             vm.closeSearch() ||
             vm.stopSpeaking()
-        event.isAltPressed && event.key == Key.DirectionLeft -> when {
+        back -> when {
             vm.screen != Screen.Chat -> {
                 vm.screen = if (vm.browseTargets.returnToResults) Screen.Search else Screen.Chat
                 true
@@ -390,26 +399,79 @@ internal fun mainWindowKeys(event: KeyEvent, vm: MainViewModel, overlay: Overlay
             }
             else -> false
         }
+        command == Key.W -> {
+            onClose()
+            true
+        }
         // Ctrl+B formats a selection. With just a caret it still toggles the sidebar.
         shortcut == ShortcutAction.ToggleSidebar && vm.composerSelection &&
-            event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && event.key == Key.B -> false
+            event.isCommandPressed(os) && !event.isAltPressed && !event.isShiftPressed && event.key == Key.B -> false
         shortcut != null -> {
             vm.perform(shortcut)
             true
         }
-        event.isCtrlPressed && event.key == Key.V && vm.screen == Screen.Chat -> {
-            val files = DesktopFiles.clipboardAllFiles()
+        paste && vm.screen == Screen.Chat -> {
+            val files = DesktopFiles.clipboardAllFiles(clipboard)
             if (files.isNotEmpty()) {
                 vm.addFiles(files)
                 return true
             }
             // Text pastes go on to the prompt bar; only a picture is taken here.
-            val png = DesktopFiles.clipboardImage() ?: return false
+            val png = DesktopFiles.clipboardImage(clipboard) ?: return false
             vm.attachLater { withContext(Dispatchers.Default) { ImageCodec.prepare(png) } }
             true
         }
         else -> false
     }
+}
+
+/** Quit, hide and minimize with Command are macOS's own: dudan never takes them, whatever the settings file says. */
+private val macOSKeys = setOf<Key?>(Key.Q, Key.H, Key.M)
+
+/** Command only counts on a Mac. On Windows the same flag is the Windows key, which shortcuts ignore. */
+private fun KeyEvent.isMacCommandPressed(os: HostOs): Boolean = os == HostOs.MacOS && isMetaPressed
+
+/** The key pressed with Command and no other modifier; null for any other press, and always null off a Mac. */
+private fun KeyEvent.macCommandKey(os: HostOs): Key? =
+    key.takeIf { isMacCommandPressed(os) && !isCtrlPressed && !isAltPressed && !isShiftPressed }
+
+/**
+ * The character that follows a key pressed with Ctrl. On a Mac, Java reports a real one for digits and some
+ * signs, and the text field would type it after a shortcut such as Ctrl+1.
+ */
+private fun KeyEvent.isTypedWithCtrl(os: HostOs): Boolean = os == HostOs.MacOS && type == KeyEventType.Unknown && isCtrlPressed
+
+/**
+ * Takes the quick question's keys (the default ones unless changed), unless they were removed or aren't allowed.
+ * While Settings waits for new ones, the old ones are let go, so pressing them reaches the window.
+ * Gives whether another app holds them; [vm] keeps what else came out of it.
+ */
+@Composable
+internal fun rememberShortcutTaken(
+    vm: MainViewModel,
+    onPress: () -> Unit,
+    os: HostOs = HostOs.current,
+    create: (keys: KeyCombo, onAnswer: (ShortcutStart) -> Unit, onStuck: () -> Unit) -> GlobalShortcut =
+        { keys, onAnswer, onStuck -> GlobalShortcut.create(keys, os, onAnswer, onStuck, onPress) },
+): Boolean {
+    val prefs by vm.prefs.collectAsState()
+    val keys = prefs.shortcut(ShortcutAction.QuickAsk)?.takeIf { Shortcuts.savedProblem(ShortcutAction.QuickAsk, it, os) == null }
+    val recording = vm.recording == ShortcutAction.QuickAsk
+    var taken by remember { mutableStateOf(false) }
+    DisposableEffect(keys, recording) {
+        fun show(answer: ShortcutStart?) {
+            taken = answer == ShortcutStart.HeldByAnotherApp
+            vm.shortcutFailed = answer == ShortcutStart.Failed
+            // They were free after all.
+            if (answer == ShortcutStart.Registered && vm.shortcutStuck == keys) vm.shortcutStuck = null
+            // Without an answer, what the last one said about this system still holds.
+            if (answer != null && answer != ShortcutStart.Pending) vm.shortcutSupported = answer != ShortcutStart.Unsupported
+        }
+        val shortcut = keys?.takeUnless { recording }?.let { asked -> create(asked, ::show) { vm.shortcutStuck = asked } }
+        show(shortcut?.start())
+        onDispose { shortcut?.stop() }
+    }
+    return taken
 }
 
 /**
@@ -444,24 +506,40 @@ private fun QuickAskWindow(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -
                     // A running answer goes on, and the tray says when it's in.
                     if (e.oppositeWindow == null || e.oppositeWindow?.owner != window) quick.close()
                 }
+
+                override fun windowOpened(e: WindowEvent) {
+                    // The shortcut is pressed in another app, and macOS gives the keyboard to the active one only.
+                    // Not when the question was put away before its window came up.
+                    if (quick.visible && window.isShowing) askForeground()
+                }
             }
             window.addWindowFocusListener(focus)
+            if (HostOs.current == HostOs.MacOS) window.addWindowListener(focus)
             window.toFront()
             window.requestFocus()
-            onDispose { window.removeWindowFocusListener(focus) }
+            onDispose {
+                window.removeWindowFocusListener(focus)
+                window.removeWindowListener(focus)
+            }
         }
         QuickAskCard(quick, vm, overlay, onOpenInApp, onCall)
     }
 }
 
-/** Esc puts the quick question away; of the shortcuts, it takes New chat, reading aloud and the text size. */
-private fun quickWindowKeys(event: KeyEvent, quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost): Boolean {
-    if (event.type != KeyEventType.KeyDown) return false
+/** Esc puts the quick question away, as Command+W does on a Mac; of the shortcuts, it takes New chat, reading aloud and the text size. */
+internal fun quickWindowKeys(event: KeyEvent, quick: QuickAsk, vm: MainViewModel, overlay: OverlayHost, os: HostOs = HostOs.current): Boolean {
+    if (event.type != KeyEventType.KeyDown) return event.isTypedWithCtrl(os)
     if (event.key == Key.Escape) {
         if (!overlay.dismissTop()) quick.close()
         return true
     }
-    return when (vm.shortcutFor(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed)) {
+    val command = event.macCommandKey(os)
+    if (command in macOSKeys) return false
+    if (command == Key.W) {
+        quick.close()
+        return true
+    }
+    return when (vm.shortcutFor(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed, event.isMacCommandPressed(os))) {
         ShortcutAction.NewChat -> quick.newQuestion()
         ShortcutAction.ReadAloud -> vm.toggleSpeakLatest(quick.sessionId, quick = true)
         ShortcutAction.TextBigger -> vm.stepTextSize(1)

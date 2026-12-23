@@ -20,7 +20,7 @@ import org.junit.Test
 
 /**
  * The voices for real: downloads Kokoro and Supertonic into a folder (about 750 MB the first time; a folder
- * that has them already is reused) and reads an English and a Dutch sentence through the PC's sound output.
+ * that has them already is reused) and reads an English and a Dutch sentence through this computer's sound output.
  * It only runs when given the folder:
  *   ./gradlew :desktop:test --tests '*VoiceLiveTest*' -Pdudan.voices=/tmp/dudan-dev/voices
  */
@@ -46,9 +46,9 @@ class VoiceLiveTest {
                 assertEquals("${model.spec.name}: ${model.state.value}", ModelStore.State.Ready, model.state.value)
             }
 
-            val speaker = DesktopSpeaker(kokoro, supertonic, { Kokoro.DEFAULT }, { Supertonic.DEFAULT }, windowsLanguage = "nl")
+            val speaker = DesktopSpeaker(kokoro, supertonic, { Kokoro.DEFAULT }, { Supertonic.DEFAULT }, systemLanguage = "nl")
             listOf(
-                "english" to "Hi Bart. This is dudan, reading a reply aloud on your PC.",
+                "english" to "Hi Bart. This is dudan, reading a reply aloud on your computer.",
                 "dutch" to "Hoi Bart. Dit is dudan, die om 14:35 een antwoord van 1250 woorden voorleest.",
             ).forEach { (id, text) ->
                 val started = System.currentTimeMillis()

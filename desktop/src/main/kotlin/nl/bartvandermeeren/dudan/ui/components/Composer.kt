@@ -55,7 +55,6 @@ import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
@@ -74,10 +73,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.awt.datatransfer.Clipboard
 import java.io.File
 import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.chat.SkillTags
 import nl.bartvandermeeren.dudan.data.SkillInfo
+import nl.bartvandermeeren.dudan.desktop.DesktopFiles
+import nl.bartvandermeeren.dudan.desktop.isCommandPressed
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.LocalReduceTransparency
@@ -126,6 +129,8 @@ fun Composer(
     onPreview: ((Attachment) -> Unit)? = null,
     skills: List<SkillInfo> = emptyList(),
     iris: Boolean = false,
+    os: HostOs = HostOs.current,
+    clipboard: () -> Clipboard = DesktopFiles.systemClipboard,
 ) {
     var field by remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
     val value = if (field.text == text) field else TextFieldValue(text, TextRange(text.length))
@@ -237,13 +242,13 @@ fun Composer(
                         .semantics { contentDescription = placeholder }
                         .onPreviewKeyEvent { event ->
                             if (event.type != KeyEventType.KeyDown || value.composition != null) return@onPreviewKeyEvent false
-                            if (event.isCtrlPressed && !event.isAltPressed) {
+                            if (event.isCommandPressed(os) && !event.isAltPressed) {
                                 when (event.key) {
                                     Key.B -> if (!value.selection.collapsed) applyFormat(DraftFormat.Bold) else return@onPreviewKeyEvent false
                                     Key.I -> applyFormat(DraftFormat.Italic)
                                     Key.V -> {
                                         if (event.isShiftPressed) return@onPreviewKeyEvent false
-                                        val rich = clipboardMarkdown() ?: return@onPreviewKeyEvent false
+                                        val rich = clipboardMarkdown(clipboard) ?: return@onPreviewKeyEvent false
                                         change(value.insertDraft(rich))
                                     }
                                     else -> return@onPreviewKeyEvent false

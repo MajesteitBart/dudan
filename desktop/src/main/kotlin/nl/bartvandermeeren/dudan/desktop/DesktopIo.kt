@@ -11,6 +11,7 @@ import java.awt.MouseInfo
 import java.awt.Rectangle
 import java.awt.Robot
 import java.awt.Toolkit
+import java.awt.datatransfer.Clipboard
 import java.awt.datatransfer.DataFlavor
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
@@ -22,6 +23,9 @@ import java.net.Socket
 import javax.imageio.ImageIO
 import kotlin.concurrent.thread
 import nl.bartvandermeeren.dudan.chat.PreparedImage
+import nl.bartvandermeeren.dudan.desktop.platform.AppDirs
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
+import nl.bartvandermeeren.dudan.desktop.platform.realName
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
 
 /** The screen under the mouse pointer, at its full resolution. */
@@ -64,6 +68,9 @@ object DesktopFiles {
     private val imageExtensions = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
 
     fun isImage(file: File) = file.isFile && file.extension.lowercase() in imageExtensions
+
+    /** The clipboard a paste reads. Tests hand in one of their own and leave the user's alone. */
+    val systemClipboard: () -> Clipboard = { Toolkit.getDefaultToolkit().systemClipboard }
 
     /** Windows' own file dialog for pictures; empty when cancelled. */
     fun pickImages(owner: Frame?, title: String): List<File> {
@@ -157,8 +164,9 @@ object DesktopFiles {
         return SAFE_VIDEO_MIME_EXT[clean] ?: SAFE_IMAGE_MIME_EXT[clean] ?: "bin"
     }
 
-    /** Writes Windows Mark-of-the-Web (ZoneId=3) onto a downloaded temporary file on NTFS. */
+    /** Writes Windows Mark-of-the-Web (ZoneId=3) onto a downloaded temporary file on NTFS. Elsewhere it would be a file of its own beside it. */
     fun markFromWeb(file: File) {
+        if (HostOs.current != HostOs.Windows) return
         runCatching {
             File(file.absolutePath + ":Zone.Identifier").writeText("[ZoneTransfer]\r\nZoneId=3\r\n")
         }
@@ -184,14 +192,9 @@ object DesktopFiles {
         return dialog.files.orEmpty().firstOrNull()
     }
 
-    /** Explorer with [file] selected. It doesn't open the file: what the agent made isn't run. */
-    fun showInFolder(file: File) {
-        runCatching { ProcessBuilder("explorer.exe", "/select,", file.absolutePath).start() }
-    }
-
     /** A picture on the clipboard (a screenshot taken with Win+Shift+S, say), as PNG bytes; null when there is none. */
-    fun clipboardImage(): ByteArray? = runCatching {
-        val clipboard = Toolkit.getDefaultToolkit().systemClipboard
+    fun clipboardImage(from: () -> Clipboard = systemClipboard): ByteArray? = runCatching {
+        val clipboard = from()
         if (!clipboard.isDataFlavorAvailable(DataFlavor.imageFlavor)) return null
         val image = clipboard.getData(DataFlavor.imageFlavor) as? java.awt.Image ?: return null
         val buffered = BufferedImage(image.getWidth(null), image.getHeight(null), BufferedImage.TYPE_INT_ARGB)
@@ -203,8 +206,8 @@ object DesktopFiles {
     fun clipboardFiles(): List<File> = clipboardAllFiles().filter(::isImage)
 
     /** Any files copied in Explorer, for Ctrl+V (images go to the model, other files upload). */
-    fun clipboardAllFiles(): List<File> = runCatching {
-        val clipboard = Toolkit.getDefaultToolkit().systemClipboard
+    fun clipboardAllFiles(from: () -> Clipboard = systemClipboard): List<File> = runCatching {
+        val clipboard = from()
         if (!clipboard.isDataFlavorAvailable(DataFlavor.javaFileListFlavor)) return emptyList()
         (clipboard.getData(DataFlavor.javaFileListFlavor) as? List<*>).orEmpty().filterIsInstance<File>().filter(File::isFile)
     }.getOrDefault(emptyList())
@@ -270,9 +273,11 @@ class SingleInstance(
         private const val SHOW = "dudan:show"
         private const val SHOWN = "dudan:shown"
 
-        internal fun defaultIdentity(): String = identityOf(
-            System.getProperty("user.name"), LiveTestLauncher.home?.path ?: System.getenv("DUDAN_HOME"),
-        )
+        internal fun defaultIdentity(): String {
+            val user = System.getProperty("user.name")
+            return if (HostOs.current == HostOs.Windows) identityOf(user, LiveTestLauncher.home?.path ?: System.getenv("DUDAN_HOME"))
+            else identityOf(user, AppDirs.current().profile)
+        }
 
         // A separate range also prevents contacting a stable instance on a hash collision.
         internal fun defaultPort(identity: String): Int = portFor(identity) + if (LiveTestLauncher.home != null) 1000 else 0
@@ -280,6 +285,13 @@ class SingleInstance(
         /** The Windows account and the DUDAN_HOME profile, if any; the same folder written another way is the same profile. */
         fun identityOf(user: String?, home: String?): String =
             user.orEmpty().lowercase() + "|" + home?.takeIf { it.isNotBlank() }?.let { java.io.File(it).absolutePath.lowercase() }.orEmpty()
+
+        /**
+         * Off Windows: the account and the folder itself, the default one too. A link to it or its path in DUDAN_HOME is
+         * the same profile, as it is for the login keychain. One that can't be followed keeps its path.
+         */
+        internal fun identityOf(user: String?, profile: java.io.File): String =
+            user.orEmpty().lowercase() + "|" + runCatching { realName(profile) }.getOrElse { profile.absolutePath }
 
         /** One of a thousand ports from the fixed one up, picked by [identity]. */
         fun portFor(identity: String): Int = PORT + Math.floorMod(identity.hashCode(), 1000)

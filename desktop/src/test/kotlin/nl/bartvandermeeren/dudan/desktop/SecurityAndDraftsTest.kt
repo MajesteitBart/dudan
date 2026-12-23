@@ -50,12 +50,14 @@ class SecurityAndDraftsTest {
     }
 
     @Test
-    fun markFromWebWritesZoneIdentifierOnWindowsNtfs() {
+    fun markFromWebWritesZoneIdentifierOnWindowsAndNothingElsewhere() {
         val sample = File(dir, "clip.mp4").apply { writeBytes(ByteArray(16)) }
         DesktopFiles.markFromWeb(sample)
         val ads = File(sample.absolutePath + ":Zone.Identifier")
         if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
             assertTrue("NTFS Zone.Identifier should carry ZoneId=3", ads.exists() && "ZoneId=3" in ads.readText())
+        } else {
+            assertEquals(listOf(sample.name), dir.list()!!.toList())
         }
     }
 

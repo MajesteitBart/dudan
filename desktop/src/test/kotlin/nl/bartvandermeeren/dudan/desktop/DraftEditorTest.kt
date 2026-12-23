@@ -11,7 +11,11 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import java.awt.datatransfer.Clipboard
+import java.awt.datatransfer.DataFlavor
+import java.awt.datatransfer.Transferable
 import java.util.Locale
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.ui.components.*
 import nl.bartvandermeeren.dudan.ui.theme.DudanTheme
 import org.junit.Assert.*
@@ -57,6 +61,51 @@ class DraftEditorTest {
         assertEquals("**Note:** keep this", pastedMarkdown("<p><strong>Note: </strong>keep this</p>", "Note: keep this"))
         assertNull(pastedMarkdown("<b style='font-weight:normal'><p>One</p><p>Two</p></b>", "One\nTwo"))
         assertEquals("One _two_ three", pastedMarkdown("One<em> two </em>three", "One two three"))
+    }
+
+    @Test fun theCommandKeyFormatsAndPastesHtmlOnEachSystem() {
+        // Never the system's own clipboard, so what arrives came through the prompt bar.
+        val html = mapOf(DataFlavor.selectionHtmlFlavor to "<p><strong>One</strong> and <em>two</em></p>", DataFlavor.stringFlavor to "One and two")
+        val clipboard = Clipboard("test").apply {
+            setContents(object : Transferable {
+                override fun getTransferDataFlavors() = html.keys.toTypedArray()
+                override fun isDataFlavorSupported(flavor: DataFlavor) = flavor in html
+                override fun getTransferData(flavor: DataFlavor) = html.getValue(flavor)
+            }, null)
+        }
+        assertEquals("**One** and _two_", clipboardMarkdown { clipboard })
+        for ((os, command, other) in listOf(
+            Triple(HostOs.Windows, Key.CtrlLeft, Key.MetaLeft),
+            Triple(HostOs.MacOS, Key.MetaLeft, Key.CtrlLeft),
+        )) runDesktopComposeUiTest(width = 480, height = 300) {
+            var draft by mutableStateOf("One two")
+            setContent {
+                DudanTheme {
+                    Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.Bottom) {
+                        Composer(
+                            text = draft, onTextChange = { draft = it }, placeholder = "Draft",
+                            attachments = emptyList(), onRemoveAttachment = {},
+                            busy = false, onAddClick = {}, onSend = {}, onStop = {},
+                            os = os, clipboard = { clipboard },
+                        )
+                    }
+                }
+            }
+            fun press(modifier: Key, key: Key) = composer().performKeyInput { withKeyDown(modifier) { pressKey(key) } }
+            composer().performClick()
+            composer().performTextInputSelection(TextRange(0, 3))
+            press(command, Key.B)
+            assertEquals("$os", "**One** two", draft)
+            press(command, Key.B)
+            press(command, Key.I)
+            assertEquals("$os", "_One_ two", draft)
+            press(command, Key.I)
+            press(other, Key.I)
+            assertEquals("$os", "One two", draft)
+            composer().performTextInputSelection(TextRange(3, 7))
+            press(command, Key.V)
+            assertEquals("$os", "One**One** and _two_", draft)
+        }
     }
 
     @Test fun longFormattedFollowUpCanBePreviewedEditedAndQueuedOnce() {

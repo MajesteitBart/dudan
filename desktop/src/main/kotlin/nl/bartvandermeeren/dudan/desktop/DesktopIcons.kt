@@ -2,10 +2,13 @@ package nl.bartvandermeeren.dudan.desktop
 
 import com.sun.jna.platform.win32.User32
 import java.awt.GraphicsEnvironment
+import java.awt.Image
 import java.awt.SystemTray
+import java.awt.image.BaseMultiResolutionImage
 import java.awt.image.BufferedImage
 import javax.imageio.ImageIO
 import kotlin.math.roundToInt
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 
 /**
  * Loads Windows taskbar, Alt-Tab and system tray icons synchronously from pre-rendered vector PNGs.
@@ -21,6 +24,14 @@ object DesktopIcons {
     val windowImages: List<BufferedImage> by lazy {
         appSizes.mapNotNull { load("icons/app-$it.png") }
     }
+
+    /**
+     * The tray icon for [os]. macOS gets the mark in black at 18 pt, single and double size, and recolors it for a
+     * light or dark menu bar. The 18 px picture comes first, because AWT takes the size in points from the first one.
+     */
+    fun trayImage(os: HostOs): Image =
+        if (os == HostOs.MacOS) BaseMultiResolutionImage(*listOf(18, 36).mapNotNull { load("icons/tray-mac-$it.png") }.toTypedArray())
+        else trayImage()
 
     /** Concrete bitmap sized for the Windows notification tray on the active display DPI. */
     fun trayImage(targetPx: Int = preferredTrayPx()): BufferedImage {

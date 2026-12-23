@@ -147,6 +147,68 @@ icoEntries.forEach((e, i) => {
 const ico = Buffer.concat([header, entries, ...icoEntries.map((e) => e.png)]);
 fs.writeFileSync(path.resolve(dir, "dudan.ico"), ico);
 
+// The Mac icon: the same two drawings on a wider canvas. Apple's own icons have an 824 px tile in the middle of 1024 px,
+// and macOS draws an .icns as it is, so the empty border has to be in the file. Below 48 px the small drawing stays legible.
+const macSvg = (px) => {
+  const [svg, tile] = px < 48 ? [appSvgSmall(false), 492] : [appSvgLarge(), 480];
+  const canvas = (tile * 1024) / 824;
+  return svg.replace('viewBox="0 0 512 512"', `viewBox="${256 - canvas / 2} ${256 - canvas / 2} ${canvas} ${canvas}"`);
+};
+
+// 16 and 32 px go in as Apple's tools write them: the planes A, R, G and B, each run-length encoded. A byte below 128 is
+// followed by that many plus one plain bytes; from 128 the next byte repeats that many minus 125 times.
+function icnsArgb({ pixels, width, height }) {
+  const out = [...Buffer.from("ARGB")];
+  for (const channel of [3, 0, 1, 2]) {
+    const plane = Array.from({ length: width * height }, (_, i) => {
+      const alpha = pixels[i * 4 + 3];
+      // resvg's raw colors are premultiplied, the file's are not.
+      return channel === 3 || alpha === 0 ? pixels[i * 4 + channel] : Math.round((pixels[i * 4 + channel] * 255) / alpha);
+    });
+    const run = (i) => {
+      let n = 1;
+      while (n < 130 && plane[i + n] === plane[i]) n++;
+      return n;
+    };
+    for (let i = 0; i < plane.length; ) {
+      if (run(i) >= 3) {
+        out.push(run(i) + 125, plane[i]);
+        i += run(i);
+      } else {
+        const start = i;
+        while (i < plane.length && i - start < 128 && run(i) < 3) i++;
+        out.push(i - start - 1, ...plane.slice(start, i));
+      }
+    }
+  }
+  return Buffer.from(out);
+}
+
+// Assemble the .icns: 16, 32, 128, 256 and 512 pt, each at single and double size. The first two types hold ARGB, the rest PNG.
+const icnsTypes = [["ic04", 16], ["ic11", 32], ["ic05", 32], ["ic12", 64], ["ic07", 128], ["ic13", 256], ["ic08", 256], ["ic14", 512], ["ic09", 512], ["ic10", 1024]];
+const chunk = (type, data) => {
+  const head = Buffer.alloc(8, type, "latin1");
+  head.writeUInt32BE(data.length + 8, 4);
+  return Buffer.concat([head, data]);
+};
+const icns = chunk("icns", Buffer.concat(icnsTypes.map(([type, px]) => {
+  const image = new Resvg(macSvg(px), { fitTo: { mode: "width", value: px } }).render();
+  return chunk(type, type === "ic04" || type === "ic05" ? icnsArgb(image) : image.asPng());
+})));
+fs.writeFileSync(path.resolve(dir, "dudan.icns"), icns);
+
+// The Mac menu bar icon: black on transparent, which macOS recolors for a light or dark bar, at 18 pt in single and double size.
+// The same silhouette and margins as Android's notification icon in tools/brand-assets/generate.mjs.
+const menuBarSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="279 184 280 280" width="280" height="280">
+  <path fill-rule="evenodd" d="M333,360 a86,86 0,1 0,172,0 a86,86 0,1 0,-172,0 Z M373,360 a46,46 0,1 0,92,0 a46,46 0,1 0,-92,0 Z"/>
+  <path d="M466,360 V236 Q466,230 471,227 L506,203 V360 Z"/>
+  <path d="M393,362 a31,31 0,1 0,62,0 a31,31 0,1 0,-62,0 Z"/>
+</svg>`;
+for (const px of [18, 36]) {
+  const png = new Resvg(menuBarSvg, { fitTo: { mode: "width", value: px } }).render().asPng();
+  fs.writeFileSync(path.join(outDir, `tray-mac-${px}.png`), png);
+}
+
 // Generate visual verification contact sheet on both dark and light Windows 11 taskbar surfaces.
 const b64 = (name) => fs.readFileSync(path.join(outDir, name)).toString("base64");
 const sheetSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="680" height="320" viewBox="0 0 680 320">
@@ -168,4 +230,4 @@ const sheetSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="680" height="32
 const shotsDir = path.resolve(desktopDir, "build/ui-shots");
 fs.mkdirSync(shotsDir, { recursive: true });
 fs.writeFileSync(path.join(shotsDir, "icon-preview.png"), new Resvg(sheetSvg, { fitTo: { mode: "width", value: 1360 } }).render().asPng());
-console.log(`Generated ${appSizes.length} app PNGs, 7 tray PNGs, dudan.ico (${ico.length} bytes), and icon-preview.png`);
+console.log(`Generated ${appSizes.length} app PNGs, 7 tray PNGs, dudan.ico (${ico.length} bytes), dudan.icns (${icns.length} bytes), 2 Mac menu bar PNGs, and icon-preview.png`);

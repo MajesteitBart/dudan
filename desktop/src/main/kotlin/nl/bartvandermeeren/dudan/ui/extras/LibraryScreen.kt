@@ -80,6 +80,7 @@ import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.chat.AcceptPhoto
 import nl.bartvandermeeren.dudan.ui.chat.LIBRARY_THUMBNAIL_DIMENSION
+import nl.bartvandermeeren.dudan.ui.chat.LocalProfileDir
 import nl.bartvandermeeren.dudan.ui.chat.Media
 import nl.bartvandermeeren.dudan.ui.chat.MediaViewer
 import nl.bartvandermeeren.dudan.ui.chat.OutboundAttachments
@@ -523,12 +524,13 @@ private fun LibraryImage(
 ) {
     var loading by remember(file) { mutableStateOf(true) }
     var bitmap by remember(file) { mutableStateOf(if (full) null else images.previews.get(file.key)) }
+    val profile = LocalProfileDir.current
     LaunchedEffect(file) {
         try {
             if (bitmap == null) bitmap = images.slots.withPermit {
                 withContext(Dispatchers.IO) {
                     val reply = file.attachment
-                    if (reply != null) libraryThumbnail(images.api, reply)
+                    if (reply != null) libraryThumbnail(profile, images.api, reply)
                     else if (file.name == null) images.source(file)?.let {
                         ImageCodec.decodeSkiaImage(it, if (full) 1600 else LIBRARY_THUMBNAIL_DIMENSION)?.toComposeImageBitmap()
                     } else null
