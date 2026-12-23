@@ -46,7 +46,8 @@ private fun ChoiceRow(title: String, options: List<Pair<String, String>>, select
 
 @Composable
 internal fun CallSettings(vm: MainViewModel, settings: AppSettings) {
-    if (settings.harness != Harness.Booper || !settings.isConfigured) return
+    // An approval in a profile copied from Windows stays saved, for when calls come here too.
+    if (!vm.features.calls || settings.harness != Harness.Booper || !settings.isConfigured) return
     val server = settings.server
     val prefs by vm.prefs.collectAsState()
     val live = knownCall(vm)

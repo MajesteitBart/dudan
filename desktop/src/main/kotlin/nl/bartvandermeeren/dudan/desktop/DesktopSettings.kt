@@ -1,11 +1,10 @@
 package nl.bartvandermeeren.dudan.desktop
 
-import com.sun.jna.platform.win32.Crypt32Util
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,6 +26,14 @@ import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
 import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.SttProvider
+import nl.bartvandermeeren.dudan.desktop.platform.AppDirs
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
+import nl.bartvandermeeren.dudan.desktop.secrets.SecretProtector
+import nl.bartvandermeeren.dudan.desktop.secrets.SecretStoreException
+import nl.bartvandermeeren.dudan.desktop.secrets.StoreError
+import nl.bartvandermeeren.dudan.desktop.secrets.needsOpen
+import nl.bartvandermeeren.dudan.desktop.secrets.protectText
+import nl.bartvandermeeren.dudan.desktop.secrets.unprotectText
 import nl.bartvandermeeren.dudan.voice.Kokoro
 import nl.bartvandermeeren.dudan.voice.Supertonic
 
@@ -48,6 +55,8 @@ data class DesktopPrefs(
     val textScale: Float = 1f,
     /** Every action's combo; null is none. */
     val shortcuts: Map<ShortcutAction, KeyCombo?> = Shortcuts.resolve(emptyMap()),
+    /** The keys an action would have if another didn't have them. */
+    val shortcutsLost: Map<ShortcutAction, KeyCombo> = emptyMap(),
     val threadSort: ThreadSort = ThreadSort.Activity,
     /** Read each new answer aloud as it comes in. */
     val readAloud: Boolean = false,
@@ -68,11 +77,14 @@ data class DesktopPrefs(
 }
 
 /**
- * The Windows app's settings, in settings.json under %APPDATA%\dudan (or DUDAN_HOME, for a test
- * profile). The API key is encrypted with DPAPI, so only this Windows account can read it back, as the
- * phone keeps it under an Android Keystore key.
+ * The desktop app's settings, in settings.json under %APPDATA%\dudan (or DUDAN_HOME, for a test
+ * profile; see [AppDirs]). [secrets] encrypts the API key, on Windows with DPAPI and on a Mac with a key from the
+ * login keychain, so only this account can read it back, as the phone keeps it under an Android Keystore key.
+ *
+ * On a Mac the first read may open a macOS dialog, and creating this waits for it. The app does that before it has a
+ * window or a lock to hold up.
  */
-class DesktopSettings(val dir: File = defaultDir()) {
+class DesktopSettings(val dir: File = defaultDir(), val secrets: SecretProtector = SecretProtector.system(dir)) {
     @Serializable
     private data class StoredModel(
         val provider: String? = null,
@@ -184,6 +196,34 @@ class DesktopSettings(val dir: File = defaultDir()) {
     private val lock = Mutex()
     private var stored: Stored = load()
 
+    /** One question to the user at a time, and its outcome is in before the next one. Taken before [lock], never inside it. */
+    private val asking = Mutex()
+    private val _secretProblem = MutableStateFlow(if (stored.isSealed()) openSecrets(create = false) else null)
+
+    /**
+     * Why the login keychain didn't give the key that opens the stored secrets, or null. Meanwhile they read as "" here,
+     * stay as they are in the file, and no secret is saved. After a refusal only [retrySecrets] asks again. A key that is
+     * gone or damaged is looked for again by the next [saveSetup]. This ends as soon as there is a key, so nobody is told to
+     * delete a good one, but see [hidden]. Windows never asks, so there this is always null.
+     */
+    val secretProblem: StateFlow<SecretStoreException?> = _secretProblem.asStateFlow()
+
+    /**
+     * Whether the stored secrets read as "" here: from a start without their key until [saveSetup] has saved a
+     * connection. The one that it replaces never shows up first, not with another save either. Only a [retrySecrets] that
+     * [restores] ends it sooner.
+     */
+    @Volatile private var hidden = _secretProblem.value != null
+
+    /** Whether the key was refused at the start, and at every [retrySecrets] since. */
+    @Volatile private var refusedSinceStart = _secretProblem.value?.canRetry == true
+
+    /**
+     * Whether [retrySecrets] brings the saved connection back. Only after a refusal at the start: by a later one, someone
+     * may have filled in another connection, and that one has to stay.
+     */
+    val restores: Boolean get() = refusedSinceStart && secrets.needsOpen(stored.apiKey)
+
     private val _flow = MutableStateFlow(stored.toSettings())
     val flow: StateFlow<AppSettings> = _flow.asStateFlow()
 
@@ -194,7 +234,68 @@ class DesktopSettings(val dir: File = defaultDir()) {
 
     private fun load(): Stored = runCatching { json.decodeFromString<Stored>(file.readText()) }.getOrElse { Stored() }
 
-    private suspend fun edit(change: (Stored) -> Stored) = lock.withLock {
+    // A secret that can't be protected throws before the file is touched, so the saved settings stay as they were.
+    private fun protect(secret: String): String = secrets.protectText(secret)
+
+    private fun unprotect(stored: String): String = if (hidden) "" else secrets.unprotectText(stored)
+
+    /** For a save by someone who saw the secrets as "", and would write that over them. */
+    private fun refuseWhileHidden() {
+        if (hidden) throw _secretProblem.value ?: SecretStoreException(SecretStoreException.Kind.Unavailable, "Connect first, so dudan can read its stored keys again.")
+    }
+
+    /** Asks for the key, for as long as macOS shows its dialog, and returns what went wrong. */
+    private fun openSecrets(create: Boolean): SecretStoreException? = try {
+        secrets.open(SecretProtector.PROFILE_LABEL, create)
+        null
+    } catch (e: SecretStoreException) {
+        System.err.println("dudan: ${e.message}")
+        e
+    }
+
+    /**
+     * [openSecrets] while [asking], off the caller's thread and outside [lock], so nothing else waits for the user. It runs
+     * to its end even when whoever asked is gone. A key that [restores] shows everything stored, without a restart. Any
+     * other leaves that [hidden].
+     */
+    private suspend fun ask(create: Boolean) = withContext(NonCancellable) {
+        val restores = restores
+        val problem = withContext(Dispatchers.IO) { openSecrets(create) }
+        lock.withLock {
+            // With nothing to read, a key that isn't there is no problem: the first save makes it.
+            val left = problem?.takeUnless { it.cause is StoreError.Missing && !stored.isSealed() }
+            if (left?.canRetry != true) refusedSinceStart = false
+            _secretProblem.value = left
+            if (left == null && restores) {
+                hidden = false
+                publish()
+            }
+        }
+    }
+
+    /**
+     * Gets the key ready for a save with a secret, and makes a missing one. A Mac may ask the user first, so a form calls
+     * this before it saves and can see whether it changed meanwhile. False without the key, with the reason in
+     * [secretProblem]. After a refusal this doesn't ask again.
+     */
+    suspend fun openForSave(): Boolean = secrets.isOpen(SecretProtector.PROFILE_LABEL) || asking.withLock {
+        if (_secretProblem.value?.canRetry != true) ask(create = true)
+        secrets.isOpen(SecretProtector.PROFILE_LABEL)
+    }
+
+    /** The user's Try again after a [secretProblem]. It [restores] the saved connection, or only gets the key ready for the next [saveSetup]. A second one meanwhile gets the answer to the first. */
+    suspend fun retrySecrets() {
+        val seen = _secretProblem.value ?: return
+        asking.withLock { if (_secretProblem.value === seen) ask(create = false) }
+    }
+
+    /** Shows what is stored to the rest of dudan. Only under [lock]. */
+    private fun publish() {
+        _flow.value = stored.toSettings()
+        _prefs.value = stored.toPrefs()
+    }
+
+    private suspend fun edit(reveal: Boolean = false, change: (Stored) -> Stored) = lock.withLock {
         val next = change(stored)
         if (next == stored) return@withLock
         withContext(Dispatchers.IO) {
@@ -205,12 +306,18 @@ class DesktopSettings(val dir: File = defaultDir()) {
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         }
         stored = next
-        _flow.value = next.toSettings()
-        _prefs.value = next.toPrefs()
+        if (reveal) hidden = false
+        publish()
+    }
+
+    /** An [edit] that saves [secret] too, and then shows what was [hidden]. Without a key or a secret it fails without a change while something is. */
+    private suspend fun editWith(secret: String, change: (Stored) -> Stored) {
+        if (secret.isBlank() || !openForSave()) refuseWhileHidden()
+        edit(reveal = true, change)
     }
 
     /** Saves the setup form in one go. Models and explicit upload URLs picked on another server never carry over. */
-    suspend fun saveSetup(serverUrl: String, apiKey: String, userName: String, assistantName: String, harness: Harness = Harness.Default) = edit {
+    suspend fun saveSetup(serverUrl: String, apiKey: String, userName: String, assistantName: String, harness: Harness = Harness.Default) = editWith(apiKey) {
         val url = HermesApi.normalizeBaseUrl(serverUrl)
         val previous = it.activeHarness()
         val sameServer = previous == harness && url == it.serverUrl
@@ -251,11 +358,16 @@ class DesktopSettings(val dir: File = defaultDir()) {
     suspend fun setUploadUrl(url: String) = edit { it.copy(uploadUrl = url.trim()) }
     suspend fun setReduceTransparency(value: Boolean) = edit { it.copy(reduceTransparency = value) }
     suspend fun setShowAllChannels(value: Boolean) = edit { it.copy(showAllChannels = value) }
-    /** Sets [action]'s combo; null is none. The default isn't saved, so a later version can change it. */
+    /**
+     * Sets [action]'s combo; null is none. The default isn't saved, so a later version can change it, unless
+     * another action took those keys: then only a saved choice brings them back.
+     */
     suspend fun setShortcut(action: ShortcutAction, combo: KeyCombo?) = edit {
         val rest = it.shortcuts - action.id
+        // No keys is saved unless that is the default anyway, as for a call: they may be no keys only because another action has them.
+        val unchanged = if (combo == null) action.defaultFor(HostOs.current) == null else combo == Shortcuts.resolve(rest)[action]
         it.copy(
-            shortcuts = if (combo == action.default) rest else rest + (action.id to (combo?.toString() ?: "")),
+            shortcuts = if (unchanged) rest else rest + (action.id to (combo?.toString() ?: "")),
             // Any choice for the quick question replaces the old on/off switch.
             quickAskShortcut = it.quickAskShortcut || action == ShortcutAction.QuickAsk,
         )
@@ -282,11 +394,25 @@ class DesktopSettings(val dir: File = defaultDir()) {
     suspend fun setOtherVoice(id: String) = edit { it.copy(otherVoice = Supertonic.voice(id).id) }
     suspend fun setRichReplies(value: Boolean) = edit { it.copy(openUiReplies = value) }
 
+    /**
+     * Changing a secret is refused while the stored ones are [hidden]: [change] may come from fields that show them as
+     * empty. This never asks for the key. Live comes after a connection, whose save got it.
+     */
     suspend fun setLivePrefs(change: (LivePrefs) -> LivePrefs) = edit { current ->
         val before = current.live.toLivePrefs()
         val next = change(before)
-        if (next == before) current else current.copy(live = next.toStored())
+        if (next.chatGpt != before.chatGpt || next.secrets() != before.secrets()) refuseWhileHidden()
+        if (next == before) current else current.copy(live = next.toStored(before, current.live))
     }
+
+    private fun LivePrefs.secrets() = listOf(chatGpt.accessToken, chatGpt.refreshToken, openAiApiKey, geminiApiKey, decisionApiKey, jevApiKey, sttApiKey)
+
+    /** Whether there is a secret here that only [SecretProtector.open]'s key can read. */
+    private fun Stored.isSealed() = (
+        listOf(apiKey, live.chatGpt.accessToken, live.chatGpt.refreshToken, live.openAiApiKey, live.geminiApiKey, live.decisionApiKey) +
+            listOf(live.jevApiKey, live.sttApiKey) +
+            otherConnections.values.map { it.encryptedKey }
+        ).any { secrets.needsOpen(it) }
 
     private fun Stored.activeHarness() = harness?.let { Harness.fromName(it) } ?: Harness.fromLegacyUrl(serverUrl)
 
@@ -319,6 +445,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         return DesktopPrefs(
             textScale = textScale.takeIf { it in TEXT_SCALES } ?: 1f,
             shortcuts = Shortcuts.resolve(saved),
+            shortcutsLost = Shortcuts.lost(saved),
             threadSort = ThreadSort.fromId(threadSort),
             readAloud = readAloud,
             callApprovals = callApprovals,
@@ -370,11 +497,12 @@ class DesktopSettings(val dir: File = defaultDir()) {
         localSpeechCues = localSpeechCues,
     )
 
-    private fun LivePrefs.toStored() = StoredLive(
+    /** A secret that is the same as [before] keeps its text from [saved], so a save that isn't about it never writes over one that can't be read now. */
+    private fun LivePrefs.toStored(before: LivePrefs, saved: StoredLive) = StoredLive(
         enabled = enabled,
         activationMode = activationMode.id,
         hotkey = hotkey.trim().ifBlank { LivePrefs.DEFAULT_HOTKEY },
-        chatGpt = StoredChatGpt(
+        chatGpt = if (chatGpt == before.chatGpt) saved.chatGpt else StoredChatGpt(
             clientId = chatGpt.clientId.trim(),
             subject = chatGpt.subject.trim(),
             email = chatGpt.email.trim(),
@@ -384,14 +512,14 @@ class DesktopSettings(val dir: File = defaultDir()) {
             expiresAtMs = chatGpt.expiresAtMs,
             scopes = chatGpt.scopes,
         ),
-        openAiApiKey = protect(openAiApiKey.trim()),
-        geminiApiKey = protect(geminiApiKey.trim()),
+        openAiApiKey = if (openAiApiKey == before.openAiApiKey) saved.openAiApiKey else protect(openAiApiKey.trim()),
+        geminiApiKey = if (geminiApiKey == before.geminiApiKey) saved.geminiApiKey else protect(geminiApiKey.trim()),
         decisionProvider = decisionProvider.id,
         decisionEndpoint = decisionEndpoint.trim(),
-        decisionApiKey = protect(decisionApiKey.trim()),
-        jevApiKey = protect(jevApiKey.trim()),
+        decisionApiKey = if (decisionApiKey == before.decisionApiKey) saved.decisionApiKey else protect(decisionApiKey.trim()),
+        jevApiKey = if (jevApiKey == before.jevApiKey) saved.jevApiKey else protect(jevApiKey.trim()),
         sttProvider = sttProvider.id,
-        sttApiKey = protect(sttApiKey.trim()),
+        sttApiKey = if (sttApiKey == before.sttApiKey) saved.sttApiKey else protect(sttApiKey.trim()),
         plannerModel = plannerModel.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_MODEL },
         plannerServiceTier = plannerServiceTier.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_TIER },
         plannerReasoningEffort = plannerReasoningEffort.trim().ifBlank { LivePrefs.DEFAULT_PLANNER_REASONING_EFFORT },
@@ -428,30 +556,9 @@ class DesktopSettings(val dir: File = defaultDir()) {
         /** Saved in place of an effort when the user leaves it to Hermes, as on the phone. */
         private const val HERMES_EFFORT = "default"
 
-        fun defaultDir(): File {
-            LiveTestLauncher.home?.let { return it }
-            System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it) }
-            val appData = System.getenv("APPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Roaming")
-            return File(appData, "dudan")
-        }
+        fun defaultDir(): File = AppDirs.current().profile
 
-        /**
-         * Where the voice models go: hundreds of megabytes that shouldn't roam with a Windows profile, so under
-         * %LOCALAPPDATA%, beside the folder the installer owns. A DUDAN_HOME profile keeps its own.
-         */
-        fun voicesDir(): File {
-            LiveTestLauncher.home?.let { return File(it, "voices") }
-            System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it, "voices") }
-            val local = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Local")
-            return File(local, "dudan-voices")
-        }
-
-        // UTF-8 both ways: Java 17 on Windows decodes with windows-1252 by default.
-        private fun protect(secret: String): String =
-            if (secret.isEmpty()) "" else Base64.getEncoder().encodeToString(Crypt32Util.cryptProtectData(secret.toByteArray(Charsets.UTF_8)))
-
-        /** Empty when the key can't be read back, for instance after copying the profile to another account. */
-        private fun unprotect(stored: String): String =
-            if (stored.isEmpty()) "" else runCatching { String(Crypt32Util.cryptUnprotectData(Base64.getDecoder().decode(stored)), Charsets.UTF_8) }.getOrDefault("")
+        /** Where the voice models go. A DUDAN_HOME profile keeps its own. */
+        fun voicesDir(): File = AppDirs.current().voices
     }
 }

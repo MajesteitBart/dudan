@@ -19,6 +19,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import nl.bartvandermeeren.dudan.desktop.platform.AppDirs
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -28,7 +30,8 @@ import okhttp3.WebSocketListener
 internal data class FrozenReplay(val pin: String, val offsetsMs: List<Long>)
 internal data class ReplayText(val text: String, val ocr: String)
 
-internal fun voiceDiscovery(live: File?, env: Map<String, String>): File {
+/** Null when only the installed Voice app is left to try and there is no %LOCALAPPDATA% to find it in, as off Windows. */
+internal fun voiceDiscovery(live: File?, env: Map<String, String>, os: HostOs = HostOs.current): File? {
     // A packaged Live profile pairs with installed Voice only by explicit local setup.
     if (live != null) {
         if (!File(live, "replay.dpapi").isFile) return File(live, "voice-bridge.json")
@@ -36,11 +39,11 @@ internal fun voiceDiscovery(live: File?, env: Map<String, String>): File {
         env["RUKOO_VOICE_BRIDGE"]?.takeIf { it.isNotBlank() }?.let { return File(it) }
         env["DUDAN_HOME"]?.takeIf { it.isNotBlank() }?.let { return File(it, "voice-bridge.json") }
     }
-    return File(requireNotNull(env["LOCALAPPDATA"]), "Rukoo Voice/bridge.json")
+    return AppDirs(os, env::get).localAppData?.let { File(it, "Rukoo Voice/bridge.json") }
 }
 
 /** One local, command-only Voice connection per operation. Call off the UI thread. */
-internal class VoiceReplayClient(private val discovery: () -> File = { voiceDiscovery(LiveTestLauncher.home, System.getenv()) }) {
+internal class VoiceReplayClient(private val discovery: () -> File? = { voiceDiscovery(LiveTestLauncher.home, System.getenv()) }) {
     private companion object {
         val pinPattern = Regex("[0-9a-f]{64}")
         val client = OkHttpClient.Builder()
@@ -106,7 +109,7 @@ internal class VoiceReplayClient(private val discovery: () -> File = { voiceDisc
     }
 
     private fun command(name: String, args: JsonObject): JsonObject {
-        val file = discovery()
+        val file = requireNotNull(discovery())
         require(file.isAbsolute && Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS))
         val bytes = file.inputStream().use { it.readNBytes(4097) }
         require(bytes.size <= 4096)

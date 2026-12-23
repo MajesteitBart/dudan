@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
@@ -49,7 +50,8 @@ class VoiceReplayClientTest {
         val overrides = env + ("RUKOO_VOICE_BRIDGE" to file.path)
         assertEquals(live.resolve("voice-bridge.json"), voiceDiscovery(live, overrides))
         live.resolve("replay.dpapi").createNewFile()
-        assertEquals(folder.root.resolve("Rukoo Voice/bridge.json"), voiceDiscovery(live, overrides))
+        assertEquals(folder.root.resolve("Rukoo Voice/bridge.json"), voiceDiscovery(live, overrides, HostOs.Windows))
+        assertNull(voiceDiscovery(live, overrides, HostOs.MacOS))
         assertEquals(dev.resolve("voice-bridge.json"), voiceDiscovery(null, env))
         assertEquals(file, voiceDiscovery(null, overrides))
     }

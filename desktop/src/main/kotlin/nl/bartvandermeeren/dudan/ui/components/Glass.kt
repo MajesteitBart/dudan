@@ -163,7 +163,7 @@ fun GlassMenuItem(icon: ImageVector, title: String, detail: String?, onClick: ()
 }
 
 @Composable
-fun <T> Segmented(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit, modifier: Modifier = Modifier) {
+fun <T> Segmented(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
     val accent = LocalAccent.current
     Row(modifier.pane(CircleShape, Palette.Code, outline = Palette.Hairline).padding(4.dp)) {
         options.forEach { (value, label) ->
@@ -172,7 +172,7 @@ fun <T> Segmented(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> 
                 Modifier
                     .clip(CircleShape)
                     .then(if (active) Modifier.background(accent.color.copy(alpha = if (accent == Accent.Moon) 0.14f else 0.22f)).border(1.dp, accent.color.copy(alpha = 0.45f), CircleShape) else Modifier)
-                    .clickable { onSelect(value) }
+                    .clickable(enabled) { onSelect(value) }
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
                 Text(

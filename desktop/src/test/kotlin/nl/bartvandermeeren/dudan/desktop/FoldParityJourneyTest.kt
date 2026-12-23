@@ -35,6 +35,8 @@ import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.DraftQuote
 import androidx.compose.runtime.CompositionLocalProvider
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
+import nl.bartvandermeeren.dudan.desktop.platform.PlatformFeatures
 import nl.bartvandermeeren.dudan.ui.components.LocalWindowChrome
 import nl.bartvandermeeren.dudan.ui.components.OverlayHost
 import nl.bartvandermeeren.dudan.ui.components.ThreadLinks
@@ -80,7 +82,7 @@ class FoldParityJourneyTest {
                 store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Alex", "Nova")
                 if (!uploadMock.isNullOrBlank()) store.setUploadUrl(uploadMock)
             }
-            val vm = MainViewModel(store, scope)
+            val vm = MainViewModel(store, scope, PlatformFeatures.of(HostOs.Windows))
             val overlay = OverlayHost()
             setContent {
                 CompositionLocalProvider(
