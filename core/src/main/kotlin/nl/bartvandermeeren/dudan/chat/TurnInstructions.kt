@@ -14,7 +14,7 @@ data class TurnOrigin(
     val spoken: Boolean = false,
     /** The attached image is a screenshot of the phone's screen ("Ask about screen"). */
     val screenshot: Boolean = false,
-    /** The Android app or the Windows app. */
+    /** The Android app or the desktop app. */
     val device: Device = Device.Phone,
 ) {
     enum class Surface { App, Assistant, Live }
@@ -30,30 +30,34 @@ object TurnInstructions {
     /** The tool names of dudan's phone MCP server (device/PhoneTools). Hermes shows them as mcp__<server>__<name>. */
     private const val PHONE_TOOLS = "open_app, list_apps, open_link, set_timer, set_alarm, media, phone_status"
 
+    /** What a desktop turn calls the user's computer, unless the app says it runs on something else. */
+    const val WINDOWS_PC = "Windows PC"
+
     /**
      * Everything a turn sends. A reply that is read aloud gets no OpenUI prompt, since a card can't be heard.
      * [phoneControl] is null when the turn shouldn't depend on this phone's setting; see [context].
      */
     fun build(
         origin: TurnOrigin, phoneControl: Boolean?, richReplies: Boolean, speechLanguage: String? = null,
-        widgetReference: String? = null,
+        widgetReference: String? = null, computer: String = WINDOWS_PC,
     ): String =
         listOfNotNull(
             OpenUiPrompt.instructions.takeIf { richReplies && !origin.spoken },
-            "## This turn\n\n" + context(origin, phoneControl, speechLanguage, widgetReference),
+            "## This turn\n\n" + context(origin, phoneControl, speechLanguage, widgetReference, computer),
         ).joinToString("\n\n")
 
     /**
      * The turn's context. Without [phoneControl] it says nothing about phone tools, and a turn from the
-     * Windows app never does. A spoken turn with a [speechLanguage] setting asks for the reply in that
-     * language, the one the user speaks and hears it in.
+     * desktop app never does. A spoken turn with a [speechLanguage] setting asks for the reply in that
+     * language, the one the user speaks and hears it in. [computer] is what a desktop turn was asked on.
      */
     fun context(
         origin: TurnOrigin, phoneControl: Boolean?, speechLanguage: String? = null, widgetReference: String? = null,
+        computer: String = WINDOWS_PC,
     ): String = buildList {
         val desktop = origin.device == TurnOrigin.Device.Desktop
         add(
-            if (desktop) "The user is talking to you through dudan, the chat app on their Windows PC."
+            if (desktop) "The user is talking to you through dudan, the chat app on their $computer."
             else "The user is talking to you through dudan, the chat app on their Android phone.",
         )
         when (origin.surface) {

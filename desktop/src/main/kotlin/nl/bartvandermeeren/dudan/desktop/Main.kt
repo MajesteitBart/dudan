@@ -50,6 +50,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.chat.BackgroundStatus
 import nl.bartvandermeeren.dudan.chat.PreparedImage
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
@@ -61,7 +62,6 @@ import nl.bartvandermeeren.dudan.ui.components.LocalWindowShown
 import nl.bartvandermeeren.dudan.ui.components.OverlayHost
 import nl.bartvandermeeren.dudan.ui.components.WindowChromeState
 import nl.bartvandermeeren.dudan.ui.components.WindowControlsTotalWidth
-import nl.bartvandermeeren.dudan.ui.settings.label
 import nl.bartvandermeeren.dudan.ui.theme.rememberSystemDarkTheme
 import androidx.compose.ui.graphics.Color
 import nl.bartvandermeeren.dudan.voice.SpeechText
@@ -74,6 +74,9 @@ fun main(args: Array<String>) {
 }
 
 internal fun startDesktop() {
+    // Java pins a Mac app to the light look, title bar included. AWT reads this once, as it starts, so it comes first.
+    if (HostOs.current == HostOs.MacOS) System.setProperty("apple.awt.application.appearance", "system")
+
     var showFromOutside: () -> Unit = {}
     val instance = SingleInstance { SwingUtilities.invokeLater { showFromOutside() } }
     if (!instance.claim(showExisting = true)) return
@@ -93,7 +96,7 @@ internal fun startDesktop() {
     val vm = MainViewModel(store, appScope)
     val quick = QuickAsk(vm, appScope)
 
-    ScreenReplay.start()
+    if (vm.features.screenReplay) ScreenReplay.start()
     try {
         application {
         var mainVisible by remember { mutableStateOf(true) }
@@ -106,6 +109,7 @@ internal fun startDesktop() {
 
         fun showMain() {
             mainVisible = true
+            askForeground()
             (mainWindow as? java.awt.Frame)?.let { if (it.extendedState and java.awt.Frame.ICONIFIED != 0) it.extendedState = java.awt.Frame.NORMAL }
             mainWindow?.toFront()
             mainWindow?.requestFocus()
@@ -137,6 +141,11 @@ internal fun startDesktop() {
         val tray = remember { DesktopTray(DesktopIcons.trayImage(), LiveTestLauncher.displayName, onOpen = ::openFromTray, onMenu = { trayMenuAt = it }) }
         DisposableEffect(tray) { onDispose { tray.remove() } }
 
+        val quit = remember {
+            quitOnce(vm, inboxScope, tray::remove, instance::release, ::exitApplication, call = QuitCall(vm.calls::stopNewCalls, { vm.calls.ongoing }, vm.calls::shutdown, appScope))
+        }
+        LaunchedEffect(Unit) { followSystem(quit, reopen = ::showMain) }
+
         // The quick question's keys (Ctrl+Alt+Space unless changed), unless removed or another app holds them.
         // While Settings waits for new ones, the old ones are let go, so pressing them reaches the window.
         val prefs by store.prefs.collectAsState()
@@ -145,16 +154,18 @@ internal fun startDesktop() {
         var shortcutTaken by remember { mutableStateOf(false) }
         DisposableEffect(quickKeys, recordingQuick) {
             val shortcut = quickKeys?.takeUnless { recordingQuick }?.let { GlobalShortcut(it.winModifiers, it.key.win, onPress = quick::open) }
-            shortcutTaken = shortcut != null && !shortcut.start()
+            val started = shortcut?.start()
+            shortcutTaken = started == ShortcutStart.HeldByAnotherApp
+            if (started != null) vm.shortcutSupported = started != ShortcutStart.Unsupported
             onDispose { shortcut?.stop() }
         }
-        val callKeys = prefs.shortcut(ShortcutAction.Call)
+        val callKeys = prefs.shortcut(ShortcutAction.Call)?.takeIf { vm.features.calls }
         // Any recording lets go of these keys: pressing them to try another action must not start a paid call.
         val recording = vm.recording != null
         DisposableEffect(callKeys, recording) {
             val shortcut = callKeys?.takeUnless { recording }
                 ?.let { GlobalShortcut(it.winModifiers, it.key.win) { vm.calls.dialNew(::showMain) } }
-            vm.calls.shortcutTaken = shortcut != null && !shortcut.start()
+            vm.calls.shortcutTaken = shortcut?.start() == ShortcutStart.HeldByAnotherApp
             onDispose { shortcut?.stop() }
         }
 
@@ -198,33 +209,22 @@ internal fun startDesktop() {
                 at, vm,
                 onOpen = ::showMain,
                 onQuickAsk = quick::open,
-                onToggleLive = if (vm.calls.ongoing) null else { ->
+                onToggleLive = if (!vm.features.live || vm.calls.ongoing) null else ({
                     if (!vm.prefs.value.live.enabled) {
                         vm.openLiveSettings()
                     } else {
                         vm.live.toggleLiveSession(true, vm.prefs.value.live.shareScreenOnStart)
                     }
-                },
-                onLiveSettings = { vm.openLiveSettings() },
+                }),
+                onLiveSettings = if (!vm.features.live) null else ({ vm.openLiveSettings() }),
                 onCall = { vm.calls.dialNew(::showMain) },
-                onQuit = {
-                    vm.live.stopService()
-                    inboxScope.cancel()
-                    tray.remove()
-                    vm.flushDrafts()
-                    appScope.launch {
-                        vm.calls.shutdown()
-                        vm.marks.flush()
-                        instance.release()
-                        exitApplication()
-                    }
-                },
+                onQuit = quit,
                 onDismiss = { trayMenuAt = null },
             )
         }
 
         val mainState = rememberWindowState(size = DpSize(1180.dp, 820.dp), position = WindowPosition(Alignment.Center))
-        val trayRunning = quickKeys?.let { stringResource(Res.string.desktop_tray_running, it.label()) } ?: stringResource(Res.string.desktop_tray_running_plain)
+        val trayNotice = rememberTrayNotice(vm)
         val pickTitle = stringResource(Res.string.desktop_pick_images)
         val pickFilesTitle = stringResource(Res.string.desktop_pick_files)
         fun hideToTray() {
@@ -232,7 +232,7 @@ internal fun startDesktop() {
             mainVisible = false
             if (!toldAboutTray) {
                 toldAboutTray = true
-                tray.notify(LiveTestLauncher.displayName, trayRunning)
+                tray.notify(LiveTestLauncher.displayName, trayNotice.value)
             }
         }
         Window(
@@ -349,10 +349,11 @@ internal fun startDesktop() {
         }
 
         nl.bartvandermeeren.dudan.live.CallWindow(vm, ::showMain)
-        LiveControlWindows(vm)
+        if (vm.features.live) LiveControlWindows(vm)
         if (quick.visible) QuickAskWindow(quick, vm, onOpenInApp = { quick.openInApp(::showMain) }, onCall = { quick.call(::showMain) })
         }
     } finally {
+        // Only for an error in the code above. After quit, application() or the system's quit ends the process before this.
         ScreenReplay.stop()
         vm.live.stopService()
         inboxScope.cancel()

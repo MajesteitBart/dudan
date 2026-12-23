@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import nl.bartvandermeeren.dudan.ui.theme.LocalSystemAppearance
 import kotlin.math.*
 
 // Small-canvas poses from Dudan Soft. Six cubic segments, two eye centres, radii and tilt.
@@ -68,7 +69,8 @@ private fun BarMode.gaze() = when (pose()) {
 
 @Composable
 internal fun AgentFace(mode: BarMode, modifier: Modifier) {
-    val still = remember { WindowChrome.reduceMotion() }
+    val system = LocalSystemAppearance.current
+    val still = remember { runCatching { system.reduceMotion() }.getOrDefault(false) }
     val shape = remember { mode.pose().points.copyOf() }
     val path = remember { Path() }
     val transition = remember { Animatable(1f) }

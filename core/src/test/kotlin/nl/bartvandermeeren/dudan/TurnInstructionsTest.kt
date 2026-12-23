@@ -79,6 +79,16 @@ class TurnInstructionsTest {
     }
 
     @Test
+    fun aDesktopTurnFromAMacSaysMacAndChangesNothingElse() {
+        val origin = TurnOrigin(device = TurnOrigin.Device.Desktop)
+        val mac = TurnInstructions.build(origin, phoneControl = false, richReplies = true, computer = "Mac")
+        assertTrue(mac, mac.contains("The user is talking to you through dudan, the chat app on their Mac."))
+        assertEquals(TurnInstructions.build(origin, phoneControl = false, richReplies = true), mac.replace("their Mac.", "their Windows PC."))
+        // The phone never says what a computer is called.
+        assertEquals(TurnInstructions.context(TurnOrigin(), phoneControl = true), TurnInstructions.context(TurnOrigin(), phoneControl = true, computer = "Mac"))
+    }
+
+    @Test
     fun theOpenUiPromptComesFirstAndUnchangedSoItStaysCached() {
         val shown = TurnInstructions.build(TurnOrigin(), phoneControl = true, richReplies = true)
         assertTrue(shown.startsWith(OpenUiPrompt.instructions + "\n\n## This turn\n\n"))

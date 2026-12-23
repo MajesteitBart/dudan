@@ -45,6 +45,8 @@ import nl.bartvandermeeren.dudan.ui.chat.rememberConversationDesktops
 import nl.bartvandermeeren.dudan.ui.components.LocalWindowShown
 import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.data.DesktopState
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
+import nl.bartvandermeeren.dudan.desktop.platform.PlatformFeatures
 import nl.bartvandermeeren.dudan.ui.chat.AgentScreenViewer
 import nl.bartvandermeeren.dudan.ui.chat.AttachmentSaves
 import nl.bartvandermeeren.dudan.ui.chat.DesktopController
@@ -307,7 +309,7 @@ class DesktopJourneyTest {
         try {
             val store = DesktopSettings(profile)
             kotlinx.coroutines.runBlocking { store.saveSetup(mock!!, "dev-key-dudan-0000000000", "Alex", "") }
-            val vm = MainViewModel(store, scope)
+            val vm = MainViewModel(store, scope, PlatformFeatures.of(HostOs.Windows))
             val overlay = OverlayHost()
             setContent {
                 // As the window passes its keys; see Main.
