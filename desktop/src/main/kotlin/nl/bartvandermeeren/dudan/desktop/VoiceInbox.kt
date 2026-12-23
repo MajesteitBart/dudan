@@ -22,6 +22,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import nl.bartvandermeeren.dudan.chat.PreparedImage
+import nl.bartvandermeeren.dudan.desktop.platform.AppDirs
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
 
 /**
@@ -40,11 +41,7 @@ internal object VoiceInbox {
     private const val TTL = 30_000L
     private val CLEANUP_EXTS = setOf("seen", "ack", "tmp", "claim")
 
-    internal fun directory(): File? {
-        LiveTestLauncher.home?.let { return File(it, "voice-inbox") }
-        System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it, "voice-inbox") }
-        return System.getenv("LOCALAPPDATA")?.let { File(it, "dudan-voice") }
-    }
+    internal fun directory(): File? = AppDirs.current().voiceInbox
 
     suspend fun listen(accept: suspend (String, PreparedImage) -> Boolean) {
         val dir = directory()?.takeIf { it.isAbsolute } ?: return

@@ -162,7 +162,13 @@ tasks.test {
     providers.gradleProperty("dudan.live").orNull?.let { systemProperty("dudan.live", it) }
     // VoiceLiveTest downloads the voices into this folder and reads aloud through the sound output.
     providers.gradleProperty("dudan.voices").orNull?.let { systemProperty("dudan.voices", it) }
+    // LoginKeychainTest makes one item in the real macOS login keychain under this service name and deletes it.
+    providers.gradleProperty("dudan.keychain").orNull?.let { systemProperty("dudan.keychain", it) }
     systemProperty("dudan.shots", layout.buildDirectory.dir("ui-shots").get().asFile.path)
+    // Off Windows, keep what a test opens without a profile of its own, such as the voices, out of the real one.
+    if (!OperatingSystem.current().isWindows) environment("DUDAN_HOME", layout.buildDirectory.dir("test-profile").get().asFile.path)
+    // Tests bring their own store for secrets. Should one ever reach the login keychain, it stays off the app's own item.
+    environment("DUDAN_KEYCHAIN_SERVICE", "nl.bvdm.dudan.test")
 }
 
 val liveTestVersion = providers.gradleProperty("dudan.liveTestVersion").orNull

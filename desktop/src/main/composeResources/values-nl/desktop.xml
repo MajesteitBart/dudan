@@ -109,6 +109,12 @@
     <string name="desktop_voice_cancel">Download stoppen</string>
     <string name="desktop_setup_key_note">De sleutel wordt versleuteld en blijft op deze pc.</string>
     <string name="desktop_setup_help">%1$s klaarzetten voor dudan</string>
+    <string name="desktop_connection_not_saved">dudan kreeg verbinding, maar kon die niet bewaren: %1$s</string>
+    <string name="desktop_keychain_refused">dudan mag van macOS niet bij je sleutelhanger en kan je API-sleutel dus niet lezen of bewaren. Kies Opnieuw proberen en geef dudan daarna toegang als macOS erom vraagt.</string>
+    <string name="desktop_keychain_failed">dudan kan je sleutelhanger nu niet gebruiken en kan je API-sleutel dus niet lezen of bewaren (%1$s).</string>
+    <string name="desktop_keychain_restores">Opnieuw proberen brengt je bewaarde verbinding terug.</string>
+    <string name="desktop_keychain_missing">dudan kan zijn sleutel niet vinden in je sleutelhanger en kan je bewaarde API-sleutel dus niet lezen. Maak opnieuw verbinding, dan maakt dudan een nieuwe sleutel.</string>
+    <string name="desktop_keychain_damaged">De sleutel van dudan in je sleutelhanger is beschadigd. Verwijder dit onderdeel in Sleutelhangertoegang en maak daarna opnieuw verbinding: %1$s</string>
     <string name="desktop_show_key">Sleutel tonen</string>
     <string name="desktop_hide_key">Sleutel verbergen</string>
     <string name="desktop_show_in_folder">Tonen in map</string>

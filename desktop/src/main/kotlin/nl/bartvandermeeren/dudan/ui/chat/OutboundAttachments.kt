@@ -26,6 +26,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
@@ -47,7 +48,6 @@ import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.desktop.DesktopFiles
-import nl.bartvandermeeren.dudan.desktop.DesktopSettings
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.components.FileKind
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
@@ -71,6 +71,9 @@ private val previewCache = object : LinkedHashMap<String, CachedPreview>(32, 0.7
 
 private val noPreview = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 private val previewDecodes = Semaphore(1)
+
+/** The folder of the profile on screen, which also holds the temporary copies of its returned files. */
+internal val LocalProfileDir = staticCompositionLocalOf<File> { error("Returned files need a profile; see DudanSurface") }
 
 /**
  * Files the agent returned with an answer; see docs/outbound-attachments.md. Images render inline
@@ -169,13 +172,14 @@ private fun OutboundAttachmentItem(
     val state = saves[file]
     val saving = state == AttachmentSaves.State.Saving
     val title = stringResource(Res.string.attachment_save)
+    val profile = LocalProfileDir.current
 
     LaunchedEffect(api, file, retry) {
         if (!wantsPreview || preview != null) return@LaunchedEffect
         loading = true
         previewProblem = null
         try {
-            val decoded = withVerifiedFile(api, file) { temp ->
+            val decoded = withVerifiedFile(profile, api, file) { temp ->
                 previewDecodes.withPermit { decodePreview(temp, PREVIEW_MAX_DIMENSION) }
             }
             synchronized(previewCache) { previewCache[file.sha256] = decoded }
@@ -269,11 +273,11 @@ internal fun problemFor(error: Exception, otherwise: StringResource): StringReso
     if (error is HermesApi.HermesException && error.status in setOf(404, 410)) Res.string.attachment_gone else otherwise
 
 /**
- * Downloads [file] into a private temporary file, runs [use] on the verified copy off the main thread,
+ * Downloads [file] into a private temporary file in [profile], runs [use] on the verified copy off the main thread,
  * and deletes it again even when cancelled or failing.
  */
-internal suspend fun <T> withVerifiedFile(api: HermesApi, file: OutboundAttachment, use: suspend (File) -> T): T {
-    val temp = withContext(Dispatchers.IO) { AttachmentTemp.create(file.mime) }
+internal suspend fun <T> withVerifiedFile(profile: File, api: HermesApi, file: OutboundAttachment, use: suspend (File) -> T): T {
+    val temp = withContext(Dispatchers.IO) { AttachmentTemp.create(profile, file.mime) }
     try {
         api.downloadAttachment(file, temp)
         withContext(Dispatchers.IO) { DesktopFiles.markFromWeb(temp) }
@@ -284,24 +288,21 @@ internal suspend fun <T> withVerifiedFile(api: HermesApi, file: OutboundAttachme
 }
 
 /** Grid previews use the same size, digest and pixel checks as the chat, with a tighter data budget. */
-internal suspend fun libraryThumbnail(api: HermesApi, file: OutboundAttachment): ImageBitmap? {
+internal suspend fun libraryThumbnail(profile: File, api: HermesApi, file: OutboundAttachment): ImageBitmap? {
     if (!file.previewable || file.size > 2L * 1024 * 1024) return null
     synchronized(previewCache) { previewCache[file.sha256]?.bitmap }?.let { return it }
-    return withVerifiedFile(api, file) { temp ->
+    return withVerifiedFile(profile, api, file) { temp ->
         previewDecodes.withPermit { decodePreview(temp, LIBRARY_THUMBNAIL_DIMENSION).bitmap }
     }
 }
 
 private object AttachmentTemp {
-    private var swept = false
+    private val swept = mutableSetOf<File>()
 
     @Synchronized
-    fun create(mime: String): File {
-        val dir = File(DesktopSettings.defaultDir(), "cache/attachments").apply { mkdirs() }
-        if (!swept) {
-            dir.listFiles()?.forEach { it.delete() }
-            swept = true
-        }
+    fun create(profile: File, mime: String): File {
+        val dir = File(profile, "cache/attachments").apply { mkdirs() }
+        if (swept.add(dir)) dir.listFiles()?.forEach { it.delete() }
         val ext = DesktopFiles.safeTempExtension(mime)
         return File.createTempFile("attachment-", ".$ext", dir)
     }

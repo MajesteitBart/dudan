@@ -9,21 +9,21 @@ These findings come from a run on Linux on 22 December 2026, at commit `cb0ada53
 - `:core` and `:desktop` compile without an Android SDK or Rust.
 - All 121 `:core` tests pass.
 - With the mock running, 25 of the 441 `:desktop` tests fail. In 24 of them the app can't encrypt the API key, because that uses Windows DPAPI. The other one compares Windows paths.
-- The app hangs before it shows a window.
+- The app hung before it showed a window, because the global shortcut needs Win32. It now starts without that shortcut.
 
 We then skipped the global shortcut and stubbed out the encryption in a throwaway copy. The app connected to the mock and the chat journeys passed. Two tests still failed: the Windows path comparison in `SingleInstanceTest`, and `MarkdownReaderTest`, which times out after **Retry**. We don't know why yet, or whether it also fails on Windows.
 
 ## Start it today
 
-The app registers Ctrl+Alt+Space through Win32. Without that library, `GlobalShortcut.start()` waits forever on the UI thread. Turn the shortcut off in a throwaway profile and the setup screen opens:
+Use a throwaway profile:
 
 ```sh
-mkdir -p /tmp/dudan-dev
-echo '{"shortcuts":{"quick_ask":""}}' > /tmp/dudan-dev/settings.json
-DUDAN_HOME=/tmp/dudan-dev ./gradlew :desktop:run
+DUDAN_HOME=/tmp/dudan-dev DUDAN_KEYCHAIN_SERVICE=nl.bvdm.dudan.dev ./gradlew :desktop:run
 ```
 
-You can't get past setup yet, because the app can't store the API key.
+The setup screen opens. On macOS you can connect from there. The app then keeps a key for this profile in your login keychain. `DUDAN_KEYCHAIN_SERVICE` keeps it apart from your real dudan's key. [Delete it](#development-profiles) when you're done.
+
+On Linux you can't get past setup yet, because the app has nowhere to store the API key.
 
 ## What is Windows-only
 
@@ -31,9 +31,9 @@ Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 
 | Part | Where | On a Mac |
 | --- | --- | --- |
-| Quick Ask shortcut | `desktop/GlobalShortcut.kt` | Hangs at startup. Needs a macOS global hotkey. |
-| Stored keys and queued messages | `desktop/DesktopSettings.kt`, `desktop/DesktopFollowUpStore.kt` | DPAPI is missing. Use the Keychain. |
-| Profile and voice folders | `DesktopSettings.defaultDir()` and `voicesDir()` | Without `DUDAN_HOME`, falls back to a path with `\AppData\` in it. Use `~/Library/Application Support`. |
+| Quick Ask shortcut | `desktop/GlobalShortcut.kt` | Not available, so the app starts without it. Needs a macOS global hotkey. |
+| Stored keys and queued messages | `desktop/secrets/` | Encrypted with a key from the [login keychain](#stored-keys-and-the-login-keychain) instead of DPAPI. |
+| Profile and voice folders | `desktop/platform/AppDirs.kt` | Uses `~/Library/Application Support/dudan`, with the voices in its `voices` folder, or `DUDAN_HOME`. |
 | Shortcuts in the window | `desktop/Shortcuts.kt`, `desktop/Main.kt` | Only checks Ctrl, Alt and Shift. Mac users expect Command. |
 | Title bar | `desktop/WindowChrome.kt` | Skipped when the Windows libraries are missing, so you get the system title bar. |
 | Light or dark theme | `ui/theme/Theme.kt` | Reads the Windows registry and falls back to dark. |
@@ -43,6 +43,34 @@ Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 | Installer | `desktop/build.gradle.kts` | Only builds an MSI. Add a DMG target and an `.icns` icon. |
 | Voice inbox and screen replay | `desktop/VoiceInbox.kt`, `desktop/ScreenReplay.kt`, `desktop/VoiceReplayClient.kt` | Connect to Windows apps through DPAPI and `%LOCALAPPDATA%`. Hide them. |
 | Dudan Live | `desktop/live/`, `desktop/native/dudan-live-win/` | Needs a native Mac helper. See below. |
+
+## Stored keys and the login keychain
+
+dudan makes one random key for each profile folder and keeps it in your login keychain. API keys, drafts and queued messages stay in the profile's own files, encrypted with that key. Without the key they can't be read. Setup then says so, and when you connect again dudan makes a new key.
+
+In Keychain Access the item is called `nl.bvdm.dudan`. Its account is `dudan/profile/v1:` followed by 16 characters that come from the folder's path. A profile you move or rename therefore doesn't find its key.
+
+### When macOS asks
+
+A new profile makes its key at the first **Connect**, without a question from macOS. After that dudan reads the key once per start, before its window opens. The program that made the item may read it without a question. For any other program macOS shows a dialog, and dudan's window waits for your answer. If the login keychain is locked, macOS asks for its password first.
+
+- **Allow** lets dudan read the key this time. **Always Allow** also stops the question from coming back.
+- In a development run the program is the JDK's `java`, and that is the name in the dialog. Always Allow then lets everything that JDK runs read the key, so choose Allow. The JDK that made the item has that access already.
+- For a signed dudan app, Always Allow will be the normal choice. There is no such app yet.
+
+If you choose Deny or close the dialog, setup opens and says that macOS didn't let dudan use the login keychain. Nothing stored changes, and dudan doesn't ask again by itself. Choose **Try again**, then Allow. Your saved connection comes back without a restart. Until then setup shows its address, but you can't change it or save another API key, and Quick Ask doesn't send your question.
+
+### Development profiles
+
+Every `DUDAN_HOME` gets an item of its own. Give each throwaway profile its own unique `DUDAN_KEYCHAIN_SERVICE`, such as `nl.bvdm.dudan.dev`, and use that name only for that profile, each time you start it. When you create the profile, write down that name and the new item's exact account, as Keychain Access shows them.
+
+Removing the folder leaves the item behind. To remove the item too, quit dudan first. In Keychain Access, remove only the item that matches both the name and the account you wrote down. If you aren't sure, leave it in place. Without its key, the profile's encrypted data can't be read any more.
+
+The tests use a fake store. One test uses the real login keychain, and only when you ask for it. It opens no dialog and deletes its item again:
+
+```sh
+./gradlew :desktop:test --tests '*LoginKeychainTest' -Pdudan.keychain=nl.bvdm.dudan.test
+```
 
 ## Suggested order
 

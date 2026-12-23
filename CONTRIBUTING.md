@@ -19,11 +19,11 @@ You can build and test `:core` and `:desktop` without an Android SDK. The Gradle
 
 The mock server gives scripted replies, so you need no Booper or Hermes server and no real chats. Keep it on your own machine with `MOCK_HOST`, and give the app a throwaway profile with `DUDAN_HOME`.
 
-macOS and Linux need [one extra step before the first start](docs/macos.md#start-it-today).
+On Linux the app [stops at setup](docs/macos.md#start-it-today) for now. On macOS it keeps a key for this profile in your login keychain. `DUDAN_KEYCHAIN_SERVICE` keeps that key apart from your real one. [Delete it](docs/macos.md#development-profiles) when you're done.
 
 ```sh
 MOCK_HOST=127.0.0.1 MOCK_LANG=en MOCK_DESKTOP=1 node tools/mock-hermes/server.mjs 8650
-DUDAN_HOME=/tmp/dudan-dev ./gradlew :desktop:run       # in a second terminal
+DUDAN_HOME=/tmp/dudan-dev DUDAN_KEYCHAIN_SERVICE=nl.bvdm.dudan.dev ./gradlew :desktop:run       # in a second terminal
 ```
 
 In PowerShell:
