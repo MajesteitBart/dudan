@@ -16,6 +16,7 @@ import nl.bartvandermeeren.dudan.data.AppVisibility
 import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.live.LiveCallService
 import nl.bartvandermeeren.dudan.data.ModelProfile
+import nl.bartvandermeeren.dudan.live.CallPhase
 import nl.bartvandermeeren.dudan.ui.DudanRoot
 import nl.bartvandermeeren.dudan.ui.chat.MediaViewer
 import nl.bartvandermeeren.dudan.ui.chat.PlaybackService
@@ -83,17 +84,30 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIntent(intent: Intent?) {
         intent ?: return
-        if (vm.liveCalls.current.value != null) return
-        val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
         val account = intent.getStringExtra(EXTRA_ACCOUNT)
+        val assistant = intent.action == Intent.ACTION_ASSIST || intent.action == Intent.ACTION_VOICE_COMMAND
+        val widgetCall = intent.action == TODAY_CALL
+        val live = widgetCall || intent.getBooleanExtra(EXTRA_START_LIVE, false)
+        val fromAssistant = intent.getBooleanExtra(EXTRA_FROM_ASSISTANT, false)
+        if (widgetCall && account == null) return
+        vm.liveCalls.current.value?.let { active ->
+            if (!(live || assistant) || active.state.value.phase != CallPhase.Ended) return
+            vm.liveCalls.dismiss(active)
+        }
+        // Handle shortcuts before session extras. Even an overlay with a previous
+        // conversation must not open it or mark it read on the way to a fresh call.
+        if (live || assistant) {
+            vm.requestVoice(live = live, external = intent.component?.className != LIVE_SHORTCUT,
+                account = account, assistant = assistant || fromAssistant)
+            return
+        }
+        val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
         if (sessionId != null) {
             if (account == null) vm.openSession(sessionId) else vm.openNotification(sessionId, account)
         }
         val startVoice = intent.getBooleanExtra(EXTRA_START_VOICE, false)
-        // The launcher activity is exported. Its extras alone must never start a paid call.
-        val external = intent.component?.className != LIVE_SHORTCUT
         // The overlay hands over before its first message too; what follows is still an assistant chat.
-        if (sessionId == null && intent.getBooleanExtra(EXTRA_FROM_ASSISTANT, false)) vm.newChat(ModelProfile.Assistant)
+        if (sessionId == null && fromAssistant) vm.newChat(ModelProfile.Assistant)
         when (intent.action) {
             TODAY_DRAFT -> if (account != null) {
                 val draft = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
@@ -102,13 +116,7 @@ class MainActivity : ComponentActivity() {
             }
             TODAY_REFRESH -> if (account != null) vm.todayRequest(TODAY_REFRESH, account,
                 nl.bartvandermeeren.dudan.data.TODAY_TAG + " " + getString(R.string.today_request_refresh))
-            TODAY_CALL -> if (account != null) vm.requestVoice(live = true, external = external, account = account)
             TODAY_ASK, TODAY_INBOX, TODAY_VOICE, TODAY_NEW -> if (account != null) vm.todayRequest(intent.action!!, account)
-            Intent.ACTION_ASSIST, Intent.ACTION_VOICE_COMMAND -> {
-                vm.newChat(ModelProfile.Assistant)
-                vm.requestVoice(assistant = true, external = external)
-                return
-            }
             Intent.ACTION_SEND -> {
                 val stream = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -120,9 +128,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (startVoice) vm.requestVoice()
-        if (intent.action != TODAY_CALL && intent.getBooleanExtra(EXTRA_START_LIVE, false)) {
-            vm.requestVoice(live = true, external = external, account = account)
-        }
     }
 
     companion object {

@@ -50,6 +50,7 @@ import java.io.File
 import nl.bartvandermeeren.dudan.MainActivity
 import nl.bartvandermeeren.dudan.data.PushWakes
 import nl.bartvandermeeren.dudan.R
+import nl.bartvandermeeren.dudan.chat.ChatTopics
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
 import nl.bartvandermeeren.dudan.ui.chat.Sidebar
@@ -166,17 +167,46 @@ private fun DudanScreens(vm: MainViewModel) {
     // A regular phone launch opens the inbox. Explicit opens (shares, notifications, voice) go straight in.
     var listOpen by rememberSaveable(vm.chatOpened) { mutableStateOf(vm.chatOpened == 0L) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var replaceForVoice by remember(settings.server) { mutableStateOf<MainViewModel.VoiceRequest?>(null) }
+    fun openVoice(voice: MainViewModel.VoiceRequest) {
+        if (vm.liveCalls.current.value != null || vm.settings.value?.server != settings.server) return
+        if ((voice.live || voice.assistant) && vm.preparingSend) {
+            Toast.makeText(context, R.string.task_edit_wait, Toast.LENGTH_LONG).show()
+            return
+        }
+        voice.newThread(vm.engine::startNew)?.let { id ->
+            sendAfterVoice = false
+            speech.cancel()
+            vm.openSession(id)
+        }
+        listOpen = false
+        if (voice.opensLive(settings)) requestLive(voice.external)
+        else {
+            vm.screen = Screen.Chat
+            withMic { startDictation() }
+        }
+    }
+    replaceForVoice?.let { voice ->
+        GlassDialog(
+            onDismissRequest = { replaceForVoice = null },
+            title = { Text(stringResource(R.string.new_chat)) },
+            text = { Text(stringResource(R.string.task_edit_replace)) },
+            confirmButton = {
+                TextButton(onClick = { replaceForVoice = null; openVoice(voice) }) {
+                    Text(stringResource(R.string.job_discard), color = Palette.Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { replaceForVoice = null }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
+    }
     LaunchedEffect(lifecycle, settings.server, settings.liveOnInvoke) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             vm.voiceRequests.collect { voice ->
                 if (voice.account != null && voice.account != PushWakes.accountOf(settings.server)) return@collect
-                listOpen = false
-                if (voice.opensLive(settings)) {
-                    requestLive(voice.external)
-                } else {
-                    vm.screen = Screen.Chat
-                    withMic { startDictation() }
-                }
+                if ((voice.live || voice.assistant) && vm.wouldLoseDraft()) replaceForVoice = voice
+                else openVoice(voice)
             }
         }
     }
@@ -324,9 +354,11 @@ private fun DudanScreens(vm: MainViewModel) {
         BackHandler(screen == Screen.Chat && !cover && vm.canReturnToThread) { vm.returnToThread() }
 
         Column(Modifier.fillMaxSize().then(if (tab != null) Modifier.navigationBarsPadding() else Modifier)) {
+            val topics = remember(settings.server) { ChatTopics(vm.api.forServer(settings.server)) }
             val chatList: @Composable () -> Unit = {
                 pages.SaveableStateProvider("inbox") {
                     Sidebar(
+                        topics = topics,
                         docked = wide,
                         showBar = wide,
                         vm = vm, sessions = sessions, currentSessionId = currentId,

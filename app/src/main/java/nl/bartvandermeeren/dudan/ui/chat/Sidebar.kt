@@ -72,6 +72,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -122,7 +123,9 @@ import nl.bartvandermeeren.dudan.data.InboxGroup
 import nl.bartvandermeeren.dudan.data.InboxPlacement
 import nl.bartvandermeeren.dudan.data.InboxRow
 import nl.bartvandermeeren.dudan.chat.ChatSection
+import nl.bartvandermeeren.dudan.chat.ChatTopics
 import nl.bartvandermeeren.dudan.chat.chatSections
+import nl.bartvandermeeren.dudan.chat.needsTopic
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SnoozeFor
 import nl.bartvandermeeren.dudan.data.WorkState
@@ -147,6 +150,7 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 
 @Composable
 fun Sidebar(
+    topics: ChatTopics,
     docked: Boolean,
     showBar: Boolean,
     vm: MainViewModel,
@@ -224,7 +228,7 @@ fun Sidebar(
 
         fun LazyListScope.chatRows(rows: List<InboxRow>, indent: Dp, filed: Boolean = false) {
             items(rows, key = { row -> "chat:" + row.id }) { row ->
-                SessionItem(vm, row, row.id == currentSessionId && (!docked || vm.screen == Screen.Chat), revealed == row.id,
+                SessionItem(vm, topics, row, row.id == currentSessionId && (!docked || vm.screen == Screen.Chat), revealed == row.id,
                     showSchedule = !filed,
                     onReveal = { revealed = if (it) row.id else null },
                     onSwipeStart = { if (revealed != null && revealed != row.id) revealed = null },
@@ -483,6 +487,7 @@ internal fun LongPressLabel(label: String, content: @Composable () -> Unit) {
 @Composable
 private fun SessionItem(
     vm: MainViewModel,
+    topics: ChatTopics,
     row: InboxRow,
     current: Boolean,
     revealed: Boolean,
@@ -503,7 +508,13 @@ private fun SessionItem(
     val haptics = LocalHapticFeedback.current
     val canMove = row.group == InboxGroup.Inbox
     val session = row.session
-    val title = row.title.ifBlank { stringResource(R.string.untitled_chat) }
+    val name = row.title.ifBlank { stringResource(R.string.untitled_chat) }
+    val title = if (session?.needsTopic(row.title) != true) name else {
+        val chat = if (current || session.local) vm.engine.conversation(session.id).collectAsStateWithLifecycle().value else null
+        key(topics, session.id) {
+            produceState(topics.cached(session), session, chat?.messages) { value = topics.load(session, chat) }.value
+        } ?: name
+    }
     val unreadLabel = stringResource(R.string.activity_new)
     val options = stringResource(R.string.activity_options, title)
     val open = canMove && revealed

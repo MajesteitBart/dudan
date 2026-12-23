@@ -65,7 +65,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -105,6 +107,8 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.launch
 import nl.bartvandermeeren.dudan.chat.ChatSection
+import nl.bartvandermeeren.dudan.chat.ChatTopics
+import nl.bartvandermeeren.dudan.chat.needsTopic
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.desktop.ChatGroup
 import nl.bartvandermeeren.dudan.desktop.ChatGroups
@@ -141,6 +145,7 @@ import org.jetbrains.compose.resources.stringResource
 /** The Fold sidebar: running chats, the inbox by project, the Snoozed and Settled folders, and the bottom bar. */
 @Composable
 fun Sidebar(
+    topics: ChatTopics,
     docked: Boolean,
     vm: MainViewModel,
     onActivity: () -> Unit,
@@ -221,6 +226,7 @@ fun Sidebar(
                         )
                         is ListEntry.Chat -> ChatRowItem(
                             vm = vm,
+                            topics = topics,
                             row = entry.row,
                             showSchedule = !entry.filed,
                             selected = entry.row.session.id == currentId && (!docked || vm.screen == Screen.Chat),
@@ -482,7 +488,15 @@ private fun Chevron(open: Boolean) {
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun ChatRowItem(vm: MainViewModel, row: ChatRow, showSchedule: Boolean, selected: Boolean, now: Long, onClick: () -> Unit) {
+private fun ChatRowItem(
+    vm: MainViewModel,
+    topics: ChatTopics,
+    row: ChatRow,
+    showSchedule: Boolean,
+    selected: Boolean,
+    now: Long,
+    onClick: () -> Unit,
+) {
     val session = row.session
     val marks by vm.marks.current.collectAsState()
     val mark = marks.of(session.id)
@@ -490,7 +504,13 @@ private fun ChatRowItem(vm: MainViewModel, row: ChatRow, showSchedule: Boolean, 
     val live = work[session.id]
     var menu by remember { mutableStateOf(false) }
     val accent = LocalAccent.current.soft
-    val title = session.chatTitle.ifBlank { stringResource(Res.string.untitled_chat) }
+    val name = session.chatTitle.ifBlank { stringResource(Res.string.untitled_chat) }
+    val title = if (!session.needsTopic(session.chatTitle)) name else {
+        val chat = if (selected || session.local) vm.engine.conversation(session.id).collectAsState().value else null
+        key(topics, session.id) {
+            produceState(topics.cached(session), session, chat?.messages) { value = topics.load(session, chat) }.value
+        } ?: name
+    }
     val status = statusLine(row, live?.state, now)
     val unreadLabel = stringResource(Res.string.activity_new)
     val options = stringResource(Res.string.activity_options, title)

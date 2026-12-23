@@ -214,6 +214,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     internal data class VoiceRequest(val live: Boolean, val external: Boolean, val account: String?, val assistant: Boolean) {
         fun opensLive(settings: AppSettings) = live || (assistant && settings.useLiveAssistant)
+
+        // In-chat dictation stays in place. Every shortcut allocates its own ID,
+        // even if the previous call ended without leaving a visible message.
+        fun newThread(start: (ModelProfile) -> String): String? = when {
+            assistant -> start(ModelProfile.Assistant)
+            live -> start(ModelProfile.Chats)
+            else -> null
+        }
     }
     private val _voiceRequests = Channel<VoiceRequest>(Channel.CONFLATED)
     internal val voiceRequests = _voiceRequests.receiveAsFlow()

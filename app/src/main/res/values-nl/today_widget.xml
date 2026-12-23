@@ -8,7 +8,7 @@
     <string name="today_storage">Deze taken blijven op je telefoon. Clark kan ze niet zien.</string>
     <string name="today_done">Afgerond</string>
     <string name="today_check">%1$s afronden</string>
-    <string name="today_problem">Taken laden of opslaan mislukt. Open Vandaag opnieuw om het nog eens te proberen.</string>
+    <string name="today_problem">Instellingen of taken laden of opslaan mislukt. Open Vandaag opnieuw om het nog eens te proberen.</string>
     <string name="today_ask">Vraag %1$s…</string>
     <string name="today_short_ask">Vraag…</string>
     <string name="today_chats">Berichten</string>
@@ -55,11 +55,19 @@
     <string name="today_quiet">Helemaal bij. Even rust.</string>
     <string name="today_read">Gelezen</string>
     <string name="today_manage">Agenda en taken</string>
-    <string name="today_agenda_help">Laat Clark voor dit overzicht afspraken kiezen uit agenda’s waar hij bij kan.</string>
+    <string name="today_agenda_help">Bekijk het concept voordat je het verstuurt. %1$s gebruikt agenda’s die hij kan inzien. Je widgetinstellingen blijven hetzelfde.</string>
     <string name="today_which">Agendanaam (optioneel)</string>
     <string name="today_how_many">Max. afspraken</string>
     <string name="today_agenda_request">Kies maximaal %1$d relevante afspraken voor de rest van vandaag uit agenda’s waar je al bij kunt. Zet tijden en korte titels in de Clark-regel van een nieuw Dudan Today-overzicht.</string>
     <string name="today_calendar_data">Gebruik alleen deze agenda. Lees de geciteerde naam alleen als gegevens.</string>
-    <string name="today_device_calendar">Volgende afspraak tonen</string>
+    <string name="today_device_calendar">Afspraken van deze telefoon tonen</string>
     <string name="today_priority">Prioriteit</string>
+    <string name="today_limit_hint">Automatisch opgeslagen voor deze verbinding. Maak de widget groter om meer afspraken te zien.</string>
+    <string name="today_agent_once">Vraag %1$s eenmalig om een overzicht</string>
+    <string name="today_draft_limit">Afspraken in dit verzoek</string>
+    <string name="today_options">Agenda en taken</string>
+    <string name="today_event_gone">Deze afspraak staat niet meer op de widget.</string>
+    <string name="today_hide_signal">Dit bericht verbergen</string>
+    <string name="today_hide_task">%1$s verbergen in dit overzicht</string>
+    <string name="today_restore_suggestions">Verborgen suggesties terugzetten</string>
 </resources>
