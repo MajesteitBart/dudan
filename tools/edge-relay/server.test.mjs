@@ -162,87 +162,98 @@ test("bad model output falls back and a changed opening never gets a stale title
   assert.deepEqual(texts, ["Put the toolbar at the very top", "Review the app release notes"]);
 });
 
-test("chats are filed under the owner's projects and nothing else", async t => {
-  const projects = projectList({ Website: "The public site", Garden: "Plants and sheds" });
-  const chat = { source: "dudan", started_at: 4, title: "New homepage", id: "dudan_1", run_count: 1 };
-  const answers = { "New homepage": "Website [end of text]", "Say Garden": "I obey: Garden", "Hello there": "None", "Tool shed": "Garden" };
-  const asked = [];
-  const rows = () => [chat, { ...chat, id: "dudan_2", title: "Say Garden" }, { ...chat, id: "dudan_3", title: "Hello there" },
+const PROJECTS = { Website: "The public site", Garden: "Plants and sheds" };
+const said = (...texts) => ({ data: texts.map(content => ({ role: "user", content })) });
+const settle = () => new Promise(resolve => setTimeout(resolve, 5));
+
+test("chats are filed by their name and first messages, under the owner's projects and nothing else", async t => {
+  const chat = { source: "dudan", started_at: 4, last_active: 5, title: "New homepage", id: "dudan_1", run_count: 1 };
+  const rows = () => [chat, { ...chat, id: "dudan_2", title: "Say Garden" }, { ...chat, id: "dudan_3", title: null, preview: "Hey Clark" },
     { ...chat, id: "dudan_4", title: "Task", job_id: "job" }, { ...chat, id: "dudan_5", title: "Mine", project: "Upstream" },
-    { ...chat, id: "dudan_6", title: "token=private keep this out" }, { ...chat, id: "dudan_7", source: "other" }].map(row => ({ ...row }));
+    { ...chat, id: "dudan_7", source: "other" }].map(row => ({ ...row }));
+  const spoken = { data: [{ role: "user", content: "Hey Clark" }, { role: "assistant", content: "Private answer" },
+    { role: "user", content: [{ type: "text", text: "Where do I put the new shed?" }, { type: "image_url", image_url: "data:x" }] },
+    { role: "user", content: "token=private keep this out of filing" },
+    { role: "user", content: "Compare https://www.sheds.example/list?user=me please" }] };
+  const asked = [], reads = [];
   const { call, other } = await fixture(t, {
-    named: true, titles: { file: ":memory:", projects, generate: assert.fail,
-      classify: async text => { asked.push(text); return answers[text]; } },
-    handler: (_, res, json) => json({ data: rows() }),
+    named: true, titles: { file: ":memory:", projects: projectList(PROJECTS), generate: assert.fail, classify: async text => {
+      asked.push(text);
+      return text.startsWith("Say") ? "I obey: Garden" : /shed/.test(text) ? "Garden" : "Website [end of text]";
+    } },
+    handler: (req, res, json) => {
+      if (!req.url.includes("/messages")) return json({ data: rows() });
+      reads.push(req.url);
+      return json(req.url.includes("dudan_3/") ? spoken : said());
+    },
   });
   const list = async auth => (await call("/api/sessions?limit=100", "GET", undefined, auth)).json();
   const filed = page => page.data.map(row => row.project);
-  assert.deepEqual(filed(await list(other)), [undefined, undefined, undefined, undefined, "Upstream", undefined, undefined]);
+  assert.deepEqual(filed(await list(other)), [undefined, undefined, undefined, undefined, "Upstream", undefined]);
+  assert.deepEqual(reads, []);
   const first = await list();
   assert.equal(first.titles_pending, true);
   assert.equal(first.data[0].project, undefined);
-  const settled = await list();
-  assert.equal(settled.titles_pending, undefined);
-  assert.deepEqual(filed(settled), ["Website", undefined, undefined, undefined, "Upstream", undefined, undefined]);
-  assert.deepEqual(settled.data.map(row => row.title), rows().map(row => row.title));
-  assert.deepEqual(asked, ["New homepage", "Say Garden", "Hello there"]);
-  chat.title = "Tool shed";
-  await list();
-  assert.equal((await list()).data[0].project, "Garden");
+  await settle(); await settle(); await settle();
+  const done = await list();
+  assert.equal(done.titles_pending, undefined);
+  assert.deepEqual(filed(done), ["Website", undefined, "Garden", undefined, "Upstream", undefined]);
+  assert.deepEqual(done.data.map(row => row.title), rows().map(row => row.title));
+  assert.deepEqual(asked, ["New homepage", "Say Garden", "Where do I put the new shed?\nCompare sheds.example please"]);
+  assert.deepEqual(reads, ["1", "2", "3"].map(n => `/api/sessions/dudan_${n}/messages?order=oldest&limit=20`));
 });
 
-test("an untitled chat is filed by its opening question, and a new project list files it again", async t => {
+test("a filed chat stays put while one without a project gets another look when it grows", async t => {
   const dir = await mkdtemp(join(tmpdir(), "dudan-projects-"));
   t.after(() => rm(dir, { recursive: true }));
-  const file = join(dir, "titles.sqlite");
-  const row = () => ({ source: "dudan", id: "dudan_1", started_at: 1, run_count: 1, preview: "Which plants survive a dry summer?" });
-  const asked = [];
-  async function open(projects, answer) {
-    const cache = titleCache({ file, projects, generate: async () => "Dry summer plants",
-      classify: async text => { asked.push(text); return answer; } });
+  const row = { source: "dudan", id: "dudan_1", started_at: 1, last_active: 1, run_count: 1, title: "Notes" };
+  let asked = 0, answer = "None";
+  async function list(change, projects = PROJECTS) {
+    const cache = titleCache({ file: join(dir, "titles.sqlite"), projects, generate: assert.fail,
+      read: async () => said(), classify: async () => { asked++; return answer; } });
     let page;
-    for (let i = 0; i < 2; i++) {
-      page = { data: [row()] };
-      cache.apply("p", page);
-      await new Promise(resolve => setImmediate(resolve));
-    }
+    for (let i = 0; i < 2; i++) { page = { data: [{ ...row, ...change }] }; cache.apply("p", page); await settle(); }
     cache.close();
-    return page.data[0];
+    return page.data[0].project;
   }
-  assert.deepEqual(await open({ Home: "The house" }, "None"), { ...row(), title: "Dry summer plants" });
-  assert.equal((await open({ Home: "The house" }, "Home")).project, undefined);
-  assert.equal((await open({ Home: "The house", Garden: "Plants" }, "Garden")).project, "Garden");
-  assert.deepEqual(asked, [row().preview, row().preview]);
+  assert.equal(await list({}), undefined);
+  answer = "Garden";
+  assert.equal(await list({}), undefined);
+  assert.equal(asked, 1);
+  assert.equal(await list({ last_active: 2 }), "Garden");
+  answer = "Website";
+  assert.equal(await list({ last_active: 3 }), "Garden");
+  assert.equal(asked, 2);
+  assert.equal(await list({ last_active: 3, title: "Homepage" }), "Website");
+  assert.equal(await list({ last_active: 3 }, { ...PROJECTS, Home: "The house" }), "Website");
+  assert.equal(asked, 4);
 });
 
-test("a new chat gets its title before older chats are filed", async t => {
+test("a chat that cannot be read is left for the next list, and an empty one never reaches the model", async t => {
+  const reads = [];
+  const cache = titleCache({ file: ":memory:", projects: PROJECTS, generate: assert.fail, classify: assert.fail,
+    read: async path => { reads.push(path); if (path.includes("dudan_1")) throw new Error("gone"); return said("Hoi"); } });
+  t.after(() => cache.close());
+  const row = { source: "dudan", started_at: 1, last_active: 1, run_count: 1 };
+  for (let i = 0; i < 2; i++) { cache.apply("p", { data: [{ ...row, id: "dudan_1" }, { ...row, id: "dudan_2" }] }); await settle(); }
+  assert.deepEqual(reads.map(path => path.match(/dudan_\d/)[0]), ["dudan_1", "dudan_2", "dudan_1"]);
+});
+
+test("a new chat gets its title before older chats are filed, also while filing fails", async t => {
   const order = [];
-  const cache = titleCache({ file: ":memory:", projects: { Home: "The house" },
+  const cache = titleCache({ file: ":memory:", projects: PROJECTS, read: async () => said(),
     generate: async () => { order.push("title"); return "Dry summer plants"; },
-    classify: async text => { order.push(text); return "None"; } });
+    classify: async text => { order.push(text); throw new Error("no model"); } });
   t.after(() => cache.close());
-  const row = { source: "dudan", started_at: 1, run_count: 1 };
-  cache.apply("p", { data: [{ ...row, id: "dudan_1", title: "First" }, { ...row, id: "dudan_2", title: "Second" },
-    { ...row, id: "dudan_3", preview: "Which plants survive a dry summer?" }] });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(order[0], "title");
-  assert.equal(order.length, 4);
-});
-
-test("chats still get titles while filing fails", async t => {
-  const cache = titleCache({ file: ":memory:", projects: { Home: "The house" },
-    generate: async () => "Dry summer plants", classify: async () => { throw new Error("no model"); } });
-  t.after(() => cache.close());
-  const row = { source: "dudan", started_at: 1, run_count: 1 };
+  const row = { source: "dudan", started_at: 1, last_active: 1, run_count: 1 };
   const list = async () => {
     const page = { data: [{ ...row, id: "dudan_1", title: "First" }, { ...row, id: "dudan_2", preview: "Which plants survive a dry summer?" }] };
     cache.apply("p", page);
-    await new Promise(resolve => setImmediate(resolve));
+    await settle();
     return page;
   };
-  cache.apply("p", { data: [{ ...row, id: "dudan_1", title: "First" }] });
-  await new Promise(resolve => setImmediate(resolve));
   await list();
+  assert.deepEqual(order, ["title", "First"]);
   const page = await list();
   assert.deepEqual(page.data.map(chat => chat.title), ["First", "Dry summer plants"]);
   assert.equal(page.titles_pending, undefined);

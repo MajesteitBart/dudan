@@ -4,17 +4,29 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { credentialText } from "./skill-files.mjs";
 
-// Sidebar labels only. Never edit a message or the upstream session, or read a transcript to name or file it.
+// Sidebar labels only. Never edit a message or the upstream session. A title comes from the listed opening alone.
+// Filing also reads what was said first, on this private host, and keeps none of it.
 function labeled(row) {
   return row?.source === "dudan" && /^(?:aight|dudan)_[\w-]{1,240}$/.test(row.id) &&
     row.job_id == null && !row.archived && row.run_count > 0 && Number.isFinite(row.started_at);
 }
 
-/** What a chat is filed by: the name it has upstream, else its opening question. The app lists scheduled tasks apart. */
-function subject(row) {
-  if (typeof row?.title !== "string" || !row.title.trim()) return opening(row);
-  const title = row.title.trim().slice(0, 200);
-  return labeled(row) && !credentialText(title) ? title : undefined;
+function plain(value) {
+  const said = typeof value === "string" ? value : Array.isArray(value) ?
+    value.map(part => part?.type === "text" ? part.text : "").join(" ") : "";
+  let text = said.slice(0, 2000).split("[The user sent ")[0].trim();
+  if (/^\[Background worker|^\[SILENT\]|<\||\|>|[\u0000-\u0008]/i.test(text) || credentialText(text)) return "";
+  if (/^<annotated_(image|video)>/.test(text)) text = [...text.matchAll(/^\d+\.\s+(.+)$/gm)].map(note => note[1]).join(" ");
+  // An address tells which site it is about. The rest of it can hold anything.
+  return text.replace(/https?:\/\/(?:www\.)?([\w.-]+)\S*/gi, "$1").replace(/\s+/gu, " ").trim().slice(0, 240);
+}
+
+/** What a chat is filed by: its name and the first things its owner said. Spoken chats often open with just a greeting. */
+async function subject(id, name, read) {
+  const page = await read(`/api/sessions/${id}/messages?order=oldest&limit=20`);
+  const said = (Array.isArray(page?.data) ? page.data : []).filter(message => message?.role === "user")
+    .map(message => plain(message.content)).filter(text => text.length > 20); // Shorter is mostly a greeting.
+  return [plain(name), ...said].filter(Boolean).slice(0, 5).join("\n").slice(0, 900);
 }
 
 function opening(row) {
@@ -89,7 +101,7 @@ export function localProjectModel(home, projects) {
   return text => complete(home, system, { chat: text }, { context: "2048", grammar });
 }
 
-export function titleCache({ file, generate, projects, classify }) {
+export function titleCache({ file, generate, projects, classify, read }) {
   const db = new DatabaseSync(file);
   db.exec("CREATE TABLE IF NOT EXISTS titles(key TEXT PRIMARY KEY, title TEXT, created INTEGER DEFAULT (unixepoch()))");
   // An empty title means the model found none, or that a chat belongs to no project.
@@ -108,8 +120,7 @@ export function titleCache({ file, generate, projects, classify }) {
       queue.delete(key);
       active = key;
       try {
-        const value = await label();
-        if (!closed) save.run(key, value);
+        await label(value => { if (!closed) save.run(key, value); });
       } catch {
         // Missing models, timeouts and disk failures must never stall chat or trigger a retry storm.
         retryAfter.set(queue, Date.now() + 60000);
@@ -118,9 +129,10 @@ export function titleCache({ file, generate, projects, classify }) {
       } finally { active = null; }
     }
   }
+  const keyOf = parts => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
   /** The stored label, or undefined while the model still has to write it. */
   function labelFor(page, queue, parts, label) {
-    const key = createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+    const key = keyOf(parts);
     const hit = lookup.get(key);
     if (hit) return hit.title;
     if (Date.now() < (retryAfter.get(queue) ?? 0) || (queue.size >= 32 && !queue.has(key) && active !== key)) return;
@@ -133,19 +145,24 @@ export function titleCache({ file, generate, projects, classify }) {
       if (closed || !Array.isArray(page?.data)) return;
       for (const row of page.data) {
         const text = opening(row);
-        const topic = projects && subject(row);
+        const name = typeof row?.title === "string" ? row.title : "";
         if (text) {
-          const title = labelFor(page, titles, [device, row.id, row.started_at, text], async () => cleanTitle(await generate(text)));
+          const title = labelFor(page, titles, [device, row.id, row.started_at, text],
+            async store => store(cleanTitle(await generate(text))));
           if (title) row.title = title;
         }
-        // Changing the project list files every chat again. An upstream that files its own chats wins.
-        if (topic && !row.project) {
-          const project = labelFor(page, filings, ["project", projects, row.id, row.started_at, topic], async () => {
-            const name = String(await classify(topic)).replace(/ \[end of text\]\s*$/u, "").trim();
-            return Object.hasOwn(projects, name) ? name : null;
-          });
-          if (project) row.project = project;
-        }
+        // An upstream that files its own chats wins.
+        if (!projects || row?.project || !labeled(row)) continue;
+        // A filed chat stays put until its name or the project list changes. One without a project gets another
+        // look once it has grown.
+        const chat = ["project", projects, row.id, row.started_at, name], filed = keyOf(chat);
+        row.project = lookup.get(filed)?.title ?? labelFor(page, filings, [...chat, row.last_active ?? null], async store => {
+          let topic;
+          try { topic = await subject(row.id, name, read); } catch { return; } // Asked again with the next list.
+          const answer = topic && String(await classify(topic)).replace(/ \[end of text\]\s*$/u, "").trim();
+          if (!Object.hasOwn(projects, answer)) store(null);
+          else if (!closed) save.run(filed, answer);
+        }) ?? undefined;
       }
       void drain();
     },

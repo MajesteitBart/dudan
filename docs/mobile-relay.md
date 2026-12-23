@@ -109,7 +109,7 @@ The local title model can also file each chat under one of your projects. Nothin
 }
 ```
 
-Set `DUDAN_PROJECT_FILE` to its absolute path, add each phone and PC to `DUDAN_TITLE_DEVICES`, and restart the relay. An invalid file stops the relay from starting. The model reads a chat's title, or its opening question while it has none, and can only answer with a name from the list or none. The descriptions matter: name the topics, people and products you write about. A chat that fits nothing stays under **Other chats**. Scheduled tasks are never filed.
+Set `DUDAN_PROJECT_FILE` to its absolute path, add each phone and PC to `DUDAN_TITLE_DEVICES`, and restart the relay. An invalid file stops the relay from starting. The model reads a chat's name and the first few things you said in it, and can only answer with a name from the list or none. The relay fetches those messages from the local Booper channel and stores only the project name. The descriptions matter: name the topics, people and products you write about. A chat that fits nothing stays under **Other chats** and gets another look when it grows. Scheduled tasks are never filed.
 
 Older chats are filed in the background, a few seconds each, after the titles of new ones. Refresh the list to see progress. A chat with a new title is filed again. Changing the list files every chat again. If the upstream server sends its own `project` on a session, the relay keeps it.
 

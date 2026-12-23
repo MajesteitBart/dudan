@@ -6,10 +6,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.Forum
@@ -93,17 +93,19 @@ internal enum class Destination(val screen: Screen, val label: StringResource, v
 internal fun compactDestination(screen: Screen, inbox: Boolean): Destination? =
     Destination.entries.firstOrNull { it.matches(screen) && (it != Destination.Chats || inbox) }
 
-/** New chat, with every section behind one menu. */
+/** New chat and the menu with every section, as one connected group: round outside, nearly square where they meet. */
 @Composable
 internal fun DestinationBar(selected: Destination?, onNewChat: () -> Unit, navigate: (Screen) -> Unit) {
     val accent = LocalAccent.current
+    val fill = accent.soft.copy(alpha = .16f)
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
-            Modifier.weight(1f).heightIn(min = 44.dp).clip(CircleShape).background(accent.soft.copy(alpha = .16f))
+            Modifier.weight(1f).height(44.dp)
+                .clip(RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp, topEnd = 6.dp, bottomEnd = 6.dp)).background(fill)
                 .clickable(role = Role.Button, onClick = onNewChat).padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
@@ -121,14 +123,14 @@ internal fun DestinationBar(selected: Destination?, onNewChat: () -> Unit, navig
             var open by remember { mutableStateOf(false) }
             val menu = stringResource(Res.string.nav_menu)
             HoverLabel(menu) {
-                PlainIconButton(
-                    Icons.Rounded.Menu,
-                    menu,
-                    onClick = { open = true },
-                    size = 44.dp,
-                    iconSize = 22.dp,
-                    tint = if (selected == null || selected == Destination.Chats) Palette.Icon else accent.soft,
-                )
+                Box(
+                    Modifier.size(width = 52.dp, height = 44.dp)
+                        .clip(RoundedCornerShape(topStart = 6.dp, bottomStart = 6.dp, topEnd = 22.dp, bottomEnd = 22.dp)).background(fill)
+                        .clickable(role = Role.Button) { open = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.Menu, menu, Modifier.size(22.dp), tint = accent.soft)
+                }
             }
             GlassDropdownMenu(open, onDismissRequest = { open = false }) {
                 for (dest in Destination.entries) DropdownMenuItem(
