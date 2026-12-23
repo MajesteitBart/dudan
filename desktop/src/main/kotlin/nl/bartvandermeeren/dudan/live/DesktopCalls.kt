@@ -185,10 +185,20 @@ internal class DesktopCalls(
         if (current === call && call.state.value.phase == CallPhase.Ended) current = null
     }
 
-    suspend fun shutdown() {
+    /** From now on no call starts, not even one whose dial is still asking the server. Quitting does this first. */
+    fun stopNewCalls() {
         quitting = true
+    }
+
+    suspend fun shutdown() {
+        stopNewCalls()
         val call = current ?: return
         call.end()
-        withTimeoutOrNull(10_000) { call.state.first { it.phase == CallPhase.Ended } }
+        withTimeoutOrNull(SHUTDOWN_LIMIT_MS) { call.state.first { it.phase == CallPhase.Ended } }
+    }
+
+    companion object {
+        /** How long [shutdown] waits for a call to end. */
+        const val SHUTDOWN_LIMIT_MS = 10_000L
     }
 }

@@ -18,7 +18,7 @@ import javax.sound.sampled.SourceDataLine
 import javax.swing.SwingUtilities
 
 /**
- * Speech from a sherpa-onnx model on the PC, played while it's synthesized, as the phone's SherpaVoice
+ * Speech from a sherpa-onnx model on the computer, played while it's synthesized, as the phone's SherpaVoice
  * does with Java Sound in place of AudioTrack. Subclasses say how to load their engine and call it.
  */
 abstract class SherpaSpeech(protected val model: ModelStore, threadName: String) {
@@ -227,12 +227,12 @@ abstract class SherpaSpeech(protected val model: ModelStore, threadName: String)
         private const val IDLE_RELEASE_MS = 3 * 60 * 1000L
         /** Output latency after the last frame leaves the line, Bluetooth headsets included. */
         private const val TAIL_MARGIN_MS = 300L
-        /** A PC has cores to spare; more than four barely speeds Kokoro up. */
+        /** A computer has cores to spare; more than four barely speeds Kokoro up. */
         val THREADS = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
     }
 }
 
-/** Kokoro-82M on the PC: English, in the voices the phone has. */
+/** Kokoro-82M on the computer: English, in the voices the phone has. */
 class KokoroSpeech(model: ModelStore) : SherpaSpeech(model, "kokoro") {
     // British and American voices need different lexicons, so they load different engines.
     override fun engineKey(voiceId: String): Any = Kokoro.voice(voiceId).british
@@ -262,7 +262,7 @@ class KokoroSpeech(model: ModelStore) : SherpaSpeech(model, "kokoro") {
 }
 
 /**
- * Supertonic 3 on the PC, in any of its 31 languages. Dutch numbers, times and amounts are written out
+ * Supertonic 3 on the computer, in any of its 31 languages. Dutch numbers, times and amounts are written out
  * first, as on the phone, and the first sentence goes on its own so speech starts quickly.
  */
 class SupertonicSpeech(model: ModelStore) : SherpaSpeech(model, "supertonic") {

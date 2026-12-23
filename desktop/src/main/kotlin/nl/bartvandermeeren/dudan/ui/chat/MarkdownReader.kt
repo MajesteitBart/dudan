@@ -27,6 +27,7 @@ import org.jetbrains.compose.resources.stringResource
 @Composable
 internal fun MarkdownReader(api: HermesApi, file: OutboundAttachment, messageId: String, onClose: () -> Unit) {
     val cite = LocalCite.current
+    val profile = LocalProfileDir.current
     Overlay(onDismiss = onClose) {
         // A draft may have keyboard focus behind this in-window overlay.
         val focus = LocalFocusManager.current
@@ -50,7 +51,7 @@ internal fun MarkdownReader(api: HermesApi, file: OutboundAttachment, messageId:
                     LaunchedEffect(Unit) {
                         try {
                             if (file.size <= AttachmentMarkdown.MAX_BYTES) {
-                                content = withVerifiedFile(api, file) { AttachmentMarkdown.read(it) }
+                                content = withVerifiedFile(profile, api, file) { AttachmentMarkdown.read(it) }
                             }
                             if (content == null) problem = Res.string.attachment_unsupported
                             else if (content?.document?.firstChild == null) problem = Res.string.attachment_empty

@@ -83,6 +83,7 @@ import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.LocalDark
 import nl.bartvandermeeren.dudan.ui.theme.LocalHarness
+import nl.bartvandermeeren.dudan.ui.theme.LocalSystemAppearance
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import nl.bartvandermeeren.dudan.ui.theme.Sky
 import org.jetbrains.compose.resources.stringResource
@@ -119,9 +120,9 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit,
             BrowseSearch(query, stringResource(Res.string.refresh_settings_search)) { query = it }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 Column(Modifier.fillMaxSize().verticalScroll(directoryScroll).padding(bottom = 24.dp)) {
-                    SettingsDirectory(query, settings, prefs, selected, ::pick)
+                    SettingsDirectory(vm.features, query, settings, prefs, selected, ::pick)
                     Text(
-                        "dudan for Windows ${DesktopInfo.version}",
+                        "${DesktopInfo.appName()} ${DesktopInfo.version}",
                         modifier = Modifier.padding(24.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = Palette.TextTertiary,
@@ -178,7 +179,7 @@ fun SettingsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit,
                                     TextSizeRow(vm, prefs.textScale)
                                     Toggle(
                                         stringResource(Res.string.reduce_transparency),
-                                        stringResource(Res.string.desktop_reduce_transparency_detail),
+                                        stringResource(LocalSystemAppearance.current.reduceTransparencyDetail),
                                         settings.reduceTransparency,
                                     ) { on ->
                                         vm.update { setReduceTransparency(on) }

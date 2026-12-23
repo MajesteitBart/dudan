@@ -16,6 +16,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import nl.bartvandermeeren.dudan.desktop.platform.HostOs
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -24,10 +25,10 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 
 /**
- * A sherpa-onnx voice model on the PC, kept under [root]: the phone's ModelPackage without its wait for
- * Wi-Fi, since a PC's connection is rarely metered. It only downloads when the user asks.
+ * A sherpa-onnx voice model on this computer, kept under [root]: the phone's ModelPackage without its wait
+ * for Wi-Fi, since a computer's connection is rarely metered. It only downloads when the user asks.
  */
-class ModelStore(private val root: File, private val http: OkHttpClient, private val scope: CoroutineScope, val spec: ModelSpec) {
+class ModelStore(private val root: File, private val http: OkHttpClient, private val scope: CoroutineScope, val spec: ModelSpec, private val os: HostOs = HostOs.current) {
     sealed interface State {
         data object Missing : State
         data class Downloading(val fraction: Float) : State
@@ -45,6 +46,10 @@ class ModelStore(private val root: File, private val http: OkHttpClient, private
     /** Exists only while the native engine loads. Still there at the next start means the load crashed dudan. */
     private val loadGuard = File(root, "${spec.folder}-loading")
     private var loading = 0
+    /** Takes [loadGuard] away when dudan quits during a load. A crash runs no exit hooks, so there it stays. */
+    private var exitHook: Thread? = null
+    /** Set by [quitting]. From then on [loadGuard] may be the next dudan's, so this one leaves it alone. */
+    private var quitting = false
 
     private val _state = MutableStateFlow(
         when {
@@ -63,7 +68,7 @@ class ModelStore(private val root: File, private val http: OkHttpClient, private
     /** Runs the native engine load, leaving a file behind that the next start turns into Crashed if it never returns. */
     fun <T> guardLoad(load: () -> T): T {
         synchronized(loadGuard) {
-            if (loading++ == 0) {
+            if (loading++ == 0 && !quitting && hookExit()) {
                 root.mkdirs()
                 loadGuard.writeText(spec.name)
             }
@@ -71,7 +76,43 @@ class ModelStore(private val root: File, private val http: OkHttpClient, private
         try {
             return load()
         } finally {
-            synchronized(loadGuard) { if (--loading == 0) loadGuard.delete() }
+            synchronized(loadGuard) {
+                if (--loading == 0) {
+                    if (!quitting) loadGuard.delete()
+                    // It throws once dudan is quitting, and then the hook may run: there's nothing left to delete.
+                    exitHook?.let { runCatching { Runtime.getRuntime().removeShutdownHook(it) } }
+                    exitHook = null
+                }
+            }
+        }
+    }
+
+    /**
+     * Sets [exitHook]; false when dudan is already quitting, so a load that starts then leaves no file. Only on a Mac:
+     * on Windows, where nobody has tried this, a voice that was loading as dudan quit is still taken for a crash.
+     */
+    private fun hookExit(): Boolean {
+        if (os != HostOs.MacOS) return true
+        val hook = Thread { synchronized(loadGuard) { if (!quitting) loadGuard.delete() } }
+        return try {
+            Runtime.getRuntime().addShutdownHook(hook)
+            exitHook = hook
+            true
+        } catch (e: IllegalStateException) {
+            false
+        }
+    }
+
+    /**
+     * For the quit path, while this dudan still holds the profile: the next one can start before the exit hooks
+     * run here, and must not take a load that's still going for a crash. Only on a Mac, as [hookExit].
+     */
+    fun quitting() {
+        if (os != HostOs.MacOS) return
+        synchronized(loadGuard) {
+            quitting = true
+            // Only a file of this dudan's own load. One that an earlier crash left stays.
+            if (exitHook != null) loadGuard.delete()
         }
     }
 

@@ -572,7 +572,7 @@ private fun MessageList(
                                 assistantName = settings.assistantName,
                                 speaking = speakingId == message.id,
                                 onModel = onModel,
-                                onSpeak = { vm.toggleSpeak(message.id, message.text) },
+                                onSpeak = if (vm.features.readAloud) ({ vm.toggleSpeak(message.id, message.text) }) else null,
                                 onRetry = vm::retry,
                                 onApproval = vm::resolveApproval,
                                 chatTitle = chatTitle,
