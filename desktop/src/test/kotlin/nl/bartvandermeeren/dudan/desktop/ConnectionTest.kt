@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.desktop.secrets.Unsupported
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.settings.ConnectionForm
 import nl.bartvandermeeren.dudan.ui.settings.TestState
@@ -17,6 +18,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 /** Setup's connection test against a server that takes a moment to answer. */
@@ -73,6 +75,23 @@ class ConnectionTest {
         Thread.sleep(800)
         assertEquals(Harness.Booper, store.current().harness)
         onSwing { assertEquals(TestState.Idle, form.test) }
+    }
+
+    @Test
+    fun aKeyThatCannotBeStoredFailsTheConnectionAndIsShown() {
+        server.enqueue(MockResponse().setBody("""{"model": "test-model"}"""))
+        val refusing = MainViewModel(DesktopSettings(dir, Unsupported), scope)
+        lateinit var form: ConnectionForm
+        onSwing {
+            form = ConnectionForm(refusing, scope, AppSettings())
+            form.url = server.url("/").toString()
+            form.key = "tested-key"
+            form.connect()
+        }
+        val until = System.currentTimeMillis() + 5_000
+        while (form.test == TestState.Testing && System.currentTimeMillis() < until) Thread.sleep(20)
+        assertEquals(TestState.Failed("dudan can't store keys on this system yet."), form.test)
+        assertFalse(File(dir, "settings.json").exists())
     }
 
     @Test

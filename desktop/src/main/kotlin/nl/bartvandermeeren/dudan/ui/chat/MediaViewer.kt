@@ -88,6 +88,7 @@ internal typealias AcceptPhoto = (Long?, Image, String) -> Boolean
 internal fun MediaViewer(media: Media, onClose: () -> Unit, onUse: AcceptPhoto? = null) {
     var retry by remember(media) { mutableIntStateOf(0) }
     var back by remember(media) { mutableStateOf(onClose) }
+    val profile = LocalProfileDir.current
     Overlay(onDismiss = { back() }, scrim = Color.Black.copy(alpha = 0.85f), fullBleed = true) {
         val accent = LocalAccent.current.soft
         val base = Color(0xff080b11)
@@ -109,7 +110,7 @@ internal fun MediaViewer(media: Media, onClose: () -> Unit, onUse: AcceptPhoto? 
                                     video = withContext(Dispatchers.IO) { media.local() }
                                     if (video == null) failure = Res.string.media_missing
                                 }
-                                is Media.ReturnedVideo -> withVerifiedFile(media.api, media.file) { temp ->
+                                is Media.ReturnedVideo -> withVerifiedFile(profile, media.api, media.file) { temp ->
                                     withContext(Dispatchers.Main) { video = temp }
                                     awaitCancellation()
                                 }

@@ -143,9 +143,12 @@ internal fun startDesktop() {
         val quickKeys = prefs.shortcut(ShortcutAction.QuickAsk)
         val recordingQuick = vm.recording == ShortcutAction.QuickAsk
         var shortcutTaken by remember { mutableStateOf(false) }
+        var shortcutSupported by remember { mutableStateOf(true) }
         DisposableEffect(quickKeys, recordingQuick) {
             val shortcut = quickKeys?.takeUnless { recordingQuick }?.let { GlobalShortcut(it.winModifiers, it.key.win, onPress = quick::open) }
-            shortcutTaken = shortcut != null && !shortcut.start()
+            val started = shortcut?.start()
+            shortcutTaken = started == ShortcutStart.HeldByAnotherApp
+            if (started != null) shortcutSupported = started != ShortcutStart.Unsupported
             onDispose { shortcut?.stop() }
         }
         val callKeys = prefs.shortcut(ShortcutAction.Call)
@@ -154,7 +157,7 @@ internal fun startDesktop() {
         DisposableEffect(callKeys, recording) {
             val shortcut = callKeys?.takeUnless { recording }
                 ?.let { GlobalShortcut(it.winModifiers, it.key.win) { vm.calls.dialNew(::showMain) } }
-            vm.calls.shortcutTaken = shortcut != null && !shortcut.start()
+            vm.calls.shortcutTaken = shortcut?.start() == ShortcutStart.HeldByAnotherApp
             onDispose { shortcut?.stop() }
         }
 
@@ -225,6 +228,7 @@ internal fun startDesktop() {
 
         val mainState = rememberWindowState(size = DpSize(1180.dp, 820.dp), position = WindowPosition(Alignment.Center))
         val trayRunning = quickKeys?.let { stringResource(Res.string.desktop_tray_running, it.label()) } ?: stringResource(Res.string.desktop_tray_running_plain)
+        val trayRunningPlain = stringResource(Res.string.desktop_tray_running_plain)
         val pickTitle = stringResource(Res.string.desktop_pick_images)
         val pickFilesTitle = stringResource(Res.string.desktop_pick_files)
         fun hideToTray() {
@@ -232,7 +236,8 @@ internal fun startDesktop() {
             mainVisible = false
             if (!toldAboutTray) {
                 toldAboutTray = true
-                tray.notify(LiveTestLauncher.displayName, trayRunning)
+                // Chosen here, not above: every ::hideToTray equals the first, so the window keeps that one and the texts it started with.
+                tray.notify(LiveTestLauncher.displayName, if (shortcutSupported) trayRunning else trayRunningPlain)
             }
         }
         Window(

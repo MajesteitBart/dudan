@@ -1,10 +1,8 @@
 package nl.bartvandermeeren.dudan.desktop
 
-import com.sun.jna.platform.win32.Crypt32Util
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,6 +25,10 @@ import nl.bartvandermeeren.dudan.desktop.live.DecisionProvider
 import nl.bartvandermeeren.dudan.desktop.live.LiveActivationMode
 import nl.bartvandermeeren.dudan.desktop.live.LivePrefs
 import nl.bartvandermeeren.dudan.desktop.live.SttProvider
+import nl.bartvandermeeren.dudan.desktop.platform.AppDirs
+import nl.bartvandermeeren.dudan.desktop.secrets.SecretProtector
+import nl.bartvandermeeren.dudan.desktop.secrets.protectText
+import nl.bartvandermeeren.dudan.desktop.secrets.unprotectText
 import nl.bartvandermeeren.dudan.voice.Kokoro
 import nl.bartvandermeeren.dudan.voice.Supertonic
 
@@ -68,11 +70,11 @@ data class DesktopPrefs(
 }
 
 /**
- * The Windows app's settings, in settings.json under %APPDATA%\dudan (or DUDAN_HOME, for a test
- * profile). The API key is encrypted with DPAPI, so only this Windows account can read it back, as the
- * phone keeps it under an Android Keystore key.
+ * The desktop app's settings, in settings.json under %APPDATA%\dudan (or DUDAN_HOME, for a test
+ * profile; see [AppDirs]). [secrets] encrypts the API key, on Windows with DPAPI, so only this account can
+ * read it back, as the phone keeps it under an Android Keystore key.
  */
-class DesktopSettings(val dir: File = defaultDir()) {
+class DesktopSettings(val dir: File = defaultDir(), val secrets: SecretProtector = SecretProtector.system(dir)) {
     @Serializable
     private data class StoredModel(
         val provider: String? = null,
@@ -193,6 +195,11 @@ class DesktopSettings(val dir: File = defaultDir()) {
     fun current(): AppSettings = _flow.value
 
     private fun load(): Stored = runCatching { json.decodeFromString<Stored>(file.readText()) }.getOrElse { Stored() }
+
+    // A secret that can't be protected throws before the file is touched, so the saved settings stay as they were.
+    private fun protect(secret: String): String = secrets.protectText(secret)
+
+    private fun unprotect(stored: String): String = secrets.unprotectText(stored)
 
     private suspend fun edit(change: (Stored) -> Stored) = lock.withLock {
         val next = change(stored)
@@ -428,30 +435,9 @@ class DesktopSettings(val dir: File = defaultDir()) {
         /** Saved in place of an effort when the user leaves it to Hermes, as on the phone. */
         private const val HERMES_EFFORT = "default"
 
-        fun defaultDir(): File {
-            LiveTestLauncher.home?.let { return it }
-            System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it) }
-            val appData = System.getenv("APPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Roaming")
-            return File(appData, "dudan")
-        }
+        fun defaultDir(): File = AppDirs.current().profile
 
-        /**
-         * Where the voice models go: hundreds of megabytes that shouldn't roam with a Windows profile, so under
-         * %LOCALAPPDATA%, beside the folder the installer owns. A DUDAN_HOME profile keeps its own.
-         */
-        fun voicesDir(): File {
-            LiveTestLauncher.home?.let { return File(it, "voices") }
-            System.getenv("DUDAN_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it, "voices") }
-            val local = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() } ?: (System.getProperty("user.home") + "\\AppData\\Local")
-            return File(local, "dudan-voices")
-        }
-
-        // UTF-8 both ways: Java 17 on Windows decodes with windows-1252 by default.
-        private fun protect(secret: String): String =
-            if (secret.isEmpty()) "" else Base64.getEncoder().encodeToString(Crypt32Util.cryptProtectData(secret.toByteArray(Charsets.UTF_8)))
-
-        /** Empty when the key can't be read back, for instance after copying the profile to another account. */
-        private fun unprotect(stored: String): String =
-            if (stored.isEmpty()) "" else runCatching { String(Crypt32Util.cryptUnprotectData(Base64.getDecoder().decode(stored)), Charsets.UTF_8) }.getOrDefault("")
+        /** Where the voice models go. A DUDAN_HOME profile keeps its own. */
+        fun voicesDir(): File = AppDirs.current().voices
     }
 }

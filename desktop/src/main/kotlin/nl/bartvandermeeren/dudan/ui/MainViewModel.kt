@@ -141,7 +141,7 @@ class MainViewModel internal constructor(
 
     val skillCatalog = SkillCatalog(api, scope) { store.current().harness }
 
-    private val followUps = DesktopFollowUpStore(store.dir)
+    private val followUps = DesktopFollowUpStore(store.dir, store.secrets)
 
     val engine = ChatEngine(
         api = api,

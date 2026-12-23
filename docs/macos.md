@@ -9,21 +9,19 @@ These findings come from a run on Linux on 22 December 2026, at commit `cb0ada53
 - `:core` and `:desktop` compile without an Android SDK or Rust.
 - All 121 `:core` tests pass.
 - With the mock running, 25 of the 441 `:desktop` tests fail. In 24 of them the app can't encrypt the API key, because that uses Windows DPAPI. The other one compares Windows paths.
-- The app hangs before it shows a window.
+- The app hung before it showed a window, because the global shortcut needs Win32. It now starts without that shortcut.
 
 We then skipped the global shortcut and stubbed out the encryption in a throwaway copy. The app connected to the mock and the chat journeys passed. Two tests still failed: the Windows path comparison in `SingleInstanceTest`, and `MarkdownReaderTest`, which times out after **Retry**. We don't know why yet, or whether it also fails on Windows.
 
 ## Start it today
 
-The app registers Ctrl+Alt+Space through Win32. Without that library, `GlobalShortcut.start()` waits forever on the UI thread. Turn the shortcut off in a throwaway profile and the setup screen opens:
+Use a throwaway profile:
 
 ```sh
-mkdir -p /tmp/dudan-dev
-echo '{"shortcuts":{"quick_ask":""}}' > /tmp/dudan-dev/settings.json
 DUDAN_HOME=/tmp/dudan-dev ./gradlew :desktop:run
 ```
 
-You can't get past setup yet, because the app can't store the API key.
+The setup screen opens. You can't get past it yet, because the app can't store the API key.
 
 ## What is Windows-only
 
@@ -31,9 +29,9 @@ Paths are under `desktop/src/main/kotlin/nl/bartvandermeeren/dudan/`.
 
 | Part | Where | On a Mac |
 | --- | --- | --- |
-| Quick Ask shortcut | `desktop/GlobalShortcut.kt` | Hangs at startup. Needs a macOS global hotkey. |
+| Quick Ask shortcut | `desktop/GlobalShortcut.kt` | Not available, so the app starts without it. Needs a macOS global hotkey. |
 | Stored keys and queued messages | `desktop/DesktopSettings.kt`, `desktop/DesktopFollowUpStore.kt` | DPAPI is missing. Use the Keychain. |
-| Profile and voice folders | `DesktopSettings.defaultDir()` and `voicesDir()` | Without `DUDAN_HOME`, falls back to a path with `\AppData\` in it. Use `~/Library/Application Support`. |
+| Profile and voice folders | `desktop/platform/AppDirs.kt` | Uses `~/Library/Application Support/dudan`, with the voices in its `voices` folder, or `DUDAN_HOME`. |
 | Shortcuts in the window | `desktop/Shortcuts.kt`, `desktop/Main.kt` | Only checks Ctrl, Alt and Shift. Mac users expect Command. |
 | Title bar | `desktop/WindowChrome.kt` | Skipped when the Windows libraries are missing, so you get the system title bar. |
 | Light or dark theme | `ui/theme/Theme.kt` | Reads the Windows registry and falls back to dark. |
