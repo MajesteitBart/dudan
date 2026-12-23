@@ -49,7 +49,6 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
   const inbox = placements && placementStore(placements, apiKey);
   const store = wakeStore(file, sender, devices);
   const titleReaders = new Set(titleDevices);
-  const labels = titles && titleReaders.size ? titleCache(titles) : null;
   // One outstanding request per paired phone. Reconnects see the same ID until acknowledged.
   const waiting = new Map();
   function next(device, res) {
@@ -86,6 +85,7 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
     if (!response.ok) throw new Error("Upstream unavailable");
     return response.json();
   };
+  const labels = titles && titleReaders.size ? titleCache({ ...titles, read }) : null;
   async function handle(req, res) {
     const { method, headers } = req;
     const [path, query, extra] = req.url.split("?");
