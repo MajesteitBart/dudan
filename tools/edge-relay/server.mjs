@@ -80,10 +80,16 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
   const desktopAllowed = new Set(desktopDevices);
   const imageAllowed = new Set(imageDevices);
   const upload = uploadHandler(apiKey, upstream, send);
-  const read = async path => {
+  const read = async (path, max = Infinity) => {
     const response = await upstream(path, { signal: AbortSignal.timeout(10000) });
     if (!response.ok) throw new Error("Upstream unavailable");
-    return response.json();
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      if ((size += chunk.length) > max) throw new Error("Upstream response too large");
+      chunks.push(chunk);
+    }
+    return JSON.parse(Buffer.concat(chunks));
   };
   const labels = titles && titleReaders.size ? titleCache({ ...titles, read }) : null;
   async function handle(req, res) {

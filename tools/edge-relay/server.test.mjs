@@ -229,14 +229,39 @@ test("a filed chat stays put while one without a project gets another look when 
   assert.equal(asked, 4);
 });
 
-test("a chat that cannot be read is left for the next list, and an empty one never reaches the model", async t => {
+test("a message during filing cannot move a chat, and nothing starts after closing", async t => {
+  const answers = ["Garden", "Website"], waiting = [];
+  const cache = titleCache({ file: ":memory:", projects: PROJECTS, generate: assert.fail, read: async () => said(),
+    classify: () => new Promise(resolve => waiting.push(() => resolve(answers.shift()))) });
+  const row = { source: "dudan", id: "dudan_1", started_at: 1, run_count: 1, title: "Notes" };
+  const list = last_active => { const page = { data: [{ ...row, last_active }] }; cache.apply("p", page); return page.data[0].project; };
+  list(1); await settle();
+  list(2);
+  waiting.shift()(); await settle();
+  assert.equal(list(2), "Garden");
+  assert.equal(waiting.length, 0);
+  cache.close();
+
+  let release;
+  const closing = titleCache({ file: ":memory:", projects: PROJECTS, generate: assert.fail, classify: assert.fail,
+    read: () => new Promise(resolve => { release = resolve; }) });
+  closing.apply("p", { data: [{ ...row, last_active: 1 }] });
+  await settle();
+  closing.close();
+  release(said());
+  await settle();
+});
+
+test("a chat that cannot be read does not hold up the others, and an empty one never reaches the model", async t => {
   const reads = [];
   const cache = titleCache({ file: ":memory:", projects: PROJECTS, generate: assert.fail, classify: assert.fail,
     read: async path => { reads.push(path); if (path.includes("dudan_1")) throw new Error("gone"); return said("Hoi"); } });
   t.after(() => cache.close());
   const row = { source: "dudan", started_at: 1, last_active: 1, run_count: 1 };
-  for (let i = 0; i < 2; i++) { cache.apply("p", { data: [{ ...row, id: "dudan_1" }, { ...row, id: "dudan_2" }] }); await settle(); }
-  assert.deepEqual(reads.map(path => path.match(/dudan_\d/)[0]), ["dudan_1", "dudan_2", "dudan_1"]);
+  let page;
+  for (let i = 0; i < 3; i++) { page = { data: [{ ...row, id: "dudan_1" }, { ...row, id: "dudan_2" }] }; cache.apply("p", page); await settle(); }
+  assert.deepEqual(reads.map(path => path.match(/dudan_\d/)[0]), ["dudan_1", "dudan_2"]);
+  assert.equal(page.titles_pending, undefined);
 });
 
 test("a new chat gets its title before older chats are filed, also while filing fails", async t => {
