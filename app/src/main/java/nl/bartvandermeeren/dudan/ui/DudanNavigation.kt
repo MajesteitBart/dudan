@@ -3,7 +3,7 @@ package nl.bartvandermeeren.dudan.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -78,13 +78,15 @@ internal enum class Destination(val screen: Screen, val label: Int, val icon: Im
 internal fun phoneDestination(screen: Screen, inbox: Boolean): Destination? =
     Destination.entries.firstOrNull { it.screen == screen && (it != Destination.Chats || inbox) }
 
-/** New chat, with every section behind one menu. */
+/** New chat and the menu with every section, as one connected group: round outside, nearly square where they meet. */
 @Composable
 internal fun DestinationBar(selected: Destination?, onNewChat: () -> Unit, navigate: (Screen) -> Unit) {
     val accent = LocalAccent.current
+    val fill = accent.soft.copy(alpha = .16f)
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).heightIn(min = 48.dp).clip(CircleShape).background(accent.soft.copy(alpha = .16f))
+        horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).height(48.dp)
+            .clip(RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp, topEnd = 6.dp, bottomEnd = 6.dp)).background(fill)
             .clickable(role = Role.Button, onClick = onNewChat).padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically) {
@@ -96,8 +98,11 @@ internal fun DestinationBar(selected: Destination?, onNewChat: () -> Unit, navig
             var open by remember { mutableStateOf(false) }
             val menu = stringResource(R.string.nav_menu)
             LongPressLabel(menu) {
-                PlainIconButton(Icons.Rounded.Menu, menu, onClick = { open = true }, iconSize = 22.dp,
-                    tint = if (selected == null || selected == Destination.Chats) Palette.Icon else accent.soft)
+                Box(Modifier.size(width = 56.dp, height = 48.dp)
+                    .clip(RoundedCornerShape(topStart = 6.dp, bottomStart = 6.dp, topEnd = 24.dp, bottomEnd = 24.dp)).background(fill)
+                    .clickable(role = Role.Button) { open = true }, contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Menu, menu, Modifier.size(22.dp), tint = accent.soft)
+                }
             }
             GlassDropdownMenu(open, onDismissRequest = { open = false }) {
                 for (dest in Destination.entries) DropdownMenuItem(
