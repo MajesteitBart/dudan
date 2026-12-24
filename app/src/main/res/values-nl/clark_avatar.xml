@@ -1,6 +1,6 @@
 <resources>
     <string name="clark_avatar">Avatar van Clark</string>
-    <string name="clark_avatar_detail">Voor chats en de widget Vandaag.</string>
+    <string name="clark_avatar_detail">Voor de widget Vandaag.</string>
     <string name="clark_classic">Klassiek</string>
     <string name="clark_green">Groen</string>
     <string name="clark_purple">Paars</string>

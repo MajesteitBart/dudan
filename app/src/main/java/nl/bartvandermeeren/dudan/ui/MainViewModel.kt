@@ -46,6 +46,7 @@ import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.appContainer
 import nl.bartvandermeeren.dudan.chat.ChatEngine
+import nl.bartvandermeeren.dudan.chat.ChatFiling
 import nl.bartvandermeeren.dudan.chat.Conversation
 import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.chat.SkillTags
@@ -77,6 +78,13 @@ enum class Screen { Chat, Activity, Settings, Search, Live, Skills, Jobs, Librar
 /** A short message for a toast: a string resource and its format arguments. */
 data class Notice(@param:StringRes val text: Int, val args: List<Any> = emptyList())
 
+internal sealed interface GroupSheet {
+    data class Move(val id: String, val title: String) : GroupSheet
+
+    /** Without a [name] it's a new group, that [chat] goes into. */
+    data class Edit(val name: String?, val chat: String? = null) : GroupSheet
+}
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val container = app.appContainer
     val engine = container.engine
@@ -101,6 +109,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 inbox.update(account, id, title, change)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _notices.trySend(Notice(R.string.activity_save_failed))
+            }
+        }
+    }
+
+    /** The sheet that moves a chat to a group, or makes or changes one. */
+    internal var groupSheet by mutableStateOf<GroupSheet?>(null)
+
+    internal fun filing() = ChatFiling(marks.mapNotNull { (id, mark) -> mark.group?.let { id to it } }.toMap(), sessions.value.items)
+
+    /** Stores what a [ChatFiling] wants changed, then says so with [done]. */
+    internal fun fileChats(groups: Map<String, String?>, done: Notice? = null) {
+        val account = inboxKey
+        if (account == null || groups.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                inbox.file(account, groups)
+                done?.let(_notices::trySend)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -214,6 +243,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     internal data class VoiceRequest(val live: Boolean, val external: Boolean, val account: String?, val assistant: Boolean) {
         fun opensLive(settings: AppSettings) = live || (assistant && settings.useLiveAssistant)
+
+        // In-chat dictation stays in place. Every shortcut allocates its own ID,
+        // even if the previous call ended without leaving a visible message.
+        fun newThread(start: (ModelProfile) -> String): String? = when {
+            assistant -> start(ModelProfile.Assistant)
+            live -> start(ModelProfile.Chats)
+            else -> null
+        }
     }
     private val _voiceRequests = Channel<VoiceRequest>(Channel.CONFLATED)
     internal val voiceRequests = _voiceRequests.receiveAsFlow()

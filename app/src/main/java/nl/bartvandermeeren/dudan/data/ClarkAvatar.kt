@@ -45,12 +45,4 @@ internal enum class ClarkAvatar(
             else -> idle
         }
     }
-
-    @DrawableRes
-    fun header(speakingNow: Boolean, approval: Boolean, streaming: Boolean) = when {
-        approval -> checking
-        speakingNow -> speaking
-        streaming -> thinking
-        else -> idle
-    }
 }

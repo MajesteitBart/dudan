@@ -2,6 +2,7 @@
     <string name="nav_today">Today</string>
     <string name="nav_tasks">Tasks</string>
     <string name="nav_media">Media</string>
+    <string name="nav_menu">Menu</string>
     <string name="today_morning">Good morning</string>
     <string name="today_afternoon">Good afternoon</string>
     <string name="today_evening">Good evening</string>

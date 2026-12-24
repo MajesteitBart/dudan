@@ -51,9 +51,6 @@ internal fun todaySizes(context: Context): Map<Int, List<SizeF>> {
     }
 }
 
-internal fun Map<Int, List<SizeF>>.capacity(font: Float) = values.flatten()
-    .maxOfOrNull { todaySize(it.width, it.height, font).messages } ?: 0
-
 internal data class TodayFeed(
     val account: String, val entries: List<WidgetChat>, val chats: List<WidgetChat>, val empty: Int,
     val brief: TodayBrief? = null,
@@ -83,14 +80,22 @@ class TodayWidget : AppWidgetProvider() {
         when (intent.action) {
             Intent.ACTION_MY_PACKAGE_REPLACED -> if (todayIds(context).isNotEmpty()) LatestMessagesWidget.refresh(context)
             Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_LOCALE_CHANGED -> refreshLocal(context)
-            COMPLETE -> {
+            COMPLETE, HIDE -> {
                 val account = intent.getStringExtra("account") ?: return
                 val task = intent.getStringExtra("task") ?: return
-                if (intent.getIntExtra("widget", -1) !in todayIds(context)) return
+                val revision = intent.getStringExtra("revision")
+                if (intent.action == HIDE) {
+                    if (revision == null || todayIds(context).isEmpty()) return
+                    val cached = feed.value
+                    if (cached != null && (cached.account != account || cached.brief?.revision != revision)) return
+                } else if (intent.getIntExtra("widget", -1) !in todayIds(context)) return
                 val pending = goAsync()
                 CoroutineScope(Dispatchers.Main).launch {
                     try {
-                        TodayStore(context.applicationContext, account).change { it.check(task, true) }
+                        TodayStore(context.applicationContext, account).change {
+                            if (intent.action == HIDE && revision != null) it.hideSuggestion(revision, task)
+                            else it.check(task, true)
+                        }
                     } catch (_: Exception) {
                         Toast.makeText(context, R.string.today_problem, Toast.LENGTH_LONG).show()
                     } finally {
@@ -103,6 +108,7 @@ class TodayWidget : AppWidgetProvider() {
     }
 
     companion object {
+        internal const val HIDE = "nl.bartvandermeeren.dudan.today.HIDE"
         const val COMPLETE = "nl.bartvandermeeren.dudan.today.COMPLETE"
         private const val BOUNDARY = "today-boundary"
         private val latest = MutableStateFlow<TodayFeed?>(null)
@@ -186,17 +192,18 @@ class TodayRender(context: Context, parameters: WorkerParameters) : CoroutineWor
         }
         val now = ZonedDateTime.now()
         val time = now.toInstant().toEpochMilli()
-        val enabled = list?.calendar == true && !list.agentFirst && context.canReadCalendar()
+        val enabled = list?.phoneCalendar == true && context.canReadCalendar()
         var hint = if (enabled) R.string.today_free else R.string.today_connect
-        val event = if (enabled) try {
-            context.nextAppointment(time)
+        val events = if (enabled) try {
+            context.nextAppointments(time, list.maxEvents)
         } catch (_: RuntimeException) {
             hint = R.string.today_unavailable
-            null
-        } else null
+            emptyList()
+        } else emptyList()
         val manager = AppWidgetManager.getInstance(context)
         val brief = feed.brief?.takeIf { it.fresh(now) }
-        val renderer = TodayViews(context, settings.assistantName, feed.copy(brief = brief), hint, event, now, repo.clarkAvatar.first())
+        val renderer = TodayViews(context, settings.assistantName, feed.copy(brief = brief?.visibleSuggestions(list?.hidden)),
+            hint, events, now, repo.clarkAvatar.first())
         for ((id, variants) in sizes) {
             // Some launchers include their outer padding in the options but subtract it
             // when selecting a layout. Without slack Android picks the smallest variant.
@@ -210,7 +217,7 @@ class TodayRender(context: Context, parameters: WorkerParameters) : CoroutineWor
         }
         ensureActive()
         TodayWidget.observeCalendar(context, enabled)
-        TodayWidget.schedule(context, event, time, brief?.let {
+        TodayWidget.schedule(context, events.firstOrNull(), time, brief?.let {
             now.toLocalDate().plusDays(1).atStartOfDay(now.zone).toInstant().toEpochMilli()
         })
         Result.success()

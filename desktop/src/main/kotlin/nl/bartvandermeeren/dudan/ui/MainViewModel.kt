@@ -39,6 +39,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.chat.ChatEngine
+import nl.bartvandermeeren.dudan.chat.ChatFiling
 import nl.bartvandermeeren.dudan.chat.Conversation
 import nl.bartvandermeeren.dudan.chat.LibraryFile
 import nl.bartvandermeeren.dudan.chat.PreparedImage
@@ -117,6 +118,9 @@ class NoticeAction(val label: StringResource, val run: () -> Unit)
  * The Windows app's counterpart of the phone's MainViewModel. It lives as long as the app,
  * in the tray too, and owns the one chat engine the main window and Quick Ask share.
  */
+/** The group [name] while the user changes it. Without a name it's a new one, that [chat] goes into. */
+data class GroupEdit(val name: String?, val chat: String? = null)
+
 class MainViewModel internal constructor(
     val store: DesktopSettings,
     private val scope: CoroutineScope,
@@ -149,6 +153,7 @@ class MainViewModel internal constructor(
         skills = skillCatalog::skills,
         device = TurnOrigin.Device.Desktop,
         store = followUps,
+        kept = { marks.current.value.grouped() },
     ) { store.current() }
 
     val settings: StateFlow<AppSettings> = store.flow
@@ -530,12 +535,16 @@ class MainViewModel internal constructor(
     val searchQuery = MutableStateFlow("")
     var searchOpen by mutableStateOf(false)
     var chatFilter by mutableStateOf<ChatGroup?>(null)
-    var expandedFolder by mutableStateOf<ChatGroup?>(null)
+    var openFolders by mutableStateOf(emptySet<ChatGroup>())
+    var toggledSections by mutableStateOf(emptySet<String>())
+
+    /** The group being made or changed. */
+    var groupEdit by mutableStateOf<GroupEdit?>(null)
 
     fun visibleGroups(query: String): Set<ChatGroup> = when {
         chatFilter != null -> setOfNotNull(chatFilter)
         query.isNotBlank() -> ChatGroup.entries.toSet()
-        else -> setOfNotNull(ChatGroup.Active, ChatGroup.Working, expandedFolder)
+        else -> openFolders + ChatGroup.Active + ChatGroup.Working
     }
 
     fun closeSearch(): Boolean {
@@ -629,7 +638,9 @@ class MainViewModel internal constructor(
                 if (previousServer != null && previousServer != s.server) {
                     engine.reset()
                     closeSearch()
-                    expandedFolder = null
+                    openFolders = emptySet()
+                    toggledSections = emptySet()
+                    groupEdit = null
                     chatFilter = null
                     skillCatalog.reset()
                     modelCatalog.value = null
@@ -1233,6 +1244,21 @@ class MainViewModel internal constructor(
 
     private fun summary(id: String): SessionSummary? = sessions.value.items.firstOrNull { it.id == id }
 
+    fun filing(): ChatFiling = marks.current.value.filing(sessions.value.items)
+
+    /** Stores what a [ChatFiling] wants changed. */
+    fun fileChats(groups: Map<String, String?>) {
+        if (groups.isNotEmpty()) marks.file(groups)
+    }
+
+    /** Moves a chat to the group [name], or out of every group. [place] is what the list calls that. */
+    fun moveToGroup(id: String, name: String?, place: String) {
+        val change = filing().move(id, name)
+        if (change.isEmpty()) return
+        fileChats(change)
+        notify(Res.string.group_moved, place)
+    }
+
     fun settle(id: String) {
         val chat = summary(id) ?: return
         if (id !in engine.activity.value) marks.settle(id, chat.lastActive, chat.messageCount.takeUnless { chat.local })
@@ -1258,7 +1284,7 @@ class MainViewModel internal constructor(
     }
 
     fun openNearby(step: Int) {
-        val rows = chatGroups.value.visible(visibleGroups(searchQuery.value))
+        val rows = chatGroups.value.visible(visibleGroups(searchQuery.value), toggledSections)
         if (rows.isEmpty()) return
         val index = rows.indexOfFirst { it.session.id == _currentId.value }
         val next = if (index < 0) (if (step > 0) 0 else rows.lastIndex) else (index + step).coerceIn(0, rows.lastIndex)

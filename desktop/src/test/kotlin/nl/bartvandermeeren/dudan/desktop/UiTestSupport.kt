@@ -5,13 +5,18 @@ import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import java.io.File
 import javax.imageio.ImageIO
@@ -32,6 +37,13 @@ internal fun ComposeUiTest.field(label: String) = onNode(hasSetTextAction() and 
 @OptIn(ExperimentalTestApi::class)
 internal fun ComposeUiTest.chatSearch() = onAllNodes(hasSetTextAction()).onFirst()
 
+/** Opens a section, or the chats, from the menu beside New chat. */
+@OptIn(ExperimentalTestApi::class)
+internal fun ComposeUiTest.section(name: String) {
+    onNodeWithContentDescription("Menu").performClick()
+    onNode(hasText(name) and hasAnyAncestor(isPopup())).performClick()
+}
+
 /** Scrolls whichever lazy list holds a node matching [target] until that node is composed. */
 @OptIn(ExperimentalTestApi::class)
 internal fun ComposeUiTest.scrollListTo(target: SemanticsMatcher) {
@@ -39,6 +51,11 @@ internal fun ComposeUiTest.scrollListTo(target: SemanticsMatcher) {
     val scrolled = lists.fetchSemanticsNodes().indices.any { i -> runCatching { lists[i].performScrollToNode(target) }.isSuccess }
     check(scrolled) { "No list holds $target" }
 }
+
+/** Waits for a heading or chat in the list, which earlier runs against the same mock may have pushed out of view. */
+@OptIn(ExperimentalTestApi::class)
+internal fun ComposeUiTest.waitForListed(text: String) =
+    waitUntil(timeoutMillis = 10_000) { runCatching { scrollListTo(hasText(text)) }.isSuccess }
 
 @OptIn(ExperimentalTestApi::class)
 internal fun ComposeUiTest.waitForText(text: String, substring: Boolean = true, timeout: Long = 10_000) =

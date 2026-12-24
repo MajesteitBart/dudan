@@ -2,6 +2,7 @@ package nl.bartvandermeeren.dudan.data
 
 import android.Manifest
 import android.content.Context
+import android.content.ContentUris
 import android.content.Intent
 import android.database.ContentObserver
 import android.os.Handler
@@ -67,6 +68,10 @@ class TodayActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val account = intent.getStringExtra("account") ?: return finish()
         store = TodayStore(applicationContext, account)
+        if (intent.hasExtra("eventId")) {
+            openEvent(account)
+            return
+        }
         enableEdgeToEdge()
         lifecycleScope.launch {
             SettingsRepository(applicationContext).flow.collect { settings ->
@@ -106,6 +111,11 @@ class TodayActivity : ComponentActivity() {
                                         FilterChip(section == option, { section = option }, label = { Text(label) })
                                     }
                                 }
+                                if (items.hidden != null) {
+                                    TextButton(enabled = !busy, onClick = { update { it.copy(hidden = null) } }) {
+                                        Text(stringResource(R.string.today_restore_suggestions))
+                                    }
+                                }
                                 // Never carry private edits from the local checklist into a Clark request.
                                 val sections = rememberSaveableStateHolder()
                                 sections.SaveableStateProvider(section.name) {
@@ -123,9 +133,40 @@ class TodayActivity : ComponentActivity() {
         }
     }
 
+    // Resolve the exact occurrence again. Old launcher taps cannot reveal an event
+    // after changing connections, hiding its calendar or revoking read access.
+    private fun openEvent(account: String) {
+        lifecycleScope.launch {
+            try {
+                val items = store.read()
+                val event = withContext(Dispatchers.IO) {
+                    if (!items.phoneCalendar || !canReadCalendar()) return@withContext null
+                    nextAppointments(System.currentTimeMillis(), items.maxEvents).occurrence(
+                        intent.getLongExtra("eventId", -1), intent.getLongExtra("begin", -1))
+                }
+                if (PushWakes.accountOf(SettingsRepository(applicationContext).current().server) != account) return@launch
+                if (event != null) {
+                    val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, event.eventId)
+                    startActivity(Intent(Intent.ACTION_VIEW, uri)
+                        .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, event.start)
+                        .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, event.end))
+                } else {
+                    TodayWidget.refreshLocal(applicationContext)
+                    Toast.makeText(this@TodayActivity, R.string.today_event_gone, Toast.LENGTH_LONG).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                Toast.makeText(this@TodayActivity, R.string.today_unavailable, Toast.LENGTH_LONG).show()
+            } finally {
+                finish()
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        if (!busy) update()
+        if (!busy && !intent.hasExtra("eventId")) update()
     }
 
     private fun update(close: Boolean = false, change: ((TodayList) -> TodayList)? = null) {
@@ -244,21 +285,7 @@ class TodayActivity : ComponentActivity() {
 
     @Composable
     private fun Calendar(items: TodayList, assistant: String, configured: Boolean) {
-        if (configured) {
-            var name by rememberSaveable { mutableStateOf("") }
-            var count by rememberSaveable { mutableIntStateOf(1) }
-            Text(stringResource(R.string.today_agenda_help), color = Palette.TextSecondary)
-            OutlinedTextField(name, { name = it.take(100) }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text(stringResource(R.string.today_which)) })
-            FlowRow(itemVerticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(R.string.today_how_many), color = Palette.TextPrimary)
-                for (n in 1..3) FilterChip(count == n, { count = n }, label = { Text(n.toString()) }, modifier = Modifier.widthIn(min = 48.dp))
-            }
-            Button(onClick = { review(getString(R.string.today_agenda_request, count), name, agenda = true) },
-                modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.today_review)) }
-            HorizontalDivider()
-        }
-        val device = items.calendar && !items.agentFirst
+        val device = items.phoneCalendar
         var allowed by remember { mutableStateOf(canReadCalendar()) }
         var revision by remember { mutableIntStateOf(0) }
         var denied by rememberSaveable { mutableStateOf(false) }
@@ -294,23 +321,26 @@ class TodayActivity : ComponentActivity() {
             }
             Switch(checked = device && allowed, enabled = !busy, onCheckedChange = null)
         }
+        EventLimit(items.maxEvents, enabled = !busy) { limit -> update { it.copy(eventLimit = limit) } }
+        Text(stringResource(R.string.today_limit_hint), style = MaterialTheme.typography.bodySmall,
+            color = Palette.TextSecondary)
         if (device && allowed) {
-            var next by remember { mutableStateOf("") }
+            var next by remember(items.maxEvents) { mutableStateOf("") }
             LaunchedEffect(items, revision) {
                 next = withContext(Dispatchers.IO) {
                     try {
-                        nextAppointment(System.currentTimeMillis())?.let {
+                        nextAppointments(System.currentTimeMillis(), items.maxEvents).joinToString("\n\n") {
                             it.title.ifBlank { getString(R.string.today_event) } + "\n" +
                                 DateUtils.formatDateRange(this@TodayActivity, it.start, it.end,
                                     DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME)
-                        } ?: getString(R.string.today_free)
+                        }.ifEmpty { getString(R.string.today_free) }
                     } catch (_: RuntimeException) {
                         getString(R.string.today_unavailable)
                     }
                 }
             }
             Text(next, color = Palette.TextPrimary)
-        } else if (denied && !allowed) {
+        } else if ((device || denied) && !allowed) {
             Text(stringResource(R.string.today_denied), color = Palette.TextSecondary)
             TextButton(onClick = {
                 startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
@@ -322,6 +352,30 @@ class TodayActivity : ComponentActivity() {
                 LatestMessagesWidget.refresh(applicationContext)
                 Toast.makeText(this@TodayActivity, R.string.today_syncing, Toast.LENGTH_SHORT).show()
             }) { Text(stringResource(R.string.today_sync)) }
+            HorizontalDivider()
+            var expanded by rememberSaveable { mutableStateOf(false) }
+            TextButton(onClick = { expanded = !expanded }) {
+                Text(stringResource(R.string.today_agent_once, assistant))
+            }
+            if (expanded) {
+                var name by rememberSaveable { mutableStateOf("") }
+                var count by rememberSaveable { mutableIntStateOf(1) }
+                Text(stringResource(R.string.today_agenda_help, assistant), color = Palette.TextSecondary)
+                OutlinedTextField(name, { name = it.take(100) }, Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text(stringResource(R.string.today_which)) })
+                EventLimit(count, label = R.string.today_draft_limit) { count = it }
+                Button(onClick = { review(getString(R.string.today_agenda_request, count), name, agenda = true) },
+                    modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.today_review)) }
+            }
+        }
+    }
+
+    @Composable
+    private fun EventLimit(count: Int, enabled: Boolean = true, label: Int = R.string.today_how_many, select: (Int) -> Unit) {
+        FlowRow(itemVerticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(label), color = Palette.TextPrimary)
+            for (n in 1..3) FilterChip(count == n, { select(n) }, enabled = enabled,
+                label = { Text(n.toString()) }, modifier = Modifier.widthIn(min = 48.dp))
         }
     }
 }

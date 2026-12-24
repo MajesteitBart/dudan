@@ -2,6 +2,7 @@
     <string name="nav_today">Vandaag</string>
     <string name="nav_tasks">Taken</string>
     <string name="nav_media">Media</string>
+    <string name="nav_menu">Menu</string>
     <string name="today_morning">Goedemorgen</string>
     <string name="today_afternoon">Goedemiddag</string>
     <string name="today_evening">Goedenavond</string>

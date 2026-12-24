@@ -1,7 +1,7 @@
 import { liveAction, liveFeature, validLive } from "./live.mjs";
 import { placementStore } from "./placements.mjs";
 import { skillFiles, credentialText } from "./skill-files.mjs";
-import { titleCache, localTitleModel } from "./titles.mjs";
+import { titleCache, localProjectModel, localTitleModel, projectList } from "./titles.mjs";
 import { taskSettings } from "./task-settings.mjs";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
@@ -49,7 +49,6 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
   const inbox = placements && placementStore(placements, apiKey);
   const store = wakeStore(file, sender, devices);
   const titleReaders = new Set(titleDevices);
-  const labels = titles && titleReaders.size ? titleCache(titles) : null;
   // One outstanding request per paired phone. Reconnects see the same ID until acknowledged.
   const waiting = new Map();
   function next(device, res) {
@@ -81,11 +80,18 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
   const desktopAllowed = new Set(desktopDevices);
   const imageAllowed = new Set(imageDevices);
   const upload = uploadHandler(apiKey, upstream, send);
-  const read = async path => {
+  const read = async (path, max = Infinity) => {
     const response = await upstream(path, { signal: AbortSignal.timeout(10000) });
     if (!response.ok) throw new Error("Upstream unavailable");
-    return response.json();
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      if ((size += chunk.length) > max) throw new Error("Upstream response too large");
+      chunks.push(chunk);
+    }
+    return JSON.parse(Buffer.concat(chunks));
   };
+  const labels = titles && titleReaders.size ? titleCache({ ...titles, read }) : null;
   async function handle(req, res) {
     const { method, headers } = req;
     const [path, query, extra] = req.url.split("?");
@@ -316,6 +322,7 @@ if (import.meta.main) {
   process.umask(0o077);
   const env = process.env;
   const json = file => JSON.parse(readFileSync(file, "utf8"));
+  const projects = env.DUDAN_PROJECT_FILE ? projectList(json(env.DUDAN_PROJECT_FILE)) : undefined;
   const app = relay({
     apiKey: env.DUDAN_API_KEY, devices: json(env.DUDAN_DEVICE_FILE),
     port: Number(env.DUDAN_API_PORT), file: env.DUDAN_RELAY_DB,
@@ -328,7 +335,8 @@ if (import.meta.main) {
     privateWake: env.DUDAN_PRIVATE_WAKE === "1",
     titleDevices: env.DUDAN_TITLE_DEVICES?.split(",").filter(Boolean),
     titles: env.DUDAN_TITLE_HOME && env.DUDAN_TITLE_DB ?
-      { file: env.DUDAN_TITLE_DB, generate: localTitleModel(env.DUDAN_TITLE_HOME) } : null,
+      { file: env.DUDAN_TITLE_DB, generate: localTitleModel(env.DUDAN_TITLE_HOME),
+        projects, classify: projects && localProjectModel(env.DUDAN_TITLE_HOME, projects) } : null,
     skillRoot: env.DUDAN_SKILL_ROOT,
     skillFileDevices: env.DUDAN_SKILL_FILE_DEVICES?.split(",").filter(Boolean),
     taskPromptDevices: env.DUDAN_TASK_PROMPT_DEVICES?.split(",").filter(Boolean),

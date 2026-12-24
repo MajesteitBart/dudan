@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -98,16 +99,57 @@ class ChatEngineTest {
 
     @Test fun delayedTitlesOnlyReplaceMatchingUntitledChats() = runBlocking {
         server.enqueue(MockResponse().setBody("""{"titles_pending":true,"data":[
-          {"id":"a","preview":"first"}, {"id":"b","preview":"other","title":"Mine"}, {"id":"c","preview":"old"}
+          {"id":"a","preview":"first"}, {"id":"b","preview":"other","title":"Mine","project":"Old"}, {"id":"c","preview":"old"}
         ]}"""))
         server.enqueue(MockResponse().setBody("""{"data":[
-          {"id":"c","preview":"changed","title":"Wrong"}, {"id":"a","preview":"first","title":"A short name"},
+          {"id":"c","preview":"changed","title":"Wrong","project":"Wrong"}, {"id":"a","preview":"first","title":"A short name","project":"Garden"},
           {"id":"b","preview":"other","title":"Wrong"}
         ]}"""))
         engine.refreshSessions()
         val updated = withTimeout(8_000) { engine.sessions.first { it.items.firstOrNull()?.title == "A short name" } }
         assertEquals(listOf("A short name", "Mine", null), updated.items.map { it.title })
+        assertEquals(listOf("Garden", null, null), updated.items.map { it.project })
         assertEquals(2, server.requestCount)
+    }
+
+    @Test fun aChatInAGroupStaysListedWhenNewerOnesPushItOffTheFirstPage() = runBlocking {
+        val listings = CopyOnWriteArrayList<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl!!
+                if (request.method == "PATCH") return MockResponse().setResponseCode(404).setBody("{}")
+                listings += url.queryParameter("source") + ":" + (url.queryParameter("offset") ?: "0")
+                return MockResponse().setBody(when (url.queryParameter("offset")) {
+                    null -> """{"has_more":true,"data":[{"id":"new","last_active":9}]}"""
+                    "1" -> """{"has_more":true,"data":[{"id":"old","title":"Lisbon","last_active":5,"message_count":4},{"id":"other","last_active":4}]}"""
+                    else -> """{"data":[{"id":"last","last_active":1}]}"""
+                })
+            }
+        }
+        var grouped = setOf("old")
+        engine = ChatEngine(HermesApi(OkHttpClient()) { settings.server }, scope, kept = { grouped }) { settings }
+        suspend fun refresh(vararg ids: String) {
+            listings.clear()
+            engine.refreshSessions()
+            withTimeout(5_000) { engine.sessions.first { !it.loading && it.items.map { chat -> chat.id } == ids.toList() } }
+        }
+        refresh("new", "old")
+        assertEquals(listOf("api_server:0", "api_server:0", "api_server:1"), listings)
+        assertEquals("Lisbon" to 4, engine.sessions.value.items.last().let { it.title to it.messageCount })
+        // It is known now. A chat the server no longer has is looked for once.
+        grouped = setOf("old", "deleted")
+        refresh("new", "old")
+        withTimeout(5_000) { while (listings.lastOrNull() != "api_server:3") delay(10) }
+        delay(100)
+        refresh("new", "old")
+        delay(100)
+        assertEquals(listOf("api_server:0"), listings)
+        // The server refuses a new name and a pin, so neither may stick.
+        engine.renameSession("old", "Porto")
+        engine.setPinned("old", true)
+        withTimeout(5_000) { engine.sessions.first { !it.loading && it.items.map { chat -> chat.title to chat.pinned } == listOf(null to false, "Lisbon" to false) } }
+        grouped = emptySet()
+        refresh("new")
     }
 
     /** Scripts Hermes. The handler sees transcript requests first; other session calls get empty defaults. */

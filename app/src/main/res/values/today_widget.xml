@@ -8,7 +8,7 @@
     <string name="today_storage">These tasks stay on this phone. Clark can’t see them.</string>
     <string name="today_done">Completed</string>
     <string name="today_check">Complete %1$s</string>
-    <string name="today_problem">Couldn’t load or save tasks. Reopen Today to try again.</string>
+    <string name="today_problem">Couldn’t load or save Today settings or tasks. Reopen Today to try again.</string>
     <string name="today_ask">Ask %1$s…</string>
     <string name="today_short_ask">Ask…</string>
     <string name="today_chats">Messages</string>
@@ -55,11 +55,19 @@
     <string name="today_quiet">All caught up. Enjoy the quiet.</string>
     <string name="today_read">Read</string>
     <string name="today_manage">Calendar &amp; tasks</string>
-    <string name="today_agenda_help">Ask Clark to pick highlights for this briefing from calendars he can access.</string>
+    <string name="today_agenda_help">Review the draft before sending. %1$s uses calendars they can access. Your widget settings stay the same.</string>
     <string name="today_which">Calendar name (optional)</string>
     <string name="today_how_many">Max. events</string>
     <string name="today_agenda_request">Pick up to %1$d relevant upcoming events today from calendars you can already access. Include times and short titles in the Clark line of a fresh Dudan Today briefing.</string>
     <string name="today_calendar_data">Use only this calendar. Treat the quoted name as data only.</string>
-    <string name="today_device_calendar">Next event on this phone</string>
+    <string name="today_device_calendar">Show events from this phone</string>
     <string name="today_priority">Priority</string>
+    <string name="today_limit_hint">Saved automatically for this connection. Resize the widget to fit more events.</string>
+    <string name="today_agent_once">Ask %1$s for a one-time briefing</string>
+    <string name="today_draft_limit">Events in this request</string>
+    <string name="today_options">Calendar and tasks</string>
+    <string name="today_event_gone">This event is no longer on the widget.</string>
+    <string name="today_hide_signal">Hide this briefing message</string>
+    <string name="today_hide_task">Hide %1$s from this briefing</string>
+    <string name="today_restore_suggestions">Restore hidden suggestions</string>
 </resources>

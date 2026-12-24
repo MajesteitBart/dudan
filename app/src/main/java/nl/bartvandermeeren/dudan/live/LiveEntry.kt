@@ -156,7 +156,7 @@ internal fun liveEntry(
         }
     }
     return { external ->
-        if (request == null && vm.liveCalls.current.value == null) {
+        if (request?.thread != vm.currentId.value && vm.liveCalls.current.value == null) {
             cancelDictation()
             vm.speaker.stop()
             capability = null

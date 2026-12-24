@@ -1,6 +1,8 @@
 package nl.bartvandermeeren.dudan.data
 
 import android.content.Context
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -40,9 +42,11 @@ internal data class ChatMark(
     val messageId: String? = null,
     val placement: InboxPlacement? = null,
     val priorityUntil: Long? = null,
+    /** The group the user put the chat in, empty for none. Null leaves it to the server. */
+    val group: String? = null,
 ) {
     val priority get() = priorityUntil != null
-    val empty get() = !saved && !muted && unread == null && placement == null && !priority
+    val empty get() = !saved && !muted && unread == null && placement == null && !priority && group == null
 
     fun inInbox(now: Long = System.currentTimeMillis()) =
         placement == null || (placement.wakeAt != null && placement.wakeAt <= now)
@@ -91,6 +95,12 @@ internal fun Marks.updateMark(id: String, title: String, change: (ChatMark) -> C
     if (next == old) return this
     return this + (id to next.copy(title = title.ifBlank { old.title }.take(100)))
 }
+
+/** Puts chats in groups, by ID; see [nl.bartvandermeeren.dudan.chat.ChatFiling]. */
+internal fun Marks.file(groups: Map<String, String?>): Marks =
+    groups.entries.fold(this) { marks, (id, group) -> marks.updateMark(id, "") { it.copy(group = group) } }
+
+internal fun Marks.grouped(): Set<String> = filterValues { !it.group.isNullOrEmpty() }.keys
 
 internal fun InboxPlacement.shared() = Placement(wakeAt, messageCount)
 
@@ -187,13 +197,24 @@ internal class ChatInbox(context: Context) {
                 prefs[outbox] = SecretBox.encrypt(Json.encodeToString(updated))
                 moved = true
             }
-            if (next != old) {
-                if (next.isEmpty()) prefs.remove(key)
-                else prefs[key] = SecretBox.encrypt(Json.encodeToString(next))
-            }
+            prefs.replace(key, old, next)
         }
         if (moved) sync.refresh()
         return mark
+    }
+
+    /** One write for all chats, so a group never shows up half filled. */
+    suspend fun file(account: String, groups: Map<String, String?>) {
+        val key = stringPreferencesKey(account)
+        store.edit { prefs ->
+            val old = decode(prefs[key])
+            prefs.replace(key, old, old.file(groups))
+        }
+    }
+
+    private fun MutablePreferences.replace(key: Preferences.Key<String>, old: Marks, next: Marks) {
+        if (next == old) return
+        if (next.isEmpty()) remove(key) else this[key] = SecretBox.encrypt(Json.encodeToString(next))
     }
 }
 

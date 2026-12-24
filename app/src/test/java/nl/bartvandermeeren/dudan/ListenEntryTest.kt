@@ -7,6 +7,7 @@ import nl.bartvandermeeren.dudan.assist.isSystemGesture
 import nl.bartvandermeeren.dudan.assist.waitsForService
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,6 +32,19 @@ class ListenEntryTest {
         assertEquals(OpenMode.Live, Opener.WakeWord.liveMode(live, trusted = true))
         assertEquals(OpenMode.ConfirmLive, Opener.ListenEntry.liveMode(live, trusted = true))
         Opener.entries.forEach { assertEquals(OpenMode.ConfirmLive, it.liveMode(live, trusted = false)) }
+    }
+
+    @Test
+    fun widgetAndAssistantCallsAlwaysAllocateNewThreadsRegardlessOfTrust() {
+        var count = 0
+        fun allocate(profile: ModelProfile) = "$profile-${++count}"
+        val widget = MainViewModel.VoiceRequest(live = true, external = false, account = "account", assistant = false)
+        assertEquals("Chats-1", widget.newThread(::allocate))
+        assertEquals("Chats-2", widget.newThread(::allocate))
+        assertEquals("Assistant-3", widget.copy(assistant = true).newThread(::allocate))
+        assertEquals("Assistant-4", widget.copy(assistant = true, external = true, live = false).newThread(::allocate))
+        assertEquals(null, widget.copy(live = false).newThread(::allocate))
+        assertEquals(4, count)
     }
 
     @Test

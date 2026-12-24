@@ -6,8 +6,9 @@ dudan for Windows brings the same Hermes chats to a PC. It talks to Hermes the w
 
 ## What it does
 
-- Today shows a place to start a chat. Open the sidebar to read the first sentence of each chat’s latest agent reply. Running chats appear under Working, above Snoozed. When the sidebar is closed, a dot signals an unread message in another chat. A new message brings a settled chat back. Snoozed chats return when their time is up.
-- Choose Chats at the bottom of the sidebar to return to your conversation. New chat sits beside the five tabs.
+- Today shows a place to start a chat. The sidebar lists chats by title, or by their latest topic when the name says as little as “Hello”. Running chats come first, under Working. Your other chats follow by project, when a [paired relay](mobile-relay.md#file-chats-under-projects) files them, and scheduled tasks have their own section. Click a heading to close or open it. Make your own groups with **New group** in the list’s ⋯ menu, or right-click a chat and choose **Move to group**. Right-click a group’s heading to edit it. Groups stay on this PC. Snoozed and Settled close the list when they hold chats, and Settled keeps its sections closed until you open one. When the sidebar is closed, a dot signals an unread message in another chat. A new message brings a settled chat back. Snoozed chats return when their time is up.
+- New chat sits at the bottom of the sidebar. The menu beside it opens Media, Skills, Tasks and Settings, and Chats returns you to your conversation.
+- Point at a reply, or move to it with Tab, to copy it or have it read aloud.
 - Right-click a chat to settle, reopen or snooze it. [Sync chat status](placement-sync.md) with Android through a paired relay. Read state stays on this PC.
 - The chat list refreshes when you return to the window and when replies arrive. Open **Chat list options** (three dots) to change the filter, sort or refresh manually.
 - The chat editor grows with your draft. Choose **Expand editor** for more room. Use **Formatting** for headings, lists, quotes, code and emphasis. Ctrl+B makes selected text bold and Ctrl+I adds italics. Ctrl+V keeps supported formatting from copied HTML. **Preview message** shows the result before you send the Markdown. Shift+Enter continues a list or starts a new line. Enter sends or queues the draft.
