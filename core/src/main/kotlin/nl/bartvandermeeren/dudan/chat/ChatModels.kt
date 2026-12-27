@@ -98,6 +98,8 @@ data class Conversation(
     val reviewError: String? = null,
     /** Messages typed while a turn runs, in order; see [FollowUpQueue]. */
     val followUps: FollowUpQueue = FollowUpQueue(),
+    /** The photos in [followUps], by [QueuedImage.id]. */
+    val queuedImages: Map<String, PreparedImage> = emptyMap(),
     /** Why the last steer didn't reach the running turn; the item stays queued. */
     val followUpError: FollowUpNotice? = null,
     val checkingQueue: Boolean = false,

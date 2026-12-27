@@ -85,6 +85,24 @@ class SecurityAndDraftsTest {
     }
 
     @Test
+    fun queuedPhotosAreEncryptedPerAccountAndSurviveARestart() {
+        val bytes = "synthetic photo".toByteArray()
+        DesktopFollowUpStore(dir).apply { account = "acc-1" }.images("chat-a").write("img-1", bytes)
+        val reopened = DesktopFollowUpStore(dir).apply { account = "acc-1" }
+        assertEquals("synthetic photo", reopened.images("chat-a").read("img-1")?.decodeToString())
+        assertEquals(null, reopened.images("chat-b").read("img-1"))
+        val photos = reopened.images("chat-a")
+        reopened.account = "acc-2"
+        assertEquals(null, reopened.images("chat-a").read("img-1"))
+        assertTrue(dir.walk().filter { it.isFile }.none { "synthetic" in it.readText(Charsets.ISO_8859_1) })
+        // A write that began before the account changed still ends up with its own account.
+        photos.write("img-2", bytes)
+        assertEquals(null, reopened.images("chat-a").read("img-2"))
+        photos.clear()
+        assertEquals(null, photos.read("img-1"))
+    }
+
+    @Test
     fun mutedMarkPersistsAndIncludesTitle() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {

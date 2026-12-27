@@ -331,6 +331,15 @@ class HermesApi(
         return page.messages
     }
 
+    /** The first [limit] rows of a chat, oldest first. Null when the server doesn't page that way. */
+    suspend fun sessionStart(id: String, limit: Int): List<HermesMessage>? {
+        val root = getJson("api", "sessions", id, "messages", query = mapOf("order" to "oldest", "limit" to limit.toString()))
+        if (root.asObject()?.get("pagination").asObject()?.str("order") != "oldest") return null
+        val page = messagePage(root)
+        if (page.sessionId != null && page.sessionId != id) throw HermesException(0, "Unexpected chat")
+        return page.messages
+    }
+
     /** Only consume pages belonging to the requested chat. Older servers return a single default transcript. */
     suspend fun libraryPage(id: String, offset: Int, limit: Int, fromStart: Boolean = false): Pair<List<HermesMessage>, Boolean> {
         val order = if (fromStart) "oldest" else "latest"
@@ -476,16 +485,20 @@ class HermesApi(
     fun sessionChatStream(
         sessionId: String, message: JsonElement, model: ModelChoice, instructions: String? = null,
         liveKey: String? = null,
-    ): Flow<AgentEvent> = sse {
-        val body = buildJsonObject {
-            put("message", message)
-            putModel(model)
-            if (!instructions.isNullOrBlank()) put("system_message", instructions)
-        }
+    ): Flow<AgentEvent> = sessionChatStream(sessionId, chatBody(message, model, instructions), liveKey)
+
+    internal fun chatBody(message: JsonElement, model: ModelChoice, instructions: String?) = buildJsonObject {
+        put("message", message)
+        putModel(model)
+        if (!instructions.isNullOrBlank()) put("system_message", instructions)
+    }
+
+    /** With a [key], Booper streams the turn it already admitted under it. The request itself is never repeated silently. */
+    internal fun sessionChatStream(sessionId: String, body: JsonObject, key: String?): Flow<AgentEvent> = sse {
         request("api", "sessions", sessionId, "chat", "stream")
             .header("Accept", "text/event-stream")
-            .apply { if (liveKey != null) header("Idempotency-Key", liveKey) }
-            .post(body.toBody(oneShot = liveKey != null))
+            .apply { if (key != null) header("Idempotency-Key", key) }
+            .post(body.toBody(oneShot = key != null))
             .build()
     }
 

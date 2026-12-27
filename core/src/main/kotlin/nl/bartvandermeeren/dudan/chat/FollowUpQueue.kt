@@ -2,11 +2,21 @@ package nl.bartvandermeeren.dudan.chat
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
+import nl.bartvandermeeren.dudan.data.FileRef
 
-/**
- * A message typed while the agent is still working on a turn. It waits in [FollowUpQueue] until the
- * user steers it into the running turn or the turn ends, when the queue goes out as the next turn.
+/*
+ * A message typed while the agent is still working on a turn waits in [FollowUpQueue] until the user steers it into the
+ * running turn or the turn ends, when the queue goes out. Its photos and files are saved before it gets in line.
  */
+
+/** A photo of a queued message. Its bytes are in [FollowUpImages]. */
+@Serializable
+data class QueuedImage(val id: String)
+
+/** A file that is on the server already. [uploadId] lets a cancelled message take it back. */
+@Serializable
+data class QueuedFile(val ref: FileRef, val uploadId: String? = null)
+
 @Serializable
 data class QueuedFollowUp(
     /** Local id; also the steer's `Idempotency-Key`, so a retried steer joins the one already admitted. */
@@ -16,6 +26,8 @@ data class QueuedFollowUp(
     /** The run a steer went to, once it was sent. */
     val steeredRun: String? = null,
     val inputId: String? = null,
+    val images: List<QueuedImage> = emptyList(),
+    val files: List<QueuedFile> = emptyList(),
 ) {
     enum class State {
         /** Waiting; can be steered or cancelled. */
@@ -27,15 +39,21 @@ data class QueuedFollowUp(
     }
 
     val cancellable: Boolean get() = state == State.Queued
+    val hasAttachments: Boolean get() = images.isNotEmpty() || files.isNotEmpty()
+    /** A running turn only takes text. */
+    val steerable: Boolean get() = state == State.Queued && !hasAttachments
 }
 
 /** The run and the exact batch awaiting admission survive a process restart, separately per account. */
 interface FollowUpStore {
     fun read(sessionId: String): FollowUpQueue?
     fun write(sessionId: String, queue: FollowUpQueue)
+    /** Where this chat keeps the photos of its queue. Null keeps them in memory only. */
+    fun images(sessionId: String): FollowUpImages? = null
 }
 
-enum class FollowUpNotice { Refused, Unconfirmed, AdmissionFailed }
+/** [PhotoMissing]: a photo can't be read back, and its message never goes out without it. */
+enum class FollowUpNotice { Refused, Unconfirmed, AdmissionFailed, PhotoMissing }
 
 @Serializable
 data class FollowUpQueue(
@@ -47,10 +65,12 @@ data class FollowUpQueue(
     val isEmpty: Boolean get() = items.isEmpty() && admitting == null
     val unresolved: Boolean get() = items.any { it.steeredRun != null }
     val waiting: List<QueuedFollowUp> get() = items.filter { it.state == QueuedFollowUp.State.Queued }
+    val imageIds: Set<String> get() = (admitting?.items.orEmpty() + items).flatMapTo(mutableSetOf()) { item -> item.images.map { it.id } }
 
-    fun enqueue(id: String, text: String): FollowUpQueue {
-        if (text.isBlank() || items.any { it.id == id }) return this
-        return copy(items = items + QueuedFollowUp(id, text.trim()))
+    fun enqueue(id: String, text: String, images: List<QueuedImage> = emptyList(), files: List<QueuedFile> = emptyList()): FollowUpQueue {
+        val item = QueuedFollowUp(id, text.trim(), images = images, files = files)
+        if ((item.text.isEmpty() && !item.hasAttachments) || items.any { it.id == id }) return this
+        return copy(items = items + item)
     }
 
     /** Removes [id] while it is still only queued; a steer already sent can't be taken back. */
@@ -59,7 +79,7 @@ data class FollowUpQueue(
     /** Marks [id] as being steered into [runId]; null when it can't be steered (gone or already sent). */
     fun beginSteer(id: String, runId: String): FollowUpQueue? {
         val item = items.firstOrNull { it.id == id } ?: return null
-        if (item.state != QueuedFollowUp.State.Queued) return null
+        if (!item.steerable) return null
         return replace(item.copy(state = QueuedFollowUp.State.Steering, steeredRun = runId))
     }
 
@@ -88,17 +108,24 @@ data class FollowUpQueue(
         return copy(items = next)
     }
 
-    /** An in-flight steer must settle before later items can leave. */
+    /**
+     * Takes the next turn out of the queue. Text that waits together goes together. A message with photos or files is a
+     * turn of its own, so the agent knows which words they came with. An in-flight steer must settle first.
+     */
     fun drain(): Pair<FollowUpQueue, Batch>? {
         if (unresolved || admitting != null || items.isEmpty()) return null
-        return copy(items = emptyList()) to Batch(items)
+        val count = items.indexOfFirst { it.hasAttachments }.let { if (it < 0) items.size else maxOf(it, 1) }
+        return copy(items = items.drop(count)) to Batch(items.take(count))
     }
 
     private fun replace(item: QueuedFollowUp) = copy(items = items.map { if (it.id == item.id) item else it })
 
+    /** [body] is the request as first sent, without the photos: those are too large to keep with the queue. */
     @Serializable
     data class Batch(val items: List<QueuedFollowUp>, val body: JsonObject? = null) {
         val text: String get() = items.joinToString("\n") { it.text }
+        val images: List<QueuedImage> get() = items.flatMap { it.images }
+        val files: List<FileRef> get() = items.flatMap { item -> item.files.map { it.ref } }
         val idempotencyKey: String get() = "followup-" + java.util.UUID.nameUUIDFromBytes(items.joinToString("+") { it.id }.toByteArray())
     }
 }

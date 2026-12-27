@@ -6,6 +6,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
@@ -23,7 +24,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -44,7 +49,12 @@ import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.placementAccount
 
 /** An image ready to send: JPEG bytes plus the data: URL Hermes expects. */
-class PreparedImage(val bytes: ByteArray, val dataUrl: String)
+class PreparedImage(val bytes: ByteArray, val dataUrl: String) {
+    companion object {
+        /** A photo read back from disk; apps only prepare JPEGs. */
+        fun of(bytes: ByteArray) = PreparedImage(bytes, "data:image/jpeg;base64," + java.util.Base64.getEncoder().encodeToString(bytes))
+    }
+}
 
 /**
  * Owns every conversation and running turn for the whole process, so the app, the assistant
@@ -95,7 +105,11 @@ class ChatEngine(
         var runId: String? = null
         var stopRequested = false
         /** Booper keeps Live image runs alive on disconnect, unlike ordinary Hermes photo streams. */
-        val usesRuns: Boolean get() = images.isEmpty() || live != null
+        val usesRuns: Boolean get() = images.isEmpty() || live != null || keepsPhotoRuns
+        /** Queued photos went to Booper, where the turn outlives this connection and its key never admits a second one. */
+        var keepsPhotoRuns = false
+        /** The server has this turn, so sending its follow-ups again would ask twice. */
+        var admitted = false
     }
 
     /**
@@ -190,6 +204,7 @@ class ChatEngine(
     fun startNew(profile: ModelProfile = ModelProfile.Chats): String {
         val id = newSessionId(profile)
         flowFor(id).value = Conversation(id, isNew = true, loaded = true)
+        whole += id
         return id
     }
 
@@ -210,6 +225,12 @@ class ChatEngine(
         announced.clear()
         conversations.clear()
         absent.clear()
+        _subjects.value = emptyMap()
+        subjectChecks.clear()
+        lookingUp.clear()
+        startsUnreadable = false
+        whole.clear()
+        renames.clear()
         _sessions.value = SessionsState()
         syncActivity()
     }
@@ -237,6 +258,8 @@ class ChatEngine(
                 val rows = page.messages
                 val messages = HistoryMapper.map(rows)
                 flow.update { if (it.isBusy) it.copy(loading = false) else it.copy(messages = messages, loading = false, loaded = true) }
+                if (rows.size < PAGE_ROWS) whole += sessionId
+                noteSubject(sessionId)
                 if (store != null && !flow.value.isBusy && conversations[sessionId] === flow) {
                     val saved = store.read(sessionId) ?: FollowUpQueue()
                     // The relay may have admitted the turn before its receipt reached this phone.
@@ -424,6 +447,7 @@ class ChatEngine(
         if (create) {
             if (id in conversations) return refused
             flowFor(id).value = Conversation(id, isNew = true, loaded = true)
+            whole += id
         } else {
             val flow = conversations[id] ?: return refused
             val chat = flow.value
@@ -519,9 +543,13 @@ class ChatEngine(
     }
 
     private fun save(flow: MutableStateFlow<Conversation>, queue: FollowUpQueue, error: FollowUpNotice? = null) {
-        if (conversations[flow.value.sessionId] !== flow) return
-        store?.write(flow.value.sessionId, queue)
-        flow.update { it.copy(followUps = queue, followUpError = error) }
+        val sessionId = flow.value.sessionId
+        if (conversations[sessionId] !== flow) return
+        store?.write(sessionId, queue)
+        // The queue on disk no longer names these photos, so nothing can miss them.
+        val done = flow.value.followUps.imageIds - queue.imageIds
+        if (done.isNotEmpty()) store?.images(sessionId)?.let { photos -> scope.launch(Dispatchers.IO) { photos.delete(done) } }
+        flow.update { it.copy(followUps = queue, followUpError = error, queuedImages = it.queuedImages - done) }
     }
 
     fun queueFollowUp(sessionId: String, text: String): Boolean {
@@ -531,10 +559,42 @@ class ChatEngine(
         return true
     }
 
-    fun cancelFollowUp(sessionId: String, id: String) {
-        val flow = conversations[sessionId] ?: return
+    /**
+     * Puts a message with photos or files in line. The photos are on disk first, so a restart keeps the message whole.
+     * False leaves nothing behind, and the caller keeps its draft. When the turn ended meanwhile, the message goes out.
+     */
+    suspend fun queueFollowUp(sessionId: String, text: String, images: List<PreparedImage>, files: List<QueuedFile>): Boolean {
+        val flow = conversations[sessionId] ?: return false
+        if (!flow.value.isBusy && flow.value.followUps.isEmpty) return false
+        val photos = store?.images(sessionId)
+        val named = images.associateBy { "img-" + UUID.randomUUID() }
+        var queued = false
+        try {
+            if (photos != null) withContext(Dispatchers.IO) { named.forEach { (id, image) -> photos.write(id, image.bytes) } }
+            if (conversations[sessionId] !== flow) return false
+            flow.update { it.copy(queuedImages = it.queuedImages + named) }
+            save(flow, flow.value.followUps.enqueue("fu-" + UUID.randomUUID(), text, named.keys.map(::QueuedImage), files), flow.value.followUpError)
+            queued = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return false
+        } finally {
+            if (!queued && photos != null) this.scope.launch(Dispatchers.IO) { photos.delete(named.keys) }
+        }
+        val now = flow.value
+        if (!now.isBusy && !now.followUps.stopped && now.followUpError == null && now.followUps.admitting == null) sendFollowUps(sessionId)
+        return true
+    }
+
+    /** Takes a message out of line and returns it, so the caller can take its files off the server. */
+    fun cancelFollowUp(sessionId: String, id: String): QueuedFollowUp? {
+        val flow = conversations[sessionId] ?: return null
+        val item = flow.value.followUps.items.firstOrNull { it.id == id && it.cancellable } ?: return null
         val queue = flow.value.followUps.cancel(id)
-        save(flow, queue, flow.value.followUpError?.takeIf { queue.unresolved || queue.admitting != null })
+        save(flow, queue, flow.value.followUpError?.takeIf { queue.unresolved || queue.admitting != null ||
+            (it == FollowUpNotice.PhotoMissing && !flow.value.queuedImages.keys.containsAll(queue.imageIds)) })
+        return item
     }
 
     fun steerFollowUp(sessionId: String, id: String) {
@@ -592,10 +652,16 @@ class ChatEngine(
             scope.launch { restoreQueue(flow, queue) }
             return true
         }
-        val batch = queue.admitting ?: queue.drain()?.second ?: return false
-        val remaining = if (queue.admitting == null) queue.copy(items = emptyList()) else queue
+        val (remaining, batch) = queue.admitting?.let { queue to it } ?: queue.drain() ?: return false
+        val images = batch.images.map { photo ->
+            current.queuedImages[photo.id] ?: run {
+                // The words alone would ask something else. The user can remove the message or try again.
+                save(flow, queue.copy(stopped = true), FollowUpNotice.PhotoMissing)
+                return false
+            }
+        }
         save(flow, remaining.copy(admitting = batch, stopped = false))
-        return startTurn(sessionId, batch.text, batch = batch)
+        return startTurn(sessionId, batch.text, images, batch.files, batch = batch)
     }
 
     private suspend fun settle(flow: MutableStateFlow<Conversation>, client: HermesApi) {
@@ -643,6 +709,22 @@ class ChatEngine(
     private suspend fun restoreQueue(flow: MutableStateFlow<Conversation>, queue: FollowUpQueue) {
         val id = flow.value.sessionId
         flow.update { it.copy(followUps = queue, followUpError = if (queue.admitting != null) FollowUpNotice.AdmissionFailed else null) }
+        val unread = queue.imageIds - flow.value.queuedImages.keys
+        val photos = store?.images(id)
+        if (photos != null && unread.isEmpty()) scope.launch(Dispatchers.IO) { photos.sweep(keep = queue.imageIds) }
+        else if (photos != null) {
+            flow.update { it.copy(checkingQueue = true) }
+            try {
+                val found = withContext(Dispatchers.IO) {
+                    photos.sweep(keep = queue.imageIds)
+                    unread.mapNotNull { photo -> photos.read(photo)?.let { photo to PreparedImage.of(it) } }
+                }
+                flow.update { it.copy(queuedImages = it.queuedImages + found) }
+            } finally {
+                flow.update { it.copy(checkingQueue = false) }
+            }
+            if (conversations[id] !== flow) return
+        }
         val run = queue.runId ?: return
         flow.update { it.copy(checkingQueue = true) }
         val client = api.forServer(currentSettings().server)
@@ -707,6 +789,7 @@ class ChatEngine(
         val wasNew = flow.value.isNew
         flow.update { it.copy(messages = it.messages + user + assistant, loaded = true, loadError = null) }
         if (wasNew) addOptimisticSession(sessionId, text.ifBlank { files.joinToString(", ") { it.name } })
+        noteSubject(sessionId)
         val turn = Turn(sessionId, user.id, assistant.id, text, images, files, origin, review, batch, live, replay)
         turns[sessionId] = turn
         syncActivity()
@@ -824,14 +907,15 @@ class ChatEngine(
                     return@launch
                 }
                 val source = if (s.showAllChannels) null else "api_server"
-                val listing = api.sessionListing(source)
+                val askedAt = ++clock
+                val listing = api.sessionListing(source).let { page -> page.copy(sessions = page.sessions.map { renamed(it, askedAt) }) }
                 val missing = if (listing.hasMore) keptChats(s.server) - listing.sessions.mapTo(hashSetOf()) { it.id } else emptySet()
                 // The server lists by last activity, so what was known about a chat further down still holds.
                 val known = if (source == listedSource) _sessions.value.items.filter { it.id in missing && !it.local } else emptyList()
                 if (source != listedSource) absent.clear()
                 listedSource = source
                 _sessions.value = SessionsState(listed(listing.sessions + known), loading = false, error = null, loadedOnce = true)
-                findOlder(api.forServer(s.server), source, missing - known.mapTo(hashSetOf()) { it.id } - absent)
+                findOlder(api.forServer(s.server), source, missing - known.mapTo(hashSetOf()) { it.id } - absent, askedAt)
                 if (listing.titlesPending) refreshTitles(api.forServer(s.server), source)
             } catch (e: CancellationException) {
                 throw e
@@ -843,7 +927,7 @@ class ChatEngine(
     }
 
     private fun listed(chats: List<SessionSummary>) =
-        chats.sortedWith(compareByDescending<SessionSummary> { it.pinned }.thenByDescending { it.lastActive ?: 0.0 })
+        chats.map { chat -> _subjects.value[chat.id].let { if (it == chat.subject) chat else chat.copy(subject = it) } }.sortedWith(compareByDescending<SessionSummary> { it.pinned }.thenByDescending { it.lastActive ?: 0.0 })
 
     private suspend fun keptChats(server: HermesApi.ServerConfig): Set<String> = try {
         kept(server)
@@ -853,10 +937,10 @@ class ChatEngine(
         emptySet() // Locked storage must not take the chat list down.
     }
 
-    private suspend fun findOlder(client: HermesApi, source: String?, wanted: Set<String>) {
+    private suspend fun findOlder(client: HermesApi, source: String?, wanted: Set<String>, askedAt: Long) {
         if (wanted.isEmpty()) return
         val found = try {
-            client.libraryChats(source, wanted).filter { it.id in wanted }
+            client.libraryChats(source, wanted).filter { it.id in wanted }.map { renamed(it, askedAt) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -870,6 +954,7 @@ class ChatEngine(
     private suspend fun refreshTitles(client: HermesApi, source: String?) {
         for (pause in listOf(2_000L, 4_000L, 8_000L, 16_000L, 30_000L)) {
             delay(pause)
+            val askedAt = ++clock
             val page = try {
                 client.sessionListing(source)
             } catch (e: CancellationException) {
@@ -877,13 +962,14 @@ class ChatEngine(
             } catch (_: Exception) {
                 return // Labels are optional. Keep the current chat list on a network failure.
             }
-            val labeled = page.sessions.associateBy { it.id }
+            val labeled = page.sessions.associate { it.id to renamed(it, askedAt) }
             _sessions.update { state ->
                 state.copy(items = state.items.map { chat ->
                     val match = labeled[chat.id]
                     if (match != null && !chat.local && chat.startedAt == match.startedAt && chat.preview == match.preview) {
-                        chat.copy(title = chat.title.takeUnless { it.isNullOrBlank() } ?: match.title,
-                            project = match.project)
+                        val replace = chat.title.isNullOrBlank() || chat.generated
+                        chat.copy(title = if (replace) match.title else chat.title,
+                            generated = if (replace) match.generated else false, project = match.project)
                     } else chat
                 })
             }
@@ -905,6 +991,9 @@ class ChatEngine(
                 syncActivity()
                 conversations.remove(sessionId)
                 store?.write(sessionId, FollowUpQueue())
+                store?.images(sessionId)?.let { photos -> scope.launch(Dispatchers.IO) { photos.clear() } }
+                renames.remove(sessionId)
+                _subjects.update { it - sessionId }
                 _sessions.update { state -> state.copy(items = state.items.filterNot { it.id == sessionId }) }
                 onDone()
             } catch (e: CancellationException) {
@@ -916,18 +1005,104 @@ class ChatEngine(
         }
     }
 
-    fun renameSession(sessionId: String, title: String) {
+    /** [onRefused] runs when the server kept the old name, which the list then shows again. */
+    fun renameSession(sessionId: String, title: String, onRefused: () -> Unit = {}) {
         val before = _sessions.value.items.firstOrNull { it.id == sessionId }
-        _sessions.update { state -> state.copy(items = state.items.map { if (it.id == sessionId) it.copy(title = title) else it }) }
+        val rename = Rename(title)
+        renames[sessionId] = rename
+        _sessions.update { state ->
+            state.copy(items = state.items.map { if (it.id == sessionId) it.copy(title = title, generated = false) else it })
+        }
         scope.launch {
-            runCatching { api.updateSession(sessionId, title = title) }.onFailure { e ->
+            runCatching { api.updateSession(sessionId, title = title) }.onSuccess { rename.savedAt = ++clock }.onFailure { e ->
                 if (e is CancellationException) throw e
                 val message = e.userMessage(currentSettings().harness)
+                // Only the last of several quick renames decides what the list shows.
+                if (renames[sessionId] === rename) {
+                    renames.remove(sessionId)
+                    restore(before) { it.copy(title = before?.title, generated = before?.generated == true) }
+                }
                 _sessions.update { it.copy(error = message) }
-                restore(before) { it.copy(title = before?.title) }
+                onRefused()
                 refreshSessions()
             }
         }
+    }
+
+    /** A name the user just gave. A chat list asked for before the server saved it still has the old one. */
+    private class Rename(val title: String) {
+        var savedAt: Long? = null
+    }
+
+    private val renames = mutableMapOf<String, Rename>()
+    /** Orders chat lists and renames; the device's time can jump. */
+    private var clock = 0L
+
+    private fun renamed(chat: SessionSummary, askedAt: Long): SessionSummary {
+        val rename = renames[chat.id] ?: return chat
+        if (rename.savedAt?.let { it < askedAt } == true) {
+            renames.remove(chat.id)
+            return chat
+        }
+        return chat.copy(title = rename.title, generated = false)
+    }
+
+    // ---- What a chat without a name is about -------------------------------------------------------
+
+    private val _subjects = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** Subjects found for chats that open with just a greeting, by session id; see [findSubject]. */
+    val subjects: StateFlow<Map<String, String>> = _subjects.asStateFlow()
+    /** How far a chat was when its start still said nothing. Booper counts runs, Hermes messages. */
+    private val subjectChecks = mutableMapOf<String, Any>()
+    private fun SessionSummary.progress() = Triple(messageCount, runCount, lastActive)
+    private val lookingUp = mutableSetOf<String>()
+    private val subjectRequests = Semaphore(3)
+    private var startsUnreadable = false
+    /** Chats whose first message is among the ones shown here. */
+    private val whole = mutableSetOf<String>()
+
+    /**
+     * Looks up what [chat] is about when it opens with just a greeting. Rows and headers on screen ask for theirs, never
+     * the entire list. Once found it stays, whatever the chat moves on to.
+     */
+    fun findSubject(chat: SessionSummary) {
+        if (!chat.needsSubject || chat.local || startsUnreadable || chat.id in _subjects.value ||
+            subjectChecks[chat.id] == chat.progress() || !lookingUp.add(chat.id)) return
+        scope.launch {
+            try {
+                val rows = subjectRequests.withPermit {
+                    if (startsUnreadable) return@launch
+                    withContext(Dispatchers.IO) { api.sessionStart(chat.id, START_ROWS) }
+                }
+                if (rows == null) {
+                    // An older server can't read from the start, and its whole transcript is too much for one name.
+                    startsUnreadable = true
+                    return@launch
+                }
+                val subject = withContext(Dispatchers.Default) { ChatSubject.of(HistoryMapper.map(rows)) }
+                if (subject != null) keepSubject(chat.id, subject) else subjectChecks[chat.id] = chat.progress()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HermesApi.HermesException) {
+                if (e.status == 400) startsUnreadable = true
+            } catch (_: Exception) {
+                // The next time the row shows it tries again.
+            } finally {
+                lookingUp.remove(chat.id)
+            }
+        }
+    }
+
+    /** The chat on screen may just have said what it is about. */
+    private fun noteSubject(sessionId: String) {
+        if (sessionId !in whole || _sessions.value.items.firstOrNull { it.id == sessionId }?.needsSubject != true) return
+        conversations[sessionId]?.value?.let { ChatSubject.of(it.messages) }?.let { keepSubject(sessionId, it) }
+    }
+
+    private fun keepSubject(sessionId: String, subject: String) {
+        if (sessionId in _subjects.value) return
+        _subjects.update { it + (sessionId to subject) }
+        _sessions.update { state -> state.copy(items = state.items.map { if (it.id == sessionId) it.copy(subject = subject) else it }) }
     }
 
     /** Takes back a change the server refused. A refresh alone would keep it for a chat further down the list. */
@@ -964,6 +1139,7 @@ class ChatEngine(
                 val live = turn.live
                 if (live != null && !live.current(settings)) return
                 turn.client = api.forServer(settings.server)
+                turn.keepsPhotoRuns = turn.batch != null && settings.harness == Harness.Booper
                 if (conversations[sessionId]?.value?.isNew == true) {
                     turn.client.createSession(sessionId, requireFresh = live != null)
                     conversations[sessionId]?.update { it.copy(isNew = false) }
@@ -1009,11 +1185,26 @@ class ChatEngine(
                     if (!live.current(currentSettings()) || turn.stopRequested || turns[sessionId] !== turn) return
                     live.posting = true
                     turn.client.sessionChatStream(sessionId, message, model, instructions, liveKey = live.key)
+                } else if (turn.batch != null) {
+                    // A retry sends the same request under the same key. The queue keeps it without the photos.
+                    val flow = conversations.getValue(sessionId)
+                    val body = turn.batch.body ?: api.chatBody(JsonPrimitive(turn.input), model, withSkills(instructions, turn.text))
+                    save(flow, flow.value.followUps.copy(admitting = turn.batch.copy(body = body)))
+                    turn.client.sessionChatStream(sessionId, JsonObject(body + ("message" to multimodalMessage(turn.input, turn.images))), turn.batch.idempotencyKey)
                 } else {
                     turn.client.sessionChatStream(sessionId, multimodalMessage(turn.input, turn.images), model, requestInstructions())
                 }
                 var sawTerminal = false
                 events.takeWhile { event ->
+                    if (turn.batch != null && !turn.admitted) {
+                        // The first event of a photo turn is its receipt.
+                        val run = (event as? AgentEvent.RunStarted)?.takeIf { it.sessionId == null || it.sessionId == sessionId || !turn.keepsPhotoRuns }?.runId
+                        if (!run.isNullOrBlank()) recordAdmission(turn, run)
+                        else if (event !is AgentEvent.Failed) {
+                            turn.admitted = true
+                            conversations[sessionId]?.let { save(it, it.value.followUps.copy(admitting = null)) }
+                        }
+                    }
                     if (live != null && turn.runId == null) {
                         // Booper admits a photo on the opening SSE frame, never on HTTP 200 alone.
                         if (event !is AgentEvent.RunStarted || event.runId.isNullOrBlank() || event.sessionId != sessionId) {
@@ -1070,7 +1261,7 @@ class ChatEngine(
             if (!cancelled && (delegated || watches.containsKey(sessionId))) scope.launch { refreshAfterTurn(sessionId) }
             val flow = conversations[sessionId] ?: return
             val queue = flow.value.followUps
-            if ((turn.live != null || turn.batch != null) && turn.runId == null) {
+            if ((turn.live != null || turn.batch != null) && !turn.admitted) {
                 flow.update { c -> c.copy(messages = c.messages.filterNot { it.id == turn.userMessageId || it.id == turn.messageId }) }
                 when {
                     // A normal follow-up batch retains its original keyed retry control.
@@ -1093,6 +1284,7 @@ class ChatEngine(
 
     private fun recordAdmission(turn: Turn, runId: String): Boolean {
         turn.runId = runId
+        turn.admitted = true
         if (turns[turn.sessionId] !== turn) return false
         val flow = conversations.getValue(turn.sessionId)
         save(flow, flow.value.followUps.copy(runId = runId, admitting = null, stopped = turn.stopRequested))
@@ -1416,6 +1608,8 @@ class ChatEngine(
         private const val DISCOVERY_WINDOW_S = 6 * 60 * 60.0
         /** Rows per poll; results land at the end of the transcript. */
         private const val TAIL_ROWS = 40
+        /** Rows from the start of a chat that show what it is about. */
+        private const val START_ROWS = 20
         /** Hermes' page size; the default read returns the latest page. */
         private const val PAGE_ROWS = 500
         private const val MAX_EARLIER_PAGES = 10

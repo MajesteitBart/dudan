@@ -8,6 +8,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import nl.bartvandermeeren.dudan.chat.FollowUpImages
 import nl.bartvandermeeren.dudan.chat.FollowUpQueue
 import nl.bartvandermeeren.dudan.chat.FollowUpStore
 
@@ -88,6 +89,12 @@ class DesktopFollowUpStore(private val dir: File) : FollowUpStore {
             flush()
         }
     }
+
+    override fun images(sessionId: String) = FollowUpImages(
+        File(File(dir, "followup-photos"), key(sessionId)),
+        seal = { Crypt32Util.cryptProtectData(it) },
+        open = { runCatching { Crypt32Util.cryptUnprotectData(it) }.getOrNull() },
+    )
 
     @Synchronized
     fun flush() {

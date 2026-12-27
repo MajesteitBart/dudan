@@ -431,7 +431,6 @@
     <string name="followup_sent">Tijdens het werk gestuurd</string>
     <string name="followup_send_all">Versturen</string>
     <string name="followup_send_all_description">Berichten uit de wachtrij nu versturen</string>
-    <string name="followup_files_wait">Foto\'s en bestanden kunnen mee zodra deze beurt klaar is. Je concept blijft staan.</string>
     <string name="push_reply_ready">Er staat een antwoord klaar.</string>
     <string name="private_notifications">Live meldingen</string>
     <string name="private_notifications_detail">Toon een stille melding om antwoorden en taakresultaten te ontvangen. Dit kost wat extra batterij.</string>
@@ -480,4 +479,13 @@
     <string name="quote_remove">Verwijder uit concept</string>
     <string name="quote_note">Opmerking</string>
     <string name="quote_reply">Antwoord</string>
+
+    <!-- Vervolgberichten met foto's en bestanden -->
+    <string name="followup_photo_missing">Een foto in dit bericht is niet meer te lezen. Verwijder het bericht en voeg de foto opnieuw toe.</string>
+    <string name="followup_save_failed">Dit kon niet in de wachtrij. Je concept blijft staan.</string>
+    <plurals name="followup_photos">
+        <item quantity="one">%1$d foto</item>
+        <item quantity="other">%1$d foto\'s</item>
+    </plurals>
+    <string name="rename_failed">Dit gesprek kon niet worden hernoemd. De oude naam blijft staan.</string>
 </resources>

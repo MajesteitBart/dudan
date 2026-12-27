@@ -125,9 +125,7 @@ import nl.bartvandermeeren.dudan.data.InboxGroup
 import nl.bartvandermeeren.dudan.data.InboxPlacement
 import nl.bartvandermeeren.dudan.data.InboxRow
 import nl.bartvandermeeren.dudan.chat.ChatSection
-import nl.bartvandermeeren.dudan.chat.ChatTopics
 import nl.bartvandermeeren.dudan.chat.chatSections
-import nl.bartvandermeeren.dudan.chat.needsTopic
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SnoozeFor
 import nl.bartvandermeeren.dudan.data.WorkState
@@ -153,7 +151,6 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 
 @Composable
 fun Sidebar(
-    topics: ChatTopics,
     docked: Boolean,
     showBar: Boolean,
     vm: MainViewModel,
@@ -231,7 +228,7 @@ fun Sidebar(
 
         fun LazyListScope.chatRows(rows: List<InboxRow>, indent: Dp, filed: Boolean = false) {
             items(rows, key = { row -> "chat:" + row.id }) { row ->
-                SessionItem(vm, topics, row, row.id == currentSessionId && (!docked || vm.screen == Screen.Chat), revealed == row.id,
+                SessionItem(vm, row, row.id == currentSessionId && (!docked || vm.screen == Screen.Chat), revealed == row.id,
                     showSchedule = !filed,
                     onReveal = { revealed = if (it) row.id else null },
                     onSwipeStart = { if (revealed != null && revealed != row.id) revealed = null },
@@ -506,20 +503,18 @@ internal fun LongPressLabel(label: String, content: @Composable () -> Unit) {
     )
 }
 
-/** What a chat with a name like "Hello" is about, or null when its name will do or nothing better is known. */
+/** The name every list shows. A chat that opens with just a greeting looks up what it is about once it is on screen. */
 @Composable
-internal fun topicTitle(vm: MainViewModel, topics: ChatTopics, session: SessionSummary?, name: String, open: Boolean): String? {
-    if (session?.needsTopic(name) != true) return null
-    val chat = if (open || session.local) vm.engine.conversation(session.id).collectAsStateWithLifecycle().value else null
-    return key(topics, session.id) {
-        produceState(topics.cached(session), session, chat?.messages) { value = topics.load(session, chat) }.value
-    }
+internal fun chatName(vm: MainViewModel, session: SessionSummary?, name: String = session?.displayTitle.orEmpty()): String {
+    val subjects by vm.engine.subjects.collectAsStateWithLifecycle()
+    LaunchedEffect(session) { session?.let(vm.engine::findSubject) }
+    val found = session?.takeIf { it.needsSubject }?.let { subjects[it.id] }
+    return (found ?: name).ifBlank { stringResource(R.string.untitled_chat) }
 }
 
 @Composable
 private fun SessionItem(
     vm: MainViewModel,
-    topics: ChatTopics,
     row: InboxRow,
     current: Boolean,
     revealed: Boolean,
@@ -540,8 +535,7 @@ private fun SessionItem(
     val haptics = LocalHapticFeedback.current
     val canMove = row.group == InboxGroup.Inbox
     val session = row.session
-    val name = row.title.ifBlank { stringResource(R.string.untitled_chat) }
-    val title = topicTitle(vm, topics, session, row.title, current) ?: name
+    val title = chatName(vm, session, row.title)
     val unreadLabel = stringResource(R.string.activity_new)
     val options = stringResource(R.string.activity_options, title)
     val open = canMove && revealed

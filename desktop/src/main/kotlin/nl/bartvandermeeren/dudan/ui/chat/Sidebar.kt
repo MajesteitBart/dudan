@@ -109,8 +109,6 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.launch
 import nl.bartvandermeeren.dudan.chat.ChatSection
-import nl.bartvandermeeren.dudan.chat.ChatTopics
-import nl.bartvandermeeren.dudan.chat.needsTopic
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.desktop.ChatGroup
 import nl.bartvandermeeren.dudan.desktop.ChatGroups
@@ -148,7 +146,6 @@ import org.jetbrains.compose.resources.stringResource
 /** The Fold sidebar: running chats, the inbox by project, the Snoozed and Settled folders, and the bottom bar. */
 @Composable
 fun Sidebar(
-    topics: ChatTopics,
     docked: Boolean,
     vm: MainViewModel,
     onActivity: () -> Unit,
@@ -229,7 +226,6 @@ fun Sidebar(
                         )
                         is ListEntry.Chat -> ChatRowItem(
                             vm = vm,
-                            topics = topics,
                             row = entry.row,
                             showSchedule = !entry.filed,
                             selected = entry.row.session.id == currentId && (!docked || vm.screen == Screen.Chat),
@@ -508,14 +504,13 @@ private fun Modifier.contextMenu(open: () -> Unit) = this
     }
     .onPointerEvent(PointerEventType.Press) { if (it.buttons.isSecondaryPressed) open() }
 
-/** What a chat with a name like "Hello" is about, or null when its name will do or nothing better is known. */
+/** The name every list shows. A chat that opens with just a greeting looks up what it is about once it is on screen. */
 @Composable
-internal fun topicTitle(vm: MainViewModel, topics: ChatTopics, session: SessionSummary, open: Boolean): String? {
-    if (!session.needsTopic(session.chatTitle)) return null
-    val chat = if (open || session.local) vm.engine.conversation(session.id).collectAsState().value else null
-    return key(topics, session.id) {
-        produceState(topics.cached(session), session, chat?.messages) { value = topics.load(session, chat) }.value
-    }
+internal fun chatName(vm: MainViewModel, session: SessionSummary): String {
+    val subjects by vm.engine.subjects.collectAsState()
+    LaunchedEffect(session) { vm.engine.findSubject(session) }
+    val found = subjects[session.id].takeIf { session.needsSubject }
+    return (found ?: session.chatTitle).ifBlank { stringResource(Res.string.untitled_chat) }
 }
 
 /**
@@ -525,7 +520,6 @@ internal fun topicTitle(vm: MainViewModel, topics: ChatTopics, session: SessionS
 @Composable
 private fun ChatRowItem(
     vm: MainViewModel,
-    topics: ChatTopics,
     row: ChatRow,
     showSchedule: Boolean,
     selected: Boolean,
@@ -539,8 +533,7 @@ private fun ChatRowItem(
     val live = work[session.id]
     var menu by remember { mutableStateOf(false) }
     val accent = LocalAccent.current.soft
-    val name = session.chatTitle.ifBlank { stringResource(Res.string.untitled_chat) }
-    val title = topicTitle(vm, topics, session, selected) ?: name
+    val title = chatName(vm, session)
     val status = statusLine(row, live?.state, now)
     val unreadLabel = stringResource(Res.string.activity_new)
     val options = stringResource(Res.string.activity_options, title)

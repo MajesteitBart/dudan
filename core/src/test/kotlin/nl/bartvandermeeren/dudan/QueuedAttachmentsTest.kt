@@ -1,0 +1,298 @@
+package nl.bartvandermeeren.dudan
+
+import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import nl.bartvandermeeren.dudan.chat.ChatEngine
+import nl.bartvandermeeren.dudan.chat.FollowUpImages
+import nl.bartvandermeeren.dudan.chat.FollowUpNotice
+import nl.bartvandermeeren.dudan.chat.FollowUpQueue
+import nl.bartvandermeeren.dudan.chat.FollowUpStore
+import nl.bartvandermeeren.dudan.chat.PreparedImage
+import nl.bartvandermeeren.dudan.chat.QueuedFile
+import nl.bartvandermeeren.dudan.chat.QueuedImage
+import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.data.FileRef
+import nl.bartvandermeeren.dudan.data.Harness
+import nl.bartvandermeeren.dudan.data.HermesApi
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+/** Photos and files that wait behind a running turn, against a scripted Booper. */
+class QueuedAttachmentsTest {
+    @get:Rule val folder = TemporaryFolder()
+    private lateinit var server: MockWebServer
+    private val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    private val scopes = mutableListOf<CoroutineScope>()
+    private lateinit var settings: AppSettings
+    private val turns = CopyOnWriteArrayList<Triple<String, String?, String>>()
+    private val finish = CountDownLatch(1)
+
+    private val photo = PreparedImage.of(byteArrayOf(-1, -40, -1, 1, 2, 3))
+    private val other = PreparedImage.of(byteArrayOf(-1, -40, -1, 9, 9, 9))
+    private val pdf = QueuedFile(FileRef("plan.pdf", "application/pdf", 9, "/files/plan.pdf"), "upload-1")
+
+    /** What survives a restart: JSON, and sealed files. */
+    private inner class Disk : FollowUpStore {
+        val queues = mutableMapOf<String, String>()
+        val dir: File = folder.newFolder()
+        var broken = false
+        private fun flip(bytes: ByteArray) = ByteArray(bytes.size) { (bytes[it].toInt() xor 85).toByte() }
+        override fun read(sessionId: String) = queues[sessionId]?.let { Json.decodeFromString<FollowUpQueue>(it) }
+        override fun write(sessionId: String, queue: FollowUpQueue) { queues[sessionId] = Json.encodeToString(queue) }
+        override fun images(sessionId: String) =
+            FollowUpImages(File(dir, sessionId), { if (broken) throw java.io.IOException("full") else flip(it) }, ::flip)
+        fun files(sessionId: String) = File(dir, sessionId).list().orEmpty().toList()
+    }
+
+    private val disk by lazy { Disk() }
+
+    @Before fun setUp() {
+        server = MockWebServer()
+        server.start()
+        settings = AppSettings(serverUrl = server.url("/").toString(), apiKey = "secret-key-1234567", harness = Harness.Booper)
+    }
+
+    @After fun tearDown() {
+        finish.countDown()
+        scopes.forEach { it.cancel() }
+        dispatcher.close()
+        server.shutdown()
+    }
+
+    private fun engine(store: FollowUpStore = disk): ChatEngine {
+        val scope = CoroutineScope(SupervisorJob() + dispatcher).also(scopes::add)
+        return ChatEngine(HermesApi(OkHttpClient()) { settings.server }, scope, store = store) { settings }
+    }
+
+    private fun sse(vararg events: String) = MockResponse().setHeader("Content-Type", "text/event-stream")
+        .setBody(events.joinToString("") { "data: $it\n\n" })
+
+    /** The first turn runs until [finish]. [refuse] can answer a later turn instead of admitting it. */
+    private fun serve(refuse: (Int) -> MockResponse? = { null }) {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path!!.substringBefore('?')
+                val session = path.split("/").getOrNull(3)
+                return when {
+                    path == "/v1/runs" || path.endsWith("/chat/stream") -> {
+                        turns += Triple(path, request.getHeader("Idempotency-Key"), request.body.readUtf8())
+                        val n = turns.size
+                        refuse(n)?.let { return it }
+                        if (path == "/v1/runs") MockResponse().setBody("""{"run_id":"r$n"}""")
+                        else sse("""{"event":"run.started","run_id":"r$n","session_id":"$session"}""", """{"event":"run.completed","output":"answer $n"}""")
+                    }
+                    path == "/v1/runs/r1/events" -> {
+                        finish.await(8, TimeUnit.SECONDS)
+                        sse("""{"event":"run.completed","output":"answer 1"}""")
+                    }
+                    path.endsWith("/events") -> sse("""{"event":"run.completed","output":"answer ${path.split("/")[3].drop(1)}"}""")
+                    path.startsWith("/v1/runs/") -> MockResponse().setBody("""{"run_id":"${path.split("/")[3]}","status":"completed"}""")
+                    path.endsWith("/messages") -> MockResponse().setBody("""{"session_id":"$session","data":[]}""")
+                    path == "/api/sessions" && request.method == "GET" -> MockResponse().setBody("""{"data":[]}""")
+                    else -> MockResponse().setBody("{}")
+                }
+            }
+        }
+    }
+
+    /** A killed process saves nothing on its way out, unlike a cancelled scope. */
+    private suspend fun kill() {
+        val left = disk.queues.toMap()
+        scopes.last().cancel()
+        withContext(dispatcher) { delay(50) }
+        disk.queues.putAll(left)
+    }
+
+    private suspend fun ChatEngine.busyChat(): String {
+        val id = withContext(dispatcher) { startNew().also { send(it, "question") } }
+        withTimeout(8000) { conversation(id).first { it.activeRunId == "r1" } }
+        return id
+    }
+
+    private suspend fun ChatEngine.queue(id: String, text: String, images: List<PreparedImage> = emptyList(), files: List<QueuedFile> = emptyList()) =
+        withContext(dispatcher) { queueFollowUp(id, text, images, files) }
+
+    private suspend fun ChatEngine.waitFor(id: String, answer: String) =
+        withTimeout(8000) { conversation(id).first { !it.isBusy && it.messages.lastOrNull()?.text == answer } }
+
+    @Test fun eachMessageKeepsItsOwnFilesAndTextNeverSteersThem() {
+        val queue = FollowUpQueue().enqueue("a", "one").enqueue("b", "two").enqueue("c", "", images = listOf(QueuedImage("p")))
+            .enqueue("d", "read this", files = listOf(pdf)).enqueue("e", "three").enqueue("f", " ")
+        assertEquals(5, queue.items.size)
+        assertNull(queue.beginSteer("c", "run"))
+        assertNull(queue.beginSteer("d", "run"))
+        val batches = generateSequence(queue.drain()) { it.first.drain() }.map { it.second }.toList()
+        assertEquals(listOf("one\ntwo", "", "read this", "three"), batches.map { it.text })
+        assertEquals(listOf(0, 1, 0, 0), batches.map { it.images.size })
+        assertEquals(listOf(pdf.ref), batches[2].files)
+        assertEquals(4, batches.map { it.idempotencyKey }.toSet().size)
+        val old = Json.decodeFromString<FollowUpQueue>("""{"items":[{"id":"x","text":"kept"}],"runId":"r"}""")
+        assertEquals("kept", old.waiting.single().text)
+    }
+
+    @Test fun photosAndFilesGoOutInOrderOnceAfterTheAnswer() = runBlocking {
+        serve()
+        val engine = engine()
+        val id = engine.busyChat()
+        assertTrue(engine.queue(id, "", images = listOf(photo)))
+        assertTrue(withContext(dispatcher) { engine.queueFollowUp(id, "then this") })
+        assertTrue(engine.queue(id, "read this", files = listOf(pdf)))
+        assertTrue(engine.queue(id, "", images = listOf(other), files = listOf(pdf)))
+        assertEquals(1, turns.size)
+        assertEquals(2, disk.files(id).size)
+        assertFalse(disk.queues.getValue(id).contains("base64"))
+        finish.countDown()
+        engine.waitFor(id, "answer 5")
+
+        val stream = "/api/sessions/$id/chat/stream"
+        assertEquals(listOf("/v1/runs", stream, "/v1/runs", "/v1/runs", stream), turns.map { it.first })
+        assertTrue(photo.dataUrl in turns[1].third && other.dataUrl !in turns[1].third)
+        assertTrue("then this" in turns[2].third && "plan.pdf" !in turns[2].third)
+        assertTrue("read this" in turns[3].third && "/files/plan.pdf" in turns[3].third)
+        assertTrue(other.dataUrl in turns[4].third && "/files/plan.pdf" in turns[4].third && photo.dataUrl !in turns[4].third)
+        assertEquals(4, turns.drop(1).map { it.second }.toSet().size)
+        val chat = engine.conversation(id).value
+        assertTrue(chat.followUps.isEmpty && chat.queuedImages.isEmpty())
+        assertEquals(listOf(0, 1, 0, 0, 1), chat.messages.filter { it.role.name == "User" }.map { it.images.size })
+        withTimeout(4000) { while (disk.files(id).isNotEmpty()) delay(10) }
+    }
+
+    @Test fun aRestartDeliversTheSavedPhotoAfterTheTurnEnded() = runBlocking {
+        serve()
+        val first = engine()
+        val id = first.busyChat()
+        assertTrue(first.queue(id, "what is this?", images = listOf(photo), files = listOf(pdf)))
+        kill()
+        val second = engine()
+        withContext(dispatcher) { second.load(id) }
+        second.waitFor(id, "answer 2")
+        assertEquals(2, turns.size)
+        assertTrue(photo.dataUrl in turns[1].third && "what is this?" in turns[1].third && "/files/plan.pdf" in turns[1].third)
+        // Opening the chat again has nothing left to send.
+        val third = engine()
+        withContext(dispatcher) { third.load(id) }
+        withTimeout(8000) { third.conversation(id).first { it.loaded && !it.checkingQueue } }
+        delay(150)
+        assertEquals(2, turns.size)
+    }
+
+    @Test fun aRefusedOrLostDeliveryRepeatsTheSameRequestEvenAfterARestart() = runBlocking {
+        serve(refuse = {
+            when (it) {
+                2 -> MockResponse().setResponseCode(401).setBody("""{"error":{"message":"no"}}""")
+                3 -> MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                else -> null
+            }
+        })
+        val first = engine()
+        val id = first.busyChat()
+        assertTrue(first.queue(id, "look", images = listOf(photo)))
+        assertTrue(withContext(dispatcher) { first.queueFollowUp(id, "later") })
+        finish.countDown()
+        withTimeout(8000) { first.conversation(id).first { it.followUpError == FollowUpNotice.AdmissionFailed } }
+        withContext(dispatcher) { assertTrue(first.sendFollowUps(id)) }
+        withTimeout(8000) { while (turns.size < 3) delay(10) }
+        withTimeout(8000) { first.conversation(id).first { !it.isBusy && it.followUpError == FollowUpNotice.AdmissionFailed } }
+        assertEquals(1, disk.files(id).size)
+        kill()
+
+        settings = settings.copy(richReplies = !settings.richReplies)
+        val second = engine()
+        withContext(dispatcher) { second.load(id) }
+        withTimeout(8000) { second.conversation(id).first { it.loaded && !it.checkingQueue && it.queuedImages.size == 1 } }
+        assertEquals(3, turns.size)
+        withContext(dispatcher) { assertTrue(second.sendFollowUps(id)) }
+        second.waitFor(id, "answer 5")
+        assertEquals(turns[1], turns[2])
+        assertEquals(turns[1], turns[3])
+        assertTrue("later" in turns[4].third)
+        assertNotEquals(turns[3].second, turns[4].second)
+    }
+
+    @Test fun aMessageNeverGoesOutWithoutItsPhoto() = runBlocking {
+        serve()
+        val first = engine()
+        val id = first.busyChat()
+        assertTrue(first.queue(id, "is this one ok?", images = listOf(photo)))
+        kill()
+        File(disk.dir, id).listFiles()!!.forEach { it.delete() }
+        val second = engine()
+        withContext(dispatcher) { second.load(id) }
+        val chat = withTimeout(8000) { second.conversation(id).first { it.followUpError == FollowUpNotice.PhotoMissing } }
+        assertEquals("is this one ok?", chat.followUps.waiting.single().text)
+        assertEquals(1, turns.size)
+        withContext(dispatcher) { second.cancelFollowUp(id, chat.followUps.waiting.single().id) }
+        assertNull(second.conversation(id).value.followUpError)
+        withContext(dispatcher) { assertTrue(second.send(id, "again")) }
+        second.waitFor(id, "answer 2")
+        Unit
+    }
+
+    @Test fun cancellingReturnsTheFilesAndRemovesOnlyThatPhoto() = runBlocking {
+        serve()
+        val engine = engine()
+        val id = engine.busyChat()
+        assertTrue(engine.queue(id, "a", images = listOf(photo), files = listOf(pdf)))
+        assertTrue(engine.queue(id, "b", images = listOf(other)))
+        val items = engine.conversation(id).value.followUps.waiting
+        val removed = withContext(dispatcher) { engine.cancelFollowUp(id, items[0].id) }
+        assertEquals(listOf("upload-1"), removed?.files?.map { it.uploadId })
+        withTimeout(4000) { while (disk.files(id).size != 1) delay(10) }
+        assertArrayEquals(other.bytes, disk.images(id).read(items[1].images.single().id))
+        assertNull(withContext(dispatcher) { engine.cancelFollowUp(id, items[0].id) })
+        finish.countDown()
+        engine.waitFor(id, "answer 2")
+        assertEquals(2, turns.size)
+        assertTrue(other.dataUrl in turns[1].third)
+    }
+
+    @Test fun aPhotoThatCannotBeSavedLeavesTheDraftWithTheUser() = runBlocking {
+        serve()
+        val engine = engine()
+        val id = engine.busyChat()
+        disk.broken = true
+        assertFalse(engine.queue(id, "keep me", images = listOf(photo)))
+        assertTrue(engine.conversation(id).value.followUps.isEmpty)
+        assertFalse(engine.queue("missing", "x", images = listOf(photo)))
+        finish.countDown()
+        engine.waitFor(id, "answer 1")
+        assertEquals(1, turns.size)
+    }
+
+    @Test fun oldLeftoversGoButAPhotoOnItsWayStays() {
+        val photos = disk.images("chat")
+        for (name in listOf("kept", "old", "new")) photos.write(name, byteArrayOf(1))
+        for (name in listOf("kept", "old")) File(File(disk.dir, "chat"), name).setLastModified(System.currentTimeMillis() - 2 * 60 * 60_000L)
+        photos.sweep(keep = setOf("kept"))
+        assertEquals(setOf("kept", "new"), disk.files("chat").toSet())
+        assertTrue(runCatching { photos.write("../out", byteArrayOf(1)) }.isFailure)
+    }
+}

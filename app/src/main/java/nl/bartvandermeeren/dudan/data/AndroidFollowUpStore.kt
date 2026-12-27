@@ -1,13 +1,16 @@
 package nl.bartvandermeeren.dudan.data
 
 import android.content.Context
+import java.io.File
 import kotlinx.serialization.json.Json
+import nl.bartvandermeeren.dudan.chat.FollowUpImages
 import nl.bartvandermeeren.dudan.chat.FollowUpQueue
 import nl.bartvandermeeren.dudan.chat.FollowUpStore
 
 /** Encrypted follow-ups and draft text, separated by account and chat. Never store the bearer. */
 internal class AndroidFollowUpStore(context: Context) : FollowUpStore {
     private val prefs = context.getSharedPreferences("follow_ups", Context.MODE_PRIVATE)
+    private val photos = File(context.noBackupFilesDir, "follow-ups")
     var account: String? = null
 
     private fun key(session: String) = PushWakes.sha256("$account\n$session")
@@ -31,4 +34,6 @@ internal class AndroidFollowUpStore(context: Context) : FollowUpStore {
         if (queue.isEmpty && queue.runId == null) prefs.edit().remove(key).apply()
         else prefs.edit().putString(key, SecretBox.encrypt(Json.encodeToString(queue))).apply()
     }
+
+    override fun images(sessionId: String) = FollowUpImages(File(photos, key(sessionId)), SecretBox::seal, SecretBox::open)
 }

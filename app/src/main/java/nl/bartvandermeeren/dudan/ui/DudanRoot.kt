@@ -50,7 +50,6 @@ import java.io.File
 import nl.bartvandermeeren.dudan.MainActivity
 import nl.bartvandermeeren.dudan.data.PushWakes
 import nl.bartvandermeeren.dudan.R
-import nl.bartvandermeeren.dudan.chat.ChatTopics
 import nl.bartvandermeeren.dudan.ui.chat.ChatHostActions
 import nl.bartvandermeeren.dudan.ui.chat.ChatPane
 import nl.bartvandermeeren.dudan.ui.chat.GroupSheets
@@ -355,11 +354,9 @@ private fun DudanScreens(vm: MainViewModel) {
         BackHandler(screen == Screen.Chat && !cover && vm.canReturnToThread) { vm.returnToThread() }
 
         Column(Modifier.fillMaxSize().then(if (tab != null) Modifier.navigationBarsPadding() else Modifier)) {
-            val topics = remember(settings.server) { ChatTopics(vm.api.forServer(settings.server)) }
             val chatList: @Composable () -> Unit = {
                 pages.SaveableStateProvider("inbox") {
                     Sidebar(
-                        topics = topics,
                         docked = wide,
                         showBar = wide,
                         vm = vm, sessions = sessions, currentSessionId = currentId,
@@ -447,7 +444,7 @@ private fun DudanScreens(vm: MainViewModel) {
                     }
                 }
             }
-            GroupSheets(vm, topics)
+            GroupSheets(vm)
             if (tab != null) DestinationBar(tab, ::today) { target ->
                 focus.clearFocus()
                 if (target == Screen.Chat) inbox() else vm.screen = target

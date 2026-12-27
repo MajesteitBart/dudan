@@ -52,7 +52,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.chat.ChatFiling
-import nl.bartvandermeeren.dudan.chat.ChatTopics
 import nl.bartvandermeeren.dudan.chat.matchesWords
 import nl.bartvandermeeren.dudan.data.InboxRow
 import nl.bartvandermeeren.dudan.data.inboxRows
@@ -77,12 +76,12 @@ internal fun GroupMenuItem(vm: MainViewModel, id: String, title: String, close: 
 
 /** The sheets behind Move to group, New group and Edit group. */
 @Composable
-internal fun GroupSheets(vm: MainViewModel, topics: ChatTopics) {
+internal fun GroupSheets(vm: MainViewModel) {
     val sheet = vm.groupSheet ?: return
     key(sheet) {
         when (sheet) {
             is GroupSheet.Move -> MoveSheet(vm, sheet)
-            is GroupSheet.Edit -> EditSheet(vm, topics, sheet)
+            is GroupSheet.Edit -> EditSheet(vm, sheet)
         }
     }
 }
@@ -119,7 +118,7 @@ private fun MoveSheet(vm: MainViewModel, sheet: GroupSheet.Move) {
 
 /** A group's name and its chats. The name of a group the server fills comes from the server, so only its chats can change. */
 @Composable
-private fun EditSheet(vm: MainViewModel, topics: ChatTopics, sheet: GroupSheet.Edit) {
+private fun EditSheet(vm: MainViewModel, sheet: GroupSheet.Edit) {
     val group = sheet.name
     val filing = remember { vm.filing() }
     val own = group == null || filing.own(group)
@@ -143,7 +142,7 @@ private fun EditSheet(vm: MainViewModel, topics: ChatTopics, sheet: GroupSheet.E
                 Modifier.padding(start = 24.dp, end = 24.dp, top = if (own) 16.dp else 4.dp, bottom = 8.dp),
                 style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
             if (searchable) BrowseSearch(query, stringResource(R.string.search_chats), inset = 24.dp) { query = it }
-            val found = rows.filter { matchesWords(query.trim(), it.title, it.preview, it.session?.let(topics::cached)) }
+            val found = rows.filter { matchesWords(query.trim(), it.title, it.session?.searchText, vm.engine.subjects.value[it.id]) }
             // With a search the sheet keeps its height, so the field stays put while the list gets shorter.
             LazyColumn(Modifier.weight(1f, fill = searchable), contentPadding = PaddingValues(horizontal = 12.dp)) {
                 if (found.isEmpty()) item {
@@ -151,7 +150,7 @@ private fun EditSheet(vm: MainViewModel, topics: ChatTopics, sheet: GroupSheet.E
                         style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
                 }
                 items(found, key = { it.id }) { row ->
-                    Choice(topicTitle(vm, topics, row.session, row.title, open = false) ?: row.title.ifBlank { stringResource(R.string.untitled_chat) },
+                    Choice(chatName(vm, row.session, row.title),
                         filing.of(row.id)?.takeUnless { it.equals(group, ignoreCase = true) }, row.id in picked) {
                         picked = if (it) picked + row.id else picked - row.id
                     }

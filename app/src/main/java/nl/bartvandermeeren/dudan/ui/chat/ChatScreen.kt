@@ -161,6 +161,7 @@ fun ChatPane(
     var showAddMenu by rememberSaveable(conversation.sessionId) { mutableStateOf(false) }
     val profile = ChatEngine.profileOf(conversation.sessionId)
     val session = sessions.items.firstOrNull { it.id == conversation.sessionId }
+    LaunchedEffect(session) { session?.let(vm.engine::findSubject) }
 
     // Assistant chats (side key, overlay) run on the fast model; everything else on the normal one.
     val activeModel = settings.modelFor(profile)
@@ -218,6 +219,7 @@ fun ChatPane(
         androidx.compose.runtime.key(conversation.sessionId) {
             FollowUpStrip(
                 queue = conversation.followUps,
+                images = conversation.queuedImages,
                 busy = conversation.isBusy,
                 canSteer = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true,
                 onDismissFailed = vm::dismissFailedBatch,

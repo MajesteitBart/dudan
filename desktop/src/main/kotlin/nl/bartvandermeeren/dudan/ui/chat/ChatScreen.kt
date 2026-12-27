@@ -156,6 +156,7 @@ fun ChatPane(
     var showAddMenu by remember(conversation.sessionId) { mutableStateOf(false) }
     val profile = ChatEngine.profileOf(conversation.sessionId)
     val session = sessions.items.firstOrNull { it.id == conversation.sessionId }
+    LaunchedEffect(session) { session?.let(vm.engine::findSubject) }
 
     val activeModel = settings.modelFor(profile)
     val modelTitle = activeModel.label?.takeIf { it != activeModel.model }
@@ -227,6 +228,7 @@ fun ChatPane(
         key(conversation.sessionId) {
             FollowUpStrip(
                 queue = conversation.followUps,
+                images = conversation.queuedImages,
                 busy = conversation.isBusy,
                 canSteer = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true,
                 onDismissFailed = vm::dismissFailedBatch,

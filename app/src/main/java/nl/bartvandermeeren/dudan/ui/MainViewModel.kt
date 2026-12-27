@@ -51,6 +51,8 @@ import nl.bartvandermeeren.dudan.chat.Conversation
 import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.chat.SkillTags
 import nl.bartvandermeeren.dudan.chat.LibraryFile
+import nl.bartvandermeeren.dudan.chat.QueuedFile
+import nl.bartvandermeeren.dudan.chat.QueuedFollowUp
 import nl.bartvandermeeren.dudan.chat.userMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.AppVisibility
@@ -470,14 +472,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val picked = attachments.toList()
         if (text.isEmpty() && picked.isEmpty()) return
         if (preparingSend) return
-        if (conversation.value.isBusy || !conversation.value.followUps.isEmpty) {
-            // Text waits in the chat's queue; the draft clears only once it is in line. Photos and files keep
-            // the draft as it is, since a steer carries text only.
-            if (picked.isNotEmpty()) _notices.trySend(Notice(R.string.followup_files_wait))
-            else if (engine.queueFollowUp(sessionId, text)) accepted()
+        fun waits() = engine.conversation(sessionId).value.let { it.isBusy || !it.followUps.isEmpty }
+        // A follow-up waits in the chat's queue; the draft clears only once it is in line.
+        if (picked.isEmpty() && waits()) {
+            if (engine.queueFollowUp(sessionId, text)) accepted()
             return
         }
-        speaker.stop()
+        if (!waits()) speaker.stop()
         if (picked.isEmpty()) {
             if (engine.send(sessionId, text)) accepted()
             return
@@ -519,7 +520,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 // Stop may have come in while a photo was being encoded.
                 ensureActive()
-                if (engine.send(sessionId, text, images, files)) {
+                // The turn this waited behind can have ended while the files were on their way.
+                val queue = waits()
+                val taken = if (queue) {
+                    val ids = picked.filter { it.file != null }.map { uploadIds[it.id]?.id }
+                    engine.queueFollowUp(sessionId, text, images, files.zip(ids) { ref, id -> QueuedFile(ref, id) })
+                } else engine.send(sessionId, text, images, files)
+                if (!taken && queue) _notices.trySend(Notice(R.string.followup_save_failed))
+                if (taken) {
                     val sent = picked.map { it.id }.toSet()
                     sent.forEach { uploadIds.remove(it) }
                     val server = settings.value?.server
@@ -554,7 +562,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Sends a queued follow-up into the running turn now. */
     fun steerFollowUp(id: String) = engine.steerFollowUp(_currentId.value, id)
 
-    fun cancelFollowUp(id: String) = engine.cancelFollowUp(_currentId.value, id)
+    fun cancelFollowUp(id: String) {
+        engine.cancelFollowUp(_currentId.value, id)?.let { takeBack(listOf(it)) }
+    }
+
+    /** Deletes the files of messages that were never sent from the server. */
+    private fun takeBack(items: List<QueuedFollowUp>) {
+        val server = settings.value?.uploads ?: return
+        items.flatMap { it.files }.mapNotNull { it.uploadId }.forEach { deleteFromHost(UploadClient.UploadHandle(it, server)) }
+    }
 
     /** Sends what waits as one turn, after the turn it waited on stopped or failed. */
     fun dismissFailedBatch() = engine.dismissFailedBatch(_currentId.value)
@@ -574,7 +590,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val waiting = pendingSend
         if (waiting != null && waiting.isActive) {
             waiting.cancel()
-            return
+            // A follow-up was still getting its files ready, so Stop also means the turn it waits behind.
+            if (!conversation.value.isBusy) return
         }
         engine.stop(_currentId.value)
     }
@@ -855,7 +872,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteSession(id: String) {
         val key = container.followUps.draftKey(id)
         val server = settings.value?.server
+        val waiting = engine.conversation(id).value.followUps.items
         engine.deleteSession(id) {
+            takeBack(waiting)
             if (server != null) container.appScope.launch(Dispatchers.IO) { videos.forget(PushWakes.accountOf(server), id) }
             threadTrail.removeAll { it == id }
             quotes.remove(id)
@@ -865,7 +884,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun renameSession(id: String, title: String) = engine.renameSession(id, title)
+    fun renameSession(id: String, title: String) = engine.renameSession(id, title) { _notices.trySend(Notice(R.string.rename_failed)) }
     fun setPinned(id: String, pinned: Boolean) = engine.setPinned(id, pinned)
     fun refreshSessions() {
         ChatInbox.sync.refresh()

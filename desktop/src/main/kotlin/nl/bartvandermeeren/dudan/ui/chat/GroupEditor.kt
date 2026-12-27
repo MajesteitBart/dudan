@@ -42,7 +42,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import nl.bartvandermeeren.dudan.chat.ChatFiling
-import nl.bartvandermeeren.dudan.chat.ChatTopics
 import nl.bartvandermeeren.dudan.chat.matchesWords
 import nl.bartvandermeeren.dudan.desktop.ChatGroup
 import nl.bartvandermeeren.dudan.desktop.ChatRow
@@ -60,14 +59,14 @@ import org.jetbrains.compose.resources.stringResource
 
 /** Makes a group or changes one: its name and its chats. */
 @Composable
-internal fun GroupEditor(vm: MainViewModel, topics: ChatTopics) {
+internal fun GroupEditor(vm: MainViewModel) {
     val edit = vm.groupEdit ?: return
-    key(edit) { Editor(vm, topics, edit) }
+    key(edit) { Editor(vm, edit) }
 }
 
 /** The name of a group the server fills comes from the server, so only its chats can change. */
 @Composable
-private fun Editor(vm: MainViewModel, topics: ChatTopics, edit: GroupEdit) {
+private fun Editor(vm: MainViewModel, edit: GroupEdit) {
     val group = edit.name
     val filing = remember { vm.filing() }
     val own = group == null || filing.own(group)
@@ -98,7 +97,7 @@ private fun Editor(vm: MainViewModel, topics: ChatTopics, edit: GroupEdit) {
             color = Palette.TextSecondary,
         )
         if (searchable) BrowseSearch(query, stringResource(Res.string.search_chats), inset = 24.dp) { query = it }
-        val found = rows.filter { matchesWords(query.trim(), it.session.chatTitle, it.session.chatPreview, topics.cached(it.session)) }
+        val found = rows.filter { matchesWords(query.trim(), it.session.chatTitle, it.session.searchText, vm.engine.subjects.value[it.session.id]) }
         val list = rememberLazyListState()
         // With a search the sheet keeps its height, so the field stays put while the list gets shorter.
         Box(Modifier.weight(1f, fill = searchable)) {
@@ -114,7 +113,7 @@ private fun Editor(vm: MainViewModel, topics: ChatTopics, edit: GroupEdit) {
                 items(found, key = { it.session.id }) { row ->
                     val id = row.session.id
                     Choice(
-                        topicTitle(vm, topics, row.session, open = false) ?: row.session.chatTitle.ifBlank { stringResource(Res.string.untitled_chat) },
+                        chatName(vm, row.session),
                         filing.of(id)?.takeUnless { it.equals(group, ignoreCase = true) },
                         id in picked,
                     ) { picked = if (it) picked + id else picked - id }

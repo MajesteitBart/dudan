@@ -62,6 +62,7 @@ import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.LocalChatPanel
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
+import nl.bartvandermeeren.dudan.ui.chat.chatName
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import org.jetbrains.compose.resources.StringResource
@@ -250,8 +251,8 @@ fun SearchScreen(vm: MainViewModel, onBack: () -> Unit) {
                         }
                         Result(
                             Icons.Outlined.ChatBubbleOutline,
-                            chat.chatTitle.ifBlank { stringResource(Res.string.untitled_chat) },
-                            listOfNotNull(folder, chat.preview?.takeIf { it != chat.chatTitle && it != chat.displayTitle }).joinToString(" · "),
+                            chatName(vm, chat),
+                            folder,
                         ) {
                             select { vm.openSession(chat.id) }
                         }

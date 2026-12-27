@@ -43,6 +43,8 @@ import nl.bartvandermeeren.dudan.chat.ChatFiling
 import nl.bartvandermeeren.dudan.chat.Conversation
 import nl.bartvandermeeren.dudan.chat.LibraryFile
 import nl.bartvandermeeren.dudan.chat.PreparedImage
+import nl.bartvandermeeren.dudan.chat.QueuedFile
+import nl.bartvandermeeren.dudan.chat.QueuedFollowUp
 import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.SessionsState
 import nl.bartvandermeeren.dudan.chat.SkillTags
@@ -170,9 +172,9 @@ class MainViewModel internal constructor(
     private val older = MutableStateFlow(SessionsState())
     private var libraryLoad: Job? = null
     val history = older.asStateFlow()
-    val sessions = combine(engine.sessions, older) { recent, history ->
+    val sessions = combine(engine.sessions, older, engine.subjects) { recent, history, subjects ->
         recent.copy(
-            items = (recent.items + history.items).distinctBy { it.id },
+            items = (recent.items + history.items.map { it.copy(subject = subjects[it.id]) }).distinctBy { it.id },
             loading = recent.loading || history.loading,
             error = recent.error ?: history.error,
         )
@@ -853,13 +855,14 @@ class MainViewModel internal constructor(
                 if (quotes[sessionId] == quote) quotes.remove(sessionId)
                 if (_currentId.value == sessionId && composerText == draft) composerText = ""
             }
-            val target = engine.conversation(sessionId).value
-            if (target.isBusy || !target.followUps.isEmpty) {
-                if (picked.isNotEmpty() || pin != null) _notices.trySend(Notice(Res.string.followup_files_wait))
+            fun waits() = engine.conversation(sessionId).value.let { it.isBusy || !it.followUps.isEmpty }
+            if (waits() && (picked.isEmpty() || pin != null)) {
+                if (pin != null) _notices.trySend(Notice(Res.string.replay_wait))
                 else if (engine.queueFollowUp(sessionId, text)) accepted()
                 return@launch
             }
-            stopReading()
+            // Photos and files get in line below, once they are ready.
+            if (!waits()) stopReading()
             if (picked.isEmpty()) {
                 if (engine.send(sessionId, text, replay = attachment)) accepted()
                 return@launch
@@ -870,7 +873,7 @@ class MainViewModel internal constructor(
             }
             val fileAttachments = picked.filter { it.file != null }
             val imageAttachments = picked.filter { it.file == null }
-            if (fileAttachments.isEmpty() && imageAttachments.all { it.image != null }) {
+            if (!waits() && fileAttachments.isEmpty() && imageAttachments.all { it.image != null }) {
                 val images = imageAttachments.mapNotNull { it.image }
                 if (engine.send(sessionId, text, images, replay = attachment)) {
                     accepted()
@@ -878,6 +881,7 @@ class MainViewModel internal constructor(
                 }
                 return@launch
             }
+            if (sendingPending) return@launch
             sendingPending = true
             pendingSend = scope.launch {
                 try {
@@ -901,7 +905,18 @@ class MainViewModel internal constructor(
                     }
                     ensureActive()
                     if (pin != null && replay != pin) return@launch
-                    if (engine.send(sessionId, text, images, files, replay = attachment)) {
+                    // The turn this waited behind can have ended while the files were on their way, or a new one begun.
+                    val queue = waits()
+                    if (queue && pin != null) {
+                        _notices.trySend(Notice(Res.string.replay_wait))
+                        return@launch
+                    }
+                    val taken = if (queue) {
+                        val ids = fileAttachments.map { uploadIds[it.id]?.id }
+                        engine.queueFollowUp(sessionId, text, images, files.zip(ids) { ref, id -> QueuedFile(ref, id) })
+                    } else engine.send(sessionId, text, images, files, replay = attachment)
+                    if (!taken && queue) _notices.trySend(Notice(Res.string.followup_save_failed))
+                    if (taken) {
                         val sent = picked.map { it.id }.toSet()
                         sent.forEach { uploadIds.remove(it) }
                         if (_currentId.value == sessionId) {
@@ -925,7 +940,16 @@ class MainViewModel internal constructor(
     }
 
     fun steerFollowUp(id: String) = engine.steerFollowUp(_currentId.value, id)
-    fun cancelFollowUp(id: String) = engine.cancelFollowUp(_currentId.value, id)
+    fun cancelFollowUp(id: String) {
+        engine.cancelFollowUp(_currentId.value, id)?.let { takeBack(listOf(it)) }
+    }
+
+    /** Deletes the files of messages that were never sent from the server. */
+    private fun takeBack(items: List<QueuedFollowUp>) {
+        val server = settings.value.uploads
+        items.flatMap { it.files }.mapNotNull { it.uploadId }.forEach { deleteFromHost(UploadClient.UploadHandle(it, server)) }
+    }
+
     fun dismissFailedBatch() = engine.dismissFailedBatch(_currentId.value)
     fun sendFollowUps() = engine.sendFollowUps(_currentId.value)
 
@@ -943,7 +967,8 @@ class MainViewModel internal constructor(
         val waiting = pendingSend
         if (waiting != null && waiting.isActive) {
             waiting.cancel()
-            return
+            // A follow-up was still getting its files ready, so Stop also means the turn it waits behind.
+            if (!conversation.value.isBusy) return
         }
         engine.stop(_currentId.value)
     }
@@ -1230,7 +1255,9 @@ class MainViewModel internal constructor(
     }
 
     fun deleteSession(id: String) {
+        val waiting = engine.conversation(id).value.followUps.items
         engine.deleteSession(id) {
+            takeBack(waiting)
             liveHandoff.forget(id)
             older.value = older.value.copy(items = older.value.items.filterNot { it.id == id })
             marks.forget(id)
@@ -1416,7 +1443,7 @@ class MainViewModel internal constructor(
     }
 
     fun renameSession(id: String, title: String) {
-        if (engine.sessions.value.items.any { it.id == id }) engine.renameSession(id, title)
+        if (engine.sessions.value.items.any { it.id == id }) engine.renameSession(id, title) { notify(Res.string.rename_failed) }
         else updateOlder(id, title = title)
     }
 
@@ -1441,6 +1468,7 @@ class MainViewModel internal constructor(
                 throw e
             } catch (e: Exception) {
                 if (config.server == settings.value.server) older.value = older.value.copy(error = e.userMessage(config.harness))
+                if (title != null) notify(Res.string.rename_failed)
             }
         }
     }

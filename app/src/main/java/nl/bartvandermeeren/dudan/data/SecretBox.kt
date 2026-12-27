@@ -30,17 +30,20 @@ object SecretBox {
         return generator.generateKey()
     }
 
-    fun encrypt(plain: String): String {
+    fun encrypt(plain: String): String = Base64.encodeToString(seal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+
+    fun decrypt(blob: String): String? =
+        runCatching { Base64.decode(blob, Base64.NO_WRAP) }.getOrNull()?.let(::open)?.let { String(it, Charsets.UTF_8) }
+
+    fun seal(plain: ByteArray): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key())
-        val payload = cipher.iv + cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-        return Base64.encodeToString(payload, Base64.NO_WRAP)
+        return cipher.iv + cipher.doFinal(plain)
     }
 
-    fun decrypt(blob: String): String? = runCatching {
-        val bytes = Base64.decode(blob, Base64.NO_WRAP)
+    fun open(sealed: ByteArray): ByteArray? = runCatching {
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes, 0, IV_BYTES))
-        String(cipher.doFinal(bytes, IV_BYTES, bytes.size - IV_BYTES), Charsets.UTF_8)
+        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, sealed, 0, IV_BYTES))
+        cipher.doFinal(sealed, IV_BYTES, sealed.size - IV_BYTES)
     }.getOrNull()
 }

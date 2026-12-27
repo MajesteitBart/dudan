@@ -170,7 +170,7 @@ internal fun TaskDetails(
     }
 
     val config = configuration ?: info?.settings
-    val name = info?.name ?: title
+    val name = info?.displayName ?: title
     val schedule = info?.let { text.summary(it, zone, today) }
     val status = info?.let { stringResource(if (it.paused || !it.enabled) R.string.task_paused else R.string.task_active) }
     val draft = jobId?.takeIf { it.isNotBlank() }?.let { id ->

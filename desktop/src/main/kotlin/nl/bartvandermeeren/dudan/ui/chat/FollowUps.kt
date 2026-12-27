@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.CircularProgressIndicator
@@ -35,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -46,11 +49,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import nl.bartvandermeeren.dudan.chat.FollowUpNotice
 import nl.bartvandermeeren.dudan.chat.FollowUpQueue
+import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.chat.QueuedFollowUp
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.components.GlassDialog
+import nl.bartvandermeeren.dudan.ui.components.rememberImageBitmap
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
+import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 
 /**
@@ -61,6 +67,8 @@ import org.jetbrains.compose.resources.stringResource
 @Composable
 fun FollowUpStrip(
     queue: FollowUpQueue,
+    /** The photos in [queue], by id. */
+    images: Map<String, PreparedImage> = emptyMap(),
     busy: Boolean,
     canSteer: Boolean,
     error: FollowUpNotice?,
@@ -85,7 +93,7 @@ fun FollowUpStrip(
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     if (locked) Text(stringResource(Res.string.followup_discard_warning), modifier = Modifier.padding(bottom = 16.dp))
-                    SelectionContainer { Text(if (locked) failed!!.text else row.text) }
+                    QueuedContent(if (locked) failed!!.items else listOf(row), images)
                 }
             },
             confirmButton = {
@@ -104,7 +112,7 @@ fun FollowUpStrip(
         GlassDialog(
             onDismissRequest = { removing = null },
             title = { Text(stringResource(Res.string.followup_remove)) },
-            text = { Text(row.text, Modifier.verticalScroll(rememberScrollState())) },
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) { QueuedContent(listOf(row), images) } },
             confirmButton = {
                 TextButton(onClick = { removing = null; onCancel(row.id) }) { Text(stringResource(Res.string.action_remove)) }
             },
@@ -145,6 +153,7 @@ fun FollowUpStrip(
                 FollowUpNotice.Refused -> Res.string.followup_refused
                 FollowUpNotice.Unconfirmed -> Res.string.followup_check_failed
                 FollowUpNotice.AdmissionFailed -> Res.string.followup_send_failed
+                FollowUpNotice.PhotoMissing -> Res.string.followup_photo_missing
             }
             Text(
                 stringResource(notice),
@@ -161,6 +170,7 @@ fun FollowUpStrip(
                     FollowUpRow(
                         position = index + 1,
                         item = item,
+                        images = images,
                         canSteer = busy && canSteer,
                         locked = item in failed?.items.orEmpty(),
                         uncertain = uncertain,
@@ -178,6 +188,7 @@ fun FollowUpStrip(
 private fun FollowUpRow(
     position: Int,
     item: QueuedFollowUp,
+    images: Map<String, PreparedImage>,
     canSteer: Boolean,
     locked: Boolean,
     uncertain: Boolean,
@@ -185,6 +196,7 @@ private fun FollowUpRow(
     onSteer: (String) -> Unit,
     onCancel: (String) -> Unit,
 ) {
+    val label = item.label()
     Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
             "$position",
@@ -192,8 +204,9 @@ private fun FollowUpRow(
             style = MaterialTheme.typography.labelMedium,
             modifier = Modifier.widthIn(min = 18.dp),
         )
+        QueuedThumbs(item, images)
         Text(
-            item.text,
+            label,
             softWrap = false,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -209,12 +222,12 @@ private fun FollowUpRow(
         if (locked) return@Row
         when (item.state) {
             QueuedFollowUp.State.Queued -> {
-                if (canSteer) TextAction(
+                if (canSteer && item.steerable) TextAction(
                     stringResource(Res.string.chat_steer),
-                    stringResource(Res.string.followup_steer_description, item.text),
+                    stringResource(Res.string.followup_steer_description, label),
                     { onSteer(item.id) },
                 )
-                val cancel = stringResource(Res.string.followup_cancel_description, item.text)
+                val cancel = stringResource(Res.string.followup_cancel_description, label)
                 Box(
                     Modifier
                         .size(44.dp)
@@ -265,5 +278,49 @@ private fun TextAction(label: String, description: String, onClick: () -> Unit, 
             style = MaterialTheme.typography.labelLarge,
             fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Medium,
         )
+    }
+}
+
+/** The words, or else what is attached, for a row and for screen readers. */
+@Composable
+private fun QueuedFollowUp.label(): String {
+    val photos = if (images.isEmpty()) null else pluralStringResource(Res.plurals.followup_photos, images.size, images.size)
+    val attached = listOfNotNull(photos) + files.map { it.ref.name }
+    return (listOf(text) + attached).filter { it.isNotBlank() }.joinToString(" · ")
+}
+
+/** What a row carries besides words, small and in front of them. */
+@Composable
+private fun QueuedThumbs(item: QueuedFollowUp, images: Map<String, PreparedImage>) {
+    if (!item.hasAttachments) return
+    Row(Modifier.padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        item.images.take(3).forEach { photo -> images[photo.id]?.let { QueuedPhoto(it, 32) } }
+        if (item.files.isNotEmpty()) Icon(Icons.Outlined.AttachFile, null, Modifier.size(18.dp), tint = Palette.TextSecondary)
+    }
+}
+
+@Composable
+private fun QueuedPhoto(photo: PreparedImage, side: Int) {
+    val bitmap by rememberImageBitmap(photo.dataUrl, maxDimension = 256)
+    Box(Modifier.size(side.dp).clip(RoundedCornerShape(8.dp)).background(Palette.Card)) {
+        bitmap?.let { Image(it, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize()) }
+    }
+}
+
+/** A queued message in full, in a dialog. */
+@Composable
+private fun QueuedContent(items: List<QueuedFollowUp>, images: Map<String, PreparedImage>) {
+    val text = items.joinToString("\n") { it.text }
+    if (text.isNotBlank()) SelectionContainer { Text(text) }
+    items.flatMap { it.images }.chunked(3).forEach { row ->
+        Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            row.forEach { photo -> images[photo.id]?.let { QueuedPhoto(it, 80) } }
+        }
+    }
+    items.flatMap { it.files }.forEach { file ->
+        Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Outlined.AttachFile, null, Modifier.size(18.dp), tint = Palette.TextSecondary)
+            Text(file.ref.name, color = Palette.TextPrimary, style = MaterialTheme.typography.bodyMedium)
+        }
     }
 }
