@@ -38,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import nl.bartvandermeeren.dudan.chat.BusySendMode
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.ChatFiling
 import nl.bartvandermeeren.dudan.chat.Conversation
@@ -812,7 +813,7 @@ class MainViewModel internal constructor(
         scope.launch { engine.reviewBackground(sessionId, getString(Res.string.background_review_prompt)) }
     }
 
-    fun send(textOverride: String? = null) {
+    fun send(textOverride: String? = null, mode: BusySendMode = BusySendMode.Steer) {
         val sessionId = _currentId.value
         val quote = quotes[sessionId]
         val draft = composerText
@@ -858,7 +859,7 @@ class MainViewModel internal constructor(
             fun waits() = engine.conversation(sessionId).value.let { it.isBusy || !it.followUps.isEmpty }
             if (waits() && (picked.isEmpty() || pin != null)) {
                 if (pin != null) _notices.trySend(Notice(Res.string.replay_wait))
-                else if (engine.queueFollowUp(sessionId, text)) accepted()
+                else if (engine.submitFollowUp(sessionId, text, steer = mode != BusySendMode.Queue)) accepted()
                 return@launch
             }
             // Photos and files get in line below, once they are ready.
@@ -913,7 +914,13 @@ class MainViewModel internal constructor(
                     }
                     val taken = if (queue) {
                         val ids = fileAttachments.map { uploadIds[it.id]?.id }
-                        engine.queueFollowUp(sessionId, text, images, files.zip(ids) { ref, id -> QueuedFile(ref, id) })
+                        engine.submitFollowUp(
+                            sessionId,
+                            text,
+                            images,
+                            files.zip(ids) { ref, id -> QueuedFile(ref, id) },
+                            steer = mode != BusySendMode.Queue,
+                        )
                     } else engine.send(sessionId, text, images, files, replay = attachment)
                     if (!taken && queue) _notices.trySend(Notice(Res.string.followup_save_failed))
                     if (taken) {

@@ -3,13 +3,16 @@ package nl.bartvandermeeren.dudan.ui.components
 import nl.bartvandermeeren.dudan.data.TODAY_TAG
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +20,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -25,18 +29,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Call
-import androidx.compose.material3.IconButton
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.MicNone
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,9 +60,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -95,10 +103,12 @@ fun Composer(
     voiceText: String = "",
     busy: Boolean,
     queueEnabled: Boolean = false,
+    canSteer: Boolean = false,
     onAddClick: () -> Unit,
     onMicClick: () -> Unit,
     onStopListening: () -> Unit,
     onSend: () -> Unit,
+    onQueue: (() -> Unit)? = null,
     onStop: () -> Unit,
     onLiveClick: (() -> Unit)?,
     modifier: Modifier = Modifier,
@@ -136,7 +146,7 @@ fun Composer(
     }
 
     val hasContent = text.isNotBlank() || attachments.isNotEmpty() || quote != null
-    val queue = queueEnabled && (busy || hasContent) && !listening
+    val canSendNow = listening || (hasContent && (!busy || queueEnabled))
     val accent = LocalAccent.current
     val focusColor = if (iris) Color(0xFFC6A9FF) else accent.soft
     val link = accent.soft
@@ -167,7 +177,6 @@ fun Composer(
                 }
             }
         }
-        val compactQueue = LocalDensity.current.fontScale > 1.3f
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Bottom,
@@ -244,19 +253,21 @@ fun Composer(
                 }
                 when {
                     listening -> PlainIconButton(Icons.Rounded.Stop, stringResource(R.string.action_stop_listening), onStopListening)
-                    busy && queue -> PlainIconButton(Icons.Rounded.Stop, stringResource(R.string.action_stop), onStop, iconSize = 23.dp)
+                    busy && queueEnabled && hasContent -> PlainIconButton(Icons.Rounded.Stop, stringResource(R.string.action_stop), onStop, iconSize = 23.dp)
                     !busy -> PlainIconButton(Icons.Rounded.MicNone, stringResource(R.string.action_voice), onMicClick, iconSize = 23.dp)
                 }
             }
-            // During a run keep Stop inside the field, with Queue outside even after the draft clears.
+            // While a reply runs and the draft has content, keep Stop inside the field and use the standard Send button outside.
             when {
-                queue -> QueueButton(accent.color, accent.on, hasContent, compactQueue, onSend)
-                busy -> CircleIconButton(Icons.Rounded.Stop, stringResource(R.string.action_stop), accent.color, onStop, size = 52.dp, tint = accent.on)
-                listening || hasContent -> CircleIconButton(
-                    Icons.Rounded.ArrowUpward, stringResource(R.string.action_send),
-                    if (iris) focusColor else accent.color, onSend, size = 52.dp,
+                canSendNow -> SendActionButton(
+                    background = if (iris) focusColor else accent.color,
                     tint = if (iris) Color(0xFF261240) else accent.on,
+                    busy = !listening && (busy || queueEnabled),
+                    canSteer = !listening && busy && canSteer && onQueue != null,
+                    onSend = onSend,
+                    onQueue = onQueue ?: onSend,
                 )
+                busy -> CircleIconButton(Icons.Rounded.Stop, stringResource(R.string.action_stop), accent.color, onStop, size = 52.dp, tint = accent.on)
                 onLiveClick != null -> LiveCallButton(onLiveClick)
             }
         }
@@ -304,25 +315,109 @@ private fun SkillSuggestions(skills: List<SkillInfo>, onPick: (SkillInfo) -> Uni
     }
 }
 
-/** The busy composer's primary action: it puts the draft in line behind the running turn and says so. */
+/**
+ * Standard round Send button. While a reply is running and steering is possible, tapping steers right away and
+ * long-pressing opens a styled choice between steering now and queueing after the reply.
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun QueueButton(background: Color, tint: Color, enabled: Boolean, compact: Boolean, onClick: () -> Unit) {
-    val description = stringResource(R.string.action_queue_description)
-    Row(
-        Modifier
-            .heightIn(min = 52.dp)
-            .clip(CircleShape)
-            .background(if (enabled) background else Palette.Disabled)
-            .clickable(enabled = enabled, onClick = onClick)
-            .clearAndSetSemantics { contentDescription = description }
-            .padding(horizontal = if (compact) 16.dp else 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        val ink = if (enabled) tint else Palette.TextSecondary
-        if (compact) Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = ink, modifier = Modifier.size(20.dp))
-        if (!compact) Text(stringResource(R.string.action_queue), color = ink, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+private fun SendActionButton(
+    background: Color,
+    tint: Color,
+    busy: Boolean,
+    canSteer: Boolean,
+    onSend: () -> Unit,
+    onQueue: () -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    LaunchedEffect(canSteer) { if (!canSteer) menu = false }
+    val haptics = LocalHapticFeedback.current
+    val description = stringResource(
+        when {
+            canSteer -> R.string.chat_steer
+            busy -> R.string.action_queue_description
+            else -> R.string.action_send
+        },
+    )
+    val choose = stringResource(R.string.send_choose_mode)
+    Box {
+        Box(
+            Modifier
+                .size(52.dp)
+                .clip(CircleShape)
+                .background(background)
+                .semantics(mergeDescendants = true) { contentDescription = description }
+                .then(
+                    if (canSteer) {
+                        Modifier.combinedClickable(
+                            role = Role.Button,
+                            onClick = onSend,
+                            onLongClickLabel = choose,
+                            onLongClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                menu = true
+                            },
+                        )
+                    } else {
+                        Modifier.clickable(role = Role.Button, onClick = onSend)
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Rounded.ArrowUpward, contentDescription = null, tint = tint, modifier = Modifier.size(26.dp))
+        }
+        if (canSteer) {
+            GlassDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                SendModeMenuItem(
+                    title = stringResource(R.string.chat_steer),
+                    detail = stringResource(R.string.send_steer_detail),
+                    selected = true,
+                    onClick = {
+                        menu = false
+                        onSend()
+                    },
+                )
+                SendModeMenuItem(
+                    title = stringResource(R.string.action_queue),
+                    detail = stringResource(R.string.send_queue_detail),
+                    selected = false,
+                    onClick = {
+                        menu = false
+                        onQueue()
+                    },
+                )
+            }
+        }
     }
+}
+
+@Composable
+private fun SendModeMenuItem(title: String, detail: String, selected: Boolean, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    color = Palette.TextPrimary,
+                    maxLines = 1,
+                )
+                Text(
+                    detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        trailingIcon = if (selected) {
+            { Icon(Icons.Rounded.Check, contentDescription = null, tint = LocalAccent.current.soft, modifier = Modifier.size(18.dp)) }
+        } else null,
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        modifier = Modifier.widthIn(min = 236.dp, max = 280.dp),
+    )
 }
 
 @Composable

@@ -492,7 +492,7 @@ class ChatEngine(
                     )
                     save(flow, updatedQueue)
                     flow.value.messages.lastOrNull { it.role == Role.Assistant }?.let { reply ->
-                        updateMessage(sessionId, reply.id) { it.copy(steeringInputs = it.steeringInputs + (item.id to item.text)) }
+                        updateMessage(sessionId, reply.id) { it.copy(steeringInputs = it.steeringInputs + (item.id to SteeredInput(item.text))) }
                     }
                 }
                 LiveDelivery.Accepted
@@ -552,9 +552,16 @@ class ChatEngine(
         flow.update { it.copy(followUps = queue, followUpError = error, queuedImages = it.queuedImages - done) }
     }
 
-    fun queueFollowUp(sessionId: String, text: String): Boolean {
+    fun queueFollowUp(sessionId: String, text: String): Boolean = submitFollowUp(sessionId, text, steer = false)
+
+    /**
+     * Submits a text follow-up while a turn is running or a queue is held. When [steer] is true and nothing is
+     * already waiting in line, it steers the active run right away; otherwise it waits in the queue.
+     */
+    fun submitFollowUp(sessionId: String, text: String, steer: Boolean): Boolean {
         val flow = conversations[sessionId] ?: return false
         if (text.isBlank() || (!flow.value.isBusy && flow.value.followUps.isEmpty)) return false
+        if (steer && tryStartSteer(flow, text, emptyList())) return true
         save(flow, flow.value.followUps.enqueue("fu-" + UUID.randomUUID(), text), flow.value.followUpError)
         return true
     }
@@ -563,9 +570,23 @@ class ChatEngine(
      * Puts a message with photos or files in line. The photos are on disk first, so a restart keeps the message whole.
      * False leaves nothing behind, and the caller keeps its draft. When the turn ended meanwhile, the message goes out.
      */
-    suspend fun queueFollowUp(sessionId: String, text: String, images: List<PreparedImage>, files: List<QueuedFile>): Boolean {
+    suspend fun queueFollowUp(sessionId: String, text: String, images: List<PreparedImage>, files: List<QueuedFile>): Boolean =
+        submitFollowUp(sessionId, text, images, files, steer = false)
+
+    /**
+     * Submits a follow-up that may carry photos or uploaded files. When [steer] is true, there are no inline photos,
+     * and nothing is already waiting in line, it steers the active run directly; otherwise it queues in order.
+     */
+    suspend fun submitFollowUp(
+        sessionId: String,
+        text: String,
+        images: List<PreparedImage>,
+        files: List<QueuedFile>,
+        steer: Boolean,
+    ): Boolean {
         val flow = conversations[sessionId] ?: return false
-        if (!flow.value.isBusy && flow.value.followUps.isEmpty) return false
+        if ((text.isBlank() && images.isEmpty() && files.isEmpty()) || (!flow.value.isBusy && flow.value.followUps.isEmpty)) return false
+        if (steer && images.isEmpty() && tryStartSteer(flow, text, files)) return true
         val photos = store?.images(sessionId)
         val named = images.associateBy { "img-" + UUID.randomUUID() }
         var queued = false
@@ -584,6 +605,26 @@ class ChatEngine(
         }
         val now = flow.value
         if (!now.isBusy && !now.followUps.stopped && now.followUpError == null && now.followUps.admitting == null) sendFollowUps(sessionId)
+        return true
+    }
+
+    private fun tryStartSteer(flow: MutableStateFlow<Conversation>, text: String, files: List<QueuedFile>): Boolean {
+        val sessionId = flow.value.sessionId
+        val turn = turns[sessionId] ?: return false
+        val runId = turn.runId?.takeIf { turn.usesRuns && !turn.stopRequested } ?: return false
+        val current = flow.value
+        if (current.messages.lastOrNull()?.approval != null) return false
+        val queue = current.followUps
+        if (queue.waiting.isNotEmpty() || queue.admitting != null || queue.stopped || current.followUpError != null) return false
+        val id = "fu-" + UUID.randomUUID()
+        val queued = queue.enqueue(id, text, emptyList(), files)
+        if (queued === queue) return false
+        val started = queued.beginSteer(id, runId) ?: return false
+        save(flow, started)
+        scope.launch {
+            steer(flow, turn.client, started.items.first { it.id == id })
+            if (conversations[sessionId] === flow && turns[sessionId] == null) settle(flow, turn.client)
+        }
         return true
     }
 
@@ -614,15 +655,18 @@ class ChatEngine(
     private val steering = mutableSetOf<String>()
 
     private suspend fun steer(flow: MutableStateFlow<Conversation>, client: HermesApi, item: QueuedFollowUp) {
+        if (flow.value.followUps.items.none { it.id == item.id && it.state == QueuedFollowUp.State.Steering }) return
         if (!steering.add(item.id)) return
         try {
-            val receipt = client.steerReceipt(requireNotNull(item.steeredRun), item.text, item.id)
+            val receipt = client.steerReceipt(requireNotNull(item.steeredRun), item.steerInput, item.id)
             val queue = flow.value.followUps
             if (receipt == null) save(flow, queue.steerRefused(item.id), FollowUpNotice.Refused)
             else {
                 save(flow, queue.steerAccepted(item.id, receipt.inputId))
                 flow.value.messages.lastOrNull { it.role == Role.Assistant }?.let { reply ->
-                    updateMessage(flow.value.sessionId, reply.id) { it.copy(steeringInputs = it.steeringInputs + (item.id to item.text)) }
+                    updateMessage(flow.value.sessionId, reply.id) {
+                        it.copy(steeringInputs = it.steeringInputs + (item.id to SteeredInput(item.text, item.files.map { f -> f.ref })))
+                    }
                 }
             }
         } catch (e: CancellationException) {
@@ -751,7 +795,8 @@ class ChatEngine(
             return
         }
         // Reattach to the known run without admitting a second question.
-        val accepted = queue.items.filter { it.state == QueuedFollowUp.State.Steered }.associate { it.id to it.text }
+        val accepted = queue.items.filter { it.state == QueuedFollowUp.State.Steered }
+            .associate { it.id to SteeredInput(it.text, it.files.map { f -> f.ref }) }
         val assistant = UiMessage(nextLocalId(), Role.Assistant, state = MessageState.Streaming,
             startedAtMs = System.currentTimeMillis(), steeringInputs = accepted).withApproval(status.approval, System.currentTimeMillis())
         val question = flow.value.messages.lastOrNull { it.role == Role.User }
@@ -1210,6 +1255,15 @@ class ChatEngine(
                         if (event !is AgentEvent.RunStarted || event.runId.isNullOrBlank() || event.sessionId != sessionId) {
                             throw IOException("Unexpected Live image receipt")
                         }
+                        if (!recordAdmission(turn, event.runId)) {
+                            sawTerminal = true
+                            return@takeWhile false
+                        }
+                    }
+                    if (turn.batch == null && live == null && settings.harness == Harness.Booper && turn.runId == null &&
+                        event is AgentEvent.RunStarted && !event.runId.isNullOrBlank() &&
+                        (event.sessionId == null || event.sessionId == sessionId)) {
+                        turn.keepsPhotoRuns = true
                         if (!recordAdmission(turn, event.runId)) {
                             sawTerminal = true
                             return@takeWhile false

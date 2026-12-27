@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import nl.bartvandermeeren.dudan.chat.BusySendMode
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.SkillTags
@@ -226,11 +227,16 @@ fun ChatPane(
         }
 
         key(conversation.sessionId) {
+            val canSteerRun = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true
+            val canSteerDraft = vm.replay == null && conversation.isBusy && canSteerRun &&
+                conversation.followUps.waiting.isEmpty() && conversation.followUps.admitting == null &&
+                !conversation.followUps.stopped && conversation.followUpError == null &&
+                vm.attachments.none { it.file == null }
             FollowUpStrip(
                 queue = conversation.followUps,
                 images = conversation.queuedImages,
                 busy = conversation.isBusy,
-                canSteer = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true,
+                canSteer = canSteerRun,
                 onDismissFailed = vm::dismissFailedBatch,
                 error = conversation.followUpError,
                 checking = conversation.checkingQueue,
@@ -296,8 +302,10 @@ fun ChatPane(
                 onRemoveAttachment = vm::removeAttachment,
                 busy = conversation.isBusy || (vm.preparingSend && !vm.freezingReplay),
                 queueEnabled = replay == null && (conversation.isBusy || !conversation.followUps.isEmpty),
+                canSteer = canSteerDraft,
                 onAddClick = { showAddMenu = true },
-                onSend = vm::send,
+                onSend = { vm.send() },
+                onQueue = { vm.send(mode = BusySendMode.Queue) },
                 onStop = { if (conversation.isBusy) confirmStop = true else vm.stop() },
                 modifier = Modifier
                     .align(Alignment.CenterHorizontally)
@@ -553,7 +561,7 @@ private fun MessageList(
                             onReview = vm::reviewBackground.takeIf { message.id == reviewId },
                         )
                         Role.Assistant -> {
-                            message.steeringInputs.forEach { (id, text) ->
+                            message.steeringInputs.forEach { (id, steered) ->
                                 Text(
                                     stringResource(Res.string.followup_sent),
                                     color = Palette.TextSecondary,
@@ -562,7 +570,7 @@ private fun MessageList(
                                     textAlign = TextAlign.End,
                                 )
                                 UserMessageItem(
-                                    UiMessage(id, Role.User, text),
+                                    UiMessage(id, Role.User, steered.text, files = steered.files),
                                     skillSlugs = skillSlugs,
                                     sourceId = message.id,
                                 )

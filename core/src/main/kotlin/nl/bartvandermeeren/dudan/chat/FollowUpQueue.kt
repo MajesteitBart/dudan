@@ -2,6 +2,7 @@ package nl.bartvandermeeren.dudan.chat
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
+import nl.bartvandermeeren.dudan.data.AttachmentNotes
 import nl.bartvandermeeren.dudan.data.FileRef
 
 /*
@@ -40,8 +41,10 @@ data class QueuedFollowUp(
 
     val cancellable: Boolean get() = state == State.Queued
     val hasAttachments: Boolean get() = images.isNotEmpty() || files.isNotEmpty()
-    /** A running turn only takes text. */
-    val steerable: Boolean get() = state == State.Queued && !hasAttachments
+    /** Inline photos need the chat stream; text and already-uploaded files can steer a running turn. */
+    val steerable: Boolean get() = state == State.Queued && images.isEmpty()
+    /** The text sent to the steer endpoint, including notes for uploaded files. */
+    val steerInput: String get() = AttachmentNotes.compose(text, files.map { it.ref })
 }
 
 /** The run and the exact batch awaiting admission survive a process restart, separately per account. */
@@ -97,13 +100,13 @@ data class FollowUpQueue(
         var pending = "\n" + pendingSteer.orEmpty() + "\n"
         val next = items.mapNotNull { item ->
             if (item.steeredRun != runId || item.state != QueuedFollowUp.State.Steered) return@mapNotNull item
-            val needle = "\n" + item.text + "\n"
+            val needle = "\n" + item.steerInput + "\n"
             val unused = if (taken != null && item.inputId != null) {
                 !(taken[item.inputId] ?: return@mapNotNull item)
             } else pending.contains(needle)
             if (!unused) return@mapNotNull null
             pending = pending.replaceFirst(needle, "\n")
-            QueuedFollowUp(item.id, item.text)
+            QueuedFollowUp(item.id, item.text, files = item.files)
         }
         return copy(items = next)
     }

@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.ui.extras.TaskDetails
+import nl.bartvandermeeren.dudan.chat.BusySendMode
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.SkillTags
@@ -217,11 +218,16 @@ fun ChatPane(
         }
 
         androidx.compose.runtime.key(conversation.sessionId) {
+            val canSteerRun = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true
+            val canSteerDraft = conversation.isBusy && canSteerRun &&
+                conversation.followUps.waiting.isEmpty() && conversation.followUps.admitting == null &&
+                !conversation.followUps.stopped && conversation.followUpError == null &&
+                vm.attachments.none { it.file == null }
             FollowUpStrip(
                 queue = conversation.followUps,
                 images = conversation.queuedImages,
                 busy = conversation.isBusy,
-                canSteer = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true,
+                canSteer = canSteerRun,
                 onDismissFailed = vm::dismissFailedBatch,
                 error = conversation.followUpError,
                 checking = conversation.checkingQueue,
@@ -259,10 +265,12 @@ fun ChatPane(
                 voiceText = voiceText,
                 busy = conversation.isBusy || vm.preparingSend,
                 queueEnabled = conversation.isBusy || !conversation.followUps.isEmpty,
+                canSteer = canSteerDraft,
                 onAddClick = { showAddMenu = true },
                 onMicClick = actions.onMic,
                 onStopListening = actions.onStopListening,
                 onSend = { if (listening) actions.onSendWhileListening() else vm.send() },
+                onQueue = { vm.send(mode = BusySendMode.Queue) },
                 onStop = { if (conversation.isBusy) confirmStop = true else vm.stop() },
                 onLiveClick = null,
                 modifier = Modifier
@@ -491,7 +499,7 @@ private fun MessageList(
                             onReview = vm::reviewBackground.takeIf { message.id == reviewId },
                         )
                         Role.Assistant -> {
-                            message.steeringInputs.forEach { (id, text) ->
+                            message.steeringInputs.forEach { (id, steered) ->
                                 Text(
                                     stringResource(R.string.followup_sent),
                                     color = Palette.TextSecondary,
@@ -499,8 +507,14 @@ private fun MessageList(
                                     modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
                                     textAlign = androidx.compose.ui.text.style.TextAlign.End,
                                 )
-                                UserMessageItem(nl.bartvandermeeren.dudan.chat.UiMessage(id, Role.User, text),
-                                    skillSlugs = skillSlugs, sourceId = message.id)
+                                UserMessageItem(nl.bartvandermeeren.dudan.chat.UiMessage(id, Role.User, steered.text, files = steered.files),
+                                    skillSlugs = skillSlugs, sourceId = message.id,
+                                    onVideo = { file ->
+                                        preview(Media.Video(file.name) {
+                                            val account = nl.bartvandermeeren.dudan.data.PushWakes.accountOf(settings.server)
+                                            vm.videos.find(account, conversation.sessionId, file.path)?.let(android.net.Uri::fromFile)
+                                        })
+                                    })
                             }
                             AssistantMessageItem(
                                 message = message,

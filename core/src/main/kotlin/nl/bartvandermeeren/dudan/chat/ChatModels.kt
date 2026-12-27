@@ -33,6 +33,12 @@ data class ImageRef(val source: String)
  */
 data class ScheduledLabel(val title: String?, val atMs: Long?, val jobId: String? = null)
 
+/** A steering message accepted into a reply, with any uploaded files that came with it. */
+data class SteeredInput(val text: String, val files: List<FileRef> = emptyList())
+
+/** What tapping Send does while a reply is already running. */
+enum class BusySendMode { Steer, Queue }
+
 data class UiMessage(
     val id: String,
     val role: Role,
@@ -62,7 +68,7 @@ data class UiMessage(
     /** Set on a scheduled task's result. It is no turn's answer: see HistoryMapper. */
     val scheduled: ScheduledLabel? = null,
     /** Steering inputs accepted for this reply, keyed by local input ID. */
-    val steeringInputs: Map<String, String> = emptyMap(),
+    val steeringInputs: Map<String, SteeredInput> = emptyMap(),
     private val waitingSince: Long? = null,
     private val waitedMs: Long = 0,
 ) {

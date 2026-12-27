@@ -422,6 +422,9 @@
     <string name="followup_send_failed">Bewaard. Probeer dezelfde verzending opnieuw. Nieuwe berichten wachten.</string>
     <string name="action_queue">Wachtrij</string>
     <string name="action_queue_description">Bericht in de wachtrij zetten</string>
+    <string name="send_choose_mode">Kies hoe je verstuurt</string>
+    <string name="send_steer_detail">Stuur mee met dit antwoord</string>
+    <string name="send_queue_detail">Verstuur na dit antwoord</string>
     <string name="followup_header_waiting">Na dit antwoord</string>
     <string name="followup_header_stopped">Nog niet verstuurd</string>
     <string name="followup_steer">Nu toevoegen</string>

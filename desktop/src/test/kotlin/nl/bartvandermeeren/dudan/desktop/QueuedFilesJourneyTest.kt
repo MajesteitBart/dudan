@@ -152,8 +152,8 @@ class QueuedFilesJourneyTest {
             queued(4)
             shot("queued-files-$tag")
             assertTrue(count(photoLabel) >= 1)
-            // Only text can join the running turn.
-            assertEquals(listOf(false, true, false, false), vm.conversation.value.followUps.waiting.map { it.steerable })
+            // Inline photos stay in the queue; text and uploaded documents can join the running turn.
+            assertEquals(listOf(false, true, true, false), vm.conversation.value.followUps.waiting.map { it.steerable })
             onAllNodesWithContentDescription(cancel, substring = true).onLast().performClick()
             shot("queued-remove-$tag")
             onNodeWithText(remove).performClick()

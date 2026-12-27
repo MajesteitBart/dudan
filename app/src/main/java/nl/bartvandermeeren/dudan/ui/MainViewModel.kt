@@ -45,6 +45,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.appContainer
+import nl.bartvandermeeren.dudan.chat.BusySendMode
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.ChatFiling
 import nl.bartvandermeeren.dudan.chat.Conversation
@@ -454,7 +455,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** The send that is waiting for uploads or encoding photos; Stop cancels it. */
     private var pendingSend: Job? = null
 
-    fun send(textOverride: String? = null) {
+    fun send(textOverride: String? = null, mode: BusySendMode = BusySendMode.Steer) {
         if (pendingPickerCount > 0) {
             _notices.trySend(Notice(R.string.file_metadata_pending))
             return
@@ -473,9 +474,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (text.isEmpty() && picked.isEmpty()) return
         if (preparingSend) return
         fun waits() = engine.conversation(sessionId).value.let { it.isBusy || !it.followUps.isEmpty }
-        // A follow-up waits in the chat's queue; the draft clears only once it is in line.
+        // A follow-up steers the running turn by default, or waits in line when queued; the draft clears once accepted.
         if (picked.isEmpty() && waits()) {
-            if (engine.queueFollowUp(sessionId, text)) accepted()
+            if (engine.submitFollowUp(sessionId, text, steer = mode != BusySendMode.Queue)) accepted()
             return
         }
         if (!waits()) speaker.stop()
@@ -524,7 +525,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val queue = waits()
                 val taken = if (queue) {
                     val ids = picked.filter { it.file != null }.map { uploadIds[it.id]?.id }
-                    engine.queueFollowUp(sessionId, text, images, files.zip(ids) { ref, id -> QueuedFile(ref, id) })
+                    engine.submitFollowUp(
+                        sessionId,
+                        text,
+                        images,
+                        files.zip(ids) { ref, id -> QueuedFile(ref, id) },
+                        steer = mode != BusySendMode.Queue,
+                    )
                 } else engine.send(sessionId, text, images, files)
                 if (!taken && queue) _notices.trySend(Notice(R.string.followup_save_failed))
                 if (taken) {

@@ -430,6 +430,9 @@
     <string name="followup_send_failed">Saved. Retry uses the same request. New messages wait.</string>
     <string name="action_queue">Queue</string>
     <string name="action_queue_description">Queue this message for later</string>
+    <string name="send_choose_mode">Choose how to send</string>
+    <string name="send_steer_detail">Add to the current reply</string>
+    <string name="send_queue_detail">Send after the current reply</string>
     <string name="followup_header_waiting">After this reply</string>
     <string name="followup_header_stopped">Not sent yet</string>
     <string name="followup_steer">Add now</string>

@@ -53,6 +53,7 @@ class QueuedAttachmentsTest {
     private val scopes = mutableListOf<CoroutineScope>()
     private lateinit var settings: AppSettings
     private val turns = CopyOnWriteArrayList<Triple<String, String?, String>>()
+    private val steers = CopyOnWriteArrayList<Triple<String, String?, String>>()
     private val finish = CountDownLatch(1)
 
     private val photo = PreparedImage.of(byteArrayOf(-1, -40, -1, 1, 2, 3))
@@ -96,7 +97,10 @@ class QueuedAttachmentsTest {
         .setBody(events.joinToString("") { "data: $it\n\n" })
 
     /** The first turn runs until [finish]. [refuse] can answer a later turn instead of admitting it. */
-    private fun serve(refuse: (Int) -> MockResponse? = { null }) {
+    private fun serve(
+        refuse: (Int) -> MockResponse? = { null },
+        steerTaken: (Int) -> Boolean = { true },
+    ) {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path!!.substringBefore('?')
@@ -109,11 +113,21 @@ class QueuedAttachmentsTest {
                         if (path == "/v1/runs") MockResponse().setBody("""{"run_id":"r$n"}""")
                         else sse("""{"event":"run.started","run_id":"r$n","session_id":"$session"}""", """{"event":"run.completed","output":"answer $n"}""")
                     }
+                    path == "/v1/runs/r1/steer" -> {
+                        val raw = request.body.readUtf8()
+                        steers += Triple(path, request.getHeader("Idempotency-Key"), raw)
+                        val idx = steers.size
+                        MockResponse().setBody("""{"accepted":true,"run_id":"r1","input_id":"in-$idx"}""")
+                    }
                     path == "/v1/runs/r1/events" -> {
                         finish.await(8, TimeUnit.SECONDS)
                         sse("""{"event":"run.completed","output":"answer 1"}""")
                     }
                     path.endsWith("/events") -> sse("""{"event":"run.completed","output":"answer ${path.split("/")[3].drop(1)}"}""")
+                    path == "/v1/runs/r1" -> {
+                        val list = steers.indices.joinToString(",") { i -> """{"input_id":"in-${i + 1}","taken":${steerTaken(i + 1)}}""" }
+                        MockResponse().setBody("""{"run_id":"r1","status":"completed","steers":[$list]}""")
+                    }
                     path.startsWith("/v1/runs/") -> MockResponse().setBody("""{"run_id":"${path.split("/")[3]}","status":"completed"}""")
                     path.endsWith("/messages") -> MockResponse().setBody("""{"session_id":"$session","data":[]}""")
                     path == "/api/sessions" && request.method == "GET" -> MockResponse().setBody("""{"data":[]}""")
@@ -143,12 +157,15 @@ class QueuedAttachmentsTest {
     private suspend fun ChatEngine.waitFor(id: String, answer: String) =
         withTimeout(8000) { conversation(id).first { !it.isBusy && it.messages.lastOrNull()?.text == answer } }
 
-    @Test fun eachMessageKeepsItsOwnFilesAndTextNeverSteersThem() {
+    @Test fun eachMessageKeepsItsOwnFilesAndPhotosNeverSteer() {
         val queue = FollowUpQueue().enqueue("a", "one").enqueue("b", "two").enqueue("c", "", images = listOf(QueuedImage("p")))
             .enqueue("d", "read this", files = listOf(pdf)).enqueue("e", "three").enqueue("f", " ")
         assertEquals(5, queue.items.size)
         assertNull(queue.beginSteer("c", "run"))
-        assertNull(queue.beginSteer("d", "run"))
+        val steeredFile = queue.beginSteer("d", "run")!!
+        assertTrue("/files/plan.pdf" in steeredFile.items.first { it.id == "d" }.steerInput)
+        val returned = steeredFile.steerAccepted("d", "in-d").runEnded("run", null, mapOf("in-d" to false))
+        assertEquals(listOf(pdf), returned.items.first { it.id == "d" }.files)
         val batches = generateSequence(queue.drain()) { it.first.drain() }.map { it.second }.toList()
         assertEquals(listOf("one\ntwo", "", "read this", "three"), batches.map { it.text })
         assertEquals(listOf(0, 1, 0, 0), batches.map { it.images.size })
@@ -156,6 +173,100 @@ class QueuedAttachmentsTest {
         assertEquals(4, batches.map { it.idempotencyKey }.toSet().size)
         val old = Json.decodeFromString<FollowUpQueue>("""{"items":[{"id":"x","text":"kept"}],"runId":"r"}""")
         assertEquals("kept", old.waiting.single().text)
+    }
+
+    @Test fun directSteerSendsTextAndFilesImmediatelyAndFallsBackForPhotosAndQueuedOrder() = runBlocking {
+        serve(steerTaken = { it == 1 })
+        val engine = engine()
+        val id = engine.busyChat()
+        // Plain text steers immediately while queue is empty.
+        assertTrue(withContext(dispatcher) { engine.submitFollowUp(id, "make it shorter", steer = true) })
+        withTimeout(8000) { engine.conversation(id).first { it.messages.last().steeringInputs.values.any { s -> s.text == "make it shorter" } } }
+        assertTrue(engine.conversation(id).value.followUps.waiting.isEmpty())
+        // An uploaded document can also steer immediately; when the model misses it, it returns to the queue with its file.
+        assertTrue(withContext(dispatcher) { engine.submitFollowUp(id, "use this", emptyList(), listOf(pdf), steer = true) })
+        withTimeout(8000) { engine.conversation(id).first { it.messages.last().steeringInputs.values.any { s -> s.files == listOf(pdf.ref) } } }
+        assertEquals(2, steers.size)
+        assertTrue("make it shorter" in steers[0].third)
+        assertTrue("use this" in steers[1].third && "/files/plan.pdf" in steers[1].third)
+        // An inline photo falls back to queue, and text after it queues behind it instead of jumping ahead.
+        assertTrue(withContext(dispatcher) { engine.submitFollowUp(id, "look", listOf(photo), emptyList(), steer = true) })
+        assertTrue(withContext(dispatcher) { engine.submitFollowUp(id, "about that photo", steer = true) })
+        assertEquals(2, steers.size)
+        assertEquals(listOf("look", "about that photo"), engine.conversation(id).value.followUps.waiting.map { it.text })
+
+        finish.countDown()
+        engine.waitFor(id, "answer 4")
+        val stream = "/api/sessions/$id/chat/stream"
+        // Turn 1: initial question. Turn 2: returned PDF steer. Turn 3: queued photo. Turn 4: queued text behind photo.
+        assertEquals(listOf("/v1/runs", "/v1/runs", stream, "/v1/runs"), turns.map { it.first })
+        assertTrue("use this" in turns[1].third && "/files/plan.pdf" in turns[1].third)
+        assertTrue(photo.dataUrl in turns[2].third && "look" in turns[2].third)
+        assertTrue("about that photo" in turns[3].third)
+    }
+
+    @Test fun directPhotoTurnOnBooperCanBeSteered() = runBlocking {
+        // Stream run.started immediately, then hold the photo stream open until finish is counted down.
+        val started = CountDownLatch(1)
+        val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        http.executor = Executors.newCachedThreadPool()
+        http.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val session = path.split("/").getOrNull(3)
+            when {
+                path.endsWith("/chat/stream") -> {
+                    ex.requestBody.readBytes()
+                    ex.responseHeaders.add("Content-Type", "text/event-stream")
+                    ex.sendResponseHeaders(200, 0)
+                    ex.responseBody.use { out ->
+                        out.write(("""data: {"event":"run.started","run_id":"r1","session_id":"$session"}""" + "\n\n").toByteArray())
+                        out.flush()
+                        started.countDown()
+                        finish.await(8, TimeUnit.SECONDS)
+                        out.write(("""data: {"event":"run.completed","output":"photo answer"}""" + "\n\n").toByteArray())
+                        out.flush()
+                    }
+                }
+                path == "/v1/runs/r1/steer" -> {
+                    val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+                    steers += Triple(path, ex.requestHeaders.getFirst("Idempotency-Key"), raw)
+                    val body = """{"accepted":true,"run_id":"r1","input_id":"in-1"}""".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                path == "/v1/runs/r1" -> {
+                    val body = """{"run_id":"r1","status":"completed","steers":[{"input_id":"in-1","taken":true}]}""".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                else -> {
+                    val body = "{}".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+            }
+        }
+        http.start()
+        try {
+            settings = settings.copy(serverUrl = "http://127.0.0.1:${http.address.port}")
+            val engine = engine()
+            val id = withContext(dispatcher) { engine.startNew().also { engine.send(it, "check this", images = listOf(photo)) } }
+            assertTrue(started.await(4, TimeUnit.SECONDS))
+            withTimeout(8000) { engine.conversation(id).first { it.activeRunId == "r1" } }
+            assertTrue(withContext(dispatcher) { engine.submitFollowUp(id, "check the corner", steer = true) })
+            withTimeout(8000) { engine.conversation(id).first { it.messages.last().steeringInputs.values.any { s -> s.text == "check the corner" } } }
+            assertEquals(1, steers.size)
+            assertTrue("check the corner" in steers.single().third)
+            finish.countDown()
+            engine.waitFor(id, "photo answer")
+            withTimeout(8000) { engine.conversation(id).first { it.followUps.isEmpty && !it.checkingQueue } }
+            Unit
+        } finally {
+            http.stop(0)
+        }
     }
 
     @Test fun photosAndFilesGoOutInOrderOnceAfterTheAnswer() = runBlocking {
