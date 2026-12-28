@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.data
 
 import java.time.ZoneId
+import nl.bartvandermeeren.dudan.chat.ChatSubject
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -40,6 +41,9 @@ data class SessionListing(
     val titlesPending: Boolean = false,
 )
 
+/** Older Clarks call the heartbeat task by its id. Only what the app shows changes, never the task. */
+fun scheduledName(name: String?): String? = if (name == "heartbeat") "Heartbeat" else name
+
 /** A chat in the drawer. [jobId] is set on a chat Clark made for a scheduled task's results; Hermes sends none. */
 data class SessionSummary(
     val id: String,
@@ -57,19 +61,46 @@ data class SessionSummary(
     val runCount: Int? = null,
     /** The project the server filed this chat under. Null when it files none, or found no match. */
     val project: String? = null,
+    /** The relay made [title]. A better one may still replace it, unlike a name the user chose. */
+    val generated: Boolean = false,
+    /** What the chat turned out to be about, when its first message is only a greeting. The app finds this itself. */
+    val subject: String? = null,
 ) {
-    // A server or manual title always wins. The preview can be the beginning of a
-    // structured annotation request, including bundle ids and tool instructions.
-    val displayTitle: String
+    /**
+     * Nobody named this chat: it has no name, or the server filled in a stock one or the start of the first question.
+     * Booper only sends names somebody chose, so there even "Ok" stays.
+     */
+    private val unnamed: Boolean
         get() {
-            val label = title?.let(AttachmentNotes::clean)?.trim().orEmpty()
-            if (label.isNotEmpty() && !annotationHeader.matches(label)) return label
-            val text = preview?.let(AttachmentNotes::clean)?.trim().orEmpty()
-            if (annotationHeader.matches(text.substringBefore('\n').trim()) || annotationHeader.matches(label)) {
-                return annotationNote.find(text)?.groupValues?.get(1)?.trim()?.take(70) ?: "AnnotateThis"
-            }
-            return text.lineSequence().first().trim().take(80)
+            val name = title?.trim().orEmpty()
+            return name.isEmpty() || annotationHeader.matches(name) || (source != "dudan" && jobId == null && (ChatSubject.isStock(name) ||
+                (name.length == 40 && preview?.trimStart()?.startsWith(name, ignoreCase = true) == true) ||
+                (ChatSubject.isVague(name) && firstWords.equals(name, ignoreCase = true))))
         }
+
+    private val firstWords: String get() = preview?.let(AttachmentNotes::clean)?.trim().orEmpty()
+
+    /** The one name every list, header and search result shows. */
+    val displayTitle: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val label = title?.let(AttachmentNotes::clean)?.trim().orEmpty()
+        val text = firstWords
+        when {
+            jobId != null && label.isNotEmpty() && !annotationHeader.matches(label) -> scheduledName(label)!!
+            !unnamed && label.isNotEmpty() -> label
+            // The preview can be the beginning of a structured annotation request, including bundle ids and tool instructions.
+            annotationHeader.matches(text.substringBefore('\n').trim()) || annotationHeader.matches(label) ->
+                annotationNote.find(text)?.groupValues?.get(1)?.let { ChatSubject.of(it) ?: it.trim().take(70) } ?: "AnnotateThis"
+            jobId != null -> text.lineSequence().first().trim().take(80)
+            else -> ChatSubject.of(text) ?: subject ?: label.ifEmpty { text.lineSequence().first().trim().take(80) }
+        }
+    }
+
+    /** So far this chat only shows a greeting, so its next messages have to say what it is about. */
+    val needsSubject: Boolean
+        get() = jobId == null && subject == null && unnamed && firstWords.let { !it.startsWith("<annotated_") && ChatSubject.of(it) == null }
+
+    /** What a search looks through besides the name: all of the first message the server lists. */
+    val searchText: String? get() = firstWords.takeIf { it.isNotEmpty() && !it.startsWith("<annotated_") }
 
     val displayPreview: String?
         get() {
@@ -98,6 +129,7 @@ data class SessionSummary(
                 runCount = o.int("run_count"),
                 jobId = o.str("job_id")?.takeIf { it.isNotBlank() },
                 project = o.str("project")?.trim()?.takeIf { it.isNotEmpty() },
+                generated = o.bool("title_generated") ?: false,
             )
         }
     }
@@ -399,6 +431,9 @@ data class JobInfo(
     val running: Boolean = false,
     val settings: TaskSettings? = null,
 ) {
+    /** The name to show. [name] stays as the server has it, so saving the task never renames it. */
+    val displayName: String get() = scheduledName(name) ?: name
+
     /** The zone whose clock the server runs this task's cron on, when it says and it's a zone Java knows. */
     val zoneId: ZoneId? get() = timezone?.let { runCatching { ZoneId.of(it) }.getOrNull() }
 

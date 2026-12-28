@@ -28,7 +28,7 @@ class InboxRowsTest {
         val long = "A long opening question ".repeat(9)
         val untitled = chat.copy(title = null, preview = long)
         assertNull(untitled.displayPreview)
-        assertEquals(long.take(80), untitled.displayTitle)
+        assertEquals("Long opening question A long opening", untitled.displayTitle)
         val video = chat.copy(title = null, preview = "<annotated_video>\nBundle: demo\n1. Move the controls up\n2. Fix the list")
         assertEquals("Move the controls up", video.displayTitle)
         assertNull(video.displayPreview)

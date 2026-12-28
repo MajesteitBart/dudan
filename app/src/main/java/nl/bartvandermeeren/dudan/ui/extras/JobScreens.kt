@@ -262,7 +262,7 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
             if (!historyOnly) BrowseFilters(listOf(R.string.browse_all, R.string.task_active, R.string.task_paused), filter) { filter = it }
             LazyColumn(Modifier.weight(1f), state = listState) {
                 items(jobs, key = { it.id }) { job ->
-                    DirectoryRow(job.name, job.id == (editing ?: focused?.id), text.summary(job, zone, today)) {
+                    DirectoryRow(job.displayName, job.id == (editing ?: focused?.id), text.summary(job, zone, today)) {
                         if (editing == null) focusedJob = job.id else if (editing != job.id) pendingJob = job.id
                     }
                 }
@@ -282,7 +282,7 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
             val chatId = selectedChat ?: job?.sessionId ?: available.firstOrNull { it.jobId == id }?.id
             val chat = chats[chatId]
             if (job != null || chat != null) {
-                TaskDetails(vm, settings, id, job?.name ?: chat?.displayTitle, chatId, chat?.jobId,
+                TaskDetails(vm, settings, id, job?.displayName ?: chat?.displayTitle, chatId, chat?.jobId,
                     summary = job, onDismiss = { selectedJob = null; selectedChat = null })
             }
         }
@@ -317,7 +317,7 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
                         Text(stringResource(label), Modifier.padding(24.dp), color = Palette.TextSecondary)
                     }
                     else -> key(id, chatId, focused) {
-                        TaskDetails(vm, settings, id, focused?.name ?: result?.displayTitle, chatId, chats[chatId]?.jobId,
+                        TaskDetails(vm, settings, id, focused?.displayName ?: result?.displayTitle, chatId, chats[chatId]?.jobId,
                             summary = focused, onDismiss = {}, inlineActions = {
                                 if (historyOnly) Text(stringResource(R.string.task_history), color = Palette.TextSecondary)
                                 if (focused != null) {
@@ -429,7 +429,7 @@ private fun JobCard(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(job.name, style = MaterialTheme.typography.titleMedium, color = Palette.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(job.displayName, style = MaterialTheme.typography.titleMedium, color = Palette.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
             val meta = listOfNotNull(
                 schedule,
                 nextRun?.takeIf { !paused }?.let { stringResource(R.string.job_next, it) },
@@ -668,7 +668,7 @@ private fun JobEditor(vm: MainViewModel, job: JobInfo?, targets: List<DeliveryTa
     if (confirmDelete && job != null) {
         GlassDialog(
             onDismissRequest = { confirmDelete = false },
-            title = { Text(stringResource(R.string.job_delete_title, job.name)) },
+            title = { Text(stringResource(R.string.job_delete_title, job.displayName)) },
             text = { Text(stringResource(R.string.job_delete_body)) },
             confirmButton = {
                 TextButton(onClick = { confirmDelete = false; delete() }) { Text(stringResource(R.string.delete), color = Palette.Danger) }

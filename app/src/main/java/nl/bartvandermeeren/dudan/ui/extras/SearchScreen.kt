@@ -31,6 +31,7 @@ import nl.bartvandermeeren.dudan.chat.matchesWords
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.LocalChatPanel
 import nl.bartvandermeeren.dudan.ui.Screen
+import nl.bartvandermeeren.dudan.ui.chat.chatName
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
@@ -173,8 +174,7 @@ fun SearchScreen(vm: MainViewModel, onBack: () -> Unit) {
                     false -> stringResource(R.string.inbox_snoozed)
                     null -> null
                 }
-                Result(Icons.Outlined.ChatBubbleOutline, chat.displayTitle.ifBlank { stringResource(R.string.untitled_chat) },
-                    listOfNotNull(folder, chat.preview?.takeIf { it != chat.displayTitle }).joinToString(" · ")) {
+                Result(Icons.Outlined.ChatBubbleOutline, chatName(vm, chat), folder) {
                     select { vm.openSession(chat.id) }
                 }
             }

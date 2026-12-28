@@ -25,6 +25,14 @@ function send(res, status, value) {
   res.end(JSON.stringify(value));
 }
 
+/** The only session change a phone may ask for. Pinning, archiving and deleting stay on the private host. */
+function newTitle(body) {
+  if (Object.keys(body).join() !== "title" || typeof body.title !== "string") return;
+  const title = body.title.trim();
+  // Booper cuts a longer name at 200. Refuse it here, so the phone never shows a name that was not saved.
+  if (title && title.length <= 200 && !/[\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/u.test(title)) return title;
+}
+
 function limiter() {
   const counts = new Map();
   let until = 0;
@@ -41,7 +49,7 @@ function limiter() {
 }
 
 export function relay({ apiKey, devices, port, file, sender, heartbeat, privateWake = false, waitMs = 45000,
-  placements, titleDevices = [], titles, skillRoot, skillFileDevices = [], taskPromptDevices = [], taskSettingsDevices = [], taskConfig,
+  placements, titleDevices = [], renameDevices = [], titles, skillRoot, skillFileDevices = [], taskPromptDevices = [], taskSettingsDevices = [], taskConfig,
   liveDevice, uploadDevices = [], taskDevices = [], skillDevices = [], desktopDevices = [], imageDevices = [] }) {
   if (sender && privateWake) throw new Error("Choose one notification transport");
   if (!apiKey || !Number.isInteger(port) || port < 1 || port > 65535 ||
@@ -49,6 +57,7 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
   const inbox = placements && placementStore(placements, apiKey);
   const store = wakeStore(file, sender, devices);
   const titleReaders = new Set(titleDevices);
+  const renameAllowed = new Set(renameDevices);
   // One outstanding request per paired phone. Reconnects see the same ID until acknowledged.
   const waiting = new Map();
   function next(device, res) {
@@ -109,19 +118,21 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
     const prompt = promptReaders.size && method === "GET" && /^\/v1\/task-prompts\/([\w-]{1,256})$/.exec(path);
     const resource = fileReaders.size && method === "GET" && /^\/v1\/skill-files\/([^/]{1,1800})$/.exec(path);
     const skill = resource || skillAllowed.size > 0 && method === "GET" && /^\/v1\/skills\/([^/]{1,1800})$/.exec(path);
-    if ("origin" in headers || !(live || placement || desktop || image || skill || prompt || summaries || fileRoute || listen || ack ||
+    const rename = renameAllowed.size > 0 && method === "PATCH" && /^\/api\/sessions\/([\w-]{1,256})$/.exec(path);
+    if ("origin" in headers || !(live || rename || placement || desktop || image || skill || prompt || summaries || fileRoute || listen || ack ||
         (Object.hasOwn(routes, method) && routes[method].test(path)))) return send(res, 404);
     const device = authenticate(headers, apiKey, devices);
     if (!device) return send(res, 401);
-    if ((live && device !== liveDevice) || (desktop && !desktopAllowed.has(device)) || (image && !imageAllowed.has(device))) return send(res, 404);
-    if ((live || desktop || image) && query !== undefined) return send(res, 400);
+    if ((live && device !== liveDevice) || (desktop && !desktopAllowed.has(device)) || (image && !imageAllowed.has(device)) ||
+        (rename && !renameAllowed.has(device))) return send(res, 404);
+    if ((live || desktop || image || rename) && query !== undefined) return send(res, 400);
     // Expanded Android viewers request detail, renew and a frame each second.
     if (live === "heartbeat" || live === "end" || live === "cancel") {
       // A heartbeat every 2.5 seconds must never consume the chat or hangup quota.
       if (!allow(live + ":" + device, live === "heartbeat" ? 90 : 30)) return send(res, 429);
     } else if (desktop) {
       if (!allow("desktop:" + device, 230)) return send(res, 429);
-    } else if (!allow("phone:" + device, 180) || (method === "POST" && !allow("write:" + device, 30))) return send(res, 429);
+    } else if (!allow("phone:" + device, 180) || ((method === "POST" || rename) && !allow("write:" + device, 30))) return send(res, 429);
     if (prompt) {
       if (!promptReaders.has(device)) return send(res, 404);
       if (query !== undefined) return send(res, 400);
@@ -194,9 +205,9 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
     const mediaHeaders = desktop ? desktopHeaders(apiKey, device, desktop, headers) : {};
     if (!mediaHeaders) return send(res, desktop === "frame" ? 403 : 400);
     let body;
-    if (method === "POST") {
-      const limit = live ? (live === "reference" ? 2 * 1024 * 1024 : 131072) : desktop ? 16384 : image ? 8 * 1024 * 1024 : 1024 * 1024;
-      if ((live || desktop || image) && headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") return send(res, 415);
+    if (method === "POST" || rename) {
+      const limit = rename ? 4096 : live ? (live === "reference" ? 2 * 1024 * 1024 : 131072) : desktop ? 16384 : image ? 8 * 1024 * 1024 : 1024 * 1024;
+      if ((live || desktop || image || rename) && headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") return send(res, 415);
       const chunks = [];
       let size = 0;
       for await (const chunk of req) {
@@ -209,6 +220,21 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
       if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400);
       if (live && !validLive(live, body, headers["idempotency-key"], imageAllowed.has(device))) return send(res, 400);
       if ((desktop && !validAction(desktop, body)) || (image && !validImages(body))) return send(res, 400);
+    }
+    if (rename) {
+      const title = newTitle(body);
+      if (!title) return send(res, 400);
+      const id = rename[1];
+      const found = await upstream(path, { signal: AbortSignal.timeout(10000) });
+      const { session } = found.ok ? await found.json() : (await found.body?.cancel(), {});
+      if (!found.ok && found.status !== 404) return send(res, 502);
+      // Only a chat this phone can already see in its list.
+      if (session?.id !== id || session.source !== "dudan" || session.archived) return send(res, 404);
+      const reply = await upstream(path, { method: "PATCH", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title }), signal: AbortSignal.timeout(10000) });
+      const saved = reply.ok ? (await reply.json()).session : await reply.body?.cancel();
+      if (saved?.id !== id || saved.title !== title) return send(res, reply.status === 404 ? 404 : 502);
+      return send(res, 200, { object: "hermes.session", session: { id, title } });
     }
     if (placement) return inbox.handle(device, body, (status, data) => send(res, status, data));
     if (path.startsWith("/v1/push/")) {
@@ -289,6 +315,10 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
         if (fileReaders.has(device)) endpoints.skill_file = { method: "GET", path: "/v1/skill-files/{name}" };
         endpoints.skill = { method: "GET", path: "/v1/skills/{name}" };
       }
+      if (renameAllowed.has(device) && Object.values(result.endpoints ?? {}).some(spec =>
+        spec.method === "PATCH" && /^\/api\/sessions\/\{\w+\}$/.test(spec.path))) {
+        endpoints.session_rename = { method: "PATCH", path: "/api/sessions/{session_id}" };
+      }
       if (promptReaders.has(device)) endpoints.task_prompt = { method: "GET", path: "/v1/task-prompts/{id}" };
       if (taskAllowed.has(device)) endpoints.task_summaries = { method: "GET", path: "/v1/task-summaries" };
       if (privateWake) endpoints.push_next = { method: "GET", path: "/v1/push/next" };
@@ -334,6 +364,7 @@ if (import.meta.main) {
     } : undefined,
     privateWake: env.DUDAN_PRIVATE_WAKE === "1",
     titleDevices: env.DUDAN_TITLE_DEVICES?.split(",").filter(Boolean),
+    renameDevices: env.DUDAN_RENAME_DEVICES?.split(",").filter(Boolean),
     titles: env.DUDAN_TITLE_HOME && env.DUDAN_TITLE_DB ?
       { file: env.DUDAN_TITLE_DB, generate: localTitleModel(env.DUDAN_TITLE_HOME),
         projects, classify: projects && localProjectModel(env.DUDAN_TITLE_HOME, projects) } : null,

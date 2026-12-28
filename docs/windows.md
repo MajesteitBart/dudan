@@ -6,14 +6,14 @@ dudan for Windows brings the same Hermes chats to a PC. It talks to Hermes the w
 
 ## What it does
 
-- Today shows a place to start a chat. The sidebar lists chats by title, or by their latest topic when the name says as little as “Hello”. Running chats come first, under Working. Your other chats follow by project, when a [paired relay](mobile-relay.md#file-chats-under-projects) files them, and scheduled tasks have their own section. Click a heading to close or open it. Make your own groups with **New group** in the list’s ⋯ menu, or right-click a chat and choose **Move to group**. Right-click a group’s heading to edit it. Groups stay on this PC. Snoozed and Settled close the list when they hold chats, and Settled keeps its sections closed until you open one. When the sidebar is closed, a dot signals an unread message in another chat. A new message brings a settled chat back. Snoozed chats return when their time is up.
+- Today shows a place to start a chat. The sidebar lists chats by a short title, the same one as above the chat and in search. A chat that opens with “Hello” gets its title once you say what it is about. A name you choose always stays. Running chats come first, under Working. Your other chats follow by project, when a [paired relay](mobile-relay.md#file-chats-under-projects) files them, and scheduled tasks have their own section. Click a heading to close or open it. Make your own groups with **New group** in the list’s ⋯ menu, or right-click a chat and choose **Move to group**. Right-click a group’s heading to edit it. Groups stay on this PC. Snoozed and Settled close the list when they hold chats, and Settled keeps its sections closed until you open one. When the sidebar is closed, a dot signals an unread message in another chat. A new message brings a settled chat back. Snoozed chats return when their time is up.
 - New chat sits at the bottom of the sidebar. The menu beside it opens Media, Skills, Tasks and Settings, and Chats returns you to your conversation.
 - Point at a reply, or move to it with Tab, to copy it or have it read aloud.
 - Right-click a chat to settle, reopen or snooze it. [Sync chat status](placement-sync.md) with Android through a paired relay. Read state stays on this PC.
 - The chat list refreshes when you return to the window and when replies arrive. Open **Chat list options** (three dots) to change the filter, sort or refresh manually.
 - The chat editor grows with your draft. Choose **Expand editor** for more room. Use **Formatting** for headings, lists, quotes, code and emphasis. Ctrl+B makes selected text bold and Ctrl+I adds italics. Ctrl+V keeps supported formatting from copied HTML. **Preview message** shows the result before you send the Markdown. Shift+Enter continues a list or starts a new line. Enter sends or queues the draft.
 - Click a link in a reply to open it, or right-click to copy its address. Obsidian links can open a note with `obsidian://open?vault=Example%20Vault&file=Meetings%2FDemo`. Use a vault name and a relative note path ending in `.md` or without an extension. Other Obsidian actions are blocked.
-- Select text in a message to cite it in a reply. Copy a thread link to refer to another chat, then use Back to return to the draft. Queue a follow-up while a reply is still streaming.
+- Select text in a message to cite it in a reply. Copy a thread link to refer to another chat, then use Back to return to the draft. Send while a reply is streaming to steer text or uploaded documents and videos directly, or long-press or right-click Send to choose **Queue** instead. Inline photos queue automatically and survive closing dudan.
 - Search across chats, skills and settings. Open Activity for ongoing work, Library for attachments and Scheduled tasks for the schedules your server shares.
 - Attach files from the picker, clipboard or a drop. Edit a draft image before sending and open photos or videos in the viewer.
 - Replies stream in with the agent's steps, and approval requests show Hermes' choices, the same cards as on the phone.
@@ -176,6 +176,13 @@ DUDAN_HOME=/tmp/dudan-dev ./gradlew :desktop:run       # connect to http://127.0
 
 ```
 ./gradlew :desktop:test -Pdudan.mock=http://127.0.0.1:8650
+```
+
+`QueuedFilesJourneyTest` queues photos, text and a document behind a running answer in English and Dutch, reopens dudan halfway, and follows a chat's title through the header, the list and search. It needs slower answers and the upload service, so give it a mock of its own:
+
+```
+MOCK_HOST=127.0.0.1 MOCK_LANG=en MOCK_RUN_DELAY_MS=5000 node tools/mock-hermes/server.mjs 8652 8655
+./gradlew :desktop:test --tests '*QueuedFilesJourneyTest' -Pdudan.mock=http://127.0.0.1:8652 -Pdudan.uploadMock=http://127.0.0.1:8655
 ```
 
 `chatListShortcutsAndTextSize` walks through the chat list (settle and snooze from a chat's menu, the groups, search), records a shortcut and has one refused, and changes the text size from Settings and from the keyboard, through the main window's own key handler.

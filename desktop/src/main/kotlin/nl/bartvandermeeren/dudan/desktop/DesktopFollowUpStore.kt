@@ -8,6 +8,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import nl.bartvandermeeren.dudan.chat.FollowUpImages
 import nl.bartvandermeeren.dudan.chat.FollowUpQueue
 import nl.bartvandermeeren.dudan.chat.FollowUpStore
 
@@ -74,7 +75,7 @@ class DesktopFollowUpStore(private val dir: File) : FollowUpStore {
     }
 
     @Synchronized
-    override fun write(sessionId: String, queue: FollowUpQueue) {
+    override fun write(sessionId: String, queue: FollowUpQueue): Boolean = runCatching {
         val k = key(sessionId)
         val next = if (queue.isEmpty && queue.runId == null) {
             stored.copy(queues = stored.queues - k)
@@ -82,25 +83,32 @@ class DesktopFollowUpStore(private val dir: File) : FollowUpStore {
             val encoded = json.encodeToString(FollowUpQueue.serializer(), queue)
             stored.copy(queues = stored.queues + (k to protect(encoded)))
         }
-        if (next != stored) {
-            stored = next
-            dirty = true
-            flush()
-        }
-    }
+        if (next == stored && !dirty) true else persist(next)
+    }.getOrDefault(false)
+
+    override fun images(sessionId: String) = FollowUpImages(
+        File(File(dir, "followup-photos"), key(sessionId)),
+        seal = { Crypt32Util.cryptProtectData(it) },
+        open = { runCatching { Crypt32Util.cryptUnprotectData(it) }.getOrNull() },
+    )
 
     @Synchronized
-    fun flush() {
-        if (!dirty) return
-        val snapshot = stored
-        runCatching {
-            dir.mkdirs()
-            val temp = File(dir, "followups.json.tmp")
+    fun flush(): Boolean = if (!dirty) true else persist(stored)
+
+    private fun persist(snapshot: Stored): Boolean = runCatching {
+        dir.mkdirs()
+        val temp = File(dir, "followups.json.tmp")
+        try {
             temp.writeText(json.encodeToString(Stored.serializer(), snapshot))
-            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            dirty = false
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (e: Exception) {
+            temp.delete()
+            throw e
         }
-    }
+        stored = snapshot
+        dirty = false
+        true
+    }.getOrDefault(false)
 
     private companion object {
         fun protect(plain: String): String =

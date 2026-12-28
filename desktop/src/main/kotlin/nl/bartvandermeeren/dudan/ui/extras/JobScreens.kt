@@ -275,7 +275,7 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(Modifier.fillMaxSize(), state = listState) {
                     items(jobs, key = { it.id }) { job ->
-                        DirectoryRow(job.name, job.id == (editing ?: focused?.id), text.summary(job, zone, today)) {
+                        DirectoryRow(job.displayName, job.id == (editing ?: focused?.id), text.summary(job, zone, today)) {
                             if (editing == null) focusedJob = job.id else if (editing != job.id) pendingJob = job.id
                         }
                     }
@@ -306,7 +306,7 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
                     vm,
                     settings,
                     id,
-                    job?.name ?: chat?.displayTitle,
+                    job?.displayName ?: chat?.displayTitle,
                     chatId,
                     chat?.jobId,
                     summary = job,
@@ -348,7 +348,7 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
                             vm,
                             settings,
                             id,
-                            focused?.name ?: result?.displayTitle,
+                            focused?.displayName ?: result?.displayTitle,
                             chatId,
                             chats[chatId]?.jobId,
                             summary = focused,
@@ -478,7 +478,7 @@ private fun JobCard(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(job.name, style = MaterialTheme.typography.titleMedium, color = Palette.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(job.displayName, style = MaterialTheme.typography.titleMedium, color = Palette.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
             val meta = listOfNotNull(
                 schedule,
                 nextRun?.takeIf { !paused }?.let { stringResource(Res.string.job_next, it) },
@@ -725,7 +725,7 @@ private fun JobEditor(
     if (confirmDelete && job != null) {
         GlassDialog(
             onDismissRequest = { confirmDelete = false },
-            title = { Text(stringResource(Res.string.job_delete_title, job.name)) },
+            title = { Text(stringResource(Res.string.job_delete_title, job.displayName)) },
             text = { Text(stringResource(Res.string.job_delete_body)) },
             confirmButton = {
                 TextButton(onClick = { confirmDelete = false; delete() }) { Text(stringResource(Res.string.delete), color = Palette.Danger) }

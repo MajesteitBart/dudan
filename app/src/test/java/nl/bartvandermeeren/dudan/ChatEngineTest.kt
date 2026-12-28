@@ -286,7 +286,7 @@ class ChatEngineTest {
         val saved = mutableMapOf("s1" to FollowUpQueue(runId = savedRun).enqueue("item", "keep"))
         val store = object : FollowUpStore {
             override fun read(sessionId: String) = saved[sessionId]
-            override fun write(sessionId: String, queue: FollowUpQueue) { saved[sessionId] = queue }
+            override fun write(sessionId: String, queue: FollowUpQueue): Boolean { saved[sessionId] = queue; return true }
         }
         val release = CountDownLatch(1)
         script { req ->

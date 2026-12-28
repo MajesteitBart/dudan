@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan.data
 
 import java.net.URLConnection
+import kotlinx.serialization.Serializable
 
 /** Files up to this size can be attached; the upload service on the Hermes host enforces the same limit. */
 const val MAX_ATTACHMENT_BYTES = 250L * 1024 * 1024
@@ -9,6 +10,7 @@ const val MAX_ATTACHMENT_BYTES = 250L * 1024 * 1024
  * A file in a chat turn. It lives on the Hermes host at [path], where the upload service put it, and
  * the agent reads it from there with its own tools. [size] is unknown for files seen in history.
  */
+@Serializable
 data class FileRef(val name: String, val mime: String, val size: Long?, val path: String)
 
 /**

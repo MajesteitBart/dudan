@@ -41,6 +41,8 @@ The chat list shows titles only: Working, then the inbox by project, then Snooze
 
 Tap an answer on Android to show its time and copy, share, task and read-aloud actions. Tap again to hide them. They always show while TalkBack explores by touch and while the answer is read aloud. On Windows they appear under the pointer or keyboard focus.
 
+`SessionSummary.displayTitle` in `:core` is the only source of a chat's name. A name from Booper always counts, since only people and the relay's title model choose those. Hermes fills in names itself, so a stock name or the start of the first question doesn't. For those, `ChatSubject` shortens the first message that says something. When that isn't the first message, the engine's `findSubject` reads the start of the chat once its row is on screen. The subject never changes after that. `ChatEngine` holds on to a new name until a chat list requested after the server saved it arrives.
+
 ## Developing without a live agent
 
 `tools/mock-hermes/server.mjs` imitates the Hermes API server (sessions, runs with SSE, approvals, model options, skills with their SKILL.md, and jobs) with scripted replies:

@@ -17,6 +17,10 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.rightClick
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -161,13 +165,15 @@ class WindowChromeAndIconsTest {
     }
 
     @Test
-    fun composerSendAndQueueButtonsAreCompactAndProportioned() = runDesktopComposeUiTest(width = 760, height = 320) {
+    fun composerSendAndQueueButtonsAreCompactAndProportioned() = runDesktopComposeUiTest(width = 760, height = 480) {
         val original = Locale.getDefault()
         Locale.setDefault(Locale.US)
         try {
             var minimized = false
             var maximized = false
             var closed = false
+            var steered = 0
+            var queued = 0
             setContent {
                 DudanTheme(false, Accent.Blue, Sky.Dusk, 1f, themeMode = "dark") {
                     CompositionLocalProvider(
@@ -185,7 +191,7 @@ class WindowChromeAndIconsTest {
                                 Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(horizontal = 24.dp, vertical = 20.dp),
                                 verticalArrangement = Arrangement.spacedBy(20.dp),
                             ) {
-                                Text("Composer send button (38 dp) and queue button (38 dp)", color = Palette.TextSecondary)
+                                Text("Composer send button (38 dp) with steer default and queue choice", color = Palette.TextSecondary)
                                 Composer(
                                     text = "Check my calendar for tomorrow morning",
                                     onTextChange = {},
@@ -198,13 +204,28 @@ class WindowChromeAndIconsTest {
                                     onAddClick = {},
                                 )
                                 Composer(
-                                    text = "And send me the meeting notes right after",
+                                    text = "Actually check Thursday instead",
                                     onTextChange = {},
-                                    placeholder = "Queue a follow-up",
+                                    placeholder = "Follow-up",
                                     attachments = emptyList(),
                                     onRemoveAttachment = {},
                                     busy = true,
                                     queueEnabled = true,
+                                    canSteer = true,
+                                    onSend = { steered++ },
+                                    onQueue = { queued++ },
+                                    onStop = {},
+                                    onAddClick = {},
+                                )
+                                Composer(
+                                    text = "And send me the meeting notes right after",
+                                    onTextChange = {},
+                                    placeholder = "Follow-up",
+                                    attachments = emptyList(),
+                                    onRemoveAttachment = {},
+                                    busy = true,
+                                    queueEnabled = true,
+                                    canSteer = false,
                                     onSend = {},
                                     onStop = {},
                                     onAddClick = {},
@@ -219,8 +240,58 @@ class WindowChromeAndIconsTest {
             onNodeWithContentDescription("Close").performClick()
             assertTrue(minimized && maximized && closed)
             onNodeWithContentDescription("Send").assertHeightIsAtLeast(36.dp)
+            onNodeWithContentDescription("Steer now").assertHeightIsAtLeast(36.dp).performClick()
+            assertTrue(steered == 1 && queued == 0)
             onNodeWithContentDescription("Queue this message for later").assertHeightIsAtLeast(36.dp)
             shot("polish-composer-send-and-queue")
+            onNodeWithContentDescription("Steer now").performMouseInput { rightClick() }
+            waitForIdle()
+            onNodeWithText("Add to the current reply").assertExists()
+            onNodeWithText("Send after the current reply").assertExists()
+            shot("polish-composer-steer-menu")
+            onNodeWithText("Queue").performClick()
+            assertTrue(steered == 1 && queued == 1)
+            shot("polish-composer-send-and-queue")
+        } finally {
+            Locale.setDefault(original)
+        }
+    }
+
+    @Test
+    fun composerSteerMenuFitsNarrowDutchLayout() = runDesktopComposeUiTest(width = 360, height = 320) {
+        val original = Locale.getDefault()
+        Locale.setDefault(Locale.forLanguageTag("nl-NL"))
+        try {
+            var steered = 0
+            var queued = 0
+            setContent {
+                DudanTheme(false, Accent.Blue, Sky.Dusk, 1f, themeMode = "dark") {
+                    Box(Modifier.fillMaxSize().background(Palette.Background)) {
+                        Composer(
+                            text = "Kijk ook naar het laatste punt",
+                            onTextChange = {},
+                            placeholder = "Vervolgbericht",
+                            attachments = emptyList(),
+                            onRemoveAttachment = {},
+                            busy = true,
+                            queueEnabled = true,
+                            canSteer = true,
+                            onSend = { steered++ },
+                            onQueue = { queued++ },
+                            onStop = {},
+                            onAddClick = {},
+                            modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
+                        )
+                    }
+                }
+            }
+            onNodeWithContentDescription("Nu bijsturen").performMouseInput { rightClick() }
+            waitForIdle()
+            onNodeWithText("Stuur mee met dit antwoord").assertExists()
+            onNodeWithText("Verstuur na dit antwoord").assertExists()
+            shot("polish-composer-steer-menu-nl-narrow")
+            onNodeWithText("Wachtrij").performClick()
+            assertTrue(steered == 0 && queued == 1)
         } finally {
             Locale.setDefault(original)
         }

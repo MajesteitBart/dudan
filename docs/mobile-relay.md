@@ -4,7 +4,7 @@
 
 Use the [chat relay](../tools/edge-relay/server.mjs) to reach one private Booper profile over HTTPS. The phone needs no VPN. The private host opens an outbound SSH tunnel to a public edge running [Caddy](../tools/edge-relay/Caddyfile). Only the private host holds the Booper API key.
 
-Each enrolled phone can read the profile's chats and run its agent. Choose a Booper profile whose tool permissions suit every enrolled phone. File uploads, inline photos and Agent Screen each require a separate device allowlist. The relay blocks phone control, job management and session deletion.
+Each enrolled phone can read the profile's chats and run its agent. Choose a Booper profile whose tool permissions suit every enrolled phone. File uploads, inline photos and Agent Screen each require a separate device allowlist. Renaming chats has an allowlist too. The relay blocks phone control, job management, pinning and session deletion.
 
 Android sends photos to the session's `chat/stream` endpoint as inline images and reads the answer over SSE. A turn accepts up to eight images totaling 5 MiB before base64 encoding. Allow 8 MiB for that POST at the edge. Files use the separate chunked upload service.
 
@@ -12,11 +12,13 @@ Agent Screen requires a Booper desktop with PNG polling enabled. Reopen the chat
 
 ## Sending a follow-up
 
-**Queue** saves text for the next turn. Tap a row to read it in full or use the cross to remove it. While the agent works, **Add now** sends the selected row to the active run. A pending approval applies to the command on screen. Decide that request before steering again.
+While a reply is running, tapping the Send button steers text and uploaded documents or videos straight into the active run. Long-pressing Send (or right-clicking on Windows) offers **Steer now** or **Queue** to hold the message for after the reply instead. Messages with inline photos, and anything sent while earlier items are already waiting in line, queue automatically so they stay in order. A message with only a photo or file is fine. Files upload as soon as you pick them, and the message sends or gets in line once they are all in. Until then the draft stays in the composer. Tap a queued row to see it in full, use **Steer now** to send a waiting text or uploaded-file row into the active run, or use the cross to remove it, which also deletes its files from the upload service. A pending approval applies to the command on screen. Decide that request before steering again.
 
-The [chat engine](../core/src/main/kotlin/nl/bartvandermeeren/dudan/chat/ChatEngine.kt) sends waiting rows together, in order, after a completed turn. Stop or failure leaves them for manual sending. Reopen the conversation to recover an interrupted run. **Retry** reuses the saved request and key. To abandon a failed send, open its row and choose **Stop retrying**. The first request may already have reached the server.
+The [chat engine](../core/src/main/kotlin/nl/bartvandermeeren/dudan/chat/ChatEngine.kt) sends waiting rows in order after a completed turn. Text rows that follow each other go together. A row with photos or files is a turn of its own, so the agent knows which words belong to which file. Stop or failure leaves them for manual sending. Reopen the conversation to recover an interrupted run. **Retry** reuses the saved request and key. To abandon a failed send, open its row and choose **Stop retrying**. The first request may already have reached the server.
 
-Android encrypts the [queue](../app/src/main/java/nl/bartvandermeeren/dudan/data/AndroidFollowUpStore.kt) and text drafts for existing chats separately for each server and key. Drafts save after a short typing pause. Reopen the chat to restore one. The relay remembers runs it admitted. Discovering runs started on other connections would require the server to include `active_run_id` on the session's messages page.
+Booper recognizes the key of a repeated request and returns the turn it already has, for photos too. Stock Hermes ignores the key on photo turns. When a photo's delivery is unconfirmed there, look for it in the chat before you tap **Retry**. If a saved photo can't be read back, its message waits with a warning and never goes out without the photo.
+
+Android encrypts the [queue](../app/src/main/java/nl/bartvandermeeren/dudan/data/AndroidFollowUpStore.kt) and text drafts for existing chats separately for each server and key. Queued photos are encrypted in files of their own, outside backups, and deleted once the server has the message. Photos and files in a draft you haven't queued are lost when the app closes. Drafts save after a short typing pause. Reopen the chat to restore one. The relay remembers runs it admitted. Discovering runs started on other connections would require the server to include `active_run_id` on the session's messages page.
 
 ## 1. Check the software locally
 
@@ -48,9 +50,10 @@ These operator steps grant access to chats. Use a private directory outside the 
 | `DUDAN_DEVICE_FILE` | Yes | Absolute path to the device ID and secret hash registry |
 | `DUDAN_RELAY_DB` | Yes | Private SQLite file for device tokens, run IDs and pending wakes |
 | `DUDAN_SKILL_DEVICES` | Optional | Comma-separated device IDs allowed to read the name and Markdown instructions of individual catalog skills. Leave unset for descriptions only. The instructions themselves can contain private text. |
-| `DUDAN_TITLE_DEVICES` | Optional | Device IDs, separated by commas, that may see local titles on untitled Dudan chats. Empty by default. |
+| `DUDAN_TITLE_DEVICES` | Optional | Device IDs, separated by commas, that may see local titles on untitled Dudan chats. Empty by default. See [Chat titles](#chat-titles). |
+| `DUDAN_RENAME_DEVICES` | Optional | Comma-separated device IDs that may rename chats. Empty by default. See [Chat titles](#chat-titles). |
 | `DUDAN_TITLE_HOME` | Optional | Private Linux directory with Qwen3 1.7B Q8_0 as `model.gguf` and llama.cpp b8070 under `bin/`. Requires Python 3 and memfd. |
-| `DUDAN_TITLE_DB` | Optional | Private SQLite file for generated labels and hashed keys. The relay uses the opening preview in memory and leaves original messages and manual titles alone. |
+| `DUDAN_TITLE_DB` | Optional | Private SQLite file for generated labels and hashed keys. The relay reads the start of a chat in memory and leaves original messages and manual titles alone. |
 | `DUDAN_PROJECT_FILE` | Optional | Private JSON file with your projects. Requires the three title settings above. See [File chats under projects](#file-chats-under-projects). |
 | `DUDAN_TASK_DEVICES` | Optional | Comma-separated device IDs allowed to read scheduled task summaries. Leave unset to show only existing result chats. |
 | `DUDAN_UPLOAD_DEVICES` | Optional | Comma-separated device IDs from the registry that may upload files. Leave unset to disable uploads. |
@@ -98,6 +101,12 @@ Enable Live on the upstream Booper first. Set `DUDAN_LIVE_DEVICE` to the approve
 
 To check availability without starting a call, tap the phone in a new chat on a connection that has never accepted Live and cancel at the [first-call prompt](live-calls.md). End any active call before removing the setting and restarting the relay.
 
+### Chat titles
+
+The local title model names each chat nobody named, in the language of the conversation. It reads at most two questions from the first 20 messages, each with the start of its answer. Greetings don't count, so a chat that opens with “Hey Clark” gets its title after you say what it is about. That title stays, also when the talk moves on, and every device in `DUDAN_TITLE_DEVICES` sees the same one. Titles from before this rule are replaced one by one as their chats are listed, and stay up until then. A name you gave a chat always wins, however short.
+
+To rename chats from a paired device, add its ID to `DUDAN_RENAME_DEVICES` and restart the relay. It accepts `PATCH /api/sessions/{id}` with a `title` of up to 200 characters and nothing else, for chats in this profile that aren't deleted. A name on a scheduled task's chat doesn't change the task. Without the setting, the app says that the chat couldn't be renamed and keeps the old name.
+
 ### File chats under projects
 
 The local title model can also file each chat under one of your projects. Nothing leaves the private host and it uses no agent tokens. List each project with a few words on what belongs there, up to 20 projects and 3,000 characters in all:
@@ -111,7 +120,7 @@ The local title model can also file each chat under one of your projects. Nothin
 
 Set `DUDAN_PROJECT_FILE` to its absolute path, add each phone and PC to `DUDAN_TITLE_DEVICES`, and restart the relay. An invalid file stops the relay from starting. The model reads a chat's name and the first few things you said in it, and can only answer with a name from the list or none. The relay fetches those messages from the local Booper channel and stores only the project name. The descriptions matter: name the topics, people and products you write about. A chat that fits nothing stays under **Other chats** and gets another look when it grows. Scheduled tasks are never filed.
 
-Older chats are filed in the background, a few seconds each, after the titles of new ones. Refresh the list to see progress. A chat with a new title is filed again. Changing the list files every chat again. If the upstream server sends its own `project` on a session, the relay keeps it.
+Older chats are filed in the background, a few seconds each, after the titles of new ones. Refresh the list to see progress. A chat you rename is filed again. Changing the list files every chat again. If the upstream server sends its own `project` on a session, the relay keeps it.
 
 ### Sync the inbox with Windows
 

@@ -10,6 +10,7 @@ import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.data.WorkerReports
 import nl.bartvandermeeren.dudan.data.contentImages
 import nl.bartvandermeeren.dudan.data.contentText
+import nl.bartvandermeeren.dudan.data.scheduledName
 
 /**
  * Turns a Hermes transcript into chat bubbles. Tool calls and the text a model writes beside them
@@ -98,7 +99,7 @@ object HistoryMapper {
                         text = text,
                         attachments = attachments,
                         finishedAtMs = timestampMs,
-                        scheduled = ScheduledLabel(message.scheduled?.title ?: message.scheduled?.jobId, timestampMs, message.scheduled?.jobId),
+                        scheduled = ScheduledLabel(scheduledName(message.scheduled?.title ?: message.scheduled?.jobId), timestampMs, message.scheduled?.jobId),
                     )
                 }
                 return@forEachIndexed

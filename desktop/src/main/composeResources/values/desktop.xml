@@ -257,4 +257,5 @@
     <string name="draft_collapse">Collapse editor</string>
     <string name="draft_preview">Preview message</string>
     <string name="draft_edit">Edit message</string>
+    <string name="replay_wait">A screen replay can go once this turn ends. Your draft is kept.</string>
 </resources>

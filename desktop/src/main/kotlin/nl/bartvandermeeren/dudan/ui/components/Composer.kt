@@ -1,21 +1,25 @@
 package nl.bartvandermeeren.dudan.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -24,12 +28,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -42,6 +47,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -55,14 +61,17 @@ import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -108,8 +117,10 @@ fun Composer(
     onRemoveAttachment: (Attachment) -> Unit,
     busy: Boolean,
     queueEnabled: Boolean = false,
+    canSteer: Boolean = false,
     onAddClick: (() -> Unit)?,
     onSend: () -> Unit,
+    onQueue: (() -> Unit)? = null,
     onStop: () -> Unit,
     compact: Boolean = false,
     onSelection: (Boolean) -> Unit = {},
@@ -161,7 +172,6 @@ fun Composer(
     }
 
     val hasContent = !freezingReplay && (text.isNotBlank() || attachments.isNotEmpty() || quote != null || replay != null)
-    val queue = queueEnabled && (busy || hasContent)
     val accent = LocalAccent.current
     val focusColor = if (iris) Color(0xFFC6A9FF) else accent.soft
     val link = accent.soft
@@ -217,7 +227,6 @@ fun Composer(
                     resumeEditing = false
                 }
             }
-            val small = maxWidth < 390.dp || LocalDensity.current.fontScale > 1.3f
             val limit = when {
                 compact -> 152.dp
                 expanded -> maxHeight * .56f
@@ -274,14 +283,14 @@ fun Composer(
                 if (busy) PlainIconButton(
                     Icons.Rounded.Stop, stringResource(Res.string.action_stop), onStop, size = 38.dp, iconSize = 20.dp,
                 )
-                when {
-                    queue -> QueueButton(accent.fill, accent.onFill, hasContent, small, onSend)
-                    hasContent && !busy -> CircleIconButton(
-                        Icons.Rounded.ArrowUpward, stringResource(Res.string.action_send),
-                        if (iris) focusColor else accent.fill, onSend, size = 38.dp,
-                        tint = if (iris) Color(0xFF261240) else accent.onFill,
-                    )
-                }
+                if (hasContent && (!busy || queueEnabled)) SendActionButton(
+                    background = if (iris) focusColor else accent.fill,
+                    tint = if (iris) Color(0xFF261240) else accent.onFill,
+                    busy = busy || queueEnabled,
+                    canSteer = busy && canSteer && onQueue != null,
+                    onSend = onSend,
+                    onQueue = onQueue ?: onSend,
+                )
             }
             if (compact) {
                 Row(Modifier.fillMaxWidth().padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -346,37 +355,116 @@ private fun SkillSuggestions(skills: List<SkillInfo>, onPick: (SkillInfo) -> Uni
     }
 }
 
-/** The busy composer's primary action: it puts the draft in line behind the running turn and says so. */
+/**
+ * Standard round Send button. While a reply is running and steering is possible, clicking steers right away and
+ * long-pressing, right-clicking, or pressing Shift+F10 opens a styled choice between steering now and queueing.
+ */
+@OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class)
 @Composable
-private fun QueueButton(
+private fun SendActionButton(
     background: Color,
     tint: Color,
-    enabled: Boolean,
-    compact: Boolean,
-    onClick: () -> Unit,
+    busy: Boolean,
+    canSteer: Boolean,
+    onSend: () -> Unit,
+    onQueue: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val description = stringResource(Res.string.action_queue_description)
-    Row(
-        modifier
-            .heightIn(min = 38.dp)
-            .clip(CircleShape)
-            .background(if (enabled) background else Palette.Disabled)
-            .clickable(enabled = enabled, onClick = onClick)
-            .clearAndSetSemantics { contentDescription = description }
-            .padding(horizontal = if (compact) 12.dp else 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        val ink = if (enabled) tint else Palette.TextSecondary
-        if (compact) Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = ink, modifier = Modifier.size(18.dp))
-        if (!compact) Text(
-            stringResource(Res.string.action_queue),
-            color = ink,
-            style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
-            fontWeight = FontWeight.SemiBold,
-        )
+    var menu by remember { mutableStateOf(false) }
+    LaunchedEffect(canSteer) { if (!canSteer) menu = false }
+    val description = stringResource(
+        when {
+            canSteer -> Res.string.chat_steer
+            busy -> Res.string.action_queue_description
+            else -> Res.string.action_send
+        },
+    )
+    val choose = stringResource(Res.string.send_choose_mode)
+    Box(modifier) {
+        Box(
+            Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(background)
+                .semantics(mergeDescendants = true) { contentDescription = description }
+                .then(
+                    if (canSteer) {
+                        Modifier
+                            .onPreviewKeyEvent {
+                                if (it.type == KeyEventType.KeyDown && it.key == Key.F10 && it.isShiftPressed) {
+                                    menu = true
+                                    true
+                                } else false
+                            }
+                            .onPointerEvent(PointerEventType.Press) {
+                                if (it.buttons.isSecondaryPressed) menu = true
+                            }
+                            .combinedClickable(
+                                role = Role.Button,
+                                onClick = onSend,
+                                onLongClickLabel = choose,
+                                onLongClick = { menu = true },
+                            )
+                    } else {
+                        Modifier.clickable(role = Role.Button, onClick = onSend)
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Rounded.ArrowUpward, contentDescription = null, tint = tint, modifier = Modifier.size(19.dp))
+        }
+        if (canSteer) {
+            GlassDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                SendModeMenuItem(
+                    title = stringResource(Res.string.chat_steer),
+                    detail = stringResource(Res.string.send_steer_detail),
+                    selected = true,
+                    onClick = {
+                        menu = false
+                        onSend()
+                    },
+                )
+                SendModeMenuItem(
+                    title = stringResource(Res.string.action_queue),
+                    detail = stringResource(Res.string.send_queue_detail),
+                    selected = false,
+                    onClick = {
+                        menu = false
+                        onQueue()
+                    },
+                )
+            }
+        }
     }
+}
+
+@Composable
+private fun SendModeMenuItem(title: String, detail: String, selected: Boolean, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    color = Palette.TextPrimary,
+                    maxLines = 1,
+                )
+                Text(
+                    detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        trailingIcon = if (selected) {
+            { Icon(Icons.Rounded.Check, contentDescription = null, tint = LocalAccent.current.soft, modifier = Modifier.size(18.dp)) }
+        } else null,
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        modifier = Modifier.widthIn(min = 236.dp, max = 280.dp),
+    )
 }
 
 @Composable

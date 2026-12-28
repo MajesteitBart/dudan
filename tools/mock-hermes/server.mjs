@@ -42,6 +42,7 @@ const PORT = Number(process.argv[2] ?? 8642);
 const UPLOAD_PORT = Number(process.argv[3] ?? 8645);
 const HOST = process.env.MOCK_HOST ?? "0.0.0.0";
 const followUpAttempts = new Set();
+const streamKeys = new Map(); // Idempotency-Key -> run id of a photo turn
 const KEY = process.env.MOCK_KEY ?? "dev-key-dudan-0000000000";
 const LANG = process.env.MOCK_LANG === "en" ? "en" : "nl";
 const SKILL_DETAIL = process.env.MOCK_NO_SKILL_DETAIL !== "1";
@@ -596,7 +597,21 @@ const server = http.createServer(async (req, res) => {
     }
     if (parts[3] === "chat" && parts[4] === "stream") {
       const body = await readBody(req);
+      // Like Clark, a repeated key streams the turn it admitted. Stock Hermes would start another.
+      const key = req.headers["idempotency-key"];
+      const admitted = key && streamKeys.get(key);
+      if (admitted) {
+        const keepalive = sse(res, { "X-Hermes-Session-Id": s.meta.id });
+        const event = (name, payload) => res.write(`event: ${name}\ndata: ${JSON.stringify({ session_id: s.meta.id, run_id: admitted, ...payload })}\n\n`);
+        event("run.started", { replayed: true });
+        while (runs.get(admitted).status === "running") await sleep(100);
+        event("assistant.completed", { content: runs.get(admitted).output ?? "" });
+        event(`run.${runs.get(admitted).status}`, { messages: [] });
+        clearInterval(keepalive);
+        return res.end();
+      }
       const runId = `run_${randomUUID().replace(/-/g, "")}`;
+      if (key) streamKeys.set(key, runId);
       const control = { stopped: false };
       runs.set(runId, { status: "running", control });
       console.log("  chat stream", s.meta.id, "model:", body.provider ?? "-", body.model ?? "(server default)", JSON.stringify(body.model_options ?? {}));
@@ -614,7 +629,7 @@ const server = http.createServer(async (req, res) => {
       emit("assistant.completed", { content: result.output ?? "" });
       emit(`run.${result.status}`, { messages: [] });
       emit("done", {});
-      runs.get(runId).status = result.status;
+      Object.assign(runs.get(runId), { status: result.status, output: result.output ?? null });
       clearInterval(keepalive);
       return res.end();
     }

@@ -92,7 +92,7 @@ object ScheduledCatchUp {
 
     /** A notification's title: the task's name, else the chat's title, else the task's id. */
     fun title(row: HermesMessage, session: SessionSummary): String =
-        row.scheduled?.title ?: session.displayTitle.ifBlank { row.scheduled?.jobId ?: session.jobId.orEmpty() }
+        scheduledName(row.scheduled?.title) ?: session.displayTitle.ifBlank { row.scheduled?.jobId ?: session.jobId.orEmpty() }
 
     /** The start of a result's text, without markdown, on one line; empty for a result with only files. */
     fun preview(row: HermesMessage): String {

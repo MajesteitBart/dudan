@@ -31,12 +31,6 @@ private fun String.withoutInstruction(): String {
 val SessionSummary.chatTitle: String
     get() {
         val label = displayTitle.withoutInstruction()
-        // Legacy servers use the first 40 characters of the question as an automatic title.
-        // Complete a word split at that boundary, without replacing an independent server title.
-        if (label.length == 40 && label.last().isLetterOrDigit() && preview?.startsWith(label) == true &&
-            preview?.getOrNull(40)?.isLetterOrDigit() == true) {
-            return copy(title = null).displayTitle.withoutInstruction()
-        }
         return label.ifBlank { copy(title = null).displayTitle.withoutInstruction() }
     }
 
@@ -73,7 +67,7 @@ data class ChatGroups(
     fun matching(query: String): ChatGroups {
         val needle = query.trim()
         if (needle.isEmpty()) return this
-        fun List<ChatRow>.keep() = filter { matchesWords(needle, it.session.chatTitle, it.session.chatPreview) }
+        fun List<ChatRow>.keep() = filter { matchesWords(needle, it.session.chatTitle, it.session.searchText) }
         return ChatGroups(active.keep(), working.keep(), snoozed.keep(), settled.keep())
     }
 

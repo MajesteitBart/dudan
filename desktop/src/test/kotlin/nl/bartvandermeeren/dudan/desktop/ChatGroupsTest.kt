@@ -103,7 +103,7 @@ class ChatGroupsTest {
         assertEquals("Renew the lease", fallback.chatTitle)
         assertEquals(null, fallback.chatPreview)
         val question = "Compare the fixed energy contracts for me"
-        assertEquals(question, manual.copy(title = question.take(40), preview = question).chatTitle)
+        assertEquals("Compare the fixed energy contracts", manual.copy(title = question.take(40), preview = question).chatTitle)
         assertEquals(null, manual.copy(preview = manual.title).chatPreview)
         val rows = ChatGroups.arrange(listOf(generated, manual, fallback), ServerMarks(), emptyMap(), now, ThreadSort.Title)
         assertEquals(listOf("one"), rows.matching("Facturen begroting").active.map { it.session.id })

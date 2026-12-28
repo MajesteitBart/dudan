@@ -307,8 +307,9 @@ class LiveHandoffTest {
     private class PhoneStore : FollowUpStore {
         private val saved = mutableMapOf<String, FollowUpQueue>()
         override fun read(sessionId: String) = saved[sessionId]
-        override fun write(sessionId: String, queue: FollowUpQueue) {
+        override fun write(sessionId: String, queue: FollowUpQueue): Boolean {
             saved[sessionId] = queue
+            return true
         }
     }
 

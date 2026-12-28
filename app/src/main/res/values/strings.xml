@@ -430,6 +430,9 @@
     <string name="followup_send_failed">Saved. Retry uses the same request. New messages wait.</string>
     <string name="action_queue">Queue</string>
     <string name="action_queue_description">Queue this message for later</string>
+    <string name="send_choose_mode">Choose how to send</string>
+    <string name="send_steer_detail">Add to the current reply</string>
+    <string name="send_queue_detail">Send after the current reply</string>
     <string name="followup_header_waiting">After this reply</string>
     <string name="followup_header_stopped">Not sent yet</string>
     <string name="followup_steer">Add now</string>
@@ -439,7 +442,6 @@
     <string name="followup_sent">Sent while working</string>
     <string name="followup_send_all">Send</string>
     <string name="followup_send_all_description">Send queued messages now</string>
-    <string name="followup_files_wait">Photos and files can go once this turn ends. Your draft is kept.</string>
     <string name="push_reply_ready">A reply is ready.</string>
     <string name="private_notifications">Live notifications</string>
     <string name="private_notifications_detail">Keep a quiet notification while listening for replies and scheduled results. This uses some battery.</string>
@@ -488,4 +490,13 @@
     <string name="quote_remove">Remove from draft</string>
     <string name="quote_note">Comment</string>
     <string name="quote_reply">Reply</string>
+
+    <!-- Follow-ups with photos and files -->
+    <string name="followup_photo_missing">A photo in this message can\'t be read any more. Remove the message and add the photo again.</string>
+    <string name="followup_save_failed">This couldn\'t get in line. Your draft is kept.</string>
+    <plurals name="followup_photos">
+        <item quantity="one">%1$d photo</item>
+        <item quantity="other">%1$d photos</item>
+    </plurals>
+    <string name="rename_failed">This chat couldn\'t be renamed. It keeps its old name.</string>
 </resources>
