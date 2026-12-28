@@ -474,9 +474,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (text.isEmpty() && picked.isEmpty()) return
         if (preparingSend) return
         fun waits() = engine.conversation(sessionId).value.let { it.isBusy || !it.followUps.isEmpty }
+        // Capture which run (if any) was eligible when Send was pressed so a slow upload never steers a later turn.
+        val steerTarget = if (mode == BusySendMode.Queue || picked.any { it.file == null }) null else engine.steerableRunId(sessionId)
         // A follow-up steers the running turn by default, or waits in line when queued; the draft clears once accepted.
         if (picked.isEmpty() && waits()) {
-            if (engine.submitFollowUp(sessionId, text, steer = mode != BusySendMode.Queue)) accepted()
+            if (engine.submitFollowUp(sessionId, text, steer = steerTarget != null, targetRunId = steerTarget)) accepted()
+            else _notices.trySend(Notice(R.string.followup_save_failed))
             return
         }
         if (!waits()) speaker.stop()
@@ -530,7 +533,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         text,
                         images,
                         files.zip(ids) { ref, id -> QueuedFile(ref, id) },
-                        steer = mode != BusySendMode.Queue,
+                        steer = steerTarget != null,
+                        targetRunId = steerTarget,
                     )
                 } else engine.send(sessionId, text, images, files)
                 if (!taken && queue) _notices.trySend(Notice(R.string.followup_save_failed))

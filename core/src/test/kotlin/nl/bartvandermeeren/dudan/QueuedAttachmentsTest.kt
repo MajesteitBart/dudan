@@ -65,9 +65,14 @@ class QueuedAttachmentsTest {
         val queues = mutableMapOf<String, String>()
         val dir: File = folder.newFolder()
         var broken = false
+        var queueBroken = false
         private fun flip(bytes: ByteArray) = ByteArray(bytes.size) { (bytes[it].toInt() xor 85).toByte() }
         override fun read(sessionId: String) = queues[sessionId]?.let { Json.decodeFromString<FollowUpQueue>(it) }
-        override fun write(sessionId: String, queue: FollowUpQueue) { queues[sessionId] = Json.encodeToString(queue) }
+        override fun write(sessionId: String, queue: FollowUpQueue): Boolean {
+            if (queueBroken) return false
+            queues[sessionId] = Json.encodeToString(queue)
+            return true
+        }
         override fun images(sessionId: String) =
             FollowUpImages(File(dir, sessionId), { if (broken) throw java.io.IOException("full") else flip(it) }, ::flip)
         fun files(sessionId: String) = File(dir, sessionId).list().orEmpty().toList()
@@ -100,6 +105,8 @@ class QueuedAttachmentsTest {
     private fun serve(
         refuse: (Int) -> MockResponse? = { null },
         steerTaken: (Int) -> Boolean = { true },
+        holdFirstSteer: CountDownLatch? = null,
+        firstSteerArrived: CountDownLatch? = null,
     ) {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -117,6 +124,10 @@ class QueuedAttachmentsTest {
                         val raw = request.body.readUtf8()
                         steers += Triple(path, request.getHeader("Idempotency-Key"), raw)
                         val idx = steers.size
+                        if (idx == 1) {
+                            firstSteerArrived?.countDown()
+                            holdFirstSteer?.await(8, TimeUnit.SECONDS)
+                        }
                         MockResponse().setBody("""{"accepted":true,"run_id":"r1","input_id":"in-$idx"}""")
                     }
                     path == "/v1/runs/r1/events" -> {
@@ -405,5 +416,78 @@ class QueuedAttachmentsTest {
         photos.sweep(keep = setOf("kept"))
         assertEquals(setOf("kept", "new"), disk.files("chat").toSet())
         assertTrue(runCatching { photos.write("../out", byteArrayOf(1)) }.isFailure)
+    }
+
+    @Test fun inFlightSteerBlocksSecondSteerAndMismatchedTargetRunQueues() = runBlocking {
+        val arrived = CountDownLatch(1)
+        val releaseSteer = CountDownLatch(1)
+        serve(holdFirstSteer = releaseSteer, firstSteerArrived = arrived)
+        val engine = engine()
+        val id = engine.busyChat()
+        assertEquals("r1", withContext(dispatcher) { engine.steerableRunId(id) })
+        // Start first steer and hold its HTTP receipt open.
+        assertTrue(withContext(dispatcher) { engine.submitFollowUp(id, "first", steer = true, targetRunId = "r1") })
+        assertTrue(arrived.await(4, TimeUnit.SECONDS))
+        assertNull(withContext(dispatcher) { engine.steerableRunId(id) })
+        // Second default steer must queue while first is unconfirmed, rather than racing ahead.
+        assertTrue(withContext(dispatcher) { engine.submitFollowUp(id, "second", steer = true) })
+        assertEquals(1, steers.size)
+        assertEquals(listOf("second"), engine.conversation(id).value.followUps.waiting.map { it.text })
+        releaseSteer.countDown()
+        withTimeout(8000) { engine.conversation(id).first { it.messages.last().steeringInputs.values.any { s -> s.text == "first" } } }
+        // Even with an empty queue, a stale targetRunId from before an upload finished must queue instead of steering r1.
+        withContext(dispatcher) { engine.cancelFollowUp(id, engine.conversation(id).value.followUps.waiting.single().id) }
+        assertEquals("r1", withContext(dispatcher) { engine.steerableRunId(id) })
+        assertTrue(withContext(dispatcher) { engine.submitFollowUp(id, "late upload", emptyList(), listOf(pdf), steer = true, targetRunId = "r0") })
+        assertEquals(1, steers.size)
+        assertEquals(listOf("late upload"), engine.conversation(id).value.followUps.waiting.map { it.text })
+        finish.countDown()
+        engine.waitFor(id, "answer 2")
+        assertTrue("late upload" in turns[1].third && "/files/plan.pdf" in turns[1].third)
+    }
+
+    @Test fun queueWriteFailureKeepsDraftAndExistingPhotosIntact() = runBlocking {
+        serve()
+        val engine = engine()
+        val id = engine.busyChat()
+        assertTrue(engine.queue(id, "first", images = listOf(photo)))
+        val firstItem = engine.conversation(id).value.followUps.waiting.single()
+        assertEquals(1, disk.files(id).size)
+        disk.queueBroken = true
+        assertFalse(engine.queue(id, "second", images = listOf(other)))
+        assertFalse(withContext(dispatcher) { engine.submitFollowUp(id, "text", steer = false) })
+        withTimeout(4000) { while (disk.files(id).size != 1) delay(10) }
+        assertNull(withContext(dispatcher) { engine.cancelFollowUp(id, firstItem.id) })
+        assertEquals(listOf("first"), engine.conversation(id).value.followUps.waiting.map { it.text })
+        assertEquals(1, disk.files(id).size)
+        disk.queueBroken = false
+        finish.countDown()
+        engine.waitFor(id, "answer 2")
+        assertTrue(photo.dataUrl in turns[1].third && other.dataUrl !in turns[1].third)
+    }
+
+    @Test fun invalidBooperPhotoReceiptsKeepBatchAndPhotosForRetry() = runBlocking {
+        serve(refuse = {
+            when (it) {
+                2 -> sse("""{"event":"run.started","run_id":"rx","session_id":"other"}""", """{"event":"run.completed","output":"wrong"}""")
+                3 -> sse("""{"event":"run.completed","output":"no start"}""")
+                else -> null
+            }
+        })
+        val engine = engine()
+        val id = engine.busyChat()
+        assertTrue(engine.queue(id, "look", images = listOf(photo)))
+        finish.countDown()
+        withTimeout(8000) { engine.conversation(id).first { !it.isBusy && it.followUpError == FollowUpNotice.AdmissionFailed } }
+        assertNotEquals(null, engine.conversation(id).value.followUps.admitting)
+        assertEquals(1, disk.files(id).size)
+        withContext(dispatcher) { assertTrue(engine.sendFollowUps(id)) }
+        withTimeout(8000) { while (turns.size < 3) delay(10) }
+        withTimeout(8000) { engine.conversation(id).first { !it.isBusy && it.followUpError == FollowUpNotice.AdmissionFailed } }
+        assertNotEquals(null, engine.conversation(id).value.followUps.admitting)
+        assertEquals(1, disk.files(id).size)
+        withContext(dispatcher) { assertTrue(engine.sendFollowUps(id)) }
+        engine.waitFor(id, "answer 4")
+        withTimeout(4000) { while (disk.files(id).isNotEmpty()) delay(10) }
     }
 }

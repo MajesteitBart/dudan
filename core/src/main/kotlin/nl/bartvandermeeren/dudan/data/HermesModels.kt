@@ -74,7 +74,8 @@ data class SessionSummary(
         get() {
             val name = title?.trim().orEmpty()
             return name.isEmpty() || annotationHeader.matches(name) || (source != "dudan" && jobId == null && (ChatSubject.isStock(name) ||
-                ((name.length == 40 || ChatSubject.isVague(name)) && preview?.trimStart()?.startsWith(name, ignoreCase = true) == true)))
+                (name.length == 40 && preview?.trimStart()?.startsWith(name, ignoreCase = true) == true) ||
+                (ChatSubject.isVague(name) && firstWords.equals(name, ignoreCase = true))))
         }
 
     private val firstWords: String get() = preview?.let(AttachmentNotes::clean)?.trim().orEmpty()

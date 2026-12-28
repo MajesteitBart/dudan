@@ -50,7 +50,8 @@ data class QueuedFollowUp(
 /** The run and the exact batch awaiting admission survive a process restart, separately per account. */
 interface FollowUpStore {
     fun read(sessionId: String): FollowUpQueue?
-    fun write(sessionId: String, queue: FollowUpQueue)
+    /** Persists [queue] durably and returns false if storage fails. */
+    fun write(sessionId: String, queue: FollowUpQueue): Boolean
     /** Where this chat keeps the photos of its queue. Null keeps them in memory only. */
     fun images(sessionId: String): FollowUpImages? = null
 }
@@ -68,6 +69,8 @@ data class FollowUpQueue(
     val isEmpty: Boolean get() = items.isEmpty() && admitting == null
     val unresolved: Boolean get() = items.any { it.steeredRun != null }
     val waiting: List<QueuedFollowUp> get() = items.filter { it.state == QueuedFollowUp.State.Queued }
+    /** Waiting items, an in-flight steer, an unconfirmed batch, or a paused queue all hold new steers in line. */
+    val blocksSteer: Boolean get() = stopped || admitting != null || items.any { it.state != QueuedFollowUp.State.Steered }
     val imageIds: Set<String> get() = (admitting?.items.orEmpty() + items).flatMapTo(mutableSetOf()) { item -> item.images.map { it.id } }
 
     fun enqueue(id: String, text: String, images: List<QueuedImage> = emptyList(), files: List<QueuedFile> = emptyList()): FollowUpQueue {

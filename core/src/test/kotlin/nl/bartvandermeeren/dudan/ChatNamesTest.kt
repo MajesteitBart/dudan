@@ -85,6 +85,8 @@ class ChatNamesTest {
         // Hermes fills in names itself. One that only repeats the greeting was nobody's choice.
         assertTrue(chat.copy(title = "Hey Clark", source = "api_server").needsSubject)
         assertEquals("Ok", chat.copy(title = "Ok", source = "api_server").displayTitle)
+        assertEquals("Ok", chat.copy(title = "Ok", preview = "Ok, compare these invoices", source = "api_server").displayTitle)
+        assertFalse(chat.copy(title = "Ok", preview = "Ok, compare these invoices", source = "api_server").needsSubject)
         assertEquals("Kinderfeestje", chat.copy(title = "Hey Clark", source = "api_server", subject = "Kinderfeestje").displayTitle)
         assertEquals("Hey Clark", chat.displayTitle)
     }

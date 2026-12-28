@@ -229,8 +229,7 @@ fun ChatPane(
         key(conversation.sessionId) {
             val canSteerRun = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true
             val canSteerDraft = vm.replay == null && conversation.isBusy && canSteerRun &&
-                conversation.followUps.waiting.isEmpty() && conversation.followUps.admitting == null &&
-                !conversation.followUps.stopped && conversation.followUpError == null &&
+                !conversation.followUps.blocksSteer && conversation.followUpError == null &&
                 vm.attachments.none { it.file == null }
             FollowUpStrip(
                 queue = conversation.followUps,

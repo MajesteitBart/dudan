@@ -103,6 +103,15 @@ class SecurityAndDraftsTest {
     }
 
     @Test
+    fun followUpStoreReportsWriteFailureWithoutMutatingState() {
+        val blocker = File(dir, "not-a-dir").apply { writeText("locked") }
+        val store = DesktopFollowUpStore(blocker).apply { account = "acc-1" }
+        val queue = nl.bartvandermeeren.dudan.chat.FollowUpQueue().enqueue("1", "keep me")
+        assertFalse(store.write("chat-a", queue))
+        assertEquals(null, store.read("chat-a"))
+    }
+
+    @Test
     fun mutedMarkPersistsAndIncludesTitle() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {

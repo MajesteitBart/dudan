@@ -29,11 +29,12 @@ internal class AndroidFollowUpStore(context: Context) : FollowUpStore {
         return SecretBox.decrypt(blob)?.let { Json.decodeFromString<FollowUpQueue>(it) }
     }
 
-    override fun write(sessionId: String, queue: FollowUpQueue) {
+    override fun write(sessionId: String, queue: FollowUpQueue): Boolean = runCatching {
         val key = key(sessionId)
-        if (queue.isEmpty && queue.runId == null) prefs.edit().remove(key).apply()
-        else prefs.edit().putString(key, SecretBox.encrypt(Json.encodeToString(queue))).apply()
-    }
+        val edit = if (queue.isEmpty && queue.runId == null) prefs.edit().remove(key)
+        else prefs.edit().putString(key, SecretBox.encrypt(Json.encodeToString(queue)))
+        edit.commit()
+    }.getOrDefault(false)
 
     override fun images(sessionId: String) = FollowUpImages(File(photos, key(sessionId)), SecretBox::seal, SecretBox::open)
 }

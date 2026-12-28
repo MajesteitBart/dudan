@@ -838,6 +838,8 @@ class MainViewModel internal constructor(
                 revoke = { scope.launch { replays.release(it.id) } },
             )
         }
+        // Capture which run (if any) was eligible when Send was pressed so a slow upload never steers a later turn.
+        val steerTarget = if (mode == BusySendMode.Queue || pin != null || picked.any { it.file == null }) null else engine.steerableRunId(sessionId)
 
         scope.launch {
             val text = if (quote != null) {
@@ -859,7 +861,8 @@ class MainViewModel internal constructor(
             fun waits() = engine.conversation(sessionId).value.let { it.isBusy || !it.followUps.isEmpty }
             if (waits() && (picked.isEmpty() || pin != null)) {
                 if (pin != null) _notices.trySend(Notice(Res.string.replay_wait))
-                else if (engine.submitFollowUp(sessionId, text, steer = mode != BusySendMode.Queue)) accepted()
+                else if (engine.submitFollowUp(sessionId, text, steer = steerTarget != null, targetRunId = steerTarget)) accepted()
+                else _notices.trySend(Notice(Res.string.followup_save_failed))
                 return@launch
             }
             // Photos and files get in line below, once they are ready.
@@ -919,7 +922,8 @@ class MainViewModel internal constructor(
                             text,
                             images,
                             files.zip(ids) { ref, id -> QueuedFile(ref, id) },
-                            steer = mode != BusySendMode.Queue,
+                            steer = steerTarget != null,
+                            targetRunId = steerTarget,
                         )
                     } else engine.send(sessionId, text, images, files, replay = attachment)
                     if (!taken && queue) _notices.trySend(Notice(Res.string.followup_save_failed))
