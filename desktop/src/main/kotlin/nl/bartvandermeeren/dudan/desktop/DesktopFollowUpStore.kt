@@ -98,8 +98,13 @@ class DesktopFollowUpStore(private val dir: File) : FollowUpStore {
     private fun persist(snapshot: Stored): Boolean = runCatching {
         dir.mkdirs()
         val temp = File(dir, "followups.json.tmp")
-        temp.writeText(json.encodeToString(Stored.serializer(), snapshot))
-        Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        try {
+            temp.writeText(json.encodeToString(Stored.serializer(), snapshot))
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (e: Exception) {
+            temp.delete()
+            throw e
+        }
         stored = snapshot
         dirty = false
         true

@@ -1282,8 +1282,7 @@ class ChatEngine(
                         // The first event of a photo turn is its receipt. Booper must confirm a matching run before photos are released.
                         if (turn.keepsPhotoRuns) {
                             if (event !is AgentEvent.Failed) {
-                                if (event !is AgentEvent.RunStarted || event.runId.isNullOrBlank() ||
-                                    (event.sessionId != null && event.sessionId != sessionId)) {
+                                if (event !is AgentEvent.RunStarted || event.runId.isNullOrBlank() || event.sessionId != sessionId) {
                                     throw IOException("Unexpected queued image receipt")
                                 }
                                 if (!recordAdmission(turn, event.runId)) {

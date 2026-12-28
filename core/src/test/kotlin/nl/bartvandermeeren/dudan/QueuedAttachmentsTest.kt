@@ -470,7 +470,8 @@ class QueuedAttachmentsTest {
         serve(refuse = {
             when (it) {
                 2 -> sse("""{"event":"run.started","run_id":"rx","session_id":"other"}""", """{"event":"run.completed","output":"wrong"}""")
-                3 -> sse("""{"event":"run.completed","output":"no start"}""")
+                3 -> sse("""{"event":"run.started","run_id":"rx"}""", """{"event":"run.completed","output":"missing session"}""")
+                4 -> sse("""{"event":"run.completed","output":"no start"}""")
                 else -> null
             }
         })
@@ -478,16 +479,14 @@ class QueuedAttachmentsTest {
         val id = engine.busyChat()
         assertTrue(engine.queue(id, "look", images = listOf(photo)))
         finish.countDown()
-        withTimeout(8000) { engine.conversation(id).first { !it.isBusy && it.followUpError == FollowUpNotice.AdmissionFailed } }
-        assertNotEquals(null, engine.conversation(id).value.followUps.admitting)
-        assertEquals(1, disk.files(id).size)
-        withContext(dispatcher) { assertTrue(engine.sendFollowUps(id)) }
-        withTimeout(8000) { while (turns.size < 3) delay(10) }
-        withTimeout(8000) { engine.conversation(id).first { !it.isBusy && it.followUpError == FollowUpNotice.AdmissionFailed } }
-        assertNotEquals(null, engine.conversation(id).value.followUps.admitting)
-        assertEquals(1, disk.files(id).size)
-        withContext(dispatcher) { assertTrue(engine.sendFollowUps(id)) }
-        engine.waitFor(id, "answer 4")
+        for (attempt in 2..4) {
+            withTimeout(8000) { while (turns.size < attempt) delay(10) }
+            withTimeout(8000) { engine.conversation(id).first { !it.isBusy && it.followUpError == FollowUpNotice.AdmissionFailed } }
+            assertNotEquals(null, engine.conversation(id).value.followUps.admitting)
+            assertEquals(1, disk.files(id).size)
+            withContext(dispatcher) { assertTrue(engine.sendFollowUps(id)) }
+        }
+        engine.waitFor(id, "answer 5")
         withTimeout(4000) { while (disk.files(id).isNotEmpty()) delay(10) }
     }
 }
