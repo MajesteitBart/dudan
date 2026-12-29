@@ -129,16 +129,19 @@ fun ChatPane(
     LaunchedEffect(typingTag) { if (typingTag) vm.skillCatalog.ensureLoaded() }
 
     val composerFocus = remember { FocusRequester() }
-    LaunchedEffect(vm.focusComposer) {
-        if (vm.focusComposer) {
+    LaunchedEffect(vm.focusComposer, conversation.sessionId) {
+        if (vm.focusComposer && conversation.sessionId == vm.currentId.value) {
             runCatching { composerFocus.requestFocus() }
             vm.focusComposer = false
         }
     }
 
     val chatId = conversation.sessionId
-    var quoteTarget by remember(chatId) { mutableStateOf<String?>(null) }
-    val quote = vm.quoteFor(chatId)
+    val quote = vm.quoteFor(chatId)?.let {
+        if (it.unavailable) it.copy(excerpt = stringResource(
+            if (it.checking) Res.string.message_reply_checking else Res.string.message_reply_missing,
+        )) else it
+    }
     var showQuote by remember(chatId) { mutableStateOf(false) }
     if (showQuote && quote != null) {
         QuoteSheet(
@@ -146,17 +149,20 @@ fun ChatPane(
             onDismiss = { showQuote = false },
             onComment = { vm.updateQuote(chatId, quote.copy(comment = it)) },
             onRemove = { vm.updateQuote(chatId, null) },
-            onGo = { quoteTarget = quote.messageId }.takeIf { conversation.messages.any { it.id == quote.messageId } },
+            onGo = quote.reference?.let { source ->
+                { vm.openMessage(source.sessionId, source.messageId) }
+            } ?: { vm.messageTarget = MessagePosition(chatId, quote.messageId) }
+                .takeIf { conversation.messages.any { it.id == quote.messageId } },
         )
     }
 
     val messages = conversation.messages
-    val empty = conversation.showGreeting
     var confirmStop by remember(conversation.sessionId, messages.lastOrNull()?.id, conversation.isBusy) { mutableStateOf(false) }
     var showModelPicker by remember(conversation.sessionId) { mutableStateOf(false) }
     var showAddMenu by remember(conversation.sessionId) { mutableStateOf(false) }
     val profile = ChatEngine.profileOf(conversation.sessionId)
     val session = sessions.items.firstOrNull { it.id == conversation.sessionId }
+    val empty = conversation.showGreeting && session?.mainChat != true
     LaunchedEffect(session) { session?.let(vm.engine::findSubject) }
 
     val activeModel = settings.modelFor(profile)
@@ -171,9 +177,24 @@ fun ChatPane(
 
     ChatColumn(modifier.fillMaxSize(), newChat = empty) {
         if (empty) {
-            today(Modifier.weight(1f).fillMaxWidth(), chooseModel)
+            if (vm.canReturnToThread && conversation.isNew) {
+                TextButton(onClick = vm::returnToThread, modifier = Modifier.padding(horizontal = 16.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.size(8.dp))
+                    Text(stringResource(Res.string.message_reply_back))
+                }
+                Text(
+                    stringResource(Res.string.new_chat),
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Palette.TextPrimary,
+                )
+                Spacer(Modifier.weight(1f))
+            } else {
+                today(Modifier.weight(1f).fillMaxWidth(), chooseModel)
+            }
         } else {
-            val hasUpdates = dockedPanel != true && (allChats.active.asSequence() + allChats.working).any {
+            val hasUpdates = dockedPanel != true && (listOfNotNull(allChats.main) + allChats.active + allChats.working).any {
                 it.unread && it.session.id != conversation.sessionId
             }
             TopBar(
@@ -216,8 +237,7 @@ fun ChatPane(
                                 chatTitle = session?.chatTitle,
                                 chatJobId = session?.jobId,
                                 onModel = chooseModel,
-                                quoteTarget = quoteTarget,
-                                onJumped = { quoteTarget = null },
+                                references = sessions.messageReferences,
                                 preview = { preview = it },
                             )
                         }
@@ -228,7 +248,7 @@ fun ChatPane(
 
         key(conversation.sessionId) {
             val canSteerRun = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true
-            val canSteerDraft = vm.replay == null && conversation.isBusy && canSteerRun &&
+            val canSteerDraft = quote?.unavailable != true && quote?.reference == null && vm.replay == null && conversation.isBusy && canSteerRun &&
                 !conversation.followUps.blocksSteer && conversation.followUpError == null &&
                 vm.attachments.none { it.file == null }
             FollowUpStrip(
@@ -444,8 +464,7 @@ private fun MessageList(
     chatTitle: String?,
     chatJobId: String?,
     onModel: () -> Unit,
-    quoteTarget: String?,
-    onJumped: () -> Unit,
+    references: Boolean,
     preview: (Media) -> Unit,
 ) {
     val conversation by vm.conversation.collectAsState()
@@ -457,6 +476,12 @@ private fun MessageList(
     val retryId = conversation.retryId.takeIf { conversation.followUps.isEmpty && conversation.followUps.runId == null }
     val reviewId = conversation.reviewId
     val listState = rememberLazyListState()
+    fun position(): MessagePosition? {
+        val first = messages.getOrNull(listState.firstVisibleItemIndex) ?: return null
+        return MessagePosition(conversation.sessionId, first.id, listState.firstVisibleItemScrollOffset)
+    }
+    val target = vm.messageTarget?.takeIf { it.sessionId == conversation.sessionId }
+    val targetIndex = target?.let { anchor -> messages.indexOfFirst { it.id == anchor.id } }
     val saves = rememberAttachmentSaves()
     var reading by remember { mutableStateOf<OutboundAttachment?>(null) }
     reading?.let { file ->
@@ -482,26 +507,23 @@ private fun MessageList(
         }
     }
 
-    var follow by remember(conversation.sessionId) { mutableStateOf(vm.fileTarget == null && vm.taskResultTarget == null) }
+    var follow by remember(conversation.sessionId) { mutableStateOf(vm.fileTarget == null && vm.taskResultTarget == null && target == null) }
     var previousCount by remember(conversation.sessionId) { mutableIntStateOf(0) }
 
     LaunchedEffect(listState.isScrollInProgress) {
-        if (!listState.isScrollInProgress && vm.fileTarget == null && vm.taskResultTarget == null) follow = !listState.canScrollForward
-    }
-    LaunchedEffect(quoteTarget) {
-        if (quoteTarget != null) {
-            val index = messages.indexOfFirst { it.id == quoteTarget }
-            if (index >= 0) {
-                follow = false
-                listState.scrollToItem(index)
-            }
-            onJumped()
-        }
+        if (!listState.isScrollInProgress && vm.fileTarget == null && vm.taskResultTarget == null && target == null) follow = !listState.canScrollForward
     }
     val taskTarget = vm.taskResultTarget?.takeIf { it.first == conversation.sessionId }
     val taskIndex = taskTarget?.let { target -> messages.indexOfFirst { it.id == target.second && it.scheduled != null } }
-    LaunchedEffect(conversation.sessionId, messages.size, taskTarget, taskIndex) {
+    LaunchedEffect(conversation.sessionId, messages.size, taskTarget, taskIndex, target, targetIndex) {
         if (messages.isEmpty()) return@LaunchedEffect
+        if (target != null && targetIndex != null && targetIndex >= 0) {
+            previousCount = messages.size
+            follow = false
+            listState.scrollToItem(targetIndex, target.offset)
+            if (vm.messageTarget == target) vm.messageTarget = null
+            return@LaunchedEffect
+        }
         if (taskIndex != null && taskIndex >= 0) {
             previousCount = messages.size
             follow = false
@@ -546,51 +568,53 @@ private fun MessageList(
                 modifier = Modifier.widthIn(max = 760.dp).fillMaxSize().fadeEdges(top = 14.dp, bottom = 12.dp),
             ) {
                 itemsIndexed(messages, key = { _, m -> m.id }) { index, message ->
-                    when (message.role) {
-                        Role.User -> UserMessageItem(
-                            message = message,
-                            skillSlugs = skillSlugs,
-                            onPhoto = { preview(historyPhoto(it.source)) },
-                        )
-                        Role.Background -> BackgroundResultItem(
-                            message = message,
-                            assistantName = settings.assistantName,
-                            reviewing = conversation.reviewing,
-                            reviewError = conversation.reviewError,
-                            onReview = vm::reviewBackground.takeIf { message.id == reviewId },
-                        )
-                        Role.Assistant -> {
-                            message.steeringInputs.forEach { (id, steered) ->
-                                Text(
-                                    stringResource(Res.string.followup_sent),
-                                    color = Palette.TextSecondary,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
-                                    textAlign = TextAlign.End,
-                                )
-                                UserMessageItem(
-                                    UiMessage(id, Role.User, steered.text, files = steered.files),
-                                    skillSlugs = skillSlugs,
-                                    sourceId = message.id,
+                    ReplyLinks(vm, references, conversation.sessionId, message, ::position) {
+                        when (message.role) {
+                            Role.User -> UserMessageItem(
+                                message = message,
+                                skillSlugs = skillSlugs,
+                                onPhoto = { preview(historyPhoto(it.source)) },
+                            )
+                            Role.Background -> BackgroundResultItem(
+                                message = message,
+                                assistantName = settings.assistantName,
+                                reviewing = conversation.reviewing,
+                                reviewError = conversation.reviewError,
+                                onReview = vm::reviewBackground.takeIf { message.id == reviewId },
+                            )
+                            Role.Assistant -> {
+                                message.steeringInputs.forEach { (id, steered) ->
+                                    Text(
+                                        stringResource(Res.string.followup_sent),
+                                        color = Palette.TextSecondary,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
+                                        textAlign = TextAlign.End,
+                                    )
+                                    UserMessageItem(
+                                        UiMessage(id, Role.User, steered.text, files = steered.files),
+                                        skillSlugs = skillSlugs,
+                                        sourceId = message.id,
+                                    )
+                                }
+                                AssistantMessageItem(
+                                    message = message,
+                                    formReply = messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
+                                    canRetry = message.id == retryId,
+                                    assistantName = settings.assistantName,
+                                    speaking = speakingId == message.id,
+                                    onModel = onModel,
+                                    onSpeak = { vm.toggleSpeak(message.id, message.text) },
+                                    onRetry = vm::retry,
+                                    onApproval = vm::resolveApproval,
+                                    chatTitle = chatTitle,
+                                    onTask = { selectedResult = message.id },
+                                    attachments = {
+                                        OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves,
+                                            onUse = vm::usePhoto, onRead = { reading = it })
+                                    },
                                 )
                             }
-                            AssistantMessageItem(
-                                message = message,
-                                formReply = messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
-                                canRetry = message.id == retryId,
-                                assistantName = settings.assistantName,
-                                speaking = speakingId == message.id,
-                                onModel = onModel,
-                                onSpeak = { vm.toggleSpeak(message.id, message.text) },
-                                onRetry = vm::retry,
-                                onApproval = vm::resolveApproval,
-                                chatTitle = chatTitle,
-                                onTask = { selectedResult = message.id },
-                                attachments = {
-                                    OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves,
-                                        onUse = vm::usePhoto, onRead = { reading = it })
-                                },
-                            )
                         }
                     }
                 }

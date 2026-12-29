@@ -29,7 +29,7 @@ async function fixture(t, options = {}) {
   }
   const headers = phone();
   const other = phone();
-  const { files, tasks, skills, extended, settings, desktop, images, live, handler, named, renames, ...config } = options;
+  const { files, tasks, skills, extended, settings, desktop, images, live, handler, named, renames, references, ...config } = options;
   let stored = Buffer.alloc(0);
   const sent = [], received = [];
   const run = { run_id: "r1", session_id: "s1", status: "running" };
@@ -78,7 +78,7 @@ async function fixture(t, options = {}) {
     if (req.url === "/v1/capabilities") return json({ features: { desktop: {
       supported: true, version: 1, transports: ["png-poll", "private"], control: true, endpoint: apiKey,
     }, live: { version: 1, transport: "webrtc", agent: "Robin", video: true, screen: true, confirmed_still: true, voices: ["marin", "cedar", {}, "bad!"], default_voice: "marin", private: apiKey },
-    private: apiKey }, endpoints: {
+    message_references: references, private: apiKey }, endpoints: {
       skill: { method: "GET", path: "/v1/skills/{name}" },
       session_update: { method: "PATCH", path: "/api/sessions/{session_id}" },
       jobs: { method: "GET", path: "/api/jobs" }, runs: { method: "POST", path: "/v1/runs" },
@@ -497,6 +497,67 @@ test("both credentials, one origin, strict methods and paths, device limits and 
   assert.equal((await (await call("/v1/models")).text()).includes(apiKey), false);
   for (let i = 0; i < 30; i++) assert.equal((await call("/v1/runs/r1/steer", "POST", { input: "hi" })).status, 200);
   assert.equal((await call("/v1/runs/r1/steer", "POST", { input: "hi" })).status, 429);
+});
+
+test("paired message references expose only version one and allow one source ID on a transcript", async t => {
+  const references = { version: 1, private: "hidden", controls: ["private"] };
+  const { call, other, received } = await fixture(t, { references });
+  const caps = async () => (await (await call("/v1/capabilities", "GET", undefined, other)).json()).features;
+  assert.deepEqual(await caps(), { message_references: { version: 1 } });
+  for (const version of [2, "1", false, undefined]) {
+    references.version = version;
+    assert.equal(await caps(), undefined);
+  }
+  references.version = 1;
+  const path = "/api/sessions/heartbeat/messages";
+  for (const id of ["0", "24", "123456789012345.123456", "24.0"]) {
+    const url = path + "?around=" + id + "&limit=41";
+    assert.equal((await call(url)).status, 200);
+    assert.equal(received.at(-1).url, url);
+  }
+  const count = received.length;
+  for (const id of ["", "01", "2.01", "-1", "3.", "4.5.6", "a", "1234567890123456", "1.1234567", "1%2F2", "1&around=2"]) {
+    assert.equal((await call(path + "?around=" + id)).status, 400);
+  }
+  assert.equal((await call("/api/sessions?around=1")).status, 400);
+  assert.equal((await call("/v1/runs/r1?around=1")).status, 400);
+  assert.equal((await call(path + "?around=1", "GET", undefined, {})).status, 401);
+  assert.equal(received.length, count);
+});
+
+test("paired message references preserve keyed text and photo sends without granting media or steering", async t => {
+  const sent = [];
+  const { call, headers, other, received } = await fixture(t, { images: true, references: { version: 1 },
+    handler: async (req, res, json) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      sent.push([req.url, req.headers["idempotency-key"], JSON.parse(raw)]);
+      if (req.url === "/v1/runs") return json({ run_id: "r1", session_id: "s1" });
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end("event: done\ndata: {}\n\n");
+    },
+  });
+  const quote = { session_id: "task-brief", message_id: "42.0", excerpt: "Ship today?" };
+  const text = { session_id: "s1", input: "Check the evidence", quote };
+  const photo = { message: [{ type: "image_url", image_url: { url: "data:image/png;base64," + png } }],
+    quote: { ...quote, whole: true } };
+  const post = (path, body, auth = headers) =>
+    call(path, "POST", body, { ...auth, ...jsonType, "idempotency-key": "repeat-this" });
+  assert.equal((await post("/v1/runs", text, other)).status, 200);
+  assert.equal((await post(stream, photo, other)).status, 404);
+  assert.match(await (await post(stream, photo)).text(), /event: done/);
+  assert.deepEqual(sent, [["/v1/runs", "repeat-this", text], [stream, "repeat-this", photo]]);
+  for (const invalid of [null, [], { ...quote, extra: true }, { ...quote, whole: 1 }, { ...quote, excerpt: " " },
+    { ...quote, excerpt: "x".repeat(100001) }, { ...quote, session_id: "../other" }, { ...quote, session_id: ["s1"] },
+    { ...quote, message_id: 42 }, { ...quote, message_id: "1.2.3" }]) {
+    assert.equal((await post("/v1/runs", { ...text, quote: invalid })).status, 400);
+    assert.equal((await post(stream, { ...photo, quote: invalid })).status, 400);
+  }
+  assert.equal((await post("/v1/runs/r1/steer", { input: "Check", quote })).status, 400);
+  assert.equal((await post("/v1/runs", { ...text, reply_to: "worker" })).status, 400);
+  assert.equal((await post(stream, { ...photo, reply_to: "worker" })).status, 400);
+  assert.equal((await post(stream, { ...photo, message: "no photo" })).status, 400);
+  assert.equal(received.length, 2);
 });
 
 test("messages preserve a run started through another connection", async t => {

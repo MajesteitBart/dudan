@@ -28,4 +28,19 @@
     <string name="task_think_medium">Medium</string>
     <string name="task_think_high">High</string>
     <string name="task_think_xhigh">Extra high</string>
+    <string name="task_previous_chats">Previous chats</string>
+    <string name="task_previous_chat">Open previous chat</string>
+    <string name="task_mute">Mute task</string>
+    <string name="task_unmute">Unmute task</string>
+    <string name="task_unsnooze">End snooze</string>
+    <string name="task_published">Published</string>
+    <string name="task_retained">Saved here</string>
+    <string name="task_failed">Failed</string>
+    <string name="task_uncertain">Delivery uncertain</string>
+    <string name="task_skipped">Skipped</string>
+    <string name="task_expired">Expired</string>
+    <string name="task_cancelled">Cancelled</string>
+    <string name="task_no_work">No updates</string>
+    <string name="task_coalesced">Combined</string>
+    <string name="task_shadow">Shadow run</string>
 </resources>

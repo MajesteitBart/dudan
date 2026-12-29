@@ -20,6 +20,7 @@ import kotlinx.serialization.json.Json
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.Conversation
 import nl.bartvandermeeren.dudan.chat.Role
+import nl.bartvandermeeren.dudan.chat.jobMarkId
 
 internal enum class Arrival { Reply, Background, Scheduled }
 
@@ -104,8 +105,18 @@ internal fun Marks.grouped(): Set<String> = filterValues { !it.group.isNullOrEmp
 
 internal fun InboxPlacement.shared() = Placement(wakeAt, messageCount)
 
+/** Split the old job preferences from the chat when the server promotes its existing conversation. */
+internal fun Marks.promote(mainChatId: String): Marks {
+    val old = this[mainChatId] ?: return this
+    if (!mainChatId.startsWith("task-")) return this
+    val job = jobMarkId(mainChatId.removePrefix("task-"), mainChatId)
+    return updateMark(job, old.title) { mark ->
+        mark.copy(muted = mark.muted || old.muted, placement = old.placement?.takeIf { it.wakeAt != null } ?: mark.placement)
+    }.updateMark(mainChatId, "") { it.copy(muted = false, placement = null, group = null) }
+}
+
 internal fun Marks.seed(now: Long) = atTime(now).mapNotNull { (id, mark) ->
-    mark.placement?.let { id to it.shared() }
+    if (id.startsWith("task:")) null else mark.placement?.let { id to it.shared() }
 }.toMap()
 
 internal fun Marks.receivePlacements(
@@ -136,6 +147,19 @@ internal class ChatInbox(context: Context) {
 
     companion object {
         val sync = PlacementSync()
+    }
+
+    /** The worker and foreground can race. Commit the migration and its marker in one encrypted-store edit. */
+    suspend fun promote(account: String, mainChatId: String) {
+        if (!mainChatId.startsWith("task-")) return
+        val key = stringPreferencesKey(account)
+        val marker = stringPreferencesKey("promoted-$account")
+        store.edit { prefs ->
+            if (prefs[marker]?.let { checkNotNull(SecretBox.decrypt(it)) } == mainChatId) return@edit
+            val old = decode(prefs[key])
+            prefs.replace(key, old, old.promote(mainChatId))
+            prefs[marker] = SecretBox.encrypt(mainChatId)
+        }
     }
 
     suspend fun exchange(account: String, api: HermesApi) {
@@ -191,7 +215,7 @@ internal class ChatInbox(context: Context) {
             val live = old.atTime(System.currentTimeMillis())
             val next = live.updateMark(id, title, change)
             mark = next[id] ?: ChatMark()
-            if (live[id]?.placement != mark.placement) {
+            if (!id.startsWith("task:") && live[id]?.placement != mark.placement) {
                 val outbox = stringPreferencesKey("placements-" + account)
                 val updated = journal(prefs[outbox]).edit(id, mark.placement?.shared())
                 prefs[outbox] = SecretBox.encrypt(Json.encodeToString(updated))
@@ -269,11 +293,13 @@ internal fun activityRows(
     marks: Marks,
     work: Map<String, ChatWork>,
 ): List<ActivityRow> {
-    val titles = sessions.associate { it.id to it.displayTitle }
+    val known = sessions.associateBy { it.id }
     return (work.keys + marks.keys).mapNotNull { id ->
+        // Old widget marks may still be saved or unread. Only surface work the user started here.
+        if (known[id]?.widgetOnly == true && id !in work) return@mapNotNull null
         val mark = marks[id] ?: ChatMark()
         if (id !in work && mark.unread == null && !mark.saved) return@mapNotNull null
-        val title = titles[id].orEmpty().ifBlank { work[id]?.question.orEmpty() }.ifBlank { mark.title }
+        val title = known[id]?.displayTitle.orEmpty().ifBlank { work[id]?.question.orEmpty() }.ifBlank { mark.title }
         ActivityRow(id, title, mark, work[id])
     }.sortedWith(compareBy<ActivityRow> { it.group }.thenByDescending { it.work?.since ?: it.mark.changed })
 }

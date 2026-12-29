@@ -229,5 +229,6 @@ private fun Choice(title: String, elsewhere: String?, picked: Boolean, onChange:
 private fun groupChoices(vm: MainViewModel, members: Set<String>): List<InboxRow> {
     val order = vm.sessions.value.items.withIndex().associate { it.value.id to it.index }
     return inboxRows(vm.sessions.value.items, vm.marks, vm.work.value).values.flatten()
+        .filterNot { it.session?.mainChat == true }
         .sortedWith(compareByDescending<InboxRow> { it.id in members }.thenBy { it.session?.jobId != null }.thenBy { order[it.id] ?: Int.MAX_VALUE })
 }

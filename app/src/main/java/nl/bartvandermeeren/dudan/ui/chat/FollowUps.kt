@@ -249,7 +249,7 @@ private fun TextAction(label: String, description: String, onClick: () -> Unit, 
 private fun QueuedFollowUp.label(): String {
     val photos = if (images.isEmpty()) null else pluralStringResource(R.plurals.followup_photos, images.size, images.size)
     val attached = listOfNotNull(photos) + files.map { it.ref.name }
-    return (listOf(text) + attached).filter { it.isNotBlank() }.joinToString(" · ")
+    return (listOfNotNull(quote?.let { stringResource(R.string.message_reply_action) }, text) + attached).filter { it.isNotBlank() }.joinToString(" · ")
 }
 
 /** What a row carries besides words, small and in front of them. */
@@ -273,8 +273,13 @@ private fun QueuedPhoto(photo: PreparedImage, side: Int) {
 /** A queued message in full, in a dialog. */
 @Composable
 private fun QueuedContent(items: List<QueuedFollowUp>, images: Map<String, PreparedImage>) {
-    val text = items.joinToString("\n") { it.text }
-    if (text.isNotBlank()) SelectionContainer { Text(text) }
+    items.forEach { item ->
+        item.quote?.let {
+            Text(it.excerpt, color = LocalAccent.current.soft, style = MaterialTheme.typography.bodyMedium,
+                maxLines = 4, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 6.dp))
+        }
+        if (item.text.isNotBlank()) SelectionContainer { Text(item.text) }
+    }
     items.flatMap { it.images }.chunked(3).forEach { row ->
         Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             row.forEach { photo -> images[photo.id]?.let { QueuedPhoto(it, 80) } }

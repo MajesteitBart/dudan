@@ -73,7 +73,8 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 internal fun ActivityLink(vm: MainViewModel, onClick: () -> Unit) {
     val work by vm.work.collectAsStateWithLifecycle()
     val waiting = work.count { it.value.state == WorkState.Approval }
-    val unread = vm.marks.count { it.value.unread != null }
+    val sessions by vm.sessions.collectAsStateWithLifecycle()
+    val unread = vm.marks.count { (id, mark) -> mark.unread != null && sessions.items.none { it.widgetOnly && it.id == id } }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 12.dp).heightIn(min = 52.dp)
             .pane(RoundedCornerShape(20.dp), Palette.Surface)

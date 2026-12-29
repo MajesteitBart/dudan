@@ -22,6 +22,7 @@ import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.Callback
@@ -304,6 +305,12 @@ class HermesApi(
     /** The session's transcript: the latest 500 rows, which is Hermes' default page. */
     suspend fun sessionMessages(id: String): MessagePage = messagePage(getJson("api", "sessions", id, "messages"))
 
+    suspend fun sessionAround(id: String, messageId: String): MessagePage {
+        val page = messagePage(getJson("api", "sessions", id, "messages", query = mapOf("around" to messageId, "limit" to "41")))
+        if (page.sessionId != id || page.messages.none { it.id == messageId }) throw HermesException(404, "Message unavailable")
+        return page
+    }
+
     /**
      * The last [limit] rows, for polling. A server that ignores `order` returns the oldest rows instead
      * and doesn't echo the order back; from then on this falls back to the default page.
@@ -379,8 +386,9 @@ class HermesApi(
      * [instructions] is added to the system prompt of this turn only; Hermes doesn't store it, so it
      * reaches no other channel.
      */
-    suspend fun startRun(sessionId: String, input: String, model: ModelChoice, instructions: String? = null): String =
-        admitRun(sessionId, input, model, instructions, idempotencyKey = null).runId
+    suspend fun startRun(sessionId: String, input: String, model: ModelChoice, instructions: String? = null,
+                         quote: MessageQuote? = null): String =
+        admitRun(sessionId, input, model, instructions, idempotencyKey = null, quote = quote).runId
 
     /**
      * Starts a run like [startRun]. Requests with the same [idempotencyKey] and body get the same run:
@@ -392,12 +400,14 @@ class HermesApi(
         model: ModelChoice,
         instructions: String?,
         idempotencyKey: String?,
-    ): RunAdmission = admitRun(runBody(sessionId, input, model, instructions), idempotencyKey)
+        quote: MessageQuote? = null,
+    ): RunAdmission = admitRun(runBody(sessionId, input, model, instructions, quote), idempotencyKey)
 
-    internal fun runBody(sessionId: String, input: String, model: ModelChoice, instructions: String?) =
+    internal fun runBody(sessionId: String, input: String, model: ModelChoice, instructions: String?, quote: MessageQuote? = null) =
         buildJsonObject {
             put("input", input)
             put("session_id", sessionId)
+            if (quote != null) put("quote", HermesJson.encodeToJsonElement(quote))
             putModel(model)
             if (!instructions.isNullOrBlank()) put("instructions", instructions)
         }
@@ -485,10 +495,12 @@ class HermesApi(
     fun sessionChatStream(
         sessionId: String, message: JsonElement, model: ModelChoice, instructions: String? = null,
         liveKey: String? = null,
-    ): Flow<AgentEvent> = sessionChatStream(sessionId, chatBody(message, model, instructions), liveKey)
+        quote: MessageQuote? = null,
+    ): Flow<AgentEvent> = sessionChatStream(sessionId, chatBody(message, model, instructions, quote), liveKey)
 
-    internal fun chatBody(message: JsonElement, model: ModelChoice, instructions: String?) = buildJsonObject {
+    internal fun chatBody(message: JsonElement, model: ModelChoice, instructions: String?, quote: MessageQuote? = null) = buildJsonObject {
         put("message", message)
+        if (quote != null) put("quote", HermesJson.encodeToJsonElement(quote))
         putModel(model)
         if (!instructions.isNullOrBlank()) put("system_message", instructions)
     }

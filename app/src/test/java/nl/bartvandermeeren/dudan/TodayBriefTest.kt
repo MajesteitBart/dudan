@@ -25,6 +25,27 @@ class TodayBriefTest {
     private val question = UiMessage("q", Role.User, "$TODAY_TAG Refresh")
     private val answer = UiMessage("a", Role.Assistant, block, finishedAtMs = at)
 
+    @Test fun privateSnapshotHasADetailTargetButNeverBecomesAnInboxOrLatestMessage() = runBlocking {
+        val session = today.copy(widgetOnly = true, local = true)
+        val marks = mapOf(session.id to ChatMark(unread = Arrival.Scheduled))
+        val ordinary = widgetChats(listOf(session), marks, emptyMap())
+        assertTrue(ordinary.isEmpty())
+        val sources = todaySources(ordinary, listOf(session), marks)
+        assertTrue(todayChats(sources).isEmpty())
+        assertTrue(todayStatusChats(sources).isEmpty())
+        assertTrue(todaySources(ordinary, listOf(session.copy(source = "other")), marks).isEmpty())
+        assertTrue(todaySources(ordinary, listOf(session), mapOf(session.id to ChatMark(muted = true))).isEmpty())
+        val reader = TodayBriefReader(HermesApi(OkHttpClient()) { error("Local snapshot") })
+        val row = answer.copy(serverId = "14", scheduled = nl.bartvandermeeren.dudan.chat.ScheduledLabel("Today", at, "dudan-today"))
+        val brief = reader.read(sources) { listOf(row, answer.copy(text = cleared, finishedAtMs = at + 1)) }!!
+        assertEquals(session.id, brief.source)
+        assertEquals("14", brief.messageId)
+        assertEquals(id, brief.tasks.single().id)
+        val refreshed = reader.read(sources) { listOf(row, row.copy(serverId = "15", text = cleared, finishedAtMs = at + 1)) }!!
+        assertEquals("15", refreshed.messageId)
+        assertTrue(refreshed.tasks.isEmpty())
+    }
+
     @Test fun clarkListingAndRealLatestPagesWithoutMessageCount() = runBlocking {
         MockWebServer().use { server ->
             val t = at / 1000.0

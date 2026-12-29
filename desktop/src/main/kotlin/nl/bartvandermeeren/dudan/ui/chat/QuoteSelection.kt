@@ -46,6 +46,7 @@ import org.jetbrains.compose.resources.stringResource
 internal val LocalCite = compositionLocalOf<((DraftQuote) -> Unit)?> { null }
 
 internal object CiteKey
+internal object NewChatKey
 
 /** Keep Copy and Cite side by side at the top of the right-click selection menu. */
 internal fun TextContextMenuData.copyThenCite(): TextContextMenuData {
@@ -54,7 +55,9 @@ internal fun TextContextMenuData.copyThenCite(): TextContextMenuData {
     return TextContextMenuData(buildList {
         add(copy)
         add(cite)
-        components.filterTo(this) { it !== copy && it !== cite }
+        val newChat = components.firstOrNull { it.key === NewChatKey }
+        if (newChat != null) add(newChat)
+        components.filterTo(this) { it !== copy && it !== cite && it !== newChat }
     })
 }
 
@@ -105,14 +108,21 @@ internal class QuoteSelectionMenu {
 
 @OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
 @Composable
-internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean = true, content: @Composable () -> Unit) {
+internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean = true, sourceRow: Boolean = true, content: @Composable () -> Unit) {
     val cite = LocalCite.current
+    val actions = LocalMessageReplies.current.takeIf { sourceRow }
+    val citeLabel = stringResource(if (actions == null) Res.string.cite else Res.string.message_reply_action)
+    val newLabel = stringResource(Res.string.new_chat)
+    fun select(excerpt: String, newChat: Boolean) {
+        val visible = if (markdown) SpeechText.fromMarkdown(text) else text
+        if (actions == null) cite?.invoke(DraftQuote.from(messageId, excerpt, visible))
+        else actions.select(excerpt, visible, newChat)
+    }
     val target = remember(messageId) { LinkTarget() }
     val handler = LocalUriHandler.current
     val scope = rememberCoroutineScope()
     val openLabel = stringResource(Res.string.desktop_open_link)
     val addressLabel = stringResource(Res.string.desktop_copy_link)
-    val citeLabel = stringResource(Res.string.cite)
     val copyLabel = stringResource(Res.string.action_copy)
     val selectAllLabel = stringResource(Res.string.desktop_select_all)
     val system = LocalClipboard.current
@@ -151,7 +161,7 @@ internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean =
         }
     }
     // Supports both legacy LocalTextContextMenu (Compose Desktop default) and Compose 1.10 dropdown provider.
-    val legacyMenu = remember(messageId, text, markdown, cite, citeLabel, copyLabel, selectAllLabel, linkItems) {
+    val legacyMenu = remember(messageId, text, markdown, cite, citeLabel, actions, newLabel, copyLabel, selectAllLabel, linkItems) {
         object : TextContextMenu {
             @Composable
             override fun Area(
@@ -167,10 +177,11 @@ internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean =
                                 add(ContextMenuItem(copyLabel, copy))
                             }
                             if (cite != null && selected.isNotBlank()) {
-                                add(ContextMenuItem(citeLabel) {
-                                    val visible = if (markdown) SpeechText.fromMarkdown(text) else text
-                                    cite(DraftQuote.from(messageId, selected, visible))
-                                })
+                                add(ContextMenuItem(citeLabel) { select(selected, false) })
+                                if (actions != null) add(ContextMenuItem(newLabel) { select(selected, true) })
+                            } else if (actions != null && target.url == null && selected.isEmpty()) {
+                                add(ContextMenuItem(citeLabel) { actions.whole(false) })
+                                add(ContextMenuItem(newLabel) { actions.whole(true) })
                             }
                             addAll(linkItems())
                             textManager.selectAll?.let { selectAll ->
@@ -203,10 +214,10 @@ internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean =
                         }
                     }
                     if (cite != null) item(key = CiteKey, label = citeLabel) {
-                        menu.cite(this) { excerpt ->
-                            val visible = if (markdown) SpeechText.fromMarkdown(text) else text
-                            cite(DraftQuote.from(messageId, excerpt, visible))
-                        }
+                        menu.cite(this) { select(it, false) }
+                    }
+                    if (actions != null) item(key = NewChatKey, label = newLabel) {
+                        menu.cite(this) { select(it, true) }
                     }
                 },
                 content = content,

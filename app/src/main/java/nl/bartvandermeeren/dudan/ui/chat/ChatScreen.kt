@@ -86,6 +86,7 @@ import nl.bartvandermeeren.dudan.ui.components.GlassDialog
 import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.components.pane
+import nl.bartvandermeeren.dudan.chat.canFile
 import nl.bartvandermeeren.dudan.ui.extras.ChatMarkMenu
 import nl.bartvandermeeren.dudan.ui.openui.LocalOpenUiHost
 import nl.bartvandermeeren.dudan.ui.openui.OpenUiHost
@@ -135,8 +136,11 @@ fun ChatPane(
     val composerFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val chatId = conversation.sessionId
-    var quoteTarget by remember(chatId) { mutableStateOf<String?>(null) }
-    val quote = vm.quoteFor(chatId)
+    val quote = vm.quoteFor(chatId)?.let {
+        if (it.unavailable) it.copy(excerpt = stringResource(
+            if (it.checking) R.string.message_reply_checking else R.string.message_reply_missing,
+        )) else it
+    }
     var showQuote by rememberSaveable(chatId) { mutableStateOf(false) }
     if (showQuote && quote != null) {
         QuoteSheet(
@@ -144,24 +148,27 @@ fun ChatPane(
             onDismiss = { showQuote = false },
             onComment = { vm.updateQuote(chatId, quote.copy(comment = it)) },
             onRemove = { vm.updateQuote(chatId, null) },
-            onGo = { quoteTarget = quote.messageId }.takeIf { conversation.messages.any { it.id == quote.messageId } },
+            onGo = quote.reference?.let { source ->
+                { vm.openMessage(source.sessionId, source.messageId) }
+            } ?: { vm.messageTarget = MessagePosition(chatId, quote.messageId) }
+                .takeIf { conversation.messages.any { it.id == quote.messageId } },
         )
     }
-    LaunchedEffect(vm.focusComposer, listening) {
+    LaunchedEffect(vm.focusComposer, listening, chatId) {
         // While listening the prompt bar shows the waveform instead of the field.
-        if (vm.focusComposer && !listening) {
+        if (vm.focusComposer && !listening && chatId == vm.currentId.value) {
             composerFocus.requestFocus()
             keyboard?.show()
             vm.focusComposer = false
         }
     }
     val messages = conversation.messages
-    val empty = conversation.showGreeting
     var confirmStop by remember(conversation.sessionId, messages.lastOrNull()?.id, conversation.isBusy) { mutableStateOf(false) }
     var showModelPicker by rememberSaveable(conversation.sessionId) { mutableStateOf(false) }
     var showAddMenu by rememberSaveable(conversation.sessionId) { mutableStateOf(false) }
     val profile = ChatEngine.profileOf(conversation.sessionId)
     val session = sessions.items.firstOrNull { it.id == conversation.sessionId }
+    val empty = conversation.showGreeting && session?.mainChat != true
     LaunchedEffect(session) { session?.let(vm.engine::findSubject) }
 
     // Assistant chats (side key, overlay) run on the fast model; everything else on the normal one.
@@ -177,14 +184,31 @@ fun ChatPane(
 
     ChatColumn(modifier.fillMaxSize().imePadding(), newChat = empty) {
         if (empty) {
-            today(Modifier.weight(1f).fillMaxWidth(), chooseModel)
+            if (vm.canReturnToThread && conversation.isNew) {
+                TopBar(
+                    dockedPanel = dockedPanel,
+                    hasUpdates = false,
+                    onMenu = vm::returnToThread,
+                    returning = true,
+                    onModel = chooseModel,
+                    identity = {
+                        Text(stringResource(R.string.new_chat), style = MaterialTheme.typography.titleLarge, color = Palette.TextPrimary)
+                    },
+                ) {}
+                Spacer(Modifier.weight(1f))
+            } else {
+                today(Modifier.weight(1f).fillMaxWidth(), chooseModel)
+            }
         } else {
             TopBar(
                 dockedPanel = dockedPanel,
                 hasUpdates = dockedPanel != true && vm.marks.any { (id, mark) ->
-                    id != conversation.sessionId && mark.unread != null && mark.inInbox()
+                    id != conversation.sessionId && mark.unread != null && sessions.items.firstOrNull { it.id == id }.let {
+                        it?.mainChat == true || (it?.canFile != false && mark.inInbox())
+                    }
                 },
-                onMenu = onMenu,
+                onMenu = if (vm.canReturnToThread) vm::returnToThread else onMenu,
+                returning = vm.canReturnToThread,
                 onModel = chooseModel,
                 identity = {
                     ChatIdentity(session?.displayTitle, settings.assistantName, activeModel, catalog)
@@ -210,7 +234,7 @@ fun ChatPane(
                             if (chatId == vm.currentId.value) vm.focusComposer = true
                         }) {
                             MessageList(vm, settings, speakingId, skills, session?.displayTitle, session?.jobId,
-                                quoteTarget, { quoteTarget = null }) { preview = it }
+                                sessions.messageReferences) { preview = it }
                         }
                     }
                 }
@@ -219,7 +243,7 @@ fun ChatPane(
 
         androidx.compose.runtime.key(conversation.sessionId) {
             val canSteerRun = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true
-            val canSteerDraft = conversation.isBusy && canSteerRun &&
+            val canSteerDraft = quote?.unavailable != true && quote?.reference == null && conversation.isBusy && canSteerRun &&
                 !conversation.followUps.blocksSteer && conversation.followUpError == null &&
                 vm.attachments.none { it.file == null }
             FollowUpStrip(
@@ -326,6 +350,7 @@ private fun TopBar(
     dockedPanel: Boolean?,
     hasUpdates: Boolean,
     onMenu: () -> Unit,
+    returning: Boolean,
     onModel: () -> Unit,
     identity: @Composable () -> Unit,
     modifier: Modifier = Modifier,
@@ -340,14 +365,14 @@ private fun TopBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box {
-            val label = when (dockedPanel) {
+            val label = if (returning) R.string.message_reply_back else when (dockedPanel) {
                 true -> R.string.today_hide
                 false -> R.string.today_show
                 null -> if (hasUpdates) R.string.activity_menu else R.string.inbox_title
             }
-            PlainIconButton(if (dockedPanel == null) Icons.AutoMirrored.Rounded.ArrowBack else DudanIcons.SidePanel,
+            PlainIconButton(if (dockedPanel == null || returning) Icons.AutoMirrored.Rounded.ArrowBack else DudanIcons.SidePanel,
                 stringResource(label), onClick = onMenu, iconSize = 22.dp, tint = Palette.TextTertiary.copy(alpha = .8f))
-            if (hasUpdates) Box(Modifier.align(Alignment.TopEnd).padding(top = 5.dp, end = 5.dp)
+            if (hasUpdates && !returning) Box(Modifier.align(Alignment.TopEnd).padding(top = 5.dp, end = 5.dp)
                 .size(8.dp).background(LocalAccent.current.color, CircleShape))
         }
         Box(
@@ -385,8 +410,7 @@ private fun MessageList(
     skills: List<SkillInfo>,
     chatTitle: String?,
     chatJobId: String?,
-    quoteTarget: String?,
-    onJumped: () -> Unit,
+    references: Boolean,
     preview: (Media) -> Unit,
 ) {
     val conversation by vm.conversation.collectAsStateWithLifecycle()
@@ -398,6 +422,12 @@ private fun MessageList(
     val retryId = conversation.retryId.takeIf { conversation.followUps.isEmpty && conversation.followUps.runId == null }
     val reviewId = conversation.reviewId
     val listState = rememberLazyListState()
+    fun position(): MessagePosition? {
+        val first = messages.getOrNull(listState.firstVisibleItemIndex) ?: return null
+        return MessagePosition(conversation.sessionId, first.id, listState.firstVisibleItemScrollOffset)
+    }
+    val target = vm.messageTarget?.takeIf { it.sessionId == conversation.sessionId }
+    val targetIndex = target?.let { anchor -> messages.indexOfFirst { it.id == anchor.id } }
     // Saving a file the agent returned keeps going when its row scrolls away, until the chat closes.
     val saves = rememberAttachmentSaves()
     var reading by remember { mutableStateOf<OutboundAttachment?>(null) }
@@ -413,26 +443,23 @@ private fun MessageList(
                 conversation.sessionId, chatJobId, messages, id, onDismiss = { selectedResult = null })
         }
     }
-    var follow by rememberSaveable(conversation.sessionId) { mutableStateOf(vm.fileTarget == null && vm.taskResultTarget == null) }
+    var follow by rememberSaveable(conversation.sessionId) { mutableStateOf(vm.fileTarget == null && vm.taskResultTarget == null && target == null) }
     var previousCount by rememberSaveable(conversation.sessionId) { mutableIntStateOf(0) }
 
     LaunchedEffect(listState.isScrollInProgress) {
-        if (!listState.isScrollInProgress && vm.fileTarget == null && vm.taskResultTarget == null) follow = !listState.canScrollForward
-    }
-    LaunchedEffect(quoteTarget) {
-        if (quoteTarget != null) {
-            val index = messages.indexOfFirst { it.id == quoteTarget }
-            if (index >= 0) {
-                follow = false
-                listState.scrollToItem(index)
-            }
-            onJumped()
-        }
+        if (!listState.isScrollInProgress && vm.fileTarget == null && vm.taskResultTarget == null && target == null) follow = !listState.canScrollForward
     }
     val taskTarget = vm.taskResultTarget?.takeIf { it.first == conversation.sessionId }
     val taskIndex = taskTarget?.let { target -> messages.indexOfFirst { it.id == target.second && it.scheduled != null } }
-    LaunchedEffect(conversation.sessionId, messages.size, taskTarget, taskIndex) {
+    LaunchedEffect(conversation.sessionId, messages.size, taskTarget, taskIndex, target, targetIndex) {
         if (messages.isEmpty()) return@LaunchedEffect
+        if (target != null && targetIndex != null && targetIndex >= 0) {
+            previousCount = messages.size
+            follow = false
+            listState.scrollToItem(targetIndex, target.offset)
+            if (vm.messageTarget == target) vm.messageTarget = null
+            return@LaunchedEffect
+        }
         if (taskIndex != null) {
             if (taskIndex >= 0) {
                 previousCount = messages.size
@@ -481,60 +508,62 @@ private fun MessageList(
                 modifier = Modifier.widthIn(max = 680.dp).fillMaxSize(),
             ) {
                 itemsIndexed(messages, key = { _, m -> m.id }) { index, message ->
-                    when (message.role) {
-                        Role.User -> UserMessageItem(message, skillSlugs = skillSlugs,
-                            onPhoto = { preview(historyPhoto(it.source)) },
-                            onVideo = { file ->
-                                preview(Media.Video(file.name) {
-                                    val account = nl.bartvandermeeren.dudan.data.PushWakes.accountOf(settings.server)
-                                    vm.videos.find(account, conversation.sessionId, file.path)?.let(android.net.Uri::fromFile)
-                                })
-                            })
-                        Role.Background -> BackgroundResultItem(
-                            message = message,
-                            assistantName = settings.assistantName,
-                            reviewing = conversation.reviewing,
-                            reviewError = conversation.reviewError,
-                            onReview = vm::reviewBackground.takeIf { message.id == reviewId },
-                        )
-                        Role.Assistant -> {
-                            message.steeringInputs.forEach { (id, steered) ->
-                                Text(
-                                    stringResource(R.string.followup_sent),
-                                    color = Palette.TextSecondary,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                                )
-                                UserMessageItem(nl.bartvandermeeren.dudan.chat.UiMessage(id, Role.User, steered.text, files = steered.files),
-                                    skillSlugs = skillSlugs, sourceId = message.id,
-                                    onVideo = { file ->
-                                        preview(Media.Video(file.name) {
-                                            val account = nl.bartvandermeeren.dudan.data.PushWakes.accountOf(settings.server)
-                                            vm.videos.find(account, conversation.sessionId, file.path)?.let(android.net.Uri::fromFile)
-                                        })
+                    ReplyLinks(vm, references, conversation.sessionId, message, ::position) {
+                        when (message.role) {
+                            Role.User -> UserMessageItem(message, skillSlugs = skillSlugs,
+                                onPhoto = { preview(historyPhoto(it.source)) },
+                                onVideo = { file ->
+                                    preview(Media.Video(file.name) {
+                                        val account = nl.bartvandermeeren.dudan.data.PushWakes.accountOf(settings.server)
+                                        vm.videos.find(account, conversation.sessionId, file.path)?.let(android.net.Uri::fromFile)
                                     })
-                            }
-                            AssistantMessageItem(
+                                })
+                            Role.Background -> BackgroundResultItem(
                                 message = message,
-                                formReply = messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
-                                canRetry = message.id == retryId,
-                                speaking = speakingId == message.id,
-                                replyTime = message.replyTime(),
-                                onSpeak = { vm.toggleSpeak(message.id, message.text) },
-                                onRetry = vm::retry,
-                                onApproval = vm::resolveApproval,
-                                chatTitle = chatTitle,
-                                onTask = { selectedResult = message.id },
-                                onPersonalTask = { text ->
-                                    context.startActivity(TodayActivity.intent(context,
-                                        PushWakes.accountOf(settings.server), draft = text))
-                                },
-                                attachments = {
-                                    OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves,
-                                        onUse = vm::usePhoto, onRead = { reading = it })
-                                },
+                                assistantName = settings.assistantName,
+                                reviewing = conversation.reviewing,
+                                reviewError = conversation.reviewError,
+                                onReview = vm::reviewBackground.takeIf { message.id == reviewId },
                             )
+                            Role.Assistant -> {
+                                message.steeringInputs.forEach { (id, steered) ->
+                                    Text(
+                                        stringResource(R.string.followup_sent),
+                                        color = Palette.TextSecondary,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                                    )
+                                    UserMessageItem(nl.bartvandermeeren.dudan.chat.UiMessage(id, Role.User, steered.text, files = steered.files),
+                                        skillSlugs = skillSlugs, sourceId = message.id,
+                                        onVideo = { file ->
+                                            preview(Media.Video(file.name) {
+                                                val account = nl.bartvandermeeren.dudan.data.PushWakes.accountOf(settings.server)
+                                                vm.videos.find(account, conversation.sessionId, file.path)?.let(android.net.Uri::fromFile)
+                                            })
+                                        })
+                                }
+                                AssistantMessageItem(
+                                    message = message,
+                                    formReply = messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
+                                    canRetry = message.id == retryId,
+                                    speaking = speakingId == message.id,
+                                    replyTime = message.replyTime(),
+                                    onSpeak = { vm.toggleSpeak(message.id, message.text) },
+                                    onRetry = vm::retry,
+                                    onApproval = vm::resolveApproval,
+                                    chatTitle = chatTitle,
+                                    onTask = { selectedResult = message.id },
+                                    onPersonalTask = { text ->
+                                        context.startActivity(TodayActivity.intent(context,
+                                            PushWakes.accountOf(settings.server), draft = text))
+                                    },
+                                    attachments = {
+                                        OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves,
+                                            onUse = vm::usePhoto, onRead = { reading = it })
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -581,9 +610,9 @@ private fun ConversationMenu(vm: MainViewModel, session: nl.bartvandermeeren.dud
                 leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) },
                 onClick = { open = false; vm.screen = nl.bartvandermeeren.dudan.ui.Screen.ChatFiles },
             )
-            if (session != null) GroupMenuItem(vm, session.id, session.displayTitle) { open = false }
+            if (session?.canFile == true) GroupMenuItem(vm, session.id, session.displayTitle) { open = false }
             ChatMarkMenu(vm, vm.currentId.value, session?.displayTitle.orEmpty()) { open = false }
-            if (session != null) {
+            if (session?.canFile == true) {
                 DropdownMenuItem(
                     text = { Text(stringResource(if (session.pinned) R.string.unpin else R.string.pin)) },
                     leadingIcon = { Icon(Icons.Outlined.PushPin, null) },
@@ -595,20 +624,20 @@ private fun ConversationMenu(vm: MainViewModel, session: nl.bartvandermeeren.dud
                     onClick = { open = false; renaming = true },
                 )
             }
-            DropdownMenuItem(
+            if (session?.mainChat != true) DropdownMenuItem(
                 text = { Text(stringResource(R.string.delete)) },
                 leadingIcon = { Icon(Icons.Outlined.Delete, null) },
                 onClick = { open = false; confirmDelete = true },
             )
         }
     }
-    if (renaming && session != null) {
+    if (renaming && session?.canFile == true) {
         RenameDialog(session.displayTitle, onDismiss = { renaming = false }, onConfirm = {
             renaming = false
             vm.renameSession(session.id, it)
         })
     }
-    if (confirmDelete) {
+    if (confirmDelete && session?.mainChat != true) {
         GlassDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text(stringResource(R.string.delete_chat_title)) },

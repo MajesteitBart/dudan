@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -104,6 +105,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import nl.bartvandermeeren.dudan.chat.libraryChats
 import nl.bartvandermeeren.dudan.chat.matchesWords
+import nl.bartvandermeeren.dudan.chat.previousTaskChats
 import nl.bartvandermeeren.dudan.chat.userMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.DELIVER_APP
@@ -260,6 +262,10 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
                 .thenBy { it.nextRunAt ?: "~" }.thenBy { it.name.lowercase() },
         )
     }
+    val groups by vm.allChats.collectAsState()
+    val previous = remember(available, query, filter, historyOnly) {
+        if (historyOnly || filter != 0) emptyList() else available.previousTaskChats(query)
+    }
     val results = if (historyOnly) available.filter { it.jobId != null && matchesWords(query, it.displayTitle, it.jobId) } else emptyList()
     val refresh: @Composable () -> Unit = {
         if (refreshing) CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp), strokeWidth = 2.dp)
@@ -268,6 +274,18 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
     val wide = LocalChatPanel.current != null
     val focused = jobs.firstOrNull { it.id == focusedJob } ?: jobs.firstOrNull()
     val result = results.firstOrNull { it.id == focusedJob } ?: results.firstOrNull()
+    fun LazyListScope.previousChats() {
+        if (previous.isEmpty()) return
+        item {
+            Text(stringResource(Res.string.task_previous_chats), Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
+                color = Palette.TextSecondary, style = MaterialTheme.typography.labelLarge)
+        }
+        items(previous, key = { "previous:${it.id}" }) { chat ->
+            val unread = groups.row(chat.id)?.unread == true
+            DirectoryRow(chat.displayTitle.ifBlank { chat.jobId.orEmpty() }, false,
+                if (unread) stringResource(Res.string.activity_new) else null) { vm.openSession(chat.id) }
+        }
+    }
     val directory: @Composable () -> Unit = {
         Column(Modifier.fillMaxSize()) {
             BrowseSearch(query, stringResource(Res.string.task_search)) { query = it }
@@ -279,9 +297,10 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
                             if (editing == null) focusedJob = job.id else if (editing != job.id) pendingJob = job.id
                         }
                     }
-                    items(results, key = { it.id }) { chat ->
+                    items(results, key = { "result:${it.id}" }) { chat ->
                         DirectoryRow(chat.displayTitle.ifBlank { chat.jobId.orEmpty() }, chat.id == result?.id) { focusedJob = chat.id }
                     }
+                    if (editing == null) previousChats()
                 }
                 VerticalScrollbar(
                     rememberScrollbarAdapter(listState),
@@ -410,7 +429,7 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
                                 color = Palette.TextSecondary,
                             )
                         }
-                        if (jobs.isEmpty() && results.isEmpty() && !refreshing && error == null && list != null) item {
+                        if (jobs.isEmpty() && results.isEmpty() && previous.isEmpty() && !refreshing && error == null && list != null) item {
                             val label = when {
                                 query.isNotBlank() || filter != 0 -> Res.string.browse_empty
                                 historyOnly -> Res.string.task_no_results
@@ -419,7 +438,7 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
                             }
                             Text(stringResource(label), color = Palette.TextSecondary, modifier = Modifier.padding(24.dp))
                         }
-                        items(results, key = { it.id }) { session ->
+                        items(results, key = { "result:${it.id}" }) { session ->
                             Row(
                                 Modifier.listCard().clickable(onClickLabel = stringResource(Res.string.task_details)) { selectedChat = session.id }.padding(18.dp),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -442,6 +461,7 @@ fun JobsScreen(vm: MainViewModel, settings: AppSettings, onBack: () -> Unit) {
                                 onAction = if (paired) null else ({ act(job, it) }),
                             )
                         }
+                        previousChats()
                     }
                 }
                 if (canAdd) {

@@ -92,7 +92,7 @@ internal data class TodayItem(
 internal data class TodayFeed(val active: List<TodayItem>, val resume: TodayItem?)
 
 internal fun todayFeed(groups: ChatGroups, work: Map<String, ChatWork>): TodayFeed {
-    val activeRows = groups.working + groups.active
+    val activeRows = listOfNotNull(groups.main) + groups.working + groups.active
     val live = activeRows.filter { it.session.id in work }.map { row ->
         TodayItem(
             id = row.session.id,

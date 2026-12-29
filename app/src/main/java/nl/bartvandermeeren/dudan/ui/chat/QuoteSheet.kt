@@ -97,7 +97,7 @@ internal fun QuoteSheet(
                     modifier = Modifier.padding(start = 12.dp),
                 )
             }
-            OutlinedTextField(
+            if (!quote.unavailable) OutlinedTextField(
                 value = quote.comment, onValueChange = onComment, maxLines = 4,
                 label = { Text(stringResource(R.string.quote_comment)) },
                 shape = RoundedCornerShape(16.dp),
@@ -107,7 +107,7 @@ internal fun QuoteSheet(
                 onDismiss()
                 onGo()
             }
-            SheetAction(Icons.Outlined.ContentCopy, stringResource(R.string.quote_copy)) {
+            if (!quote.unavailable) SheetAction(Icons.Outlined.ContentCopy, stringResource(R.string.quote_copy)) {
                 copyToClipboard(context, quote.excerpt)
                 onDismiss()
             }

@@ -2,6 +2,8 @@ package nl.bartvandermeeren.dudan.chat
 
 import nl.bartvandermeeren.dudan.data.ApprovalRequest
 import nl.bartvandermeeren.dudan.data.FileRef
+import nl.bartvandermeeren.dudan.data.LinkedChat
+import nl.bartvandermeeren.dudan.data.MessageQuote
 import nl.bartvandermeeren.dudan.data.ModelChoice
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.data.SessionSummary
@@ -31,7 +33,7 @@ data class ImageRef(val source: String)
  * Marks an answer as a scheduled task's result, which arrives without a question. [title] names the task (its name,
  * else its id), [atMs] when Clark delivered it.
  */
-data class ScheduledLabel(val title: String?, val atMs: Long?, val jobId: String? = null)
+data class ScheduledLabel(val title: String?, val atMs: Long?, val jobId: String? = null, val deliveryId: String? = null)
 
 /** A steering message accepted into a reply, with any uploaded files that came with it. */
 data class SteeredInput(val text: String, val files: List<FileRef> = emptyList())
@@ -71,6 +73,11 @@ data class UiMessage(
     val steeringInputs: Map<String, SteeredInput> = emptyMap(),
     private val waitingSince: Long? = null,
     private val waitedMs: Long = 0,
+    /** The raw transcript row, even when [id] keeps the identity of a streamed bubble. */
+    val serverId: String? = null,
+    val quote: MessageQuote? = null,
+    val quoteHidden: Boolean = false,
+    val linkedChats: List<LinkedChat> = emptyList(),
 ) {
     val isStreaming: Boolean get() = state == MessageState.Streaming
     val reviewsBackground: Boolean get() = review != null
@@ -137,6 +144,7 @@ data class Conversation(
         get() {
             val question = messages.indexOfLast { it.role == Role.User }
             if (question < 0) return null
+            if (messages[question].quoteHidden) return null
             val answer = messages.subList(question + 1, messages.size).dropLastWhile { it.scheduled != null }.lastOrNull() ?: return null
             val retryable = answer.role == Role.Assistant && (answer.state == MessageState.Failed || answer.state == MessageState.Cancelled)
             return if (retryable) answer.id else null
@@ -157,4 +165,5 @@ data class SessionsState(
     val loading: Boolean = false,
     val error: String? = null,
     val loadedOnce: Boolean = false,
+    val messageReferences: Boolean = false,
 )

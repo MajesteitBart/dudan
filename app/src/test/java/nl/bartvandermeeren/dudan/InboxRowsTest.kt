@@ -11,10 +11,13 @@ import nl.bartvandermeeren.dudan.data.Marks
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SnoozeFor
 import nl.bartvandermeeren.dudan.data.WorkState
+import nl.bartvandermeeren.dudan.data.activityRows
 import nl.bartvandermeeren.dudan.data.atTime
 import nl.bartvandermeeren.dudan.data.file
 import nl.bartvandermeeren.dudan.data.grouped
 import nl.bartvandermeeren.dudan.data.inboxRows
+import nl.bartvandermeeren.dudan.data.promote
+import nl.bartvandermeeren.dudan.data.seed
 import nl.bartvandermeeren.dudan.data.updateMark
 import org.junit.Assert.*
 import org.junit.Test
@@ -65,6 +68,30 @@ class InboxRowsTest {
         assertNull(next.getValue("a").placement)
         assertNull(next["b"])
         assertEquals(settled, next["c"])
+    }
+
+    @Test fun promotionKeepsUnreadAndIsolatesTheOldJobsMuteAndSnooze() {
+        val main = chat.copy(id = "task-check", mainChat = true)
+        val old = later.copy(saved = true, unread = Arrival.Scheduled, group = "Team", muted = true)
+        val previous = mapOf(main.id to old)
+        val migrated = previous.promote(main.id)
+        assertEquals(ChatMark(saved = true, unread = Arrival.Scheduled), migrated[main.id])
+        assertEquals(later.copy(muted = true), migrated["task:check"])
+        assertTrue(migrated.seed(10).isEmpty())
+        assertEquals(previous, previous.promote("other"))
+        val history = chat.copy(id = "task-brief", jobId = "brief", jobHistory = true)
+        val widget = chat.copy(id = "today", widgetOnly = true)
+        val marks = migrated + mapOf(history.id to old, widget.id to old)
+        val running = ChatWork(WorkState.Running, 12)
+        val rows = inboxRows(listOf(main, history, widget), marks, mapOf(main.id to running)).values.flatten()
+        assertEquals(listOf(main.id), rows.map { it.id })
+        assertEquals(running, rows.single().work)
+        val activity = activityRows(listOf(main, history, widget), marks, emptyMap())
+        assertEquals(setOf(main.id, history.id), activity.map { it.id }.toSet())
+        val initial = inboxRows(listOf(main), previous, emptyMap()).getValue(InboxGroup.Inbox).single()
+        assertNull(initial.mark.placement)
+        assertNull(initial.mark.group)
+        assertEquals(Arrival.Scheduled, initial.mark.unread)
     }
 
     @Test fun approvalsLeadWorkingAndEachChatAppearsOnce() {

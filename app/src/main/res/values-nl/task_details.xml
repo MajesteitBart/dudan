@@ -28,4 +28,19 @@
     <string name="task_think_medium">Gemiddeld</string>
     <string name="task_think_high">Hoog</string>
     <string name="task_think_xhigh">Extra hoog</string>
+    <string name="task_previous_chats">Eerdere gesprekken</string>
+    <string name="task_previous_chat">Eerder gesprek openen</string>
+    <string name="task_mute">Taak dempen</string>
+    <string name="task_unmute">Dempen opheffen</string>
+    <string name="task_unsnooze">Snooze stoppen</string>
+    <string name="task_published">Gepubliceerd</string>
+    <string name="task_retained">Hier bewaard</string>
+    <string name="task_failed">Mislukt</string>
+    <string name="task_uncertain">Bezorging onzeker</string>
+    <string name="task_skipped">Overgeslagen</string>
+    <string name="task_expired">Verlopen</string>
+    <string name="task_cancelled">Geannuleerd</string>
+    <string name="task_no_work">Geen updates</string>
+    <string name="task_coalesced">Samengevoegd</string>
+    <string name="task_shadow">Schaduwrun</string>
 </resources>

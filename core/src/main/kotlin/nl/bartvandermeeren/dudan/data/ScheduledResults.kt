@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.data
 
+import nl.bartvandermeeren.dudan.chat.jobMarkId
 import nl.bartvandermeeren.dudan.voice.SpeechText
 
 /**
@@ -7,23 +8,33 @@ import nl.bartvandermeeren.dudan.voice.SpeechText
  * [marks] says up to when each task chat counts as seen, all in the server's seconds. A chat without a mark counts as
  * seen up to [since], so a task chat Clark makes later reports its first result too.
  */
-data class SeenMarks(val server: String, val since: Double, val marks: Map<String, Double> = emptyMap()) {
+data class SeenMarks(
+    val server: String,
+    val since: Double,
+    val marks: Map<String, Double> = emptyMap(),
+    val deliveries: Map<String, String> = emptyMap(),
+) {
     fun markFor(sessionId: String): Double = marks[sessionId] ?: since
 
     /**
      * [sessionId] seen up to [upTo]. Marks only move forward. Past [LIMIT] chats the oldest marks go, and [since]
      * moves up to the newest of them, so a chat that loses its mark doesn't report its old results again.
      */
-    fun seen(sessionId: String, upTo: Double): SeenMarks {
-        if (upTo <= markFor(sessionId) || !storable(sessionId)) return this
-        val all = marks + (sessionId to upTo)
-        if (all.size <= LIMIT) return copy(marks = all)
+    fun seen(sessionId: String, upTo: Double, delivery: String? = null): SeenMarks {
+        if (!storable(sessionId)) return this
+        val ids = if (delivery != null && storable(delivery)) deliveries + (sessionId to delivery) else deliveries
+        if (upTo <= markFor(sessionId) && ids == deliveries) return this
+        val all = marks + (sessionId to maxOf(markFor(sessionId), upTo))
+        if (all.size <= LIMIT) return copy(marks = all, deliveries = ids)
         val dropped = all.entries.sortedBy { it.value }.take(all.size - LIMIT)
-        return copy(since = maxOf(since, dropped.last().value), marks = all - dropped.map { it.key }.toSet())
+        val expired = dropped.map { it.key }.toSet()
+        return copy(since = maxOf(since, dropped.last().value), marks = all - expired, deliveries = ids - expired)
     }
 
-    /** The server, [since], then one `id<TAB>mark` line per chat. */
-    fun encode(): String = (listOf(server, since.toString()) + marks.map { (id, mark) -> "$id\t$mark" }).joinToString("\n")
+    /** Older clients wrote only the first two columns of each chat. */
+    fun encode(): String = (listOf(server, since.toString()) + marks.map { (id, mark) ->
+        "$id\t$mark" + deliveries[id]?.let { "\t$it" }.orEmpty()
+    }).joinToString("\n")
 
     companion object {
         const val LIMIT = 500
@@ -34,20 +45,22 @@ data class SeenMarks(val server: String, val since: Double, val marks: Map<Strin
             val lines = text?.lines() ?: return null
             if (lines.size < 2) return null
             val since = lines[1].toDoubleOrNull() ?: return null
-            val marks = lines.drop(2).mapNotNull { line ->
-                val id = line.substringBefore('\t', "")
-                val mark = line.substringAfter('\t', "").toDoubleOrNull()
-                if (id.isEmpty() || mark == null) null else id to mark
-            }.toMap()
-            return SeenMarks(lines[0], since, marks)
+            val marks = mutableMapOf<String, Double>()
+            val deliveries = mutableMapOf<String, String>()
+            for (line in lines.drop(2)) {
+                val parts = line.split('\t')
+                if (!storable(parts[0])) continue
+                marks[parts[0]] = parts.getOrNull(1)?.toDoubleOrNull() ?: continue
+                parts.getOrNull(2)?.takeIf(::storable)?.let { deliveries[parts[0]] = it }
+            }
+            return SeenMarks(lines[0], since, marks, deliveries)
         }
     }
 }
 
 /**
- * The decisions of the catch-up check for scheduled results, which runs in the background every 15 minutes: which task
- * chats have something new, which of their rows are new results, and how far a chat now counts as seen. Clark gives a
- * task's chat a `job_id`; stock Hermes sends none, so there the check finds nothing.
+ * The committed delivery changes even if the chat was busy and a newer ordinary answer arrived first.
+ * Older servers expose only a task chat's activity. Stock Hermes supplies neither.
  */
 object ScheduledCatchUp {
     /** How long a chat's activity may run ahead of its newest row before the check stops looking for that row. */
@@ -68,11 +81,94 @@ object ScheduledCatchUp {
      * The first check on [server], after an install, an upgrade or a change of server: what exists at [serverNow]
      * counts as seen, so old results are never reported. No chat was active later than that.
      */
-    fun start(server: String, serverNow: Double): SeenMarks = SeenMarks(server, serverNow)
+    fun start(server: String, serverNow: Double, sessions: List<SessionSummary> = emptyList()): SeenMarks =
+        sessions.fold(SeenMarks(server, serverNow)) { seen, chat -> seen.seen(chat.id, serverNow, chat.latestDeliveryId) }
 
-    /** Task chats active after their mark. */
+    /** Widget deliveries need a refresh too, but are never notification candidates. */
     fun due(sessions: List<SessionSummary>, seen: SeenMarks): List<SessionSummary> =
-        sessions.filter { it.jobId != null && (it.lastActive ?: 0.0) > seen.markFor(it.id) }
+        sessions.filter {
+            !it.local && if (it.latestDeliveryId != null) {
+                it.latestDeliveryId != seen.deliveries[it.id] &&
+                    (it.id in seen.deliveries || (it.lastActive ?: 0.0) > seen.since)
+            } else {
+                (it.jobId != null || it.mainChat || it.widgetOnly) && (it.lastActive ?: 0.0) > seen.markFor(it.id)
+            }
+        }
+
+    /** One claim across chats and parts. Older servers only have a row key. */
+    fun identity(sessionId: String, row: HermesMessage): String =
+        row.deliveryId?.let { "delivery:$it" } ?: "$sessionId:" + (row.id ?: row.timestamp)
+
+    /** Job chat preferences survive a change of destination, even when the main chat has no job_id. */
+    fun quiet(session: SessionSummary, row: HermesMessage, muted: (String) -> Boolean, snoozed: (String) -> Boolean): Boolean {
+        if (session.widgetOnly || muted(session.id) || (!session.mainChat && snoozed(session.id))) return true
+        val job = row.scheduled?.jobId ?: return false
+        val source = jobMarkId(job, session.id.takeIf { session.mainChat })
+        return muted(source) || snoozed(source) ||
+            (session.mainChat && (muted("task:$job") || snoozed("task:$job")))
+    }
+
+    /** After a long gap, new deliveries can have fallen off the first page of the chat list too.
+     * The server orders regular chats by activity after main, widget and pinned rows. */
+    suspend fun sessions(api: HermesApi, first: SessionListing, since: Double, source: String?): List<SessionSummary> {
+        val all = linkedMapOf<String, SessionSummary>()
+        var page = first
+        var offset = 0
+        while (true) {
+            val before = all.size
+            page.sessions.forEach { all.putIfAbsent(it.id, it) }
+            if (!page.hasMore || page.sessions.any {
+                    !it.mainChat && !it.widgetOnly && !it.jobHistory && !it.pinned && (it.lastActive ?: Double.MAX_VALUE) <= since
+                }) break
+            check(all.size > before) { "Repeated chat page" }
+            offset += page.sessions.size
+            page = api.sessionListing(source, offset = offset)
+        }
+        return all.values.toList()
+    }
+
+    data class Batch(val rows: List<HermesMessage>, val upTo: Double)
+
+    /**
+     * Read backwards to the previous delivery. Do not retain ordinary rows, which can include large images.
+     * If a page fails or the listing is ahead of the transcript, the caller keeps the old cursor.
+     */
+    suspend fun read(api: HermesApi, session: SessionSummary, seen: SeenMarks, now: Double): Batch {
+        val mark = seen.markFor(session.id)
+        val latest = session.latestDeliveryId
+        val previous = seen.deliveries[session.id]
+        if (session.widgetOnly) return Batch(emptyList(), maxOf(mark, session.lastActive ?: mark))
+        val results = linkedMapOf<String, HermesMessage>()
+        var offset = 0
+        var upTo = mark
+        var lastPage: String? = null
+        var foundLatest = latest == null
+        var foundPrevious = false
+        do {
+            val (page, more) = api.libraryPage(session.id, offset, 40)
+            val oldest = page.firstOrNull()?.id
+            check(oldest == null || oldest != lastPage) { "Repeated history page" }
+            lastPage = oldest
+            if (offset == 0) upTo = advance(mark, session.lastActive, page, now)
+            for (row in page.asReversed()) {
+                if (!row.isScheduledResult) continue
+                if (previous != null && row.deliveryId == previous) {
+                    foundPrevious = true
+                    break
+                }
+                if (row.deliveryId == latest) foundLatest = true
+                if (foundLatest) results[identity(session.id, row)] = row
+            }
+            offset += page.size
+            if (foundPrevious || !more || (previous == null && foundLatest && page.any { (it.timestamp ?: Double.MAX_VALUE) <= mark })) break
+        } while (true)
+        check(foundLatest) { "Delivery unavailable" }
+        val rows = results.values.toList().asReversed().filter {
+            foundPrevious || (it.timestamp ?: 0.0) > mark ||
+                (latest != null && it.deliveryId == latest && (it.timestamp ?: 0.0) > seen.since)
+        }
+        return Batch(rows, upTo)
+    }
 
     /** The scheduled results among a chat's latest [rows] that came in after [mark], oldest first. */
     fun fresh(rows: List<HermesMessage>, mark: Double): List<HermesMessage> =

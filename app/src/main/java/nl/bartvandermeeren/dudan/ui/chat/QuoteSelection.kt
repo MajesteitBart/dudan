@@ -27,6 +27,7 @@ import nl.bartvandermeeren.dudan.voice.SpeechText
 internal val LocalCite = compositionLocalOf<((DraftQuote) -> Unit)?> { null }
 
 internal object CiteKey
+internal object NewChatKey
 
 // Android assigns action order from this list, including every installed PROCESS_TEXT handler.
 // Move the original actions together so their callbacks, icons and other entries stay intact.
@@ -36,7 +37,9 @@ internal fun TextContextMenuData.copyThenCite(): TextContextMenuData {
     return TextContextMenuData(buildList {
         add(copy)
         add(cite)
-        components.filterTo(this) { it !== copy && it !== cite }
+        val newChat = components.firstOrNull { it.key === NewChatKey }
+        if (newChat != null) add(newChat)
+        components.filterTo(this) { it !== copy && it !== cite && it !== newChat }
     })
 }
 
@@ -83,8 +86,16 @@ internal class QuoteSelectionMenu {
 }
 
 @Composable
-internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean = true, content: @Composable () -> Unit) {
+internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean = true, sourceRow: Boolean = true, content: @Composable () -> Unit) {
     val cite = LocalCite.current
+    val actions = LocalMessageReplies.current.takeIf { sourceRow }
+    val citeLabel = stringResource(if (actions == null) R.string.cite else R.string.message_reply_action)
+    val newLabel = stringResource(R.string.new_chat)
+    fun select(excerpt: String, newChat: Boolean) {
+        val visible = if (markdown) SpeechText.fromMarkdown(text) else text
+        if (actions == null) cite?.invoke(DraftQuote.from(messageId, excerpt, visible))
+        else actions.select(excerpt, visible, newChat)
+    }
     if (cite == null) {
         SelectionContainer(content = content)
         return
@@ -99,16 +110,15 @@ internal fun QuoteSelection(messageId: String, text: String, markdown: Boolean =
             }
         }
     }
-    val label = stringResource(R.string.cite)
     CompositionLocalProvider(LocalClipboard provides clipboard) {
         QuoteToolbarHost {
             SelectionContainer(
                 Modifier.filterTextContextMenuComponents(menu::keep).appendTextContextMenuComponents {
-                    item(key = CiteKey, label = label) {
-                        menu.cite(this) { excerpt ->
-                            val visible = if (markdown) SpeechText.fromMarkdown(text) else text
-                            cite(DraftQuote.from(messageId, excerpt, visible))
-                        }
+                    item(key = CiteKey, label = citeLabel) {
+                        menu.cite(this) { select(it, false) }
+                    }
+                    if (actions != null) item(key = NewChatKey, label = newLabel) {
+                        menu.cite(this) { select(it, true) }
                     }
                 },
                 content = content,

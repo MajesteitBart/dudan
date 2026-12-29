@@ -15,10 +15,13 @@ import androidx.work.workDataOf
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.appContainer
+import nl.bartvandermeeren.dudan.chat.libraryChats
 import nl.bartvandermeeren.dudan.voice.SpeechText
 
 /** Before resolving a wake, keep the registration if either channel can notify. */
@@ -63,11 +66,22 @@ class PushWakes(
         if (!allowed(target.kind)) return
         if (target.kind == WakeTarget.Kind.Heartbeat) {
             val result = target.resultId ?: return
-            val row = client.sessionTail(target.sessionId, 40).messages.firstOrNull {
-                it.id == result && it.isScheduledResult && it.role == "assistant"
-            } ?: return
+            val session = client.libraryChats("api_server", setOf(target.sessionId)).firstOrNull { it.id == target.sessionId } ?: return
+            if (session.widgetOnly) {
+                LatestMessagesWidget.refresh(context)
+                return
+            }
+            if (session.mainChat) ChatInbox(context).promote(account, session.id)
+            // A delayed wake may point well outside the tail. Only that exact scheduled row can alert.
+            val page = if (session.latestDeliveryId != null) client.sessionAround(session.id, result)
+                else client.sessionTail(session.id, 40)
+            if (page.sessionId != null && page.sessionId != session.id) return
+            val row = page.messages.firstOrNull { it.id == result && it.isScheduledResult } ?: return
             if (settings.current().server != current.server || !allowed(target.kind)) return
-            ScheduledResultsCheck(context).deliver(account, target.sessionId, row, current.assistantName)
+            ScheduledResultsCheck(context).deliver(account, session, row)
+            withContext(Dispatchers.Main) {
+                if (AppVisibility.shows(session.id) && settings.current().server == current.server) context.appContainer.engine.load(session.id)
+            }
             return
         }
         // A late wake must never show a newer reply.

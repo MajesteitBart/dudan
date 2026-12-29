@@ -14,6 +14,15 @@ import { uploadHandler, uploadRoute } from "./uploads.mjs";
 import { wakeStore } from "./wakes.mjs";
 
 const identifier = /^[a-zA-Z0-9_-]{1,256}$/;
+// Booper transcript IDs are an entry number and, for a multi-row entry, a row index.
+const messageId = value => typeof value === "string" && /^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,5}))?$/.test(value);
+function validQuote(quote) {
+  return quote && typeof quote === "object" && !Array.isArray(quote) &&
+    Object.keys(quote).every(key => ["session_id", "message_id", "excerpt", "whole"].includes(key)) &&
+    typeof quote.session_id === "string" && identifier.test(quote.session_id) && messageId(quote.message_id) &&
+    typeof quote.excerpt === "string" && quote.excerpt.length <= 100000 && quote.excerpt.trim().length > 0 &&
+    (quote.whole === undefined || typeof quote.whole === "boolean");
+}
 const routes = {
   GET: /^\/(?:v1\/(?:capabilities|models|skills|runs\/[\w-]+(?:\/events)?|push\/wakes\/[\w-]+)|api\/(?:model\/options|sessions(?:\/[\w-]+\/(?:messages|attachments\/[\w-]+\/\d+))?))$/,
   POST: /^\/(?:api\/sessions|v1\/(?:runs(?:\/[\w-]+\/(?:steer|stop|approval))?|push\/devices))$/,
@@ -199,6 +208,8 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
     const search = new URLSearchParams(query);
     const listing = path === "/api/sessions" || path.endsWith("/messages");
     for (const [key, value] of search) {
+      if (key === "around" && method === "GET" && path.endsWith("/messages") &&
+          search.getAll("around").length === 1 && messageId(value)) continue;
       if (!listing || !["order", "limit", "offset", "source"].includes(key) ||
           !/^[a-zA-Z0-9_]{1,20}$/.test(value)) return send(res, 400);
     }
@@ -219,7 +230,13 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
       catch { return send(res, 400); }
       if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400);
       if (live && !validLive(live, body, headers["idempotency-key"], imageAllowed.has(device))) return send(res, 400);
-      if ((desktop && !validAction(desktop, body)) || (image && !validImages(body))) return send(res, 400);
+      if (body.quote !== undefined && ((!image && path !== "/v1/runs") || !validQuote(body.quote))) return send(res, 400);
+      if (desktop && !validAction(desktop, body)) return send(res, 400);
+      if (image) {
+        // The quote was checked separately. Retain every existing image and field restriction.
+        const { quote, ...media } = body;
+        if (!validImages(media)) return send(res, 400);
+      }
     }
     if (rename) {
       const title = newTitle(body);
@@ -260,7 +277,7 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
 
     if (path === "/v1/runs" && (typeof body.session_id !== "string" || !identifier.test(body.session_id) ||
         typeof body.input !== "string" || Object.keys(body).some(k =>
-          !["session_id", "input", "instructions", "provider", "model", "model_options"].includes(k)))) return send(res, 400);
+          !["session_id", "input", "instructions", "provider", "model", "model_options", "quote"].includes(k)))) return send(res, 400);
     const events = image || path.endsWith("/events");
     const forward = { accept: events ? "text/event-stream" : "application/json", ...mediaHeaders };
     if (body) forward["content-type"] = "application/json";
@@ -324,6 +341,7 @@ export function relay({ apiKey, devices, port, file, sender, heartbeat, privateW
       if (privateWake) endpoints.push_next = { method: "GET", path: "/v1/push/next" };
       if (sender) endpoints.push_register = { method: "POST", path: "/v1/push/devices" };
       let features = desktopAllowed.has(device) ? desktopFeature(result.features?.desktop) : undefined;
+      if (result.features?.message_references?.version === 1) features = { ...features, message_references: { version: 1 } };
       const live = device === liveDevice && liveFeature(result.features?.live, imageAllowed.has(device));
       if (live) features = { ...features, live };
       return send(res, 200, { model: result.model, endpoints, features });

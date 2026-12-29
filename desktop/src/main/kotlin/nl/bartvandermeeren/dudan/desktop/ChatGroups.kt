@@ -10,6 +10,7 @@ import java.util.Locale
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.ChatSection
 import nl.bartvandermeeren.dudan.chat.chatSections
+import nl.bartvandermeeren.dudan.chat.canFile
 import nl.bartvandermeeren.dudan.chat.matchesWords
 import nl.bartvandermeeren.dudan.data.SessionSummary
 
@@ -52,6 +53,8 @@ data class ChatGroups(
     val working: List<ChatRow> = emptyList(),
     val snoozed: List<ChatRow> = emptyList(),
     val settled: List<ChatRow> = emptyList(),
+    val main: ChatRow? = null,
+    val history: List<ChatRow> = emptyList(),
 ) {
     fun rows(group: ChatGroup): List<ChatRow> = when (group) {
         ChatGroup.Active -> active
@@ -61,14 +64,16 @@ data class ChatGroups(
     }
 
     /** The chat's row in whichever group holds it. */
-    fun row(id: String): ChatRow? = ChatGroup.entries.firstNotNullOfOrNull { group -> rows(group).firstOrNull { it.session.id == id } }
+    fun row(id: String): ChatRow? = main?.takeIf { it.session.id == id }
+        ?: history.firstOrNull { it.session.id == id }
+        ?: ChatGroup.entries.firstNotNullOfOrNull { group -> rows(group).firstOrNull { it.session.id == id } }
 
     /** Only the chats whose title or first question has [query]; a search shows these, the chats' state stays. */
     fun matching(query: String): ChatGroups {
         val needle = query.trim()
         if (needle.isEmpty()) return this
         fun List<ChatRow>.keep() = filter { matchesWords(needle, it.session.chatTitle, it.session.searchText) }
-        return ChatGroups(active.keep(), working.keep(), snoozed.keep(), settled.keep())
+        return copy(active = active.keep(), working = working.keep(), snoozed = snoozed.keep(), settled = settled.keep())
     }
 
     /** The inbox and Settled divide into groups. Running chats and reminders have an order of their own. */
@@ -79,7 +84,7 @@ data class ChatGroups(
 
     /** The rows in the order the list shows them, including only [shown] groups; Alt+Up and Alt+Down walk it. */
     fun visible(shown: Set<ChatGroup>, toggled: Set<String> = emptySet()): List<ChatRow> =
-        ChatGroup.entries.filter { it in shown }.flatMap { group ->
+        listOfNotNull(main) + ChatGroup.entries.filter { it in shown }.flatMap { group ->
             sections(group).filter { it.isOpen(group, toggled) }.flatMap { it.rows }
         }
 
@@ -92,21 +97,24 @@ data class ChatGroups(
             nowMs: Long,
             sort: ThreadSort,
         ): ChatGroups {
-            val rows = sessions
+            val all = sessions
                 .map { session ->
                     val mark = marks.of(session.id)
                     val running = activity[session.id]
-                    val snoozed = mark.snoozedUntil?.takeIf { running == null && it > nowMs }
+                    val snoozed = mark.snoozedUntil?.takeIf { !session.mainChat && running == null && it > nowMs }
                     val group = when {
+                        session.mainChat -> ChatGroup.Active
                         running != null -> ChatGroup.Working
                         snoozed != null -> ChatGroup.Snoozed
                         isSettled(session, mark) -> ChatGroup.Settled
                         else -> ChatGroup.Active
                     }
-                    ChatRow(session, group, isUnread(session, mark, marks.baseline), running, snoozed, mark.group)
+                    ChatRow(session, group, isUnread(session, mark, marks.baseline), running, snoozed, mark.group?.takeIf { session.canFile })
                 }
-                .sortedWith(comparator(sort))
+            val rows = all.filter { it.session.canFile }.sortedWith(comparator(sort))
             return ChatGroups(
+                main = all.firstOrNull { it.session.mainChat },
+                history = all.filter { it.session.jobHistory },
                 active = rows.filter { it.group == ChatGroup.Active },
                 working = rows.filter { it.group == ChatGroup.Working },
                 // Soonest back first, as a list of reminders reads.
@@ -120,6 +128,7 @@ data class ChatGroups(
          * neither is a chat only this app knows yet: its time is this PC's clock, not Hermes'.
          */
         fun isUnread(session: SessionSummary, mark: ChatMark, baseline: Double?): Boolean {
+            if (session.widgetOnly) return false
             if (mark.unread) return true
             if (session.local) return false
             val active = session.lastActive ?: return false
@@ -129,6 +138,7 @@ data class ChatGroups(
 
         /** Settled, and nothing new since. */
         fun isSettled(session: SessionSummary, mark: ChatMark): Boolean {
+            if (session.mainChat) return false
             if (mark.remoteSettled) return session.local || mark.settledCount == null || session.messageCount <= mark.settledCount
             val settled = mark.settled ?: return false
             // Second-resolution servers can receive two turns within one second.

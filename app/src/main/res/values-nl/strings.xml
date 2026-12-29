@@ -474,6 +474,17 @@
     <string name="notification_settings">Meldingsinstellingen openen</string>
     <string name="activity_menu">Menu openen, nieuwe activiteit</string>
     <string name="activity_load_failed">Bewaarde chats en meldingsvoorkeuren laden is mislukt. Open de app opnieuw om het nog eens te proberen.</string>
+    <string name="message_reply_action">Beantwoorden</string>
+    <string name="message_reply_new">Antwoorden in nieuwe chat</string>
+    <string name="message_reply_todoist">Toevoegen aan Todoist</string>
+    <string name="message_reply_ambiguous">Selecteer een langer stuk tekst zodat het citaat maar een keer voorkomt.</string>
+    <string name="message_reply_checking">Oorspronkelijk bericht controleren...</string>
+    <string name="message_reply_missing">Dit bericht kon niet worden geladen.</string>
+    <string name="message_reply_busy">Rond eerst de upload of het versturen af voordat je van chat wisselt.</string>
+    <string name="message_reply_empty">Schrijf een antwoord voordat je het verstuurt.</string>
+    <string name="message_reply_long">Selecteer een korter stuk tekst om te beantwoorden.</string>
+    <string name="message_reply_back">Terug naar chat</string>
+    <string name="message_reply_source">Antwoord op</string>
     <string name="cite">Citeren</string>
     <string name="quote">Citaat</string>
     <string name="quote_comment">Opmerking (optioneel)</string>

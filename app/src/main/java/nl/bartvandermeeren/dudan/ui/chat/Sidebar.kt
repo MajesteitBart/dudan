@@ -169,7 +169,9 @@ fun Sidebar(
 ) {
     val work by vm.work.collectAsStateWithLifecycle()
     val marks = vm.marks
-    val groups = remember(sessions.items, marks, work) { inboxRows(sessions.items, marks, work) }
+    val rows = remember(sessions.items, marks, work) { inboxRows(sessions.items, marks, work) }
+    val main = remember(rows) { rows.values.flatten().firstOrNull { it.session?.mainChat == true } }
+    val groups = remember(rows) { rows.mapValues { (_, entries) -> entries.filterNot { it.session?.mainChat == true } } }
     val account = vm.inboxKey
     key(account) {
         val list = rememberLazyListState()
@@ -212,7 +214,7 @@ fun Sidebar(
         }
         fun moveTo(row: InboxRow, placement: InboxPlacement?) {
             revealed = null
-            if (account == null || account != vm.inboxKey || row.id in vm.work.value) return
+            if (account == null || account != vm.inboxKey || row.id in vm.work.value || row.session?.mainChat == true) return
             change = Move(row.id, row.title, row.mark.placement, placement)
             vm.changeMark(row.id, row.title) { mark ->
                 // Keep a reply that landed between opening the menu and tapping Settle visible.
@@ -319,6 +321,14 @@ fun Sidebar(
         Column(modifier.fillMaxHeight().background(Palette.Background)) {
             SidebarHeader(docked, onChats = { filter = null; onChats() },
                 onSearch = onSearch, optionsMenu = optionsMenu)
+            if (main != null) {
+                SessionItem(vm, main, main.id == currentSessionId && (!docked || vm.screen == Screen.Chat),
+                    revealed = false, showSchedule = false, onReveal = {}, onSwipeStart = {},
+                    onClick = { revealed = null; onOpenSession(main.id) },
+                    onMove = {}, onRename = {}, onDelete = {}, onTogglePin = {},
+                    modifier = Modifier.padding(horizontal = 12.dp))
+                HorizontalDivider(Modifier.padding(horizontal = 24.dp), color = Palette.Hairline)
+            }
             RefreshList(sessions.loading, vm::refreshSessions, Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(), state = list,
@@ -359,6 +369,10 @@ fun Sidebar(
                                 }
                             }
                             chats(InboxGroup.Active)
+                        }
+                        if (main != null) item(key = "inbox") {
+                            Text(stringResource(R.string.inbox_name), Modifier.padding(start = 12.dp, top = 14.dp, bottom = 10.dp)
+                                .semantics { heading() }, color = Palette.TextSecondary, style = MaterialTheme.typography.labelLarge)
                         }
                         chats(InboxGroup.Inbox)
                         item(key = "folders") { Spacer(Modifier.size(12.dp)) }
@@ -533,7 +547,7 @@ private fun SessionItem(
     var renaming by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
-    val canMove = row.group == InboxGroup.Inbox
+    val canMove = row.session?.mainChat != true && row.group == InboxGroup.Inbox
     val session = row.session
     val title = chatName(vm, session, row.title)
     val unreadLabel = stringResource(R.string.activity_new)
@@ -594,7 +608,7 @@ private fun SessionItem(
             MarkIcons(row.mark)
             if (showSchedule && session?.jobId != null) Icon(Icons.Outlined.Schedule, stringResource(R.string.session_scheduled_task),
                 Modifier.size(16.dp), tint = Palette.TextSecondary)
-            if (session?.pinned == true) Icon(Icons.Outlined.PushPin, stringResource(R.string.pin),
+            if (session?.pinned == true && !session.mainChat) Icon(Icons.Outlined.PushPin, stringResource(R.string.pin),
                 Modifier.size(16.dp), tint = Palette.TextSecondary)
         }
         GlassDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -609,16 +623,16 @@ private fun SessionItem(
                     leadingIcon = { Icon(Icons.Outlined.Schedule, null) },
                     onClick = { menu = false; snooze() },
                 )
-            } else if (row.work == null) {
+            } else if (row.work == null && session?.mainChat != true) {
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.inbox_restore)) },
                     leadingIcon = { Icon(Icons.Rounded.Restore, null) },
                     onClick = { menu = false; onMove(null) },
                 )
             }
-            GroupMenuItem(vm, row.id, title) { menu = false }
+            if (session?.mainChat != true) GroupMenuItem(vm, row.id, title) { menu = false }
             ChatMarkMenu(vm, row.id, row.title) { menu = false }
-            if (session != null) {
+            if (session != null && !session.mainChat) {
                 DropdownMenuItem(
                     text = { Text(stringResource(if (session.pinned) R.string.unpin else R.string.pin)) },
                     leadingIcon = { Icon(Icons.Outlined.PushPin, null) },

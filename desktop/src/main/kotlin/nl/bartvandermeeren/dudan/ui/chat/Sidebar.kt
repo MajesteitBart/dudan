@@ -109,6 +109,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.launch
 import nl.bartvandermeeren.dudan.chat.ChatSection
+import nl.bartvandermeeren.dudan.chat.canFile
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.desktop.ChatGroup
 import nl.bartvandermeeren.dudan.desktop.ChatGroups
@@ -168,6 +169,14 @@ fun Sidebar(
             liveAction = { LiveAction(vm) },
             options = { ChatListOptions(vm, onActivity, sessions.loading) },
         )
+        groups.main?.let { row ->
+            Box(Modifier.padding(horizontal = 12.dp)) {
+                ChatRowItem(vm, row, showSchedule = false,
+                    selected = row.session.id == currentId && (!docked || vm.screen == Screen.Chat),
+                    now = now, onClick = { onOpenSession(row.session.id) })
+            }
+            HorizontalDivider(Modifier.padding(horizontal = 24.dp), color = Palette.Hairline)
+        }
         if (sessions.error != null) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -260,7 +269,8 @@ private fun listEntries(groups: ChatGroups, filter: ChatGroup?, shown: Set<ChatG
         val rows = groups.rows(group)
         if (filter != null && filter != group) continue
         when {
-            filter != null || (group == ChatGroup.Working && rows.isNotEmpty()) -> add(ListEntry.Heading(group, rows.size))
+            filter != null || (group == ChatGroup.Working && rows.isNotEmpty()) ||
+                (group == ChatGroup.Active && groups.main != null) -> add(ListEntry.Heading(group, rows.size))
             group != ChatGroup.Active && rows.isNotEmpty() -> add(ListEntry.Folder(group, rows.size))
         }
         if (group !in shown) continue
@@ -594,7 +604,7 @@ private fun ChatRowItem(
             if (showSchedule && session.jobId != null) {
                 Icon(Icons.Outlined.Schedule, contentDescription = stringResource(Res.string.session_scheduled_task), tint = Palette.TextSecondary, modifier = Modifier.size(16.dp))
             }
-            if (session.pinned) {
+            if (session.pinned && !session.mainChat) {
                 Icon(Icons.Outlined.PushPin, contentDescription = stringResource(Res.string.pin), tint = Palette.TextSecondary, modifier = Modifier.size(16.dp))
             }
         }
@@ -659,7 +669,7 @@ fun ChatMenu(
                     MenuEntry(Icons.Outlined.FolderOpen, stringResource(Res.string.library_title)) { close(); onChatFiles() }
                 }
                 if (session != null) {
-                    if (row?.activity == null) {
+                    if (!session.mainChat && row?.activity == null) {
                         if (row?.group == ChatGroup.Settled) {
                             MenuEntry(Icons.Outlined.Inbox, stringResource(Res.string.desktop_reopen)) { close(); vm.unsettle(session.id) }
                         } else {
@@ -671,7 +681,7 @@ fun ChatMenu(
                             MenuEntry(Icons.Outlined.Snooze, stringResource(Res.string.desktop_snooze), more = true) { page = MenuPage.Snooze }
                         }
                     }
-                    MenuEntry(Icons.Outlined.Folder, stringResource(Res.string.group_move), more = true) { page = MenuPage.Group }
+                    if (session.canFile) MenuEntry(Icons.Outlined.Folder, stringResource(Res.string.group_move), more = true) { page = MenuPage.Group }
                     MenuEntry(
                         if (mark?.saved == true) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
                         stringResource(if (mark?.saved == true) Res.string.activity_unsave else Res.string.activity_save),
@@ -692,17 +702,19 @@ fun ChatMenu(
                             vm.notify(Res.string.thread_link_copied)
                         }
                     }
-                    MenuEntry(Icons.Outlined.PushPin, stringResource(if (session.pinned) Res.string.unpin else Res.string.pin)) {
-                        close()
-                        vm.setPinned(session.id, !session.pinned)
+                    if (session.canFile) {
+                        MenuEntry(Icons.Outlined.PushPin, stringResource(if (session.pinned) Res.string.unpin else Res.string.pin)) {
+                            close()
+                            vm.setPinned(session.id, !session.pinned)
+                        }
+                        MenuEntry(Icons.Outlined.DriveFileRenameOutline, stringResource(Res.string.rename)) { close(); renaming = true }
                     }
-                    MenuEntry(Icons.Outlined.DriveFileRenameOutline, stringResource(Res.string.rename)) { close(); renaming = true }
                 }
-                if (deleteId != null) {
+                if (deleteId != null && session?.mainChat != true) {
                     MenuEntry(Icons.Outlined.Delete, stringResource(Res.string.delete)) { close(); confirmDelete = true }
                 }
             }
-            MenuPage.Group -> if (session != null) {
+            MenuPage.Group -> if (session?.canFile == true) {
                 val filing = remember(marks) { vm.filing() }
                 val current = filing.of(session.id)
                 @Composable
@@ -719,7 +731,7 @@ fun ChatMenu(
                 HorizontalDivider(color = Palette.Hairline)
                 MenuEntry(Icons.Outlined.CreateNewFolder, stringResource(Res.string.group_new)) { close(); vm.groupEdit = GroupEdit(null, session.id) }
             }
-            MenuPage.Snooze -> if (session != null) {
+            MenuPage.Snooze -> if (session != null && !session.mainChat) {
                 listOf(
                     SnoozeOption.OneHour to Res.string.desktop_snooze_hour,
                     SnoozeOption.ThreeHours to Res.string.desktop_snooze_three_hours,
@@ -734,13 +746,13 @@ fun ChatMenu(
             }
         }
     }
-    if (renaming && session != null) {
+    if (renaming && session?.canFile == true) {
         RenameDialog(session.chatTitle, onDismiss = { renaming = false }, onConfirm = {
             renaming = false
             vm.renameSession(session.id, it)
         })
     }
-    if (confirmDelete && deleteId != null) {
+    if (confirmDelete && deleteId != null && session?.mainChat != true) {
         GlassDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text(stringResource(Res.string.delete_chat_title)) },

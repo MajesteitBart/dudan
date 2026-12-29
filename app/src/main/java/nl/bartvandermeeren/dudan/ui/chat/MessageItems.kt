@@ -32,11 +32,16 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Reply
+import nl.bartvandermeeren.dudan.ui.components.DudanIcons
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.AddTask
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material3.DropdownMenuItem
+import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Psychology
@@ -156,7 +161,7 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
             val bubble = if (LocalDark.current) accent.color.copy(alpha = 0.37f) else accent.soft.copy(alpha = 0.12f)
             Box(Modifier.pane(UserBubbleShape, bubble)) {
                 Box(Modifier.animateContentSize()) {
-                    QuoteSelection(sourceId, styled.text, markdown = false) {
+                    QuoteSelection(sourceId, styled.text, markdown = false, sourceRow = sourceId == message.id) {
                         Text(
                             styled,
                             style = MaterialTheme.typography.bodyLarge,
@@ -733,9 +738,31 @@ private fun ActionRow(
             },
             iconSize = iconSize, tint = tint,
         )
-        if (onPersonalTask != null) {
+        val replies = LocalMessageReplies.current
+        val makeTask = { onPersonalTask?.invoke(SpeechText.fromMarkdown(reply.take(2000)).ifBlank { text }) }
+        if (replies != null) {
+            PlainIconButton(DudanIcons.NewChat, stringResource(R.string.message_reply_new),
+                onClick = { replies.whole(true) }, iconSize = iconSize, tint = tint)
+            var showMenu by remember { mutableStateOf(false) }
+            Box {
+                PlainIconButton(Icons.Rounded.MoreVert, stringResource(R.string.action_more),
+                    onClick = { showMenu = true }, iconSize = iconSize, tint = tint)
+                GlassDropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.message_reply_action)) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Reply, null) },
+                        onClick = { showMenu = false; replies.whole(false) },
+                    )
+                    if (onPersonalTask != null) DropdownMenuItem(
+                        text = { Text(stringResource(R.string.message_reply_todoist)) },
+                        leadingIcon = { Icon(Icons.Outlined.AddTask, null) },
+                        onClick = { showMenu = false; makeTask() },
+                    )
+                }
+            }
+        } else if (onPersonalTask != null) {
             PlainIconButton(Icons.Outlined.AddTask, stringResource(R.string.today_from_reply),
-                onClick = { onPersonalTask(SpeechText.fromMarkdown(reply.take(2000)).ifBlank { text }) }, iconSize = iconSize, tint = tint)
+                onClick = { makeTask() }, iconSize = iconSize, tint = tint)
         }
         if (replyTime == null) {
             Spacer(Modifier.weight(1f))

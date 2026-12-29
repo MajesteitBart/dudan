@@ -1,12 +1,14 @@
 package nl.bartvandermeeren.dudan.desktop
 
 import nl.bartvandermeeren.dudan.chat.ChatFiling
+import nl.bartvandermeeren.dudan.chat.jobMarkId
 import nl.bartvandermeeren.dudan.data.Placement
 import nl.bartvandermeeren.dudan.data.PlacementJournal
 import nl.bartvandermeeren.dudan.data.PlacementRequest
 import nl.bartvandermeeren.dudan.data.PlacementSnapshot
 import nl.bartvandermeeren.dudan.data.PlacementSync
 import nl.bartvandermeeren.dudan.data.SessionSummary
+import nl.bartvandermeeren.dudan.data.SeenMarks
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -54,6 +56,9 @@ data class ServerMarks(
     val baseline: Double? = null,
     val chats: Map<String, ChatMark> = emptyMap(),
     val journal: PlacementJournal = PlacementJournal(),
+    val promoted: String? = null,
+    val scheduled: String? = null,
+    val announced: List<String> = emptyList(),
 ) {
     fun of(id: String): ChatMark = chats[id] ?: ChatMark()
 
@@ -103,6 +108,11 @@ class ChatMarks(private val dir: File, private val scope: CoroutineScope) {
         if (_current.value.baseline == null) change { it.copy(baseline = lastActive) }
     }
 
+    fun checked(seen: SeenMarks, receipts: List<String> = emptyList()) {
+        if (server != seen.server) return
+        change { it.copy(scheduled = seen.encode(), announced = (it.announced + receipts).distinct().takeLast(200)) }
+    }
+
     /** The chat was on screen up to [lastActive], Hermes' time. Without one it's only no longer unread. */
     fun seen(id: String, lastActive: Double?) {
         val mark = _current.value.of(id)
@@ -146,10 +156,10 @@ class ChatMarks(private val dir: File, private val scope: CoroutineScope) {
             val next = marks.of(id).placed(value, lastActive)
             marks.copy(
                 chats = if (next.isEmpty) marks.chats - id else marks.chats + (id to next),
-                journal = if (paired) marks.journal.edit(id, value) else marks.journal,
+                journal = if (paired && !id.startsWith("task:")) marks.journal.edit(id, value) else marks.journal,
             )
         }
-        if (paired) sync.refresh()
+        if (paired && !id.startsWith("task:")) sync.refresh()
     }
 
     suspend fun exchange(account: String, send: suspend (PlacementRequest) -> PlacementSnapshot) {
@@ -176,6 +186,20 @@ class ChatMarks(private val dir: File, private val scope: CoroutineScope) {
         }
     }
 
+    /** Keep read state with the promoted conversation and move its original mute and snooze once. */
+    fun promote(id: String) {
+        if (!id.startsWith("task-") || current.value.promoted == id) return
+        val job = jobMarkId(id.removePrefix("task-"), id)
+        change { marks ->
+            val old = marks.of(id)
+            marks.copy(promoted = id).updated(job, old.title) {
+                it.copy(muted = old.muted || it.muted, snoozedUntil = old.snoozedUntil ?: it.snoozedUntil)
+            }.updated(id, "") {
+                it.placed(null).copy(muted = false, group = null)
+            }
+        }
+    }
+
     fun newActivity(sessions: List<SessionSummary>) {
         if (!paired) return
         sessions.filterNot { it.local }.forEach { chat ->
@@ -190,7 +214,11 @@ class ChatMarks(private val dir: File, private val scope: CoroutineScope) {
     fun wake(nowMs: Long) {
         val due = _current.value.chats.filterValues { it.snoozedUntil != null && it.snoozedUntil <= nowMs }.keys
         if (due.isEmpty()) return
-        change { marks -> marks.copy(chats = marks.chats + due.associateWith { marks.of(it).copy(snoozedUntil = null, unread = true) }) }
+        change { marks ->
+            due.fold(marks) { all, id ->
+                all.updated(id, "") { it.copy(snoozedUntil = null, unread = it.unread || !id.startsWith("task:")) }
+            }
+        }
     }
 
     fun forget(id: String) = change { it.copy(chats = it.chats - id) }

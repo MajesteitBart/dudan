@@ -59,7 +59,7 @@ class DesktopFollowUpStore(private val dir: File) : FollowUpStore {
     fun forget(sessionId: String) {
         val k = key(sessionId)
         val dk = "draft:$k"
-        val next = stored.copy(queues = stored.queues - k, drafts = stored.drafts - dk)
+        val next = stored.copy(queues = stored.queues - k, drafts = stored.drafts - dk - "$dk:reply")
         if (next != stored) {
             stored = next
             dirty = true

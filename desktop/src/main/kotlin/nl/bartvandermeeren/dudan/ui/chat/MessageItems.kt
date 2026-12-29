@@ -30,6 +30,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Reply
+import nl.bartvandermeeren.dudan.ui.components.DudanIcons
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AccountTree
@@ -163,7 +165,7 @@ fun UserMessageItem(
             val bubble = if (LocalDark.current) accent.color.copy(alpha = 0.37f) else accent.soft.copy(alpha = 0.12f)
             Box(Modifier.pane(UserBubbleShape, bubble)) {
                 Box(Modifier.animateContentSize()) {
-                    QuoteSelection(sourceId, styled.text, markdown = false) {
+                    QuoteSelection(sourceId, styled.text, markdown = false, sourceRow = sourceId == message.id) {
                         LinkText(
                             styled,
                             style = MaterialTheme.typography.bodyLarge,
@@ -726,6 +728,12 @@ private fun ActionRow(reply: String, speaking: Boolean, onSpeak: () -> Unit, mod
             size = 44.dp,
             iconSize = 20.dp,
         )
+        LocalMessageReplies.current?.let { replies ->
+            PlainIconButton(Icons.AutoMirrored.Outlined.Reply, stringResource(Res.string.message_reply_action),
+                onClick = { replies.whole(false) }, size = 44.dp, iconSize = 20.dp)
+            PlainIconButton(DudanIcons.NewChat, stringResource(Res.string.message_reply_new),
+                onClick = { replies.whole(true) }, size = 44.dp, iconSize = 20.dp)
+        }
         Spacer(Modifier.weight(1f))
         PlainIconButton(
             if (speaking) Icons.Outlined.Stop else Icons.AutoMirrored.Outlined.VolumeUp,

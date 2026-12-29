@@ -1,6 +1,8 @@
 package nl.bartvandermeeren.dudan.data
 
 import java.time.ZoneId
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import nl.bartvandermeeren.dudan.chat.ChatSubject
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -65,6 +67,10 @@ data class SessionSummary(
     val generated: Boolean = false,
     /** What the chat turned out to be about, when its first message is only a greeting. The app finds this itself. */
     val subject: String? = null,
+    val mainChat: Boolean = false,
+    val widgetOnly: Boolean = false,
+    val jobHistory: Boolean = false,
+    val latestDeliveryId: String? = null,
 ) {
     /**
      * Nobody named this chat: it has no name, or the server filled in a stock one or the start of the first question.
@@ -85,6 +91,7 @@ data class SessionSummary(
         val label = title?.let(AttachmentNotes::clean)?.trim().orEmpty()
         val text = firstWords
         when {
+            mainChat && !title.isNullOrBlank() -> title
             jobId != null && label.isNotEmpty() && !annotationHeader.matches(label) -> scheduledName(label)!!
             !unnamed && label.isNotEmpty() -> label
             // The preview can be the beginning of a structured annotation request, including bundle ids and tool instructions.
@@ -130,6 +137,10 @@ data class SessionSummary(
                 jobId = o.str("job_id")?.takeIf { it.isNotBlank() },
                 project = o.str("project")?.trim()?.takeIf { it.isNotEmpty() },
                 generated = o.bool("title_generated") ?: false,
+                mainChat = o.bool("main_chat") == true,
+                widgetOnly = o.bool("widget_only") == true,
+                jobHistory = o.bool("job_history") == true,
+                latestDeliveryId = o.str("latest_delivery_id")?.takeIf { it.isNotBlank() },
             )
         }
     }
@@ -142,6 +153,32 @@ data class MessagePage(val sessionId: String?, val messages: List<HermesMessage>
 
 /** Which scheduled task delivered a result row, from Clark's `scheduled: {job_id, title}`; either can be missing. */
 data class ScheduledRef(val jobId: String?, val title: String?)
+
+/** Source row IDs are local to their session. The excerpt is always separate from the user's instructions. */
+@Serializable
+data class MessageQuote(
+    @SerialName("session_id") val sessionId: String,
+    @SerialName("message_id") val messageId: String,
+    val excerpt: String,
+    val whole: Boolean = false,
+) {
+    /** The server normalizes whitespace in rendered selections, including a selection across lines. */
+    internal fun matches(other: MessageQuote?): Boolean = other != null && sessionId == other.sessionId &&
+        messageId == other.messageId && whole == other.whole &&
+        (whole || excerpt.trim().replace(spaces, " ") == other.excerpt.trim().replace(spaces, " "))
+
+    companion object {
+        private val spaces = Regex("""[\s\p{Z}]+""")
+        fun from(o: JsonObject): MessageQuote? {
+            val session = o.str("session_id")?.takeIf { it.isNotBlank() } ?: return null
+            val row = o.str("message_id")?.takeIf { it.isNotBlank() } ?: return null
+            val excerpt = o.str("excerpt")?.takeIf { it.isNotBlank() } ?: return null
+            return MessageQuote(session, row, excerpt, o.bool("whole") == true)
+        }
+    }
+}
+
+data class LinkedChat(val sessionId: String, val title: String)
 
 /** A transcript row. [scheduled] is set on a scheduled task's result; see [isScheduledResult]. */
 data class HermesMessage(
@@ -156,6 +193,10 @@ data class HermesMessage(
     val reasoning: String?,
     val attachments: List<OutboundAttachment> = emptyList(),
     val scheduled: ScheduledRef? = null,
+    val quote: MessageQuote? = null,
+    val quoteHidden: Boolean = false,
+    val linkedChats: List<LinkedChat> = emptyList(),
+    val deliveryId: String? = null,
 ) {
     /**
      * Clark writes a scheduled task's result into its chat between turns, as an assistant row with this display kind.
@@ -181,6 +222,15 @@ data class HermesMessage(
             scheduled = o["scheduled"].asObject()?.let { s ->
                 ScheduledRef(s.str("job_id")?.takeIf { it.isNotBlank() }, s.str("title")?.takeIf { it.isNotBlank() })
             },
+            quote = o["quote"].asObject()?.takeUnless { o.bool("quote_hidden") == true }?.let(MessageQuote::from),
+            quoteHidden = o.bool("quote_hidden") == true,
+            linkedChats = o["linked_chats"].asArray().orEmpty().mapNotNull { item ->
+                val link = item.asObject() ?: return@mapNotNull null
+                val session = link.str("session_id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val title = link.str("title")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                LinkedChat(session, title)
+            },
+            deliveryId = o["feedback"].asObject()?.str("delivery_id")?.takeIf { it.isNotBlank() },
         )
 
         private fun JsonElement?.parseToolCalls(): List<ToolCallRef> {
@@ -362,7 +412,12 @@ data class SkillDetail(
  * What GET /v1/capabilities says: the model alias Hermes advertises and the names of its endpoints,
  * from `endpoints: {"skills": {"method": "GET", "path": "/v1/skills"}, ...}`.
  */
-data class ServerCapabilities(val model: String?, val endpoints: Set<String>, val desktop: DesktopCapabilities? = null) {
+data class ServerCapabilities(
+    val model: String?,
+    val endpoints: Set<String>,
+    val desktop: DesktopCapabilities? = null,
+    val messageReferences: Boolean = false,
+) {
     /** GET /v1/skills/{name}, which stock Hermes lacks; tools/hermes-patches adds it. */
     val readsSkills: Boolean get() = "skill" in endpoints
 
@@ -377,6 +432,7 @@ data class ServerCapabilities(val model: String?, val endpoints: Set<String>, va
             model = o?.str("model"),
             endpoints = o?.get("endpoints").asObject()?.filterValues { it is JsonObject }?.keys.orEmpty(),
             desktop = DesktopCapabilities.from(o),
+            messageReferences = o?.get("features").asObject()?.get("message_references").asObject()?.int("version") == 1,
         )
     }
 }
@@ -400,6 +456,15 @@ data class TaskSettings(
 }
 
 data class TaskDetail(val prompt: String?, val settings: TaskSettings?)
+
+data class JobResult(
+    val status: String,
+    val at: String?,
+    val text: String?,
+    val sessionId: String?,
+    val deliveryId: String?,
+    val messageId: String?,
+)
 
 /**
  * A scheduled task from GET /api/jobs, in Hermes' shape or Clark's imitation of it. [schedule] is the server's own
@@ -430,6 +495,8 @@ data class JobInfo(
     val lastShadow: Boolean = false,
     val running: Boolean = false,
     val settings: TaskSettings? = null,
+    /** Null when the server does not offer a result history for this task. */
+    val recentResults: List<JobResult>? = null,
 ) {
     /** The name to show. [name] stays as the server has it, so saving the task never renames it. */
     val displayName: String get() = scheduledName(name) ?: name
@@ -467,6 +534,12 @@ data class JobInfo(
                 lastShadow = o.bool("last_shadow") ?: false,
                 running = o.str("state") == "running",
                 settings = TaskSettings.from(o["settings"]),
+                recentResults = o["recent_results"].asArray()?.mapNotNull { item ->
+                    val result = item.asObject() ?: return@mapNotNull null
+                    val status = result.str("status") ?: return@mapNotNull null
+                    JobResult(status, result.str("at"), result.str("text"), result.str("session_id"),
+                        result.str("delivery_id"), result.str("message_id"))
+                },
             )
         }
     }

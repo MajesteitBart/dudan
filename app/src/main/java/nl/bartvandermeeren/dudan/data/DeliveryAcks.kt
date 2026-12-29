@@ -15,6 +15,20 @@ private val Context.deliveryStore by preferencesDataStore(name = "background_res
 class DeliveryAcks(private val context: Context) {
     private val key = stringPreferencesKey("announced")
 
+    /** A long visible transcript must never evict background receipts or another account's alerts. */
+    suspend fun scheduled(account: String, receipts: List<String>, legacyRow: String? = null): Boolean {
+        if (receipts.isEmpty()) return false
+        val scheduled = stringPreferencesKey("scheduled-$account")
+        var added = false
+        context.deliveryStore.edit { prefs ->
+            val stored = prefs[scheduled].orEmpty().lines().filter { it.isNotEmpty() }
+            val old = legacyRow != null && "scheduled:$account:$legacyRow" in prefs[key].orEmpty().lines()
+            added = !old && receipts.first() !in stored
+            prefs[scheduled] = (stored + receipts).distinct().takeLast(LIMIT).joinToString("\n")
+        }
+        return added
+    }
+
     /** Records [id]. Returns false when it was recorded before. */
     suspend fun record(id: String): Boolean {
         var added = false

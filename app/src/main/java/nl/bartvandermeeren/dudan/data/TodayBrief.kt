@@ -21,7 +21,9 @@ private const val MARKER = "### Dudan Today"
 private val taskLine = Regex("""- \[(.{1,300})]\(https://app\.todoist\.com/app/task/([a-zA-Z0-9_-]{1,80})\)""")
 
 internal data class FocusTask(val id: String, val title: String)
-internal data class TodayBrief(val source: String, val at: Long, val tasks: List<FocusTask>, val signal: String) {
+internal data class TodayBrief(
+    val source: String, val at: Long, val tasks: List<FocusTask>, val signal: String, val messageId: String? = null,
+) {
     val revision get() = PushWakes.sha256("$source/$at")
 
     fun fresh(now: ZonedDateTime): Boolean =
@@ -33,7 +35,17 @@ private fun String?.todayRequest() = this != null && startsWith(TODAY_TAG) &&
     (length == TODAY_TAG.length || this[TODAY_TAG.length].isWhitespace())
 
 internal fun SessionSummary.todayJob() = jobId == JOB || (jobId == null && id == "task-$JOB")
-internal fun SessionSummary.todaySource() = todayJob() || preview.todayRequest()
+internal fun SessionSummary.todaySource() = todayJob() || (!widgetOnly && preview.todayRequest())
+
+/** The private snapshot stays outside Inbox, Latest messages and the widget's status and unread rows. */
+internal fun todaySources(chats: List<WidgetChat>, sessions: List<SessionSummary>, marks: Marks): List<WidgetChat> {
+    val snapshot = sessions.firstOrNull {
+        it.widgetOnly && it.source == "dudan" && it.id == "task-$JOB" && it.todayJob()
+    } ?: return chats
+    val mark = marks[snapshot.id] ?: ChatMark()
+    if (mark.muted || !mark.inInbox()) return chats
+    return chats + WidgetChat(InboxRow(snapshot.id, snapshot, mark, null), ((snapshot.lastActive ?: 0.0) * 1000).toLong())
+}
 
 private fun parseBrief(source: String, at: Long, body: String): TodayBrief? {
     // An action can have a confirmation before the block. The entire suffix must match.
@@ -62,11 +74,16 @@ internal fun latestBrief(session: SessionSummary, messages: List<UiMessage>, now
         }
         if (message.role != Role.Assistant || message.state != MessageState.Done) continue
         val scheduled = message.scheduled
-        val trusted = if (scheduled != null) session.todayJob() && (scheduled.jobId == null || scheduled.jobId == JOB)
-            else session.todayJob() || requested
+        val trusted = when {
+            session.widgetOnly -> session.todayJob() && scheduled?.jobId == JOB
+            scheduled != null -> session.todayJob() && (scheduled.jobId == null || scheduled.jobId == JOB)
+            else -> session.todayJob() || requested
+        }
         if (!trusted) continue
         val brief = parseBrief(session.id, message.finishedAtMs ?: continue, message.text) ?: continue
-        if (brief.fresh(now) && brief.at >= (best?.at ?: 0)) best = brief
+        if (brief.fresh(now) && brief.at >= (best?.at ?: 0)) {
+            best = brief.copy(messageId = message.serverId?.takeIf { session.widgetOnly || session.latestDeliveryId != null })
+        }
     }
     return best
 }

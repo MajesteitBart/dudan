@@ -50,6 +50,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.chat.BackgroundStatus
 import nl.bartvandermeeren.dudan.chat.PreparedImage
+import nl.bartvandermeeren.dudan.data.ScheduledCatchUp
+import nl.bartvandermeeren.dudan.data.placementAccount
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
@@ -100,7 +102,7 @@ internal fun startDesktop() {
         var mainWindow by remember { mutableStateOf<java.awt.Window?>(null) }
         var mainFocused by remember { mutableStateOf(false) }
         var toldAboutTray by remember { mutableStateOf(false) }
-        var notifiedSession by remember { mutableStateOf<String?>(null) }
+        var notifiedSession by remember { mutableStateOf<TrayTarget?>(null) }
         val overlay = remember { OverlayHost() }
         var trayMenuAt by remember { mutableStateOf<java.awt.Point?>(null) }
 
@@ -130,7 +132,9 @@ internal fun startDesktop() {
 
         // A click on the icon or on a reply's notification: open dudan on the chat that answered.
         fun openFromTray() {
-            notifiedSession?.let { vm.openSession(it) }
+            notifiedSession?.takeIf { it.account == vm.settings.value.server.placementAccount() }?.let {
+                if (it.messageId == null) vm.openSession(it.sessionId) else vm.openMessage(it.sessionId, it.messageId, fromNotification = true)
+            }
             notifiedSession = null
             showMain()
         }
@@ -165,7 +169,7 @@ internal fun startDesktop() {
                 val onScreen = (mainFocused && vm.screen == Screen.Chat && vm.currentId.value == turn.sessionId) ||
                     (quick.visible && quick.sessionId == turn.sessionId)
                 if (onScreen) return@collect
-                notifiedSession = turn.sessionId
+                notifiedSession = TrayTarget(vm.settings.value.server.placementAccount(), turn.sessionId)
                 val body = SpeechText.fromMarkdown(turn.text).replace(Regex("\\s+"), " ").trim().ifBlank { turn.files.joinToString(", ") }
                 tray.notify(getString(Res.string.desktop_reply_ready, vm.settings.value.assistantName), body.take(240))
             }
@@ -180,7 +184,7 @@ internal fun startDesktop() {
                 val onScreen = (mainFocused && vm.screen == Screen.Chat && vm.currentId.value == arrival.sessionId) ||
                     (quick.visible && quick.sessionId == arrival.sessionId)
                 if (onScreen) return@collect
-                notifiedSession = arrival.sessionId
+                notifiedSession = TrayTarget(vm.settings.value.server.placementAccount(), arrival.sessionId)
                 val taskCount = result.taskCount
                 val title = when {
                     result.status == BackgroundStatus.Completed -> getString(Res.string.background_done)
@@ -190,6 +194,17 @@ internal fun startDesktop() {
                 }
                 val body = SpeechText.fromMarkdown(result.summary).replace(Regex("\\s+"), " ").trim()
                 tray.notify(title, body.take(240))
+            }
+        }
+
+        LaunchedEffect(vm) {
+            vm.watchScheduledResults(onScreen = { id ->
+                (mainFocused && vm.screen == Screen.Chat && vm.currentId.value == id) ||
+                    (quick.visible && quick.sessionId == id)
+            }) { session, row ->
+                notifiedSession = TrayTarget(vm.settings.value.server.placementAccount(), session.id, row.id)
+                val body = ScheduledCatchUp.preview(row).ifBlank { row.attachments.joinToString(", ") { it.name } }
+                tray.notify(ScheduledCatchUp.title(row, session), body.take(240))
             }
         }
 

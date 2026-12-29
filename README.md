@@ -46,6 +46,10 @@ With a compatible Clark server, the agent can send files back too. Images show i
 
 ## Keep up with the work
 
+On a Booper connection with a main chat, your agent stays above **Working** and **Inbox**. Open it for the morning brief and later updates. You can mute it or mute an individual task under [Scheduled tasks](docs/reference.md#results-in-dudan).
+
+To answer one point in a long brief, select the sentence and choose **Reply** or **New chat**. A new chat appears in Inbox after you send. Follow the quote back to the brief, or open the linked conversation under the original message. [Android and Windows reply controls](docs/development.md#reply-to-a-message).
+
 On Android, hold an empty spot on your home screen, choose **Widgets**, then add **dudan > Latest messages**. Tap a message to open that conversation. Long-press a chat in dudan and choose **Give widget priority** to star it. Tap the sliders on the widget to choose **Priority first**, **Priority only** or **Latest messages**. In **Priority only**, one starred chat gets the full preview area and several share it equally. Resize the widget or tap the page number to see more. Anyone who can see your home screen can read the titles and previews. Muted, snoozed and settled chats stay out of the widget.
 
 For a daily overview, add **dudan Today** from the same picker. Resize from a face or shortcut bar to Clark’s briefing, up to two Todoist tasks and Inbox titles. Starred and unread chats come first, including scheduled updates. Tap **…** to show up to three upcoming phone events or manage tasks. Tap an event to open it in your calendar. Use **×** to hide an individual suggestion until the next briefing. Tap Clark’s avatar for the Inbox, the phone to start Live in a fresh thread or message-plus for a new text chat. Anyone looking at the home screen can see its contents. [How Today updates and what stays on the phone](docs/development.md#dudan-today-widget).
@@ -54,13 +58,13 @@ With a compatible Clark server, an [Agent screen](docs/agent-screen.md) card sho
 
 Watch the agent's steps as it works, expand the details when you need them, and answer approval requests before Hermes runs commands that require your permission. Text and file tasks keep running on the server if your connection drops; dudan catches up when you're back. You'll get a notification when a reply arrives while you're elsewhere.
 
-Each chat has one short title, the same in the sidebar, above the chat and in search. A chat that opens with “Hello” gets its title once you say what it is about, and keeps it when the talk moves on. A name you choose always stays. Chats in progress come first, under **Working**. With a [relay that knows your projects](docs/mobile-relay.md#file-chats-under-projects), chats are filed under them automatically. Results of scheduled tasks have a section of their own. Tap a heading to close or open it.
+Each chat has one short title, the same in the sidebar, above the chat and in search. A chat that opens with “Hello” gets its title once you say what it is about, and keeps it when the talk moves on. A name you choose always stays. Chats in progress appear under **Working**. With a [relay that knows your projects](docs/mobile-relay.md#file-chats-under-projects), chats are filed under them automatically. Tasks that still deliver to separate chats keep their own section. Tap a heading to close or open it.
 
 Make groups of your own with **New group** in the chat list’s ⋮ menu, or long-press a chat and choose **Move to group**. Long-press a group’s heading to rename it, change its chats or remove it. A chat you move stays where you put it, also when the relay would file it elsewhere. Groups stay on the device where you make them.
 
 When the sidebar is closed, a dot tells you another chat has an unread message.
 
-Search, pin and rename chats. Browse Hermes skills, or type `$` in a message to tell the agent which skill to use. Run, pause or resume scheduled tasks, or add and change them with a picker for once, every few minutes or hours, daily, weekly, monthly or a cron of your own. With Clark, each task's results arrive in a chat of their own, with a notification. Conversations from other Hermes channels can appear in your chat list too.
+Search, pin and rename chats. Browse Hermes skills, or type `$` in a message to tell the agent which skill to use. Run, pause or resume scheduled tasks, or add and change them with a picker for once, every few minutes or hours, daily, weekly, monthly or a cron of your own. Open **Scheduled tasks** to check recent runs and find previous task chats. Conversations from other Hermes channels can appear in your chat list too.
 
 ## Pick the model and the mood
 

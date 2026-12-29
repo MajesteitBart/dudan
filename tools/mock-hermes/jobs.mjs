@@ -19,7 +19,9 @@
 // Times are on MOCK_TZ's clock (default Europe/Amsterdam), like Hermes' configured zone and Clark's config.timezone.
 import { randomBytes } from "node:crypto";
 
-const MODE = { "1": "clark", old: "old-clark" }[process.env.MOCK_CLARK_JOBS] ?? "hermes";
+export const MORNING = process.env.MOCK_MORNING === "1";
+export const MAIN = { session_id: "task-heartbeat", name: "Nova" };
+const MODE = MORNING ? "clark" : { "1": "clark", old: "old-clark" }[process.env.MOCK_CLARK_JOBS] ?? "hermes";
 export const CLARK = MODE !== "hermes";
 /** Clark's reserved target for results that go to a chat in dudan. */
 const APP_TARGET = "@dudan";
@@ -62,7 +64,16 @@ let text = TEXT.nl;
 /** Writes a task's result into a dudan chat; server.mjs sets it. */
 let resultSink = () => {};
 export function setResultSink(sink) {
-  resultSink = sink;
+  resultSink = (result) => {
+    const row = sink(result);
+    const job = jobs.get(result.job);
+    if (MORNING && job && row) {
+      (job.recent_results ??= []).unshift({
+        status: "published", at: new Date(row.timestamp * 1000).toISOString(), text: row.content,
+        session_id: result.session, message_id: String(row.id), delivery_id: row.feedback.delivery_id,
+      });
+    }
+  };
 }
 
 const jobs = new Map(); // id -> stored job, in creation order
@@ -324,6 +335,7 @@ function clarkDelivery(value, id, title, current) {
   if (value === null || value === "none") return { deliver: null, destination: null };
   if (value === APP_TARGET) {
     if (current?.deliver === APP_TARGET) return { deliver: current.deliver, destination: current.destination };
+    if (MORNING) return { deliver: APP_TARGET, destination: { session: MAIN.session_id, job: id, title } };
     return { deliver: APP_TARGET, destination: { session: `task-${id}`, job: id, title } };
   }
   if (!(value in DESTINATIONS)) {
@@ -340,6 +352,10 @@ function deliverRun(job, at) {
   const p = localParts(at, job.timezone);
   const time = `${pad(p.hour)}:${pad(p.minute)}`;
   const { session, title } = job.destination;
+  if (job.sample) {
+    setTimeout(() => resultSink({ session, job: job.id, title, text: job.sample }), RESULT_MS);
+    return;
+  }
   setTimeout(() => resultSink({
     session,
     job: job.id,
@@ -371,6 +387,7 @@ function clarkView(job, full = false) {
     session_id: job.destination?.session ?? null,
     last_shadow: job.last_shadow ?? false,
     timezone: job.timezone,
+    ...(MORNING && full ? { recent_results: job.recent_results ?? [] } : {}),
   };
   // A Clark from before job management sent none of the editing or result fields.
   if (MODE === "old-clark") for (const key of ["editable", "edit_note", "name_editable", "deliver", "session_id", "last_shadow", "timezone"]) delete view[key];
@@ -409,9 +426,48 @@ function clarkUpdate(job, body) {
 
 // ---- Seeds and routes ------------------------------------------------------------------------------------------
 
+// What the phone can read after publication. The repeated release decision is absent from the
+// follow-up. Only the new test evidence reached the main chat. Today has its own private result.
+function seedMorning(lang) {
+  const en = lang === "en";
+  const tasks = en ? ["Renew the studio lease", "Review the supplier quote"] : ["Verleng de studiohuur", "Bekijk de offerte"];
+  const decision = en ? "Ship the update today?" : "Vandaag de update uitbrengen?";
+  const discovery = en ? "The rehearsal slot moved. Should I move the run-through?" : "De repetitie is verplaatst. Zal ik de doorloop verzetten?";
+  const evidence = en ? "The offline test failed on the last build." : "De offlinetest is mislukt in de laatste build.";
+  const widget = ["### Dudan Today", ...tasks.map((task, i) => `- [${task}](https://app.todoist.com/app/task/demo-${i})`), `Clark: ${decision}`].join("\n");
+  const now = Date.now();
+  function result(id, title, schedule, minutesAgo, sample, session = MAIN.session_id) {
+    const ran = now - minutesAgo * 60_000;
+    jobs.set(id, {
+      id, editable: id !== "heartbeat", enabled: true, paused: false, timezone: ZONE, schedule,
+      prompt: id === "heartbeat" ? text.heartbeat : title, deliver: APP_TARGET, destination: { session, job: id, title },
+      last_run_at: localIso(ran, ZONE), last_status: "succeeded", last_shadow: false, sample,
+    });
+    resultSink({ session, job: id, title, at: ran / 1000, text: sample });
+  }
+  resultSink({
+    session: "task-morning-brief", job: "morning-brief", title: text.brief, at: now / 1000 - 86400,
+    text: en ? "Yesterday's meeting notes are ready." : "Het verslag van gisteren is klaar.",
+  });
+  result("morning-brief", text.brief, "0 7 * * *", 120, `${tasks.join(". ")}.\n\n${decision}`);
+  result("heartbeat", "Heartbeat", "0 8,11,14,17,20 * * *", 60, discovery);
+  result("dudan-today", "Dudan Today", "18 8,12,16 * * 1-5", 0, widget, "task-dudan-today");
+  result("pulse", en ? "Test results" : "Testresultaten", "0 9,15 * * 1-5", 0, evidence);
+  // Two earlier checks asked the same question in different languages. Neither was published.
+  const pulse = jobs.get("pulse");
+  pulse.recent_results ??= [];
+  for (const [minutes, repeated] of [[15, "Vandaag de update uitbrengen?"], [30, "Ship the update today?"]]) {
+    pulse.recent_results.push({
+      status: "retained", at: new Date(now - minutes * 60_000).toISOString(), text: repeated,
+      session_id: null, message_id: null, delivery_id: null,
+    });
+  }
+}
+
 /** A heartbeat every half hour by day, and a paused one-off tomorrow at 09:00. */
 export function seedJobs(lang) {
   text = TEXT[lang] ?? TEXT.nl;
+  if (MORNING) return seedMorning(lang);
   const tomorrow = localParts(Date.now() + 86_400_000, ZONE);
   const date = `${tomorrow.year}-${pad(tomorrow.month)}-${pad(tomorrow.day)}`;
   if (CLARK) {

@@ -74,6 +74,7 @@ fun activityRows(
     return allIds.mapNotNull { id ->
         val mark = marks.of(id)
         val session = byId[id]
+        if (session?.widgetOnly == true && id !in work) return@mapNotNull null
         val isUnread = session?.let { ChatGroups.isUnread(it, mark, marks.baseline) } ?: mark.unread
         if (id !in work && !isUnread && !mark.saved) return@mapNotNull null
         val title = session?.chatTitle.orEmpty().ifBlank { work[id]?.question.orEmpty() }.ifBlank { mark.title }

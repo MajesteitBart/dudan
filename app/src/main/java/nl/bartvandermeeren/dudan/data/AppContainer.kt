@@ -3,6 +3,7 @@ package nl.bartvandermeeren.dudan.data
 import android.content.Context
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collectLatest
@@ -137,6 +138,18 @@ class AppContainer(context: Context) {
                 }
         }
         LatestMessagesWidget.observe(appContext, this)
+        // Reuse the list the app just fetched on resume or refresh. The periodic worker shares its cursor.
+        appScope.launch(Dispatchers.IO) {
+            engine.listings.collect { (server, listing) ->
+                try {
+                    scheduledResults.check(apiFor(server), PushWakes.accountOf(server), this@AppContainer, listing)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // The next successful listing or background check retries it.
+                }
+            }
+        }
         ReplyNotifier(appContext, engine, chatSettings, appScope, pushWakes, work)
         appScope.launch {
             settings.flow.map { WakeWordService.listens(it) }.distinctUntilChanged().collect { on ->

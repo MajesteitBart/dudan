@@ -6,10 +6,12 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -40,9 +42,11 @@ import nl.bartvandermeeren.dudan.data.FileRef
 import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.HermesApi
 import nl.bartvandermeeren.dudan.data.HermesMessage
+import nl.bartvandermeeren.dudan.data.MessageQuote
 import nl.bartvandermeeren.dudan.data.ModelChoice
 import nl.bartvandermeeren.dudan.data.ModelProfile
 import nl.bartvandermeeren.dudan.data.RunOutcome
+import nl.bartvandermeeren.dudan.data.SessionListing
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import nl.bartvandermeeren.dudan.data.SkillInfo
 import nl.bartvandermeeren.dudan.data.AppSettings
@@ -96,6 +100,8 @@ class ChatEngine(
         val batch: FollowUpQueue.Batch? = null,
         val live: LiveAdmission? = null,
         val replay: ScreenReplay? = null,
+        val quote: MessageQuote? = null,
+        val retry: QuoteRetry? = null,
     ) {
         val input: String = AttachmentNotes.compose(text, files)
         val startedAt = System.currentTimeMillis()
@@ -110,6 +116,7 @@ class ChatEngine(
         var keepsPhotoRuns = false
         /** The server has this turn, so sending its follow-ups again would ask twice. */
         var admitted = false
+        var quoteUnavailable = false
     }
 
     /**
@@ -130,13 +137,45 @@ class ChatEngine(
     private val conversations = mutableMapOf<String, MutableStateFlow<Conversation>>()
     private val turns = mutableMapOf<String, Turn>()
     private val watches = mutableMapOf<String, Watch>()
-    private val syncing = mutableSetOf<String>()
+    private val syncing = mutableMapOf<String, Job>()
+    /** The one older page open above the tail, kept through Back and refreshed under the current permissions. */
+    private data class SourceWindow(val target: String, val ids: Set<String>)
+    private val sourceWindows = mutableMapOf<String, SourceWindow>()
+    /** Only while a direct quoted send has no receipt. Screen replay grants never enter this cache. */
+    private data class QuoteRetry(val userId: String, val key: String, val body: JsonObject, val widgetReference: String?)
+    private val quoteRetries = mutableMapOf<String, QuoteRetry>()
     /** Background results already announced, by server and delivery, so each is reported once. */
     private val announced = mutableSetOf<String>()
     private val idCounter = AtomicLong()
 
     private val _sessions = MutableStateFlow(SessionsState())
     val sessions: StateFlow<SessionsState> = _sessions.asStateFlow()
+    private val _listings = MutableSharedFlow<Pair<HermesApi.ServerConfig, SessionListing>>(
+        replay = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val listings = _listings.asSharedFlow()
+
+    private var discovery: Job? = null
+    private var discovered = false
+
+    /** One successful probe per connection. A failed probe leaves legacy quoting available. */
+    fun discoverFeatures() {
+        if (discovered || discovery?.isActive == true) return
+        discovery = scope.launch {
+            try {
+                val settings = currentSettings()
+                if (!settings.isConfigured) return@launch
+                val caps = api.forServer(settings.server).capabilities()
+                if (currentSettings().server != settings.server) return@launch
+                discovered = true
+                _sessions.update { it.copy(messageReferences = caps.messageReferences) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Retry when the app returns or reconnects.
+            }
+        }
+    }
 
     /**
      * What this process is doing for a chat: a turn running ([turn]), or background work it's watching for.
@@ -214,11 +253,16 @@ class ChatEngine(
     }
 
     /** Forgets everything tied to the previous server; call when the connection changes. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun reset() {
         turns.clear()
         scope.coroutineContext.cancelChildren()
         steering.clear()
         syncing.clear()
+        sourceWindows.clear()
+        quoteRetries.clear()
+        discovery = null
+        discovered = false
         _completedTurns.value = null
         watches.values.forEach { it.job?.cancel() }
         watches.clear()
@@ -232,6 +276,7 @@ class ChatEngine(
         whole.clear()
         renames.clear()
         _sessions.value = SessionsState()
+        _listings.resetReplayCache()
         syncActivity()
     }
 
@@ -257,6 +302,7 @@ class ChatEngine(
                 val page = api.sessionMessages(sessionId)
                 val rows = page.messages
                 val messages = HistoryMapper.map(rows)
+                sourceWindows.remove(sessionId)
                 flow.update { if (it.isBusy) it.copy(loading = false) else it.copy(messages = messages, loading = false, loaded = true) }
                 if (rows.size < PAGE_ROWS) whole += sessionId
                 noteSubject(sessionId)
@@ -272,6 +318,7 @@ class ChatEngine(
                 throw e
             } catch (e: Exception) {
                 val message = e.userMessage(currentSettings().harness)
+                if (e is HermesApi.HermesException && e.code == "session_not_found") hideArchivedChat(sessionId, message)
                 flow.update { it.copy(loading = false, loadError = message) }
             }
         }
@@ -283,18 +330,63 @@ class ChatEngine(
      */
     fun sync(sessionId: String) {
         val current = conversations[sessionId]?.value ?: return
-        if (current.isNew || !current.loaded || current.loading || current.isBusy || !syncing.add(sessionId)) return
-        scope.launch {
+        if (current.isNew || !current.loaded || current.loading || current.isBusy || sessionId in syncing) return
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 show(sessionId, api.sessionMessages(sessionId).messages)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: HermesApi.HermesException) {
+                if (e.code == "session_not_found") hideArchivedChat(sessionId, e.message)
             } catch (_: Exception) {
                 // The chat keeps what it shows; the next reopen or resume tries again.
             } finally {
-                syncing.remove(sessionId)
+                syncing.remove(sessionId, currentCoroutineContext()[Job])
             }
         }
+        syncing[sessionId] = job
+        job.start()
+    }
+
+    /**
+     * Resolve a reference after normal navigation started loading the chat. Always recheck access on the server.
+     * Older rows precede the current page so a jump never displaces a pending question or a streaming answer.
+     */
+    fun loadAround(sessionId: String, messageId: String, onLoaded: (String?) -> Unit) {
+        val flow = flowFor(sessionId)
+        if (!flow.value.loaded && !flow.value.loading) load(sessionId)
+        scope.launch {
+            flow.first { !it.loading }
+            syncing[sessionId]?.join()
+            if (conversations[sessionId] !== flow || !flow.value.loaded) return@launch onLoaded(null)
+            val around = try {
+                HistoryMapper.map(api.sessionAround(sessionId, messageId).messages)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch onLoaded(null)
+            }
+            if (conversations[sessionId] !== flow || around.none { it.serverId == messageId }) return@launch onLoaded(null)
+            val saved = around.associateBy { it.serverId }
+            val previous = sourceWindows[sessionId]?.ids.orEmpty()
+            flow.update { current ->
+                val shown = current.messages.map { message ->
+                    val row = message.serverId?.let { saved[it] } ?: return@map message
+                    // A page boundary can cut off tool calls belonging to an answer in the latest page.
+                    message.copy(text = row.text, quote = row.quote, quoteHidden = row.quoteHidden, linkedChats = row.linkedChats)
+                }
+                if (shown.any { it.serverId == messageId && it.serverId !in previous }) current.copy(messages = shown)
+                else current.copy(messages = prependSource(sessionId, messageId, around, shown.filterNot { it.serverId in previous }))
+            }
+            onLoaded(flow.value.messages.firstOrNull { it.serverId == messageId }?.id)
+        }
+    }
+
+    private fun prependSource(sessionId: String, target: String, around: List<UiMessage>, tail: List<UiMessage>): List<UiMessage> {
+        val known = tail.mapTo(hashSetOf()) { it.serverId }
+        val older = around.filter { it.serverId != null && it.serverId !in known }
+        sourceWindows[sessionId] = SourceWindow(target, older.mapNotNullTo(hashSetOf()) { it.serverId })
+        return older + tail
     }
 
     /** What [show] did: skipped because a turn is running, kept the chat's own turn, or took the transcript. */
@@ -306,13 +398,31 @@ class ChatEngine(
      */
     private suspend fun show(sessionId: String, rows: List<HermesMessage>, afterTurn: Boolean = false): Shown {
         val transcript = HistoryMapper.map(rows)
+        val window = sourceWindows[sessionId]
+        val older = if (window == null || transcript.any { it.serverId == window.target }) emptyList() else try {
+            HistoryMapper.map(api.sessionAround(sessionId, window.target).messages)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
         var shown = Shown.Merged
         conversations[sessionId]?.update { c ->
             if (c.isBusy) shown = Shown.Busy
-            if (c.isBusy || !c.loaded) return@update c
-            val merged = HistoryMapper.reconcile(c.messages, transcript)
+            if (c.isBusy || !c.loaded || window !== sourceWindows[sessionId]) return@update c
+            // The older page is for navigation only. Never match an unsaved question against an older turn.
+            val tail = if (window == null) c.messages else c.messages.filterNot { it.serverId in window.ids }
+            val merged = HistoryMapper.reconcile(tail, transcript)
             shown = if (merged.caughtUp) Shown.Replaced else Shown.Merged
-            c.copy(messages = merged.messages)
+            if (merged.caughtUp || merged.messages.lastOrNull { it.role == Role.User }?.quoteHidden == true) {
+                quoteRetries.remove(sessionId)
+            }
+            if (window != null && older.any { it.serverId == window.target }) {
+                c.copy(messages = prependSource(sessionId, window.target, older, merged.messages))
+            } else {
+                sourceWindows.remove(sessionId)
+                c.copy(messages = merged.messages)
+            }
         }
         track(sessionId, rows, afterTurn)
         return shown
@@ -384,8 +494,9 @@ class ChatEngine(
         files: List<FileRef> = emptyList(),
         origin: TurnOrigin = TurnOrigin(device = device),
         replay: ScreenReplay? = null,
+        quote: MessageQuote? = null,
     ): Boolean {
-        return startTurn(sessionId, text, images, files, origin, replay = replay)
+        return startTurn(sessionId, text, images, files, origin, replay = replay, quote = quote)
     }
 
     /** A locally reserved thread, never the chat that happens to be open. Safe to allocate off-main. */
@@ -578,19 +689,21 @@ class ChatEngine(
         return runId
     }
 
-    fun queueFollowUp(sessionId: String, text: String): Boolean = submitFollowUp(sessionId, text, steer = false)
+    fun queueFollowUp(sessionId: String, text: String, quote: MessageQuote? = null): Boolean =
+        submitFollowUp(sessionId, text, steer = false, quote = quote)
 
     /**
      * Submits a text follow-up while a turn is running or a queue is held. When [steer] is true and nothing is
      * already waiting or steering, it steers the active run right away (matching [targetRunId] when supplied).
      */
-    fun submitFollowUp(sessionId: String, text: String, steer: Boolean, targetRunId: String? = null): Boolean {
+    fun submitFollowUp(sessionId: String, text: String, steer: Boolean, targetRunId: String? = null, quote: MessageQuote? = null): Boolean {
         val flow = conversations[sessionId] ?: return false
+        if (quote != null && quote.sessionId != sessionId) return false
         if (text.isBlank() || (!flow.value.isBusy && flow.value.followUps.isEmpty)) return false
-        if (steer && tryStartSteer(flow, text, emptyList(), targetRunId)) return true
+        if (steer && quote == null && tryStartSteer(flow, text, emptyList(), targetRunId)) return true
         return save(
             flow,
-            flow.value.followUps.enqueue("fu-" + UUID.randomUUID(), text),
+            flow.value.followUps.enqueue("fu-" + UUID.randomUUID(), text, quote = quote),
             flow.value.followUpError,
             requirePersist = true,
         )
@@ -600,8 +713,9 @@ class ChatEngine(
      * Puts a message with photos or files in line. The photos are on disk first, so a restart keeps the message whole.
      * False leaves nothing behind, and the caller keeps its draft. When the turn ended meanwhile, the message goes out.
      */
-    suspend fun queueFollowUp(sessionId: String, text: String, images: List<PreparedImage>, files: List<QueuedFile>): Boolean =
-        submitFollowUp(sessionId, text, images, files, steer = false)
+    suspend fun queueFollowUp(sessionId: String, text: String, images: List<PreparedImage>, files: List<QueuedFile>,
+                              quote: MessageQuote? = null): Boolean =
+        submitFollowUp(sessionId, text, images, files, steer = false, quote = quote)
 
     /**
      * Submits a follow-up that may carry photos or uploaded files. When [steer] is true, there are no inline photos,
@@ -614,17 +728,19 @@ class ChatEngine(
         files: List<QueuedFile>,
         steer: Boolean,
         targetRunId: String? = null,
+        quote: MessageQuote? = null,
     ): Boolean {
         val flow = conversations[sessionId] ?: return false
+        if (quote != null && quote.sessionId != sessionId) return false
         if ((text.isBlank() && images.isEmpty() && files.isEmpty()) || (!flow.value.isBusy && flow.value.followUps.isEmpty)) return false
-        if (steer && images.isEmpty() && tryStartSteer(flow, text, files, targetRunId)) return true
+        if (steer && quote == null && images.isEmpty() && tryStartSteer(flow, text, files, targetRunId)) return true
         val photos = store?.images(sessionId)
         val named = images.associateBy { "img-" + UUID.randomUUID() }
         var queued = false
         try {
             if (photos != null) withContext(Dispatchers.IO) { named.forEach { (id, image) -> photos.write(id, image.bytes) } }
             if (conversations[sessionId] !== flow) return false
-            val next = flow.value.followUps.enqueue("fu-" + UUID.randomUUID(), text, named.keys.map(::QueuedImage), files)
+            val next = flow.value.followUps.enqueue("fu-" + UUID.randomUUID(), text, named.keys.map(::QueuedImage), files, quote)
             queued = save(flow, next, flow.value.followUpError, addedImages = named, requirePersist = true)
             if (!queued) return false
         } catch (e: CancellationException) {
@@ -742,7 +858,7 @@ class ChatEngine(
             }
         }
         if (!save(flow, remaining.copy(admitting = batch, stopped = false), requirePersist = true)) return false
-        return startTurn(sessionId, batch.text, images, batch.files, batch = batch)
+        return startTurn(sessionId, batch.text, images, batch.files, batch = batch, quote = batch.quote)
     }
 
     private suspend fun settle(flow: MutableStateFlow<Conversation>, client: HermesApi) {
@@ -837,7 +953,8 @@ class ChatEngine(
         val assistant = UiMessage(nextLocalId(), Role.Assistant, state = MessageState.Streaming,
             startedAtMs = System.currentTimeMillis(), steeringInputs = accepted).withApproval(status.approval, System.currentTimeMillis())
         val question = flow.value.messages.lastOrNull { it.role == Role.User }
-        val turn = Turn(id, question?.id.orEmpty(), assistant.id, question?.text.orEmpty(), emptyList(), emptyList(), TurnOrigin(device = device))
+        val turn = Turn(id, question?.id.orEmpty(), assistant.id, question?.text.orEmpty(), emptyList(), emptyList(),
+            TurnOrigin(device = device), quote = question?.quote)
         turn.runId = run
         turn.stopRequested = queue.stopped
         flow.update { it.copy(messages = it.messages + assistant, activeRunId = run) }
@@ -857,13 +974,16 @@ class ChatEngine(
         batch: FollowUpQueue.Batch? = null,
         live: LiveAdmission? = null,
         replay: ScreenReplay? = null,
+        quote: MessageQuote? = null,
+        retry: QuoteRetry? = null,
     ): Boolean {
         val flow = flowFor(sessionId)
+        if (quote != null && quote.sessionId != sessionId && !flow.value.isNew && flow.value.messages.isNotEmpty()) return false
         if (flow.value.isBusy || flow.value.checkingQueue || (store != null && flow.value.loading) || sessionId in turns ||
             (batch == null && (!flow.value.followUps.isEmpty || flow.value.followUps.runId != null)) || (text.isBlank() && images.isEmpty() && files.isEmpty())) return false
         val user = UiMessage(
             id = nextLocalId(), role = Role.User, text = text, images = images.map { ImageRef(it.dataUrl) }, files = files,
-            review = review, origin = origin,
+            review = review, origin = origin, quote = quote,
         )
         val assistant = UiMessage(
             id = nextLocalId(), role = Role.Assistant, state = MessageState.Streaming, startedAtMs = System.currentTimeMillis(),
@@ -872,7 +992,8 @@ class ChatEngine(
         flow.update { it.copy(messages = it.messages + user + assistant, loaded = true, loadError = null) }
         if (wasNew) addOptimisticSession(sessionId, text.ifBlank { files.joinToString(", ") { it.name } })
         noteSubject(sessionId)
-        val turn = Turn(sessionId, user.id, assistant.id, text, images, files, origin, review, batch, live, replay)
+        quoteRetries.remove(sessionId)
+        val turn = Turn(sessionId, user.id, assistant.id, text, images, files, origin, review, batch, live, replay, quote, retry)
         turns[sessionId] = turn
         syncActivity()
         turn.job = scope.launch { runTurn(turn) }
@@ -890,6 +1011,7 @@ class ChatEngine(
         val lastUserIndex = messages.indexOfLast { it.role == Role.User }
         if (lastUserIndex < 0) return
         val lastUser = messages[lastUserIndex]
+        if (lastUser.quoteHidden) return
         // Scheduled task results that came in after the question stay; it is asked again after them.
         val results = messages.subList(lastUserIndex + 1, messages.size).filter { it.scheduled != null }
         flow.update { it.copy(messages = messages.subList(0, lastUserIndex) + results) }
@@ -904,7 +1026,8 @@ class ChatEngine(
         // A question loaded from the transcript lost its origin; an assistant chat still says where it was asked.
         val origin = lastUser.origin
             ?: TurnOrigin(if (profileOf(sessionId) == ModelProfile.Assistant) TurnOrigin.Surface.Assistant else TurnOrigin.Surface.App, device = device)
-        send(sessionId, lastUser.text, images, lastUser.files, origin)
+        val retry = quoteRetries[sessionId]?.takeIf { it.userId == lastUser.id && lastUser.quote != null }
+        startTurn(sessionId, lastUser.text, images, lastUser.files, origin, quote = lastUser.quote, retry = retry)
     }
 
     /**
@@ -996,7 +1119,8 @@ class ChatEngine(
                 val known = if (source == listedSource) _sessions.value.items.filter { it.id in missing && !it.local } else emptyList()
                 if (source != listedSource) absent.clear()
                 listedSource = source
-                _sessions.value = SessionsState(listed(listing.sessions + known), loading = false, error = null, loadedOnce = true)
+                _sessions.value = SessionsState(listed(listing.sessions + known), loadedOnce = true, messageReferences = _sessions.value.messageReferences)
+                _listings.tryEmit(s.server to listing)
                 findOlder(api.forServer(s.server), source, missing - known.mapTo(hashSetOf()) { it.id } - absent, askedAt)
                 if (listing.titlesPending) refreshTitles(api.forServer(s.server), source)
             } catch (e: CancellationException) {
@@ -1059,7 +1183,30 @@ class ChatEngine(
         }
     }
 
+    /** A cached transcript must not bring a now-inaccessible chat back through either end of a link. */
+    private fun hideArchivedChat(sessionId: String, error: String? = null) {
+        sourceWindows.remove(sessionId)
+        quoteRetries.remove(sessionId)
+        conversations.forEach { (id, flow) ->
+            flow.update { current ->
+                if (id == sessionId && !current.isBusy) return@update current.copy(messages = emptyList(), loaded = false, loadError = error)
+                val messages = current.messages.map { message ->
+                    val hidden = message.quote?.sessionId == sessionId
+                    if (hidden && quoteRetries[id]?.userId == message.id) quoteRetries.remove(id)
+                    if (!hidden && message.linkedChats.none { it.sessionId == sessionId }) message
+                    else message.copy(
+                        quote = message.quote.takeUnless { hidden },
+                        quoteHidden = hidden || message.quoteHidden,
+                        linkedChats = message.linkedChats.filterNot { it.sessionId == sessionId },
+                    )
+                }
+                current.copy(messages = messages)
+            }
+        }
+    }
+
     fun deleteSession(sessionId: String, onDone: () -> Unit = {}) {
+        if (_sessions.value.items.any { it.id == sessionId && it.mainChat }) return
         scope.launch {
             try {
                 // Don't leave the agent working in a chat that no longer exists.
@@ -1072,6 +1219,7 @@ class ChatEngine(
                 watches.remove(sessionId)?.job?.cancel()
                 syncActivity()
                 conversations.remove(sessionId)
+                hideArchivedChat(sessionId)
                 val cleared = store?.let { runCatching { it.write(sessionId, FollowUpQueue()) }.getOrDefault(false) } ?: true
                 if (cleared) store?.images(sessionId)?.let { photos -> scope.launch(Dispatchers.IO) { photos.clear() } }
                 renames.remove(sessionId)
@@ -1090,6 +1238,7 @@ class ChatEngine(
     /** [onRefused] runs when the server kept the old name, which the list then shows again. */
     fun renameSession(sessionId: String, title: String, onRefused: () -> Unit = {}) {
         val before = _sessions.value.items.firstOrNull { it.id == sessionId }
+        if (before?.mainChat == true) return onRefused()
         val rename = Rename(title)
         renames[sessionId] = rename
         _sessions.update { state ->
@@ -1193,6 +1342,7 @@ class ChatEngine(
 
     fun setPinned(sessionId: String, pinned: Boolean) {
         val before = _sessions.value.items.firstOrNull { it.id == sessionId }
+        if (before?.mainChat == true) return
         _sessions.update { state ->
             state.copy(
                 items = listed(state.items.map { if (it.id == sessionId) it.copy(pinned = pinned) else it }),
@@ -1221,15 +1371,25 @@ class ChatEngine(
                 val live = turn.live
                 if (live != null && !live.current(settings)) return
                 turn.client = api.forServer(settings.server)
+                // A saved queue can outlive a server upgrade or rollback. An older endpoint would silently
+                // ignore the quote and send a different question.
+                if (turn.quote != null && turn.runId == null && !_sessions.value.messageReferences) {
+                    discoverFeatures()
+                    discovery?.join()
+                    check(_sessions.value.messageReferences) { "This server cannot send a reply with its original message." }
+                }
                 turn.keepsPhotoRuns = turn.batch != null && settings.harness == Harness.Booper
                 if (conversations[sessionId]?.value?.isNew == true) {
-                    turn.client.createSession(sessionId, requireFresh = live != null)
+                    // A quote can disappear when its source is archived. Never copy it into a permanent title.
+                    val title = if (turn.quote != null) ChatSubject.of(turn.text) else null
+                    turn.client.createSession(sessionId, title = title, requireFresh = live != null)
                     conversations[sessionId]?.update { it.copy(isNew = false) }
                 }
                 // A retried review asks the way it asked before.
                 val model = turn.review?.model ?: settings.modelFor(profileOf(sessionId))
                 val rich = turn.review?.richReplies ?: settings.richReplies
-                val reference = if (turn.origin.device == TurnOrigin.Device.Phone && settings.phoneControl &&
+                val reference = if (turn.retry != null) turn.retry.widgetReference
+                else if (turn.origin.device == TurnOrigin.Device.Phone && settings.phoneControl &&
                     turn.review == null && turn.runId == null && turn.batch?.body == null) UUID.randomUUID().toString() else null
                 turn.widgetTarget = reference?.let { it to settings.server }
                 val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage, reference)
@@ -1241,6 +1401,18 @@ class ChatEngine(
                         current.server == replay.server && current.harness == Harness.Booper &&
                         !turn.stopRequested && turns[sessionId] === turn && replay.share()) { "Screen replay unavailable" }
                     return base + "\n\n" + replay.instructions
+                }
+                // Before a receipt the POST may already have succeeded. Keep the key and exact request for Retry,
+                // even if model settings or the per-turn widget reference change in the meantime.
+                suspend fun quotedRequest(): QuoteRetry {
+                    val request = turn.retry?.copy(userId = turn.userMessageId) ?: run {
+                        val prompt = requestInstructions()
+                        val body = if (turn.images.isEmpty()) api.runBody(sessionId, turn.input, model, prompt, turn.quote)
+                            else api.chatBody(multimodalMessage(turn.input, turn.images), model, prompt, turn.quote)
+                        QuoteRetry(turn.userMessageId, "reply-" + UUID.randomUUID(), body, reference)
+                    }
+                    if (turn.replay == null) quoteRetries[sessionId] = request
+                    return request
                 }
                 val events: Flow<AgentEvent> = if (turn.images.isEmpty()) {
                     val flow = conversations.getValue(sessionId)
@@ -1254,10 +1426,11 @@ class ChatEngine(
                         }
                         turn.review != null -> admitReview(turn, model, rich, settings)
                         turn.batch != null -> {
-                            val body = turn.batch.body ?: api.runBody(sessionId, turn.input, model, withSkills(instructions, turn.text))
+                            val body = turn.batch.body ?: api.runBody(sessionId, turn.input, model, withSkills(instructions, turn.text), turn.quote)
                             save(flow, flow.value.followUps.copy(admitting = turn.batch.copy(body = body)))
                             turn.client.admitRun(body, turn.batch.idempotencyKey).runId
                         }
+                        turn.quote != null -> quotedRequest().let { turn.client.admitRun(it.body, it.key, oneShot = true).runId }
                         else -> turn.client.startRun(sessionId, turn.input, model, requestInstructions())
                     }
                     if (!recordAdmission(turn, runId)) return
@@ -1270,9 +1443,12 @@ class ChatEngine(
                 } else if (turn.batch != null) {
                     // A retry sends the same request under the same key. The queue keeps it without the photos.
                     val flow = conversations.getValue(sessionId)
-                    val body = turn.batch.body ?: api.chatBody(JsonPrimitive(turn.input), model, withSkills(instructions, turn.text))
+                    val body = turn.batch.body ?: api.chatBody(JsonPrimitive(turn.input), model, withSkills(instructions, turn.text), turn.quote)
                     save(flow, flow.value.followUps.copy(admitting = turn.batch.copy(body = body)))
                     turn.client.sessionChatStream(sessionId, JsonObject(body + ("message" to multimodalMessage(turn.input, turn.images))), turn.batch.idempotencyKey)
+                } else if (turn.quote != null) {
+                    val request = quotedRequest()
+                    turn.client.sessionChatStream(sessionId, request.body, request.key)
                 } else {
                     turn.client.sessionChatStream(sessionId, multimodalMessage(turn.input, turn.images), model, requestInstructions())
                 }
@@ -1299,11 +1475,12 @@ class ChatEngine(
                             }
                         }
                     }
-                    if (live != null && turn.runId == null) {
+                    if ((live != null || (turn.quote != null && turn.batch == null)) && turn.runId == null) {
                         // Booper admits a photo on the opening SSE frame, never on HTTP 200 alone.
                         if (event !is AgentEvent.RunStarted || event.runId.isNullOrBlank() || event.sessionId != sessionId) {
-                            throw IOException("Unexpected Live image receipt")
+                            throw IOException("Unexpected image receipt")
                         }
+                        turn.keepsPhotoRuns = true
                         if (!recordAdmission(turn, event.runId)) {
                             sawTerminal = true
                             return@takeWhile false
@@ -1327,6 +1504,11 @@ class ChatEngine(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (turn.quote != null && e is HermesApi.HermesException && e.code == "quote_unavailable") {
+                    turn.quoteUnavailable = true
+                    quoteRetries.remove(sessionId)
+                    updateMessage(sessionId, turn.userMessageId) { it.copy(quote = null, quoteHidden = true) }
+                }
                 recoverRun(turn, e)
             }
         } finally {
@@ -1361,10 +1543,16 @@ class ChatEngine(
             // A turn that sent work to the background, or ran while earlier work was out, may have
             // results coming; the transcript says which.
             val delegated = message?.steps.orEmpty().any { it.kind == StepKind.Subagent || (it.kind == StepKind.Tool && "delegate" in it.title) }
-            if (!cancelled && (delegated || watches.containsKey(sessionId))) scope.launch { refreshAfterTurn(sessionId) }
+            val references = _sessions.value.messageReferences || turn.quote != null
+            if (!cancelled && (delegated || watches.containsKey(sessionId) || (references && message?.state == MessageState.Done))) {
+                scope.launch { refreshAfterTurn(sessionId) }
+            }
             val flow = conversations[sessionId] ?: return
             val queue = flow.value.followUps
-            if ((turn.live != null || turn.batch != null) && !turn.admitted) {
+            if (turn.batch != null && !turn.admitted && turn.quoteUnavailable) {
+                // A definitive refusal is safe to remove from the persisted queue. Keep the error and user's text.
+                save(flow, queue.copy(admitting = null, stopped = true))
+            } else if ((turn.live != null || turn.batch != null) && !turn.admitted) {
                 flow.update { c -> c.copy(messages = c.messages.filterNot { it.id == turn.userMessageId || it.id == turn.messageId }) }
                 when {
                     // A normal follow-up batch retains its original keyed retry control.
@@ -1389,6 +1577,8 @@ class ChatEngine(
         turn.runId = runId
         turn.admitted = true
         if (turns[turn.sessionId] !== turn) return false
+        quoteRetries.remove(turn.sessionId)
+        turn.quote?.sessionId?.takeIf { it != turn.sessionId }?.let(::sync)
         val flow = conversations.getValue(turn.sessionId)
         save(flow, flow.value.followUps.copy(runId = runId, admitting = null, stopped = turn.stopRequested))
         flow.update { it.copy(activeRunId = runId) }
@@ -1607,15 +1797,19 @@ class ChatEngine(
      */
     private suspend fun reloadAfterRecovery(turn: Turn) {
         val history = runCatching { HistoryMapper.map(turn.client.sessionMessages(turn.sessionId).messages) }.getOrNull()
-        val question = history?.indexOfLast { it.role == Role.User && it.text.trim() == turn.text.trim() } ?: -1
+        val question = history?.indexOfLast {
+            it.role == Role.User && it.text.trim() == turn.text.trim() && !it.quoteHidden &&
+                (it.quote?.matches(turn.quote) ?: (turn.quote == null))
+        } ?: -1
         val answer = if (question >= 0) {
-            history!!.drop(question + 1).firstOrNull {
+            history!!.drop(question + 1).takeWhile { it.role != Role.User }.firstOrNull {
                 it.role == Role.Assistant && it.scheduled == null && (it.text.isNotBlank() || it.attachments.isNotEmpty())
             }
         } else null
         if (answer != null) {
             updateMessage(turn.sessionId, turn.messageId) {
-                TurnReducer.finish(it.copy(steps = answer.steps.ifEmpty { it.steps }, attachments = answer.attachments), RunOutcome.Completed, answer.text, null, System.currentTimeMillis())
+                TurnReducer.finish(it.copy(steps = answer.steps.ifEmpty { it.steps }, attachments = answer.attachments,
+                    serverId = answer.serverId, linkedChats = answer.linkedChats), RunOutcome.Completed, answer.text, null, System.currentTimeMillis())
             }
         } else {
             fail(turn, "Lost track of this run. Reopen the chat to see whether ${currentSettings().harness} finished it.")

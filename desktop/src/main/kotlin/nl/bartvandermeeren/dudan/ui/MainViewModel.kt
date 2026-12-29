@@ -41,6 +41,7 @@ import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.chat.BusySendMode
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.ChatFiling
+import nl.bartvandermeeren.dudan.chat.canFile
 import nl.bartvandermeeren.dudan.chat.Conversation
 import nl.bartvandermeeren.dudan.chat.LibraryFile
 import nl.bartvandermeeren.dudan.chat.PreparedImage
@@ -97,6 +98,8 @@ import nl.bartvandermeeren.dudan.desktop.liveWork
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.extras.PreferencePage
 import nl.bartvandermeeren.dudan.ui.chat.DraftQuote
+import nl.bartvandermeeren.dudan.ui.chat.MessagePosition
+import nl.bartvandermeeren.dudan.ui.chat.SavedReply
 import nl.bartvandermeeren.dudan.ui.components.Attachment
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
 import nl.bartvandermeeren.dudan.ui.components.PickedFile
@@ -225,7 +228,35 @@ class MainViewModel internal constructor(
 
     internal fun updateQuote(sessionId: String, quote: DraftQuote?) {
         if (sessionId != _currentId.value) return
+        val previous = quotes[sessionId]
         if (quote == null) quotes.remove(sessionId) else quotes[sessionId] = quote
+        if (previous?.reference == null && previous?.unavailable != true && quote?.reference == null) return
+        if (engine.conversation(sessionId).value.isNew) return
+        val key = followUps.draftKey(sessionId) ?: return
+        val encoded = SavedReply.encode(sessionId, quote)
+        followUps.stageDraft("$key:reply", encoded)
+        scope.launch(Dispatchers.IO) { followUps.flush() }
+    }
+
+    private fun restoreReply(sessionId: String) {
+        val saved = if (engine.conversation(sessionId).value.isNew) {
+            val draft = quotes[sessionId] ?: return
+            SavedReply(draft.reference ?: return, draft.sourceDigest ?: return, draft.comment)
+        } else {
+            val key = followUps.draftKey(sessionId) ?: return
+            SavedReply.decode(followUps.readDraft("$key:reply"))?.takeIf { it.quote.sessionId == sessionId } ?: return
+        }
+        // Block sending an orphaned instruction until the server confirms the exact source is still visible.
+        val pending = DraftQuote("", "", reference = saved.quote, sourceDigest = saved.sourceDigest,
+            comment = saved.comment, unavailable = true, checking = true)
+        quotes.remove(sessionId)
+        quotes[sessionId] = pending
+        val source = saved.quote.sessionId
+        engine.loadAround(source, saved.quote.messageId) { id ->
+            if (quotes[sessionId] !== pending) return@loadAround
+            val row = engine.conversation(source).value.messages.firstOrNull { it.id == id }
+            quotes[sessionId] = saved.restore(source, row) ?: pending.copy(checking = false)
+        }
     }
 
     private var draftText by mutableStateOf("")
@@ -446,6 +477,7 @@ class MainViewModel internal constructor(
         draftText = previous?.text ?: followUps.draftKey(id)?.let(followUps::readDraft).orEmpty()
         clearAttachments()
         if (previous != null) attachments.addAll(previous.attachments)
+        restoreReply(id)
     }
 
     val attachments = mutableStateListOf<Attachment>()
@@ -604,18 +636,86 @@ class MainViewModel internal constructor(
         _notices.trySend(Notice(text, args.toList()))
     }
 
-    private val threadTrail = mutableStateListOf<String>()
+    private data class ThreadVisit(val sessionId: String, val position: MessagePosition?)
+    private val threadTrail = mutableStateListOf<ThreadVisit>()
+    internal var messageTarget by mutableStateOf<MessagePosition?>(null)
+    private var navigation = 0L
     internal val canReturnToThread: Boolean get() = threadTrail.isNotEmpty()
 
     internal fun followThreadLink(id: String) {
         val current = _currentId.value
         if (id == current) return
-        threadTrail.add(current)
+        threadTrail.add(ThreadVisit(current, null))
         showThread(id)
     }
 
     internal fun returnToThread() {
-        if (threadTrail.isNotEmpty()) showThread(threadTrail.removeAt(threadTrail.lastIndex))
+        val previous = threadTrail.removeLastOrNull() ?: return
+        val leaving = _currentId.value
+        if (engine.conversation(leaving).value.isNew && leaving !in parked) quotes.remove(leaving)
+        showThread(previous.sessionId)
+        messageTarget = previous.position
+    }
+
+    /** Keep the originating text, quote and uploaded files out of the new composer. */
+    private fun visit(id: String, position: MessagePosition?): Boolean {
+        val current = _currentId.value
+        if (id == current) {
+            screen = Screen.Chat
+            return true
+        }
+        if (preparingSend || uploadJobs.isNotEmpty() || replay != null) {
+            _notices.trySend(Notice(Res.string.message_reply_busy))
+            return false
+        }
+        parkDraft()
+        threadTrail.add(ThreadVisit(current, position))
+        showThread(id)
+        return true
+    }
+
+    internal fun replyTo(quote: DraftQuote, newChat: Boolean, position: MessagePosition?) {
+        val ref = quote.reference ?: return
+        if (ref.sessionId != _currentId.value || !engine.sessions.value.messageReferences) return
+        if (ref.excerpt.length > 100_000) {
+            _notices.trySend(Notice(Res.string.message_reply_long))
+            return
+        }
+        if (quote.ambiguous) {
+            _notices.trySend(Notice(Res.string.message_reply_ambiguous))
+            return
+        }
+        if (newChat && !visit(engine.startNew(), position)) return
+        updateQuote(_currentId.value, quote)
+        focusComposer = true
+    }
+
+    internal fun openLinkedChat(sessionId: String, position: MessagePosition?) {
+        visit(sessionId, position)
+    }
+
+    internal fun openMessage(
+        sessionId: String,
+        messageId: String,
+        position: MessagePosition? = null,
+        fromNotification: Boolean = false,
+    ) {
+        // An account-checked alert opens its chat even offline. Only the scroll needs the exact row.
+        // A quote still needs a fresh access check before we leave the current conversation.
+        if (fromNotification) {
+            if (!visit(sessionId, position)) return
+            messageTarget = null
+        }
+        val request = ++navigation
+        val origin = _currentId.value
+        engine.loadAround(sessionId, messageId) { id ->
+            if (request != navigation || _currentId.value != origin) return@loadAround
+            if (id == null) {
+                if (!fromNotification) _notices.trySend(Notice(Res.string.message_reply_missing))
+            } else if (fromNotification || visit(sessionId, position)) {
+                messageTarget = MessagePosition(sessionId, id)
+            }
+        }
     }
 
     init {
@@ -648,6 +748,9 @@ class MainViewModel internal constructor(
                     skillCatalog.reset()
                     modelCatalog.value = null
                     threadTrail.clear()
+                    navigation++
+                    messageTarget = null
+                    parked.values.flatMap { it.attachments }.forEach { forgetUpload(it.id) }
                     parked.clear()
                     voicePanel = null
                     quotes.clear()
@@ -661,6 +764,7 @@ class MainViewModel internal constructor(
                     clearAttachments()
                 }
                 if (previousServer != s.server || !engine.sessions.value.loadedOnce) {
+                    engine.discoverFeatures()
                     engine.refreshSessions()
                     skillCatalog.ensureLoaded()
                     loadModels()
@@ -690,6 +794,7 @@ class MainViewModel internal constructor(
         scope.launch {
             engine.sessions.collect { state ->
                 if (state.loadedOnce && state.error == null && !state.loading) {
+                    state.items.firstOrNull { it.mainChat }?.id?.let(marks::promote)
                     marks.newActivity(state.items)
                     state.items.filterNot { it.local }.mapNotNull { it.lastActive }.maxOrNull()?.let(marks::startUnreadFrom)
                 }
@@ -738,6 +843,8 @@ class MainViewModel internal constructor(
     }
 
     fun newChat(profile: ModelProfile = ModelProfile.Chats) {
+        navigation++
+        messageTarget = null
         threadTrail.clear()
         fileTarget = null
         taskResultTarget = null
@@ -751,6 +858,7 @@ class MainViewModel internal constructor(
         if (interrupted != null) switchDraft(interrupted)
         else if (!reusable) switchDraft(engine.startNew(profile))
         else {
+            quotes.remove(_currentId.value)
             composerText = ""
             clearAttachments()
         }
@@ -775,6 +883,8 @@ class MainViewModel internal constructor(
     }
 
     private fun showThread(id: String) {
+        navigation++
+        messageTarget = null
         fileTarget = null
         taskResultTarget = null
         switchDraft(id)
@@ -797,6 +907,8 @@ class MainViewModel internal constructor(
     fun reloadCurrent() = engine.load(_currentId.value, force = true)
 
     fun onWindowFocused() {
+        engine.discoverFeatures()
+        if (quotes[_currentId.value]?.reference != null) restoreReply(_currentId.value)
         windowFocused.value = true
         marks.sync.refresh()
         engine.load(_currentId.value)
@@ -816,8 +928,17 @@ class MainViewModel internal constructor(
     fun send(textOverride: String? = null, mode: BusySendMode = BusySendMode.Steer) {
         val sessionId = _currentId.value
         val quote = quotes[sessionId]
+        val reference = quote?.reference
+        if (quote?.unavailable == true || (reference != null && !engine.sessions.value.messageReferences)) {
+            _notices.trySend(Notice(Res.string.message_reply_missing))
+            return
+        }
         val draft = composerText
         val reply = (textOverride ?: draft).trim()
+        if (reference != null && reply.isEmpty() && quote.comment.isBlank() && attachments.isEmpty()) {
+            _notices.trySend(Notice(Res.string.message_reply_empty))
+            return
+        }
         val picked = attachments.toList()
         val pin = replay
         if (reply.isEmpty() && quote == null && picked.isEmpty() && pin == null) return
@@ -839,7 +960,7 @@ class MainViewModel internal constructor(
             )
         }
         // Capture which run (if any) was eligible when Send was pressed so a slow upload never steers a later turn.
-        val steerTarget = if (mode == BusySendMode.Queue || pin != null || picked.any { it.file == null }) null else engine.steerableRunId(sessionId)
+        val steerTarget = if (reference != null || mode == BusySendMode.Queue || pin != null || picked.any { it.file == null }) null else engine.steerableRunId(sessionId)
 
         scope.launch {
             val text = if (quote != null) {
@@ -855,20 +976,20 @@ class MainViewModel internal constructor(
                     replay = null
                     replayServer = null
                 }
-                if (quotes[sessionId] == quote) quotes.remove(sessionId)
+                if (quotes[sessionId] == quote) updateQuote(sessionId, null)
                 if (_currentId.value == sessionId && composerText == draft) composerText = ""
             }
             fun waits() = engine.conversation(sessionId).value.let { it.isBusy || !it.followUps.isEmpty }
             if (waits() && (picked.isEmpty() || pin != null)) {
                 if (pin != null) _notices.trySend(Notice(Res.string.replay_wait))
-                else if (engine.submitFollowUp(sessionId, text, steer = steerTarget != null, targetRunId = steerTarget)) accepted()
+                else if (engine.submitFollowUp(sessionId, text, steer = steerTarget != null, targetRunId = steerTarget, quote = reference)) accepted()
                 else _notices.trySend(Notice(Res.string.followup_save_failed))
                 return@launch
             }
             // Photos and files get in line below, once they are ready.
             if (!waits()) stopReading()
             if (picked.isEmpty()) {
-                if (engine.send(sessionId, text, replay = attachment)) accepted()
+                if (engine.send(sessionId, text, replay = attachment, quote = reference)) accepted()
                 return@launch
             }
             if (picked.any { it.file?.upload is UploadState.Failed }) {
@@ -879,7 +1000,7 @@ class MainViewModel internal constructor(
             val imageAttachments = picked.filter { it.file == null }
             if (!waits() && fileAttachments.isEmpty() && imageAttachments.all { it.image != null }) {
                 val images = imageAttachments.mapNotNull { it.image }
-                if (engine.send(sessionId, text, images, replay = attachment)) {
+                if (engine.send(sessionId, text, images, replay = attachment, quote = reference)) {
                     accepted()
                     attachments.removeAll { it in picked }
                 }
@@ -924,8 +1045,9 @@ class MainViewModel internal constructor(
                             files.zip(ids) { ref, id -> QueuedFile(ref, id) },
                             steer = steerTarget != null,
                             targetRunId = steerTarget,
+                            quote = reference,
                         )
-                    } else engine.send(sessionId, text, images, files, replay = attachment)
+                    } else engine.send(sessionId, text, images, files, replay = attachment, quote = reference)
                     if (!taken && queue) _notices.trySend(Notice(Res.string.followup_save_failed))
                     if (taken) {
                         val sent = picked.map { it.id }.toSet()
@@ -1272,7 +1394,9 @@ class MainViewModel internal constructor(
             liveHandoff.forget(id)
             older.value = older.value.copy(items = older.value.items.filterNot { it.id == id })
             marks.forget(id)
-            quotes.remove(id)
+            threadTrail.removeAll { it.sessionId == id }
+            parked.remove(id)?.attachments?.forEach { forgetUpload(it.id) }
+            quotes.keys.filter { it == id || quotes[it]?.reference?.sessionId == id }.forEach { quotes.remove(it) }
             scope.launch(Dispatchers.IO) { followUps.forget(id) }
             if (_currentId.value == id) newChat()
         }
@@ -1286,7 +1410,8 @@ class MainViewModel internal constructor(
 
     /** Stores what a [ChatFiling] wants changed. */
     fun fileChats(groups: Map<String, String?>) {
-        if (groups.isNotEmpty()) marks.file(groups)
+        val allowed = groups - sessions.value.items.filterNot { it.canFile }.map { it.id }.toSet()
+        if (allowed.isNotEmpty()) marks.file(allowed)
     }
 
     /** Moves a chat to the group [name], or out of every group. [place] is what the list calls that. */
@@ -1299,12 +1424,21 @@ class MainViewModel internal constructor(
 
     fun settle(id: String) {
         val chat = summary(id) ?: return
-        if (id !in engine.activity.value) marks.settle(id, chat.lastActive, chat.messageCount.takeUnless { chat.local })
+        if (!chat.mainChat && id !in engine.activity.value) marks.settle(id, chat.lastActive, chat.messageCount.takeUnless { chat.local })
     }
 
-    fun unsettle(id: String) = marks.unsettle(id)
-    fun snooze(id: String, option: SnoozeOption) = marks.snooze(id, option.until(System.currentTimeMillis()))
-    fun unsnooze(id: String) = marks.unsnooze(id)
+    fun unsettle(id: String) {
+        if (summary(id)?.mainChat != true) marks.unsettle(id)
+    }
+
+    fun snooze(id: String, option: SnoozeOption) {
+        if (summary(id)?.mainChat != true) marks.snooze(id, option.until(System.currentTimeMillis()))
+    }
+
+    fun unsnooze(id: String) {
+        if (summary(id)?.mainChat != true) marks.unsnooze(id)
+    }
+
     fun markUnread(id: String, title: String = "") = marks.markUnread(id, title)
     fun markRead(id: String) {
         summary(id)?.let(::markSeen)
@@ -1485,6 +1619,7 @@ class MainViewModel internal constructor(
     }
 
     fun refreshSessions() {
+        engine.discoverFeatures()
         marks.sync.refresh()
         engine.refreshSessions()
         if (older.value.error != null) browseHistory()

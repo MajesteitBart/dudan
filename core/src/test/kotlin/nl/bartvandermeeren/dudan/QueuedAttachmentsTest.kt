@@ -6,6 +6,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
@@ -15,6 +16,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.chat.FollowUpImages
 import nl.bartvandermeeren.dudan.chat.FollowUpNotice
@@ -27,6 +30,7 @@ import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.FileRef
 import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.HermesApi
+import nl.bartvandermeeren.dudan.data.MessageQuote
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -54,6 +58,7 @@ class QueuedAttachmentsTest {
     private lateinit var settings: AppSettings
     private val turns = CopyOnWriteArrayList<Triple<String, String?, String>>()
     private val steers = CopyOnWriteArrayList<Triple<String, String?, String>>()
+    private val creations = CopyOnWriteArrayList<String>()
     private val finish = CountDownLatch(1)
 
     private val photo = PreparedImage.of(byteArrayOf(-1, -40, -1, 1, 2, 3))
@@ -113,6 +118,7 @@ class QueuedAttachmentsTest {
                 val path = request.path!!.substringBefore('?')
                 val session = path.split("/").getOrNull(3)
                 return when {
+                    path == "/v1/capabilities" -> MockResponse().setBody("""{"features":{"message_references":{"version":1}}}""")
                     path == "/v1/runs" || path.endsWith("/chat/stream") -> {
                         turns += Triple(path, request.getHeader("Idempotency-Key"), request.body.readUtf8())
                         val n = turns.size
@@ -141,6 +147,10 @@ class QueuedAttachmentsTest {
                     }
                     path.startsWith("/v1/runs/") -> MockResponse().setBody("""{"run_id":"${path.split("/")[3]}","status":"completed"}""")
                     path.endsWith("/messages") -> MockResponse().setBody("""{"session_id":"$session","data":[]}""")
+                    path == "/api/sessions" && request.method == "POST" -> {
+                        creations += request.body.readUtf8()
+                        MockResponse().setBody("{}")
+                    }
                     path == "/api/sessions" && request.method == "GET" -> MockResponse().setBody("""{"data":[]}""")
                     else -> MockResponse().setBody("{}")
                 }
@@ -184,6 +194,172 @@ class QueuedAttachmentsTest {
         assertEquals(4, batches.map { it.idempotencyKey }.toSet().size)
         val old = Json.decodeFromString<FollowUpQueue>("""{"items":[{"id":"x","text":"kept"}],"runId":"r"}""")
         assertEquals("kept", old.waiting.single().text)
+    }
+
+    @Test fun jumpBeyondLatestPageUsesTheAuthorizedSourceAndKeepsTheStreamedBubble() = runBlocking {
+        val requests = CopyOnWriteArrayList<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl!!
+                requests += request.method + " " + url.encodedPath
+                return when (url.encodedPath) {
+                    "/v1/capabilities" -> MockResponse().setBody("""{"features":{"message_references":{"version":1}}}""")
+                    "/api/sessions" -> MockResponse().setBody("""{"data":[{"id":"main","title":"Agent","main_chat":true}]}""")
+                    "/v1/runs" -> MockResponse().setBody("""{"run_id":"run"}""")
+                    "/v1/runs/run/events" -> sse("""{"event":"run.completed","output":"Answer"}""")
+                    "/api/sessions/main/messages" -> when (url.queryParameter("around")) {
+                        "early:1" -> MockResponse().setBody("""{"session_id":"main","data":[{"id":"early:1","role":"assistant","content":"Early"}]}""")
+                        "other" -> MockResponse().setBody("""{"session_id":"other","data":[{"id":"other","role":"assistant","content":"Wrong"}]}""")
+                        else -> MockResponse().setBody("""{"session_id":"main","data":[
+                            {"id":"q","role":"user","content":"Question"},{"id":"a","role":"assistant","content":"Answer"}]}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val engine = engine()
+        withContext(dispatcher) {
+            engine.discoverFeatures()
+            engine.refreshSessions()
+        }
+        withTimeout(8000) { engine.sessions.first { it.loadedOnce && it.messageReferences } }
+        withContext(dispatcher) {
+            engine.deleteSession("main")
+            engine.renameSession("main", "Rename")
+            engine.setPinned("main", false)
+            engine.send("main", "Question")
+        }
+        val streamed = engine.waitFor("main", "Answer").messages.last().id
+        val loaded = withTimeout(8000) { engine.conversation("main").first { it.messages.lastOrNull()?.serverId == "a" } }
+        assertEquals(streamed, loaded.messages.last().id)
+        suspend fun jump(row: String): String? {
+            val result = CompletableDeferred<String?>()
+            withContext(dispatcher) { engine.loadAround("main", row) { result.complete(it) } }
+            return withTimeout(8000) { result.await() }
+        }
+        assertEquals("h_early:1", jump("early:1"))
+        assertEquals(listOf("Early", "Question", "Answer"), engine.conversation("main").value.messages.map { it.text })
+        withContext(dispatcher) { engine.load("main") }
+        assertNull(jump("other"))
+        assertEquals("h_early:1", engine.conversation("main").value.messages.first().id)
+        assertFalse(engine.conversation("main").value.messages.any { it.text == "Wrong" })
+        assertFalse(requests.any { it.startsWith("PATCH") || it.startsWith("DELETE") })
+        withContext(dispatcher) { engine.reset() }
+        assertFalse(engine.sessions.value.messageReferences)
+        assertTrue(engine.listings.replayCache.isEmpty())
+    }
+
+    @Test fun savedQuoteNeverTurnsIntoAnUnquotedSendOnAnOlderServer() = runBlocking {
+        val quote = MessageQuote("main", "job:1", "Decision")
+        disk.write("main", FollowUpQueue().enqueue("q", "Why?", quote = quote))
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "POST") turns += Triple(request.path!!, null, request.body.readUtf8())
+                return MockResponse().setBody("""{"data":[]}""")
+            }
+        }
+        val engine = engine()
+        withContext(dispatcher) { engine.load("main") }
+        withTimeout(8000) { engine.conversation("main").first { !it.followUps.isEmpty } }
+        withContext(dispatcher) { assertTrue(engine.sendFollowUps("main")) }
+        val held = withTimeout(8000) { engine.conversation("main").first { it.followUpError == FollowUpNotice.AdmissionFailed } }
+        assertTrue(turns.isEmpty())
+        assertEquals(quote, held.followUps.admitting?.quote)
+    }
+
+    @Test fun quotedPhotoValidatesTheReceiptAndReplaysOnlyTheOriginalBody() = runBlocking {
+        serve(refuse = {
+            if (it == 1) sse("""{"event":"run.started","run_id":"wrong","session_id":"other"}""") else null
+        })
+        val engine = engine()
+        val quote = MessageQuote("main", "a", "Decision", whole = true)
+        val id = withContext(dispatcher) {
+            engine.startNew().also { assertTrue(engine.send(it, "Compare", listOf(photo), quote = quote)) }
+        }
+        withTimeout(8000) { engine.conversation(id).first { it.retryId != null } }
+        withContext(dispatcher) { engine.retry(id) }
+        engine.waitFor(id, "answer 2")
+        assertEquals(turns.first(), turns.last())
+        assertTrue(!turns.first().second.isNullOrBlank())
+        val body = Json.parseToJsonElement(turns.first().third).jsonObject
+        assertEquals(quote, MessageQuote.from(body.getValue("quote").jsonObject))
+        assertFalse("Decision" in body.getValue("message").toString())
+        assertTrue(photo.dataUrl in body.getValue("message").toString())
+    }
+
+    @Test fun aHiddenSourceIsRemovedFromTheSavedQueueAndNeverRetriedWithoutTheQuote() = runBlocking {
+        serve(refuse = {
+            if (it == 2) MockResponse().setResponseCode(404).setBody("""{"error":{"code":"quote_unavailable","message":"Unavailable"}}""") else null
+        })
+        val engine = engine()
+        val id = engine.busyChat()
+        val quote = MessageQuote(id, "job:1", "Private wording")
+        withContext(dispatcher) { assertTrue(engine.queueFollowUp(id, "Check this", quote)) }
+        finish.countDown()
+        val chat = withTimeout(8000) {
+            engine.conversation(id).first { it.followUps.isEmpty && it.messages.lastOrNull()?.error == "Unavailable" }
+        }
+        assertNull(chat.retryId)
+        assertTrue(chat.messages.any { it.text == "Check this" && it.quoteHidden && it.quote == null })
+        assertFalse("Private wording" in disk.queues.getValue(id))
+        withContext(dispatcher) { engine.retry(id) }
+        assertEquals(2, turns.size)
+    }
+
+    @Test fun queuedRepliesSurviveRestartAndNeverSteerOrJoinOtherQuestions() = runBlocking {
+        serve()
+        val first = engine()
+        val id = first.busyChat()
+        val quote = MessageQuote(id, "job:1", "Check \$invoice")
+        val whole = quote.copy(messageId = "job:2", whole = true)
+        withContext(dispatcher) {
+            assertTrue(first.submitFollowUp(id, "Why?", steer = true, quote = quote))
+            val item = first.conversation(id).value.followUps.waiting.single()
+            assertFalse(item.steerable)
+            first.steerFollowUp(id, item.id)
+            assertFalse(first.submitFollowUp(id, "Other", steer = true, quote = quote.copy(sessionId = "other")))
+            assertTrue(first.queueFollowUp(id, "Separate turn"))
+            assertTrue(first.submitFollowUp(id, "Look", listOf(photo), emptyList(), steer = true, quote = whole))
+            assertTrue(first.queueFollowUp(id, "Last turn"))
+        }
+        assertTrue(steers.isEmpty())
+        kill()
+        val second = engine()
+        withContext(dispatcher) { second.load(id) }
+        second.waitFor(id, "answer 5")
+        val bodies = turns.drop(1).map { Json.parseToJsonElement(it.third).jsonObject }
+        assertEquals(listOf(quote, null, whole, null), bodies.map { it["quote"]?.jsonObject?.let(MessageQuote::from) })
+        assertEquals("Why?", bodies[0].getValue("input").jsonPrimitive.content)
+        assertFalse("invoice" in bodies[0].getValue("instructions").jsonPrimitive.content)
+        assertFalse("reply_to" in bodies[0])
+        assertEquals("Separate turn", bodies[1].getValue("input").jsonPrimitive.content)
+        assertTrue(photo.dataUrl in bodies[2].getValue("message").toString())
+        assertFalse("invoice" in bodies[2].getValue("message").toString())
+        assertEquals("Last turn", bodies[3].getValue("input").jsonPrimitive.content)
+        assertTrue(steers.isEmpty())
+    }
+
+    @Test fun aLostFirstQuoteReceiptRetriesTheOriginalRequestInOneFreshChat() = runBlocking {
+        serve(refuse = { if (it == 1) MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST) else null })
+        val engine = engine()
+        val quote = MessageQuote("main", "answer:4", "Private wording")
+        val id = withContext(dispatcher) {
+            engine.startNew().also { assertTrue(engine.send(it, "Explain the decision", quote = quote)) }
+        }
+        withTimeout(8000) { engine.conversation(id).first { it.retryId != null } }
+        assertEquals(quote, engine.conversation(id).value.messages.first().quote)
+        settings = settings.copy(richReplies = !settings.richReplies)
+        withContext(dispatcher) { engine.retry(id) }
+        engine.waitFor(id, "answer 2")
+        assertEquals("Explain the decision", Json.parseToJsonElement(creations.single()).jsonObject["title"]?.jsonPrimitive?.content)
+        assertFalse("Private wording" in creations.single())
+        assertEquals(2, turns.size)
+        assertTrue(!turns.first().second.isNullOrBlank())
+        assertEquals(turns.first(), turns.last())
+        val body = Json.parseToJsonElement(turns.first().third).jsonObject
+        assertEquals(quote, MessageQuote.from(body.getValue("quote").jsonObject))
+        assertEquals("Explain the decision", body.getValue("input").jsonPrimitive.content)
+        assertEquals(id, body.getValue("session_id").jsonPrimitive.content)
     }
 
     @Test fun directSteerSendsTextAndFilesImmediatelyAndFallsBackForPhotosAndQueuedOrder() = runBlocking {

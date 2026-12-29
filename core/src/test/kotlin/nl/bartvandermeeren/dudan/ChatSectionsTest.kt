@@ -4,6 +4,8 @@ import kotlinx.serialization.json.jsonObject
 import nl.bartvandermeeren.dudan.chat.ChatFiling
 import nl.bartvandermeeren.dudan.chat.ChatSection.Kind
 import nl.bartvandermeeren.dudan.chat.chatSections
+import nl.bartvandermeeren.dudan.chat.jobPreference
+import nl.bartvandermeeren.dudan.chat.previousTaskChats
 import nl.bartvandermeeren.dudan.data.HermesJson
 import nl.bartvandermeeren.dudan.data.SessionSummary
 import org.junit.Assert.assertEquals
@@ -17,6 +19,26 @@ class ChatSectionsTest {
         SessionSummary(id, id, null, "dudan", 1.0, 1.0, false, 1, jobId = job, project = project)
 
     private fun sections(vararg chats: SessionSummary) = chatSections(chats.toList(), { null }) { it }
+
+    @Test fun serverOwnedRowsIgnorePriorFilingAndBulkChangesEvenWithMatchingTitles() {
+        val main = chat("task-heartbeat", "Team", "heartbeat").copy(mainChat = true, title = "Blue")
+        val history = chat("task-morning", job = "morning").copy(title = "Blue", jobHistory = true)
+        val widget = chat("task-today", job = "today").copy(widgetOnly = true)
+        val ordinary = chat("ordinary").copy(title = "Blue", pinned = true)
+        val unchanged = chat("old", job = "other")
+        val all = listOf(main, history, widget, ordinary, unchanged)
+        val chosen = listOf(main, history, widget).associate { it.id to "Stale" }
+        val filing = ChatFiling(chosen, all)
+        assertTrue(filing.names.isEmpty())
+        assertTrue(filing.move(main.id, "Team").isEmpty())
+        assertEquals(mapOf("ordinary" to "Team"), filing.edit(null, "Team", chosen.keys + ordinary.id))
+        assertEquals(listOf(ordinary, unchanged), chatSections(all, { chosen[it.id] }) { it }.flatMap { it.rows })
+        assertEquals(listOf(history), all.previousTaskChats("blue morning"))
+        assertTrue(all.previousTaskChats("today").isEmpty())
+        assertEquals("task-morning", all.jobPreference("morning"))
+        assertEquals("task:heartbeat", all.jobPreference("heartbeat"))
+        assertEquals("task:new", all.jobPreference("new"))
+    }
 
     @Test fun projectsComeByNameThenOtherChatsThenScheduledTasks() {
         val list = sections(chat("brief", job = "j1"), chat("w1", "Website"), chat("loose"), chat("g1", "garden"),

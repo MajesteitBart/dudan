@@ -140,6 +140,7 @@ internal suspend fun postChatNotification(
     account: String,
     arrival: Arrival? = Arrival.Reply,
     messageId: String? = null,
+    resultId: String? = null,
     stillCurrent: () -> Boolean = { true },
 ) {
     fun visible() = if (arrival == Arrival.Reply) AppVisibility.showsReply(sessionId) else AppVisibility.shows(sessionId)
@@ -166,7 +167,8 @@ internal suspend fun postChatNotification(
     val open = Intent(context, MainActivity::class.java)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         .putExtra(MainActivity.EXTRA_SESSION_ID, sessionId)
-    open.identifier = "$account/$sessionId"
+    if (resultId != null) open.putExtra(MainActivity.EXTRA_MESSAGE_ID, resultId)
+    open.identifier = if (resultId == null) "$account/$sessionId" else "$account/$sessionId/$resultId"
     open.putExtra(MainActivity.EXTRA_ACCOUNT, account)
     val pending = PendingIntent.getActivity(
         context, sessionId.hashCode(), open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,

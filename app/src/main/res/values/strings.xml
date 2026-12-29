@@ -482,6 +482,17 @@
     <string name="notification_settings">Open notification settings</string>
     <string name="activity_menu">Open menu, new activity</string>
     <string name="activity_load_failed">Could not load saved chats and notification preferences. Reopen the app to try again.</string>
+    <string name="message_reply_action">Reply</string>
+    <string name="message_reply_new">Reply in new chat</string>
+    <string name="message_reply_todoist">Add to Todoist</string>
+    <string name="message_reply_ambiguous">Select a longer passage so the quote appears only once.</string>
+    <string name="message_reply_checking">Checking original message...</string>
+    <string name="message_reply_missing">Could not load this message.</string>
+    <string name="message_reply_busy">Finish the upload or send before switching chats.</string>
+    <string name="message_reply_empty">Write a reply before sending.</string>
+    <string name="message_reply_long">Select a shorter passage to reply.</string>
+    <string name="message_reply_back">Back to chat</string>
+    <string name="message_reply_source">Replying to</string>
     <string name="cite">Cite</string>
     <string name="quote">Quote</string>
     <string name="quote_comment">Comment (optional)</string>

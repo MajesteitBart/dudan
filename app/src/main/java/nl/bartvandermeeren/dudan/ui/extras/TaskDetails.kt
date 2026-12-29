@@ -2,11 +2,10 @@ package nl.bartvandermeeren.dudan.ui.extras
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.ui.text.style.TextAlign
-import nl.bartvandermeeren.dudan.data.TaskSettings
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -15,6 +14,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -31,29 +31,38 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.time.ZonedDateTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import nl.bartvandermeeren.dudan.voice.SpeechText
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.chat.HistoryMapper
 import nl.bartvandermeeren.dudan.chat.UiMessage
+import nl.bartvandermeeren.dudan.chat.jobPreference
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.data.HermesApi
+import nl.bartvandermeeren.dudan.data.InboxPlacement
 import nl.bartvandermeeren.dudan.data.JobInfo
+import nl.bartvandermeeren.dudan.data.JobResult
 import nl.bartvandermeeren.dudan.data.ScheduleText
+import nl.bartvandermeeren.dudan.data.SnoozeFor
+import nl.bartvandermeeren.dudan.data.TaskSettings
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.components.GlassDialog
+import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
 import nl.bartvandermeeren.dudan.ui.components.GlassSheet
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
+import nl.bartvandermeeren.dudan.voice.SpeechText
 
 /** Shared chats can contain several tasks with identical names. Only dedicated chats supply a fallback id. */
 internal fun taskResults(messages: List<UiMessage>, jobId: String?, chatJobId: String?, selected: String?): List<UiMessage> =
@@ -147,12 +156,15 @@ internal fun TaskDetails(
         }
     }
 
-    // Use the same transcript and message ids as the chat. A missing prompt never blocks the results.
+    // A migrated job has its own safe history, including results that never became chat messages.
+    val sessions by vm.sessions.collectAsStateWithLifecycle()
+    val waitForJob = loading && sessions.items.any { it.mainChat && it.id == chatId }
+    // Older servers only offer chat history. Avoid reading the whole main conversation on newer servers.
     var page by remember(api, chatId) { mutableStateOf<List<UiMessage>?>(null) }
     var historyFailed by remember(api, chatId) { mutableStateOf(false) }
     var historyAttempt by remember { mutableIntStateOf(0) }
-    LaunchedEffect(api, chatId, historyAttempt) {
-        if (chatId == null || transcript != null) return@LaunchedEffect
+    LaunchedEffect(api, chatId, historyAttempt, waitForJob, info?.recentResults) {
+        if (chatId == null || transcript != null || info?.recentResults != null || waitForJob) return@LaunchedEffect
         historyFailed = false
         try {
             val response = api.sessionMessages(chatId)
@@ -164,28 +176,33 @@ internal fun TaskDetails(
             historyFailed = true
         }
     }
-    val messages = transcript ?: page
-    val results = remember(messages, jobId, chatJobId, selected) {
-        taskResults(messages.orEmpty(), jobId, chatJobId, selected)
-    }
 
-    val config = configuration ?: info?.settings
-    val name = info?.displayName ?: title
-    val schedule = info?.let { text.summary(it, zone, today) }
-    val status = info?.let { stringResource(if (it.paused || !it.enabled) R.string.task_paused else R.string.task_active) }
-    val draft = jobId?.takeIf { it.isNotBlank() }?.let { id ->
-        // One-off times in the UI use the phone's clock. Pair the draft time with the task's own zone.
-        val taskSchedule = info?.let { text.summary(it, it.zoneId ?: zone, today) }
-        val template = stringResource(R.string.task_edit_draft)
-        taskEditDraft(id, name, taskSchedule, info?.timezone, status, config?.model) { template.format(locale, it) }
-    }
-    var confirmDiscard by remember(jobId) { mutableStateOf(false) }
-    fun startEdit() {
-        confirmDiscard = false
-        if (draft != null && vm.startTaskEdit(draft)) onDismiss()
-    }
-
+    // A desktop sheet has its own composition. Read state here so the details update after the request finishes.
     val body: @Composable () -> Unit = {
+        val previous = sessions.items.firstOrNull { it.jobHistory && it.jobId == jobId && jobId != null }
+        val messages = transcript ?: page
+        val results = remember(messages, jobId, chatJobId, selected) {
+            taskResults(messages.orEmpty(), jobId, chatJobId, selected)
+        }
+        val current = info
+        val recentResults = current?.recentResults
+        val mainDelivery = sessions.items.any { it.mainChat && it.id == current?.sessionId }
+        val config = configuration ?: current?.settings
+        val name = current?.displayName?.takeUnless { it == jobId && !title.isNullOrBlank() } ?: title
+        val schedule = current?.let { text.summary(it, zone, today) }
+        val status = current?.let { stringResource(if (it.paused || !it.enabled) R.string.task_paused else R.string.task_active) }
+        val draft = jobId?.takeIf { it.isNotBlank() }?.let { id ->
+            // One-off times in the UI use the phone's clock. Pair the draft time with the task's own zone.
+            val taskSchedule = current?.let { text.summary(it, it.zoneId ?: zone, today) }
+            val template = stringResource(R.string.task_edit_draft)
+            taskEditDraft(id, name, taskSchedule, current?.timezone, status, config?.model) { template.format(locale, it) }
+        }
+        var confirmDiscard by remember(jobId) { mutableStateOf(false) }
+        fun startEdit() {
+            confirmDiscard = false
+            if (draft != null && vm.startTaskEdit(draft)) onDismiss()
+        }
+
         if (confirmDiscard) {
             GlassDialog(
                 onDismissRequest = { confirmDiscard = false },
@@ -218,6 +235,14 @@ internal fun TaskDetails(
                     style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
             }
             if (inlineActions != null) item { inlineActions() }
+            if (jobId != null && mainDelivery) item {
+                TaskAlerts(vm, sessions.items.jobPreference(jobId), name.orEmpty(), text, zone, today)
+            }
+            if (previous != null && previous.id != chatId) item {
+                TextButton(onClick = { onDismiss(); vm.openSession(previous.id) }) {
+                    Text(stringResource(R.string.task_previous_chat))
+                }
+            }
             config?.let { current ->
                 item { TaskConfiguration(current, info?.timezone) }
             }
@@ -244,6 +269,13 @@ internal fun TaskDetails(
                 }
             }
             when {
+                recentResults != null && recentResults.isNotEmpty() -> items(recentResults) { result ->
+                    TaskResult(result, text.serverTime(result.at, zone, today)) { session, message ->
+                        onDismiss()
+                        vm.openMessage(session, message)
+                    }
+                }
+                recentResults != null -> item { Text(stringResource(R.string.task_empty_history), color = Palette.TextSecondary) }
                 historyFailed -> item { BrowseFailure { historyAttempt++ } }
                 chatId != null && messages == null -> item { CircularProgressIndicator() }
                 chatId == null || results.isEmpty() -> item { Text(stringResource(R.string.task_empty_history), color = Palette.TextSecondary) }
@@ -269,6 +301,73 @@ internal fun TaskDetails(
         }
     }
     if (inlineActions != null) body() else GlassSheet(onDismiss) { body() }
+}
+
+@Composable
+private fun TaskResult(result: JobResult, time: String?, open: (String, String) -> Unit) {
+    val status = when (result.status) {
+        "published" -> stringResource(R.string.task_published)
+        "retained" -> stringResource(R.string.task_retained)
+        "failed" -> stringResource(R.string.task_failed)
+        "uncertain" -> stringResource(R.string.task_uncertain)
+        "skipped" -> stringResource(R.string.task_skipped)
+        "expired" -> stringResource(R.string.task_expired)
+        "cancelled" -> stringResource(R.string.task_cancelled)
+        "no_work" -> stringResource(R.string.task_no_work)
+        "coalesced" -> stringResource(R.string.task_coalesced)
+        "shadow" -> stringResource(R.string.task_shadow)
+        else -> result.status
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(listOfNotNull(time, status).joinToString(" · "), style = MaterialTheme.typography.labelLarge,
+            color = if (result.status == "failed") Palette.Danger else Palette.TextSecondary)
+        result.text?.takeIf { it.isNotBlank() }?.let { body ->
+            SelectionContainer { Text(body, color = Palette.TextPrimary) }
+        }
+        val session = result.sessionId
+        val message = result.messageId
+        if (!session.isNullOrBlank() && !message.isNullOrBlank()) {
+            TextButton(onClick = { open(session, message) }) { Text(stringResource(R.string.task_open_message)) }
+        }
+    }
+}
+
+@Composable
+private fun TaskAlerts(vm: MainViewModel, id: String, title: String, text: ScheduleText, zone: ZoneId, today: LocalDate) {
+    var options by remember(id) { mutableStateOf(false) }
+    val mark = vm.marks[id]
+    val muted = mark?.muted == true
+    val until = mark?.placement?.wakeAt
+    fun mute() = vm.changeMark(id, title) { it.copy(muted = !it.muted) }
+    fun snooze(period: SnoozeFor?) {
+        options = false
+        vm.changeMark(id, title) { it.copy(placement = period?.let { InboxPlacement(wakeAt = it.deadline(ZonedDateTime.now())) }) }
+    }
+    Column(Modifier.fillMaxWidth()) {
+        if (until != null) {
+            val at = LocalDateTime.ofInstant(Instant.ofEpochMilli(until), zone)
+            Text(stringResource(R.string.inbox_later_feedback, text.moment(at, today)), color = Palette.TextSecondary)
+        }
+        Row {
+            TextButton(onClick = ::mute) {
+                Text(stringResource(if (muted) R.string.task_unmute else R.string.task_mute))
+            }
+            Box {
+                TextButton(onClick = { if (until == null) options = true else snooze(null) }) {
+                    Text(stringResource(if (until == null) R.string.inbox_snooze else R.string.task_unsnooze))
+                }
+                GlassDropdownMenu(options, { options = false }) {
+                    listOf(
+                        SnoozeFor.Hour to R.string.inbox_hour,
+                        SnoozeFor.Tomorrow to R.string.inbox_tomorrow,
+                        SnoozeFor.Monday to R.string.inbox_monday,
+                    ).forEach { (period, label) ->
+                        DropdownMenuItem(text = { Text(stringResource(label)) }, onClick = { snooze(period) })
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

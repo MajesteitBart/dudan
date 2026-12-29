@@ -117,13 +117,13 @@ class LatestMessagesWidget : AppWidgetProvider() {
                             !sessions.loadedOnce -> R.string.widget_loading
                             else -> R.string.widget_empty
                         }
-                        Triple(chats, empty, target)
+                        Triple(chats to todaySources(chats, sessions.items, inbox), empty, target)
                     }.distinctUntilChanged().catch {
                         host.show(account, emptyList(), R.string.activity_offline)
-                    }.collectLatest { (chats, empty, target) ->
+                    }.collectLatest { (sources, empty, target) ->
                         // A just-finished answer can precede its server list update. Use the actual
                         // conversation as soon as the active turn ends, even if the list is offline.
-                        feed.update(target, chats, empty) { id ->
+                        feed.update(target, sources.first, sources.second, empty) { id ->
                             app.engine.conversation(id).value.messages
                         }
                     }
@@ -153,7 +153,7 @@ class WidgetUpdate(context: Context, params: WorkerParameters) : CoroutineWorker
                 LatestMessagesWidget.scheduleExpiry(app, marks)
                 val sessions = api.listSessions(if (settings.showAllChannels) null else "api_server")
                 val chats = widgetChats(sessions, marks, emptyMap(), allChannels = settings.showAllChannels)
-                WidgetFeed(app, account, api).update(host, chats, R.string.widget_empty)
+                WidgetFeed(app, account, api).update(host, chats, todaySources(chats, sessions, marks), R.string.widget_empty)
             }
         } catch (e: CancellationException) {
             throw e
@@ -175,7 +175,8 @@ private class WidgetFeed(
     private var lastHost: WidgetHost? = null
 
     suspend fun update(
-        host: WidgetHost, chats: List<WidgetChat>, empty: Int, conversation: (String) -> List<UiMessage> = { emptyList() },
+        host: WidgetHost, chats: List<WidgetChat>, sources: List<WidgetChat>, empty: Int,
+        conversation: (String) -> List<UiMessage> = { emptyList() },
     ) = coroutineScope {
         val current = host.visible(chats).map { chat ->
             val row = chat.row
@@ -192,11 +193,11 @@ private class WidgetFeed(
             WidgetEntry(chat, message)
         }
         cache = current.associateBy { it.chat.row.id }
-        val previous = reader.visible(chats, ZonedDateTime.now())
+        val previous = reader.visible(sources, ZonedDateTime.now())
         host.show(account, current, empty, chats, previous)
         // An explicit refresh can follow a catch-up whose list timestamp preceded the
         // actual transcript write. Read the brief again even if its summary is unchanged.
-        val brief = async { if (host.hasToday) reader.read(chats, host !== lastHost, conversation) else null }
+        val brief = async { if (host.hasToday) reader.read(sources, host !== lastHost, conversation) else null }
         val resolved = current.map { entry ->
             async(Dispatchers.IO) {
                 val chat = entry.chat
@@ -350,13 +351,14 @@ private class WidgetHost(val context: Context, private val cold: Boolean = false
         }
 }
 
-internal fun openWidgetChat(context: Context, account: String, id: String? = null): PendingIntent {
+internal fun openWidgetChat(context: Context, account: String, id: String? = null, messageId: String? = null): PendingIntent {
     val intent = Intent(context, MainActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        identifier = if (id == null) "widget" else "widget/" + PushWakes.sha256("$account/$id")
+        identifier = if (id == null) "widget" else "widget/" + PushWakes.sha256("$account/$id/$messageId")
         if (id != null) {
             putExtra(MainActivity.EXTRA_SESSION_ID, id)
             putExtra(MainActivity.EXTRA_ACCOUNT, account)
+            if (messageId != null) putExtra(MainActivity.EXTRA_MESSAGE_ID, messageId)
         }
     }
     return PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)

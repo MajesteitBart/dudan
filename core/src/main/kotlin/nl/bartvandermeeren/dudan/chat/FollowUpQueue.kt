@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import nl.bartvandermeeren.dudan.data.AttachmentNotes
 import nl.bartvandermeeren.dudan.data.FileRef
+import nl.bartvandermeeren.dudan.data.MessageQuote
 
 /*
  * A message typed while the agent is still working on a turn waits in [FollowUpQueue] until the user steers it into the
@@ -29,6 +30,7 @@ data class QueuedFollowUp(
     val inputId: String? = null,
     val images: List<QueuedImage> = emptyList(),
     val files: List<QueuedFile> = emptyList(),
+    val quote: MessageQuote? = null,
 ) {
     enum class State {
         /** Waiting; can be steered or cancelled. */
@@ -41,8 +43,8 @@ data class QueuedFollowUp(
 
     val cancellable: Boolean get() = state == State.Queued
     val hasAttachments: Boolean get() = images.isNotEmpty() || files.isNotEmpty()
-    /** Inline photos need the chat stream; text and already-uploaded files can steer a running turn. */
-    val steerable: Boolean get() = state == State.Queued && images.isEmpty()
+    /** A reply targets its own source. Steering would lose that reference and redirect another turn. */
+    val steerable: Boolean get() = state == State.Queued && images.isEmpty() && quote == null
     /** The text sent to the steer endpoint, including notes for uploaded files. */
     val steerInput: String get() = AttachmentNotes.compose(text, files.map { it.ref })
 }
@@ -73,8 +75,9 @@ data class FollowUpQueue(
     val blocksSteer: Boolean get() = stopped || admitting != null || items.any { it.state != QueuedFollowUp.State.Steered }
     val imageIds: Set<String> get() = (admitting?.items.orEmpty() + items).flatMapTo(mutableSetOf()) { item -> item.images.map { it.id } }
 
-    fun enqueue(id: String, text: String, images: List<QueuedImage> = emptyList(), files: List<QueuedFile> = emptyList()): FollowUpQueue {
-        val item = QueuedFollowUp(id, text.trim(), images = images, files = files)
+    fun enqueue(id: String, text: String, images: List<QueuedImage> = emptyList(), files: List<QueuedFile> = emptyList(),
+                quote: MessageQuote? = null): FollowUpQueue {
+        val item = QueuedFollowUp(id, text.trim(), images = images, files = files, quote = quote)
         if ((item.text.isEmpty() && !item.hasAttachments) || items.any { it.id == id }) return this
         return copy(items = items + item)
     }
@@ -115,12 +118,12 @@ data class FollowUpQueue(
     }
 
     /**
-     * Takes the next turn out of the queue. Text that waits together goes together. A message with photos or files is a
+     * Takes the next turn out of the queue. Text that waits together goes together. A message with a quote, photos or files is a
      * turn of its own, so the agent knows which words they came with. An in-flight steer must settle first.
      */
     fun drain(): Pair<FollowUpQueue, Batch>? {
         if (unresolved || admitting != null || items.isEmpty()) return null
-        val count = items.indexOfFirst { it.hasAttachments }.let { if (it < 0) items.size else maxOf(it, 1) }
+        val count = items.indexOfFirst { it.hasAttachments || it.quote != null }.let { if (it < 0) items.size else maxOf(it, 1) }
         return copy(items = items.drop(count)) to Batch(items.take(count))
     }
 
@@ -131,6 +134,7 @@ data class FollowUpQueue(
     data class Batch(val items: List<QueuedFollowUp>, val body: JsonObject? = null) {
         val text: String get() = items.joinToString("\n") { it.text }
         val images: List<QueuedImage> get() = items.flatMap { it.images }
+        val quote: MessageQuote? get() = items.singleOrNull()?.quote
         val files: List<FileRef> get() = items.flatMap { item -> item.files.map { it.ref } }
         val idempotencyKey: String get() = "followup-" + java.util.UUID.nameUUIDFromBytes(items.joinToString("+") { it.id }.toByteArray())
     }

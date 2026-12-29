@@ -174,7 +174,7 @@ internal class TodayViews(
                     }
                     setTextViewText(R.id.today_signal, summary)
                     setInt(R.id.today_signal, "setMaxLines", 2)
-                    setOnClickPendingIntent(R.id.today_brief, openWidgetChat(context, feed.account, brief.source))
+                    setOnClickPendingIntent(R.id.today_brief, openWidgetChat(context, feed.account, brief.source, brief.messageId))
                 })
                 for (task in brief.tasks.take(spec.tasks)) {
                     addView(R.id.today_tasks, layout(R.layout.today_task).apply {

@@ -126,7 +126,7 @@ fun SearchScreen(vm: MainViewModel, onBack: () -> Unit) {
     val query = targets.activeQuery
     LaunchedEffect(Unit) { focus.requestFocus() }
     val chats = remember(query, sessions.items) {
-        sessions.items.filter { browseMatches(query, it.chatTitle, it.displayTitle, it.preview) }
+        sessions.items.filter { (!it.widgetOnly || query.isNotBlank()) && browseMatches(query, it.chatTitle, it.displayTitle, it.preview) }
     }
     val skills = remember(query, catalog.skills) {
         if (query.isBlank()) emptyList() else catalog.skills.orEmpty().filter {

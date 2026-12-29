@@ -5,14 +5,20 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import javax.swing.SwingUtilities
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import nl.bartvandermeeren.dudan.data.AppSettings
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.settings.ConnectionForm
 import nl.bartvandermeeren.dudan.ui.settings.TestState
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -37,6 +43,34 @@ class ConnectionTest {
     private fun slowAnswer() = MockResponse().setBody("""{"model": "test-model"}""").setBodyDelay(400, TimeUnit.MILLISECONDS)
 
     private fun onSwing(block: () -> Unit) = SwingUtilities.invokeAndWait(block)
+
+    @Test
+    fun trayOpensChatEvenWhenLookupFailsButQuoteCannotOpenUnverifiedSource() = runBlocking {
+        val alertLookup = CompletableDeferred<Unit>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl!!
+                if (url.queryParameter("around") != null) {
+                    if (url.encodedPath == "/api/sessions/alerts/messages") alertLookup.complete(Unit)
+                    return MockResponse().setResponseCode(503)
+                }
+                return MockResponse().setBody("""{"data":[]}""")
+            }
+        }
+        store.saveSetup(server.url("/").toString(), "demo-only", "Alex", "Nova")
+        withTimeout(5_000) { vm.sessions.first { it.loadedOnce } }
+        onSwing {
+            vm.openMessage("alerts", "brief", fromNotification = true)
+            assertEquals("alerts", vm.currentId.value)
+        }
+        withTimeout(5_000) { alertLookup.await() }
+        onSwing { vm.openMessage("source", "original") }
+        withTimeout(5_000) { vm.notices.first() }
+        onSwing {
+            assertEquals("alerts", vm.currentId.value)
+            assertEquals(null, vm.messageTarget)
+        }
+    }
 
     @Test
     fun aKeyChangedDuringTheTestIsNotSavedAsTested() {

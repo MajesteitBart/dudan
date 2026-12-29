@@ -17,6 +17,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.data.SessionSummary
+import nl.bartvandermeeren.dudan.data.SeenMarks
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,6 +38,66 @@ class ChatGroupsTest {
     fun cleanUp() {
         scope.cancel()
         dir.deleteRecursively()
+    }
+
+    @Test
+    fun mainIsAlwaysFirstEvenWhenFilteredBusyOrPreviouslyFiled() {
+        val main = chat("task-watch", 30.0).copy(mainChat = true)
+        val ordinary = chat("pinned", 1.0, pinned = true)
+        val history = chat("task-daily", 0.0).copy(jobHistory = true, jobId = "daily")
+        val widget = chat("task-today", 0.0).copy(widgetOnly = true)
+        val sessions = listOf(ordinary, history, widget, main)
+        val stale = ChatMark(snoozedUntil = now + 60_000, unread = true, group = "Filed")
+        val marks = ServerMarks(baseline = nowS - 10_000, chats = mapOf(main.id to stale, history.id to stale, widget.id to stale.copy(saved = true)))
+        val active = ChatEngine.Activity(now, turn = true)
+        for (sort in ThreadSort.entries) {
+            val groups = ChatGroups.arrange(sessions, marks, mapOf(main.id to active), now, sort)
+            assertEquals(listOf(main, ordinary), groups.visible(ChatGroup.entries.toSet()).map { it.session })
+            assertEquals(listOf(main), groups.matching("irrelevant").visible(setOf(ChatGroup.Settled)).map { it.session })
+            assertEquals(active, groups.main?.activity)
+            assertEquals(null, groups.main?.snoozedUntil)
+            assertTrue(groups.main?.unread == true)
+            assertEquals(ChatGroup.Snoozed, groups.row(history.id)?.group)
+            assertTrue(groups.row(history.id)?.unread == true)
+            assertFalse(activityRows(sessions, marks, emptyMap()).any { it.id == widget.id })
+        }
+    }
+
+    @Test
+    fun notificationCursorAndDeliveryReceiptsStayWithTheirAccountAcrossRestart() {
+        val marks = ChatMarks(dir, scope).apply { use("one") }
+        val cursor = SeenMarks("one", nowS).seen("main", nowS + 2, "brief")
+        marks.checked(cursor, listOf("delivery:brief", "delivery:brief"))
+        marks.use("two")
+        marks.checked(cursor, listOf("late"))
+        assertEquals(null, marks.current.value.scheduled)
+        assertTrue(marks.current.value.announced.isEmpty())
+        kotlinx.coroutines.runBlocking { marks.flush() }
+        val restored = ChatMarks(dir, scope).apply { use("one") }.current.value
+        assertEquals(cursor, SeenMarks.decode(restored.scheduled))
+        assertEquals(listOf("delivery:brief"), restored.announced)
+    }
+
+    @Test
+    fun promotingATaskSeparatesTheMuteAndSnoozeOnceAcrossRestarts() {
+        val id = "task-watch"
+        val marks = ChatMarks(dir, scope).apply { use("test") }
+        marks.toggleMuted(id)
+        marks.snooze(id, now + 100)
+        marks.markUnread(id)
+        marks.promote(id)
+        assertTrue(marks.current.value.of(id).unread)
+        assertFalse(marks.current.value.of(id).muted)
+        assertEquals(null, marks.current.value.of(id).snoozedUntil)
+        assertEquals(now + 100, marks.current.value.of("task:watch").snoozedUntil)
+        assertTrue(marks.current.value.of("task:watch").muted)
+        marks.toggleMuted(id)
+        kotlinx.coroutines.runBlocking { marks.flush() }
+        val again = ChatMarks(dir, scope).apply { use("test") }
+        again.promote(id)
+        again.wake(now + 101)
+        assertTrue(again.current.value.of(id).muted)
+        assertFalse(again.current.value.of("task:watch").unread)
     }
 
     @Test

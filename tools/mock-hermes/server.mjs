@@ -26,6 +26,8 @@
 // Hermes' delegate_task does: the run ends at once and the worker's result lands in the transcript
 // MOCK_BACKGROUND_MS later (default 20000), without a new turn.
 // MOCK_PROJECTS=1 adds a fuller chat list, filed under projects the way the relay files chats.
+// MOCK_MORNING=1 enables Booper jobs, a main chat, private widget refresh, previous job chat and
+// structured replies. Use MOCK_HOST=127.0.0.1 and MOCK_LANG=en for MainChatJourneyTest.
 // From the Android emulator the host is http://10.0.2.2:<port>.
 
 import http from "node:http";
@@ -36,11 +38,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileReply, openUiReply } from "./openui-demo.mjs";
 import { DESKTOP, DESKTOP_SESSION, desktopFeature, handleDesktop, seedDesktopConversation } from "./desktop.mjs";
-import { CLARK, handleJobs, jobEndpoints, seedJobs, setResultSink } from "./jobs.mjs";
+import { CLARK, MAIN, MORNING, handleJobs, jobEndpoints, seedJobs, setResultSink } from "./jobs.mjs";
 
 const PORT = Number(process.argv[2] ?? 8642);
 const UPLOAD_PORT = Number(process.argv[3] ?? 8645);
-const HOST = process.env.MOCK_HOST ?? "0.0.0.0";
+const HOST = process.env.MOCK_HOST ?? (MORNING ? "127.0.0.1" : "0.0.0.0");
 const followUpAttempts = new Set();
 const streamKeys = new Map(); // Idempotency-Key -> run id of a photo turn
 const KEY = process.env.MOCK_KEY ?? "dev-key-dudan-0000000000";
@@ -169,6 +171,12 @@ setResultSink(({ session: id, job, title, text, file, at }) => {
   let s = sessions.get(id);
   if (!s) {
     s = { meta: { id, source: "api_server", title, started_at: t, last_active: t, pinned: false, message_count: 0, job_id: job }, messages: [] };
+    if (MORNING) {
+      s.meta.source = "dudan";
+      if (id === MAIN.session_id) Object.assign(s.meta, { main_chat: true, title: MAIN.name, job_id: null });
+      if (id === "task-dudan-today") s.meta.widget_only = true;
+      if (id === "task-morning-brief") s.meta.job_history = true;
+    }
     sessions.set(id, s);
   }
   const rid = rowId();
@@ -182,10 +190,16 @@ setResultSink(({ session: id, job, title, text, file, at }) => {
       size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
     });
   }
-  s.messages.push({ id: rid, role: "assistant", content: text, display_kind: "scheduled_result", scheduled: { job_id: job, title }, attachments, timestamp: t });
+  const row = { id: rid, role: "assistant", content: text, display_kind: "scheduled_result", scheduled: { job_id: job, title }, attachments, timestamp: t };
+  if (MORNING) {
+    s.meta.latest_delivery_id = `delivery-${rid}`;
+    row.feedback = { delivery_id: s.meta.latest_delivery_id };
+  }
+  s.messages.push(row);
   s.meta.last_active = Math.max(s.meta.last_active, t);
   s.meta.message_count = s.messages.length;
   console.log(`  scheduled result for ${id} (${job})`);
+  return row;
 });
 seedJobs(LANG);
 
@@ -322,8 +336,32 @@ function taggedSkills(instructions) {
   return list ? list.split(",").map((s) => s.trim()).filter(Boolean) : [];
 }
 
+// The morning fixture uses plain text. A stale UI id or the wrong source must fail the turn.
+function acceptQuote(target, quote) {
+  if (!quote) return true;
+  const source = sessions.get(quote.session_id);
+  const row = source?.messages.find((m) => String(m.id) === quote.message_id);
+  const text = textOf(row?.content);
+  if (!row || typeof quote.excerpt !== "string" || !quote.excerpt.trim() ||
+      (quote.whole ? text !== quote.excerpt : !text.includes(quote.excerpt))) return false;
+  if (source !== target) {
+    if (target.messages.length) return false;
+    target.meta.title ||= quote.excerpt.split("\n")[0].slice(0, 60).replace(/[?.]$/, "") || quote.excerpt;
+    (row.links ??= new Set()).add(target.meta.id);
+  }
+  return true;
+}
+
+function transcriptRow({ links, quote, ...row }) {
+  if (quote && sessions.has(quote.session_id)) row.quote = quote;
+  if (links) {
+    row.linked_chats = [...links].filter((id) => sessions.has(id)).map((id) => ({ session_id: id, title: sessions.get(id).meta.title }));
+  }
+  return row;
+}
+
 // Runs the scripted agent turn, calling emit(name, payload) for every event.
-async function agentTurn(session, input, emit, control, instructions) {
+async function agentTurn(session, input, emit, control, instructions, quote) {
   const question = textOf(input);
   const hasImage = Array.isArray(input) && input.some((p) => p.type === "image_url");
   if (instructions) {
@@ -332,7 +370,14 @@ async function agentTurn(session, input, emit, control, instructions) {
     console.log(`  instructions${first.includes("openui-lang") ? " (with the OpenUI prompt)" : ""}:`, (context ?? first).trim());
   }
   const t0 = now();
-  session.messages.push({ id: rowId(), role: "user", content: input, timestamp: t0 });
+  session.messages.push({ id: rowId(), role: "user", content: input, timestamp: t0, quote });
+  if (quote) {
+    const output = LANG === "en" ? "I’ll check the details and report back here." : "Ik kijk het na en kom er hier op terug.";
+    await streamText(output, emit);
+    session.messages.push({ id: rowId(), role: "assistant", content: output, timestamp: now() });
+    touch(session);
+    return { status: "completed", output };
+  }
   if (/achtergrondwerk hierboven|background results above/i.test(question)) return reviewTurn(session, emit, t0);
   if (/op de achtergrond|in the background/i.test(question)) return backgroundTurn(session, emit, t0);
   // A request to delete something looks around the folder first, then asks for approval.
@@ -490,7 +535,12 @@ const server = http.createServer(async (req, res) => {
       session: { method: "GET", path: "/api/sessions/{session_id}" },
       ...jobEndpoints(),
     };
-    return send(res, 200, { object: "hermes.api_server.capabilities", platform: "hermes-agent", model: "hermes-agent", features: { run_submission: true, ...desktopFeature() }, endpoints });
+    const features = { run_submission: true, ...desktopFeature() };
+    if (MORNING) {
+      features.main_chat = { version: 1, ...MAIN };
+      features.message_references = { version: 1 };
+    }
+    return send(res, 200, { object: "hermes.api_server.capabilities", platform: "hermes-agent", model: "hermes-agent", features, endpoints });
   }
   if (path === "/api/model/options") {
     return send(res, 200, {
@@ -568,6 +618,9 @@ const server = http.createServer(async (req, res) => {
   if (parts[0] === "api" && parts[1] === "sessions" && parts[2]) {
     const s = sessions.get(decodeURIComponent(parts[2]));
     if (!s) return send(res, 404, { error: { message: `Session not found: ${parts[2]}`, code: "session_not_found" } });
+    if (s.meta.main_chat && parts.length === 3 && ["PATCH", "DELETE"].includes(req.method)) {
+      return send(res, 409, { error: { message: "The main chat is managed by the server." } });
+    }
     if (parts.length === 3 && req.method === "PATCH") {
       const body = await readBody(req);
       if ("title" in body) s.meta.title = body.title;
@@ -592,7 +645,14 @@ const server = http.createServer(async (req, res) => {
       const offset = Number(url.searchParams.get("offset") ?? 0);
       const order = url.searchParams.get("order") ?? (explicit === null ? "latest" : "oldest");
       const end = Math.max(s.messages.length - offset, 0);
-      const data = order === "latest" ? s.messages.slice(Math.max(end - limit, 0), end) : s.messages.slice(offset, offset + limit);
+      let data = order === "latest" ? s.messages.slice(Math.max(end - limit, 0), end) : s.messages.slice(offset, offset + limit);
+      if (MORNING && url.searchParams.has("around")) {
+        const index = s.messages.findIndex((m) => String(m.id) === url.searchParams.get("around"));
+        if (index < 0) return send(res, 404, { error: { message: "Message unavailable" } });
+        const start = Math.max(0, index - Math.floor(limit / 2));
+        data = s.messages.slice(start, start + limit);
+      }
+      if (MORNING) data = data.map(transcriptRow);
       return send(res, 200, { object: "list", session_id: s.meta.id, data, pagination: { limit, offset, order, returned: data.length } });
     }
     if (parts[3] === "chat" && parts[4] === "stream") {
@@ -610,6 +670,8 @@ const server = http.createServer(async (req, res) => {
         clearInterval(keepalive);
         return res.end();
       }
+      const quote = MORNING ? body.quote : undefined;
+      if (!acceptQuote(s, quote)) return send(res, 400, { error: { message: "Invalid message reference" } });
       const runId = `run_${randomUUID().replace(/-/g, "")}`;
       if (key) streamKeys.set(key, runId);
       const control = { stopped: false };
@@ -625,7 +687,7 @@ const server = http.createServer(async (req, res) => {
         res.write(`event: ${map[name] ?? name}\ndata: ${JSON.stringify(out)}\n\n`);
       };
       emit("run.started", { user_message: { role: "user", content: body.message } });
-      const result = await agentTurn(s, body.message, emit, control, body.system_message ?? body.instructions);
+      const result = await agentTurn(s, body.message, emit, control, body.system_message ?? body.instructions, quote);
       emit("assistant.completed", { content: result.output ?? "" });
       emit(`run.${result.status}`, { messages: [] });
       emit("done", {});
@@ -644,6 +706,8 @@ const server = http.createServer(async (req, res) => {
     }
     const s = sessions.get(body.session_id);
     if (!s) return send(res, 404, { error: { message: "Session not found" } });
+    const quote = MORNING ? body.quote : undefined;
+    if (!acceptQuote(s, quote)) return send(res, 400, { error: { message: "Invalid message reference" } });
     console.log("  run", body.session_id, "model:", body.provider ?? "-", body.model ?? "(server default)", JSON.stringify(body.model_options ?? {}));
     const runId = `run_${randomUUID().replace(/-/g, "")}`;
     const run = { status: "running", output: null, error: null, events: [], listeners: new Set(), control: { stopped: false } };
@@ -655,7 +719,7 @@ const server = http.createServer(async (req, res) => {
     };
     (async () => {
       await sleep(Number(process.env.MOCK_RUN_DELAY_MS ?? 300));
-      const result = await agentTurn(s, body.input, emit, run.control, body.instructions);
+      const result = await agentTurn(s, body.input, emit, run.control, body.instructions, quote);
       run.status = result.status;
       run.output = result.output ?? null;
       emit(`run.${result.status}`, { output: result.output ?? "" });

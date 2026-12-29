@@ -46,8 +46,12 @@ internal fun inboxRows(
 ): Map<InboxGroup, List<InboxRow>> {
     val known = sessions.associateBy { it.id }
     val pending = marks.filterValues { it.placement != null || it.unread != null }
-    return (known.keys + work.keys + pending.keys).map { id ->
-        InboxRow(id, known[id], marks[id] ?: ChatMark(), work[id])
+    return (known.keys + work.keys + pending.keys).mapNotNull { id ->
+        val session = known[id]
+        if (session?.widgetOnly == true || session?.jobHistory == true || (session == null && id.startsWith("task:"))) return@mapNotNull null
+        val mark = marks[id] ?: ChatMark()
+        // Promotion leaves the original placement in storage. A server-owned row is always visible.
+        InboxRow(id, session, if (session?.mainChat == true) mark.copy(placement = null, group = null) else mark, work[id])
     }.groupBy { it.group }.mapValues { (group, rows) ->
         when (group) {
             InboxGroup.Active -> rows.sortedBy { it.work?.state }

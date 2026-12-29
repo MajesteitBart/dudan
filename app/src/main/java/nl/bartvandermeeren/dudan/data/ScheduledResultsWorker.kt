@@ -16,6 +16,8 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.DudanApp
 import nl.bartvandermeeren.dudan.R
@@ -31,14 +33,20 @@ private val Context.scheduledStore by preferencesDataStore(name = "scheduled_res
  * are brought up to date instead. A chat behind another screen, such as Scheduled tasks, still gets one.
  */
 class ScheduledResultsCheck(private val context: Context) {
-    private val key = stringPreferencesKey("marks")
+    private val oldKey = stringPreferencesKey("marks")
 
-    private suspend fun read(): SeenMarks? = SeenMarks.decode(context.scheduledStore.data.first()[key])
+    private fun key(account: String) = stringPreferencesKey("marks-$account")
+
+    private suspend fun read(account: String): SeenMarks? {
+        val prefs = context.scheduledStore.data.first()
+        return SeenMarks.decode(prefs[key(account)] ?: prefs[oldKey])?.takeIf { it.server == account }
+    }
 
     /** Changes the marks for [server]; when they belong to another server or there are none yet, [change] gets null. */
     private suspend fun update(server: String, change: (SeenMarks?) -> SeenMarks?) {
         context.scheduledStore.edit { prefs ->
-            change(SeenMarks.decode(prefs[key])?.takeIf { it.server == server })?.let { prefs[key] = it.encode() }
+            val key = key(server)
+            change(SeenMarks.decode(prefs[key] ?: prefs[oldKey])?.takeIf { it.server == server })?.let { prefs[key] = it.encode() }
         }
     }
 
@@ -46,18 +54,25 @@ class ScheduledResultsCheck(private val context: Context) {
      * The user saw [sessionId] up to [upToSeconds], the server time of its newest result on screen. Its notifications
      * go away. Before the first check there is nothing to mark: that check counts everything as seen.
      */
-    suspend fun markSeen(server: String, sessionId: String, upToSeconds: Double) {
+    suspend fun markSeen(server: String, sessionId: String, upToSeconds: Double, deliveries: List<String>) {
+        if (PushWakes.accountOf(SettingsRepository(context).current().server) != server) return
+        DeliveryAcks(context).scheduled(server, deliveries.map { "delivery:$it" })
         update(server) { it?.seen(sessionId, upToSeconds) }
-        cancelNotifications(sessionId)
+        cancelNotifications(server, sessionId)
     }
 
     /** One round of the check. [app] is the running app, when this process has one. */
-    suspend fun check(api: HermesApi, server: String, app: AppContainer?) {
-        val listing = api.sessionListing(source = "api_server")
-        val sessions = listing.sessions
+    suspend fun check(api: HermesApi, server: String, app: AppContainer?, foreground: SessionListing? = null) = checking.withLock {
+        val current = SettingsRepository(context).current()
+        if (PushWakes.accountOf(current.server) != server) return@withLock
+        val listing = foreground ?: api.sessionListing(source = "api_server")
+        val stored = read(server)
+        val source = if (foreground != null && current.showAllChannels) null else "api_server"
+        val sessions = (if (stored == null) listing.sessions else ScheduledCatchUp.sessions(api, listing, stored.since, source))
+            .filter { it.source == null || it.source == "api_server" || it.source == "dudan" }
+        sessions.firstOrNull { it.mainChat }?.let { ChatInbox(context).promote(server, it.id) }
         // Without a clock or any activity the server has nothing to report yet.
-        val now = ScheduledCatchUp.serverNow(sessions, listing.serverSeconds) ?: return
-        val stored = read()?.takeIf { it.server == server }
+        val now = ScheduledCatchUp.serverNow(sessions, listing.serverSeconds) ?: return@withLock
         // The first catch-up deliberately sends no notifications. A launcher still needs
         // the brief, including when a delivery was already read on another screen.
         val due = if (stored == null) emptyList() else ScheduledCatchUp.due(sessions, stored)
@@ -65,28 +80,31 @@ class ScheduledResultsCheck(private val context: Context) {
             (stored == null || due.any { it.todayJob() })
         if (stored == null) {
             // The first round on this server: everything so far counts as seen.
-            update(server) { it ?: ScheduledCatchUp.start(server, now) }
-            if (refreshToday) refreshBrief(app)
-            return
+            update(server) { it ?: ScheduledCatchUp.start(server, now, sessions) }
+            if (refreshToday && foreground == null) refreshBrief(app)
+            return@withLock
         }
         for (session in due) {
-            val rows = try {
-                api.sessionTail(session.id, TAIL_ROWS).messages
+            val batch = try {
+                ScheduledCatchUp.read(api, session, stored, now)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 continue
             }
             // Read again: the user may have opened the chat meanwhile.
-            val mark = read()?.takeIf { it.server == server }?.markFor(session.id) ?: return
-            ScheduledCatchUp.fresh(rows, mark).forEach { deliver(server, session.id, it, ScheduledCatchUp.title(it, session)) }
-            update(server) { it?.seen(session.id, ScheduledCatchUp.advance(mark, session.lastActive, rows, now)) }
+            val mark = read(server)?.markFor(session.id) ?: return@withLock
+            for (row in batch.rows) {
+                if (row.deliveryId != null || (row.timestamp ?: 0.0) > mark) deliver(server, session, row)
+            }
+            update(server) { it?.seen(session.id, batch.upTo, session.latestDeliveryId) }
         }
-        if (refreshToday) refreshBrief(app)
-        if (due.isNotEmpty() && AppVisibility.activityResumed && app != null) {
+        if (PushWakes.accountOf(SettingsRepository(context).current().server) != server) return@withLock
+        if (refreshToday && foreground == null) refreshBrief(app)
+        if (due.isNotEmpty() && AppVisibility.anyVisible && app != null) {
             withContext(Dispatchers.Main) {
-                if (!refreshToday) app.engine.refreshSessions()
-                AppVisibility.openSessionId?.let { app.engine.load(it) }
+                if (foreground == null && !refreshToday) app.engine.refreshSessions()
+                due.filter { AppVisibility.shows(it.id) }.forEach { app.engine.load(it.id) }
             }
         }
     }
@@ -97,31 +115,38 @@ class ScheduledResultsCheck(private val context: Context) {
     }
 
     /** The periodic check and an opaque heartbeat wake may arrive in either order. */
-    suspend fun deliver(account: String, sessionId: String, row: HermesMessage, title: String) {
+    suspend fun deliver(account: String, session: SessionSummary, row: HermesMessage) {
+        if (session.widgetOnly || !row.isScheduledResult) return
         if (PushWakes.accountOf(SettingsRepository(context).current().server) != account) return
-        if (row.id != null && !DeliveryAcks(context).record("scheduled:$account:$sessionId:" + row.id)) return
+        val sessionId = session.id
+        val marks = ChatInbox(context).observe(account).first()
+        val quiet = ScheduledCatchUp.quiet(session, row, { marks[it]?.muted == true }, {
+            (marks[it]?.placement?.wakeAt ?: 0) > System.currentTimeMillis()
+        })
+        val identity = ScheduledCatchUp.identity(sessionId, row)
+        if (!DeliveryAcks(context).scheduled(account, listOf(identity), row.id?.let { "$sessionId:$it" })) return
         if (AppVisibility.shows(sessionId)) return
         val files = row.attachments.map { it.name }
         val body = ScheduledCatchUp.preview(row).ifBlank {
             if (files.isEmpty()) "" else context.resources.getQuantityString(R.plurals.attachment_notification, files.size, files.size, files.joinToString(", "))
         }
-        val id = (row.id ?: row.timestamp?.toString() ?: body).hashCode()
-        postChatNotification(context, sessionId, CHANNEL, R.string.notification_channel_scheduled, title, body, tagFor(sessionId), id, account,
-            Arrival.Scheduled, messageId = row.id?.let { "h_$it" })
+        postChatNotification(context, sessionId, CHANNEL, R.string.notification_channel_scheduled, ScheduledCatchUp.title(row, session),
+            body, tagFor(account, sessionId), identity.hashCode(), account, Arrival.Scheduled, messageId = row.id?.let { "h_$it" },
+            resultId = row.id?.takeIf { session.mainChat || session.latestDeliveryId != null },
+            stillCurrent = { !quiet })
     }
 
-    private fun cancelNotifications(sessionId: String) {
+    private fun cancelNotifications(account: String, sessionId: String) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        val tag = tagFor(sessionId)
+        val tag = tagFor(account, sessionId)
         runCatching { manager.activeNotifications.filter { it.tag == tag }.forEach { manager.cancel(it.tag, it.id) } }
     }
 
     private companion object {
         const val CHANNEL = "scheduled"
-        /** Results land at the end of a chat; more than this many since the last check is unusual. */
-        const val TAIL_ROWS = 40
+        val checking = Mutex()
 
-        fun tagFor(sessionId: String) = "scheduled:$sessionId"
+        fun tagFor(account: String, sessionId: String) = "scheduled:$account:$sessionId"
     }
 }
 

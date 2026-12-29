@@ -80,6 +80,8 @@ object HistoryMapper {
                     out += UiMessage(
                         id = message.id?.let { "h_$it" } ?: "h_$index",
                         role = Role.Background,
+                        serverId = message.id,
+                        linkedChats = message.linkedChats,
                         text = result.summary,
                         finishedAtMs = timestampMs,
                         background = result,
@@ -96,10 +98,13 @@ object HistoryMapper {
                     out += UiMessage(
                         id = message.id?.let { "h_$it" } ?: "h_$index",
                         role = Role.Assistant,
+                        serverId = message.id,
+                        linkedChats = message.linkedChats,
                         text = text,
                         attachments = attachments,
                         finishedAtMs = timestampMs,
-                        scheduled = ScheduledLabel(scheduledName(message.scheduled?.title ?: message.scheduled?.jobId), timestampMs, message.scheduled?.jobId),
+                        scheduled = ScheduledLabel(scheduledName(message.scheduled?.title ?: message.scheduled?.jobId),
+                            timestampMs, message.scheduled?.jobId, message.deliveryId),
                     )
                 }
                 return@forEachIndexed
@@ -111,7 +116,10 @@ object HistoryMapper {
                     val (text, files) = AttachmentNotes.parse(message.content.contentText())
                     val images = message.content.contentImages().map(::ImageRef)
                     if (text.isNotBlank() || images.isNotEmpty() || files.isNotEmpty()) {
-                        out += UiMessage(id = message.id?.let { "h_$it" } ?: "h_$index", role = Role.User, text = text, images = images, files = files)
+                        out += UiMessage(
+                            id = message.id?.let { "h_$it" } ?: "h_$index", role = Role.User, text = text, images = images, files = files,
+                            serverId = message.id, quote = message.quote, quoteHidden = message.quoteHidden, linkedChats = message.linkedChats,
+                        )
                     }
                     turnStartedAt = timestampMs
                 }
@@ -135,6 +143,8 @@ object HistoryMapper {
                         out += UiMessage(
                             id = message.id?.let { "h_$it" } ?: "h_$index",
                             role = Role.Assistant,
+                            serverId = message.id,
+                            linkedChats = message.linkedChats,
                             text = text,
                             attachments = files.toList(),
                             steps = steps.toList(),
@@ -180,7 +190,7 @@ object HistoryMapper {
         val anchor = shown.subList(0, questionIndex).lastOrNull { it.id.startsWith("h_") }?.id
         val from = anchor?.let { id -> transcript.indexOfFirst { it.id == id } + 1 } ?: 0
         val savedQuestion = (from until transcript.size).firstOrNull {
-            transcript[it].role == Role.User && transcript[it].text.trim() == question.text.trim()
+            transcript[it].matchesQuestion(question)
         }
         val answer = shown.drop(questionIndex + 1).lastOrNull { it.role == Role.Assistant && it.scheduled == null }
         if (savedQuestion != null && holdsTurn(transcript, savedQuestion, answer)) {
@@ -193,8 +203,24 @@ object HistoryMapper {
         }
         val before = if (savedQuestion != null) results(from until savedQuestion) else emptyList()
         val after = results((savedQuestion?.plus(1) ?: from) until transcript.size)
-        return Reconciled(shown.subList(0, questionIndex) + before + shown.subList(questionIndex, shown.size) + after, caughtUp = false)
+        // A stopped or unsent turn stays local. Refresh access-sensitive references on the saved rows anyway.
+        val saved = transcript.associateBy { it.serverId }
+        val updated = shown.mapIndexed { index, item ->
+            val row = item.serverId?.let { saved[it] }
+            when {
+                index == questionIndex && savedQuestion != null && transcript[savedQuestion].quoteHidden ->
+                    item.copy(quote = null, quoteHidden = true)
+                row != null -> item.copy(quote = row.quote, quoteHidden = row.quoteHidden, linkedChats = row.linkedChats)
+                else -> item
+            }
+        }
+        return Reconciled(updated.subList(0, questionIndex) + before + updated.subList(questionIndex, updated.size) + after, caughtUp = false)
     }
+
+    private fun UiMessage.matchesQuestion(local: UiMessage): Boolean =
+        role == Role.User && text.trim() == local.text.trim() &&
+            (if (quoteHidden) local.quoteHidden || local.quote != null
+             else !local.quoteHidden && (quote?.matches(local.quote) ?: (local.quote == null)))
 
     /** [caughtUp] is true when the transcript held everything the chat showed and replaced it. */
     data class Reconciled(val messages: List<UiMessage>, val caughtUp: Boolean)
@@ -203,7 +229,7 @@ object HistoryMapper {
     private fun holdsTurn(transcript: List<UiMessage>, savedQuestion: Int, answer: UiMessage?): Boolean {
         // A stopped turn stays as the user left it; Hermes may have saved half a reply.
         if (answer?.state == MessageState.Cancelled) return false
-        val savedReply = transcript.drop(savedQuestion + 1).any {
+        val savedReply = transcript.drop(savedQuestion + 1).takeWhile { it.role != Role.User }.any {
             it.role == Role.Assistant && it.scheduled == null && (it.text.isNotBlank() || it.attachments.isNotEmpty())
         }
         return savedReply || answer == null || (answer.state == MessageState.Done && answer.text.isBlank() && answer.attachments.isEmpty())
@@ -223,7 +249,7 @@ object HistoryMapper {
         shown.forEach { message ->
             if (message.role == Role.User) {
                 turn = if (message.id.startsWith("h_")) transcript.indexOfFirst { it.id == message.id }
-                else (next until transcript.size).firstOrNull { transcript[it].role == Role.User && transcript[it].text.trim() == message.text.trim() } ?: -1
+                else (next until transcript.size).firstOrNull { transcript[it].matchesQuestion(message) } ?: -1
                 if (turn >= 0) next = turn + 1
                 return@forEach
             }

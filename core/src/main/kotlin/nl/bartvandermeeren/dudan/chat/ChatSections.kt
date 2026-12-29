@@ -9,14 +9,32 @@ data class ChatSection<T>(val kind: Kind, val project: String?, val headed: Bool
     val key: String get() = "$kind:${project.orEmpty().lowercase()}"
 }
 
+/** Only ordinary sidebar chats can be filed. A server role takes precedence over old local marks. */
+val SessionSummary.canFile: Boolean get() = !mainChat && !widgetOnly && !jobHistory
+
+/** A promoted task chat keeps its ID. Its old mute and snooze belong to the job alone. */
+fun jobMarkId(jobId: String, mainChatId: String?): String =
+    if (mainChatId == "task-$jobId") "task:$jobId" else "task-$jobId"
+
+/** Jobs without an old chat need a local preference, never a placeholder chat in the sidebar. */
+fun List<SessionSummary>.jobPreference(jobId: String): String {
+    val main = firstOrNull { it.mainChat }?.id
+    val legacy = firstOrNull { it.jobHistory && it.jobId == jobId }
+    return if (legacy != null) jobMarkId(jobId, main) else "task:$jobId"
+}
+
+/** Keep removed schedules and their previous conversations reachable, even without a current job entry. */
+fun List<SessionSummary>.previousTaskChats(query: String): List<SessionSummary> =
+    filter { it.jobHistory && !it.mainChat && !it.widgetOnly && matchesWords(query, it.displayTitle, it.jobId, it.preview) }
+
 /**
  * The group a chat belongs to. What the user chose wins: a group's name, or an empty one for no group. Otherwise it's the
  * project the server filed the chat under, which leaves results of scheduled tasks alone.
  */
 private fun groupOf(chosen: String?, session: SessionSummary?): String? =
-    (chosen ?: session?.filed)?.ifEmpty { null }
+    if (session?.canFile == false) null else (chosen ?: session?.filed)?.ifEmpty { null }
 
-private val SessionSummary.filed get() = project.takeIf { jobId == null }
+private val SessionSummary.filed get() = project.takeIf { canFile && jobId == null }
 
 /**
  * Groups by name, then chats without one, then scheduled tasks. Rows keep their order inside a section, and
@@ -24,7 +42,7 @@ private val SessionSummary.filed get() = project.takeIf { jobId == null }
  */
 fun <T> chatSections(rows: List<T>, chosen: (T) -> String?, session: (T) -> SessionSummary?): List<ChatSection<T>> {
     fun group(row: T) = groupOf(chosen(row), session(row))
-    val (filed, rest) = rows.partition { group(it) != null }
+    val (filed, rest) = rows.filter { session(it)?.canFile != false }.partition { group(it) != null }
     val (scheduled, other) = rest.partition { session(it)?.jobId != null }
     return buildList {
         filed.groupBy { group(it).orEmpty().lowercase() }.toSortedMap().values.forEach {
@@ -56,7 +74,7 @@ class ChatFiling(private val chosen: Map<String, String>, sessions: List<Session
     fun own(name: String): Boolean = sessions.values.none { it.filed.equals(name, ignoreCase = true) }
 
     /** Moves a chat to the group [name], or out of every group. */
-    fun move(id: String, name: String?): Map<String, String?> = if (of(id) == name) emptyMap() else mapOf(id to name.orEmpty())
+    fun move(id: String, name: String?): Map<String, String?> = if (sessions[id]?.canFile == false || of(id) == name) emptyMap() else mapOf(id to name.orEmpty())
 
     /** Makes [picked] the chats of [group], now called [name]. Without a [group] it's a new one. */
     fun edit(group: String?, name: String, picked: Set<String>): Map<String, String?> {
@@ -66,7 +84,7 @@ class ChatFiling(private val chosen: Map<String, String>, sessions: List<Session
         // A chat goes back to the project it has. One without can still get this very group from the server, so it stays out.
         fun hasOther(id: String) = sessions[id]?.filed.let { it != null && !it.equals(group, ignoreCase = true) }
         return left.associateWith { if (hasOther(it)) null else "" } +
-            picked.filter { of(it) != called }.associateWith { called }
+            picked.filter { sessions[it]?.canFile != false && of(it) != called }.associateWith { called }
     }
 
     companion object {
