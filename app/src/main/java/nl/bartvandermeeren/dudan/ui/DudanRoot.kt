@@ -312,6 +312,7 @@ private fun DudanScreens(vm: MainViewModel) {
                     listOpen = false
                     if (vm.wouldLoseDraft()) replaceDraft = "" else vm.startTaskEdit("")
                 } else if (action == MainActivity.TODAY_INBOX) {
+                    vm.showInbox = true
                     inbox()
                 } else {
                     listOpen = false

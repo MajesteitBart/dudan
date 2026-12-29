@@ -3,6 +3,7 @@ package nl.bartvandermeeren.dudan.desktop
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasAnyAncestor
@@ -302,7 +303,7 @@ class DesktopJourneyTest {
     }
 
     /**
-     * The chat list after T3 Code's sidebar: settle and snooze chats from their menu, unfold Settled and search.
+     * The chat list: settle and snooze chats from their menu, open Settled and return to the inbox, and search.
      * Then the keyboard, through the main window's own key handler: a shortcut changed in Settings, a refused
      * one, and the text made bigger and reset with shortcuts. Settings shows Read aloud with its voices.
      */
@@ -327,18 +328,26 @@ class DesktopJourneyTest {
             // Settle a chat and snooze another, from their menus.
             scrollListTo(hasText("Drizzle schema for the inbox"))
             onNodeWithText("Drizzle schema for the inbox").performMouseInput { rightClick() }
+            waitForText("Settle", substring = false)
+            onNodeWithText("Move to group").assertDoesNotExist()
             onNodeWithText("Settle").performClick()
-            waitForListed("Settled")
+            waitUntil(timeoutMillis = 5_000) { vm.chatGroups.value.settled.any { it.session.displayTitle == "Drizzle schema for the inbox" } }
             scrollListTo(hasText("Autumn school break"))
             onNodeWithText("Autumn school break").performMouseInput { rightClick() }
             onNodeWithText("Snooze").performClick()
             onNodeWithText("Tomorrow").performClick()
-            waitForListed("Snoozed")
-            waitForListed("Settled")
-            onNodeWithText("Settled", substring = false).performClick()
-            waitUntil(timeoutMillis = 5_000) { vm.chatGroups.value.settled.any { it.session.displayTitle == "Drizzle schema for the inbox" } }
+            waitUntil(timeoutMillis = 5_000) { vm.chatGroups.value.snoozed.any { it.session.displayTitle == "Autumn school break" } }
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Autumn school break").fetchSemanticsNodes().isEmpty() }
             shot("journey-15-chat-list")
-            assertTrue(vm.chatGroups.value.snoozed.any { it.session.displayTitle == "Autumn school break" })
+            folder("Settled")
+            waitForListed("Drizzle schema for the inbox")
+            assertTrue("only settled chats", runCatching { scrollListTo(hasText("Office space in Amsterdam")) }.isFailure)
+            shot("journey-15-settled")
+            folder("Snoozed")
+            waitForListed("Autumn school break")
+            assertTrue("only snoozed chats", runCatching { scrollListTo(hasText("Drizzle schema for the inbox")) }.isFailure)
+            folder("Snoozed")
+            waitForListed("Office space in Amsterdam")
 
             // Unified search narrows conversations across groups.
             onNodeWithContentDescription("Search chats").performClick()
@@ -400,7 +409,7 @@ class DesktopJourneyTest {
         }
     }
 
-    /** Makes a group from the list's menu, adds a chat from its own menu, then renames the group and removes it. */
+    /** Turns groups on, makes one from the list's menu, adds a chat from its own menu, then renames the group and removes it. */
     @Test
     fun ownGroups() = runDesktopComposeUiTest(width = 1180, height = 780) {
         val profile = Files.createTempDirectory("dudan-groups").toFile()
@@ -414,10 +423,15 @@ class DesktopJourneyTest {
             val school = "Autumn school break"
             val schema = "Drizzle schema for the inbox"
             waitUntil(timeoutMillis = 10_000) { vm.sessions.value.items.count { it.displayTitle in setOf(desk, school, schema) } == 3 }
-            fun group(name: String) = vm.allChats.value.sections(ChatGroup.Active).firstOrNull { it.project == name }
+            fun group(name: String) = vm.allChats.value.sections(ChatGroup.Active, true).firstOrNull { it.project == name }
                 ?.rows?.map { it.session.displayTitle }?.toSet()
 
             onNodeWithContentDescription("Chat list options").performClick()
+            onNodeWithText("New group").assertDoesNotExist()
+            onNodeWithText("Group chats").assertIsOff().performClick()
+            waitUntil(timeoutMillis = 5_000) { vm.settings.value.groupChats }
+            onNodeWithContentDescription("Chat list options").performClick()
+            onNodeWithText("Group chats").assertIsOn()
             onNodeWithText("New group").performClick()
             waitForText("Choose the chats that belong in it.")
             onNodeWithText("Create group").assertIsNotEnabled()

@@ -14,7 +14,7 @@ import nl.bartvandermeeren.dudan.chat.canFile
 import nl.bartvandermeeren.dudan.chat.matchesWords
 import nl.bartvandermeeren.dudan.data.SessionSummary
 
-/** A running turn stays in Working, even if the chat was previously put away. The list shows the groups in this order. */
+/** A running turn stays in Working, even if the chat was previously put away. Active is the inbox; the others open from below it, in this order. */
 enum class ChatGroup { Working, Active, Snoozed, Settled }
 
 // Some older generated names included the language instruction. Only strip a leading
@@ -76,17 +76,15 @@ data class ChatGroups(
         return copy(active = active.keep(), working = working.keep(), snoozed = snoozed.keep(), settled = settled.keep())
     }
 
-    /** The inbox and Settled divide into groups. Running chats and reminders have an order of their own. */
-    fun sections(group: ChatGroup): List<ChatSection<ChatRow>> = when (group) {
-        ChatGroup.Active, ChatGroup.Settled -> chatSections(rows(group), { it.filed }) { it.session }
-        else -> listOf(ChatSection(ChatSection.Kind.Other, null, false, rows(group)))
-    }
+    /** With [grouped], the inbox and Settled divide into groups. Running chats and reminders have an order of their own. */
+    fun sections(group: ChatGroup, grouped: Boolean): List<ChatSection<ChatRow>> =
+        if (grouped && (group == ChatGroup.Active || group == ChatGroup.Settled)) chatSections(rows(group), { it.filed }) { it.session }
+        else listOf(ChatSection(ChatSection.Kind.Other, null, false, rows(group)))
 
-    /** The rows in the order the list shows them, including only [shown] groups; Alt+Up and Alt+Down walk it. */
-    fun visible(shown: Set<ChatGroup>, toggled: Set<String> = emptySet()): List<ChatRow> =
-        listOfNotNull(main) + ChatGroup.entries.filter { it in shown }.flatMap { group ->
-            sections(group).filter { it.isOpen(group, toggled) }.flatMap { it.rows }
-        }
+    /** Keep running chats in the inbox's keyboard order when a turn moves them into Working. */
+    fun visible(group: ChatGroup, grouped: Boolean = false, toggled: Set<String> = emptySet()): List<ChatRow> =
+        listOfNotNull(main) + (if (group == ChatGroup.Active) working else emptyList()) +
+            sections(group, grouped).filter { it.isOpen(group, toggled) }.flatMap { it.rows }
 
     companion object {
         /** Sorts [sessions] into groups. Pinned chats lead every group; the rest follow [sort]. */

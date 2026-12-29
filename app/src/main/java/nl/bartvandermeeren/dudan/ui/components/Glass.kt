@@ -218,19 +218,25 @@ fun Toggle(title: String, detail: String, checked: Boolean, modifier: Modifier =
             Text(title, style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary)
             Text(detail, style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
         }
-        Switch(
-            checked = checked,
-            onCheckedChange = null,
-            colors = SwitchDefaults.colors(
-                checkedTrackColor = if (LocalAccent.current == Accent.Moon) Palette.Send else LocalAccent.current.color,
-                checkedThumbColor = if (LocalAccent.current == Accent.Blue || LocalAccent.current == Accent.Moon) Color.White else LocalAccent.current.on,
-                checkedBorderColor = Color.Transparent,
-                uncheckedTrackColor = Palette.TextSecondary.copy(alpha = 0.6f),
-                uncheckedThumbColor = Color.White,
-                uncheckedBorderColor = Palette.Outline,
-            ),
-        )
+        DudanSwitch(checked)
     }
+}
+
+/** Shows whether something is on. The row around it does the switching. */
+@Composable
+internal fun DudanSwitch(checked: Boolean) {
+    Switch(
+        checked = checked,
+        onCheckedChange = null,
+        colors = SwitchDefaults.colors(
+            checkedTrackColor = if (LocalAccent.current == Accent.Moon) Palette.Send else LocalAccent.current.color,
+            checkedThumbColor = if (LocalAccent.current == Accent.Blue || LocalAccent.current == Accent.Moon) Color.White else LocalAccent.current.on,
+            checkedBorderColor = Color.Transparent,
+            uncheckedTrackColor = Palette.TextSecondary.copy(alpha = 0.6f),
+            uncheckedThumbColor = Color.White,
+            uncheckedBorderColor = Palette.Outline,
+        ),
+    )
 }
 
 @Composable

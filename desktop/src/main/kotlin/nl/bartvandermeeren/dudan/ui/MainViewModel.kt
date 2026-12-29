@@ -569,18 +569,13 @@ class MainViewModel internal constructor(
     var focusSearch by mutableStateOf(false)
     val searchQuery = MutableStateFlow("")
     var searchOpen by mutableStateOf(false)
+    /** The list opened from its row at the bottom. Without one it's the inbox. */
     var chatFilter by mutableStateOf<ChatGroup?>(null)
-    var openFolders by mutableStateOf(emptySet<ChatGroup>())
+    val shownChats: ChatGroup get() = chatFilter ?: ChatGroup.Active
     var toggledSections by mutableStateOf(emptySet<String>())
 
     /** The group being made or changed. */
     var groupEdit by mutableStateOf<GroupEdit?>(null)
-
-    fun visibleGroups(query: String): Set<ChatGroup> = when {
-        chatFilter != null -> setOfNotNull(chatFilter)
-        query.isNotBlank() -> ChatGroup.entries.toSet()
-        else -> openFolders + ChatGroup.Active + ChatGroup.Working
-    }
 
     fun closeSearch(): Boolean {
         if (!searchOpen) return false
@@ -741,7 +736,6 @@ class MainViewModel internal constructor(
                 if (previousServer != null && previousServer != s.server) {
                     engine.reset()
                     closeSearch()
-                    openFolders = emptySet()
                     toggledSections = emptySet()
                     groupEdit = null
                     chatFilter = null
@@ -1456,7 +1450,7 @@ class MainViewModel internal constructor(
     }
 
     fun openNearby(step: Int) {
-        val rows = chatGroups.value.visible(visibleGroups(searchQuery.value), toggledSections)
+        val rows = chatGroups.value.visible(shownChats, settings.value.groupChats, toggledSections)
         if (rows.isEmpty()) return
         val index = rows.indexOfFirst { it.session.id == _currentId.value }
         val next = if (index < 0) (if (step > 0) 0 else rows.lastIndex) else (index + step).coerceIn(0, rows.lastIndex)

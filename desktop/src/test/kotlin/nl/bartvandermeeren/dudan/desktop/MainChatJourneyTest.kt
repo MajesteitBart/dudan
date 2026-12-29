@@ -117,6 +117,33 @@ class MainChatJourneyTest {
     }
 
     @Test
+    fun mainAndFolderButtonsStayPutWhenSwitchingLists() = runDesktopComposeUiTest(width = 1100, height = 640) {
+        val vm = MainViewModel(store, scope)
+        val overlay = OverlayHost()
+        setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
+        waitUntil(timeoutMillis = 10_000) { vm.allChats.value.main != null }
+        waitForText("Inbox", substring = false)
+        val snoozed = label("Snoozed", "Gesnoozed")
+        val settled = label("Settled", "Afgerond")
+        fun positions() = listOf(
+            onAllNodes(hasText("Nova") and hasClickAction()).onFirst(),
+            onAllNodes(hasText(snoozed) and hasClickAction()).onLast(),
+            onAllNodes(hasText(settled) and hasClickAction()).onLast(),
+        ).map { it.fetchSemanticsNode().boundsInRoot.top }
+        val initial = positions()
+        assertTrue(initial[0] < onNodeWithText("Inbox").fetchSemanticsNode().boundsInRoot.top)
+        assertTrue(initial[1] > 320f && initial[2] > initial[1])
+        for (name in listOf(settled, snoozed)) {
+            folder(name)
+            waitForText(label("No chats here", "Geen gesprekken"))
+            assertEquals(initial, positions())
+        }
+        folder(snoozed)
+        waitForText("Inbox", substring = false)
+        assertEquals(initial, positions())
+    }
+
+    @Test
     fun selectOneDecisionAndReplyToEarlierDiscovery() = runDesktopComposeUiTest(width = 1240, height = 980) {
         val language = label("en", "nl")
         val decision = label("Ship the update today?", "Vandaag de update uitbrengen?")

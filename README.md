@@ -58,9 +58,11 @@ With a compatible Clark server, an [Agent screen](docs/agent-screen.md) card sho
 
 Watch the agent's steps as it works, expand the details when you need them, and answer approval requests before Hermes runs commands that require your permission. Text and file tasks keep running on the server if your connection drops; dudan catches up when you're back. You'll get a notification when a reply arrives while you're elsewhere.
 
-Each chat has one short title, the same in the sidebar, above the chat and in search. A chat that opens with “Hello” gets its title once you say what it is about, and keeps it when the talk moves on. A name you choose always stays. Chats in progress appear under **Working**. With a [relay that knows your projects](docs/mobile-relay.md#file-chats-under-projects), chats are filed under them automatically. Tasks that still deliver to separate chats keep their own section. Tap a heading to close or open it.
+Each chat has one short title, the same in the sidebar, above the chat and in search. A chat that opens with “Hello” gets its title once you say what it is about, and keeps it when the talk moves on. A name you choose always stays.
 
-Make groups of your own with **New group** in the chat list’s ⋮ menu, or long-press a chat and choose **Move to group**. Long-press a group’s heading to rename it, change its chats or remove it. A chat you move stays where you put it, also when the relay would file it elsewhere. Groups stay on the device where you make them.
+The inbox shows one list with pinned chats first. **Snoozed** and **Settled** stay at the bottom with their counts. Tap either to open its list, then tap it again or go back to return to the inbox. While a chat is running, **Working** appears above those two rows and shows when a chat needs your approval.
+
+To divide the inbox and Settled under headings, turn on **Group chats** in the chat list’s ⋮ menu. With a [relay that knows your projects](docs/mobile-relay.md#file-chats-under-projects), chats are filed under them automatically, and results of scheduled tasks get a section of their own. Tap a heading to close or open it. Make groups of your own with **New group** in the same menu, or long-press a chat and choose **Move to group**. Long-press a group’s heading to rename it, change its chats or remove it. A chat you move stays where you put it, also when the relay would file it elsewhere. Groups stay on the device where you make them, also while **Group chats** is off.
 
 When the sidebar is closed, a dot tells you another chat has an unread message.
 

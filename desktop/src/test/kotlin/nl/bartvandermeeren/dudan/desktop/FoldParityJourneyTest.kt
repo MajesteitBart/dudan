@@ -316,7 +316,7 @@ class FoldParityJourneyTest {
             }
             waitUntil(timeoutMillis = 10_000) { vm.sessions.value.loadedOnce }
             waitForText(", Alex")
-            waitForListed("Geplande taken")
+            waitForText("Gesnoozed", substring = false)
             shot("fold-19-dutch-today")
         } finally {
             scope.cancel()

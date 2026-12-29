@@ -52,8 +52,8 @@ class ChatGroupsTest {
         val active = ChatEngine.Activity(now, turn = true)
         for (sort in ThreadSort.entries) {
             val groups = ChatGroups.arrange(sessions, marks, mapOf(main.id to active), now, sort)
-            assertEquals(listOf(main, ordinary), groups.visible(ChatGroup.entries.toSet()).map { it.session })
-            assertEquals(listOf(main), groups.matching("irrelevant").visible(setOf(ChatGroup.Settled)).map { it.session })
+            assertEquals(listOf(main, ordinary), groups.visible(ChatGroup.Active).map { it.session })
+            assertEquals(listOf(main), groups.matching("irrelevant").visible(ChatGroup.Settled).map { it.session })
             assertEquals(active, groups.main?.activity)
             assertEquals(null, groups.main?.snoozedUntil)
             assertTrue(groups.main?.unread == true)
@@ -116,8 +116,8 @@ class ChatGroupsTest {
         assertEquals(listOf("open"), groups.active.map { it.session.id })
         assertEquals(listOf("snoozedAndRunning", "running"), groups.working.map { it.session.id })
         assertEquals(null, groups.working.first().snoozedUntil)
-        assertEquals(listOf("snoozedAndRunning", "running", "open", "snoozed", "settled"),
-            groups.visible(ChatGroup.entries.toSet()).map { it.session.id })
+        assertEquals(listOf("snoozedAndRunning", "running", "open"), groups.visible(ChatGroup.Active).map { it.session.id })
+        assertEquals(groups.working, groups.visible(ChatGroup.Working))
         assertEquals(listOf("snoozed"), groups.snoozed.map { it.session.id })
         assertEquals(listOf("settled"), groups.settled.map { it.session.id })
     }
@@ -128,11 +128,12 @@ class ChatGroupsTest {
             chat("shed", 30.0).copy(project = "Garden"), chat("old", 40.0).copy(project = "Garden"), chat("done", 50.0))
         val marks = ServerMarks(chats = listOf("old", "done").associateWith { ChatMark(settled = nowS) })
         val groups = ChatGroups.arrange(sessions, marks, emptyMap(), now, ThreadSort.Activity)
-        fun order(vararg toggled: String) = groups.visible(ChatGroup.entries.toSet(), toggled.toSet()).map { it.session.id }
-        assertEquals(listOf("shed", "site", "loose", "task"), order())
-        val garden = groups.sections(ChatGroup.Active).first().keyIn(ChatGroup.Active)
-        assertEquals(listOf("site", "loose", "task"), order(garden))
-        assertEquals(listOf("shed", "site", "loose", "task", "old"), order(groups.sections(ChatGroup.Settled).first().keyIn(ChatGroup.Settled)))
+        fun order(group: ChatGroup, vararg toggled: String) = groups.visible(group, true, toggled.toSet()).map { it.session.id }
+        fun first(group: ChatGroup) = groups.sections(group, true).first().keyIn(group)
+        assertEquals(listOf("shed", "site", "loose", "task"), order(ChatGroup.Active))
+        assertEquals(listOf("site", "loose", "task"), order(ChatGroup.Active, first(ChatGroup.Active)))
+        assertEquals(emptyList<String>(), order(ChatGroup.Settled))
+        assertEquals(listOf("old"), order(ChatGroup.Settled, first(ChatGroup.Settled)))
     }
 
     @Test
@@ -148,7 +149,7 @@ class ChatGroupsTest {
         assertEquals(setOf("trip", "old"), again.current.value.grouped())
         val groups = ChatGroups.arrange(sessions, again.current.value, emptyMap(), now, ThreadSort.Activity)
         assertEquals(listOf("Holiday" to listOf("trip"), "Website" to listOf("site"), null to listOf("wrong")),
-            groups.sections(ChatGroup.Active).map { section -> section.project to section.rows.map { it.session.chatTitle } })
+            groups.sections(ChatGroup.Active, true).map { section -> section.project to section.rows.map { it.session.chatTitle } })
         again.file(mapOf("trip" to null, "old" to null, "wrong" to null))
         assertEquals(setOf("trip"), again.current.value.chats.keys)
     }
@@ -237,12 +238,14 @@ class ChatGroupsTest {
     }
 
     @Test
-    fun theListWalksVisibleGroupsInOrder() {
-        val sessions = listOf(chat("open", 60.0), chat("settled", 3600.0))
-        val marks = ServerMarks(chats = mapOf("settled" to ChatMark(settled = nowS)))
+    fun withoutGroupsEveryListIsFlatAndPreservesPinOrder() {
+        val sessions = listOf(chat("task", 5.0).copy(jobId = "j"), chat("loose", 30.0), chat("site", 20.0).copy(project = "Website"),
+            chat("shed", 10.0), chat("done", 50.0, pinned = true).copy(project = "Garden"), chat("late", 40.0))
+        val marks = ServerMarks(chats = mapOf("shed" to ChatMark(group = "Holiday"), "done" to ChatMark(settled = nowS), "late" to ChatMark(settled = nowS)))
         val groups = ChatGroups.arrange(sessions, marks, emptyMap(), now, ThreadSort.Activity)
-        assertEquals(listOf("open"), groups.visible(setOf(ChatGroup.Active)).map { it.session.id })
-        assertEquals(listOf("open", "settled"), groups.visible(ChatGroup.entries.toSet()).map { it.session.id })
+        assertEquals(listOf("task", "shed", "site", "loose"), groups.visible(ChatGroup.Active).map { it.session.id })
+        assertEquals(listOf("done", "late"), groups.visible(ChatGroup.Settled).map { it.session.id })
+        assertTrue(ChatGroup.entries.all { groups.sections(it, grouped = false).none { section -> section.headed } })
     }
 
     @Test

@@ -103,6 +103,15 @@ class InboxRowsTest {
         assertEquals(4, groups.values.flatten().size)
     }
 
+    @Test fun inboxAndSettledKeepPinnedChatsFirst() {
+        // As the engine lists them: pinned first, then by last activity.
+        val listed = listOf(chat.copy(id = "pinned", pinned = true, lastActive = 1.0), chat.copy(id = "new", lastActive = 9.0), chat.copy(id = "old", lastActive = 4.0))
+        val ids = listed.map { it.id }
+        assertEquals(ids, inboxRows(listed, emptyMap(), emptyMap()).getValue(InboxGroup.Inbox).map { it.id })
+        val marks = (ids + "unlisted").associateWith { settled }
+        assertEquals(ids + "unlisted", inboxRows(listed, marks, emptyMap()).getValue(InboxGroup.Settled).map { it.id })
+    }
+
     @Test fun aGroupIsStoredBesideTheOtherMarks() {
         val filed = mapOf("a" to settled).file(mapOf("a" to "Holiday", "old" to "Holiday", "out" to ""))
         assertEquals(filed, Json.decodeFromString<Marks>(Json.encodeToString(filed)))

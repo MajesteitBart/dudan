@@ -25,6 +25,7 @@ import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.Bookmark
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.outlined.MarkChatRead
 import androidx.compose.material.icons.outlined.MarkChatUnread
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.NotificationsOff
+import androidx.compose.material.icons.outlined.Pending
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Snooze
@@ -71,9 +73,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -96,8 +96,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -107,7 +110,6 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlinx.coroutines.launch
 import nl.bartvandermeeren.dudan.chat.ChatSection
 import nl.bartvandermeeren.dudan.chat.canFile
 import nl.bartvandermeeren.dudan.data.SessionSummary
@@ -128,6 +130,7 @@ import nl.bartvandermeeren.dudan.ui.GroupEdit
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.components.DudanMark
+import nl.bartvandermeeren.dudan.ui.components.DudanSwitch
 import nl.bartvandermeeren.dudan.ui.components.GlassDialog
 import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
 import nl.bartvandermeeren.dudan.ui.components.GlassMenuItem
@@ -144,7 +147,7 @@ import nl.bartvandermeeren.dudan.ui.theme.LocalHarness
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import org.jetbrains.compose.resources.stringResource
 
-/** The Fold sidebar: running chats, the inbox by project, the Snoozed and Settled folders, and the bottom bar. */
+/** The Fold sidebar: the inbox or the list opened instead of it, the rows that open Working, Snoozed and Settled, and the bottom bar. */
 @Composable
 fun Sidebar(
     docked: Boolean,
@@ -160,8 +163,8 @@ fun Sidebar(
     val groups by vm.allChats.collectAsState()
     val currentId by vm.currentId.collectAsState()
     val now by vm.now.collectAsState()
+    val grouped = vm.settings.collectAsState().value.groupChats
     val filter = vm.chatFilter
-    val shown = vm.visibleGroups("")
     Column(modifier.fillMaxHeight().background(Palette.Background)) {
         SidebarHeader(
             docked = docked,
@@ -190,34 +193,30 @@ fun Sidebar(
                 }
             }
         }
-        val entries = listEntries(groups, filter, shown, vm.toggledSections)
-        val list = rememberLazyListState()
-        val scope = rememberCoroutineScope()
-        LaunchedEffect(filter) { list.scrollToItem(0) }
+        val entries = listEntries(groups, vm.shownChats, grouped, vm.toggledSections)
+        // The inbox stays where it was while another list is open, and that one starts at its top.
+        val inboxList = rememberLazyListState()
+        val folderList = key(filter) { rememberLazyListState() }
+        val list = if (filter == null) inboxList else folderList
         LaunchedEffect(currentId) {
             val index = entries.indexOfFirst { it.key == currentId }
             if (index >= 0 && list.layoutInfo.visibleItemsInfo.none { it.key == currentId }) list.scrollToItem(index + 1)
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            LazyColumn(
+            key(filter) { LazyColumn(
                 state = list,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
             ) {
-                // The list holds on to its first row. With this one, a chat that starts working appears in view.
+                // The list holds on to its first row. With this one, a chat with news appears in view.
                 item(key = "top") { Spacer(Modifier.size(1.dp)) }
                 items(entries, key = { it.key }, contentType = { it::class }) { entry ->
-                    Box(Modifier.padding(start = if (entry.inFolder) 16.dp else 0.dp)) { when (entry) {
-                        is ListEntry.Heading -> GroupHeading(entry.group, entry.count)
-                        is ListEntry.Folder -> Folder(entry.group, entry.count, entry.group in vm.openFolders) {
-                            val opening = entry.group !in vm.openFolders
-                            vm.openFolders = if (opening) vm.openFolders + entry.group else vm.openFolders - entry.group
-                            // The folders close the list, so their chats open below the edge of the window.
-                            if (opening) scope.launch {
-                                repeat(2) { withFrameNanos { } }
-                                list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == entry.key }?.let { list.animateScrollToItem(it.index) }
-                            }
-                        }
+                    when (entry) {
+                        is ListEntry.Heading -> if (entry.group == ChatGroup.Active) {
+                            Text(stringResource(Res.string.inbox_name),
+                                Modifier.padding(start = 12.dp, top = 14.dp, bottom = 10.dp).semantics { heading() },
+                                color = Palette.TextSecondary, style = MaterialTheme.typography.labelLarge)
+                        } else FolderHeading(entry.group) { vm.chatFilter = null }
                         is ListEntry.Section -> SectionHeading(entry.section, entry.open, onEdit = entry.section.project?.let { { vm.groupEdit = GroupEdit(it) } }) {
                             vm.toggledSections = if (entry.key in vm.toggledSections) vm.toggledSections - entry.key else vm.toggledSections + entry.key
                         }
@@ -241,10 +240,21 @@ fun Sidebar(
                             now = now,
                             onClick = { onOpenSession(entry.row.session.id) },
                         )
-                    } }
+                    }
+                }
+            } }
+            VerticalScrollbar(rememberScrollbarAdapter(list), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+        }
+        val work by vm.work.collectAsState()
+        HorizontalDivider(color = Palette.Hairline)
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+            for (group in ChatGroup.entries - ChatGroup.Active) {
+                val rows = groups.rows(group)
+                if (group == ChatGroup.Working && rows.isEmpty() && group != filter) continue
+                Folder(group, rows, group == filter, approval = rows.any { work[it.session.id]?.state == WorkState.Approval }) {
+                    vm.chatFilter = group.takeIf { it != filter }
                 }
             }
-            VerticalScrollbar(rememberScrollbarAdapter(list), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
         }
         if (docked) SidebarTools(vm.screen, onNewChat, navigate)
     }
@@ -252,35 +262,22 @@ fun Sidebar(
 
 private sealed interface ListEntry {
     val key: String
-    val inFolder: Boolean get() = false
 
-    data class Heading(val group: ChatGroup, val count: Int) : ListEntry { override val key = "group:$group" }
-    data class Folder(val group: ChatGroup, val count: Int) : ListEntry { override val key = "folder:$group" }
-    data class Section(
-        override val key: String, val section: ChatSection<ChatRow>, val open: Boolean, override val inFolder: Boolean,
-    ) : ListEntry
+    data class Heading(val group: ChatGroup) : ListEntry { override val key = "group:$group" }
+    data class Section(override val key: String, val section: ChatSection<ChatRow>, val open: Boolean) : ListEntry
     data object Empty : ListEntry { override val key = "empty" }
-    data class Chat(val row: ChatRow, val filed: Boolean, override val inFolder: Boolean) : ListEntry { override val key get() = row.session.id }
+    data class Chat(val row: ChatRow, val filed: Boolean) : ListEntry { override val key get() = row.session.id }
 }
 
-/** Everything the list shows, top to bottom. Empty folders stay out unless [filter] asks for one. */
-private fun listEntries(groups: ChatGroups, filter: ChatGroup?, shown: Set<ChatGroup>, toggled: Set<String>): List<ListEntry> = buildList {
-    for (group in ChatGroup.entries) {
-        val rows = groups.rows(group)
-        if (filter != null && filter != group) continue
-        when {
-            filter != null || (group == ChatGroup.Working && rows.isNotEmpty()) ||
-                (group == ChatGroup.Active && groups.main != null) -> add(ListEntry.Heading(group, rows.size))
-            group != ChatGroup.Active && rows.isNotEmpty() -> add(ListEntry.Folder(group, rows.size))
-        }
-        if (group !in shown) continue
-        if (rows.isEmpty() && (filter != null || group == ChatGroup.Active)) add(ListEntry.Empty)
-        val inFolder = filter == null && (group == ChatGroup.Snoozed || group == ChatGroup.Settled)
-        for (section in groups.sections(group)) {
-            val open = section.isOpen(group, toggled)
-            if (section.headed) add(ListEntry.Section(section.keyIn(group), section, open, inFolder))
-            if (open) section.rows.mapTo(this) { ListEntry.Chat(it, group == ChatGroup.Active || group == ChatGroup.Settled, inFolder) }
-        }
+/** Everything the list shows, top to bottom. */
+private fun listEntries(groups: ChatGroups, shown: ChatGroup, grouped: Boolean, toggled: Set<String>): List<ListEntry> = buildList {
+    if (shown != ChatGroup.Active || groups.main != null) add(ListEntry.Heading(shown))
+    if (groups.rows(shown).isEmpty()) add(ListEntry.Empty)
+    val filed = grouped && (shown == ChatGroup.Active || shown == ChatGroup.Settled)
+    for (section in groups.sections(shown, grouped)) {
+        val open = section.isOpen(shown, toggled)
+        if (section.headed) add(ListEntry.Section(section.keyIn(shown), section, open))
+        if (open) section.rows.mapTo(this) { ListEntry.Chat(it, filed) }
     }
 }
 
@@ -352,6 +349,7 @@ private val ChatGroup.label
 private fun ChatListOptions(vm: MainViewModel, onActivity: () -> Unit, loading: Boolean) {
     var open by remember { mutableStateOf(false) }
     val prefs by vm.prefs.collectAsState()
+    val grouped = vm.settings.collectAsState().value.groupChats
     val label = stringResource(Res.string.desktop_chat_list_options)
     val accent = LocalAccent.current.soft
     Box {
@@ -361,11 +359,17 @@ private fun ChatListOptions(vm: MainViewModel, onActivity: () -> Unit, loading: 
                 label,
                 { open = true },
                 iconSize = 21.dp,
-                tint = if (vm.screen == Screen.Activity || vm.chatFilter != null) accent else Palette.Icon,
+                tint = if (vm.screen == Screen.Activity) accent else Palette.Icon,
             )
         }
         GlassDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            MenuEntry(Icons.Outlined.CreateNewFolder, stringResource(Res.string.group_new)) { open = false; vm.groupEdit = GroupEdit(null) }
+            DropdownMenuItem(
+                text = { Text(stringResource(Res.string.group_chats), color = Palette.TextPrimary) },
+                trailingIcon = { DudanSwitch(grouped) },
+                onClick = { open = false; vm.update { setGroupChats(!grouped) } },
+                modifier = Modifier.semantics { role = Role.Switch; toggleableState = ToggleableState(grouped) },
+            )
+            if (grouped) MenuEntry(Icons.Outlined.CreateNewFolder, stringResource(Res.string.group_new)) { open = false; vm.groupEdit = GroupEdit(null) }
             HorizontalDivider(color = Palette.Hairline)
             DropdownMenuItem(
                 text = { Text(stringResource(Res.string.desktop_refresh)) },
@@ -377,13 +381,6 @@ private fun ChatListOptions(vm: MainViewModel, onActivity: () -> Unit, loading: 
                 text = { Text(stringResource(Res.string.activity), color = Palette.TextPrimary) },
                 onClick = { open = false; onActivity() },
             )
-            listOf(null, ChatGroup.Active, ChatGroup.Snoozed, ChatGroup.Settled).forEach { group ->
-                DropdownMenuItem(
-                    text = { Text(stringResource(group?.label ?: Res.string.inbox_open_all), color = Palette.TextPrimary) },
-                    trailingIcon = { if (group == vm.chatFilter) Icon(Icons.Rounded.Check, null, tint = accent, modifier = Modifier.size(18.dp)) },
-                    onClick = { vm.chatFilter = group; open = false },
-                )
-            }
             HorizontalDivider(color = Palette.Hairline)
             Text(
                 stringResource(Res.string.desktop_sort),
@@ -406,37 +403,66 @@ private fun ChatListOptions(vm: MainViewModel, onActivity: () -> Unit, loading: 
     }
 }
 
+/** Names the open list and leads back to the inbox. */
 @Composable
-private fun GroupHeading(group: ChatGroup, count: Int) {
+private fun FolderHeading(group: ChatGroup, onBack: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 12.dp).semantics { heading() },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(stringResource(group.label), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = Palette.TextSecondary)
-        Text(count.toString(), style = MaterialTheme.typography.bodyMedium, color = LocalAccent.current.soft)
-    }
-}
-
-@Composable
-private fun Folder(group: ChatGroup, count: Int, open: Boolean, onClick: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(top = 6.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(role = Role.Button, onClick = onClick)
-            .semantics { selected = open }
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .clickable(role = Role.Button, onClickLabel = stringResource(Res.string.inbox_name), onClick = onBack)
+            .semantics { heading() }
             .heightIn(min = 44.dp).padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Icon(
-            if (group == ChatGroup.Snoozed) Icons.Outlined.Schedule else Icons.Rounded.Check,
-            null,
-            Modifier.size(19.dp),
-            tint = Palette.Icon,
+        Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, Modifier.size(19.dp), tint = Palette.Icon)
+        Text(stringResource(group.label), style = MaterialTheme.typography.labelLarge, color = Palette.TextSecondary)
+    }
+}
+
+/**
+ * The way to a list beside the inbox: how many chats it holds and whether one is new. Its place never changes.
+ * While chats run, the ring moves, and one that waits for the user says so, since its own row is out of sight.
+ */
+@Composable
+private fun Folder(group: ChatGroup, rows: List<ChatRow>, open: Boolean, approval: Boolean, onClick: () -> Unit) {
+    val accent = LocalAccent.current.soft
+    val unreadLabel = stringResource(Res.string.activity_new)
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (open) accent.copy(alpha = .14f) else Color.Transparent)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { selected = open }
+            .heightIn(min = 40.dp).padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(Modifier.size(19.dp), contentAlignment = Alignment.Center) {
+            if (group == ChatGroup.Working && rows.isNotEmpty()) CircularProgressIndicator(
+                Modifier.size(16.dp), color = if (approval) Accent.Amber.soft else accent, strokeWidth = 2.dp,
+            ) else Icon(
+                when (group) {
+                    ChatGroup.Working -> Icons.Outlined.Pending
+                    ChatGroup.Snoozed -> Icons.Outlined.Snooze
+                    else -> Icons.Rounded.Check
+                },
+                null,
+                tint = if (open) accent else Palette.Icon,
+            )
+        }
+        Text(stringResource(group.label), style = MaterialTheme.typography.titleSmall, color = if (open) accent else Palette.TextPrimary, maxLines = 1)
+        Text(
+            if (approval) stringResource(Res.string.activity_approval) else "",
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.bodyMedium,
+            color = Accent.Amber.soft,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
-        Text(stringResource(group.label), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = Palette.TextPrimary)
-        Text(count.toString(), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
-        Chevron(open)
+        if (rows.any { it.unread }) Box(
+            Modifier.size(8.dp).clip(CircleShape).background(accent).semantics { contentDescription = unreadLabel },
+        )
+        Text(rows.size.toString(), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary)
     }
 }
 
@@ -681,7 +707,9 @@ fun ChatMenu(
                             MenuEntry(Icons.Outlined.Snooze, stringResource(Res.string.desktop_snooze), more = true) { page = MenuPage.Snooze }
                         }
                     }
-                    if (session.canFile) MenuEntry(Icons.Outlined.Folder, stringResource(Res.string.group_move), more = true) { page = MenuPage.Group }
+                    if (session.canFile && vm.settings.collectAsState().value.groupChats) {
+                        MenuEntry(Icons.Outlined.Folder, stringResource(Res.string.group_move), more = true) { page = MenuPage.Group }
+                    }
                     MenuEntry(
                         if (mark?.saved == true) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
                         stringResource(if (mark?.saved == true) Res.string.activity_unsave else Res.string.activity_save),

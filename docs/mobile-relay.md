@@ -109,7 +109,7 @@ To rename chats from a paired device, add its ID to `DUDAN_RENAME_DEVICES` and r
 
 ### File chats under projects
 
-The local title model can also file each chat under one of your projects. Nothing leaves the private host and it uses no agent tokens. List each project with a few words on what belongs there, up to 20 projects and 3,000 characters in all:
+The local title model can also file each chat under one of your projects. The apps show the projects as headings when **Group chats** is on in the chat list’s menu. Nothing leaves the private host and it uses no agent tokens. List each project with a few words on what belongs there, up to 20 projects and 3,000 characters in all:
 
 ```json
 {

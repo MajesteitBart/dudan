@@ -39,7 +39,9 @@ For an approved public release, fill in what's new, then use the `gh release cre
 
 When Booper marks a session with `main_chat`, both apps keep it above **Working** and **Inbox**, even during filtering. It keeps its own unread and mute state. The server controls its title and position. Filing, snoozing, settling, deleting and bulk actions skip it. The main chat and message references are independent features.
 
-For ordinary chats, `chatSections` groups Inbox and Settled by project and scheduled task. A group you choose overrides the server's project. The app looks beyond the first page for chats in your groups. Sections and folders remember their open state until you restart.
+The inbox fills the space between the main chat and the fixed **Snoozed** and **Settled** rows. Tap a row to show that list in the same space. Tap again to return to the same place in the inbox. **Working** appears above those rows while chats are running. On short Android screens all three icons share one line, even when Working is empty. Snoozed chats appear in wake order.
+
+By default both clients show flat lists. Turn on **Group chats** to group Inbox and Settled by project or scheduled task. A group you choose overrides the server’s project. The app preserves saved groups when you turn grouping off.
 
 ## Reply to a message
 

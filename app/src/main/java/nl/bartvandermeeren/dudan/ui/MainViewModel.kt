@@ -129,10 +129,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Asks the chat list for the inbox, whatever list is open. */
+    internal var showInbox by mutableStateOf(false)
+
     /** The sheet that moves a chat to a group, or makes or changes one. */
     internal var groupSheet by mutableStateOf<GroupSheet?>(null)
 
     internal fun filing() = ChatFiling(marks.mapNotNull { (id, mark) -> mark.group?.let { id to it } }.toMap(), sessions.value.items)
+
+    internal fun groupChats(on: Boolean) {
+        viewModelScope.launch { settingsRepository.setGroupChats(on) }
+    }
 
     /** Stores what a [ChatFiling] wants changed, then says so with [done]. */
     internal fun fileChats(groups: Map<String, String?>, done: Notice? = null) {

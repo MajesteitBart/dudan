@@ -50,6 +50,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.chat.ChatFiling
 import nl.bartvandermeeren.dudan.chat.matchesWords
@@ -67,6 +68,7 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 
 @Composable
 internal fun GroupMenuItem(vm: MainViewModel, id: String, title: String, close: () -> Unit) {
+    if (vm.settings.collectAsStateWithLifecycle().value?.groupChats != true) return
     DropdownMenuItem(
         text = { Text(stringResource(R.string.group_move)) },
         leadingIcon = { Icon(Icons.Outlined.Folder, null) },

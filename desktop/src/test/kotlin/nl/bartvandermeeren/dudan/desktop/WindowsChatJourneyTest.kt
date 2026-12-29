@@ -12,6 +12,7 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
@@ -181,8 +182,7 @@ class WindowsChatJourneyTest {
             onAllNodesWithText("Autumn school break").onFirst().performClick()
             waitForText("Shall I put it in your calendar?")
             shot("windows-chat")
-            waitForListed("Snoozed")
-            onNodeWithText("Snoozed").performClick()
+            folder("Snoozed")
             waitForText(snoozed)
             shot("windows-snoozed")
             composer().performClick().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.K) } }
@@ -197,15 +197,14 @@ class WindowsChatJourneyTest {
             waitForText("Reopen", substring = false)
             onNodeWithText("Reopen").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.allChats.value.settled.isEmpty() }
-            onNodeWithContentDescription("Chat list options").performClick()
-            onAllNodesWithText("Snoozed").let { it[it.fetchSemanticsNodes().lastIndex].performClick() }
+            if (vm.chatFilter == null) folder("Snoozed")
             waitUntil(timeoutMillis = 5_000) { vm.chatFilter == ChatGroup.Snoozed }
             menu(snoozed, "Unsnooze")
             waitUntil(timeoutMillis = 5_000) { vm.allChats.value.snoozed.isEmpty() }
-            onNodeWithContentDescription("Chat list options").performClick()
-            onNodeWithText("All chats").performClick()
+            waitForText("No chats here")
+            folder("Snoozed")
             waitUntil(timeoutMillis = 5_000) { vm.chatFilter == null }
-            assertEquals(null, vm.chatFilter)
+            waitForListed(snoozed)
         } finally {
             first.cancel()
         }
@@ -263,12 +262,15 @@ class WindowsChatJourneyTest {
         Locale.setDefault(Locale.forLanguageTag("nl-NL"))
         val vm = MainViewModel(store, scope)
         setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
-        waitForListed("Geplande taken")
-        onNodeWithText("Gesnoozed").assertDoesNotExist()
+        waitUntil(timeoutMillis = 10_000) { vm.sessions.value.loadedOnce }
+        for (row in listOf("Bezig", "Gesnoozed", "Afgerond")) onNode(hasText(row, substring = false) and hasClickAction()).assertExists()
+        folder("Gesnoozed")
+        waitForText("Geen gesprekken")
+        folder("Gesnoozed")
+        onNodeWithText("Geplande taken").assertDoesNotExist()
         onNodeWithContentDescription("Opties voor chatlijst").performClick()
-        waitForText("Gesnoozed", substring = false)
-        waitForText("Afgerond", substring = false)
-        onNodeWithText("Alle gesprekken").performClick()
+        onNodeWithText("Gesprekken groeperen").performClick()
+        waitForListed("Geplande taken")
         onNodeWithText("Live instellen").performClick()
         waitForText("Dudan Live aanzetten")
         onNodeWithText("Start Live").assertDoesNotExist()

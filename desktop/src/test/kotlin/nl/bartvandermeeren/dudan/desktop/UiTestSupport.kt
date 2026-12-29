@@ -6,6 +6,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
@@ -14,6 +15,7 @@ import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -43,6 +45,10 @@ internal fun ComposeUiTest.section(name: String) {
     onNodeWithContentDescription("Menu").performClick()
     onNode(hasText(name) and hasAnyAncestor(isPopup())).performClick()
 }
+
+/** Opens Working, Snoozed or Settled from its row below the list, which stays in place whatever the list shows. */
+@OptIn(ExperimentalTestApi::class)
+internal fun ComposeUiTest.folder(name: String) = onAllNodes(hasText(name, substring = false) and hasClickAction()).onLast().performClick()
 
 /** Scrolls whichever lazy list holds a node matching [target] until that node is composed. */
 @OptIn(ExperimentalTestApi::class)

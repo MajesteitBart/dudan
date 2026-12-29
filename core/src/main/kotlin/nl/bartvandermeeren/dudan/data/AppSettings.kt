@@ -75,6 +75,8 @@ data class AppSettings(
     val wakePhrase: String = WakePhrase.DEFAULT,
     val speakReplies: Boolean = true,
     val showAllChannels: Boolean = false,
+    /** Divide the inbox and Settled into projects, the user's own groups and scheduled tasks. */
+    val groupChats: Boolean = false,
     /** Solid panels instead of frosted glass (see LocalReduceTransparency). */
     val reduceTransparency: Boolean = false,
     /** The name of the accent color (ui.theme.Accent). */

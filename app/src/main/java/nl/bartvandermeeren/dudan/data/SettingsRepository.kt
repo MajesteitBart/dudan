@@ -114,6 +114,7 @@ class SettingsRepository(private val context: Context) {
         val wakePhrase = stringPreferencesKey("wake_phrase")
         val speakReplies = booleanPreferencesKey("speak_replies")
         val showAllChannels = booleanPreferencesKey("show_all_channels")
+        val groupChats = booleanPreferencesKey("group_chats")
         val reduceTransparency = booleanPreferencesKey("reduce_transparency")
         val themeMode = stringPreferencesKey("theme_mode")
         val accent = stringPreferencesKey("accent")
@@ -181,6 +182,7 @@ class SettingsRepository(private val context: Context) {
             wakePhrase = this[Keys.wakePhrase]?.takeIf { it.isNotBlank() } ?: WakePhrase.DEFAULT,
             speakReplies = this[Keys.speakReplies] ?: true,
             showAllChannels = this[Keys.showAllChannels] ?: false,
+            groupChats = this[Keys.groupChats] ?: false,
             reduceTransparency = this[Keys.reduceTransparency] ?: false,
             accent = this[Keys.accent] ?: "Blue",
             themeMode = this[Keys.themeMode] ?: "dark",
@@ -239,6 +241,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun setWakePhrase(value: String) = context.dataStore.edit { it[Keys.wakePhrase] = value.trim() }
     suspend fun setSpeakReplies(value: Boolean) = context.dataStore.edit { it[Keys.speakReplies] = value }
     suspend fun setShowAllChannels(value: Boolean) = context.dataStore.edit { it[Keys.showAllChannels] = value }
+    suspend fun setGroupChats(value: Boolean) = context.dataStore.edit { it[Keys.groupChats] = value }
     suspend fun setReduceTransparency(value: Boolean) = context.dataStore.edit { it[Keys.reduceTransparency] = value }
     suspend fun setThemeMode(mode: String) = context.dataStore.edit { it[Keys.themeMode] = mode }
     internal val clarkAvatar = context.dataStore.data.map { ClarkAvatar.from(it[Keys.clarkAvatar]) }.distinctUntilChanged()

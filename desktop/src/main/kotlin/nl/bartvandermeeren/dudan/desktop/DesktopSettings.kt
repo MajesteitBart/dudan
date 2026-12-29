@@ -157,6 +157,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val sky: String = "Dusk",
         val uploadUrl: String = "",
         val showAllChannels: Boolean = false,
+        val groupChats: Boolean = false,
         // Rich replies, on as on the phone. A new key: versions before OpenUI was drawn here stored
         // richReplies = false without the user choosing it, and that stays ignored.
         val openUiReplies: Boolean = true,
@@ -251,6 +252,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
     suspend fun setUploadUrl(url: String) = edit { it.copy(uploadUrl = url.trim()) }
     suspend fun setReduceTransparency(value: Boolean) = edit { it.copy(reduceTransparency = value) }
     suspend fun setShowAllChannels(value: Boolean) = edit { it.copy(showAllChannels = value) }
+    suspend fun setGroupChats(value: Boolean) = edit { it.copy(groupChats = value) }
     /** Sets [action]'s combo; null is none. The default isn't saved, so a later version can change it. */
     suspend fun setShortcut(action: ShortcutAction, combo: KeyCombo?) = edit {
         val rest = it.shortcuts - action.id
@@ -305,6 +307,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
         sky = sky,
         uploadUrl = uploadUrl,
         showAllChannels = showAllChannels,
+        groupChats = groupChats,
         richReplies = openUiReplies,
         model = model.toChoice(null),
         assistantModel = assistantModel.toChoice(ReasoningEffort.Low),
