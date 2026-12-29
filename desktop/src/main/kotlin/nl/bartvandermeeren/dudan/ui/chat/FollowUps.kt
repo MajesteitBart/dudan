@@ -52,6 +52,7 @@ import nl.bartvandermeeren.dudan.chat.FollowUpQueue
 import nl.bartvandermeeren.dudan.chat.PreparedImage
 import nl.bartvandermeeren.dudan.chat.QueuedFollowUp
 import nl.bartvandermeeren.dudan.desktop.res.*
+import nl.bartvandermeeren.dudan.ui.components.quoteText
 import nl.bartvandermeeren.dudan.ui.components.GlassDialog
 import nl.bartvandermeeren.dudan.ui.components.rememberImageBitmap
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
@@ -312,7 +313,7 @@ private fun QueuedPhoto(photo: PreparedImage, side: Int) {
 private fun QueuedContent(items: List<QueuedFollowUp>, images: Map<String, PreparedImage>) {
     items.forEach { item ->
         item.quote?.let {
-            Text(it.excerpt, color = LocalAccent.current.soft, style = MaterialTheme.typography.bodyMedium,
+            Text(quoteText(it.excerpt, it.whole), color = LocalAccent.current.soft, style = MaterialTheme.typography.bodyMedium,
                 maxLines = 4, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 6.dp))
         }
         if (item.text.isNotBlank()) SelectionContainer { Text(item.text) }

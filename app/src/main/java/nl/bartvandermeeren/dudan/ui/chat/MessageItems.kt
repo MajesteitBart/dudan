@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -72,6 +73,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Rect
@@ -155,13 +158,30 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
             val accent = LocalAccent.current
             val link = accent.soft
             val titles = LocalThreadTitles.current
-            val styled = remember(message.text, skillSlugs, link, titles) {
-                highlightSkillTags(threadText(message.text, link, titles), skillSlugs, link)
+            val citation = remember(message.text, message.quote, message.quoteHidden) {
+                if (message.quote == null && !message.quoteHidden) LegacyCitation.parse(message.text) else null
+            }
+            val body = citation?.reply ?: message.text
+            val styled = remember(body, skillSlugs, link, titles) {
+                highlightSkillTags(threadText(body, link, titles), skillSlugs, link)
             }
             val bubble = if (LocalDark.current) accent.color.copy(alpha = 0.37f) else accent.soft.copy(alpha = 0.12f)
-            Box(Modifier.pane(UserBubbleShape, bubble)) {
+            Column(Modifier.pane(UserBubbleShape, bubble)) {
+                if (citation != null) SelectionContainer {
+                    // Cite captured the visible selection, including literal code and any filename.
+                    Text(
+                        threadText(citation.excerpt, link, titles),
+                        style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary,
+                        maxLines = if (long && !expanded) 4 else Int.MAX_VALUE,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)
+                            .drawBehind { drawLine(link, Offset.Zero, Offset(0f, size.height), 4.dp.toPx()) }
+                            .padding(start = 10.dp),
+                    )
+                }
                 Box(Modifier.animateContentSize()) {
-                    QuoteSelection(sourceId, styled.text, markdown = false, sourceRow = sourceId == message.id) {
+                    QuoteSelection(sourceId, if (citation == null) styled.text else message.text,
+                        markdown = false, sourceRow = sourceId == message.id) {
                         Text(
                             styled,
                             style = MaterialTheme.typography.bodyLarge,

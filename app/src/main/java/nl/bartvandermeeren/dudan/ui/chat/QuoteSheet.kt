@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import nl.bartvandermeeren.dudan.R
+import nl.bartvandermeeren.dudan.ui.components.quoteText
 import nl.bartvandermeeren.dudan.ui.components.GlassSheet
 import nl.bartvandermeeren.dudan.ui.components.copyToClipboard
 import nl.bartvandermeeren.dudan.ui.components.pane
@@ -62,7 +63,7 @@ internal fun QuoteChip(quote: DraftQuote, onClick: () -> Unit) {
                 Text(it, style = MaterialTheme.typography.labelSmall, color = Palette.TextSecondary,
                     maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
             }
-            Text(quote.excerpt, color = accent, style = MaterialTheme.typography.labelLarge,
+            Text(quoteText(quote.excerpt, quote.reference?.whole == true), color = accent, style = MaterialTheme.typography.labelLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (quote.comment.isNotBlank()) Text(quote.comment, color = Palette.TextPrimary,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -79,6 +80,7 @@ internal fun QuoteSheet(
     onGo: (() -> Unit)?,
 ) {
     val context = LocalContext.current
+    val excerpt = quoteText(quote.excerpt, quote.reference?.whole == true)
     GlassSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
             Text(quote.fileName ?: stringResource(R.string.quote), style = MaterialTheme.typography.titleLarge,
@@ -88,8 +90,8 @@ internal fun QuoteSheet(
                 Text(
                     buildAnnotatedString {
                         append(quote.before)
-                        withStyle(SpanStyle(color = Palette.TextPrimary, fontWeight = FontWeight.SemiBold)) {
-                            append(quote.excerpt)
+                        withStyle(SpanStyle(color = Palette.TextPrimary, fontWeight = if (quote.reference?.whole == true) null else FontWeight.SemiBold)) {
+                            append(excerpt)
                         }
                         append(quote.after)
                     },

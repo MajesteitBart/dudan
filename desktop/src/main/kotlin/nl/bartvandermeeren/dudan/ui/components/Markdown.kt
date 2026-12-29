@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.openui.OpenUiText
+import nl.bartvandermeeren.dudan.ui.chat.quoteInlines
 import nl.bartvandermeeren.dudan.ui.openui.OpenUiBlock
 import nl.bartvandermeeren.dudan.ui.theme.GoogleSansCode
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
@@ -179,6 +180,22 @@ private fun ListBlock(node: Node, ordered: Boolean, start: Int, style: TextStyle
                 }
             }
         }
+    }
+}
+
+/** Whole replies carry Markdown. Selections already contain the exact text the user saw. */
+@Composable
+internal fun quoteText(excerpt: String, whole: Boolean): AnnotatedString {
+    val link = LocalAccent.current.soft
+    return remember(excerpt, whole, link) {
+        if (!whole) return@remember AnnotatedString(excerpt)
+        val node = quoteInlines(markdownParser.parse(excerpt))
+        val styled = inlineString(node, link, Palette.InlineCode, emptyMap())
+        // A tap anywhere in the preview opens the original message, including on a link label.
+        val links = styled.getLinkAnnotations(0, styled.length).map {
+            AnnotatedString.Range(SpanStyle(color = link, textDecoration = TextDecoration.Underline), it.start, it.end)
+        }
+        AnnotatedString(styled.text, styled.spanStyles + links)
     }
 }
 

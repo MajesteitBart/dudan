@@ -51,6 +51,8 @@ For one sentence, select it and choose **Copy**, **Reply** or **New chat**. If t
 
 The app sends your instruction and the quote separately. A quoted skill tag stays in the quote. A reply waits for a busy chat to finish and gets its own turn. An existing chat saves the quote with its encrypted draft and checks the source again before restoring it. If access or the text has changed, remove the unavailable quote to continue.
 
+Whole-message quotes keep Markdown formatting in the composer, quote details, queue and sent reply. Tap anywhere on the reply card, including a link label, to return to the original message. Open the link there. Selected passages keep the text you selected. Both clients display older labelled **Cite** replies as a quote above your answer. The saved text stays intact.
+
 When you choose **New chat**, the first send creates an ordinary Inbox chat with the selected passage and your question. Its quote opens the source, including older messages outside the latest page. The source lists each linked chat by title. Servers without message references keep **Cite**, which inserts the selection into your message. [Returned Markdown files](outbound-attachments.md#read-and-cite-markdown) always use **Cite**.
 
 On older servers, the task shortcut stays under the answer. [Windows](windows.md#what-it-does) shows actions on hover or keyboard focus.

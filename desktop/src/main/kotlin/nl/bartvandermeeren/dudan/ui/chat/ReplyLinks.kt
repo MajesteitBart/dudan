@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import nl.bartvandermeeren.dudan.chat.UiMessage
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
+import nl.bartvandermeeren.dudan.ui.components.quoteText
 import nl.bartvandermeeren.dudan.ui.components.pane
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
@@ -94,7 +95,7 @@ internal fun ReplyLinks(
                 Icon(Icons.AutoMirrored.Outlined.Reply, null, tint = accent, modifier = Modifier.size(18.dp))
                 Column(Modifier.weight(1f)) {
                     Text(stringResource(Res.string.message_reply_source), style = MaterialTheme.typography.labelMedium, color = accent)
-                    Text(quote.excerpt, style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary,
+                    Text(quoteText(quote.excerpt, quote.whole), style = MaterialTheme.typography.bodyMedium, color = Palette.TextSecondary,
                         maxLines = 3, overflow = TextOverflow.Ellipsis)
                 }
             }

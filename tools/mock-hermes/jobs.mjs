@@ -432,7 +432,9 @@ function seedMorning(lang) {
   const en = lang === "en";
   const tasks = en ? ["Renew the studio lease", "Review the supplier quote"] : ["Verleng de studiohuur", "Bekijk de offerte"];
   const decision = en ? "Ship the update today?" : "Vandaag de update uitbrengen?";
-  const discovery = en ? "The rehearsal slot moved. Should I move the run-through?" : "De repetitie is verplaatst. Zal ik de doorloop verzetten?";
+  const discovery = en
+    ? "The **rehearsal slot** moved to *Friday*. [Check the time](https://example.org/schedule)"
+    : "De **repetitie** is verplaatst naar *vrijdag*. [Bekijk de tijd](https://example.org/schedule)";
   const evidence = en ? "The offline test failed on the last build." : "De offlinetest is mislukt in de laatste build.";
   const widget = ["### Dudan Today", ...tasks.map((task, i) => `- [${task}](https://app.todoist.com/app/task/demo-${i})`), `Clark: ${decision}`].join("\n");
   const now = Date.now();

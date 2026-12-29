@@ -19,6 +19,7 @@ import nl.bartvandermeeren.dudan.chat.FollowUpQueue
 import nl.bartvandermeeren.dudan.chat.SkillTags
 import nl.bartvandermeeren.dudan.data.SkillInfo
 import nl.bartvandermeeren.dudan.ui.chat.DraftQuote
+import nl.bartvandermeeren.dudan.ui.chat.LegacyCitation
 import nl.bartvandermeeren.dudan.voice.SpeechText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
@@ -26,6 +27,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DraftQuoteTest {
+    @Test fun recognizesOnlyLabelledCitationsWithoutChangingTheStoredReply() {
+        val quote = DraftQuote("one", "**Friday**\nSecond line")
+        for (label in listOf("Reply", "Antwoord")) {
+            val text = quote.withReply("Yes!\n\nMore", "Note", label)
+            assertEquals(LegacyCitation(quote.excerpt, "Yes!\n\nMore"), LegacyCitation.parse(text))
+        }
+        assertEquals(null, LegacyCitation.parse("> 4\n\nUnrelated"))
+        assertEquals(null, LegacyCitation.parse("> Friday\nOther text\n\nReply: Ok"))
+        assertEquals(null, LegacyCitation.parse("Review\n\nReply: Ok"))
+    }
+
     @Test fun copyAndCiteLeadEveryToolbarRefreshWithoutDroppingExternalActions() {
         val copy = TextContextMenuItem(TextContextMenuKeys.CopyKey, "Kopi\u00ebren") {}
         val cite = TextContextMenuItem(CiteKey, "Citeren") {}
@@ -141,6 +153,10 @@ class DraftQuoteTest {
         assertEquals(MessageQuote("morning", "brief-1", "One"), duplicate.reference)
         assertEquals(false, source.selection("One decision", visible).ambiguous)
         assertEquals(true, source.whole().reference?.whole)
+
+        val old = row.copy(role = Role.User, text = "> On Friday?\n\nReply: Friday works.")
+        val oldSource = checkNotNull(ReplySource.forMessage(true, "morning", old))
+        assertTrue(oldSource.selection("Friday", old.text).ambiguous)
     }
 
     @Test fun queuedAndSteeredQuotesKeepTheirTextWithoutRequestingQuotedSkills() {

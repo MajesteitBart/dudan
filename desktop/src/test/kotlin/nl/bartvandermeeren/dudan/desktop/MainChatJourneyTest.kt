@@ -2,7 +2,10 @@ package nl.bartvandermeeren.dudan.desktop
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import java.nio.file.Files
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
@@ -150,6 +153,7 @@ class MainChatJourneyTest {
         val language = label("en", "nl")
         val decision = label("Ship the update today?", "Vandaag de update uitbrengen?")
         val question = label("Which checks are still missing?", "Welke controles ontbreken nog?")
+        val rendered = label("The rehearsal slot moved to Friday. Check the time", "De repetitie is verplaatst naar vrijdag. Bekijk de tijd")
         val reply = label("What time is available?", "Hoe laat is er nog plek?")
         val back = label("Back to chat", "Terug naar chat")
         val vm = MainViewModel(store, scope)
@@ -174,10 +178,12 @@ class MainChatJourneyTest {
         // Back from an unsent whole-message reply restores the original draft and creates no chat.
         val before = runBlocking { reader.listSessions(null).map { it.id } }
         composer().performTextInput(reply)
-        action(discovery.text, label("Reply in new chat", "Antwoorden in nieuwe chat"))
+        action(rendered, label("Reply in new chat", "Antwoorden in nieuwe chat"))
         waitForText(back)
         assertEquals("", vm.composerText)
         assertEquals(discovery.text, vm.quoteFor(vm.currentId.value)?.excerpt)
+        waitForText(rendered, substring = false)
+        onNodeWithText(discovery.text).assertDoesNotExist()
         onNodeWithText(back).performClick()
         waitUntil(timeoutMillis = 5_000) { vm.currentId.value == main && vm.composerText == reply }
         assertEquals(before, runBlocking { reader.listSessions(null).map { it.id } })
@@ -220,7 +226,7 @@ class MainChatJourneyTest {
         // The later evidence is already visible. The earlier discovery must remain the reply target.
         nova.performClick()
         waitUntil(timeoutMillis = 5_000) { vm.currentId.value == main && vm.composerText == reply }
-        action(discovery.text, label("Reply", "Beantwoorden"))
+        action(rendered, label("Reply", "Beantwoorden"))
         val whole = MessageQuote(main, requireNotNull(discovery.serverId), discovery.text, whole = true)
         assertEquals(whole, vm.quoteFor(main)?.reference)
         shot("main-$language-reply")
@@ -229,5 +235,12 @@ class MainChatJourneyTest {
         val answer = saved(main).last { it.role == Role.User }
         assertEquals(reply, answer.text)
         assertEquals(whole, answer.quote)
+        val card = hasText(label("Replying to", "Antwoord op")) and hasText(rendered)
+        waitUntil(timeoutMillis = 10_000) { onAllNodes(card).fetchSemanticsNodes().isNotEmpty() }
+        val text = onNode(card).fetchSemanticsNode().config[SemanticsProperties.Text].single { it.text == rendered }
+        assertTrue(text.spanStyles.any { it.item.fontWeight == FontWeight.SemiBold })
+        assertTrue(text.spanStyles.any { it.item.fontStyle == FontStyle.Italic })
+        assertTrue(text.getLinkAnnotations(0, text.length).isEmpty())
+        shot("main-$language-citation")
     }
 }
