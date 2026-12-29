@@ -201,8 +201,7 @@ class WindowsChatJourneyTest {
             waitUntil(timeoutMillis = 5_000) { vm.chatFilter == ChatGroup.Snoozed }
             menu(snoozed, "Unsnooze")
             waitUntil(timeoutMillis = 5_000) { vm.allChats.value.snoozed.isEmpty() }
-            waitForText("No chats here")
-            folder("Snoozed")
+            onNodeWithText("No chats here").assertDoesNotExist()
             waitUntil(timeoutMillis = 5_000) { vm.chatFilter == null }
             waitForListed(snoozed)
         } finally {
@@ -263,10 +262,11 @@ class WindowsChatJourneyTest {
         val vm = MainViewModel(store, scope)
         setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
         waitUntil(timeoutMillis = 10_000) { vm.sessions.value.loadedOnce }
-        for (row in listOf("Bezig", "Gesnoozed", "Afgerond")) onNode(hasText(row, substring = false) and hasClickAction()).assertExists()
+        onNode(hasText("Bezig") and hasClickAction()).assertDoesNotExist()
+        for (row in listOf("Gesnoozed", "Afgerond")) onNode(hasText(row, substring = false) and hasClickAction()).assertExists()
         folder("Gesnoozed")
-        waitForText("Geen gesprekken")
-        folder("Gesnoozed")
+        onNodeWithText("Geen gesprekken").assertDoesNotExist()
+        assertEquals(null, vm.chatFilter)
         onNodeWithText("Geplande taken").assertDoesNotExist()
         onNodeWithContentDescription("Opties voor chatlijst").performClick()
         onNodeWithText("Gesprekken groeperen").performClick()

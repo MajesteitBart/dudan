@@ -1,5 +1,9 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -28,7 +32,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -37,6 +48,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
@@ -66,8 +78,11 @@ internal fun ReplyLinks(
         content()
         return
     }
-    val replies = ReplySource.forMessage(enabled, sessionId, message)?.let { source ->
-        MessageReplies(source) { draft, newChat -> vm.replyTo(draft, newChat, position()) }
+    val currentPosition by rememberUpdatedState(position)
+    val replies = remember(vm, sessionId, message) {
+        ReplySource.forMessage(enabled, sessionId, message)?.let { source ->
+            MessageReplies(source) { draft, newChat -> vm.replyTo(draft, newChat, currentPosition()) }
+        }
     }
     val reply = stringResource(R.string.message_reply_action)
     val newChat = stringResource(R.string.message_reply_new)
@@ -126,18 +141,57 @@ internal fun ReplyLinks(
     }
 }
 
+/** In units of the reply threshold. Follow the finger, then resist the pull beyond it. */
+internal fun replyTranslation(pull: Float): Float =
+    if (pull <= 1f) pull.coerceAtLeast(0f) else 1f + (pull - 1f) / (1f + 2f * (pull - 1f))
+
 @Composable
 private fun Modifier.swipeToReply(replies: MessageReplies): Modifier {
-    var offset by remember { mutableFloatStateOf(0f) }
+    var pull by remember { mutableFloatStateOf(0f) }
+    var touchY by remember { mutableFloatStateOf(0f) }
     val latest by rememberUpdatedState(replies)
-    return graphicsLayer { translationX = offset }.pointerInput(Unit) {
-        val threshold = 64.dp.toPx()
+    val haptics = LocalHapticFeedback.current
+    val accent = LocalAccent.current.soft
+    val arrow = rememberVectorPainter(Icons.AutoMirrored.Outlined.Reply)
+    val threshold = 64.dp
+    val displacement by animateFloatAsState(
+        targetValue = replyTranslation(pull),
+        animationSpec = if (pull > 0f) snap() else spring(dampingRatio = .8f, stiffness = Spring.StiffnessMediumLow),
+        label = "Reply return",
+    )
+    val emphasis by animateFloatAsState(
+        targetValue = if (pull >= 1f) 1f else 0f,
+        animationSpec = spring(dampingRatio = .65f, stiffness = Spring.StiffnessMedium),
+        label = "Reply ready",
+    )
+    return pointerInput(Unit) {
+        val distance = threshold.toPx()
         detectHorizontalDragGestures(
-            onDragCancel = { offset = 0f },
+            onDragStart = { touchY = it.y },
+            onDragCancel = { pull = 0f },
             onDragEnd = {
-                if (offset >= threshold) latest.whole(false)
-                offset = 0f
+                val reply = pull >= 1f
+                pull = 0f
+                if (reply) latest.whole(false)
             },
-        ) { _, delta -> offset = (offset + delta).coerceIn(0f, threshold * 1.25f) }
-    }
+        ) { _, delta ->
+            val next = (pull + delta / distance).coerceAtLeast(0f)
+            if (pull < 1f && next >= 1f) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            pull = next
+        }
+    }.drawWithContent {
+        val progress = displacement.coerceIn(0f, 1f)
+        if (progress > 0f) {
+            // Keep the cue near the finger, even on a brief taller than the viewport.
+            val radius = 19.dp.toPx() * progress * (1f + .12f * emphasis)
+            val margin = radius.coerceAtMost(size.height / 2)
+            val center = Offset(threshold.toPx() * displacement / 2, touchY.coerceIn(margin, size.height - margin))
+            drawCircle(accent.copy(alpha = (.12f + .14f * emphasis) * progress), radius, center)
+            val side = 1.15f * radius
+            translate(center.x - side / 2, center.y - side / 2) {
+                with(arrow) { draw(Size(side, side), alpha = progress, colorFilter = ColorFilter.tint(accent)) }
+            }
+        }
+        drawContent()
+    }.graphicsLayer { translationX = threshold.toPx() * displacement.coerceAtLeast(0f) }
 }

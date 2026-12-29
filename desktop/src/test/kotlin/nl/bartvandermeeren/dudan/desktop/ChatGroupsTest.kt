@@ -118,6 +118,10 @@ class ChatGroupsTest {
         assertEquals(null, groups.working.first().snoozedUntil)
         assertEquals(listOf("snoozedAndRunning", "running", "open"), groups.visible(ChatGroup.Active).map { it.session.id })
         assertEquals(groups.working, groups.visible(ChatGroup.Working))
+        val inbox = groups.visible(ChatGroup.Active)
+        assertEquals(inbox, groups.keyboardRows(ChatGroup.Working, "open", false, emptySet()))
+        assertEquals(inbox + groups.settled, groups.keyboardRows(ChatGroup.Settled, "open", false, emptySet()))
+        assertEquals(inbox + groups.snoozed + groups.settled, groups.keyboardRows(ChatGroup.Snoozed, "settled", false, emptySet()))
         assertEquals(listOf("snoozed"), groups.snoozed.map { it.session.id })
         assertEquals(listOf("settled"), groups.settled.map { it.session.id })
     }

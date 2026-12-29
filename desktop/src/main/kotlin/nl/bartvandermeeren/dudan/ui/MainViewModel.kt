@@ -569,9 +569,8 @@ class MainViewModel internal constructor(
     var focusSearch by mutableStateOf(false)
     val searchQuery = MutableStateFlow("")
     var searchOpen by mutableStateOf(false)
-    /** The list opened from its row at the bottom. Without one it's the inbox. */
+    /** The expanded folder at the foot of the inbox. */
     var chatFilter by mutableStateOf<ChatGroup?>(null)
-    val shownChats: ChatGroup get() = chatFilter ?: ChatGroup.Active
     var toggledSections by mutableStateOf(emptySet<String>())
 
     /** The group being made or changed. */
@@ -1450,7 +1449,7 @@ class MainViewModel internal constructor(
     }
 
     fun openNearby(step: Int) {
-        val rows = chatGroups.value.visible(shownChats, settings.value.groupChats, toggledSections)
+        val rows = chatGroups.value.keyboardRows(chatFilter, _currentId.value, settings.value.groupChats, toggledSections)
         if (rows.isEmpty()) return
         val index = rows.indexOfFirst { it.session.id == _currentId.value }
         val next = if (index < 0) (if (step > 0) 0 else rows.lastIndex) else (index + step).coerceIn(0, rows.lastIndex)

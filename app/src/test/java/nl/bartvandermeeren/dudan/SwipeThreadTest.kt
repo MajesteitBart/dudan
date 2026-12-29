@@ -1,6 +1,7 @@
 package nl.bartvandermeeren.dudan
 
 import nl.bartvandermeeren.dudan.ui.chat.SwipeOutcome
+import nl.bartvandermeeren.dudan.ui.chat.replyTranslation
 import nl.bartvandermeeren.dudan.ui.chat.resolveSwipeRelease
 import nl.bartvandermeeren.dudan.ui.chat.swipeMetrics
 import nl.bartvandermeeren.dudan.ui.chat.swipeVisuals
@@ -9,6 +10,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SwipeThreadTest {
+    @Test fun replyTracksTheFingerUntilArmedThenResistsOverpull() {
+        assertEquals(0f, replyTranslation(-1f), 0f)
+        for (pull in listOf(0f, .5f, 1f)) assertEquals(pull, replyTranslation(pull), 0f)
+        val over = replyTranslation(1.25f)
+        assertTrue(over > 1f && over < 1.25f)
+        assertTrue(replyTranslation(10f) > over && replyTranslation(10f) < 1.5f)
+    }
+
     @Test fun metricsKeepDistinctRevealAndFullSwipeThresholdsAcrossWidthsAndFontScales() {
         val cases = listOf(
             Triple(360f, 3f, 1.0f),   // standard phone / Fold cover

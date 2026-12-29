@@ -39,13 +39,13 @@ For an approved public release, fill in what's new, then use the `gh release cre
 
 When Booper marks a session with `main_chat`, both apps keep it above **Working** and **Inbox**, even during filtering. It keeps its own unread and mute state. The server controls its title and position. Filing, snoozing, settling, deleting and bulk actions skip it. The main chat and message references are independent features.
 
-The inbox fills the space between the main chat and the fixed **Snoozed** and **Settled** rows. Tap a row to show that list in the same space. Tap again to return to the same place in the inbox. **Working** appears above those rows while chats are running. On short Android screens all three icons share one line, even when Working is empty. Snoozed chats appear in wake order.
+The inbox fills the space between the main chat and the fixed **Snoozed** and **Settled** rows. Tap a folder to expand its chats below the heading. You can scroll the inbox and the expanded folder separately. Collapse the folder to keep only the current chat in view under its heading. Empty folders stay closed. **Working** appears above those rows while chats are running. On short Android screens all three icons share one line, even when Working is empty. Snoozed chats appear in wake order.
 
 By default both clients show flat lists. Turn on **Group chats** to group Inbox and Settled by project or scheduled task. A group you choose overrides the server’s project. The app preserves saved groups when you turn grouping off.
 
 ## Reply to a message
 
-On a connection that advertises `message_references`, swipe right on a completed message to reply to it. Tap an answer to reveal **Reply in new chat** and **More > Add to Todoist** alongside copy, share and read aloud. TalkBack exposes the actions without a tap. On a keyboard, focus a message and press Ctrl+R to reply or Ctrl+Shift+R to start a new chat.
+On a connection that advertises `message_references`, swipe a completed message to the right. When the arrow grows, release to quote the message in the composer. Slide back before releasing to cancel. Tap an answer to reveal **Reply in new chat** and **More > Add to Todoist** alongside copy, share and read aloud. TalkBack exposes the actions without a tap. On a keyboard, focus a message and press Ctrl+R to reply or Ctrl+Shift+R to start a new chat.
 
 For one sentence, select it and choose **Copy**, **Reply** or **New chat**. If the same words appear twice, select enough of the sentence to identify it. Tap the draft quote to review it, add a comment, go to the message or remove the quote. Back from an unsent new chat returns to your draft and place in the original conversation.
 

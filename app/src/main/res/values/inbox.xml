@@ -19,7 +19,6 @@
     <string name="inbox_tomorrow">Tomorrow at 09:00</string>
     <string name="inbox_monday">Next Monday at 09:00</string>
     <string name="inbox_until">Until %1$s</string>
-    <string name="inbox_empty_folder">No chats here</string>
     <string name="group_chats">Group chats</string>
     <string name="group_new">New group</string>
     <string name="group_edit">Edit group</string>

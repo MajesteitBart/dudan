@@ -117,7 +117,7 @@ class MainChatJourneyTest {
     }
 
     @Test
-    fun mainAndFolderButtonsStayPutWhenSwitchingLists() = runDesktopComposeUiTest(width = 1100, height = 640) {
+    fun emptyFoldersLeaveMainAndInboxInPlace() = runDesktopComposeUiTest(width = 1100, height = 640) {
         val vm = MainViewModel(store, scope)
         val overlay = OverlayHost()
         setContent { DudanRoot(vm, overlay, ChatHostActions({}, {}), shortcutTaken = false) }
@@ -135,7 +135,9 @@ class MainChatJourneyTest {
         assertTrue(initial[1] > 320f && initial[2] > initial[1])
         for (name in listOf(settled, snoozed)) {
             folder(name)
-            waitForText(label("No chats here", "Geen gesprekken"))
+            onNodeWithText("Inbox").assertIsDisplayed()
+            onNodeWithText(label("No chats here", "Geen gesprekken")).assertDoesNotExist()
+            assertEquals(null, vm.chatFilter)
             assertEquals(initial, positions())
         }
         folder(snoozed)

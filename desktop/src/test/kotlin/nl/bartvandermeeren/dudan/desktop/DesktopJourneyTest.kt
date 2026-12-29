@@ -5,6 +5,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
@@ -341,11 +342,22 @@ class DesktopJourneyTest {
             shot("journey-15-chat-list")
             folder("Settled")
             waitForListed("Drizzle schema for the inbox")
-            assertTrue("only settled chats", runCatching { scrollListTo(hasText("Office space in Amsterdam")) }.isFailure)
+            waitForListed("Office space in Amsterdam")
             shot("journey-15-settled")
+            val title = "Drizzle schema for the inbox"
+            onNodeWithText(title).performClick()
+            waitUntil(timeoutMillis = 5_000) { vm.currentId.value == vm.chatGroups.value.settled.single().session.id }
+            folder("Settled")
+            val selected = hasText(title) and isSelected()
+            onNode(selected).assertExists()
             folder("Snoozed")
             waitForListed("Autumn school break")
-            assertTrue("only snoozed chats", runCatching { scrollListTo(hasText("Drizzle schema for the inbox")) }.isFailure)
+            onNode(selected).assertExists()
+            shot("journey-15-collapsed-current")
+            waitForListed("Office space in Amsterdam")
+            onNodeWithText("Office space in Amsterdam").performClick()
+            waitUntil(timeoutMillis = 5_000) { vm.chatGroups.value.active.any { it.session.id == vm.currentId.value } }
+            onNodeWithText(title).assertDoesNotExist()
             folder("Snoozed")
             waitForListed("Office space in Amsterdam")
 
@@ -392,7 +404,7 @@ class DesktopJourneyTest {
             onNodeWithContentDescription("Back").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Chat }
             scrollListTo(hasText("Office space in Amsterdam"))
-            onNodeWithText("Office space in Amsterdam").performClick()
+            onNode(hasText("Office space in Amsterdam") and isSelected()).performClick()
             waitForText("Agent screen", substring = false, timeout = 15_000)
             composer().performClick()
             composer().performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.Equals) } }

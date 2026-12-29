@@ -81,6 +81,17 @@ data class ChatGroups(
         if (grouped && (group == ChatGroup.Active || group == ChatGroup.Settled)) chatSections(rows(group), { it.filed }) { it.session }
         else listOf(ChatSection(ChatSection.Kind.Other, null, false, rows(group)))
 
+    /** Expanding a folder adds its rows to the keyboard order. The current chat stays reachable after collapse. */
+    fun keyboardRows(folder: ChatGroup?, selected: String, grouped: Boolean, toggled: Set<String>): List<ChatRow> = buildList {
+        addAll(visible(ChatGroup.Active, grouped, toggled))
+        for (group in listOf(ChatGroup.Snoozed, ChatGroup.Settled)) {
+            for (section in sections(group, grouped)) {
+                val expanded = group == folder && section.isOpen(group, toggled)
+                for (row in section.rows) if (expanded || row.session.id == selected) add(row)
+            }
+        }
+    }
+
     /** Keep running chats in the inbox's keyboard order when a turn moves them into Working. */
     fun visible(group: ChatGroup, grouped: Boolean = false, toggled: Set<String> = emptySet()): List<ChatRow> =
         listOfNotNull(main) + (if (group == ChatGroup.Active) working else emptyList()) +
