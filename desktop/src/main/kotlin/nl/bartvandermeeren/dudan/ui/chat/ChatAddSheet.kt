@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.automirrored.outlined.StopScreenShare
@@ -42,6 +43,8 @@ import org.jetbrains.compose.resources.stringResource
 @Composable
 internal fun ChatAddSheet(
     onDismiss: () -> Unit,
+    hasSecrets: Boolean,
+    onSecret: (() -> Unit)?,
     actions: ChatHostActions,
     onLibrary: () -> Unit,
     onSkill: () -> Unit,
@@ -56,13 +59,18 @@ internal fun ChatAddSheet(
     }
     GlassSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Source(Icons.Outlined.PhotoLibrary, stringResource(Res.string.desktop_attach_images)) { choose(actions.onPickImages) }
-                Source(Icons.Outlined.ScreenshotMonitor, stringResource(Res.string.desktop_attach_screenshot)) { choose(actions.onScreenshot) }
-                Source(Icons.Outlined.AttachFile, stringResource(Res.string.attach_files)) { choose(actions.onPickFiles) }
+            if (!hasSecrets) {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Source(Icons.Outlined.PhotoLibrary, stringResource(Res.string.desktop_attach_images)) { choose(actions.onPickImages) }
+                    Source(Icons.Outlined.ScreenshotMonitor, stringResource(Res.string.desktop_attach_screenshot)) { choose(actions.onScreenshot) }
+                    Source(Icons.Outlined.AttachFile, stringResource(Res.string.attach_files)) { choose(actions.onPickFiles) }
+                }
+            }
+            if (onSecret != null) {
+                Action(Icons.Outlined.Lock, stringResource(Res.string.secret_add)) { choose(onSecret) }
             }
             if (onReplay != null) {
                 Action(Icons.Outlined.History, stringResource(Res.string.replay_minute)) { choose { onReplay(60) } }

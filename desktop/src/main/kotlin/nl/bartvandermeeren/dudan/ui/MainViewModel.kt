@@ -54,6 +54,7 @@ import nl.bartvandermeeren.dudan.chat.TurnOrigin
 import nl.bartvandermeeren.dudan.chat.libraryChats
 import nl.bartvandermeeren.dudan.chat.userMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.data.ChatSecret
 import nl.bartvandermeeren.dudan.data.FileRef
 import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.HermesApi
@@ -100,6 +101,7 @@ import nl.bartvandermeeren.dudan.ui.extras.PreferencePage
 import nl.bartvandermeeren.dudan.ui.chat.DraftQuote
 import nl.bartvandermeeren.dudan.ui.chat.MessagePosition
 import nl.bartvandermeeren.dudan.ui.chat.SavedReply
+import nl.bartvandermeeren.dudan.ui.chat.SecretDraft
 import nl.bartvandermeeren.dudan.ui.components.Attachment
 import nl.bartvandermeeren.dudan.ui.components.ImageCodec
 import nl.bartvandermeeren.dudan.ui.components.PickedFile
@@ -215,11 +217,21 @@ class MainViewModel internal constructor(
         .flatMapLatest { engine.conversation(it) }
         .stateIn(scope, SharingStarted.Eagerly, Conversation(_currentId.value, isNew = true))
 
+    internal var secretDraft by mutableStateOf<SecretDraft?>(null)
+        private set
+    internal var secretEditorOpen by mutableStateOf(false)
+
+    internal fun discardSecrets() {
+        secretEditorOpen = false
+        secretDraft = null
+    }
+
     private var destination by mutableStateOf(Screen.Chat)
     var screen: Screen
         get() = destination
         set(value) {
             browseTargets.returnToResults = false
+            if (value != Screen.Chat) discardSecrets()
             destination = value
         }
 
@@ -228,6 +240,11 @@ class MainViewModel internal constructor(
 
     internal fun updateQuote(sessionId: String, quote: DraftQuote?) {
         if (sessionId != _currentId.value) return
+        if (quote != null && (secretDraft?.containsValue(quote.comment) == true ||
+                secretDraft?.containsValue(quote.excerpt) == true)) {
+            _notices.trySend(Notice(Res.string.secret_public_error))
+            return
+        }
         val previous = quotes[sessionId]
         if (quote == null) quotes.remove(sessionId) else quotes[sessionId] = quote
         if (previous?.reference == null && previous?.unavailable != true && quote?.reference == null) return
@@ -265,6 +282,10 @@ class MainViewModel internal constructor(
     var composerText: String
         get() = draftText
         set(value) {
+            if (secretDraft?.containsValue(value) == true) {
+                _notices.trySend(Notice(Res.string.secret_public_error))
+                return
+            }
             draftText = value
             draftSave?.cancel()
             val id = _currentId.value
@@ -497,6 +518,7 @@ class MainViewModel internal constructor(
     }
 
     internal fun attachReplay(seconds: Int) {
+        if (rejectMixedDraft()) return
         val config = store.current()
         if (!canAttachReplay(config) || replay != null || preparingSend) return
         val generation = replayGeneration
@@ -717,6 +739,7 @@ class MainViewModel internal constructor(
             var previousServer: HermesApi.ServerConfig? = null
             var allChannels = false
             settings.collect { s ->
+                if (s.harness != Harness.Booper || !s.isConfigured) discardSecrets()
                 calls.connectionChanged(s.server.takeIf { s.isConfigured && s.harness == Harness.Booper })
                 if (previousServer != null && (previousServer != s.server || !canAttachReplay(s)) && replays.hasPins()) {
                     releaseReplays()
@@ -889,6 +912,7 @@ class MainViewModel internal constructor(
     private fun markSeen(session: SessionSummary) = marks.seen(session.id, session.lastActive.takeUnless { session.local })
 
     private fun clearAttachments() {
+        discardSecrets()
         draftGeneration++
         invalidateFreeze()
         removeReplay()
@@ -918,7 +942,70 @@ class MainViewModel internal constructor(
         scope.launch { engine.reviewBackground(sessionId, getString(Res.string.background_review_prompt)) }
     }
 
+    internal fun removeSecret(name: String) {
+        secretDraft = secretDraft?.remove(name)
+    }
+
+    private fun rejectMixedDraft(): Boolean {
+        if (secretDraft == null) return false
+        _notices.trySend(Notice(Res.string.secret_wait))
+        return true
+    }
+
+    private fun readyForSecret(id: String, config: AppSettings): Boolean =
+        id == _currentId.value && config.server == store.current().server && screen == Screen.Chat &&
+            engine.sessions.value.secretAttachments && !preparingSend && attachments.isEmpty() &&
+            replay == null && !calls.ongoing && store.current().harness == Harness.Booper &&
+            SecretDraft.canAttach(engine.conversation(id).value)
+
+    internal fun attachSecret(id: String, config: AppSettings, secret: ChatSecret) {
+        if (!readyForSecret(id, config)) {
+            _notices.trySend(Notice(Res.string.secret_wait))
+            return
+        }
+        val next = SecretDraft.attach(secretDraft, id, config.server, secret)
+        val quote = quotes[id]
+        if (next == null || next.containsValue(composerText) || next.containsValue(quote?.comment.orEmpty()) ||
+            next.containsValue(quote?.excerpt.orEmpty())) {
+            _notices.trySend(Notice(Res.string.secret_public_error))
+            return
+        }
+        secretDraft = next
+        focusComposer = true
+    }
+
+    /** Only an explicit composer send can consume the chips visible when Send was pressed. */
+    internal fun sendWithSecrets(id: String, config: AppSettings, draft: SecretDraft, noteLabel: String, replyLabel: String) {
+        if (draft !== secretDraft || !readyForSecret(id, config)) {
+            _notices.trySend(Notice(Res.string.secret_wait))
+            return
+        }
+        val quote = quotes[id]
+        if (quote?.unavailable == true || (quote?.reference != null && !engine.sessions.value.messageReferences)) {
+            _notices.trySend(Notice(Res.string.message_reply_missing))
+            return
+        }
+        val reply = composerText.trim()
+        if (reply.isEmpty() && quote?.comment.isNullOrBlank()) {
+            _notices.trySend(Notice(Res.string.secret_instruction))
+            return
+        }
+        val text = quote?.withReply(reply, noteLabel, replyLabel) ?: reply
+        stopReading()
+        val accepted = draft.submit(engine.conversation(id).value, config.server, text) { instruction, secrets ->
+            engine.send(id, instruction, quote = quote?.reference, secrets = secrets)
+        }
+        if (accepted) {
+            secretDraft = null
+            updateQuote(id, null)
+            composerText = ""
+        } else {
+            _notices.trySend(Notice(Res.string.secret_not_sent))
+        }
+    }
+
     fun send(textOverride: String? = null, mode: BusySendMode = BusySendMode.Steer) {
+        if (rejectMixedDraft()) return
         val sessionId = _currentId.value
         val quote = quotes[sessionId]
         val reference = quote?.reference
@@ -1104,6 +1191,7 @@ class MainViewModel internal constructor(
 
     /** Adds any files (picked, dropped, or pasted): images go to the model; other files upload to the server. */
     fun addFiles(files: List<File>) {
+        if (rejectMixedDraft()) return
         if (files.isEmpty()) return
         val room = (MAX_DRAFT_ATTACHMENTS - attachments.size).coerceAtLeast(0)
         if (files.size > room) _notices.trySend(Notice(Res.string.too_many_attachments, listOf(MAX_DRAFT_ATTACHMENTS)))
@@ -1246,6 +1334,7 @@ class MainViewModel internal constructor(
     }
 
     fun attachLater(sourceFile: File? = null, encode: suspend () -> PreparedImage?) {
+        if (rejectMixedDraft()) return
         val draft = draftGeneration
         encoding++
         scope.launch {
@@ -1279,6 +1368,7 @@ class MainViewModel internal constructor(
 
     /** Applies an edited photo from PhotoEditor to a draft thumbnail or adds a new copy from a sent/returned photo. */
     internal fun usePhoto(id: Long?, image: SkiaImage, prompt: String): Boolean {
+        if (rejectMixedDraft()) return false
         if (preparingSend) {
             _notices.trySend(Notice(Res.string.openui_busy))
             return false
@@ -1343,7 +1433,7 @@ class MainViewModel internal constructor(
     }
 
     internal fun wouldLoseDraft(): Boolean =
-        replay != null || freezingReplay || attachments.isNotEmpty() || (composerText.isNotBlank() && engine.conversation(_currentId.value).value.isNew)
+        secretDraft != null || replay != null || freezingReplay || attachments.isNotEmpty() || (composerText.isNotBlank() && engine.conversation(_currentId.value).value.isNew)
 
     internal fun startTaskEdit(draft: String): Boolean {
         if (preparingSend) {

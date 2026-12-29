@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import nl.bartvandermeeren.dudan.BuildConfig
 import nl.bartvandermeeren.dudan.assist.WakeWordService
 import nl.bartvandermeeren.dudan.chat.ChatEngine
 import nl.bartvandermeeren.dudan.device.PhoneControl
@@ -65,6 +66,7 @@ class AppContainer(context: Context) {
 
     internal val followUps = AndroidFollowUpStore(appContext)
     val engine = ChatEngine(api, appScope, skills = skillCatalog::skills, store = followUps,
+        allowDebugSecretLoopback = BuildConfig.DEBUG,
         kept = { ChatInbox(appContext).observe(PushWakes.accountOf(it)).first().grouped() }) { settings.current() }
 
     internal val work = engine.liveWork().stateIn(appScope, SharingStarted.Eagerly, emptyMap())

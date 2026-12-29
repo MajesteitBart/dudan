@@ -58,6 +58,10 @@ Wait for **Connected**, then speak. Calls use the Windows default microphone and
 
 **Stop sharing** keeps voice connected. **Mute** silences your microphone. Minimizing the window keeps the call running and billable. Click the phone again to bring it back, or mute and hang up from the tray icon's menu. **Hang up** in the call window ends the call and returns you to the chat. Hanging up from the tray leaves the app you're using in front. If a lookup needs a saved picture, review the image before sending it or continue without one.
 
+## Attach a secret
+
+In a supported Booper chat, choose **+** and **Add secret**. Only the name appears in the conversation. Closing to the tray clears any attached values. See [Attach a secret](development.md#attach-a-secret) for usage, expiry and the trust boundary. Use the same HTTPS connection or local tunnel as the chat.
+
 ## Attach a screen replay
 
 On Windows, connect to Booper directly or through the paired chat relay and enable **Rolling recording** in [Rukoo Voice](https://github.com/MajesteitBart/rukoo/tree/main/voice). Use a version that supports `replay.freeze` and `replay.text`. Live can stay off. Once the MCP connection below is configured, open **+** in a chat and choose **Screen replay · Last minute** or **Screen replay · Last 5 minutes**. Voice freezes the available frames at that moment, about one per second. The selection can include notifications and private windows on the recorded display.

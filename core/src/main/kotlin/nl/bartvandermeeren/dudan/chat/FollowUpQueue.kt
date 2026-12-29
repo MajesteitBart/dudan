@@ -67,6 +67,8 @@ data class FollowUpQueue(
     val runId: String? = null,
     val stopped: Boolean = false,
     val admitting: Batch? = null,
+    /** A restored run that used one-time attachments must stay read-only. No values are saved. */
+    val secretRun: Boolean = false,
 ) {
     val isEmpty: Boolean get() = items.isEmpty() && admitting == null
     val unresolved: Boolean get() = items.any { it.steeredRun != null }

@@ -243,7 +243,8 @@ internal fun startDesktop() {
         val pickTitle = stringResource(Res.string.desktop_pick_images)
         val pickFilesTitle = stringResource(Res.string.desktop_pick_files)
         fun hideToTray() {
-            // Closing keeps dudan in the tray, where the shortcut and replies still reach it.
+            // Closing keeps the window alive in the tray. Discard a pending one-use value now.
+            vm.discardSecrets()
             mainVisible = false
             if (!toldAboutTray) {
                 toldAboutTray = true
@@ -283,6 +284,10 @@ internal fun startDesktop() {
                 // Files and pictures dragged from Explorer go into the prompt bar.
                 window.dropTarget = DropTarget(window, DnDConstants.ACTION_COPY, object : DropTargetAdapter() {
                     override fun drop(event: DropTargetDropEvent) {
+                        if (vm.secretEditorOpen) {
+                            event.rejectDrop()
+                            return
+                        }
                         event.acceptDrop(DnDConstants.ACTION_COPY)
                         val files = runCatching { event.transferable.getTransferData(DataFlavor.javaFileListFlavor) as List<*> }.getOrDefault(emptyList<File>())
                         val dropped = files.filterIsInstance<File>().filter(File::isFile)
@@ -381,6 +386,8 @@ internal fun startDesktop() {
  */
 internal fun mainWindowKeys(event: KeyEvent, vm: MainViewModel, overlay: OverlayHost): Boolean {
     if (event.type != KeyEventType.KeyDown) return false
+    // Keep paste and editing keys inside the masked editor, away from global file and image handlers.
+    if (vm.secretEditorOpen) return event.key == Key.Escape && overlay.dismissTop()
     if (vm.recording != null) {
         vm.record(event.key.nativeKeyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed)
         return true

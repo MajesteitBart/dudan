@@ -59,6 +59,7 @@ These operator steps grant access to chats. Use a private directory outside the 
 | `DUDAN_UPLOAD_DEVICES` | Optional | Comma-separated device IDs from the registry that may upload files. Leave unset to disable uploads. |
 | `DUDAN_LIVE_DEVICE` | Optional | One enrolled device ID allowed to place billable Live calls on this profile. Off by default. |
 | `DUDAN_IMAGE_DEVICES` | Optional | Comma-separated device IDs allowed to send inline images. |
+| `DUDAN_SECRETS_DEVICES` | Optional | Comma-separated enrollment IDs allowed to [attach secrets](#secret-attachments). Empty by default. |
 | `DUDAN_DESKTOP_DEVICES` | Optional | Comma-separated device IDs allowed to view and take control of Agent Screen. |
 | `DUDAN_PRIVATE_WAKE` | For self-hosted delivery | Set to `1` for direct delivery over the paired HTTPS connection |
 | `DUDAN_FCM_FILE` | For Firebase only | Absolute path to the Firebase service account JSON |
@@ -94,6 +95,16 @@ node tools/edge-relay/devices.mjs "$DUDAN_ORIGIN" "$DUDAN_PAIR_FILE"
 The [enrollment tool](../tools/edge-relay/devices.mjs) creates a unique random device secret and a proof derived from the upstream key and device ID. [Android](../core/src/main/kotlin/nl/bartvandermeeren/dudan/data/HermesApi.kt) checks the paired origin and refuses redirects. The relay verifies both values before forwarding a request. A copied enrollment string grants the same access until revoked.
 
 To revoke access, remove the phone's ID from the registry and restart the relay. Rotating the upstream key requires enrolling every phone again. To roll back the route, disable the Caddy site, stop the tunnel and relay, and restore the phone's direct connection.
+
+### Secret attachments
+
+Set `channels.dudan.secretAttachments` to `true` on a private Booper profile with an owner sender, owner memory and a permitted local shell. Add each approved enrollment ID to `DUDAN_SECRETS_DEVICES` and restart the relay. Custom launchers pass an array of IDs as `secretDevices` to `relay`. The setting contains device IDs only. File upload, photo and Live permissions remain separate.
+
+The HTTPS edge terminates TLS, so it can read the values in transit. Use this feature only with a trusted edge and private host. Keep request bodies and headers out of logs, traces and diagnostic captures on both hosts. Put each value in **Add Secret**. The question, quote and attachment names can appear in the chat.
+
+The relay advertises `features.secret_attachments.version` as `1` only to approved devices when Booper advertises the same version. It checks upstream support again on every `POST /v1/secret-runs`. Each request needs an `Idempotency-Key` and one to four attachments with distinct names. A name starts with an uppercase ASCII letter and contains up to 48 uppercase letters, digits or underscores. Values must be nonblank, single-line text of at most 4,096 UTF-8 bytes each. Leading and trailing spaces are preserved.
+
+To check the setup, reconnect an approved device and an unapproved device. Only the approved one should offer **Add Secret**. Test with a disposable synthetic value. The relay returns the run ID, session ID, status and replay flag on acceptance. It stores just the two IDs for reply tracking. Remove the enrollment ID and restart the relay to disable future secret sends.
 
 ### Live calls
 

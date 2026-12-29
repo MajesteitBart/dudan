@@ -29,7 +29,8 @@ async function fixture(t, options = {}) {
   }
   const headers = phone();
   const other = phone();
-  const { files, tasks, skills, extended, settings, desktop, images, live, handler, named, renames, references, ...config } = options;
+  const { files, tasks, skills, extended, settings, desktop, images, live, handler, named, renames, references,
+    secretAccess, secretFeature, ...config } = options;
   let stored = Buffer.alloc(0);
   const sent = [], received = [];
   const run = { run_id: "r1", session_id: "s1", status: "running" };
@@ -78,10 +79,13 @@ async function fixture(t, options = {}) {
     if (req.url === "/v1/capabilities") return json({ features: { desktop: {
       supported: true, version: 1, transports: ["png-poll", "private"], control: true, endpoint: apiKey,
     }, live: { version: 1, transport: "webrtc", agent: "Robin", video: true, screen: true, confirmed_still: true, voices: ["marin", "cedar", {}, "bad!"], default_voice: "marin", private: apiKey },
-    message_references: references, private: apiKey }, endpoints: {
+    message_references: references, secret_attachments: secretFeature, private: apiKey }, endpoints: {
       skill: { method: "GET", path: "/v1/skills/{name}" },
       session_update: { method: "PATCH", path: "/api/sessions/{session_id}" },
       jobs: { method: "GET", path: "/api/jobs" }, runs: { method: "POST", path: "/v1/runs" },
+      // Even if upstream wrongly points secret sends at an ordinary endpoint, expose only the dedicated route.
+      secret_runs: { method: "POST", path: "/v1/runs" },
+      secret_alias: { method: "POST", path: "/v1/secret-runs" },
     } });
     if (req.url === "/v1/runs" || req.url === "/v1/runs/r1") return json(run);
     if (req.url === "/v1/runs/r1/steer") return json({ run_id: "r1", accepted: true });
@@ -102,6 +106,7 @@ async function fixture(t, options = {}) {
     liveDevice: live ? Object.keys(devices)[0] : undefined,
     desktopDevices: desktop ? Object.keys(devices).slice(0, 1) : [],
     imageDevices: images ? Object.keys(devices).slice(0, 1) : [],
+    secretDevices: secretAccess ? Object.keys(devices).slice(0, 1) : [],
     ...config,
   });
   const base = "http://127.0.0.1:" + await listen(app.server);
@@ -558,6 +563,149 @@ test("paired message references preserve keyed text and photo sends without gran
   assert.equal((await post(stream, { ...photo, reply_to: "worker" })).status, 400);
   assert.equal((await post(stream, { ...photo, message: "no photo" })).status, 400);
   assert.equal(received.length, 2);
+});
+
+const secretPath = "/v1/secret-runs";
+const marker = "synthetic_value_DO_NOT_MIRROR";
+const attachment = { name: "TEST_TOKEN", value: marker };
+const secretBody = { session_id: "s1", input: "Check the test service", secrets: [attachment] };
+const secretHeaders = { "content-type": "application/json", "idempotency-key": "test-key-1" };
+
+test("secret runs require their own enrollment permission and current upstream support", async t => {
+  const secretFeature = { version: 1, extra: marker };
+  const off = await fixture(t, { secretFeature, files: true, images: true, desktop: true, live: true });
+  const ordinary = await (await off.call("/v1/capabilities")).json();
+  assert.equal(ordinary.features.secret_attachments, undefined);
+  assert.equal(ordinary.endpoints.secret_runs, undefined);
+  assert.equal(ordinary.endpoints.secret_alias, undefined);
+  assert.equal((await off.call(secretPath, "POST", secretBody, { ...off.headers, ...secretHeaders })).status, 404);
+  assert.equal(off.received.length, 1);
+  const { call, headers, other, received } = await fixture(t, { secretAccess: true, secretFeature });
+  const caps = async auth => (await (await call("/v1/capabilities", "GET", undefined, auth)).json()).features;
+  const auth = { ...headers, ...secretHeaders };
+  assert.deepEqual(await caps(headers), { secret_attachments: { version: 1 } });
+  assert.deepEqual((await (await call("/v1/capabilities")).json()).endpoints.secret_runs, { method: "POST", path: secretPath });
+  assert.equal(await caps(other), undefined);
+  assert.equal((await call(secretPath, "POST", secretBody, { ...other, ...secretHeaders })).status, 404);
+  assert.equal((await call(secretPath, "POST", secretBody, secretHeaders)).status, 401);
+  assert.equal((await call(secretPath, "POST", secretBody, { ...auth, origin: "https://example.invalid" })).status, 404);
+  for (const method of ["GET", "DELETE", "PATCH", "OPTIONS"]) assert.equal((await call(secretPath, method)).status, 404);
+  for (const path of [secretPath + "/", secretPath + "/r1", "/v1/secret%2Druns"]) {
+    assert.equal((await call(path, "POST", secretBody, auth)).status, 404);
+  }
+  assert.equal((await call(secretPath + "?test=1", "POST", secretBody, auth)).status, 400);
+  assert.equal((await call(secretPath, "POST", secretBody, { ...auth, "content-type": "text/plain" })).status, 415);
+  assert.equal(received.length, 3);
+  for (const version of ["1", 2, undefined]) {
+    secretFeature.version = version;
+    assert.equal(await caps(headers), undefined);
+    assert.equal((await call(secretPath, "POST", secretBody, auth)).status, 404);
+  }
+  assert.ok(received.every(req => req.method === "GET" && req.url === "/v1/capabilities"));
+});
+
+test("secret runs validate names, UTF-8 byte lengths, request fields and the required retry key before forwarding", async t => {
+  const { call, headers, received } = await fixture(t, { secretAccess: true, secretFeature: { version: 1 } });
+  const post = (body, extra = {}) => call(secretPath, "POST", body, { ...headers, ...secretHeaders, ...extra });
+  assert.equal((await call(secretPath, "POST", secretBody, { ...headers, "content-type": "application/json" })).status, 400);
+  for (const key of ["", "two words", "a".repeat(256)]) {
+    assert.equal((await post(secretBody, { "idempotency-key": key })).status, 400);
+  }
+  const item = (name, value = marker) => [{ name, value }];
+  for (const secrets of [undefined, null, [], {}, [null], [attachment, attachment], Array.from("ABCDE", name => item(name)[0]),
+    [{ ...attachment, extra: true }], item(42), item("1BAD"), item("lowercase"), item("A".repeat(49)),
+    item("TEST", " \t "), item("TEST", "test\nvalue"), item("TEST", "test\rvalue"), item("TEST", "test\0value"),
+    item("TEST", null), item("TEST", "\ud800"), item("TEST", "é".repeat(2048) + "x")]) {
+    assert.equal((await post({ ...secretBody, secrets })).status, 400);
+  }
+  for (const extra of [{ reply_to: "worker" }, { quote: {} }, { session_id: "a/b" }, { input: null }]) {
+    assert.equal((await post({ ...secretBody, ...extra })).status, 400);
+  }
+  assert.equal(received.length, 0);
+});
+
+test("secret runs isolate values from prompts, other routes and retry metadata", async t => {
+  const { call, headers, received } = await fixture(t, { images: true, secretAccess: true, secretFeature: { version: 1 } });
+  const auth = { ...headers, ...secretHeaders };
+  for (const path of ["/v1/runs", "/v1/runs/r1/steer", "/api/sessions", "/api/sessions/s1/chat/stream"]) {
+    assert.equal((await call(path, "POST", secretBody, auth)).status, 400);
+  }
+  for (const extra of [{ session_id: marker }, { input: "check " + marker }, { instructions: marker }, { provider: marker },
+    { model_options: { nested: [marker] } }, { quote: { session_id: "s1", message_id: "3.1", excerpt: marker } }]) {
+    assert.equal((await call(secretPath, "POST", { ...secretBody, ...extra }, auth)).status, 400);
+  }
+  assert.equal((await call(secretPath, "POST", secretBody, { ...auth, "idempotency-key": marker })).status, 400);
+  const repeated = [attachment, { name: "PIN", value: "TOKEN" }];
+  assert.equal((await call(secretPath, "POST", { ...secretBody, secrets: repeated }, auth)).status, 400);
+  assert.equal(received.length, 0);
+  assert.equal((await call("/v1/runs", "POST", { session_id: "s1", input: "Ordinary" })).status, 200);
+  assert.equal(received.length, 1);
+});
+
+test("secret runs preserve exact attachments, quote and retry key, tracking only the confirmed IDs", async t => {
+  const sent = [];
+  const { call, headers, store, received } = await fixture(t, { secretAccess: true, secretFeature: { version: 1 },
+    references: { version: 1 }, handler: async (req, res, json) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      sent.push(JSON.parse(raw));
+      res.writeHead(202, { "x-private": marker, "set-cookie": marker });
+      json({ run_id: "r1", session_id: "s1", status: "queued", replayed: sent.length === 2, extra: marker, secrets: [attachment] });
+    } });
+  const request = { ...secretBody, instructions: "Only check availability", model: "test", provider: "example",
+    model_options: { effort: "medium" }, quote: { session_id: "s1", message_id: "10.1", excerpt: "Test service" },
+    secrets: [attachment, { name: "A", value: "  synthetic padding  " }, { name: "B2", value: "text\twith tab" },
+      { name: "C".repeat(48), value: "é".repeat(2048) }] };
+  const track = t.mock.method(store, "track");
+  for (const replayed of [false, true]) {
+    const response = await call(secretPath, "POST", request, { ...headers, ...secretHeaders });
+    assert.equal(response.status, 202);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("x-private"), null);
+    assert.equal(response.headers.get("set-cookie"), null);
+    assert.deepEqual(await response.json(), { run_id: "r1", session_id: "s1", status: "queued", replayed });
+    assert.deepEqual(sent.at(-1), request);
+    assert.equal(received.at(-1).url, secretPath);
+    assert.equal(received.at(-1).headers["cache-control"], "no-store");
+    assert.equal(received.at(-1).headers["idempotency-key"], "test-key-1");
+    assert.deepEqual(track.mock.calls.at(-1).arguments, ["r1", "s1"]);
+  }
+  assert.equal(store.active("s1"), "r1");
+  // The key, session, model instructions and run ID all happen to contain this digit.
+  const pin = { ...secretBody, instructions: "Use tool 1", secrets: [{ name: "PIN", value: "1" }] };
+  const response = await call(secretPath, "POST", pin, { ...headers, ...secretHeaders, "idempotency-key": "pin-1" });
+  assert.equal(response.status, 202);
+  assert.deepEqual(sent.at(-1), pin);
+});
+
+test("secret runs never forward redirects, echoed identifiers, malformed receipts, or upstream errors", async t => {
+  const receipt = { run_id: "r1", session_id: "s1", status: "queued", replayed: false };
+  const responses = [
+    [400, { error: { code: marker, message: marker } }], [503, marker], [307, marker], [200, receipt],
+    [202, { ...receipt, session_id: marker }], [202, { ...receipt, run_id: "r_" + marker }],
+    [202, { ...receipt, run_id: marker + "_suffix" }], [202, { ...receipt, run_id: "x".repeat(256) }],
+    [202, { ...receipt, status: marker }], [202, { ...receipt, replayed: marker }], [202, { ...receipt, run_id: [marker] }],
+    [202, { ...receipt, run_id: "invalid/id" }], [202, null],
+  ];
+  const logs = ["warn", "log", "error", "info"].map(name => t.mock.method(console, name, () => {}));
+  let upstream;
+  const { call, headers, received, store } = await fixture(t, { secretAccess: true, secretFeature: { version: 1 },
+    handler: async (req, res, json) => {
+      req.resume();
+      res.writeHead(upstream[0], { location: "/reflected/" + marker, "x-private": marker });
+      json(upstream[1]);
+    } });
+  const track = t.mock.method(store, "track");
+  for (upstream of responses) {
+    const response = await call(secretPath, "POST", secretBody, { ...headers, ...secretHeaders });
+    assert.equal(response.status, upstream[0] >= 400 ? upstream[0] : 502);
+    assert.equal(await response.text(), "");
+    assert.equal(response.headers.get("location"), null);
+    assert.equal(response.headers.get("x-private"), null);
+  }
+  assert.ok(received.every(req => req.url === secretPath || req.url === "/v1/capabilities"));
+  assert.equal(track.mock.callCount(), 0);
+  for (const log of logs) assert.equal(log.mock.callCount(), 0);
 });
 
 test("messages preserve a run started through another connection", async t => {

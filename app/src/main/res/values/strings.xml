@@ -109,6 +109,21 @@
     <string name="save">Save</string>
 
     <!-- Actions -->
+    <string name="secret_add">Add secret</string>
+    <string name="secret_attach">Attach</string>
+    <string name="secret_remove">Remove %1$s</string>
+    <string name="secret_value">Secret value</string>
+    <string name="secret_paste">Paste a value or NAME=value.</string>
+    <string name="secret_name">Public name</string>
+    <string name="secret_detail">Only the name appears in chat. The agent’s computer gets the value for a command on this request for up to 15 minutes. A command can copy or send it.</string>
+    <string name="secret_value_error">Use one nonempty line of up to 4096 bytes.</string>
+    <string name="secret_name_error">Start with a capital letter. Use up to 48 capital letters, digits or underscores.</string>
+    <string name="secret_duplicate">This name is already attached.</string>
+    <string name="secret_public_error">Keep secret values out of the name and message.</string>
+    <string name="secret_wait">Secrets need a text message in an idle chat. Remove them to use other attachments.</string>
+    <string name="secret_instruction">Write a request before sending a secret.</string>
+    <string name="secret_not_sent">Message not sent. Check the connection and remove any secret values from your text.</string>
+
     <string name="action_add">Add</string>
     <string name="action_send">Send</string>
     <string name="action_stop">Stop</string>

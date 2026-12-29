@@ -417,6 +417,7 @@ data class ServerCapabilities(
     val endpoints: Set<String>,
     val desktop: DesktopCapabilities? = null,
     val messageReferences: Boolean = false,
+    val secretAttachments: Boolean = false,
 ) {
     /** GET /v1/skills/{name}, which stock Hermes lacks; tools/hermes-patches adds it. */
     val readsSkills: Boolean get() = "skill" in endpoints
@@ -433,6 +434,7 @@ data class ServerCapabilities(
             endpoints = o?.get("endpoints").asObject()?.filterValues { it is JsonObject }?.keys.orEmpty(),
             desktop = DesktopCapabilities.from(o),
             messageReferences = o?.get("features").asObject()?.get("message_references").asObject()?.int("version") == 1,
+            secretAttachments = o?.get("features").asObject()?.get("secret_attachments").asObject()?.get("version") == JsonPrimitive(1),
         )
     }
 }
@@ -620,6 +622,7 @@ data class RunStatus(
     val pendingSteer: String? = null,
     val sessionId: String? = null,
     val steers: Map<String, Boolean>? = null,
+    val hasSecrets: Boolean = false,
 ) {
     val isTerminal: Boolean get() = status in setOf("completed", "failed", "cancelled", "interrupted")
     val outcome: RunOutcome

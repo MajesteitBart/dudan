@@ -103,6 +103,7 @@ fun GlassDialog(
     text: @Composable () -> Unit,
     confirmButton: @Composable () -> Unit,
     dismissButton: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(28.dp)
     Overlay(onDismissRequest) {
@@ -113,6 +114,7 @@ fun GlassDialog(
                 .background(Palette.SheetSolid)
                 .border(1.dp, Palette.Hairline, shape)
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}
+                .then(modifier)
                 .padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {

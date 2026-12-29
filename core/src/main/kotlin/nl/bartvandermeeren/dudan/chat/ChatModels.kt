@@ -78,6 +78,8 @@ data class UiMessage(
     val quote: MessageQuote? = null,
     val quoteHidden: Boolean = false,
     val linkedChats: List<LinkedChat> = emptyList(),
+    /** A one-use attachment cannot be recovered by pressing Retry on its public label. */
+    val hadSecrets: Boolean = false,
 ) {
     val isStreaming: Boolean get() = state == MessageState.Streaming
     val reviewsBackground: Boolean get() = review != null
@@ -144,7 +146,7 @@ data class Conversation(
         get() {
             val question = messages.indexOfLast { it.role == Role.User }
             if (question < 0) return null
-            if (messages[question].quoteHidden) return null
+            if (messages[question].quoteHidden || messages[question].hadSecrets) return null
             val answer = messages.subList(question + 1, messages.size).dropLastWhile { it.scheduled != null }.lastOrNull() ?: return null
             val retryable = answer.role == Role.Assistant && (answer.state == MessageState.Failed || answer.state == MessageState.Cancelled)
             return if (retryable) answer.id else null
@@ -166,4 +168,5 @@ data class SessionsState(
     val error: String? = null,
     val loadedOnce: Boolean = false,
     val messageReferences: Boolean = false,
+    val secretAttachments: Boolean = false,
 )

@@ -69,6 +69,7 @@ import nl.bartvandermeeren.dudan.chat.Role
 import nl.bartvandermeeren.dudan.chat.SkillTags
 import nl.bartvandermeeren.dudan.chat.UiMessage
 import nl.bartvandermeeren.dudan.data.AppSettings
+import nl.bartvandermeeren.dudan.data.Harness
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.data.DesktopState
 import nl.bartvandermeeren.dudan.data.SessionSummary
@@ -137,6 +138,20 @@ fun ChatPane(
     }
 
     val chatId = conversation.sessionId
+    val secretDraft = vm.secretDraft
+    val secretNames = secretDraft?.names.orEmpty()
+    val canAddSecret = settings.harness == Harness.Booper && sessions.secretAttachments && SecretDraft.canAttach(conversation) &&
+        vm.attachments.isEmpty() && !vm.preparingSend && vm.replay == null && !vm.calls.ongoing
+    if (vm.secretEditorOpen) {
+        SecretDialog(
+            draft = secretDraft,
+            onDismiss = { vm.secretEditorOpen = false },
+            onAttach = { secret ->
+                vm.secretEditorOpen = false
+                vm.attachSecret(chatId, settings, secret)
+            },
+        )
+    }
     val quote = vm.quoteFor(chatId)?.let {
         if (it.unavailable) it.copy(excerpt = stringResource(
             if (it.checking) Res.string.message_reply_checking else Res.string.message_reply_missing,
@@ -248,7 +263,7 @@ fun ChatPane(
 
         key(conversation.sessionId) {
             val canSteerRun = conversation.activeRunId != null && messages.lastOrNull()?.let { it.approval == null && !it.stopping } == true
-            val canSteerDraft = quote?.unavailable != true && quote?.reference == null && vm.replay == null && conversation.isBusy && canSteerRun &&
+            val canSteerDraft = secretDraft == null && quote?.unavailable != true && quote?.reference == null && vm.replay == null && conversation.isBusy && canSteerRun &&
                 !conversation.followUps.blocksSteer && conversation.followUpError == null &&
                 vm.attachments.none { it.file == null }
             FollowUpStrip(
@@ -286,7 +301,10 @@ fun ChatPane(
                     .padding(horizontal = 28.dp, vertical = 4.dp),
             )
             val replay = vm.replay
+            val noteLabel = stringResource(Res.string.quote_note)
+            val replyLabel = stringResource(Res.string.quote_reply)
             Composer(
+                secrets = secretDraft?.let { { SecretChips(it.names, vm::removeSecret) } },
                 text = vm.composerText,
                 quote = quote?.let { selected -> { QuoteChip(selected) { showQuote = true } } },
                 replay = when {
@@ -310,7 +328,7 @@ fun ChatPane(
                 },
                 freezingReplay = vm.freezingReplay,
                 iris = LocalDark.current && LocalAccent.current == Accent.Blue,
-                onTextChange = { vm.composerText = it },
+                onTextChange = { if (!vm.secretEditorOpen) vm.composerText = it },
                 onSelection = { vm.composerSelection = it },
                 placeholder = when {
                     replay != null && quote == null -> stringResource(Res.string.replay_question)
@@ -320,10 +338,13 @@ fun ChatPane(
                 attachments = vm.attachments,
                 onRemoveAttachment = vm::removeAttachment,
                 busy = conversation.isBusy || (vm.preparingSend && !vm.freezingReplay),
-                queueEnabled = replay == null && (conversation.isBusy || !conversation.followUps.isEmpty),
+                queueEnabled = secretDraft == null && replay == null && (conversation.isBusy || !conversation.followUps.isEmpty),
                 canSteer = canSteerDraft,
                 onAddClick = { showAddMenu = true },
-                onSend = { vm.send() },
+                onSend = {
+                    if (secretDraft != null) vm.sendWithSecrets(chatId, settings, secretDraft, noteLabel, replyLabel)
+                    else vm.send()
+                },
                 onQueue = { vm.send(mode = BusySendMode.Queue) },
                 onStop = { if (conversation.isBusy) confirmStop = true else vm.stop() },
                 modifier = Modifier
@@ -352,9 +373,11 @@ fun ChatPane(
 
     if (showAddMenu) {
         ChatAddSheet(
+            hasSecrets = secretDraft != null,
+            onSecret = if (canAddSecret && secretNames.size < SecretDraft.LIMIT) ({ vm.secretEditorOpen = true }) else null,
             onDismiss = { showAddMenu = false },
             actions = actions,
-            onReplay = if (vm.canAttachReplay(settings) && vm.replay == null && !vm.preparingSend) vm::attachReplay else null,
+            onReplay = if (secretDraft == null && vm.canAttachReplay(settings) && vm.replay == null && !vm.preparingSend) vm::attachReplay else null,
             onReleaseReplays = if (vm.hasSharedReplays()) vm::releaseReplays else null,
             onLibrary = { vm.screen = Screen.Library },
             onSkill = {

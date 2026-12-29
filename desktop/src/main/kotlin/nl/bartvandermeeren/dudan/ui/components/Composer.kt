@@ -131,6 +131,7 @@ fun Composer(
     focusRequester: FocusRequester? = null,
     modelPicker: (@Composable () -> Unit)? = null,
     quote: (@Composable () -> Unit)? = null,
+    secrets: (@Composable () -> Unit)? = null,
     replay: (@Composable () -> Unit)? = null,
     freezingReplay: Boolean = false,
     onRetryAttachment: (Attachment) -> Unit = {},
@@ -190,11 +191,12 @@ fun Composer(
     }
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (quote != null || replay != null || attachments.isNotEmpty() || suggestions.isNotEmpty()) {
+        if (secrets != null || quote != null || replay != null || attachments.isNotEmpty() || suggestions.isNotEmpty()) {
             Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (suggestions.isNotEmpty()) {
                     SkillSuggestions(suggestions, onPick = ::pickSkill)
                 }
+                secrets?.invoke()
                 quote?.invoke()
                 replay?.invoke()
                 if (attachments.isNotEmpty()) {

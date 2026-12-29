@@ -28,6 +28,7 @@
 // MOCK_PROJECTS=1 adds a fuller chat list, filed under projects the way the relay files chats.
 // MOCK_MORNING=1 enables Booper jobs, a main chat, private widget refresh, previous job chat and
 // structured replies. Use MOCK_HOST=127.0.0.1 and MOCK_LANG=en for MainChatJourneyTest.
+// MOCK_SECRETS=1 runs SecretJourneyTest locally. The mock accepts only the test's synthetic value.
 // From the Android emulator the host is http://10.0.2.2:<port>.
 
 import http from "node:http";
@@ -42,7 +43,11 @@ import { CLARK, MAIN, MORNING, handleJobs, jobEndpoints, seedJobs, setResultSink
 
 const PORT = Number(process.argv[2] ?? 8642);
 const UPLOAD_PORT = Number(process.argv[3] ?? 8645);
-const HOST = process.env.MOCK_HOST ?? (MORNING ? "127.0.0.1" : "0.0.0.0");
+const SECRETS = process.env.MOCK_SECRETS === "1";
+const TEST_VALUE = "dudan-synthetic-secret-7421";
+const HOST = process.env.MOCK_HOST ?? (MORNING || SECRETS ? "127.0.0.1" : "0.0.0.0");
+if (SECRETS && !["127.0.0.1", "::1"].includes(HOST)) throw new Error("The secret fixture requires loopback.");
+const secretKeys = new Map(); // Idempotency-Key -> run id and digest of public fields
 const followUpAttempts = new Set();
 const streamKeys = new Map(); // Idempotency-Key -> run id of a photo turn
 const KEY = process.env.MOCK_KEY ?? "dev-key-dudan-0000000000";
@@ -130,6 +135,14 @@ function seed() {
     ],
   });
   if (DESKTOP) sessions.set(DESKTOP_SESSION, seedDesktopConversation(LANG, rowId, t));
+  if (SECRETS) {
+    const id = "dudan_secret_test";
+    sessions.set(id, {
+      meta: { id, source: "dudan", title: LANG === "en" ? "Check the connection" : "Verbinding controleren",
+        started_at: t, last_active: t, pinned: false, message_count: 1 },
+      messages: [{ id: rowId(), role: "assistant", content: LANG === "en" ? "Ready for the test." : "Klaar voor de test.", timestamp: t }],
+    });
+  }
   if (process.env.MOCK_PROJECTS === "1") seedProjects(t);
 }
 
@@ -360,6 +373,34 @@ function transcriptRow({ links, quote, ...row }) {
   return row;
 }
 
+// Never pass a request containing values to the scripted agent, event log or replay cache.
+function syntheticSecretNames(body) {
+  const secrets = body?.secrets;
+  if (!Array.isArray(secrets) || secrets.length < 1 || secrets.length > 4) return null;
+  delete body.secrets;
+  if (typeof body.input !== "string") return null;
+  const names = new Set();
+  for (const secret of secrets) {
+    if (!secret || Object.keys(secret).length !== 2 || typeof secret.name !== "string" ||
+        !/^[A-Z][A-Z0-9_]{0,47}$/.test(secret.name) || names.has(secret.name) || secret.value !== TEST_VALUE) return null;
+    names.add(secret.name);
+  }
+  return [...names];
+}
+
+function validPublicTurn(body) {
+  return body && body.secrets === undefined && (!SECRETS || !JSON.stringify(body).includes(TEST_VALUE));
+}
+
+async function secretReceipt(session, input, quote, names, emit) {
+  const output = (LANG === "en" ? "Test attachment received: " : "Testbijlage ontvangen: ") + names.join(", ");
+  session.messages.push({ id: rowId(), role: "user", content: input, timestamp: now(), quote });
+  await streamText(output, emit);
+  session.messages.push({ id: rowId(), role: "assistant", content: output, timestamp: now() });
+  touch(session);
+  return { status: "completed", output };
+}
+
 // Runs the scripted agent turn, calling emit(name, payload) for every event.
 async function agentTurn(session, input, emit, control, instructions, quote) {
   const question = textOf(input);
@@ -536,6 +577,7 @@ const server = http.createServer(async (req, res) => {
       ...jobEndpoints(),
     };
     const features = { run_submission: true, ...desktopFeature() };
+    if (SECRETS) features.secret_attachments = { version: 1 };
     if (MORNING) {
       features.main_chat = { version: 1, ...MAIN };
       features.message_references = { version: 1 };
@@ -646,17 +688,18 @@ const server = http.createServer(async (req, res) => {
       const order = url.searchParams.get("order") ?? (explicit === null ? "latest" : "oldest");
       const end = Math.max(s.messages.length - offset, 0);
       let data = order === "latest" ? s.messages.slice(Math.max(end - limit, 0), end) : s.messages.slice(offset, offset + limit);
-      if (MORNING && url.searchParams.has("around")) {
+      if ((MORNING || SECRETS) && url.searchParams.has("around")) {
         const index = s.messages.findIndex((m) => String(m.id) === url.searchParams.get("around"));
         if (index < 0) return send(res, 404, { error: { message: "Message unavailable" } });
         const start = Math.max(0, index - Math.floor(limit / 2));
         data = s.messages.slice(start, start + limit);
       }
-      if (MORNING) data = data.map(transcriptRow);
+      if (MORNING || SECRETS) data = data.map(transcriptRow);
       return send(res, 200, { object: "list", session_id: s.meta.id, data, pagination: { limit, offset, order, returned: data.length } });
     }
     if (parts[3] === "chat" && parts[4] === "stream") {
       const body = await readBody(req);
+      if (!validPublicTurn(body)) return send(res, 400, { error: { message: "Invalid request" } });
       // Like Clark, a repeated key streams the turn it admitted. Stock Hermes would start another.
       const key = req.headers["idempotency-key"];
       const admitted = key && streamKeys.get(key);
@@ -697,19 +740,32 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  if (path === "/v1/runs" && req.method === "POST") {
+  const secretRun = SECRETS && path === "/v1/secret-runs";
+  if ((path === "/v1/runs" || secretRun) && req.method === "POST") {
     const body = await readBody(req);
     const key = req.headers["idempotency-key"];
+    const names = secretRun ? syntheticSecretNames(body) : null;
+    if (secretRun && (!key?.trim() || !names)) {
+      return send(res, 400, { error: { message: "Expected the synthetic test attachment and an idempotency key." } });
+    }
+    if (!validPublicTurn(body)) return send(res, 400, { error: { message: "Invalid request" } });
+    const digest = secretRun && createHash("sha256").update(JSON.stringify([body, names])).digest("hex");
+    const prior = secretRun && secretKeys.get(key);
+    if (prior) {
+      if (digest !== prior.digest) return send(res, 409, { error: { message: "Request changed" } });
+      return send(res, 202, { run_id: prior.id, session_id: body.session_id, status: runs.get(prior.id).status, replayed: true });
+    }
     if (process.env.MOCK_FAIL_FOLLOWUP === "1" && key?.startsWith("followup-") && !followUpAttempts.has(key)) {
       followUpAttempts.add(key);
       return send(res, 503, { error: { message: "Synthetic admission failure" } });
     }
     const s = sessions.get(body.session_id);
     if (!s) return send(res, 404, { error: { message: "Session not found" } });
-    const quote = MORNING ? body.quote : undefined;
+    const quote = MORNING || secretRun ? body.quote : undefined;
     if (!acceptQuote(s, quote)) return send(res, 400, { error: { message: "Invalid message reference" } });
-    console.log("  run", body.session_id, "model:", body.provider ?? "-", body.model ?? "(server default)", JSON.stringify(body.model_options ?? {}));
+    if (!secretRun) console.log("  run", body.session_id, "model:", body.provider ?? "-", body.model ?? "(server default)", JSON.stringify(body.model_options ?? {}));
     const runId = `run_${randomUUID().replace(/-/g, "")}`;
+    if (secretRun) secretKeys.set(key, { id: runId, digest });
     const run = { status: "running", output: null, error: null, events: [], listeners: new Set(), control: { stopped: false } };
     runs.set(runId, run);
     const emit = (name, payload) => {
@@ -719,13 +775,15 @@ const server = http.createServer(async (req, res) => {
     };
     (async () => {
       await sleep(Number(process.env.MOCK_RUN_DELAY_MS ?? 300));
-      const result = await agentTurn(s, body.input, emit, run.control, body.instructions, quote);
+      const result = secretRun
+        ? await secretReceipt(s, body.input, quote, names, emit)
+        : await agentTurn(s, body.input, emit, run.control, body.instructions, quote);
       run.status = result.status;
       run.output = result.output ?? null;
       emit(`run.${result.status}`, { output: result.output ?? "" });
       for (const l of run.listeners) l(null);
     })();
-    return send(res, 202, { run_id: runId, status: "started" });
+    return send(res, 202, { run_id: runId, status: secretRun ? "queued" : "started", ...(secretRun ? { session_id: body.session_id, replayed: false } : {}) });
   }
   if (parts[0] === "v1" && parts[1] === "runs" && parts[2]) {
     const run = runs.get(parts[2]);
@@ -744,7 +802,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (parts[3] === "steer" && req.method === "POST") {
       const key = req.headers["idempotency-key"];
-      const { input } = await readBody(req);
+      const body = await readBody(req);
+      if (!validPublicTurn(body)) return send(res, 400, { error: { message: "Invalid request" } });
+      const { input } = body;
       run.steers ??= new Map();
       if (run.steers.has(key)) return send(res, 200, { ...run.steers.get(key), replayed: true });
       if (run.status !== "running" || input.startsWith("Wait ")) {

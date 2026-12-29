@@ -43,6 +43,14 @@ The inbox fills the space between the main chat and the fixed **Snoozed** and **
 
 By default both clients show flat lists. Turn on **Group chats** to group Inbox and Settled by project or scheduled task. A group you choose overrides the server’s project. The app preserves saved groups when you turn grouping off.
 
+## Attach a secret
+
+In an idle Booper chat, select **+** and **Add secret**. Paste a single-line value into the masked field and give it a public name, or paste a complete `NAME=value` assignment there. Check the name before attaching. You can remove a name before sending. Write a separate instruction saying where to use the secret. The chat shows the public names. Changing chats or closing the editor discards unsent values.
+
+This option requires a trusted [connection and device](mobile-relay.md#secret-attachments). The relay, agent host and the command you authorize can read the value. Each value is available for one command and expires within 15 minutes of admission or on a server restart. If a send is interrupted, check the chat before attaching again. Dudan never queues a secret for automatic resubmission.
+
+For an isolated test, set `MOCK_SECRETS=1` on the local mock and paste `DEMO_TOKEN=dudan-synthetic-secret-7421` into the masked field. This is the only test assignment the mock accepts. Android debug builds allow the emulator host address. Release builds require HTTPS or a loopback connection.
+
 ## Reply to a message
 
 On a connection that advertises `message_references`, swipe a completed message to the right. When the arrow grows, release to quote the message in the composer. Slide back before releasing to cancel. Tap an answer to reveal **Reply in new chat** and **More > Add to Todoist** alongside copy, share and read aloud. TalkBack exposes the actions without a tap. On a keyboard, focus a message and press Ctrl+R to reply or Ctrl+Shift+R to start a new chat.

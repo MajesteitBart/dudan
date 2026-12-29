@@ -419,7 +419,6 @@ private fun Folder(group: InboxGroup, rows: List<InboxRow>, open: Boolean, compa
     Row(
         modifier
             .clip(RoundedCornerShape(16.dp))
-            .background(if (open) accent.copy(alpha = .14f) else Color.Transparent)
             .clickable(enabled = rows.isNotEmpty(), role = Role.Button, onClick = onClick)
             .semantics {
                 selected = open
@@ -436,10 +435,10 @@ private fun Folder(group: InboxGroup, rows: List<InboxRow>, open: Boolean, compa
                 InboxGroup.Active -> Icons.Outlined.Pending
                 InboxGroup.Snoozed -> Icons.Outlined.Snooze
                 else -> Icons.Rounded.Check
-            }, null, tint = if (open) accent else Palette.Icon)
+            }, null, tint = if (compact && open) accent else Palette.Icon)
         }
         if (!compact) {
-            Text(name, color = if (open) accent else Palette.TextPrimary, style = MaterialTheme.typography.titleSmall, maxLines = 1)
+            Text(name, color = Palette.TextPrimary, style = MaterialTheme.typography.titleSmall, maxLines = 1)
             Text(status, Modifier.weight(1f), color = Accent.Amber.soft, style = MaterialTheme.typography.bodyMedium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }

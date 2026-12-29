@@ -105,7 +105,7 @@ fun Composer(
     queueEnabled: Boolean = false,
     canSteer: Boolean = false,
     onAddClick: () -> Unit,
-    onMicClick: () -> Unit,
+    onMicClick: (() -> Unit)?,
     onStopListening: () -> Unit,
     onSend: () -> Unit,
     onQueue: (() -> Unit)? = null,
@@ -122,6 +122,7 @@ fun Composer(
     skills: List<SkillInfo> = emptyList(),
     iris: Boolean = false,
     quote: (@Composable () -> Unit)? = null,
+    secrets: (@Composable () -> Unit)? = null,
 ) {
     // Save only the caret. The view model owns the draft and keeps it scoped to its session.
     // Review starts at the requested operation, even when a long quoted title follows.
@@ -153,6 +154,7 @@ fun Composer(
     val surface = if (LocalReduceTransparency.current) solidColor else containerColor.compositeOver(containerWash)
     var focused by remember { mutableStateOf(false) }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        secrets?.invoke()
         quote?.invoke()
         // A short landscape window or a tall keyboard must still leave the input and Send reachable.
         if (attachments.isNotEmpty() || (suggestions.isNotEmpty() && !listening)) {
@@ -254,7 +256,7 @@ fun Composer(
                 when {
                     listening -> PlainIconButton(Icons.Rounded.Stop, stringResource(R.string.action_stop_listening), onStopListening)
                     busy && queueEnabled && hasContent -> PlainIconButton(Icons.Rounded.Stop, stringResource(R.string.action_stop), onStop, iconSize = 23.dp)
-                    !busy -> PlainIconButton(Icons.Rounded.MicNone, stringResource(R.string.action_voice), onMicClick, iconSize = 23.dp)
+                    !busy && onMicClick != null -> PlainIconButton(Icons.Rounded.MicNone, stringResource(R.string.action_voice), onMicClick, iconSize = 23.dp)
                 }
             }
             // While a reply runs and the draft has content, keep Stop inside the field and use the standard Send button outside.

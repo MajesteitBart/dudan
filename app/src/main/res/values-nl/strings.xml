@@ -106,6 +106,21 @@
     <string name="save">Opslaan</string>
 
     <!-- Actions -->
+    <string name="secret_add">Geheim toevoegen</string>
+    <string name="secret_attach">Bijvoegen</string>
+    <string name="secret_remove">%1$s verwijderen</string>
+    <string name="secret_value">Geheime waarde</string>
+    <string name="secret_paste">Plak een waarde of NAAM=waarde.</string>
+    <string name="secret_name">Openbare naam</string>
+    <string name="secret_detail">Alleen de naam verschijnt in de chat. De computer van de agent krijgt de waarde voor een commando bij dit verzoek, maximaal 15 minuten. Een commando kan de waarde kopiëren of versturen.</string>
+    <string name="secret_value_error">Gebruik één niet-lege regel van maximaal 4096 bytes.</string>
+    <string name="secret_name_error">Begin met een hoofdletter. Gebruik maximaal 48 hoofdletters, cijfers of liggende streepjes.</string>
+    <string name="secret_duplicate">Deze naam is al bijgevoegd.</string>
+    <string name="secret_public_error">Zet geheime waarden niet in de naam of het bericht.</string>
+    <string name="secret_wait">Wacht tot de chat klaar is en verstuur een tekstbericht. Verwijder geheimen om andere bijlagen te gebruiken.</string>
+    <string name="secret_instruction">Schrijf een verzoek voordat je een geheim verstuurt.</string>
+    <string name="secret_not_sent">Bericht niet verstuurd. Controleer de verbinding en verwijder eventuele geheime waarden uit je tekst.</string>
+
     <string name="action_add">Toevoegen</string>
     <string name="action_send">Versturen</string>
     <string name="action_stop">Stoppen</string>

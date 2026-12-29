@@ -1,9 +1,11 @@
 package nl.bartvandermeeren.dudan.data
 
 import java.io.IOException
+import java.net.Proxy
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.ensureActive
@@ -25,6 +27,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import okhttp3.Call
+import okhttp3.Authenticator
+import okhttp3.EventListener
 import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -426,6 +430,51 @@ class HermesApi(
 
     data class RunAdmission(val runId: String, val status: String?, val replayed: Boolean)
 
+    /** One request, pinned by the engine to the account that advertised the capability. No cached retry body. */
+    internal suspend fun admitSecretRun(
+        body: JsonObject, secrets: List<ChatSecret>, allowDebugSecretLoopback: Boolean,
+    ): String {
+        try {
+            require(ChatSecret.validBatch(secrets))
+            val base = request("v1", "secret-runs").build()
+            require(secretDestination(base.url, allowDebugSecretLoopback))
+            val client = http.newBuilder()
+                .cache(null).retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
+                .authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE)
+                .eventListener(EventListener.NONE)
+                .apply {
+                    // This payload must never go through an app logging interceptor or a cleartext proxy.
+                    interceptors().clear()
+                    networkInterceptors().clear()
+                    if (!base.url.isHttps) proxy(Proxy.NO_PROXY)
+                }.build()
+            val key = "secret-" + java.util.UUID.randomUUID()
+            require(secrets.none { it.reflectedIn(body) || it.reflectedIn(key) })
+            val payload = JsonObject(body + ("secrets" to JsonArray(secrets.map { it.wire() })))
+            val request = base.newBuilder()
+                .header("Idempotency-Key", key)
+                .header("Cache-Control", "no-store")
+                .post(payload.toBody(oneShot = true)).build()
+            client.newCall(request).await().use { response ->
+                // A server or proxy can echo the request in any error, including a malformed receipt.
+                check(response.code == 202)
+                return withContext(Dispatchers.IO) {
+                    val receipt = kotlinx.serialization.json.Json.parseToJsonElement(response.body!!.string()).asObject() ?: error("Missing receipt")
+                    check(receipt["session_id"] == body["session_id"])
+                    check(receipt.str("status") in setOf("queued", "running", "waiting", "completed", "failed", "cancelled"))
+                    check(receipt["replayed"] == JsonPrimitive(false) || receipt["replayed"] == JsonPrimitive(true))
+                    val id = (receipt["run_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: error("Missing run")
+                    check(id.matches(Regex("[a-zA-Z0-9_-]{1,255}")) && secrets.none { it.reflectedIn(id) })
+                    id
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            throw HermesException(0, SECRET_UNCONFIRMED)
+        }
+    }
+
     fun runEvents(runId: String): Flow<AgentEvent> = sse {
         request("v1", "runs", runId, "events").header("Accept", "text/event-stream").get().build()
     }
@@ -434,6 +483,7 @@ class HermesApi(
         val o = getJson("v1", "runs", runId).asObject() ?: JsonObject(emptyMap())
         if (o.str("run_id")?.let { it != runId } == true) throw IOException("Unexpected run")
         return RunStatus(
+            hasSecrets = o.bool("has_secrets") == true,
             sessionId = o.str("session_id"),
             steers = o["steers"].asArray()?.mapNotNull { entry ->
                 val row = entry.asObject() ?: return@mapNotNull null
@@ -641,6 +691,17 @@ class HermesApi(
 
     companion object {
         private val JSON = "application/json; charset=utf-8".toMediaType()
+        internal const val SECRET_UNCONFIRMED = "Could not confirm the secret request. Check the chat before attaching it again."
+
+        internal fun secretDestination(url: HttpUrl, allowDebugSecretLoopback: Boolean): Boolean {
+            if (url.username.isNotEmpty() || url.password.isNotEmpty() || url.query != null || url.fragment != null) return false
+            return url.isHttps || url.host == "127.0.0.1" || url.host == "::1" ||
+                (allowDebugSecretLoopback && url.host == "10.0.2.2")
+        }
+
+        internal fun allowsSecrets(settings: AppSettings, allowDebugSecretLoopback: Boolean): Boolean =
+            settings.isConfigured && settings.harness == Harness.Booper &&
+                normalizeBaseUrl(settings.serverUrl).toHttpUrlOrNull()?.let { secretDestination(it, allowDebugSecretLoopback) } == true
 
         // A lost Live receipt is ambiguous even on servers that ignore Idempotency-Key.
         // Mark the body one-shot so OkHttp cannot replay it, including on 503 Retry-After: 0.

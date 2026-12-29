@@ -416,7 +416,6 @@ private fun Folder(group: ChatGroup, rows: List<ChatRow>, open: Boolean, approva
     Row(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(if (open) accent.copy(alpha = .14f) else Color.Transparent)
             .clickable(enabled = rows.isNotEmpty(), role = Role.Button, onClick = onClick)
             .semantics { selected = open }
             .heightIn(min = 40.dp).padding(horizontal = 12.dp),
@@ -433,10 +432,10 @@ private fun Folder(group: ChatGroup, rows: List<ChatRow>, open: Boolean, approva
                     else -> Icons.Rounded.Check
                 },
                 null,
-                tint = if (open) accent else Palette.Icon,
+                tint = Palette.Icon,
             )
         }
-        Text(stringResource(group.label), style = MaterialTheme.typography.titleSmall, color = if (open) accent else Palette.TextPrimary, maxLines = 1)
+        Text(stringResource(group.label), style = MaterialTheme.typography.titleSmall, color = Palette.TextPrimary, maxLines = 1)
         Text(
             if (approval) stringResource(Res.string.activity_approval) else "",
             Modifier.weight(1f),

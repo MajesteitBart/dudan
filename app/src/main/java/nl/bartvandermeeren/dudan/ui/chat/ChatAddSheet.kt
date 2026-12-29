@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Tune
@@ -41,6 +42,8 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
 @Composable
 internal fun ChatAddSheet(
     onDismiss: () -> Unit,
+    hasSecrets: Boolean,
+    onSecret: (() -> Unit)?,
     actions: ChatHostActions,
     onLibrary: () -> Unit,
     onSkill: () -> Unit,
@@ -53,13 +56,18 @@ internal fun ChatAddSheet(
     }
     GlassSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Source(Icons.Outlined.PhotoLibrary, stringResource(R.string.attach_photos)) { choose(actions.onPickPhotos) }
-                Source(Icons.Outlined.PhotoCamera, stringResource(R.string.attach_camera)) { choose(actions.onTakePhoto) }
-                Source(Icons.Outlined.AttachFile, stringResource(R.string.attach_files)) { choose(actions.onPickFiles) }
+            if (!hasSecrets) {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Source(Icons.Outlined.PhotoLibrary, stringResource(R.string.attach_photos)) { choose(actions.onPickPhotos) }
+                    Source(Icons.Outlined.PhotoCamera, stringResource(R.string.attach_camera)) { choose(actions.onTakePhoto) }
+                    Source(Icons.Outlined.AttachFile, stringResource(R.string.attach_files)) { choose(actions.onPickFiles) }
+                }
+            }
+            if (onSecret != null) {
+                SheetAction(Icons.Outlined.Lock, stringResource(R.string.secret_add)) { choose(onSecret) }
             }
             SheetAction(Icons.Outlined.FolderOpen, stringResource(R.string.library_title), stringResource(R.string.chat_view_library)) { choose(onLibrary) }
             SheetAction(Icons.Outlined.AutoAwesome, stringResource(R.string.chat_use_skill), stringResource(R.string.attach_skill_detail)) { choose(onSkill) }
