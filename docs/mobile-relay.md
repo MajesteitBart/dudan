@@ -175,6 +175,12 @@ curl -sS -o /dev/null -w '%{http_code}\n' "$DUDAN_ORIGIN/v1/capabilities"
 
 On an enrolled test phone using cellular data, send a harmless text and queue another while the first runs. Confirm the second arrives once. With notifications enabled, leave the app during a test turn and check that tapping the notification opens that chat. Check a new passive result in the configured heartbeat chat the same way.
 
+### Verify replies through the relay
+
+After updating Booper, check the relay separately. An older relay can show a pinned main chat while hiding replies. On a paired connection, Dudan needs `features.message_references.version` set to `1` in the response from `GET /v1/capabilities`. This works independently of the main chat setting.
+
+If Android was already connected during the upgrade, force-stop Dudan and reopen it once. The app remembers a successful capability check for the current connection. Tap a completed answer in a saved chat. **Reply in new chat** should appear beside Share, with **Add to Todoist** under **More**. Send a test reply in a new chat and tap its quote to check that the original message opens. This checks both the quoted send and the relay's handling of the `around` query.
+
 ### Optional task instructions and skill resources
 
 Both reads default to off. DUDAN_TASK_PROMPT_DEVICES also requires task summary access.
