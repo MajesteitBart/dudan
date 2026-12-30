@@ -137,12 +137,16 @@ internal fun BoardView(card: SavedCard, board: Board, modifier: Modifier, onNote
     val label = MaterialTheme.typography.labelMedium
     val density = LocalDensity.current.density
     val described = stringResource(Res.string.design_board, card.title, board.frames.size)
-    if (room != IntSize.Zero && place.fitted) LaunchedEffect(room, board) {
-        val (size, x, y) = place.fit(board, room, MARGIN)
-        place.scale = size
+    // Before the first drawing in a new size, so the board never shows in the wrong place.
+    fun settle(size: IntSize) {
+        room = size
+        if (!place.fitted) return
+        val (scale, x, y) = place.fit(board, size, MARGIN)
+        place.scale = scale
         place.x = x
         place.y = y
     }
+    LaunchedEffect(board) { if (room != IntSize.Zero) settle(room) }
     fun glide(to: Triple<Float, Float, Float>, fitted: Boolean) {
         val from = Triple(place.scale, place.x, place.y)
         scope.launch {
@@ -156,7 +160,7 @@ internal fun BoardView(card: SavedCard, board: Board, modifier: Modifier, onNote
     }
     Box(modifier.clipToBounds()) {
         Canvas(
-            Modifier.fillMaxSize().onSizeChanged { room = it }
+            Modifier.fillMaxSize().onSizeChanged(::settle)
                 .semantics { contentDescription = described }
                 .pointerInput(board) { detectTransformGestures { at, pan, zoom, _ -> place.move(pan); if (zoom != 1f) place.zoom(zoom, at) } }
                 .pointerInput(board) {

@@ -312,8 +312,9 @@ fun DocumentPane(
             current(draft)
         }
         DisposableEffect(draft) { onDispose { current(draft) } }
-        // Nothing written yet, so an update from the agent is the text to write in.
-        LaunchedEffect(card.source) { if (draft.version == 0 && draft.source != card.source) cards.drafts[place] = DocumentDraft(card) }
+        // The agent's new version is the text to go on in: it knew everything written here. What it can't have
+        // known is still unsaved, or already holds that version back.
+        LaunchedEffect(card.source) { if (draft.version == draft.saved && draft.source != card.source) cards.drafts[place] = DocumentDraft(card) }
     }
     val ask: ((String) -> Unit)? = cards?.ask?.let { ask -> { text -> draft?.let(::keep); ask(card, text) } }
     Column(
@@ -366,7 +367,7 @@ fun DocumentPane(
         if (card.newer && change != null) Column(Modifier.fillMaxWidth().background(LocalAccent.current.soft.copy(alpha = .12f)).padding(start = 20.dp, end = 12.dp, top = 10.dp)) {
             Text(stringResource(Res.string.editor_newer), style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary)
             Row {
-                TextButton(onClick = { choose { it.keepMine() } }) { Text(stringResource(Res.string.editor_keep)) }
+                TextButton(onClick = { draft?.let(::keep); change(card.id) { it.keepMine() } }) { Text(stringResource(Res.string.editor_keep)) }
                 TextButton(onClick = { choose { it.takeNewer() } }) { Text(stringResource(Res.string.editor_take)) }
             }
         }

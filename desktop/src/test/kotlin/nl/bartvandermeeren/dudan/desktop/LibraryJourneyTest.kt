@@ -137,12 +137,14 @@ class LibraryJourneyTest {
             Thread.sleep(400)
             assertEquals("Writing sends nothing", sent, runBlocking { reader.sessionMessages(chat).messages.size })
         }
-        // Another start, and now in the chat itself.
+        // Another start, in the light theme, and now in the chat itself.
+        runBlocking { DesktopSettings(profile).setThemeMode("light") }
         runDesktopComposeUiTest(width = 1180, height = 900) {
             val vm = start()
             library(vm)
             onAllNodes(card("Weekend in Haarlem"))[0].performClick()
             waitForText("Ice cream on the way")
+            shot("library-5-light")
             onNodeWithContentDescription("More").performClick()
             onNodeWithText("Open chat").performClick()
             waitUntil(timeoutMillis = 10_000) { vm.currentId.value == chat && vm.conversation.value.loaded }
@@ -173,6 +175,27 @@ class LibraryJourneyTest {
             waitForText("My own Saturday")
             onNodeWithText("There is a newer version", substring = true).assertDoesNotExist()
         }
+    }
+
+    @Test
+    fun theOpenEditorGoesOnWithAVersionThatKnewTheText() = runDesktopComposeUiTest(width = 1180, height = 900) {
+        val vm = start()
+        ask(vm, "Write a weekend plan", "I wrote it down for you.")
+        onNode(hasText("Weekend in Haarlem") and hasText("Document") and hasClickAction()).performClick()
+        waitForIdle()
+        onNodeWithContentDescription("Edit").performClick()
+        waitForIdle()
+        writing().performSemanticsAction(SemanticsActions.SetSelection) { it(0, 0, false) }
+        writing().performTextInput("Our ")
+        waitUntil(timeoutMillis = 5_000) { vm.conversation.value.savedCards().getValue("weekend-plan").edit != null }
+        ask(vm, "Add a closing line", "I added a closing line to your text.")
+        waitUntil(timeoutMillis = 5_000) { onAllNodes(hasSetTextAction() and hasText("Have a lovely weekend!", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        assertTrue(written(), written().startsWith("Our Saturday"))
+        onNodeWithText("There is a newer version", substring = true).assertDoesNotExist()
+        // And from there it is written in again.
+        writing().performSemanticsAction(SemanticsActions.SetSelection) { it(0, 0, false) }
+        writing().performTextInput("Well: ")
+        waitUntil(timeoutMillis = 5_000) { vm.conversation.value.savedCards().getValue("weekend-plan").copyText().startsWith("## Well: Our Saturday") }
     }
 
     @Test

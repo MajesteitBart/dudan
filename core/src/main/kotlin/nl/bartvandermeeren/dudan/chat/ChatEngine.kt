@@ -1524,8 +1524,9 @@ class ChatEngine(
                 // A review leaves the cards out: its request has to be the same from every device.
                 val cards = conversations[sessionId]?.value?.savedCards()?.values.orEmpty()
                 val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage, reference, cards)
-                // From here on a new version from the agent can only be one that knew the user's text.
-                if (rich && !turn.origin.spoken) SavedCards.told(cards).takeIf { it.isNotEmpty() }?.let { writeCards(sessionId, cardChoices(sessionId) + it) }
+                // From here on a new version from the agent can only be one that knew the user's text. A request that goes out
+                // again as it was, and a review, don't have today's text in them.
+                if (rich && !turn.origin.spoken && turn.review == null && turn.retry == null && turn.batch?.body == null) SavedCards.told(cards).takeIf { it.isNotEmpty() }?.let { writeCards(sessionId, cardChoices(sessionId) + it) }
                 suspend fun requestInstructions(): String {
                     val base = withSkills(instructions, turn.text)
                     val replay = turn.replay ?: return base

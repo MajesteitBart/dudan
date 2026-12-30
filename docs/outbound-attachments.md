@@ -57,3 +57,11 @@ The feature is additive. A server without it sends no `attachments`, and an olde
 ## Tests
 
 `OutboundAttachmentsTest` covers the documented entry, file-only answers in the history, one copy per answer across rows and repeated terminal events, a live file-only answer the transcript doesn't hold yet and its id once it does, which picked file a failed save deletes, the pixel limit per image format, old servers, unsafe metadata, the encoded route with the bearer header, size and digest mismatches, 410, refused redirects and run status. `ChatEngineTest` checks that an answer with only files completes its turn for the reply notification. Clark tests its side in `test/channels/dudan/attachments.test.ts`.
+
+## Previewing a returned page
+
+On Android, a returned `.html` file of at most 4 MB has a Preview. It opens on a tap, from the bytes whose size and SHA-256 were checked. Android's WebView draws it in its own sandboxed process with JavaScript, storage, file and content access, and all network loads off. A content policy stands before anything the page says itself, every request it makes is answered with nothing, and links, forms and redirects go nowhere. The app adds no bridge. A page that needs scripts shows without what they would do.
+
+Windows has no such view, so there a page can be saved only.
+
+To check this, start the mock with `MOCK_PAGE=http://10.0.2.2:8650`, open **A page for the trip** and its preview, and look for `GET /leak` in the mock's log. There must be none. Request `/leak/control` yourself to see that the log would show it.

@@ -358,6 +358,54 @@ class SavedCardTurnsTest {
         assertTrue("can't change them" in sent(2))
     }
 
+    private fun document(text: String) = "Here.\n\n```openui-lang\nroot = Document(\"plan\", \"Plan\", ${JsonPrimitive(text)})\n```"
+
+    private suspend fun ChatEngine.write(id: String, text: String) =
+        withContext(dispatcher) { changeCard(id, "plan") { it.edited(mapOf(0 to text), System.currentTimeMillis()) } }
+
+    private fun ChatEngine.plan(id: String) = conversation(id).value.savedCards().getValue("plan")
+
+    @Test fun whatTheUserWroteGoesWithTheNextMessageAndALateAnswerDoesNotReplaceIt() = runBlocking {
+        val engine = engine()
+        val id = withContext(dispatcher) { engine.startNew() }
+        engine.ask(id, "a plan", document("Old."))
+        withTimeout(8000) { engine.sessions.first { it.loadedOnce && !it.loading } }
+        val before = requests.toList()
+        assertTrue(engine.write(id, "Mine."))
+        assertFalse(engine.write("another-chat", "Mine."))
+        Thread.sleep(200)
+        assertEquals("Writing sends nothing", before, requests.toList())
+
+        engine.ask(id, "shorter", document("Shorter, from mine."))
+        assertTrue(sent(1), "\"current_content\":[\"Mine.\"]" in sent(1))
+        assertEquals("Shorter, from mine.", engine.plan(id).texts()[0])
+        assertFalse(engine.plan(id).newer)
+        assertEquals("Mine.", engine.plan(id).choices.mine?.parts?.get(0))
+
+        // Written while the answer is on its way. The answer can't have known it, now or after a restart.
+        hold = CountDownLatch(1)
+        answers += document("Late.")
+        withContext(dispatcher) { engine.send(id, "again") }
+        withTimeout(8000) { engine.conversation(id).first { it.activeRunId == "r3" } }
+        assertTrue(engine.write(id, "Mine again."))
+        hold!!.countDown()
+        withTimeout(8000) { engine.conversation(id).first { !it.isBusy && it.messages.size == 6 } }
+        assertEquals("Mine again." to true, engine.plan(id).texts()[0] to engine.plan(id).newer)
+        history[id] = listOf("user" to "a plan", "assistant" to document("Old."), "user" to "shorter", "assistant" to document("Shorter, from mine."),
+            "user" to "again", "assistant" to document("Late."))
+        val restarted = engine()
+        withContext(dispatcher) { restarted.load(id) }
+        withTimeout(8000) { restarted.conversation(id).first { it.loaded && it.messages.size == 6 && it.cardChoices != null } }
+        assertEquals("Mine again." to true, restarted.plan(id).texts()[0] to restarted.plan(id).newer)
+
+        // The next message has it. A disk that is full changes nothing.
+        restarted.ask(id, "and now?", "Fine.")
+        assertTrue("\"current_content\":[\"Mine again.\"]" in sent(3))
+        disk.full = true
+        assertFalse(restarted.write(id, "Lost?"))
+        assertEquals("Mine again.", restarted.plan(id).texts()[0])
+    }
+
     @Test fun aMessageQueuedDuringAReplyCarriesTheTicksOfTheMomentItGoesOut() = runBlocking {
         val engine = engine()
         val id = withContext(dispatcher) { engine.startNew() }
