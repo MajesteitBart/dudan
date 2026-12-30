@@ -657,6 +657,10 @@ class MainViewModel internal constructor(
     internal var messageTarget by mutableStateOf<MessagePosition?>(null)
     /** The document that is open beside or over its chat, as chat and document id. */
     internal var openDocument by mutableStateOf<Pair<String, String>?>(null)
+    /** The list, chat and document beside each other. Widths the user dragged stay for the next launch. */
+    internal val panes = PaneState(store.prefs.value.listWidth, store.prefs.value.chatShare) { list, chat ->
+        scope.launch { store.setPanes(list, chat) }
+    }
     private var navigation = 0L
     internal val canReturnToThread: Boolean get() = threadTrail.isNotEmpty()
 

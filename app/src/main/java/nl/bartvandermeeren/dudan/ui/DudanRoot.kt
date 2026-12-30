@@ -8,7 +8,6 @@ import android.Manifest
 import androidx.compose.animation.*
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
-import androidx.compose.ui.Alignment
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.widget.Toast
@@ -18,7 +17,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import nl.bartvandermeeren.dudan.ui.components.GlassDialog
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -340,7 +338,9 @@ private fun DudanScreens(vm: MainViewModel) {
         val cover = !wide && showInbox
         val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
         val tab = if (!wide && !ime) phoneDestination(screen, cover) else null
-        val sidebar = sidebarWidth(width).dp
+        val panes = vm.panes
+        panes.arrange(maxWidth.value, sidebarWidth(width).toFloat(), wide, listDocked, document != null, conversation.sessionId to screen)
+        PaneMotion(panes)
         val back: () -> Unit = {
             vm.screen = if (vm.browseTargets.returnToResults) Screen.Search else Screen.Chat
         }
@@ -365,7 +365,7 @@ private fun DudanScreens(vm: MainViewModel) {
         BackHandler(!wide && screen == Screen.Chat && !cover && !vm.browseTargets.returnToResults) { inbox() }
 
         BackHandler(screen == Screen.Chat && !cover && vm.canReturnToThread) { vm.returnToThread() }
-        BackHandler(document != null && !cover) { vm.openDocument = null }
+        BackHandler(document != null && !cover) { if (wide && panes.full) panes.full = false else vm.openDocument = null }
         LaunchedEffect(document?.id, wide) { if (document != null && !wide) focus.clearFocus() }
 
         Column(Modifier.fillMaxSize().then(if (tab != null) Modifier.navigationBarsPadding() else Modifier)) {
@@ -381,29 +381,22 @@ private fun DudanScreens(vm: MainViewModel) {
                         navigate = { vm.screen = it },
                         onOpenSession = ::openChat, onRename = vm::renameSession, onDelete = vm::deleteSession,
                         onTogglePin = { vm.setPinned(it.id, !it.pinned) },
-                        modifier = (if (wide) Modifier.width(sidebar) else Modifier.fillMaxWidth())
-                            .fillMaxHeight().background(Palette.SidebarGlass).systemBarsPadding().imePadding(),
+                        modifier = Modifier.fillMaxSize().background(Palette.SidebarGlass).systemBarsPadding().imePadding(),
                     )
                 }
             }
             val panel = remember(wide, screen == Screen.Chat) { MutableTransitionState(if (wide) listDocked else showInbox) }
             panel.targetState = if (wide) listDocked else showInbox
-            Row(Modifier.weight(1f).fillMaxWidth()) {
-                if (wide && screen.usesChatList) AnimatedVisibility(
-                    visibleState = panel,
-                    enter = expandHorizontally(tween(240), expandFrom = Alignment.Start) + fadeIn(),
-                    exit = shrinkHorizontally(tween(200), shrinkTowards = Alignment.Start) + fadeOut(),
-                ) {
-                    Row { chatList(); VerticalDivider(color = Palette.Hairline) }
-                }
-                val navigation = if (wide) ChatPanel(screen, listDocked, sidebar, toggle,
-                    navigate = { vm.screen = it }, newChat = ::today) else null
-                CompositionLocalProvider(
-                    LocalChatPanel provides navigation,
-                    LocalThreadTitles provides titles,
-                    LocalUriHandler provides links,
-                ) {
-                    Box(Modifier.weight(1f).fillMaxHeight()) {
+            val navigation = if (wide) ChatPanel(screen, listDocked, panes, toggle,
+                navigate = { vm.screen = it }, newChat = ::today) else null
+            CompositionLocalProvider(
+                LocalChatPanel provides navigation,
+                LocalThreadTitles provides titles,
+                LocalUriHandler provides links,
+            ) {
+                ListPanes(panes, chatList.takeIf { wide && screen.usesChatList }, live = screen == Screen.Chat,
+                    onHide = { docked = false }, Modifier.weight(1f).fillMaxWidth()) {
+                    Box(Modifier.fillMaxSize()) {
                         if (!cover || !panel.isIdle) {
                             if (screen == Screen.Settings) SettingsScreen(vm, settings, setupMode = false, onBack = back)
                             else pages.SaveableStateProvider(screen.name) {
@@ -439,8 +432,8 @@ private fun DudanScreens(vm: MainViewModel) {
                                             key(settings.server, file.key) {
                                                 OlderFileMessage(vm, settings, file, onLatest = { vm.fileTarget = null })
                                             }
-                                        } else CardHosts(vm, conversation.sessionId, cards, onSent = { if (!wide) vm.openDocument = null }) {
-                                            DocumentLayout(document, wide, conversation.sessionId, document?.let(conversation::replyTo),
+                                        } else CardHosts(vm, conversation.sessionId, cards, document?.id, onSent = { if (wide) panes.full = false else vm.openDocument = null }) {
+                                            DocumentLayout(panes, document, wide, conversation.sessionId, document?.let(conversation::replyTo),
                                                 onClose = { vm.openDocument = null }) { room ->
                                                 ChatPane(
                                                     vm = vm, settings = settings, dockedPanel = if (wide) listDocked else null, onMenu = toggle,

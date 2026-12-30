@@ -414,6 +414,10 @@
     <string name="openui_document_copy">Copy document</string>
     <string name="openui_document_copied">Copied</string>
     <string name="openui_document_close">Close document</string>
+    <string name="openui_document_full">Full screen</string>
+    <string name="openui_document_beside">Beside the chat</string>
+    <string name="openui_document_width">Width of the document</string>
+    <string name="list_width">Width of the list</string>
     <string name="openui_card_updated">%1$s updated</string>
     <string name="openui_card_unfinished">The update to %1$s wasn\'t finished</string>
     <string name="openui_not_saved">Couldn\'t save your choice. Try again.</string>

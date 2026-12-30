@@ -1,11 +1,12 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
+import nl.bartvandermeeren.dudan.ui.animateHeight
 import nl.bartvandermeeren.dudan.ui.components.threadText
+import nl.bartvandermeeren.dudan.ui.paneEnd
 import nl.bartvandermeeren.dudan.ui.components.LocalThreadTitles
 import android.content.Intent
 import android.view.accessibility.AccessibilityManager
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -141,6 +142,7 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
     ) {
         if (message.images.isNotEmpty()) {
             FlowRow(
+                Modifier.paneEnd(ChatColumnWidth),
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -151,7 +153,7 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
         }
         message.files.forEach { file ->
             FileBadge(file, if (onVideo != null && file.mime.startsWith("video/"))
-                Modifier.clickable(onClickLabel = stringResource(R.string.media_play)) { onVideo(file) } else Modifier)
+                Modifier.paneEnd(ChatColumnWidth).clickable(onClickLabel = stringResource(R.string.media_play)) { onVideo(file) } else Modifier.paneEnd(ChatColumnWidth))
         }
         if (message.text.isNotBlank()) {
             var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
@@ -167,7 +169,7 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
                 highlightSkillTags(threadText(body, link, titles), skillSlugs, link)
             }
             val bubble = if (LocalDark.current) accent.color.copy(alpha = 0.37f) else accent.soft.copy(alpha = 0.12f)
-            Column(Modifier.pane(UserBubbleShape, bubble)) {
+            Column(Modifier.paneEnd(ChatColumnWidth).pane(UserBubbleShape, bubble)) {
                 if (citation != null) SelectionContainer {
                     // Cite captured the visible selection, including literal code and any filename.
                     Text(
@@ -180,7 +182,7 @@ fun UserMessageItem(message: UiMessage, modifier: Modifier = Modifier, skillSlug
                             .padding(start = 10.dp),
                     )
                 }
-                Box(Modifier.animateContentSize()) {
+                Box(Modifier.animateHeight()) {
                     QuoteSelection(sourceId, if (citation == null) styled.text else message.text,
                         markdown = false, sourceRow = sourceId == message.id) {
                         Text(
@@ -409,7 +411,7 @@ fun BackgroundResultItem(
                 }
                 if (message.text.isNotBlank()) {
                     var longer by remember(message.id) { mutableStateOf(false) }
-                    Box(Modifier.animateContentSize()) {
+                    Box(Modifier.animateHeight()) {
                         if (expanded) {
                             QuoteSelection(message.id, message.text) { Markdown(message.text, style = MaterialTheme.typography.bodyMedium) }
                         } else {
@@ -502,7 +504,7 @@ private fun WorkPanel(message: UiMessage) {
     Column(
         Modifier
             .fillMaxWidth()
-            .animateContentSize(),
+            .animateHeight(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(

@@ -1,6 +1,5 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -14,6 +13,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DesktopWindows
+import nl.bartvandermeeren.dudan.ui.animateHeight
 import nl.bartvandermeeren.dudan.ui.extras.BrowseBadge
 import nl.bartvandermeeren.dudan.ui.extras.BrowseViolet
 import androidx.compose.runtime.*
@@ -89,7 +89,7 @@ fun AgentScreenCard(api: HermesApi, session: DesktopSession, capability: Desktop
     val stopped = view.session.state == DesktopState.Stopped
     Column(Modifier.padding(horizontal = 16.dp).widthIn(max = CardMaxWidth).fillMaxWidth().pane(RoundedCornerShape(24.dp))
         .clickable(enabled = !stopped, onClickLabel = stringResource(if (inline) R.string.desktop_collapse else R.string.desktop_show)) { inline = !inline }
-        .animateContentSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        .animateHeight().padding(horizontal = 12.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!inline && view.bitmap != null) DesktopSurface(view, false, Modifier.width(64.dp).aspectRatio(aspect).clip(RoundedCornerShape(10.dp))) {}
             else BrowseBadge(Icons.Outlined.DesktopWindows, BrowseViolet)

@@ -92,6 +92,9 @@ import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.components.pane
 import nl.bartvandermeeren.dudan.chat.canFile
 import nl.bartvandermeeren.dudan.ui.extras.ChatMarkMenu
+import nl.bartvandermeeren.dudan.ui.paneColumn
+import nl.bartvandermeeren.dudan.ui.paneEnd
+import nl.bartvandermeeren.dudan.ui.paneText
 import nl.bartvandermeeren.dudan.ui.openui.LocalOpenUiHost
 import nl.bartvandermeeren.dudan.ui.openui.LocalSavedCards
 import nl.bartvandermeeren.dudan.ui.openui.OpenUiHost
@@ -102,6 +105,9 @@ import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.LocalDark
 import nl.bartvandermeeren.dudan.ui.theme.LocalHarness
 import nl.bartvandermeeren.dudan.ui.theme.Palette
+
+/** The messages take no more than this, centered in a wider pane. */
+internal val ChatColumnWidth = 680.dp
 
 /** Callbacks the activity provides because they need permissions or activity result launchers. */
 class ChatHostActions(
@@ -435,19 +441,22 @@ private fun LoadError(message: String, onRetry: () -> Unit) {
 
 /**
  * What cards and documents can do in this chat, for the ones in its messages and the one that is open.
- * [onSent] runs when a button or form in any of them sent a message.
+ * [open] is the document that is open. [onSent] runs when a button or form in any of them sent a message.
  */
 @Composable
-internal fun CardHosts(vm: MainViewModel, chatId: String, cards: Map<String, SavedCard>, onSent: () -> Unit, content: @Composable () -> Unit) {
+internal fun CardHosts(
+    vm: MainViewModel, chatId: String, cards: Map<String, SavedCard>, open: String?, onSent: () -> Unit, content: @Composable () -> Unit,
+) {
     val context = LocalContext.current
     val notSaved = stringResource(R.string.openui_not_saved)
     val sent by rememberUpdatedState(onSent)
     val openUiHost = remember(vm) {
         OpenUiHost(send = { text -> vm.sendFromReply(text).also { if (it) sent() } }, openUrl = { openExternalUrl(context, it) })
     }
-    val savedCards = remember(vm, cards, chatId) {
+    val savedCards = remember(vm, cards, chatId, open) {
         SavedCardsHost(
             cards = cards,
+            open = open,
             save = { card, group, picks ->
                 if (!vm.engine.saveCard(chatId, card, group, picks)) Toast.makeText(context, notSaved, Toast.LENGTH_SHORT).show()
             },
@@ -554,16 +563,23 @@ private fun MessageList(
         if (follow && working.isNotEmpty()) listState.animateScrollToItem(messages.size + working.size)
     }
 
+    // Another width wraps the text anew. The end stays in view, and elsewhere about the same line stays on top.
+    fun rewrapped(was: Int, now: Int) {
+        if (messages.isEmpty()) return
+        if (follow) listState.requestScrollToItem(messages.size + working.size)
+        else listState.requestScrollToItem(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset * was / now)
+    }
+
     val context = LocalContext.current
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(top = 12.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
-            modifier = Modifier.widthIn(max = 680.dp).fillMaxSize(),
+            modifier = Modifier.paneColumn(ChatColumnWidth, ::rewrapped).fillMaxSize(),
         ) {
             itemsIndexed(messages, key = { _, m -> m.id }) { index, message ->
-                ReplyLinks(vm, references, conversation.sessionId, message, ::position) {
+                Column(Modifier.paneText(ChatColumnWidth)) { ReplyLinks(vm, references, conversation.sessionId, message, ::position) {
                     when (message.role) {
                         Role.User -> UserMessageItem(message, skillSlugs = skillSlugs,
                             onPhoto = { preview(historyPhoto(it.source)) },
@@ -586,7 +602,7 @@ private fun MessageList(
                                     stringResource(R.string.followup_sent),
                                     color = Palette.TextSecondary,
                                     style = MaterialTheme.typography.labelMedium,
-                                    modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
+                                    modifier = Modifier.fillMaxWidth().paneEnd(ChatColumnWidth, clear = -ChatColumnWidth).padding(end = 24.dp),
                                     textAlign = androidx.compose.ui.text.style.TextAlign.End,
                                 )
                                 UserMessageItem(nl.bartvandermeeren.dudan.chat.UiMessage(id, Role.User, steered.text, files = steered.files),
@@ -620,12 +636,14 @@ private fun MessageList(
                             )
                         }
                     }
-                }
+                } }
             }
             working.forEach { desktop ->
                 item(key = "desktop:${desktop.id}") {
                     val visible = listState.layoutInfo.visibleItemsInfo.any { it.key == "desktop:${desktop.id}" }
-                    desktops.capability?.let { capability -> desktops.client?.let { client -> AgentScreenCard(client, desktop, capability, visible, settings.assistantName) } }
+                    desktops.capability?.let { capability -> desktops.client?.let { client ->
+                        Column(Modifier.paneText(ChatColumnWidth)) { AgentScreenCard(client, desktop, capability, visible, settings.assistantName) }
+                    } }
                 }
             }
             item(key = "bottom") { Spacer(Modifier.height(1.dp)) }

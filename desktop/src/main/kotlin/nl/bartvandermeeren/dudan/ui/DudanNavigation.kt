@@ -34,7 +34,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.chat.HoverLabel
@@ -48,7 +47,7 @@ import org.jetbrains.compose.resources.stringResource
 
 enum class Screen { Chat, Activity, Settings, Search, Skills, Jobs, Library, ChatFiles }
 
-// The sidebar is the only column beside the chat or section detail.
+// The sidebar's width until the user drags its edge.
 internal fun sidebarWidth(width: Int): Int = (width * .30f).toInt().coerceIn(264, 320)
 
 internal val Screen.usesChatList: Boolean
@@ -60,7 +59,7 @@ internal fun showChatList(screen: Screen, wide: Boolean, docked: Boolean, listOp
 internal class ChatPanel(
     val screen: Screen,
     val visible: Boolean,
-    val width: Dp,
+    val panes: PaneState,
     val toggle: () -> Unit,
     val navigate: (Screen) -> Unit,
     val newChat: () -> Unit,

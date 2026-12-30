@@ -1,7 +1,6 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -32,6 +31,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Reply
+import nl.bartvandermeeren.dudan.ui.animateHeight
+import nl.bartvandermeeren.dudan.ui.paneEnd
 import nl.bartvandermeeren.dudan.ui.components.DudanIcons
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -141,6 +142,7 @@ fun UserMessageItem(
     ) {
         if (message.images.isNotEmpty()) {
             FlowRow(
+                Modifier.paneEnd(ChatColumnWidth),
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -153,8 +155,8 @@ fun UserMessageItem(
             FileBadge(
                 file,
                 if (onVideo != null && file.mime.startsWith("video/")) {
-                    Modifier.clickable(onClickLabel = stringResource(Res.string.media_play)) { onVideo(file) }
-                } else Modifier,
+                    Modifier.paneEnd(ChatColumnWidth).clickable(onClickLabel = stringResource(Res.string.media_play)) { onVideo(file) }
+                } else Modifier.paneEnd(ChatColumnWidth),
             )
         }
         if (message.text.isNotBlank()) {
@@ -171,7 +173,7 @@ fun UserMessageItem(
                 highlightSkillTags(threadText(body, link, titles), skillSlugs, link)
             }
             val bubble = if (LocalDark.current) accent.color.copy(alpha = 0.37f) else accent.soft.copy(alpha = 0.12f)
-            Column(Modifier.pane(UserBubbleShape, bubble)) {
+            Column(Modifier.paneEnd(ChatColumnWidth).pane(UserBubbleShape, bubble)) {
                 if (citation != null) SelectionContainer {
                     // Cite captured the visible selection, including literal code and any filename.
                     LinkText(
@@ -184,7 +186,7 @@ fun UserMessageItem(
                             .padding(start = 10.dp),
                     )
                 }
-                Box(Modifier.animateContentSize()) {
+                Box(Modifier.animateHeight()) {
                     QuoteSelection(sourceId, if (citation == null) styled.text else message.text,
                         markdown = false, sourceRow = sourceId == message.id) {
                         LinkText(
@@ -430,7 +432,7 @@ fun BackgroundResultItem(
                 }
                 if (message.text.isNotBlank()) {
                     var longer by remember(message.id) { mutableStateOf(false) }
-                    Box(Modifier.animateContentSize()) {
+                    Box(Modifier.animateHeight()) {
                         if (expanded) {
                             QuoteSelection(message.id, message.text) { Markdown(message.text, style = MaterialTheme.typography.bodyMedium) }
                         } else {
@@ -519,7 +521,7 @@ private fun WorkPanel(message: UiMessage) {
         }
     }
     val elapsed = message.workingTime(now)?.let(::formatDuration)
-    Column(Modifier.fillMaxWidth().animateContentSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxWidth().animateHeight(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             Modifier
                 .clip(RoundedCornerShape(12.dp))

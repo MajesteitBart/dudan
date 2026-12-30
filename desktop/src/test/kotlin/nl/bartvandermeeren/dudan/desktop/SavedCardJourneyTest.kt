@@ -252,8 +252,12 @@ class SavedCardJourneyTest {
             assertTrue(isOn("Dog food"))
             onNodeWithText("private-draft-text").assertExists()
 
-            // A button in the document sends its message to this chat, once.
+            // A button in the document sends its message to this chat, once. From full screen the chat comes back for the answer.
+            onNodeWithContentDescription("Full screen").performClick()
+            waitUntil { onAllNodes(hasText("Garden party") and hasText("Document")).fetchSemanticsNodes().isEmpty() }
             onNodeWithText("Ask about the weather").performScrollTo().performClick()
+            onNodeWithContentDescription("Full screen").assertExists()
+            onNode(hasText("Garden party") and hasText("Document") and hasClickAction()).assertExists()
             waitUntil(timeoutMillis = 30_000) { vm.conversation.value.let { it.messages.size == 8 && !it.isBusy } }
             assertEquals("What will the weather be?", vm.conversation.value.messages[6].text)
 

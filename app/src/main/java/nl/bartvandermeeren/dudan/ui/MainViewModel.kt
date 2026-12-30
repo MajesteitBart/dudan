@@ -478,6 +478,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     internal var messageTarget by mutableStateOf<MessagePosition?>(null)
     /** The document that is open beside or over its chat, as chat and document id. */
     internal var openDocument by mutableStateOf<Pair<String, String>?>(null)
+    private val paneStore = app.getSharedPreferences("panes", android.content.Context.MODE_PRIVATE)
+    /** The list, chat and document beside each other. Widths the user dragged stay for the next launch. */
+    internal val panes = PaneState(
+        paneStore.getFloat("list", 0f).takeIf { it > 0f }, paneStore.getFloat("chat", 0f).takeIf { it > 0f },
+    ) { list, chat -> paneStore.edit().putFloat("list", list ?: 0f).putFloat("chat", chat).apply() }
     private var navigation = 0L
     internal val canReturnToThread get() = threadTrail.isNotEmpty()
 

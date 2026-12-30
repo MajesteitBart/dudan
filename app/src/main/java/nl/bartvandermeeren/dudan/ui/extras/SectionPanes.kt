@@ -1,18 +1,11 @@
 package nl.bartvandermeeren.dudan.ui.extras
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -21,6 +14,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import nl.bartvandermeeren.dudan.ui.ListPanes
 import nl.bartvandermeeren.dudan.ui.LocalChatPanel
 import nl.bartvandermeeren.dudan.ui.Screen
 import nl.bartvandermeeren.dudan.ui.chat.SidebarHeader
@@ -36,28 +30,18 @@ internal fun SectionPanes(sidebar: (@Composable () -> Unit)?, detail: @Composabl
         detail()
         return
     }
-    Row(Modifier.fillMaxSize()) {
-        AnimatedVisibility(
-            visible = panel.visible,
-            enter = expandHorizontally(tween(240), expandFrom = Alignment.Start) + fadeIn(),
-            exit = shrinkHorizontally(tween(200), shrinkTowards = Alignment.Start) + fadeOut(),
-        ) {
-            Row {
-                Column(Modifier.width(panel.width).fillMaxHeight().background(Palette.Background)
-                    .systemBarsPadding().imePadding()) {
-                    SidebarHeader(
-                        docked = true,
-                        onChats = { panel.navigate(Screen.Chat) },
-                        onSearch = if (panel.screen == Screen.Search) null else ({ panel.navigate(Screen.Search) }),
-                    )
-                    Box(Modifier.weight(1f).fillMaxWidth()) { sidebar() }
-                    SidebarTools(panel.screen, panel.newChat, panel.navigate)
-                }
-                VerticalDivider(color = Palette.Hairline)
-            }
+    val directory: @Composable () -> Unit = {
+        Column(Modifier.fillMaxSize().background(Palette.Background).systemBarsPadding().imePadding()) {
+            SidebarHeader(
+                docked = true,
+                onChats = { panel.navigate(Screen.Chat) },
+                onSearch = if (panel.screen == Screen.Search) null else ({ panel.navigate(Screen.Search) }),
+            )
+            Box(Modifier.weight(1f).fillMaxWidth()) { sidebar() }
+            SidebarTools(panel.screen, panel.newChat, panel.navigate)
         }
-        Box(Modifier.weight(1f).fillMaxHeight()) { detail() }
     }
+    ListPanes(panel.panes, directory, live = false, onHide = panel.toggle, Modifier.fillMaxSize(), detail)
 }
 
 @Composable

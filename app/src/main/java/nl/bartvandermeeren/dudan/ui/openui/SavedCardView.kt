@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -27,15 +26,17 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloseFullscreen
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
@@ -47,12 +48,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -67,10 +70,16 @@ import nl.bartvandermeeren.dudan.openui.SavedCard
 import nl.bartvandermeeren.dudan.openui.SavedCards
 import nl.bartvandermeeren.dudan.openui.UiNode
 import nl.bartvandermeeren.dudan.openui.unbind
+import nl.bartvandermeeren.dudan.ui.DocumentPanes
+import nl.bartvandermeeren.dudan.ui.LocalPaneWidth
+import nl.bartvandermeeren.dudan.ui.PaneState
 import nl.bartvandermeeren.dudan.ui.components.Markdown
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.components.copyToClipboard
 import nl.bartvandermeeren.dudan.ui.components.pane
+import nl.bartvandermeeren.dudan.ui.keepPlace
+import nl.bartvandermeeren.dudan.ui.paneColumn
+import nl.bartvandermeeren.dudan.ui.paneText
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
@@ -81,6 +90,8 @@ class SavedCardsHost(
     val save: (cardId: String, group: String, picks: Map<String, Boolean>) -> Unit,
     /** Opens a document, or goes to where a card stands in the chat. */
     val show: (SavedCard) -> Unit,
+    /** The document that is open now. */
+    val open: String? = null,
 )
 
 val LocalSavedCards = compositionLocalOf<SavedCardsHost?> { null }
@@ -104,7 +115,7 @@ internal fun SavedNodeView(n: UiNode, modifier: Modifier) {
             if (document) PlainDocument(n, modifier) else CardView(n, modifier, topLevel = true)
         !card.isOrigin(message, scope.source, scope.streaming) ->
             if (scope.streaming) Skeleton(modifier) else UpdateNote(card, card.includes(scope.source), modifier) { host.show(card) }
-        document -> DocumentTile(card, modifier) { host.show(card) }
+        document -> DocumentTile(card, card.id == host.open, modifier) { host.show(card) }
         else -> SavedContent(card, host, scope) { CardView(it, modifier, topLevel = true) }
     }
 }
@@ -158,7 +169,7 @@ private fun PlainDocument(n: UiNode, modifier: Modifier) {
 }
 
 @Composable
-private fun DocumentTile(card: SavedCard, modifier: Modifier, onOpen: () -> Unit) {
+private fun DocumentTile(card: SavedCard, open: Boolean, modifier: Modifier, onOpen: () -> Unit) {
     val shape = RoundedCornerShape(18.dp)
     val accent = LocalAccent.current
     Row(
@@ -166,7 +177,8 @@ private fun DocumentTile(card: SavedCard, modifier: Modifier, onOpen: () -> Unit
             .widthIn(max = 420.dp)
             .fillMaxWidth()
             .clip(shape)
-            .pane(shape, Palette.Surface, outline = Palette.Hairline)
+            .pane(shape, if (open) Palette.Card else Palette.Surface, outline = if (open) accent.soft else Palette.Hairline)
+            .semantics { selected = open }
             .clickable(role = Role.Button, onClick = onOpen)
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -202,10 +214,13 @@ private fun UpdateNote(card: SavedCard, complete: Boolean, modifier: Modifier, o
 /**
  * A document beside the chat or over it. Everything in it works as in a card in the chat, and an update
  * from the agent changes it where the reader is. [formReply] is the message after the document came in,
- * which shows a form in it as sent.
+ * which shows a form in it as sent. [onFull] gives it the whole window, or the chat its place back.
  */
 @Composable
-fun DocumentPane(card: SavedCard, onClose: () -> Unit, modifier: Modifier = Modifier, formReply: String? = null) = key(card.id) {
+fun DocumentPane(
+    card: SavedCard, onClose: () -> Unit, modifier: Modifier = Modifier, formReply: String? = null,
+    full: Boolean = false, onFull: (() -> Unit)? = null,
+) = key(card.id) {
     val host = LocalOpenUiHost.current
     val state = rememberSaveable(saver = ValuesSaver) { mutableStateMapOf<String, Any?>() }
     val inputs = rememberSaveable(saver = ValuesSaver) { mutableStateMapOf<String, Any?>() }
@@ -220,7 +235,7 @@ fun DocumentPane(card: SavedCard, onClose: () -> Unit, modifier: Modifier = Modi
     }
     Column(modifier) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 20.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -231,18 +246,23 @@ fun DocumentPane(card: SavedCard, onClose: () -> Unit, modifier: Modifier = Modi
                 stringResource(if (copied) R.string.openui_document_copied else R.string.openui_document_copy),
                 onClick = { copyToClipboard(context, card.copyText()); copied = true }, iconSize = 20.dp,
             )
+            if (onFull != null) PlainIconButton(
+                if (full) Icons.Rounded.CloseFullscreen else Icons.Rounded.OpenInFull,
+                stringResource(if (full) R.string.openui_document_beside else R.string.openui_document_full), onClick = onFull, iconSize = 20.dp,
+            )
             PlainIconButton(Icons.Rounded.Close, stringResource(R.string.openui_document_close), onClick = onClose, iconSize = 22.dp)
         }
         HorizontalDivider(color = Palette.Hairline)
+        val scroll = rememberScrollState()
         Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+            Modifier.weight(1f).fillMaxWidth().keepPlace(scroll).verticalScroll(scroll)
+                .paneColumn(DocumentColumnWidth).paneText(DocumentColumnWidth).padding(horizontal = 20.dp, vertical = 16.dp),
         ) {
             val block = OpenUiScope(OpenUiParser.parse(""), emptyMap(), state, inputs, LocalStreaming.current, host) {
                 Toast.makeText(context, busy, Toast.LENGTH_SHORT).show()
             }
             CompositionLocalProvider(LocalFormReply provides formReply) {
-                SavedContent(card, LocalSavedCards.current, block) { DocumentBody(it, Modifier.widthIn(max = 720.dp).fillMaxWidth()) }
+                SavedContent(card, LocalSavedCards.current, block) { DocumentBody(it, Modifier.fillMaxWidth()) }
             }
         }
     }
@@ -253,26 +273,40 @@ fun DocumentPane(card: SavedCard, onClose: () -> Unit, modifier: Modifier = Modi
  * keep their place and what is typed in them when the other comes, goes or changes width.
  */
 @Composable
-fun DocumentLayout(document: SavedCard?, wide: Boolean, chatId: String, formReply: String?, onClose: () -> Unit, chat: @Composable (Modifier) -> Unit) {
+internal fun DocumentLayout(
+    panes: PaneState, document: SavedCard?, wide: Boolean, chatId: String, formReply: String?, onClose: () -> Unit, chat: @Composable (Modifier) -> Unit,
+) {
     val pages = rememberSaveableStateHolder()
-    val beside = document != null && wide
-    Box(Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxHeight().fillMaxWidth(if (beside) CHAT_SHARE else 1f)) {
-            // Covered by the document, the chat is out of reach for a screen reader as well.
-            chat(if (document != null && !wide) Modifier.clearAndSetSemantics {} else Modifier)
-        }
-        if (document != null) Row(Modifier.align(Alignment.TopEnd).fillMaxHeight().fillMaxWidth(if (beside) 1f - CHAT_SHARE else 1f)) {
-            if (beside) VerticalDivider(color = Palette.Hairline)
-            pages.SaveableStateProvider("$chatId/${document.id}") {
-                DocumentPane(
-                    document, onClose,
-                    Modifier.weight(1f).fillMaxHeight().background(Palette.Background).pointerInput(Unit) { detectTapGestures {} }.systemBarsPadding().imePadding(),
-                    formReply,
-                )
+    val inSight by remember(panes) { derivedStateOf { panes.document.at > 0f } }
+    // A closed document slides out of sight before it goes.
+    val last = remember(chatId) { arrayOfNulls<Pair<SavedCard, String?>>(1) }
+    if (document != null) last[0] = document to formReply else if (!inSight) last[0] = null
+    val shown = last[0]
+    // Covered by the document, the chat is out of reach for a screen reader as well.
+    val covered = document != null && (!wide || panes.full)
+    DocumentPanes(panes, beside = wide, open = document != null, onClose = onClose, document = shown?.let { (card, reply) ->
+        {
+            CompositionLocalProvider(LocalPaneWidth provides panes.documentWidth) {
+                Box(if (document == null) Modifier.fillMaxSize().clearAndSetSemantics {} else Modifier.fillMaxSize()) {
+                    pages.SaveableStateProvider("$chatId/${card.id}") {
+                        DocumentPane(
+                            card, onClose,
+                            Modifier.fillMaxSize().background(Palette.Background).pointerInput(Unit) { detectTapGestures {} }.systemBarsPadding().imePadding(),
+                            reply, panes.full, if (wide) ({ panes.full = !panes.full }) else null,
+                        )
+                    }
+                    if (document == null) Box(Modifier.matchParentSize().pointerInput(Unit) {
+                        awaitPointerEventScope { while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } }
+                    })
+                }
             }
+        }
+    }) {
+        CompositionLocalProvider(LocalPaneWidth provides panes.chatWidth) {
+            chat(if (covered) Modifier.clearAndSetSemantics {} else Modifier)
         }
     }
 }
 
-/** The chat's part of the width beside a document. */
-private const val CHAT_SHARE = .476f
+/** A document's text with its margins. In a wider pane it stays in the middle. */
+private val DocumentColumnWidth = 760.dp

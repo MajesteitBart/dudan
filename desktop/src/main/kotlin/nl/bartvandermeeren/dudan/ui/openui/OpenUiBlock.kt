@@ -1,7 +1,6 @@
 package nl.bartvandermeeren.dudan.ui.openui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -83,6 +82,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
+import nl.bartvandermeeren.dudan.ui.animateHeight
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.openui.ActionPlan
 import nl.bartvandermeeren.dudan.openui.ActionStep
@@ -721,7 +721,7 @@ private fun FoldView(items: List<UiNode>, openByDefault: Boolean, foldable: Bool
         items.forEachIndexed { index, item ->
             if (index > 0) HorizontalDivider(color = Palette.Hairline)
             var open by rememberSaveable(item.string("value") ?: "$index") { mutableStateOf(openByDefault || !foldable) }
-            Column(Modifier.fillMaxWidth().animateContentSize()) {
+            Column(Modifier.fillMaxWidth().animateHeight()) {
                 Row(
                     Modifier
                         .fillMaxWidth()
