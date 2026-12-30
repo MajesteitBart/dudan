@@ -10,6 +10,8 @@ import { readFileSync } from "node:fs";
 //   "weekend plan" / "weekendplan" -> a document; "Sunday" / "zondag" then revises it
 //   "garden party" / "tuinfeest" -> a document with boxes and choices in it; with "milk" / "melk" it is revised
 //   "packing note" / "paklijst"  -> a document that is one Markdown text with boxes
+//   "draw" / "teken" -> a design with two screens; "third screen" / "derde scherm" adds one
+//   "closing line" / "slotzin" -> adds a line to the weekend plan as the user edited it
 //   "still need" / "nog nodig"   -> reads back which items the turn said are ticked
 
 const compare = `Hier zijn de drie goedkoopste vaste contracten voor jouw verbruik.
@@ -173,6 +175,25 @@ const plan = (en, revised) => {
   return fence(revised ? (en ? "Sunday is free now." : "Zondag is nu vrij.") : (en ? "I wrote it down for you." : "Ik heb het voor je uitgeschreven."),
     `root = Document("weekend-plan", "${en ? "Weekend in Haarlem" : "Weekend Haarlem"}", ${JSON.stringify(text)})`);
 };
+/** Two screens of a made-up app, from plain shapes. The revision has a third. */
+const design = (en, more) => {
+  const card = (y, title, line, color) => `Box(24, ${y}, 342, 96, "#FFFFFF", 20, "#E3E6EC"), Oval(40, ${y + 24}, 48, 48, "${color}"), Words("${title}", 104, ${y + 24}, 18, "#14161B", "medium"), Words("${line}", 104, ${y + 50}, 14, "#6A7080")`;
+  return fence(en ? (more ? "I added a screen for a trip." : "Here are the first screens.") : (more ? "Er is een scherm voor een reis bij." : "Dit zijn de eerste schermen."),
+    `root = Design("trip-app", "${en ? "Trip planner app" : "Reisplanner-app"}", [home, plan${more ? ", trip" : ""}])
+home = Frame("${en ? "Home" : "Start"}", 390, 700, [Box(0, 0, 390, 210, "#3557E0"), Words("${en ? "Where to next?" : "Waar gaan we heen?"}", 24, 84, 30, "#FFFFFF", "bold"), Words("${en ? "Three trips are planned" : "Er staan drie reizen klaar"}", 24, 130, 16, "#D5DEFF"), ${card(180, "Haarlem", en ? "Saturday and Sunday" : "Zaterdag en zondag", "#FFB454")}, ${card(292, "Terschelling", en ? "A week in May" : "Een week in mei", "#58C9A5")}, ${card(404, "Gent", en ? "Not booked yet" : "Nog niet geboekt", "#E58AC1")}, Box(24, 612, 342, 56, "#14161B", 28), Words("${en ? "Plan a trip" : "Plan een reis"}", 24, 629, 17, "#FFFFFF", "medium", 342, "center")], "#F5F6FA")
+plan = Frame("${en ? "New trip" : "Nieuwe reis"}", 390, 700, [Words("${en ? "New trip" : "Nieuwe reis"}", 24, 72, 28, "#14161B", "bold"), Box(24, 130, 342, 56, "#FFFFFF", 16, "#C9CFDB"), Words("${en ? "City or region" : "Stad of streek"}", 44, 148, 16, "#8A90A0"), Line(24, 230, 366, 230, "#E3E6EC", 1), Words("${en ? "Who is coming?" : "Wie gaan er mee?"}", 24, 254, 18, "#14161B", "medium"), Oval(24, 292, 56, 56, "#FFB454"), Oval(92, 292, 56, 56, "#58C9A5"), Oval(160, 292, 56, 56, null, "#8A90A0"), Words("+", 160, 302, 26, "#8A90A0", "normal", 56, "center")], "#F5F6FA")${more ? `
+trip = Frame("${en ? "Trip" : "Reis"}", 390, 700, [Box(0, 0, 390, 260, "#FFB454"), Words("Haarlem", 24, 190, 34, "#14161B", "bold"), ${card(290, en ? "Market" : "Markt", "09:30", "#3557E0")}, ${card(402, en ? "Lunch by the river" : "Lunch aan het Spaarne", "12:30", "#58C9A5")}], "#F5F6FA")` : ""}`);
+};
+
+/** Works from what the user wrote in the weekend plan, as the instructions give it, and adds one line. */
+function closing(instructions, en) {
+  const data = JSON.parse(String(instructions).split("## Saved cards and documents")[1]?.match(/\n\n(\{.*\})\s*$/s)?.[1] ?? "{}");
+  const text = data.documents?.["weekend-plan"]?.current_content?.[0];
+  if (!text) return en ? "I don't have your text." : "Ik heb je tekst niet.";
+  return fence(en ? "I added a closing line to your text." : "Er staat een slotzin onder je tekst.",
+    `root = Document("weekend-plan", "${en ? "Weekend in Haarlem" : "Weekend Haarlem"}", ${JSON.stringify(text.trimEnd() + (en ? "\n\nHave a lovely weekend!" : "\n\nFijn weekend!"))})`);
+}
+
 /** A document that mixes text, boxes and controls. The revision has new prose, one more item and another order. */
 const party = (en, milk) => {
   const t = (e, n) => JSON.stringify(en ? e : n);
@@ -213,6 +234,8 @@ export function openUiReply(question, instructions, lang = "nl") {
   const replies = lang === "en" ? english : { compare, form, chart, steps };
   const en = lang === "en";
   if (/still need|nog nodig/i.test(question)) return ticked(instructions, en);
+  if (/closing line|slotzin/i.test(question)) return closing(instructions, en);
+  if (/draw|teken|third screen|derde scherm/i.test(question)) return design(en, /third|derde/i.test(question));
   if (/garden party|tuinfeest/i.test(question)) return party(en, /\b(milk|melk)\b/i.test(question));
   if (/packing note|paklijst/i.test(question)) return packing(en);
   if (/\b(milk|melk)\b/i.test(question)) return groceries(en, true);

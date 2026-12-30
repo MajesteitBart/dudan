@@ -330,14 +330,16 @@ private fun DudanScreens(vm: MainViewModel) {
         val wide = width >= 600
         val cards = remember(conversation.messages, conversation.cardChoices) { conversation.savedCards() }
         val document = vm.openDocument?.takeIf { it.first == conversation.sessionId && screen == Screen.Chat }
-            ?.let { cards[it.second] }?.takeIf { it.isDocument }
+            ?.let { cards[it.second] }?.takeIf { it.opens }
         // The chat keeps its composer beside an open document, so on anything but a very wide window the list makes room.
         val yields = document != null && wide && maxWidth < 1100.dp
         val listDocked = docked && !yields
         val showInbox = showChatList(screen, wide, listDocked, listOpen)
         val cover = !wide && showInbox
         val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-        val tab = if (!wide && !ime) phoneDestination(screen, cover) else null
+        // Something open from the library has the whole of a small screen.
+        val filled = (screen == Screen.Library && vm.libraryViews[null]?.open != null) || (screen == Screen.ChatFiles && vm.libraryViews[currentId]?.open != null)
+        val tab = if (!filled && !wide && !ime) phoneDestination(screen, cover) else null
         val panes = vm.panes
         panes.arrange(maxWidth.value, sidebarWidth(width).toFloat(), wide, listDocked, document != null, conversation.sessionId to screen)
         PaneMotion(panes)

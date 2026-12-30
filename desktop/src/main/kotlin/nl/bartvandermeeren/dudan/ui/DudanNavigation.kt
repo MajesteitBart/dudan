@@ -80,13 +80,13 @@ internal fun ChatPanelButton() {
 
 internal enum class Destination(val screen: Screen, val label: StringResource, val icon: ImageVector) {
     Chats(Screen.Chat, Res.string.inbox_title, Icons.Outlined.Forum),
-    Media(Screen.Library, Res.string.nav_media, Icons.Outlined.GridView),
+    Library(Screen.Library, Res.string.nav_media, Icons.Outlined.GridView),
     Skills(Screen.Skills, Res.string.skills, Icons.Outlined.AutoStories),
     Tasks(Screen.Jobs, Res.string.nav_tasks, Icons.Outlined.Schedule),
     Settings(Screen.Settings, Res.string.settings, Icons.Outlined.Settings),
     ;
 
-    fun matches(current: Screen) = screen == current || (this == Media && current == Screen.ChatFiles)
+    fun matches(current: Screen) = screen == current || (this == Library && current == Screen.ChatFiles)
 }
 
 internal fun compactDestination(screen: Screen, inbox: Boolean): Destination? =

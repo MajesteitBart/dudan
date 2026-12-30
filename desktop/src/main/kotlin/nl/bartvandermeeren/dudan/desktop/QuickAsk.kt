@@ -301,7 +301,7 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
                     if (!vm.engine.saveCard(quick.sessionId, card, group, picks)) vm.notify(Res.string.openui_not_saved)
                 },
                 show = { card ->
-                    if (card.isDocument) reading = card.id
+                    if (card.opens) reading = card.id
                     else jump.launch { listState.animateScrollToItem(messages.indexOfFirst { it.id == card.messageId }.coerceAtLeast(0)) }
                 },
             )

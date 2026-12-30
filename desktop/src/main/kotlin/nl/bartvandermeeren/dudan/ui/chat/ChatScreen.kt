@@ -498,17 +498,24 @@ internal fun CardHosts(
 ) {
     val sent by rememberUpdatedState(onSent)
     val openUiHost = remember(vm) {
-        OpenUiHost(send = { text -> vm.sendFromReply(text).also { if (it) sent() } }, openUrl = ::openExternalUrl, onBusy = vm::replyBusy)
+        OpenUiHost(send = { text -> vm.sendFromReply(text).also { if (it) sent() } }, openUrl = ::openExternalUrl, onBusy = vm::replyBusy, onNotSaved = { vm.notify(Res.string.openui_not_saved) })
     }
     val savedCards = remember(vm, cards, chatId, open) {
         SavedCardsHost(
             cards = cards,
             open = open,
+            change = { card, change -> vm.engine.changeCard(chatId, card, change = change) },
+            ask = { card, text ->
+                vm.askAbout(chatId, card, text, beside = true)
+                sent()
+            },
+            chat = chatId,
+            drafts = vm.drafts,
             save = { card, group, picks ->
                 if (!vm.engine.saveCard(chatId, card, group, picks)) vm.notify(Res.string.openui_not_saved)
             },
             show = { card ->
-                if (card.isDocument) vm.openDocument = chatId to card.id else vm.messageTarget = MessagePosition(chatId, card.messageId)
+                if (card.opens) vm.openDocument = chatId to card.id else vm.messageTarget = MessagePosition(chatId, card.messageId)
             },
         )
     }

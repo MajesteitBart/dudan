@@ -23,6 +23,8 @@ internal class AndroidFollowUpStore(
         File(context.noBackupFilesDir, "follow-ups"),
     )
 
+    /** An older dudan must still read the ticks beside what a newer one keeps with them. */
+    private val cardJson = Json { ignoreUnknownKeys = true }
     var account: String? = null
 
     private fun key(session: String) = PushWakes.sha256("$account\n$session")
@@ -47,7 +49,7 @@ internal class AndroidFollowUpStore(
 
     override fun readCards(sessionId: String): Map<String, CardChoices> =
         prefs.getString("cards:" + key(sessionId), null)?.let(decryptText)
-            ?.let { runCatching { Json.decodeFromString<Map<String, CardChoices>>(it) }.getOrNull() }.orEmpty()
+            ?.let { runCatching { cardJson.decodeFromString<Map<String, CardChoices>>(it) }.getOrNull() }.orEmpty()
 
     override fun writeCards(sessionId: String, cards: Map<String, CardChoices>): Boolean = runCatching {
         commit("cards:" + key(sessionId), if (cards.isEmpty()) null else Json.encodeToString(cards))

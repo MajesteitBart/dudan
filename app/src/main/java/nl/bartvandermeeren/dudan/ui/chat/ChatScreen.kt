@@ -457,11 +457,18 @@ internal fun CardHosts(
         SavedCardsHost(
             cards = cards,
             open = open,
+            change = { card, change -> vm.engine.changeCard(chatId, card, change = change) },
+            ask = { card, text ->
+                vm.askAbout(chatId, card, text, beside = true)
+                sent()
+            },
+            chat = chatId,
+            drafts = vm.drafts,
             save = { card, group, picks ->
                 if (!vm.engine.saveCard(chatId, card, group, picks)) Toast.makeText(context, notSaved, Toast.LENGTH_SHORT).show()
             },
             show = { card ->
-                if (card.isDocument) vm.openDocument = chatId to card.id else vm.messageTarget = MessagePosition(chatId, card.messageId)
+                if (card.opens) vm.openDocument = chatId to card.id else vm.messageTarget = MessagePosition(chatId, card.messageId)
             },
         )
     }

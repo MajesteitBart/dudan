@@ -295,7 +295,7 @@ private fun ResponsePanel(
                         if (!state.engine.saveCard(conversation.sessionId, card, group, picks)) Toast.makeText(context, notSaved, Toast.LENGTH_SHORT).show()
                     },
                     show = { card ->
-                        if (card.isDocument) reading = card.id
+                        if (card.opens) reading = card.id
                         else jump.launch { listState.animateScrollToItem(conversation.messages.indexOfFirst { it.id == card.messageId }.coerceAtLeast(0)) }
                     },
                 )

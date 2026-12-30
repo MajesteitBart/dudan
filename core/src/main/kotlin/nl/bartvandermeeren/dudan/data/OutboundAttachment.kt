@@ -21,6 +21,8 @@ data class OutboundAttachment(
     val isMarkdown: Boolean get() = name.endsWith(".md", ignoreCase = true) ||
         name.endsWith(".markdown", ignoreCase = true) || mime == "text/markdown" || mime == "text/x-markdown"
 
+    val isPage: Boolean get() = (mime == "text/html" || name.endsWith(".html", ignoreCase = true) || name.endsWith(".htm", ignoreCase = true)) && size <= StaticPage.MAX_BYTES
+
     val isImage: Boolean get() = mime in PREVIEW_TYPES
 
     /** Larger images are offered as files only. */

@@ -35,6 +35,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import nl.bartvandermeeren.dudan.openui.SavedCards
+import nl.bartvandermeeren.dudan.openui.SavedCard
+import nl.bartvandermeeren.dudan.openui.CardReply
+import nl.bartvandermeeren.dudan.openui.CardChoices
 import nl.bartvandermeeren.dudan.data.AgentEvent
 import nl.bartvandermeeren.dudan.data.ApprovalRequest
 import nl.bartvandermeeren.dudan.data.AttachmentNotes
@@ -733,17 +737,59 @@ class ChatEngine(
      * Keeps what the user picked in one [group] of a saved card, on this device and without a message.
      * The agent sees it with the next turn. Returns false, and leaves the card as it was, when it can't be stored.
      */
-    fun saveCard(sessionId: String, cardId: String, group: String, picks: Map<String, Boolean>): Boolean {
-        val flow = conversations[sessionId] ?: return false
-        readCards(flow)
-        val choices = flow.value.savedCards()[cardId]?.choices ?: return false
-        val known = choices.groups[group] ?: return false
-        val next = choices.copy(groups = choices.groups + (group to known.mapValues { (item, on) -> picks[item] ?: on }))
-        val all = flow.value.cardChoices.orEmpty() + (cardId to next)
+    fun saveCard(sessionId: String, cardId: String, group: String, picks: Map<String, Boolean>, replies: List<CardReply> = emptyList()): Boolean =
+        changeCard(sessionId, cardId, replies) { card ->
+            card.choices.groups[group]?.let { known ->
+                card.choices.copy(groups = card.choices.groups + (group to known.mapValues { (item, on) -> picks[item] ?: on }))
+            }
+        }
+
+    /**
+     * Keeps what the user did to one card, document or design, on this device and without a message. [replies]
+     * are the answers it came in, for a chat that isn't loaded or no longer reaches back that far.
+     * Returns false, and leaves everything as it was, when it can't be stored.
+     */
+    fun changeCard(sessionId: String, cardId: String, replies: List<CardReply> = emptyList(), change: (SavedCard) -> CardChoices?): Boolean {
+        val flow = conversations[sessionId]
+        val before = cardChoices(sessionId)
+        val card = flow?.value?.savedCards()?.get(cardId) ?: SavedCards.resolve(replies, before)[cardId] ?: return false
+        return writeCards(sessionId, before + (cardId to (change(card) ?: return false)))
+    }
+
+    /** What the user ticked, wrote and noted in the cards of any chat, loaded or not. */
+    fun cardChoices(sessionId: String): Map<String, CardChoices> {
+        conversations[sessionId]?.let { flow ->
+            readCards(flow)
+            return flow.value.cardChoices.orEmpty()
+        }
+        return runCatching { store?.readCards(sessionId) }.getOrNull().orEmpty()
+    }
+
+    /** The same from the store only, which any thread may ask. */
+    fun storedChoices(sessionId: String): Map<String, CardChoices> = runCatching { store?.readCards(sessionId) }.getOrNull().orEmpty()
+
+    /** The cards of the chats in memory, by chat. */
+    fun loadedCards(): Map<String, LoadedCards> = conversations.filterValues { flow -> flow.value.loaded && flow.value.messages.any { SavedCards.mayHold(it.text) } }
+        .mapValues { (id, flow) ->
+            readCards(flow)
+            val answers = flow.value.messages.filter { it.role == Role.Assistant && SavedCards.mayHold(it.text) }
+            LoadedCards(_sessions.value.items.firstOrNull { it.id == id }?.displayTitle.orEmpty(), flow.value.savedCards().mapValues { (card, kept) ->
+                kept to answers.lastOrNull { card in SavedCards.idsIn(it.text) }?.let { it.finishedAtMs ?: it.startedAtMs }?.let { it / 1000.0 }
+            })
+        }
+
+    private fun writeCards(sessionId: String, all: Map<String, CardChoices>): Boolean {
         val stored = store?.let { runCatching { it.writeCards(sessionId, all) }.getOrDefault(false) } ?: true
-        if (stored) flow.update { it.copy(cardChoices = all) }
+        if (stored) {
+            conversations[sessionId]?.update { it.copy(cardChoices = all) }
+            _cardChanges.update { it + 1 }
+        }
         return stored
     }
+
+    /** Goes up with every change to a card, so a list of them from many chats knows when to look again. */
+    private val _cardChanges = MutableStateFlow(0)
+    val cardChanges: StateFlow<Int> = _cardChanges.asStateFlow()
 
     /** The active run a new draft can steer right now, or null if a new follow-up must wait in line. */
     fun steerableRunId(sessionId: String): String? {
@@ -1476,8 +1522,10 @@ class ChatEngine(
                     turn.review == null && turn.runId == null && turn.batch?.body == null) UUID.randomUUID().toString() else null
                 turn.widgetTarget = reference?.let { it to settings.server }
                 // A review leaves the cards out: its request has to be the same from every device.
-                val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage, reference,
-                    conversations[sessionId]?.value?.savedCards()?.values.orEmpty())
+                val cards = conversations[sessionId]?.value?.savedCards()?.values.orEmpty()
+                val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage, reference, cards)
+                // From here on a new version from the agent can only be one that knew the user's text.
+                if (rich && !turn.origin.spoken) SavedCards.told(cards).takeIf { it.isNotEmpty() }?.let { writeCards(sessionId, cardChoices(sessionId) + it) }
                 suspend fun requestInstructions(): String {
                     val base = withSkills(instructions, turn.text)
                     val replay = turn.replay ?: return base

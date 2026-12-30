@@ -36,7 +36,7 @@ class TodayTest {
     @Test fun sidebarSelectionIncludesChatFilesAndDoesNotConfuseActivityWithTasks() {
         fun selected(screen: Screen) = Destination.entries.filter { it.matches(screen) }
         for (dest in Destination.entries) assertEquals(listOf(dest), selected(dest.screen))
-        assertEquals(listOf(Destination.Media), selected(Screen.ChatFiles))
+        assertEquals(listOf(Destination.Library), selected(Screen.ChatFiles))
         assertTrue(selected(Screen.Activity).isEmpty())
     }
 

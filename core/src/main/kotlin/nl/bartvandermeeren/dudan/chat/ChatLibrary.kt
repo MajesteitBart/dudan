@@ -5,6 +5,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import nl.bartvandermeeren.dudan.data.*
+import nl.bartvandermeeren.dudan.openui.CardChoices
+import nl.bartvandermeeren.dudan.openui.CardReply
+import nl.bartvandermeeren.dudan.openui.SavedCard
+import nl.bartvandermeeren.dudan.openui.SavedCards
 
 /** Only display metadata survives a page. Never retain upload paths, tool output or base64 in the list. */
 data class LibraryFile(
@@ -29,6 +33,35 @@ data class LibraryFile(
         if (attachment != null) "reply" else if (name == null) "photo" else "note", position)
     fun matches(query: String) = matchesWords(query, name, title, caption, mime.substringAfter('/'))
 }
+
+/** An answer with cards, documents or designs in it, as the library found it. The text stays in memory only. */
+data class LibraryReply(val chat: String, val title: String, val row: String, val seconds: Double?, val text: String)
+
+/** One card, document or design in its latest version, from whichever chat it is in. */
+class LibraryArtifact(val chat: String, val title: String, val seconds: Double?, val card: SavedCard, val replies: List<CardReply>) {
+    val key: List<Any> = listOf(chat, card.id)
+    val words by lazy { card.words() }
+}
+
+/** The cards of a chat in memory, each with when it last changed. It can be ahead of what the library read. */
+class LoadedCards(val title: String, val cards: Map<String, Pair<SavedCard, Double?>>)
+
+/**
+ * The latest version of everything in [replies] with what the user did to it, newest first. [choices] gives what is
+ * kept for a chat, and [live] the cards of a chat that is loaded, which can be ahead of what was read.
+ */
+fun libraryArtifacts(
+    replies: Collection<LibraryReply>, choices: (String) -> Map<String, CardChoices>, live: Map<String, LoadedCards> = emptyMap(),
+): List<LibraryArtifact> = (replies.groupBy { it.chat }.let { found -> live.keys.associateWith { emptyList<LibraryReply>() } + found }).flatMap { (chat, found) ->
+    fun recent(card: SavedCard, sent: Double?) = listOfNotNull(sent, card.choices.edit?.at?.let { it / 1000.0 }).maxOrNull()
+    val rows = found.distinctBy { it.row }.sortedWith(compareBy({ it.seconds ?: 0.0 }, { it.row.toLongOrNull() ?: 0 }))
+    val answers = rows.map { CardReply("h_" + it.row, it.text) }
+    val loaded = live[chat]
+    loaded?.cards.orEmpty().map { (_, kept) -> LibraryArtifact(chat, loaded?.title.orEmpty(), recent(kept.first, kept.second), kept.first, answers) } +
+        SavedCards.resolve(answers, choices(chat)).filterKeys { it !in loaded?.cards.orEmpty() }.map { (id, card) ->
+            LibraryArtifact(chat, rows.last().title, recent(card, rows.lastOrNull { id in SavedCards.idsIn(it.text) }?.seconds), card, answers)
+        }
+}.sortedByDescending { it.seconds ?: 0.0 }
 
 private val split = Regex("""[\s\x24_-]+""")
 fun matchesWords(query: String, vararg fields: String?): Boolean {
@@ -105,6 +138,7 @@ class LibraryPager(
     private val source: String?,
     private val unnamed: String,
     chat: Pair<String, String>? = null,
+    private val reply: (LibraryReply) -> Unit = {},
 ) {
     private data class Page(val id: String, val title: String, val offset: Int = 0, val previous: String? = null,
                             val omittedRow: String? = null, val opening: Boolean = false)
@@ -136,10 +170,23 @@ class LibraryPager(
                 if (index > 0) delay(400)
                 pages++
             }
+            found = 0
             val files = next(photo)
             accept(files)
-            hits += files.size
+            hits += files.size + found
         }
+    }
+
+    private var found = 0
+
+    /** Only what the agent answered where the user can read it. */
+    private fun index(chat: String, title: String, row: HermesMessage) {
+        val id = row.id ?: return
+        if (row.role != "assistant" || row.displayKind == "hidden" || BackgroundWork.isDelivery(row) || WorkerReports.isReport(row)) return
+        val text = row.content.contentText()
+        if (text.length > 200_000 || !SavedCards.mayHold(text)) return
+        found++
+        reply(LibraryReply(chat, title, id, row.timestamp, text))
     }
 
     private suspend fun next(photo: (LibraryFile, String) -> Unit): List<LibraryFile> {
@@ -179,6 +226,7 @@ class LibraryPager(
             // The chat might have exactly one full page. Only index a distinct, identifiable row.
             val row = rows.singleOrNull()?.takeIf { it.id != null && it.id != previous }
             val files = if (row == null) emptyList() else withContext(Dispatchers.Default) {
+                index(id, title, row)
                 libraryFiles(id, title, row, 0, fromStart = true, photo = photo)
             }
             pending.removeFirst()
@@ -200,6 +248,7 @@ class LibraryPager(
                     if (single == null && row.id != null) follow.add(Page(id, title, at, omittedRow = row.id))
                     else missing = true
                 }
+                index(id, title, row)
                 libraryFiles(id, title, row, at, photo = photo)
             }
         }

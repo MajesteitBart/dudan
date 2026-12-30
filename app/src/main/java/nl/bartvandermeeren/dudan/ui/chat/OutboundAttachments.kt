@@ -139,6 +139,8 @@ private fun OutboundAttachmentItem(
 ) {
     var expanded by remember { mutableStateOf<Media?>(null) }
     expanded?.let { MediaViewer(it, onClose = { expanded = null }, onUse = onUse) }
+    var page by remember { mutableStateOf(false) }
+    if (page) PageReader(api, file) { page = false }
     val context = LocalContext.current
     val playLabel = file.playLabel
     val wantsPreview = !file.isMarkdown && file.previewable && file.sha256 !in noPreview
@@ -180,6 +182,7 @@ private fun OutboundAttachmentItem(
             Modifier.widthIn(max = 420.dp).fillMaxWidth().pane(RoundedCornerShape(20.dp), Palette.ChromeSolid)
                 .then(when {
                     file.isMarkdown && onRead != null -> Modifier.clickable(onClickLabel = stringResource(R.string.attachment_read)) { onRead(file) }
+                    file.isPage -> Modifier.clickable(onClickLabel = stringResource(R.string.page_view)) { page = true }
                     preview != null -> Modifier.clickable(onClickLabel = stringResource(R.string.media_view)) {
                         expanded = Media.Photo { preview?.asAndroidBitmap() }
                     }
@@ -207,7 +210,7 @@ private fun OutboundAttachmentItem(
                 Column(Modifier.weight(1f)) {
                     Text(file.name, style = MaterialTheme.typography.labelLarge, color = Palette.TextPrimary)
                     val size = formatBytes(file.size)
-                    val action = if (file.isMarkdown && onRead != null) R.string.attachment_read else playLabel
+                    val action = if (file.isMarkdown && onRead != null) R.string.attachment_read else if (file.isPage) R.string.page_view else playLabel
                     Text(if (action != null) stringResource(action) + " \u00b7 $size" else size,
                         style = MaterialTheme.typography.bodySmall, color = Palette.TextSecondary)
                 }

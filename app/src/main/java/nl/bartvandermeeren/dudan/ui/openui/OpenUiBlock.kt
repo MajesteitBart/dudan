@@ -297,7 +297,7 @@ internal fun drawable(item: Any?, streaming: Boolean): Boolean = when (val v = u
 private fun Node(n: UiNode, modifier: Modifier, topLevel: Boolean) {
     when (n.type) {
         "Card" -> CardView(n, modifier, topLevel)
-        "SavedCard", "Document" -> SavedNodeView(n, modifier)
+        "SavedCard", "Document", "Design" -> SavedNodeView(n, modifier)
         "Stack" -> StackView(n, modifier)
         "CardHeader" -> CardHeaderView(n, modifier)
         "InlineHeader" -> InlineHeaderView(n, modifier)

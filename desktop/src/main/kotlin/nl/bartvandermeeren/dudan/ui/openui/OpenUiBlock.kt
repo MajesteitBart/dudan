@@ -109,7 +109,7 @@ import nl.bartvandermeeren.dudan.ui.theme.Palette
  * returns false when it can't (the chat is still busy); [openUrl] opens a link.
  */
 /** What blocks ask of the chat they are in. [onBusy] says a reply is still coming, where the phone shows a toast. */
-class OpenUiHost(val send: (String) -> Boolean, val openUrl: (String) -> Unit, val onBusy: () -> Unit = {})
+class OpenUiHost(val send: (String) -> Boolean, val openUrl: (String) -> Unit, val onBusy: () -> Unit = {}, val onNotSaved: () -> Unit = {})
 
 val LocalOpenUiHost = staticCompositionLocalOf<OpenUiHost?> { null }
 
@@ -278,7 +278,7 @@ internal fun drawable(item: Any?, streaming: Boolean): Boolean = when (val v = u
 private fun Node(n: UiNode, modifier: Modifier, topLevel: Boolean) {
     when (n.type) {
         "Card" -> CardView(n, modifier, topLevel)
-        "SavedCard", "Document" -> SavedNodeView(n, modifier)
+        "SavedCard", "Document", "Design" -> SavedNodeView(n, modifier)
         "Stack" -> StackView(n, modifier)
         "CardHeader" -> CardHeaderView(n, modifier)
         "InlineHeader" -> InlineHeaderView(n, modifier)

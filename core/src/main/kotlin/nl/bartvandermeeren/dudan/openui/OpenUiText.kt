@@ -74,6 +74,7 @@ object OpenUiText {
         return when (n.type) {
             "Card", "SavedCard" -> visible(n["children"]) || cardSources(n).isNotEmpty()
             "Document" -> n.hasText("title") || visible(n["content"]) || cardSources(n).isNotEmpty()
+            "Design" -> n.hasText("title") || n.nodes("frames").isNotEmpty()
             "Stack" -> visible(n["children"])
             "CardHeader" -> n.hasText("title") || n.hasText("subtitle")
             "InlineHeader" -> n.hasText("heading") || n.hasText("description")
@@ -169,6 +170,7 @@ object OpenUiText {
                 savedItems(n["content"], out)
                 sources(n, out)
             }
+            "Design" -> out += Board.words(n)
             "Card", "SavedCard" -> {
                 if (n.type == "SavedCard") savedItems(n["children"], out) else write(n["children"], out)
                 sources(n, out)
