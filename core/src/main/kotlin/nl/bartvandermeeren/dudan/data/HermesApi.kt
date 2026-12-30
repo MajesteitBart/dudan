@@ -224,11 +224,10 @@ class HermesApi(
             page.bool("has_more") == true, page.bool("titles_pending") == true)
     }
 
-    suspend fun createSession(id: String, title: String? = null, requireFresh: Boolean = false) {
+    suspend fun createSession(id: String, requireFresh: Boolean = false) {
         val body = buildJsonObject {
             put("id", id)
             put("source", "api_server")
-            if (!title.isNullOrBlank()) put("title", title)
         }
         try {
             val response = sendJson(request("api", "sessions").post(body.toBody(requireFresh)).build()).asObject()

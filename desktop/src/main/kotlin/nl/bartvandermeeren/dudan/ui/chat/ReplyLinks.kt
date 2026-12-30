@@ -18,7 +18,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,6 +38,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import nl.bartvandermeeren.dudan.chat.UiMessage
+import nl.bartvandermeeren.dudan.desktop.chatTitle
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.ui.MainViewModel
 import nl.bartvandermeeren.dudan.ui.components.quoteText
@@ -101,18 +104,23 @@ internal fun ReplyLinks(
             }
         }
         CompositionLocalProvider(LocalMessageReplies provides replies, content = content)
-        message.linkedChats.forEach { link ->
-            Row(
-                Modifier.padding(horizontal = 24.dp).clip(RoundedCornerShape(12.dp))
-                    .clickable(role = Role.Button) { vm.openLinkedChat(link.sessionId, position()) }
-                    .heightIn(min = 48.dp).padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(link.title.ifBlank { stringResource(Res.string.new_chat) }, color = accent,
-                    style = MaterialTheme.typography.labelLarge, maxLines = 2,
-                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = accent, modifier = Modifier.size(18.dp))
+        if (message.linkedChats.isNotEmpty()) {
+            val sessions by vm.sessions.collectAsState()
+            message.linkedChats.forEach { link ->
+                // The server only knows stored names. Show the one from the sidebar.
+                val name = sessions.items.firstOrNull { it.id == link.sessionId }?.chatTitle ?: link.title
+                Row(
+                    Modifier.padding(horizontal = 24.dp).clip(RoundedCornerShape(12.dp))
+                        .clickable(role = Role.Button) { vm.openLinkedChat(link.sessionId, position()) }
+                        .heightIn(min = 48.dp).padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(name.ifBlank { stringResource(Res.string.new_chat) }, color = accent,
+                        style = MaterialTheme.typography.labelLarge, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = accent, modifier = Modifier.size(18.dp))
+                }
             }
         }
     }

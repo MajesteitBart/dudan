@@ -1439,9 +1439,8 @@ class ChatEngine(
                 }
                 turn.keepsPhotoRuns = turn.batch != null && settings.harness == Harness.Booper
                 if (conversations[sessionId]?.value?.isNew == true) {
-                    // A quote can disappear when its source is archived. Never copy it into a permanent title.
-                    val title = if (turn.quote != null) ChatSubject.of(turn.text) else null
-                    turn.client.createSession(sessionId, title = title, requireFresh = live != null || secret != null)
+                    // A stored name counts as the user's own, and nothing would ever improve on it.
+                    turn.client.createSession(sessionId, requireFresh = live != null || secret != null)
                     conversations[sessionId]?.update { it.copy(isNew = false) }
                 }
                 // A retried review asks the way it asked before.

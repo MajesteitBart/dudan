@@ -70,9 +70,12 @@ class ChatNamesTest {
             "Kun je de factuur voor juni controleren?" to "Factuur voor juni controleren",
             "Goedemorgen! Wat is het weer in Utrecht?" to "Weer in Utrecht",
             "Plan the garden" to "Plan the garden",
+            "Great! Plan the garden" to "Plan the garden",
+            "Great Britain in the spring" to "Great Britain in the spring",
             "Compare the fixed energy contracts for me" to "Compare the fixed energy contracts",
         )) assertEquals(name, ChatSubject.of(said))
-        for (vague in listOf("Hey Clark", "Hoi!", "Bedankt, dank je wel", "Can you help me?", "Kun je me ergens mee helpen?", "", "👍", "<annotated_image>\nBundle: x")) {
+        for (vague in listOf("Hey Clark", "Hoi!", "Bedankt, dank je wel", "Can you help me?", "Kun je me ergens mee helpen?", "", "👍",
+            "Great!", "Perfect 👍", "Great, thanks!", "Goed idee, doe maar.", "<annotated_image>\nBundle: x")) {
             assertNull(vague, ChatSubject.of(vague))
         }
     }

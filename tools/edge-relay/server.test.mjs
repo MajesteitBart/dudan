@@ -190,7 +190,9 @@ test("a title waits out the greeting, then stays with the party when the talk mo
 
 test("only the bounded, safe start of a chat reaches the model", () => {
   const row = (role, content, rest) => ({ role, content, ...rest });
-  assert.equal(exchange({ data: [row("user", "Hi Clark, how are you?"), row("user", "Kun je me ergens mee helpen?"), row("user", "Dank je wel!")] }), "");
+  assert.equal(exchange({ data: [row("user", "Hi Clark, how are you?"), row("user", "Kun je me ergens mee helpen?"), row("user", "Dank je wel!"),
+    row("user", "Great!"), row("assistant", "On it."), row("user", "Goed idee, doe maar.")] }), "");
+  assert.equal(exchange({ data: [row("user", "Great Britain in the spring")] }), "User: Great Britain in the spring");
   const text = exchange({ data: [row("assistant", "Welcome"), row("user", "token=private do not name this"),
     row("user", "Compare https://www.sheds.example/list?user=me please"), row("assistant", "a".repeat(900)), row("assistant", "more"),
     row("user", "[Hidden] instruction text", { display_kind: "hidden" }), row("assistant", "Morning brief", { display_kind: "scheduled_result" }),

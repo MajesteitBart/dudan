@@ -65,7 +65,7 @@ When you choose **New chat**, the first send creates an ordinary Inbox chat with
 
 On older servers, the task shortcut stays under the answer. [Windows](windows.md#what-it-does) shows actions on hover or keyboard focus.
 
-`SessionSummary.displayTitle` in `:core` is the only source of a chat's name. A name from Booper always counts, since only people and the relay's title model choose those. Hermes fills in names itself, so a stock name or the start of the first question doesn't. For those, `ChatSubject` shortens the first message that says something. When that isn't the first message, the engine's `findSubject` reads the start of the chat once its row is on screen. The subject never changes after that. `ChatEngine` holds on to a new name until a chat list requested after the server saved it arrives.
+`SessionSummary.displayTitle` in `:core` is the only source of a chat's name. A name from Booper always counts, since only people and the relay's title model choose those. So the app never sends one along when it creates a chat, also when a reply starts it. Hermes fills in names itself, so a stock name or the start of the first question doesn't. For those, `ChatSubject` shortens the first message that says something. When that isn't the first message, the engine's `findSubject` reads the start of the chat once its row is on screen. The subject never changes after that. `ChatEngine` holds on to a new name until a chat list requested after the server saved it arrives.
 
 ## Developing without a live agent
 

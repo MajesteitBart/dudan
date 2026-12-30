@@ -216,7 +216,9 @@ class MainChatJourneyTest {
             vm.currentId.value == main && vm.conversation.value.messages.any { link in it.linkedChats }
         }
         val transcript = hasAnyAncestor(hasScrollToNodeAction() and hasAnyDescendant(hasText(decision)))
-        val backlink = hasText(link.title) and hasClickAction() and transcript
+        val listed = vm.sessions.value.items.single { it.id == child }
+        assertNull(listed.title)
+        val backlink = hasText(listed.chatTitle) and hasClickAction() and transcript
         waitUntil(timeoutMillis = 5_000) { onAllNodes(backlink).fetchSemanticsNodes().isNotEmpty() }
         shot("main-$language-source")
         onAllNodes(backlink).onLast().performClick()
