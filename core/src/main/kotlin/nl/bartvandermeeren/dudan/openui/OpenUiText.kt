@@ -73,7 +73,7 @@ object OpenUiText {
         val visible = { value: Any? -> hasRenderableRoot(value, hasIcon) }
         return when (n.type) {
             "Card", "SavedCard" -> visible(n["children"]) || cardSources(n).isNotEmpty()
-            "Document" -> n.hasText("title") || n.hasText("markdown")
+            "Document" -> n.hasText("title") || visible(n["content"]) || cardSources(n).isNotEmpty()
             "Stack" -> visible(n["children"])
             "CardHeader" -> n.hasText("title") || n.hasText("subtitle")
             "InlineHeader" -> n.hasText("heading") || n.hasText("description")
@@ -166,16 +166,12 @@ object OpenUiText {
         when (n.type) {
             "Document" -> {
                 n.string("title")?.let { out += "## $it" }
-                n.string("markdown")?.let { out += it }
+                savedItems(n["content"], out)
+                sources(n, out)
             }
             "Card", "SavedCard" -> {
                 if (n.type == "SavedCard") savedItems(n["children"], out) else write(n["children"], out)
-                // Numbered like on screen, so citations such as [1] still point somewhere.
-                cardSources(n).mapIndexed { i, source ->
-                    val url = displayText(source["url"])
-                    val name = displayText(source["sourceName"])
-                    "${i + 1}. [${displayText(source["title"]).ifBlank { url }}]($url)" + (if (name.isNotBlank()) " – $name" else "")
-                }.takeIf { it.isNotEmpty() }?.let { out += it.joinToString("\n") }
+                sources(n, out)
             }
             "Stack" -> write(n["children"], out)
             "CardHeader" -> {
@@ -251,16 +247,51 @@ object OpenUiText {
         }
     }
 
-    /** A saved card is a list to read as much as a control, so its items count as text. Ticks are left out: they change later. */
-    private fun savedItems(value: Any?, out: MutableList<String>) {
+    /** What a saved card or document says now, with the user's choices as task lists. */
+    internal fun saved(value: Any?, card: SavedCard): String =
+        mutableListOf<String>().also { savedItems(value, it, card) }.filter { it.isNotBlank() }.joinToString("\n\n")
+
+    /**
+     * A saved card is a list to read as much as a control, so its items count as text. Without [card],
+     * as in a reply that is copied or read aloud, choices are left out: they change later.
+     */
+    private fun savedItems(value: Any?, out: MutableList<String>, card: SavedCard? = null) {
+        fun text(markdown: String) {
+            out += if (card == null) markdown else TaskLists.write(markdown, card::isOn)
+        }
+        fun sections(items: List<UiNode>) = items.forEach { item ->
+            item.string("trigger")?.let { out += "### $it" }
+            savedItems(item["content"], out, card)
+        }
         when (val v = unbind(value)) {
-            is List<*> -> v.forEach { savedItems(it, out) }
-            is UiNode -> if (SavedCards.keeps(v)) {
-                v.nodes("items").mapNotNull { it.string("label") ?: it.string("title") }
-                    .takeIf { it.isNotEmpty() }?.let { items -> out += items.joinToString("\n") { "- $it" } }
-            } else write(v, out)
+            is List<*> -> v.forEach { savedItems(it, out, card) }
+            is String -> if (v.isNotBlank()) text(v)
+            is UiNode -> when {
+                SavedCards.keeps(v) -> {
+                    val picked = card?.choices?.groups?.get(SavedCards.slug(v.string("name")))
+                    v.nodes("items").mapNotNull { item ->
+                        val label = item.string("label") ?: item.string("title") ?: return@mapNotNull null
+                        if (picked == null) "- $label" else "- [${if (picked[SavedCards.itemId(item)] == true) "x" else " "}] $label"
+                    }.takeIf { it.isNotEmpty() }?.let { out += it.joinToString("\n") }
+                }
+                v.type == "TextContent" -> v.string("text")?.let(::text)
+                v.type == "MarkDownRenderer" -> v.string("textMarkdown")?.let(::text)
+                v.type == "Stack" || v.type == "Carousel" -> savedItems(v["children"], out, card)
+                v.type == "Tabs" || v.type == "Accordion" -> sections(v.nodes("items"))
+                v.type == "SectionBlock" -> sections(v.nodes("sections"))
+                else -> write(v, out)
+            }
             else -> write(v, out)
         }
+    }
+
+    /** Numbered like on screen, so citations such as [1] still point somewhere. */
+    private fun sources(n: UiNode, out: MutableList<String>) {
+        cardSources(n).mapIndexed { i, source ->
+            val url = displayText(source["url"])
+            val name = displayText(source["sourceName"])
+            "${i + 1}. [${displayText(source["title"]).ifBlank { url }}]($url)" + (if (name.isNotBlank()) " – $name" else "")
+        }.takeIf { it.isNotEmpty() }?.let { out += it.joinToString("\n") }
     }
 
     private fun section(item: UiNode, out: MutableList<String>) {

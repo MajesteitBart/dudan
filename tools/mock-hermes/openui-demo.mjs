@@ -8,6 +8,8 @@ import { readFileSync } from "node:fs";
 //   "steps" / "stappen"      -> steps, accordion, entity list, tags, list with actions
 //   "groceries" / "boodschappen" -> a saved card; "milk" / "melk" then updates it in another order
 //   "weekend plan" / "weekendplan" -> a document; "Sunday" / "zondag" then revises it
+//   "garden party" / "tuinfeest" -> a document with boxes and choices in it; with "milk" / "melk" it is revised
+//   "packing note" / "paklijst"  -> a document that is one Markdown text with boxes
 //   "still need" / "nog nodig"   -> reads back which items the turn said are ticked
 
 const compare = `Hier zijn de drie goedkoopste vaste contracten voor jouw verbruik.
@@ -171,10 +173,35 @@ const plan = (en, revised) => {
   return fence(revised ? (en ? "Sunday is free now." : "Zondag is nu vrij.") : (en ? "I wrote it down for you." : "Ik heb het voor je uitgeschreven."),
     `root = Document("weekend-plan", "${en ? "Weekend in Haarlem" : "Weekend Haarlem"}", ${JSON.stringify(text)})`);
 };
+/** A document that mixes text, boxes and controls. The revision has new prose, one more item and another order. */
+const party = (en, milk) => {
+  const t = (e, n) => JSON.stringify(en ? e : n);
+  const intro = milk ? t("Six guests are coming, and Sam brings the **grill**.", "Er komen zes gasten en Sam neemt de **barbecue** mee.")
+    : t("Four guests are coming. We start at 16:00.", "Er komen vier gasten. We beginnen om 16:00.");
+  const shop = milk ? t("## Shopping\n\n- [ ] Milk\n- [ ] Lemonade\n- [ ] Dog food", "## Boodschappen\n\n- [ ] Melk\n- [ ] Limonade\n- [ ] Hondenvoer")
+    : t("## Shopping\n\n- ☐ Dog food\n- [ ] Lemonade\n- [x] Charcoal", "## Boodschappen\n\n- ☐ Hondenvoer\n- [ ] Limonade\n- [x] Houtskool");
+  const sample = t("## How to write a box\n\n```\n- [ ] sample line\n```", "## Zo schrijf je een vakje\n\n```\n- [ ] voorbeeldregel\n```");
+  return fence(milk ? (en ? "I revised the plan." : "Ik heb het plan bijgewerkt.") : (en ? "The plan is ready." : "Het plan is klaar."),
+    `root = Document("garden-party", ${t("Garden party", "Tuinfeest")}, [intro, ${milk ? "when, shop" : "shop, when"}, note, ask, sample])
+intro = ${intro}
+shop = ${shop}
+when = RadioGroup("day", [RadioItem(${t("Saturday", "Zaterdag")}, "", "sat"), RadioItem(${t("Sunday", "Zondag")}, "", "sun")], "sat")
+note = Input("note", ${t("Note to self", "Eigen notitie")})
+ask = Buttons([Button(${t("Ask about the weather", "Vraag naar het weer")}, Action([@ToAssistant(${t("What will the weather be?", "Wat wordt het weer?")})]))])
+sample = ${sample}`);
+};
+const packing = (en) => fence(en ? "Here is the note." : "Hier is de notitie.",
+  `root = Document("packing", "${en ? "Packing note" : "Paklijst"}", ${JSON.stringify(en ? "Leave at nine.\n\n## Bag\n\n- ☐ Tent\n- ☑ Torch\n\n## Car\n\n1. Fuel\n2. Tyres" : "Vertrek om negen uur.\n\n## Tas\n\n- ☐ Tent\n- ☑ Zaklamp\n\n## Auto\n\n1. Tanken\n2. Banden")})`);
 /** Only what the app sent with this turn: the mock keeps no ticks of its own. */
 function ticked(instructions, en) {
-  const line = String(instructions).split("\n").find((l) => l.startsWith('{"cards"'));
-  const card = line && JSON.parse(line).cards.groceries;
+  const line = String(instructions).split("\n").find((l) => l.startsWith('{"cards"') || l.startsWith('{"documents"'));
+  const data = line ? JSON.parse(line) : {};
+  const doc = data.documents?.["garden-party"];
+  if (doc) {
+    const flat = (groups) => Object.values(groups).flat().join(", ") || (en ? "nothing" : "niets");
+    return en ? `Ticked in the plan: ${flat(doc.on)}. Open: ${flat(doc.off)}.` : `Afgevinkt in het plan: ${flat(doc.on)}. Open: ${flat(doc.off)}.`;
+  }
+  const card = data.cards?.groceries;
   if (!card) return en ? "This turn came without a card." : "Deze beurt kwam zonder kaart.";
   const list = (names) => names.join(", ") || (en ? "nothing" : "niets");
   return en ? `Still to get: ${list(card.off.list)}. Ticked: ${list(card.on.list)}.` : `Nog te halen: ${list(card.off.list)}. Afgevinkt: ${list(card.on.list)}.`;
@@ -186,6 +213,8 @@ export function openUiReply(question, instructions, lang = "nl") {
   const replies = lang === "en" ? english : { compare, form, chart, steps };
   const en = lang === "en";
   if (/still need|nog nodig/i.test(question)) return ticked(instructions, en);
+  if (/garden party|tuinfeest/i.test(question)) return party(en, /\b(milk|melk)\b/i.test(question));
+  if (/packing note|paklijst/i.test(question)) return packing(en);
   if (/\b(milk|melk)\b/i.test(question)) return groceries(en, true);
   if (/groceries|boodschappen/i.test(question)) return groceries(en, false);
   if (/\b(sunday|zondag)\b/i.test(question)) return plan(en, true);

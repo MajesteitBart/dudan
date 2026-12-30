@@ -24,7 +24,7 @@ object OpenUiPrompt {
         |### Components (? = optional)
         |Card(children[], sources?) - root container; children stack vertically. sources: [{title, sourceName, url}], cite them in TextContent as [1], [2]
         |SavedCard(id, children[], sources?, changed?: string[]) - use it as root instead of Card for a list the user keeps using, such as shopping, packing or tasks. What they tick or choose outside a Form is saved at once on their device, without a message to you
-        |Document(id, title, markdown) - use it as root for a text the user will read or have you revise, such as a plan, letter or report. The chat shows a small tile that opens it. markdown is one string without the title: write line breaks as \n and quotes as \"
+        |Document(id, title, content, sources?, changed?: string[]) - use it as root for a text the user will read or have you revise, such as a plan, letter or report. The chat shows a small tile that opens it. content is one markdown string, or an array that mixes markdown strings with any of the components below. Leave the title out of it, and write line breaks in a string as \n and quotes as \"
         |CardHeader(title?, subtitle?)
         |InlineHeader(heading, description?) - small heading for a part of the card
         |TextContent(text, size?: "small" | "default" | "large" | "small-heavy" | "large-heavy") - supports markdown
@@ -70,9 +70,11 @@ object OpenUiPrompt {
         |- Use numbers from the conversation, a tool result or well-established knowledge. Round them and say in the text when they are approximate; never invent precise figures.
         |- Only list sources you actually read in this conversation, with their real URLs.
         |- Write every label in the language of the conversation.
+        |- Everything the user can do in a SavedCard works in a Document too, and is saved the same way. When they want a list or a choice in a document they have, put it in that Document: revise it under its own id, and don't add a SavedCard next to it.
+        |- In the markdown of either one, `- [ ] Dog food` is an item the user can tick and `- [x] Dog food` one that is ticked. Its text is its name ("dog-food"), so keep the wording when you revise. Use a CheckBoxGroup for items with a detail that may change, such as an amount.
         |- Give each SavedCard and Document a short lowercase id such as "groceries", and each item in a SavedCard a unique lowercase name such as "dog-food". A new list or text gets a new id.
-        |- To change a SavedCard or Document, send all of it again with the same id. dudan updates the original in place, so never repeat it under another id. Keep the names of items that stay: the user's ticks go with the name, wherever you move it. Leave defaultChecked out for those.
-        |- Only when the user asks you to tick or untick something, set its defaultChecked to true or false and list its name in changed.
+        |- To change a SavedCard or Document, send all of it again with the same id. dudan updates the original in place, so never repeat it under another id. Keep the names of items that stay: the user's ticks go with the name, wherever you move it. Leave defaultChecked out for those, and write [ ].
+        |- Only when the user asks you to tick or untick something, set its defaultChecked or its box to match and list its name in changed.
         |
         |### Example
         |Here are the three cheapest fixed contracts for your usage.

@@ -36,8 +36,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +57,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -61,9 +65,11 @@ import kotlinx.coroutines.delay
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.openui.OpenUiEvaluator
 import nl.bartvandermeeren.dudan.openui.OpenUiParser
+import nl.bartvandermeeren.dudan.openui.OpenUiText
 import nl.bartvandermeeren.dudan.openui.SavedCard
 import nl.bartvandermeeren.dudan.openui.SavedCards
 import nl.bartvandermeeren.dudan.openui.UiNode
+import nl.bartvandermeeren.dudan.openui.unbind
 import nl.bartvandermeeren.dudan.ui.components.Markdown
 import nl.bartvandermeeren.dudan.ui.components.PlainIconButton
 import nl.bartvandermeeren.dudan.ui.components.copyToClipboard
@@ -103,31 +109,55 @@ internal fun SavedNodeView(n: UiNode, modifier: Modifier) {
         !card.isOrigin(message, scope.source, scope.streaming) ->
             if (scope.streaming) Skeleton(modifier) else UpdateNote(card, card.includes(scope.source), modifier) { host.show(card) }
         document -> DocumentTile(card, modifier) { host.show(card) }
-        else -> SavedCardView(card, host, scope, modifier)
+        else -> SavedContent(card, host, scope) { CardView(it, modifier, topLevel = true) }
     }
 }
 
+/**
+ * The latest version of [card] with the user's choices, for the card in the chat and the open document
+ * alike. [block] holds what is typed but not kept, and the chat that buttons and forms send to.
+ */
 @Composable
-private fun SavedCardView(card: SavedCard, host: SavedCardsHost, block: OpenUiScope, modifier: Modifier) {
+private fun SavedContent(card: SavedCard, host: SavedCardsHost?, block: OpenUiScope, content: @Composable (UiNode) -> Unit) {
     val program = remember(card.source) { OpenUiParser.parse(card.source) }
     val defaults = remember(program) { runCatching { OpenUiEvaluator.stateDefaults(program) }.getOrDefault(emptyMap()) }
     val scope = OpenUiScope(
         program, defaults, block.state, block.inputs, block.streaming, block.host, card.source, card,
-        save = { group, picks -> host.save(card.id, group, picks) }, busyNotice = block.busyNotice,
+        save = { group, picks -> host?.save?.invoke(card.id, group, picks) }, busyNotice = block.busyNotice,
     )
     fun node(values: Map<String, Any?>) = runCatching { SavedCards.find(OpenUiEvaluator(program, values).root(), card.id) }.getOrNull()
     val first = node(scope.values()) ?: return
     // A choice written as a $variable also drives the parts of the card that read it.
     val bound = SavedCards.bound(first, card)
     val node = if (bound.isEmpty()) first else node(scope.values() + bound) ?: first
-    CompositionLocalProvider(LocalOpenUiScope provides scope) { CardView(node, modifier, topLevel = true) }
+    CompositionLocalProvider(LocalOpenUiScope provides scope) { content(node) }
+}
+
+/** Markdown between components. In a saved card or document its task lists can be ticked. */
+@Composable
+internal fun CardText(text: String, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyLarge) {
+    if (LocalOpenUiScope.current?.card == null) Markdown(text, modifier, style)
+    else Markdown(remember(text) { SavedCards.document(text) }, modifier, style)
+}
+
+/** A document's text and components, in the order the agent wrote them. Only the text can be selected. */
+@Composable
+private fun DocumentBody(n: UiNode, modifier: Modifier) {
+    val content = SavedCards.body(n)
+    val streaming = LocalStreaming.current
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        (content as? List<*> ?: listOf(content)).map(::unbind).filter { drawable(it, streaming) }.forEach { part ->
+            if (part is String) SelectionContainer { Markdown(remember(part) { SavedCards.document(part) }) } else Render(part)
+        }
+        Sources(OpenUiText.cardSources(n))
+    }
 }
 
 @Composable
 private fun PlainDocument(n: UiNode, modifier: Modifier) {
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         n.string("title")?.let { Text(it, style = MaterialTheme.typography.titleLarge, color = Palette.TextPrimary) }
-        n.string("markdown")?.let { text -> Markdown(remember(text) { SavedCards.document(text) }) }
+        DocumentBody(n, Modifier.fillMaxWidth())
     }
 }
 
@@ -173,11 +203,16 @@ private fun UpdateNote(card: SavedCard, complete: Boolean, modifier: Modifier, o
     }
 }
 
-/** A document beside the chat or over it. An update from the agent changes the text where the reader is. */
+/**
+ * A document beside the chat or over it. Everything in it works as in a card in the chat, and an update
+ * from the agent changes it where the reader is. [formReply] is the message after the document came in,
+ * which shows a form in it as sent.
+ */
 @Composable
-fun DocumentPane(card: SavedCard, onClose: () -> Unit, modifier: Modifier = Modifier) = key(card.id) {
-    val text = card.markdown.orEmpty()
-    val page = remember(text) { SavedCards.document(text) }
+fun DocumentPane(card: SavedCard, onClose: () -> Unit, modifier: Modifier = Modifier, formReply: String? = null) = key(card.id) {
+    val host = LocalOpenUiHost.current
+    val state = rememberSaveable(saver = ValuesSaver) { mutableStateMapOf<String, Any?>() }
+    val inputs = rememberSaveable(saver = ValuesSaver) { mutableStateMapOf<String, Any?>() }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     var copied by remember { mutableStateOf(false) }
@@ -203,7 +238,7 @@ fun DocumentPane(card: SavedCard, onClose: () -> Unit, modifier: Modifier = Modi
             PlainIconButton(
                 if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
                 stringResource(if (copied) Res.string.openui_document_copied else Res.string.openui_document_copy),
-                onClick = { copyToClipboard(text); copied = true }, iconSize = 20.dp,
+                onClick = { copyToClipboard(card.copyText()); copied = true }, iconSize = 20.dp,
             )
             PlainIconButton(Icons.Rounded.Close, stringResource(Res.string.openui_document_close), onClick = onClose, iconSize = 22.dp)
         }
@@ -212,29 +247,41 @@ fun DocumentPane(card: SavedCard, onClose: () -> Unit, modifier: Modifier = Modi
             Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            SelectionContainer { Markdown(page, Modifier.widthIn(max = 720.dp).fillMaxWidth()) }
+            val block = OpenUiScope(OpenUiParser.parse(""), emptyMap(), state, inputs, LocalStreaming.current, host) {
+                host?.onBusy?.invoke()
+            }
+            CompositionLocalProvider(LocalFormReply provides formReply) {
+                SavedContent(card, LocalSavedCards.current, block) { DocumentBody(it, Modifier.widthIn(max = 720.dp).fillMaxWidth()) }
+            }
         }
     }
 }
 
 /**
- * The chat, with [document] beside it when there is room for both and over it when there isn't. The
- * chat stays composed either way, so its draft and place are still there when the document closes.
+ * The chat, with [document] beside it when there is room for both and over it when there isn't. Both
+ * keep their place and what is typed in them when the other comes, goes or changes width.
  */
 @Composable
-fun DocumentLayout(document: SavedCard?, wide: Boolean, onClose: () -> Unit, chat: @Composable (Modifier) -> Unit) {
-    Row(Modifier.fillMaxSize()) {
-        Box(Modifier.weight(1f).fillMaxHeight()) {
+fun DocumentLayout(document: SavedCard?, wide: Boolean, chatId: String, formReply: String?, onClose: () -> Unit, chat: @Composable (Modifier) -> Unit) {
+    val pages = rememberSaveableStateHolder()
+    val beside = document != null && wide
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxHeight().fillMaxWidth(if (beside) CHAT_SHARE else 1f)) {
             // Covered by the document, the chat is out of reach for a screen reader as well.
             chat(if (document != null && !wide) Modifier.clearAndSetSemantics {} else Modifier)
-            if (document != null && !wide) DocumentPane(
-                document, onClose,
-                Modifier.fillMaxSize().background(Palette.Background).pointerInput(Unit) { detectTapGestures {} },
-            )
         }
-        if (document != null && wide) {
-            VerticalDivider(color = Palette.Hairline)
-            DocumentPane(document, onClose, Modifier.weight(1.1f).fillMaxHeight().background(Palette.Background))
+        if (document != null) Row(Modifier.align(Alignment.TopEnd).fillMaxHeight().fillMaxWidth(if (beside) 1f - CHAT_SHARE else 1f)) {
+            if (beside) VerticalDivider(color = Palette.Hairline)
+            pages.SaveableStateProvider("$chatId/${document.id}") {
+                DocumentPane(
+                    document, onClose,
+                    Modifier.weight(1f).fillMaxHeight().background(Palette.Background).pointerInput(Unit) { detectTapGestures {} },
+                    formReply,
+                )
+            }
         }
     }
 }
+
+/** The chat's part of the width beside a document. */
+private const val CHAT_SHARE = .476f

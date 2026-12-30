@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.assist
 
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import android.widget.Toast
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
@@ -278,9 +279,13 @@ private fun ResponsePanel(
                 PlainIconButton(Icons.Rounded.Close, stringResource(R.string.action_close), onClick = state.dismiss, size = 48.dp, iconSize = 22.dp)
             }
             val context = LocalContext.current
-            val openUiHost = remember(state) { OpenUiHost(send = state::sendFromReply, openUrl = { openExternalUrl(context, it) }) }
             val cards = remember(conversation.messages, conversation.cardChoices) { conversation.savedCards() }
             var reading by remember(conversation.sessionId) { mutableStateOf<String?>(null) }
+            // What a document sends is answered in the chat.
+            val openUiHost = remember(state, conversation.sessionId) {
+                OpenUiHost(send = { text -> state.sendFromReply(text).also { if (it) reading = null } }, openUrl = { openExternalUrl(context, it) })
+            }
+            val pages = rememberSaveableStateHolder()
             val jump = rememberCoroutineScope()
             val notSaved = stringResource(R.string.openui_not_saved)
             val savedCards = remember(cards) {
@@ -296,9 +301,10 @@ private fun ResponsePanel(
                 )
             }
             val document = reading?.let { cards[it] }
-            if (document != null) DocumentPane(document, onClose = { reading = null }, Modifier.heightIn(max = maxHeight))
-            else CompositionLocalProvider(LocalOpenUiHost provides openUiHost, LocalSavedCards provides savedCards) {
-                LazyColumn(
+            CompositionLocalProvider(LocalOpenUiHost provides openUiHost, LocalSavedCards provides savedCards) {
+                if (document != null) pages.SaveableStateProvider("${conversation.sessionId}/${document.id}") {
+                    DocumentPane(document, onClose = { reading = null }, Modifier.heightIn(max = maxHeight), conversation.replyTo(document))
+                } else LazyColumn(
                     state = listState,
                     modifier = Modifier.heightIn(max = maxHeight),
                     contentPadding = PaddingValues(bottom = 16.dp, top = 4.dp),

@@ -1,5 +1,7 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
+import nl.bartvandermeeren.dudan.openui.SavedCard
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -480,6 +482,30 @@ private fun LoadError(message: String, onRetry: () -> Unit) {
     }
 }
 
+/**
+ * What cards and documents can do in this chat, for the ones in its messages and the one that is open.
+ * [onSent] runs when a button or form in any of them sent a message.
+ */
+@Composable
+internal fun CardHosts(vm: MainViewModel, chatId: String, cards: Map<String, SavedCard>, onSent: () -> Unit, content: @Composable () -> Unit) {
+    val sent by rememberUpdatedState(onSent)
+    val openUiHost = remember(vm) {
+        OpenUiHost(send = { text -> vm.sendFromReply(text).also { if (it) sent() } }, openUrl = ::openExternalUrl, onBusy = vm::replyBusy)
+    }
+    val savedCards = remember(vm, cards, chatId) {
+        SavedCardsHost(
+            cards = cards,
+            save = { card, group, picks ->
+                if (!vm.engine.saveCard(chatId, card, group, picks)) vm.notify(Res.string.openui_not_saved)
+            },
+            show = { card ->
+                if (card.isDocument) vm.openDocument = chatId to card.id else vm.messageTarget = MessagePosition(chatId, card.messageId)
+            },
+        )
+    }
+    CompositionLocalProvider(LocalOpenUiHost provides openUiHost, LocalSavedCards provides savedCards, content = content)
+}
+
 @Composable
 private fun MessageList(
     vm: MainViewModel,
@@ -583,86 +609,70 @@ private fun MessageList(
         if (follow && working.isNotEmpty()) listState.animateScrollToItem(messages.size + working.size)
     }
 
-    val openUiHost = remember(vm) { OpenUiHost(send = vm::sendFromReply, openUrl = ::openExternalUrl, onBusy = vm::replyBusy) }
-    val cards = remember(messages, conversation.cardChoices) { conversation.savedCards() }
-    val savedCards = remember(cards, conversation.sessionId) {
-        SavedCardsHost(
-            cards = cards,
-            save = { card, group, picks ->
-                if (!vm.engine.saveCard(conversation.sessionId, card, group, picks)) vm.notify(Res.string.openui_not_saved)
-            },
-            show = { card ->
-                if (card.isDocument) vm.openDocument = conversation.sessionId to card.id
-                else vm.messageTarget = MessagePosition(conversation.sessionId, card.messageId)
-            },
-        )
-    }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        CompositionLocalProvider(LocalOpenUiHost provides openUiHost, LocalSavedCards provides savedCards) {
-            LazyColumn(
-                state = listState,
-                contentPadding = PaddingValues(top = 12.dp, bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(22.dp),
-                modifier = Modifier.widthIn(max = 760.dp).fillMaxSize().fadeEdges(top = 14.dp, bottom = 12.dp),
-            ) {
-                itemsIndexed(messages, key = { _, m -> m.id }) { index, message ->
-                    ReplyLinks(vm, references, conversation.sessionId, message, ::position) {
-                        when (message.role) {
-                            Role.User -> UserMessageItem(
-                                message = message,
-                                skillSlugs = skillSlugs,
-                                onPhoto = { preview(historyPhoto(it.source)) },
-                            )
-                            Role.Background -> BackgroundResultItem(
-                                message = message,
-                                assistantName = settings.assistantName,
-                                reviewing = conversation.reviewing,
-                                reviewError = conversation.reviewError,
-                                onReview = vm::reviewBackground.takeIf { message.id == reviewId },
-                            )
-                            Role.Assistant -> {
-                                message.steeringInputs.forEach { (id, steered) ->
-                                    Text(
-                                        stringResource(Res.string.followup_sent),
-                                        color = Palette.TextSecondary,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
-                                        textAlign = TextAlign.End,
-                                    )
-                                    UserMessageItem(
-                                        UiMessage(id, Role.User, steered.text, files = steered.files),
-                                        skillSlugs = skillSlugs,
-                                        sourceId = message.id,
-                                    )
-                                }
-                                AssistantMessageItem(
-                                    message = message,
-                                    formReply = messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
-                                    canRetry = message.id == retryId,
-                                    assistantName = settings.assistantName,
-                                    speaking = speakingId == message.id,
-                                    onModel = onModel,
-                                    onSpeak = { vm.toggleSpeak(message.id, message.text) },
-                                    onRetry = vm::retry,
-                                    onApproval = vm::resolveApproval,
-                                    chatTitle = chatTitle,
-                                    onTask = { selectedResult = message.id },
-                                    attachments = {
-                                        OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves,
-                                            onUse = vm::usePhoto, onRead = { reading = it })
-                                    },
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(top = 12.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp),
+            modifier = Modifier.widthIn(max = 760.dp).fillMaxSize().fadeEdges(top = 14.dp, bottom = 12.dp),
+        ) {
+            itemsIndexed(messages, key = { _, m -> m.id }) { index, message ->
+                ReplyLinks(vm, references, conversation.sessionId, message, ::position) {
+                    when (message.role) {
+                        Role.User -> UserMessageItem(
+                            message = message,
+                            skillSlugs = skillSlugs,
+                            onPhoto = { preview(historyPhoto(it.source)) },
+                        )
+                        Role.Background -> BackgroundResultItem(
+                            message = message,
+                            assistantName = settings.assistantName,
+                            reviewing = conversation.reviewing,
+                            reviewError = conversation.reviewError,
+                            onReview = vm::reviewBackground.takeIf { message.id == reviewId },
+                        )
+                        Role.Assistant -> {
+                            message.steeringInputs.forEach { (id, steered) ->
+                                Text(
+                                    stringResource(Res.string.followup_sent),
+                                    color = Palette.TextSecondary,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
+                                    textAlign = TextAlign.End,
+                                )
+                                UserMessageItem(
+                                    UiMessage(id, Role.User, steered.text, files = steered.files),
+                                    skillSlugs = skillSlugs,
+                                    sourceId = message.id,
                                 )
                             }
+                            AssistantMessageItem(
+                                message = message,
+                                formReply = messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
+                                canRetry = message.id == retryId,
+                                assistantName = settings.assistantName,
+                                speaking = speakingId == message.id,
+                                onModel = onModel,
+                                onSpeak = { vm.toggleSpeak(message.id, message.text) },
+                                onRetry = vm::retry,
+                                onApproval = vm::resolveApproval,
+                                chatTitle = chatTitle,
+                                onTask = { selectedResult = message.id },
+                                attachments = {
+                                    OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves,
+                                        onUse = vm::usePhoto, onRead = { reading = it })
+                                },
+                            )
                         }
                     }
                 }
-                if (screens != null && desktops.capability != null) {
-                    working.forEach { desktop ->
-                        item(key = "desktop:${desktop.id}") { AgentScreenCard(screens.controller(desktop), onOpen = { screens.open = desktop.id }) }
-                    }
-                }
-                item(key = "bottom") { Spacer(Modifier.height(1.dp)) }
             }
+            if (screens != null && desktops.capability != null) {
+                working.forEach { desktop ->
+                    item(key = "desktop:${desktop.id}") { AgentScreenCard(screens.controller(desktop), onOpen = { screens.open = desktop.id }) }
+                }
+            }
+            item(key = "bottom") { Spacer(Modifier.height(1.dp)) }
         }
         VerticalScrollbar(rememberScrollbarAdapter(listState), Modifier.align(Alignment.CenterEnd))
         val capability = desktops.capability

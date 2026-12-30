@@ -56,7 +56,11 @@ Copy, share, the reply notification and read-aloud turn each block into the mark
 
 A `SavedCard` is a card the user keeps using, such as a shopping, packing or task list. Tick an item and dudan saves it on that device at once. It sends no message and starts no turn. The tick is still there after a restart. Your next message in the chat tells the agent what is ticked, and when it changes the list, the original card changes where it stands. Ticks go with the item's name, so they survive a new order or a new group. An item that was removed and comes back starts unticked. The agent changes a tick only for the items it lists in the card's `changed` argument.
 
-A `Document` shows as a small tile. Tap it to read the text, with Copy and Close. On an unfolded phone or a wide window it opens beside the chat, and the chat list makes room on anything narrower than 1100 dp. On a narrow screen it opens over the chat, and Back or Escape returns to it. Ask for an edit in the chat and the open document changes in place. HTML in a document shows as text, and OpenUI in it shows as code.
+A `Document` shows as a small tile. Tap it to read the text, with Copy and Close. On an unfolded phone or a wide window it opens beside the chat, and the chat list makes room on anything narrower than 1100 dp. On a narrow screen it opens over the chat, and Back or Escape returns to it. Ask for an edit in the chat and the open document changes in place.
+
+A document can do what a card can. Its content is Markdown, or Markdown mixed with the same components a card has, such as choices, tables, buttons and forms. Ticks and choices are saved, kept through a revision and told to the agent in the same way. Ask for a shopping list in a document you have, and the agent adds it there. A button or form in a document sends its message to the chat. On a narrow screen that closes the document, so you see the answer.
+
+A list item with a box, `- [ ] Dog food`, `- [x] Eggs` or the same with ☐ and ☑, can be ticked in a document and in a saved card. Its name is its text within the headings above it, so an item that gets new wording starts over. Copy in a document writes the boxes as they are now. Boxes in code samples stay text, HTML shows as text, and an OpenUI block inside the Markdown shows as code.
 
 ```
 root = SavedCard("groceries", [header, list])
@@ -64,7 +68,13 @@ header = CardHeader("Groceries")
 list = CheckBoxGroup("list", [CheckBoxItem("Dog food", "2 kg", "dog-food"), CheckBoxItem("Eggs", "10", "eggs")])
 ```
 
-Both are dudan's own additions to OpenUI. `SavedCards` in `openui/` finds every version of an id in the chat's answers, oldest first. An update that was cut off is ignored. Choices in check boxes, switches, radio buttons, selects, chips and option cards are saved, encrypted, per connection and chat. Text fields and everything inside a `Form` stay on screen until you send them. Each turn's instructions end with the item ids and their state as JSON, marked as data. Labels stay out, because they can hold text from a web page.
+```
+root = Document("garden-party", "Garden party", [plan, day])
+plan = "Four guests are coming.\n\n## Shopping\n\n- [ ] Dog food\n- [ ] Lemonade"
+day = RadioGroup("day", [RadioItem("Saturday", "", "sat"), RadioItem("Sunday", "", "sun")], "sat")
+```
+
+Both are dudan's own additions to OpenUI. `SavedCards` in `openui/` finds every version of an id in the chat's answers, oldest first. An update that was cut off is ignored. Choices in boxes in Markdown, check boxes, switches, radio buttons, selects, chips and option cards are saved, encrypted, per connection and chat. Text fields and everything inside a `Form` stay on screen until you send them. Each turn's instructions end with the item ids and their state as JSON, marked as data. Labels stay out, because they can hold text from a web page. A box in Markdown has no other name than its text, which is sent as a short id such as `dog-food`.
 
 Ticks don't sync between devices. A message steered into a running reply carries no card state, and a follow-up that is retried keeps the state it was first sent with. dudan finds versions in the answers it has loaded, so in a very long chat the card moves to the oldest loaded answer that has it. In Live mode and other spoken turns the agent can read the ticks and can't change the card.
 

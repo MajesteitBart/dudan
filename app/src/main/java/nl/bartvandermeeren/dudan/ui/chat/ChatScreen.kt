@@ -1,5 +1,7 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
+import nl.bartvandermeeren.dudan.openui.SavedCard
+import androidx.compose.runtime.rememberUpdatedState
 import android.widget.Toast
 import nl.bartvandermeeren.dudan.ui.components.ThreadLinks
 import nl.bartvandermeeren.dudan.ui.components.LocalThreadTitles
@@ -431,6 +433,32 @@ private fun LoadError(message: String, onRetry: () -> Unit) {
     }
 }
 
+/**
+ * What cards and documents can do in this chat, for the ones in its messages and the one that is open.
+ * [onSent] runs when a button or form in any of them sent a message.
+ */
+@Composable
+internal fun CardHosts(vm: MainViewModel, chatId: String, cards: Map<String, SavedCard>, onSent: () -> Unit, content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val notSaved = stringResource(R.string.openui_not_saved)
+    val sent by rememberUpdatedState(onSent)
+    val openUiHost = remember(vm) {
+        OpenUiHost(send = { text -> vm.sendFromReply(text).also { if (it) sent() } }, openUrl = { openExternalUrl(context, it) })
+    }
+    val savedCards = remember(vm, cards, chatId) {
+        SavedCardsHost(
+            cards = cards,
+            save = { card, group, picks ->
+                if (!vm.engine.saveCard(chatId, card, group, picks)) Toast.makeText(context, notSaved, Toast.LENGTH_SHORT).show()
+            },
+            show = { card ->
+                if (card.isDocument) vm.openDocument = chatId to card.id else vm.messageTarget = MessagePosition(chatId, card.messageId)
+            },
+        )
+    }
+    CompositionLocalProvider(LocalOpenUiHost provides openUiHost, LocalSavedCards provides savedCards, content = content)
+}
+
 @Composable
 private fun MessageList(
     vm: MainViewModel,
@@ -527,97 +555,80 @@ private fun MessageList(
     }
 
     val context = LocalContext.current
-    val openUiHost = remember(vm) { OpenUiHost(send = vm::sendFromReply, openUrl = { openExternalUrl(context, it) }) }
-    val notSaved = stringResource(R.string.openui_not_saved)
-    val cards = remember(messages, conversation.cardChoices) { conversation.savedCards() }
-    val savedCards = remember(cards, conversation.sessionId) {
-        SavedCardsHost(
-            cards = cards,
-            save = { card, group, picks ->
-                if (!vm.engine.saveCard(conversation.sessionId, card, group, picks)) Toast.makeText(context, notSaved, Toast.LENGTH_SHORT).show()
-            },
-            show = { card ->
-                if (card.isDocument) vm.openDocument = conversation.sessionId to card.id
-                else vm.messageTarget = MessagePosition(conversation.sessionId, card.messageId)
-            },
-        )
-    }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        CompositionLocalProvider(LocalOpenUiHost provides openUiHost, LocalSavedCards provides savedCards) {
-            LazyColumn(
-                state = listState,
-                contentPadding = PaddingValues(top = 12.dp, bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-                modifier = Modifier.widthIn(max = 680.dp).fillMaxSize(),
-            ) {
-                itemsIndexed(messages, key = { _, m -> m.id }) { index, message ->
-                    ReplyLinks(vm, references, conversation.sessionId, message, ::position) {
-                        when (message.role) {
-                            Role.User -> UserMessageItem(message, skillSlugs = skillSlugs,
-                                onPhoto = { preview(historyPhoto(it.source)) },
-                                onVideo = { file ->
-                                    preview(Media.Video(file.name) {
-                                        val account = nl.bartvandermeeren.dudan.data.PushWakes.accountOf(settings.server)
-                                        vm.videos.find(account, conversation.sessionId, file.path)?.let(android.net.Uri::fromFile)
-                                    })
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(top = 12.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+            modifier = Modifier.widthIn(max = 680.dp).fillMaxSize(),
+        ) {
+            itemsIndexed(messages, key = { _, m -> m.id }) { index, message ->
+                ReplyLinks(vm, references, conversation.sessionId, message, ::position) {
+                    when (message.role) {
+                        Role.User -> UserMessageItem(message, skillSlugs = skillSlugs,
+                            onPhoto = { preview(historyPhoto(it.source)) },
+                            onVideo = { file ->
+                                preview(Media.Video(file.name) {
+                                    val account = nl.bartvandermeeren.dudan.data.PushWakes.accountOf(settings.server)
+                                    vm.videos.find(account, conversation.sessionId, file.path)?.let(android.net.Uri::fromFile)
                                 })
-                            Role.Background -> BackgroundResultItem(
-                                message = message,
-                                assistantName = settings.assistantName,
-                                reviewing = conversation.reviewing,
-                                reviewError = conversation.reviewError,
-                                onReview = vm::reviewBackground.takeIf { message.id == reviewId },
-                            )
-                            Role.Assistant -> {
-                                message.steeringInputs.forEach { (id, steered) ->
-                                    Text(
-                                        stringResource(R.string.followup_sent),
-                                        color = Palette.TextSecondary,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
-                                        textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                                    )
-                                    UserMessageItem(nl.bartvandermeeren.dudan.chat.UiMessage(id, Role.User, steered.text, files = steered.files),
-                                        skillSlugs = skillSlugs, sourceId = message.id,
-                                        onVideo = { file ->
-                                            preview(Media.Video(file.name) {
-                                                val account = nl.bartvandermeeren.dudan.data.PushWakes.accountOf(settings.server)
-                                                vm.videos.find(account, conversation.sessionId, file.path)?.let(android.net.Uri::fromFile)
-                                            })
-                                        })
-                                }
-                                AssistantMessageItem(
-                                    message = message,
-                                    formReply = messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
-                                    canRetry = message.id == retryId,
-                                    speaking = speakingId == message.id,
-                                    replyTime = message.replyTime(),
-                                    onSpeak = { vm.toggleSpeak(message.id, message.text) },
-                                    onRetry = vm::retry,
-                                    onApproval = vm::resolveApproval,
-                                    chatTitle = chatTitle,
-                                    onTask = { selectedResult = message.id },
-                                    onPersonalTask = { text ->
-                                        context.startActivity(TodayActivity.intent(context,
-                                            PushWakes.accountOf(settings.server), draft = text))
-                                    },
-                                    attachments = {
-                                        OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves,
-                                            onUse = vm::usePhoto, onRead = { reading = it })
-                                    },
+                            })
+                        Role.Background -> BackgroundResultItem(
+                            message = message,
+                            assistantName = settings.assistantName,
+                            reviewing = conversation.reviewing,
+                            reviewError = conversation.reviewError,
+                            onReview = vm::reviewBackground.takeIf { message.id == reviewId },
+                        )
+                        Role.Assistant -> {
+                            message.steeringInputs.forEach { (id, steered) ->
+                                Text(
+                                    stringResource(R.string.followup_sent),
+                                    color = Palette.TextSecondary,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.End,
                                 )
+                                UserMessageItem(nl.bartvandermeeren.dudan.chat.UiMessage(id, Role.User, steered.text, files = steered.files),
+                                    skillSlugs = skillSlugs, sourceId = message.id,
+                                    onVideo = { file ->
+                                        preview(Media.Video(file.name) {
+                                            val account = nl.bartvandermeeren.dudan.data.PushWakes.accountOf(settings.server)
+                                            vm.videos.find(account, conversation.sessionId, file.path)?.let(android.net.Uri::fromFile)
+                                        })
+                                    })
                             }
+                            AssistantMessageItem(
+                                message = message,
+                                formReply = messages.getOrNull(index + 1)?.takeIf { it.role == Role.User }?.text,
+                                canRetry = message.id == retryId,
+                                speaking = speakingId == message.id,
+                                replyTime = message.replyTime(),
+                                onSpeak = { vm.toggleSpeak(message.id, message.text) },
+                                onRetry = vm::retry,
+                                onApproval = vm::resolveApproval,
+                                chatTitle = chatTitle,
+                                onTask = { selectedResult = message.id },
+                                onPersonalTask = { text ->
+                                    context.startActivity(TodayActivity.intent(context,
+                                        PushWakes.accountOf(settings.server), draft = text))
+                                },
+                                attachments = {
+                                    OutboundAttachments(vm.api, conversation.sessionId, message.attachments, saves,
+                                        onUse = vm::usePhoto, onRead = { reading = it })
+                                },
+                            )
                         }
                     }
                 }
-                working.forEach { desktop ->
-                    item(key = "desktop:${desktop.id}") {
-                        val visible = listState.layoutInfo.visibleItemsInfo.any { it.key == "desktop:${desktop.id}" }
-                        desktops.capability?.let { capability -> desktops.client?.let { client -> AgentScreenCard(client, desktop, capability, visible, settings.assistantName) } }
-                    }
-                }
-                item(key = "bottom") { Spacer(Modifier.height(1.dp)) }
             }
+            working.forEach { desktop ->
+                item(key = "desktop:${desktop.id}") {
+                    val visible = listState.layoutInfo.visibleItemsInfo.any { it.key == "desktop:${desktop.id}" }
+                    desktops.capability?.let { capability -> desktops.client?.let { client -> AgentScreenCard(client, desktop, capability, visible, settings.assistantName) } }
+                }
+            }
+            item(key = "bottom") { Spacer(Modifier.height(1.dp)) }
         }
         AnimatedVisibility(
             visible = listState.canScrollForward && !follow,

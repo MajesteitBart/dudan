@@ -66,6 +66,7 @@ import nl.bartvandermeeren.dudan.live.LiveCallScreen
 import nl.bartvandermeeren.dudan.live.liveEntry
 import nl.bartvandermeeren.dudan.ui.live.LiveScreen
 import nl.bartvandermeeren.dudan.ui.openui.DocumentLayout
+import nl.bartvandermeeren.dudan.ui.chat.CardHosts
 import nl.bartvandermeeren.dudan.ui.settings.SettingsScreen
 import nl.bartvandermeeren.dudan.voice.SpeechInput
 
@@ -329,9 +330,9 @@ private fun DudanScreens(vm: MainViewModel) {
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))) {
         val width = maxWidth.value.toInt()
         val wide = width >= 600
-        val document = remember(conversation.messages, conversation.cardChoices, vm.openDocument) {
-            vm.openDocument?.takeIf { it.first == conversation.sessionId }?.let { conversation.savedCards()[it.second] }?.takeIf { it.isDocument }
-        }?.takeIf { screen == Screen.Chat }
+        val cards = remember(conversation.messages, conversation.cardChoices) { conversation.savedCards() }
+        val document = vm.openDocument?.takeIf { it.first == conversation.sessionId && screen == Screen.Chat }
+            ?.let { cards[it.second] }?.takeIf { it.isDocument }
         // The chat keeps its composer beside an open document, so on anything but a very wide window the list makes room.
         val yields = document != null && wide && maxWidth < 1100.dp
         val listDocked = docked && !yields
@@ -438,13 +439,16 @@ private fun DudanScreens(vm: MainViewModel) {
                                             key(settings.server, file.key) {
                                                 OlderFileMessage(vm, settings, file, onLatest = { vm.fileTarget = null })
                                             }
-                                        } else DocumentLayout(document, wide, onClose = { vm.openDocument = null }) { room ->
-                                            ChatPane(
-                                                vm = vm, settings = settings, dockedPanel = if (wide) listDocked else null, onMenu = toggle,
-                                                listening = listening, voiceLevel = level, voiceText = heard, actions = actions, modifier = room,
-                                            ) { modifier, model ->
-                                                Today(vm, settings.userName, wide, showInbox, modifier,
-                                                    onPanel = toggle, onModel = model, onChat = ::openChat, onLive = actions.onLive)
+                                        } else CardHosts(vm, conversation.sessionId, cards, onSent = { if (!wide) vm.openDocument = null }) {
+                                            DocumentLayout(document, wide, conversation.sessionId, document?.let(conversation::replyTo),
+                                                onClose = { vm.openDocument = null }) { room ->
+                                                ChatPane(
+                                                    vm = vm, settings = settings, dockedPanel = if (wide) listDocked else null, onMenu = toggle,
+                                                    listening = listening, voiceLevel = level, voiceText = heard, actions = actions, modifier = room,
+                                                ) { modifier, model ->
+                                                    Today(vm, settings.userName, wide, showInbox, modifier,
+                                                        onPanel = toggle, onModel = model, onChat = ::openChat, onLive = actions.onLive)
+                                                }
                                             }
                                         }
                                     }

@@ -133,6 +133,10 @@ data class Conversation(
         cardChoices.orEmpty(),
     )
 
+    /** The user's message right after the answer that brought in [card]; a form in it may have sent that. */
+    fun replyTo(card: SavedCard): String? =
+        messages.getOrNull(messages.indexOfFirst { it.id == card.messageId } + 1)?.takeIf { it.role == Role.User }?.text
+
     val isBusy: Boolean get() = messages.lastOrNull()?.isStreaming == true
     val showGreeting: Boolean get() = messages.isEmpty() && !loading && loadError == null
 

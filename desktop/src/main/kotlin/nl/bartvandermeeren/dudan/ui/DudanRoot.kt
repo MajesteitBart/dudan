@@ -64,6 +64,7 @@ import nl.bartvandermeeren.dudan.ui.extras.OlderFileMessage
 import nl.bartvandermeeren.dudan.ui.extras.SearchScreen
 import nl.bartvandermeeren.dudan.ui.extras.SkillsScreen
 import nl.bartvandermeeren.dudan.ui.openui.DocumentLayout
+import nl.bartvandermeeren.dudan.ui.chat.CardHosts
 import nl.bartvandermeeren.dudan.ui.settings.SettingsScreen
 import nl.bartvandermeeren.dudan.ui.settings.SetupScreen
 import nl.bartvandermeeren.dudan.ui.theme.Accent
@@ -184,9 +185,9 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
         val docked = vm.sidebarOpen
-        val document = remember(conversation.messages, conversation.cardChoices, vm.openDocument) {
-            vm.openDocument?.takeIf { it.first == conversation.sessionId }?.let { conversation.savedCards()[it.second] }?.takeIf { it.isDocument }
-        }?.takeIf { screen == Screen.Chat }
+        val cards = remember(conversation.messages, conversation.cardChoices) { conversation.savedCards() }
+        val document = vm.openDocument?.takeIf { it.first == conversation.sessionId && screen == Screen.Chat }
+            ?.let { cards[it.second] }?.takeIf { it.isDocument }
         // The chat keeps its composer beside an open document, so on anything but a very wide window the list makes room.
         val yields = document != null && wide && maxWidth < 1100.dp
         val listDocked = docked && !yields
@@ -270,25 +271,28 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
                                             key(settings.server, file.key) {
                                                 OlderFileMessage(vm, settings, file, onLatest = { vm.fileTarget = null })
                                             }
-                                        } else DocumentLayout(document, wide, onClose = { vm.openDocument = null }) { room ->
-                                            ChatPane(
-                                                vm = vm,
-                                                settings = settings,
-                                                dockedPanel = if (wide) listDocked else null,
-                                                onMenu = toggle,
-                                                actions = actions,
-                                                modifier = room,
-                                            ) { modifier, model ->
-                                                Today(
+                                        } else CardHosts(vm, conversation.sessionId, cards, onSent = { if (!wide) vm.openDocument = null }) {
+                                            DocumentLayout(document, wide, conversation.sessionId, document?.let(conversation::replyTo),
+                                                onClose = { vm.openDocument = null }) { room ->
+                                                ChatPane(
                                                     vm = vm,
-                                                    user = settings.userName,
-                                                    wide = wide,
-                                                    panel = showInbox,
-                                                    modifier = modifier,
-                                                    onPanel = toggle,
-                                                    onModel = model,
-                                                    onChat = ::openChat,
-                                                )
+                                                    settings = settings,
+                                                    dockedPanel = if (wide) listDocked else null,
+                                                    onMenu = toggle,
+                                                    actions = actions,
+                                                    modifier = room,
+                                                ) { modifier, model ->
+                                                    Today(
+                                                        vm = vm,
+                                                        user = settings.userName,
+                                                        wide = wide,
+                                                        panel = showInbox,
+                                                        modifier = modifier,
+                                                        onPanel = toggle,
+                                                        onModel = model,
+                                                        onChat = ::openChat,
+                                                    )
+                                                }
                                             }
                                         }
                                     }

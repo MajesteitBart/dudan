@@ -194,4 +194,113 @@ class SavedCardJourneyTest {
         onNodeWithContentDescription("Close document").performClick()
         waitForText("Weekend in Haarlem updated")
     }
+
+    /** Boxes, radio buttons and switches by their label, wherever they are drawn. */
+    private fun ComposeUiTest.isOn(label: String): Boolean {
+        val node = onAllNodes(hasText(label) and SemanticsMatcher.keyIsDefined(SemanticsProperties.ToggleableState)).fetchSemanticsNodes().single()
+        return node.config[SemanticsProperties.ToggleableState] == ToggleableState.On
+    }
+
+    private fun ComposeUiTest.tap(label: String) =
+        onNode(hasText(label) and SemanticsMatcher.keyIsDefined(SemanticsProperties.ToggleableState)).performScrollTo().performClick()
+
+    private fun ComposeUiTest.radios() = onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Selected) and hasClickAction() and !hasText("", substring = true))
+        .fetchSemanticsNodes().map { it.config[SemanticsProperties.Selected] }
+
+    private fun ComposeUiTest.openParty() {
+        onNode(hasText("Garden party") and hasText("Document") and hasClickAction()).performClick()
+        waitForText("Dog food")
+    }
+
+    @Test
+    fun aDocumentWorksLikeACardInTheChat() {
+        lateinit var chat: String
+        runDesktopComposeUiTest(width = 1040, height = 980) {
+            val vm = launch()
+            setContent { DudanRoot(vm, OverlayHost(), ChatHostActions({}, {}), shortcutTaken = false) }
+            waitUntil(timeoutMillis = 10_000) { folders().fetchSemanticsNodes().isNotEmpty() }
+            ask(vm, "Plan a garden party", "The plan is ready.")
+            chat = vm.currentId.value
+            openParty()
+            assertEquals(listOf(false, false, true), listOf("Dog food", "Lemonade", "Charcoal").map { isOn(it) })
+            onNodeWithText("- [ ] sample line", substring = true).assertExists()
+            val saved = rows(chat)
+            tap("Dog food")
+            tap("Lemonade")
+            tap("Lemonade")
+            onNodeWithText("Sunday").performScrollTo().performClick()
+            val note = onAllNodes(hasSetTextAction()).onLast()
+            note.performScrollTo().performTextInput("private-draft-text")
+            waitForIdle()
+            assertTrue(isOn("Dog food"))
+            assertFalse(isOn("Lemonade"))
+            shot("parity-document-1-ticked")
+            Thread.sleep(500)
+            assertEquals("Nothing in a document reaches the server by itself", saved, rows(chat))
+
+            ask(vm, "What do I still need?", "Ticked in the plan: sun, dog-food, charcoal. Open: sat, lemonade.")
+            ask(vm, "Update the garden party, add milk", "I revised the plan.")
+            // Still open: new prose, another order, one more item, and every choice where it was.
+            waitForText("Six guests are coming", substring = true)
+            assertEquals(listOf(false, false, true), listOf("Milk", "Lemonade", "Dog food").map { isOn(it) })
+            onAllNodesWithText("Charcoal").assertCountEquals(0)
+            onNodeWithText("private-draft-text").assertExists()
+            shot("parity-document-2-revised")
+            onNodeWithContentDescription("Close document").performClick()
+            waitUntil { onAllNodesWithText("Lemonade").fetchSemanticsNodes().isEmpty() }
+            openParty()
+            assertTrue(isOn("Dog food"))
+            onNodeWithText("private-draft-text").assertExists()
+
+            // A button in the document sends its message to this chat, once.
+            onNodeWithText("Ask about the weather").performScrollTo().performClick()
+            waitUntil(timeoutMillis = 30_000) { vm.conversation.value.let { it.messages.size == 8 && !it.isBusy } }
+            assertEquals("What will the weather be?", vm.conversation.value.messages[6].text)
+
+            // Another chat starts without these choices.
+            runOnIdle { vm.newChat() }
+            ask(vm, "Plan a garden party", "The plan is ready.")
+            openParty()
+            assertEquals(listOf(false, false, true), listOf("Dog food", "Lemonade", "Charcoal").map { isOn(it) })
+        }
+        runDesktopComposeUiTest(width = 460, height = 900) {
+            val vm = launch()
+            setContent { DudanRoot(vm, OverlayHost(), ChatHostActions({}, {}), shortcutTaken = false) }
+            waitUntil(timeoutMillis = 10_000) { onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty() }
+            runOnIdle { vm.openSession(chat) }
+            waitUntil(timeoutMillis = 10_000) { vm.conversation.value.let { it.sessionId == chat && it.loaded } }
+            scrollListTo(hasText("Garden party") and hasText("Document"))
+            openParty()
+            waitForText("Six guests are coming", substring = true)
+            assertEquals(listOf(false, false, true), listOf("Milk", "Lemonade", "Dog food").map { isOn(it) })
+            onAllNodesWithText("private-draft-text").assertCountEquals(0)
+            tap("Dog food")
+            waitForIdle()
+            assertFalse(isOn("Dog food"))
+            shot("parity-document-3-narrow-restarted")
+            // Over the chat, a button in the document leads back to the answer.
+            onNodeWithText("Ask about the weather").performScrollTo().performClick()
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithContentDescription("Close document").fetchSemanticsNodes().isEmpty() }
+            waitUntil(timeoutMillis = 30_000) { !vm.conversation.value.isBusy }
+            ask(vm, "What do I still need?", "Ticked in the plan: sun. Open: sat, milk, lemonade, dog-food.")
+        }
+    }
+
+    @Test
+    fun boxesInAPlainDocumentCanBeTicked() = runDesktopComposeUiTest(width = 1040, height = 900) {
+        val vm = launch()
+        setContent { DudanRoot(vm, OverlayHost(), ChatHostActions({}, {}), shortcutTaken = false) }
+        waitUntil(timeoutMillis = 10_000) { folders().fetchSemanticsNodes().isNotEmpty() }
+        ask(vm, "Write a packing note", "Here is the note.")
+        onNode(hasText("Packing note") and hasText("Document") and hasClickAction()).performClick()
+        waitForText("Tent")
+        assertEquals(listOf(false, true), listOf("Tent", "Torch").map { isOn(it) })
+        tap("Tent")
+        waitForIdle()
+        assertTrue(isOn("Tent"))
+        onNodeWithText("Tyres").assertExists()
+        shot("parity-plain-document")
+        val card = vm.conversation.value.savedCards().getValue("packing")
+        assertEquals("Leave at nine.\n\n## Bag\n\n- ☑ Tent\n- ☑ Torch\n\n## Car\n\n1. Fuel\n2. Tyres", card.copyText())
+    }
 }

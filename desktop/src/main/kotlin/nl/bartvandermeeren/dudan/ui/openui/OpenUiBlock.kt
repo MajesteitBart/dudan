@@ -214,7 +214,7 @@ fun OpenUiBlock(source: String, modifier: Modifier = Modifier) {
  * Saves a block's `$variables` and typed values as JSON, which a saved-state bundle can hold. They
  * are strings, numbers, booleans and lists or maps of those.
  */
-private val ValuesSaver = Saver<SnapshotStateMap<String, Any?>, String>(
+internal val ValuesSaver = Saver<SnapshotStateMap<String, Any?>, String>(
     save = { map -> JsonObject(map.mapValues { (_, v) -> toJson(v) }).toString() },
     restore = { text ->
         mutableStateMapOf<String, Any?>().apply {
@@ -246,7 +246,7 @@ internal fun Render(value: Any?, modifier: Modifier = Modifier, topLevel: Boolea
     when (val v = unbind(value)) {
         is UiNode -> Node(v, modifier, topLevel)
         is List<*> -> Children(v, modifier)
-        is String -> if (v.isNotBlank()) Markdown(v, modifier)
+        is String -> if (v.isNotBlank()) CardText(v, modifier)
         is Pending -> if (LocalStreaming.current) Skeleton(modifier)
         is Double, is Boolean -> Text(displayText(v), style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary, modifier = modifier)
         else -> Unit
@@ -397,7 +397,7 @@ private fun TextContentView(n: UiNode, modifier: Modifier) {
         "large-heavy" -> base.copy(fontSize = 20.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold)
         else -> base
     }
-    Markdown(text, modifier, style)
+    CardText(text, modifier, style)
 }
 
 @Composable
@@ -405,9 +405,9 @@ private fun MarkdownView(n: UiNode, modifier: Modifier) {
     val text = n.string("textMarkdown") ?: return
     when (n.string("variant")) {
         "card", "sunk" -> Box(modifier.fillMaxWidth().pane(RoundedCornerShape(18.dp), if (n.string("variant") == "sunk") Palette.Code else Palette.Surface, outline = Palette.Hairline).padding(16.dp)) {
-            Markdown(text)
+            CardText(text)
         }
-        else -> Markdown(text, modifier)
+        else -> CardText(text, modifier)
     }
 }
 
@@ -440,7 +440,7 @@ private fun CalloutView(n: UiNode, modifier: Modifier) {
 }
 
 @Composable
-private fun Sources(items: List<Map<*, *>>) {
+internal fun Sources(items: List<Map<*, *>>) {
     if (items.isEmpty()) return
     val scope = LocalOpenUiScope.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {

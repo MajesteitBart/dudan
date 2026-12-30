@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.desktop
 
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.rememberCoroutineScope
 import nl.bartvandermeeren.dudan.ui.openui.DocumentPane
 import nl.bartvandermeeren.dudan.ui.openui.LocalSavedCards
@@ -271,7 +272,6 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
     }
     val shot = quick.screen
     val shotPreview = quick.screenPreview
-    val openUiHost = remember(quick) { OpenUiHost(send = quick::sendFromReply, openUrl = ::openExternalUrl) }
     Column(Modifier.fillMaxWidth().animateContentSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(start = 6.dp)) {
             DudanMark(size = 26.dp, working = conversation.isBusy, halo = true)
@@ -288,6 +288,11 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
         vm.quickNotice.collectAsState().value?.let { notice -> QuickNotice(notice, onDone = { vm.quickNotice.value = null }) }
         val cards = remember(messages, conversation.cardChoices) { conversation.savedCards() }
         var reading by remember(quick.sessionId) { mutableStateOf<String?>(null) }
+        // What a document sends is answered in the chat.
+        val openUiHost = remember(quick, quick.sessionId) {
+            OpenUiHost(send = { text -> quick.sendFromReply(text).also { if (it) reading = null } }, openUrl = ::openExternalUrl)
+        }
+        val pages = rememberSaveableStateHolder()
         val jump = rememberCoroutineScope()
         val savedCards = remember(cards) {
             SavedCardsHost(
@@ -302,9 +307,10 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
             )
         }
         val document = reading?.let { cards[it] }
-        if (document != null) DocumentPane(document, onClose = { reading = null }, Modifier.heightIn(max = 420.dp))
-        else if (messages.isNotEmpty()) CompositionLocalProvider(LocalOpenUiHost provides openUiHost, LocalSavedCards provides savedCards) {
-            LazyColumn(
+        if (messages.isNotEmpty()) CompositionLocalProvider(LocalOpenUiHost provides openUiHost, LocalSavedCards provides savedCards) {
+            if (document != null) pages.SaveableStateProvider("${quick.sessionId}/${document.id}") {
+                DocumentPane(document, onClose = { reading = null }, Modifier.heightIn(max = 420.dp), conversation.replyTo(document))
+            } else LazyColumn(
                 state = listState,
                 verticalArrangement = Arrangement.spacedBy(18.dp),
                 modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),

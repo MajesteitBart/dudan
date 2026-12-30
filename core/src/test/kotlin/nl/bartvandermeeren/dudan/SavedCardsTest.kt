@@ -127,12 +127,112 @@ class SavedCardsTest {
         fun doc(text: String) = block("""root = Document("plan", "Weekend", ${JsonPrimitive(text)})""")
         val card = replies(doc("# One"), "Sure.", doc("# Two\n\n- a \"quoted\" item")).card(id = "plan")
         assertEquals("m0", card.messageId)
-        assertEquals("# Two\n\n- a \"quoted\" item", card.markdown)
+        assertEquals("# Two\n\n- a \"quoted\" item", card.copyText())
+        assertTrue(card.choices.groups.isEmpty())
         assertEquals("Here you go.\n\n## Weekend\n\n# One", OpenUiText.expand(doc("# One")))
         val nested = SavedCards.document("~~~openui-lang\nroot = Card([Button(\"Pay\")])\n~~~").firstChild as FencedCodeBlock
         assertFalse(OpenUiText.isOpenUiFence(nested.info))
         // A card can't take over a document's id, or the other way round.
         assertTrue(replies(doc("# One"), list("eggs", id = "plan")).card(id = "plan").isDocument)
+    }
+
+    private fun document(vararg parts: String, id: String = "plan", extra: String = "") =
+        block("root = Document(\"$id\", \"Plan\", [${parts.joinToString()}]$extra)")
+    private fun md(text: String) = JsonPrimitive(text).toString()
+
+    @Test fun boxesInMarkdownAreItemsUnderTheirHeadingsAndCodeIsNot() {
+        val text = """
+            |- [ ] Loose
+            |
+            |# Trip
+            |## Market
+            |- ☐ Dog food
+            |- [x] **Eggs** & `milk`
+            |  - [X] Free range
+            |- ☑ Bread
+            |- [ ] Bread
+            |1. [ ] Pay
+            |
+            |## Home
+            |- ☐ Dog food
+            |- \\[ ] escaped
+            |- [ ]
+            |- [link](https://example.com)
+            |- ✅ a plus point
+            |
+            |## Samples
+            |
+            |    - [ ] indented code
+            |
+            |`- [ ] inline`
+            |
+            |```
+            |- [ ] sample
+            |```
+            |~~~openui-lang
+            |root = CheckBoxGroup("x", [CheckBoxItem("No", null, "no")])
+            |~~~
+        """.trimMargin()
+        val card = replies(block("root = Document(\"plan\", \"Plan\", ${md(text)})")).card(id = "plan")
+        assertEquals(mapOf(
+            "tasks" to mapOf("loose" to false),
+            "tasks/trip/market" to linkedMapOf("dog-food" to false, "eggs-milk" to true, "free-range" to true, "bread" to true, "bread-2" to false, "pay" to false),
+            "tasks/trip/home" to mapOf("dog-food" to false),
+        ), card.choices.groups)
+        // Nothing ticked by the user: the copy is what the agent wrote, to the letter.
+        assertEquals(text, card.copyText())
+        val ticked = replies(block("root = Document(\"plan\", \"Plan\", ${md(text)})")).card(card.tick("dog-food", group = "tasks/trip/market"), "plan")
+        assertEquals(text.replaceFirst("☐ Dog food", "☑ Dog food"), ticked.copyText())
+    }
+
+    @Test fun aDocumentKeepsChoicesTheWayACardDoes() {
+        val radio = """RadioGroup("day", [RadioItem("Sat", "", "sat"), RadioItem("Sun", "", "sun")], "sat")"""
+        val first = document(md("Four guests.\n\n## Shopping\n- ☐ Dog food\n- [ ] Lemonade"), radio, """Input("note", "Note")""",
+            """Form("f", Buttons([Button("Send")]), [FormControl("Pick", CheckBoxGroup("private", [CheckBoxItem("A", null, "a")]))])""")
+        var saved = replies(first).card(id = "plan").also { assertEquals(setOf("day", "tasks/shopping"), it.choices.groups.keys) }
+            .tick("dog-food", group = "tasks/shopping")
+        saved = replies(first).card(saved, "plan").let { mapOf("plan" to it.choices.copy(groups = it.choices.groups + ("day" to mapOf("sat" to false, "sun" to true)))) }
+        val second = document(radio, md("Six guests.\n\n## Shopping\n- [ ] Milk\n- [ ] Lemonade\n- [ ] Dog food"))
+        val card = replies(first, second).card(saved, "plan")
+        assertEquals("m0", card.messageId)
+        assertEquals(linkedMapOf("milk" to false, "lemonade" to false, "dog-food" to true), card.choices.groups["tasks/shopping"])
+        assertEquals("- [ ] Sat\n- [x] Sun\n\nSix guests.\n\n## Shopping\n- [ ] Milk\n- [ ] Lemonade\n- [x] Dog food", card.copyText())
+        // Another heading, or boxes that become a check box group, keep the tick too. So does the way back.
+        val moved = document(md("## Pets\n- [ ] Dog food"))
+        val group = document("""CheckBoxGroup("shop", [CheckBoxItem("Dog food, 2 kg", null, "dog-food"), CheckBoxItem("Milk", null, "milk")])""")
+        for (texts in listOf(arrayOf(first, moved), arrayOf(first, group), arrayOf(first, second, moved, group, second))) {
+            assertEquals(texts.last(), listOf("dog-food"), replies(*texts).card(saved, "plan").on - "sat" - "sun")
+        }
+        // The agent ticks for the user only when it says so.
+        val asked = document(md("## Shopping\n- [x] Lemonade\n- [x] Dog food"), extra = ", null, [\"Lemonade\"]")
+        assertEquals(listOf("lemonade", "dog-food"), replies(first, asked).card(saved, "plan").on)
+        assertEquals(listOf("dog-food"), replies(first, document(md("## Shopping\n- [x] Lemonade\n- [ ] Dog food"))).card(saved, "plan").on)
+    }
+
+    @Test fun theSameWordsUnderTwoHeadingsAreTwoItems() {
+        fun week(a: String, b: String) = document(md("## $a\n### Breakfast\n- [ ] Eggs\n\n## $b\n### Breakfast\n- [ ] Eggs"))
+        val saved = replies(week("Sat", "Sun")).card(id = "plan").tick("eggs", group = "tasks/sat/breakfast")
+        assertEquals(mapOf("tasks/sat/breakfast" to mapOf("eggs" to true), "tasks/sun/breakfast" to mapOf("eggs" to false)),
+            replies(week("Sat", "Sun")).card(saved, "plan").choices.groups)
+        assertEquals(mapOf("eggs" to true), replies(week("Sat", "Sun"), week("Saturday", "Sun")).card(saved, "plan").choices.groups["tasks/saturday/breakfast"])
+    }
+
+    @Test fun boxesInACardWorkTooAlsoInOneThatWasTickedBeforeTheyDid() {
+        val source = block("""root = SavedCard("trip", [TextContent("- [ ] Tent\n- [x] Torch"), Tabs([TabItem("a", "A", ["- ☐ Map"])]), CheckBoxGroup("list", [CheckBoxItem("Eggs", null, "eggs")])])""")
+        val card = replies(source).card(id = "trip")
+        assertEquals(mapOf("list" to mapOf("eggs" to false), "tasks" to mapOf("tent" to false, "torch" to true, "map" to false)), card.choices.groups)
+        val older = mapOf("trip" to card.choices.copy(groups = mapOf("list" to mapOf("eggs" to true))))
+        assertEquals(mapOf("list" to mapOf("eggs" to true), "tasks" to mapOf("tent" to false, "torch" to true, "map" to false)), replies(source).card(older, "trip").choices.groups)
+        // An ordinary card is left alone.
+        assertTrue(SavedCards.resolve(replies(block("""root = Card(["- [ ] Tent"])""")), emptyMap()).isEmpty())
+    }
+
+    @Test fun theTurnTellsWhatIsTickedInADocument() {
+        val saved = replies(document(md("- [ ] Dog food\n- [ ] Eggs"))).card(id = "plan").tick("dog-food", group = "tasks")
+        fun data(vararg texts: String) = SavedCards.context(SavedCards.resolve(replies(*texts), saved).values, canUpdate = true)!!.lines().last()
+        assertEquals("""{"documents":{"plan":{"on":{"tasks":["dog-food"]},"off":{"tasks":["eggs"]}}}}""", data(document(md("- [ ] Dog food\n- [ ] Eggs"))))
+        assertEquals("""{"documents":{"letter":{}},"cards":{"groceries":{"on":{"list":[]},"off":{"list":["milk"]}}}}""", data(document(md("Dear all"), id = "letter"), list("milk")))
+        assertEquals("Here you go.\n\n## Plan\n\n- [ ] Dog food\n\n- Sat", OpenUiText.expand(document(md("- [ ] Dog food"), """Chips("day", "single", [ChipItem("sat", "Sat")])""")))
     }
 
     @Test fun singleChoicesMoveAndCopiedTextListsTheItems() {
@@ -145,8 +245,10 @@ class SavedCardsTest {
     }
 
     @Test fun thePromptTeachesOneIdPerCardAndSingleEscapes() {
-        assertTrue("""write line breaks as \n and quotes as \"""" in OpenUiPrompt.instructions)
+        assertTrue("""write line breaks in a string as \n and quotes as \"""" in OpenUiPrompt.instructions)
         assertTrue("SavedCard(id, children[], sources?, changed?: string[])" in OpenUiPrompt.instructions)
+        assertTrue("Document(id, title, content, sources?, changed?: string[])" in OpenUiPrompt.instructions)
+        assertTrue("don't add a SavedCard next to it" in OpenUiPrompt.instructions)
     }
 }
 
