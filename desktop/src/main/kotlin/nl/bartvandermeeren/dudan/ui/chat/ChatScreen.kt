@@ -89,7 +89,9 @@ import nl.bartvandermeeren.dudan.ui.components.pane
 import nl.bartvandermeeren.dudan.ui.components.windowDragRegion
 import nl.bartvandermeeren.dudan.ui.extras.TaskDetails
 import nl.bartvandermeeren.dudan.ui.openui.LocalOpenUiHost
+import nl.bartvandermeeren.dudan.ui.openui.LocalSavedCards
 import nl.bartvandermeeren.dudan.ui.openui.OpenUiHost
+import nl.bartvandermeeren.dudan.ui.openui.SavedCardsHost
 import nl.bartvandermeeren.dudan.ui.openui.openExternalUrl
 import nl.bartvandermeeren.dudan.ui.theme.Accent
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
@@ -582,8 +584,21 @@ private fun MessageList(
     }
 
     val openUiHost = remember(vm) { OpenUiHost(send = vm::sendFromReply, openUrl = ::openExternalUrl, onBusy = vm::replyBusy) }
+    val cards = remember(messages, conversation.cardChoices) { conversation.savedCards() }
+    val savedCards = remember(cards, conversation.sessionId) {
+        SavedCardsHost(
+            cards = cards,
+            save = { card, group, picks ->
+                if (!vm.engine.saveCard(conversation.sessionId, card, group, picks)) vm.notify(Res.string.openui_not_saved)
+            },
+            show = { card ->
+                if (card.isDocument) vm.openDocument = conversation.sessionId to card.id
+                else vm.messageTarget = MessagePosition(conversation.sessionId, card.messageId)
+            },
+        )
+    }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        CompositionLocalProvider(LocalOpenUiHost provides openUiHost) {
+        CompositionLocalProvider(LocalOpenUiHost provides openUiHost, LocalSavedCards provides savedCards) {
             LazyColumn(
                 state = listState,
                 contentPadding = PaddingValues(top = 12.dp, bottom = 12.dp),

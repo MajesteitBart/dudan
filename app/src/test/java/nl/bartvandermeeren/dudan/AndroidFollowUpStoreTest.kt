@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import java.io.File
 import nl.bartvandermeeren.dudan.chat.FollowUpQueue
 import nl.bartvandermeeren.dudan.data.AndroidFollowUpStore
+import nl.bartvandermeeren.dudan.openui.CardChoices
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -85,5 +86,23 @@ class AndroidFollowUpStoreTest {
         assertEquals(listOf("keep me"), store.read("chat-a")?.waiting?.map { it.text })
         assertEquals(prefs.memory, prefs.disk)
         assertEquals("new draft", store.readDraft(store.draftKey("chat-a")!!))
+    }
+
+    @Test
+    fun cardChoicesAreSeparatePerAccountAndChatAndRollBackWhenTheDiskFails() {
+        val prefs = FlakyPrefs()
+        val store = AndroidFollowUpStore(prefs, File(folder.root, "photos"), { "sealed:$it" }, { it.removePrefix("sealed:") }, { it }, { it })
+        val ticked = mapOf("groceries" to CardChoices("v1#1", mapOf("list" to mapOf("eggs" to true))))
+        store.account = "acc-1"
+        assertTrue(store.writeCards("chat-a", ticked))
+        assertEquals(ticked, store.readCards("chat-a"))
+        assertTrue(prefs.disk.values.single().startsWith("sealed:"))
+        assertTrue(store.readCards("chat-b").isEmpty())
+        assertEquals(null, store.read("chat-a"))
+        prefs.failNextCommit = true
+        assertFalse(store.writeCards("chat-a", emptyMap()))
+        assertEquals(ticked, store.readCards("chat-a"))
+        store.account = "acc-2"
+        assertTrue(store.readCards("chat-a").isEmpty())
     }
 }

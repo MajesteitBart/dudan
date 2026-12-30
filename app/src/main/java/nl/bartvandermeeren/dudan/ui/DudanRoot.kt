@@ -65,6 +65,7 @@ import nl.bartvandermeeren.dudan.ui.extras.SkillsScreen
 import nl.bartvandermeeren.dudan.live.LiveCallScreen
 import nl.bartvandermeeren.dudan.live.liveEntry
 import nl.bartvandermeeren.dudan.ui.live.LiveScreen
+import nl.bartvandermeeren.dudan.ui.openui.DocumentLayout
 import nl.bartvandermeeren.dudan.ui.settings.SettingsScreen
 import nl.bartvandermeeren.dudan.voice.SpeechInput
 
@@ -328,7 +329,13 @@ private fun DudanScreens(vm: MainViewModel) {
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))) {
         val width = maxWidth.value.toInt()
         val wide = width >= 600
-        val showInbox = showChatList(screen, wide, docked, listOpen)
+        val document = remember(conversation.messages, conversation.cardChoices, vm.openDocument) {
+            vm.openDocument?.takeIf { it.first == conversation.sessionId }?.let { conversation.savedCards()[it.second] }?.takeIf { it.isDocument }
+        }?.takeIf { screen == Screen.Chat }
+        // The chat keeps its composer beside an open document, so on anything but a very wide window the list makes room.
+        val yields = document != null && wide && maxWidth < 1100.dp
+        val listDocked = docked && !yields
+        val showInbox = showChatList(screen, wide, listDocked, listOpen)
         val cover = !wide && showInbox
         val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
         val tab = if (!wide && !ime) phoneDestination(screen, cover) else null
@@ -337,7 +344,11 @@ private fun DudanScreens(vm: MainViewModel) {
             vm.screen = if (vm.browseTargets.returnToResults) Screen.Search else Screen.Chat
         }
         val toggle: () -> Unit = {
-            if (wide) docked = !docked else inbox()
+            when {
+                yields -> { vm.openDocument = null; docked = true }
+                wide -> docked = !docked
+                else -> inbox()
+            }
         }
         // Explicit chat opens (notifications, shared content and search) take precedence over a restored list.
         var shownChat by rememberSaveable { mutableStateOf(currentId) }
@@ -353,6 +364,8 @@ private fun DudanScreens(vm: MainViewModel) {
         BackHandler(!wide && screen == Screen.Chat && !cover && !vm.browseTargets.returnToResults) { inbox() }
 
         BackHandler(screen == Screen.Chat && !cover && vm.canReturnToThread) { vm.returnToThread() }
+        BackHandler(document != null && !cover) { vm.openDocument = null }
+        LaunchedEffect(document?.id, wide) { if (document != null && !wide) focus.clearFocus() }
 
         Column(Modifier.fillMaxSize().then(if (tab != null) Modifier.navigationBarsPadding() else Modifier)) {
             val chatList: @Composable () -> Unit = {
@@ -372,8 +385,8 @@ private fun DudanScreens(vm: MainViewModel) {
                     )
                 }
             }
-            val panel = remember(wide, screen == Screen.Chat) { MutableTransitionState(if (wide) docked else showInbox) }
-            panel.targetState = if (wide) docked else showInbox
+            val panel = remember(wide, screen == Screen.Chat) { MutableTransitionState(if (wide) listDocked else showInbox) }
+            panel.targetState = if (wide) listDocked else showInbox
             Row(Modifier.weight(1f).fillMaxWidth()) {
                 if (wide && screen.usesChatList) AnimatedVisibility(
                     visibleState = panel,
@@ -382,7 +395,7 @@ private fun DudanScreens(vm: MainViewModel) {
                 ) {
                     Row { chatList(); VerticalDivider(color = Palette.Hairline) }
                 }
-                val navigation = if (wide) ChatPanel(screen, docked, sidebar, toggle,
+                val navigation = if (wide) ChatPanel(screen, listDocked, sidebar, toggle,
                     navigate = { vm.screen = it }, newChat = ::today) else null
                 CompositionLocalProvider(
                     LocalChatPanel provides navigation,
@@ -425,12 +438,14 @@ private fun DudanScreens(vm: MainViewModel) {
                                             key(settings.server, file.key) {
                                                 OlderFileMessage(vm, settings, file, onLatest = { vm.fileTarget = null })
                                             }
-                                        } else ChatPane(
-                                            vm = vm, settings = settings, dockedPanel = if (wide) docked else null, onMenu = toggle,
-                                            listening = listening, voiceLevel = level, voiceText = heard, actions = actions,
-                                        ) { modifier, model ->
-                                            Today(vm, settings.userName, wide, showInbox, modifier,
-                                                onPanel = toggle, onModel = model, onChat = ::openChat, onLive = actions.onLive)
+                                        } else DocumentLayout(document, wide, onClose = { vm.openDocument = null }) { room ->
+                                            ChatPane(
+                                                vm = vm, settings = settings, dockedPanel = if (wide) listDocked else null, onMenu = toggle,
+                                                listening = listening, voiceLevel = level, voiceText = heard, actions = actions, modifier = room,
+                                            ) { modifier, model ->
+                                                Today(vm, settings.userName, wide, showInbox, modifier,
+                                                    onPanel = toggle, onModel = model, onChat = ::openChat, onLive = actions.onLive)
+                                            }
                                         }
                                     }
                                 }

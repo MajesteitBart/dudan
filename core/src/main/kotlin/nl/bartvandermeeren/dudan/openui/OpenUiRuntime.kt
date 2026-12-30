@@ -46,6 +46,9 @@ object OpenUiLibrary {
 
     val params: Map<String, List<String>> = mapOf(
         "Card" to listOf("children", "sources"),
+        // These two stay in the chat under their id; see SavedCards. They are dudan's own.
+        "SavedCard" to listOf("id", "children", "sources", "changed"),
+        "Document" to listOf("id", "title", "markdown"),
         "Stack" to listOf("children", "direction", "gap", "align", "justify", "wrap"),
         "CardHeader" to listOf("title", "subtitle"),
         "TextContent" to listOf("text", "size"),

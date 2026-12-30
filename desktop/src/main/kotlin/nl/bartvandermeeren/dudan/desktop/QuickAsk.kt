@@ -1,5 +1,9 @@
 package nl.bartvandermeeren.dudan.desktop
 
+import androidx.compose.runtime.rememberCoroutineScope
+import nl.bartvandermeeren.dudan.ui.openui.DocumentPane
+import nl.bartvandermeeren.dudan.ui.openui.LocalSavedCards
+import nl.bartvandermeeren.dudan.ui.openui.SavedCardsHost
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -261,7 +265,7 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
     val messages = conversation.messages
     val listState = rememberLazyListState()
     val last = messages.lastOrNull()
-    LaunchedEffect(messages.size, last?.text?.length, last?.steps?.size) {
+    LaunchedEffect(messages.size, last?.text?.length, last?.steps?.size, last?.state) {
         // Next layout, not now: see MessageList.
         if (messages.isNotEmpty()) listState.requestScrollToItem(messages.lastIndex)
     }
@@ -282,7 +286,24 @@ fun QuickAskPanel(quick: QuickAsk, vm: MainViewModel, onOpenInApp: () -> Unit, o
             }
         }
         vm.quickNotice.collectAsState().value?.let { notice -> QuickNotice(notice, onDone = { vm.quickNotice.value = null }) }
-        if (messages.isNotEmpty()) CompositionLocalProvider(LocalOpenUiHost provides openUiHost) {
+        val cards = remember(messages, conversation.cardChoices) { conversation.savedCards() }
+        var reading by remember(quick.sessionId) { mutableStateOf<String?>(null) }
+        val jump = rememberCoroutineScope()
+        val savedCards = remember(cards) {
+            SavedCardsHost(
+                cards = cards,
+                save = { card, group, picks ->
+                    if (!vm.engine.saveCard(quick.sessionId, card, group, picks)) vm.notify(Res.string.openui_not_saved)
+                },
+                show = { card ->
+                    if (card.isDocument) reading = card.id
+                    else jump.launch { listState.animateScrollToItem(messages.indexOfFirst { it.id == card.messageId }.coerceAtLeast(0)) }
+                },
+            )
+        }
+        val document = reading?.let { cards[it] }
+        if (document != null) DocumentPane(document, onClose = { reading = null }, Modifier.heightIn(max = 420.dp))
+        else if (messages.isNotEmpty()) CompositionLocalProvider(LocalOpenUiHost provides openUiHost, LocalSavedCards provides savedCards) {
             LazyColumn(
                 state = listState,
                 verticalArrangement = Arrangement.spacedBy(18.dp),

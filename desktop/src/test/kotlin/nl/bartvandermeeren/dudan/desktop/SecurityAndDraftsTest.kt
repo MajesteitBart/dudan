@@ -1,5 +1,6 @@
 package nl.bartvandermeeren.dudan.desktop
 
+import nl.bartvandermeeren.dudan.openui.CardChoices
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.CoroutineScope
@@ -82,6 +83,21 @@ class SecurityAndDraftsTest {
         val afterDelete = DesktopFollowUpStore(dir).apply { account = "acc-1" }
         assertEquals("", afterDelete.readDraft(keyA))
         assertEquals("Draft for B", afterDelete.readDraft(keyB))
+    }
+
+    @Test
+    fun cardChoicesAreEncryptedPerAccountAndChatAndGoWithTheChat() {
+        val ticked = mapOf("groceries" to CardChoices("v1#1", mapOf("list" to mapOf("synthetic-eggs" to true))))
+        assertTrue(DesktopFollowUpStore(dir).apply { account = "acc-1" }.writeCards("chat-a", ticked))
+        assertFalse(dir.walk().filter { it.isFile }.any { "synthetic-eggs" in it.readText(Charsets.ISO_8859_1) })
+        val reopened = DesktopFollowUpStore(dir).apply { account = "acc-1" }
+        assertEquals(ticked, reopened.readCards("chat-a"))
+        assertTrue(reopened.readCards("chat-b").isEmpty())
+        reopened.account = "acc-2"
+        assertTrue(reopened.readCards("chat-a").isEmpty())
+        reopened.account = "acc-1"
+        reopened.forget("chat-a")
+        assertTrue(DesktopFollowUpStore(dir).apply { account = "acc-1" }.readCards("chat-a").isEmpty())
     }
 
     @Test

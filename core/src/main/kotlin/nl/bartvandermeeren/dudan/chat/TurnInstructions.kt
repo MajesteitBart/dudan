@@ -1,6 +1,8 @@
 package nl.bartvandermeeren.dudan.chat
 
 import nl.bartvandermeeren.dudan.openui.OpenUiPrompt
+import nl.bartvandermeeren.dudan.openui.SavedCard
+import nl.bartvandermeeren.dudan.openui.SavedCards
 import nl.bartvandermeeren.dudan.voice.SpeechLanguage
 
 /**
@@ -33,14 +35,16 @@ object TurnInstructions {
     /**
      * Everything a turn sends. A reply that is read aloud gets no OpenUI prompt, since a card can't be heard.
      * [phoneControl] is null when the turn shouldn't depend on this phone's setting; see [context].
+     * [cards] go last, since they change with every tap.
      */
     fun build(
         origin: TurnOrigin, phoneControl: Boolean?, richReplies: Boolean, speechLanguage: String? = null,
-        widgetReference: String? = null,
+        widgetReference: String? = null, cards: Collection<SavedCard> = emptyList(),
     ): String =
         listOfNotNull(
             OpenUiPrompt.instructions.takeIf { richReplies && !origin.spoken },
             "## This turn\n\n" + context(origin, phoneControl, speechLanguage, widgetReference),
+            SavedCards.context(cards, canUpdate = richReplies && !origin.spoken),
         ).joinToString("\n\n")
 
     /**

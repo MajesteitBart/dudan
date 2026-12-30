@@ -329,6 +329,7 @@ class ChatEngine(
                 val rows = page.messages
                 val messages = HistoryMapper.map(rows)
                 sourceWindows.remove(sessionId)
+                readCards(flow)
                 flow.update { if (it.isBusy) it.copy(loading = false) else it.copy(messages = messages, loading = false, loaded = true) }
                 if (rows.size < PAGE_ROWS) whole += sessionId
                 noteSubject(sessionId)
@@ -722,6 +723,28 @@ class ChatEngine(
         return persisted
     }
 
+    private fun readCards(flow: MutableStateFlow<Conversation>) {
+        if (flow.value.cardChoices != null) return
+        val saved = runCatching { store?.readCards(flow.value.sessionId) }.getOrNull().orEmpty()
+        flow.update { it.copy(cardChoices = it.cardChoices ?: saved) }
+    }
+
+    /**
+     * Keeps what the user picked in one [group] of a saved card, on this device and without a message.
+     * The agent sees it with the next turn. Returns false, and leaves the card as it was, when it can't be stored.
+     */
+    fun saveCard(sessionId: String, cardId: String, group: String, picks: Map<String, Boolean>): Boolean {
+        val flow = conversations[sessionId] ?: return false
+        readCards(flow)
+        val choices = flow.value.savedCards()[cardId]?.choices ?: return false
+        val known = choices.groups[group] ?: return false
+        val next = choices.copy(groups = choices.groups + (group to known.mapValues { (item, on) -> picks[item] ?: on }))
+        val all = flow.value.cardChoices.orEmpty() + (cardId to next)
+        val stored = store?.let { runCatching { it.writeCards(sessionId, all) }.getOrDefault(false) } ?: true
+        if (stored) flow.update { it.copy(cardChoices = all) }
+        return stored
+    }
+
     /** The active run a new draft can steer right now, or null if a new follow-up must wait in line. */
     fun steerableRunId(sessionId: String): String? {
         val turn = turns[sessionId] ?: return null
@@ -1040,6 +1063,7 @@ class ChatEngine(
             id = nextLocalId(), role = Role.Assistant, state = MessageState.Streaming, startedAtMs = System.currentTimeMillis(),
         )
         val wasNew = flow.value.isNew
+        readCards(flow)
         flow.update { it.copy(messages = it.messages + user + assistant, loaded = true, loadError = null) }
         if (wasNew) addOptimisticSession(sessionId, text.ifBlank { files.joinToString(", ") { it.name } })
         noteSubject(sessionId)
@@ -1274,6 +1298,7 @@ class ChatEngine(
                 conversations.remove(sessionId)
                 hideArchivedChat(sessionId)
                 val cleared = store?.let { runCatching { it.write(sessionId, FollowUpQueue()) }.getOrDefault(false) } ?: true
+                store?.let { runCatching { it.writeCards(sessionId, emptyMap()) } }
                 if (cleared) store?.images(sessionId)?.let { photos -> scope.launch(Dispatchers.IO) { photos.clear() } }
                 renames.remove(sessionId)
                 _subjects.update { it - sessionId }
@@ -1450,7 +1475,9 @@ class ChatEngine(
                 else if (turn.origin.device == TurnOrigin.Device.Phone && settings.phoneControl &&
                     turn.review == null && turn.runId == null && turn.batch?.body == null) UUID.randomUUID().toString() else null
                 turn.widgetTarget = reference?.let { it to settings.server }
-                val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage, reference)
+                // A review leaves the cards out: its request has to be the same from every device.
+                val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage, reference,
+                    conversations[sessionId]?.value?.savedCards()?.values.orEmpty())
                 suspend fun requestInstructions(): String {
                     val base = withSkills(instructions, turn.text)
                     val replay = turn.replay ?: return base

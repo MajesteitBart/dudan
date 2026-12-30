@@ -402,6 +402,13 @@
     <!-- OpenUI replies -->
     <string name="openui_busy">Wacht tot het antwoord klaar is.</string>
     <string name="openui_submitted">Verstuurd in de chat</string>
+    <string name="openui_document">Document</string>
+    <string name="openui_document_copy">Document kopiëren</string>
+    <string name="openui_document_copied">Gekopieerd</string>
+    <string name="openui_document_close">Document sluiten</string>
+    <string name="openui_card_updated">%1$s bijgewerkt</string>
+    <string name="openui_card_unfinished">De update van %1$s is niet afgerond</string>
+    <string name="openui_not_saved">Je keuze is niet opgeslagen. Probeer het opnieuw.</string>
     <string name="openui_sources">Bronnen</string>
     <plurals name="openui_show_more_rows">
         <item quantity="one">Nog %d rij tonen</item>

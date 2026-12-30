@@ -52,6 +52,22 @@ When a button or form submit can't send because a reply is still coming in, duda
 
 Copy, share, the reply notification and read-aloud turn each block into the markdown it stands for: a table stays a table, and steps become a numbered list.
 
+### Lists and documents that stay
+
+A `SavedCard` is a card the user keeps using, such as a shopping, packing or task list. Tick an item and dudan saves it on that device at once. It sends no message and starts no turn. The tick is still there after a restart. Your next message in the chat tells the agent what is ticked, and when it changes the list, the original card changes where it stands. Ticks go with the item's name, so they survive a new order or a new group. An item that was removed and comes back starts unticked. The agent changes a tick only for the items it lists in the card's `changed` argument.
+
+A `Document` shows as a small tile. Tap it to read the text, with Copy and Close. On an unfolded phone or a wide window it opens beside the chat, and the chat list makes room on anything narrower than 1100 dp. On a narrow screen it opens over the chat, and Back or Escape returns to it. Ask for an edit in the chat and the open document changes in place. HTML in a document shows as text, and OpenUI in it shows as code.
+
+```
+root = SavedCard("groceries", [header, list])
+header = CardHeader("Groceries")
+list = CheckBoxGroup("list", [CheckBoxItem("Dog food", "2 kg", "dog-food"), CheckBoxItem("Eggs", "10", "eggs")])
+```
+
+Both are dudan's own additions to OpenUI. `SavedCards` in `openui/` finds every version of an id in the chat's answers, oldest first. An update that was cut off is ignored. Choices in check boxes, switches, radio buttons, selects, chips and option cards are saved, encrypted, per connection and chat. Text fields and everything inside a `Form` stay on screen until you send them. Each turn's instructions end with the item ids and their state as JSON, marked as data. Labels stay out, because they can hold text from a web page.
+
+Ticks don't sync between devices. A message steered into a running reply carries no card state, and a follow-up that is retried keeps the state it was first sent with. dudan finds versions in the answers it has loaded, so in a very long chat the card moves to the oldest loaded answer that has it. In Live mode and other spoken turns the agent can read the ticks and can't change the card.
+
 ## Scheduled tasks
 
 The clock in the drawer's bottom row opens Scheduled tasks. Each task shows its name, when it runs in a short sentence ("Weekdays at 07:30", "Elke 30 minuten, 07:00–22:59"), its next run on the phone's clock and the first lines of its instruction, with Run now and Pause or Resume. A schedule dudan can't put into words shows as the server wrote it, and a task that runs on another time zone's clock names that zone. Open a task for its instruction, schedule and recent results when the server shares them. When Clark held back a task's last results because it runs in shadow mode, the task says so on one line.

@@ -20,7 +20,7 @@ dudan for Windows brings the same Hermes chats to a PC. It talks to Hermes the w
 - Search across chats, skills and settings. Open Activity for ongoing work, Library for attachments and [Scheduled tasks](reference.md#results-in-dudan) for the schedules your server shares, recent results and previous task chats.
 - Attach files from the picker, clipboard or a drop. Edit a draft image before sending and open photos or videos in the viewer.
 - Replies stream in with the agent's steps, and approval requests show Hermes' choices, the same cards as on the phone.
-- Rich replies: tables, charts, steps, tabs, forms and follow-ups are drawn as on the phone, from the same [OpenUI](reference.md#rich-replies) blocks. Buttons, follow-ups and form submits send the next message, and links open in Windows' own apps. Settings > Replies turns them off.
+- Rich replies: tables, charts, steps, tabs, forms and follow-ups are drawn as on the phone, from the same [OpenUI](reference.md#rich-replies) blocks. [Saved lists and documents](reference.md#lists-and-documents-that-stay) work as on the phone. Buttons, follow-ups and form submits send the next message, and links open in Windows' own apps. Settings > Replies turns them off.
 - With a Clark server that has an [Agent screen](agent-screen.md), the chat shows the task's desktop as a card, live. Open shows it in a window of its own, beside the chat. Take control pauses the agent: click on the screen and your keyboard, mouse and wheel work on the agent's desktop, and a field takes longer text to paste. Return control hands it back. The card stops polling while dudan sits in the tray. An open Agent screen window keeps watching, also with the main window in the tray, until it's minimized: then it lets go of control, as a phone does when the viewer leaves the screen.
 - The model picker in the prompt bar has the same two defaults: one for chats started in the window, and a quick one for quick questions.
 - `$` lists Hermes' skills, as on the phone.
@@ -179,7 +179,7 @@ MOCK_HOST=127.0.0.1 MOCK_LANG=en MOCK_DESKTOP=1 node tools/mock-hermes/server.mj
 DUDAN_HOME=/tmp/dudan-dev ./gradlew :desktop:run       # connect to http://127.0.0.1:8650, key dev-key-dudan-0000000000
 ```
 
-`DesktopJourneyTest` walks through a first session against that mock: setup, a question, an approval, the model picker, an older chat, the accent, a rich reply and its follow-up, the Agent screen card, taking and returning control in the Agent screen, and a quick question. It draws the real screens off screen and saves a picture of each step in `desktop/build/ui-shots`. It runs only when given the mock's address:
+`SavedCardJourneyTest` ticks a list, restarts, and revises an open document in a wide and a narrow window. Start the mock with `MOCK_LANG=en` for it. `DesktopJourneyTest` walks through a first session against that mock: setup, a question, an approval, the model picker, an older chat, the accent, a rich reply and its follow-up, the Agent screen card, taking and returning control in the Agent screen, and a quick question. It draws the real screens off screen and saves a picture of each step in `desktop/build/ui-shots`. It runs only when given the mock's address:
 
 ```
 ./gradlew :desktop:test -Pdudan.mock=http://127.0.0.1:8650

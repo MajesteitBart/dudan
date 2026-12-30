@@ -7,6 +7,10 @@ import nl.bartvandermeeren.dudan.data.MessageQuote
 import nl.bartvandermeeren.dudan.data.ModelChoice
 import nl.bartvandermeeren.dudan.data.OutboundAttachment
 import nl.bartvandermeeren.dudan.data.SessionSummary
+import nl.bartvandermeeren.dudan.openui.CardChoices
+import nl.bartvandermeeren.dudan.openui.CardReply
+import nl.bartvandermeeren.dudan.openui.SavedCard
+import nl.bartvandermeeren.dudan.openui.SavedCards
 
 /** [Background] is a result a subagent delivered after the agent's turn ended; see [BackgroundResult]. */
 enum class Role { User, Assistant, Background }
@@ -120,7 +124,15 @@ data class Conversation(
     val checkingQueue: Boolean = false,
     /** The run this chat's turn is in, once the server named it; only that run takes steers. */
     val activeRunId: String? = null,
+    /** What the user ticked in this chat's cards, by card id; null until it is read from this device. */
+    val cardChoices: Map<String, CardChoices>? = null,
 ) {
+    /** The cards and documents the agent put in this chat, each in its latest version with the user's choices. */
+    fun savedCards(): Map<String, SavedCard> = SavedCards.resolve(
+        messages.filter { it.role == Role.Assistant }.map { CardReply(it.id, it.text, it.isStreaming) },
+        cardChoices.orEmpty(),
+    )
+
     val isBusy: Boolean get() = messages.lastOrNull()?.isStreaming == true
     val showGreeting: Boolean get() = messages.isEmpty() && !loading && loadError == null
 

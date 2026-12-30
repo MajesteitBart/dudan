@@ -1,5 +1,11 @@
 package nl.bartvandermeeren.dudan.assist
 
+import android.widget.Toast
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import nl.bartvandermeeren.dudan.ui.openui.DocumentPane
+import nl.bartvandermeeren.dudan.ui.openui.LocalSavedCards
+import nl.bartvandermeeren.dudan.ui.openui.SavedCardsHost
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -259,7 +265,7 @@ private fun ResponsePanel(
     val last = conversation.messages.lastOrNull()
     val retryId = conversation.retryId
     val reviewId = conversation.reviewId
-    LaunchedEffect(conversation.messages.size, last?.text?.length, last?.steps?.size) {
+    LaunchedEffect(conversation.messages.size, last?.text?.length, last?.steps?.size, last?.state) {
         listState.scrollToItem(conversation.messages.size)
     }
     Box(Modifier.fillMaxWidth().pane(RoundedCornerShape(28.dp), panel)) {
@@ -273,7 +279,25 @@ private fun ResponsePanel(
             }
             val context = LocalContext.current
             val openUiHost = remember(state) { OpenUiHost(send = state::sendFromReply, openUrl = { openExternalUrl(context, it) }) }
-            CompositionLocalProvider(LocalOpenUiHost provides openUiHost) {
+            val cards = remember(conversation.messages, conversation.cardChoices) { conversation.savedCards() }
+            var reading by remember(conversation.sessionId) { mutableStateOf<String?>(null) }
+            val jump = rememberCoroutineScope()
+            val notSaved = stringResource(R.string.openui_not_saved)
+            val savedCards = remember(cards) {
+                SavedCardsHost(
+                    cards = cards,
+                    save = { card, group, picks ->
+                        if (!state.engine.saveCard(conversation.sessionId, card, group, picks)) Toast.makeText(context, notSaved, Toast.LENGTH_SHORT).show()
+                    },
+                    show = { card ->
+                        if (card.isDocument) reading = card.id
+                        else jump.launch { listState.animateScrollToItem(conversation.messages.indexOfFirst { it.id == card.messageId }.coerceAtLeast(0)) }
+                    },
+                )
+            }
+            val document = reading?.let { cards[it] }
+            if (document != null) DocumentPane(document, onClose = { reading = null }, Modifier.heightIn(max = maxHeight))
+            else CompositionLocalProvider(LocalOpenUiHost provides openUiHost, LocalSavedCards provides savedCards) {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.heightIn(max = maxHeight),

@@ -91,6 +91,7 @@ import nl.bartvandermeeren.dudan.openui.OpenUiParser
 import nl.bartvandermeeren.dudan.openui.OpenUiProgram
 import nl.bartvandermeeren.dudan.openui.OpenUiText
 import nl.bartvandermeeren.dudan.openui.Pending
+import nl.bartvandermeeren.dudan.openui.SavedCard
 import nl.bartvandermeeren.dudan.openui.UiNode
 import nl.bartvandermeeren.dudan.openui.displayText
 import nl.bartvandermeeren.dudan.openui.unbind
@@ -131,6 +132,11 @@ internal class OpenUiScope(
     val inputs: SnapshotStateMap<String, Any?>,
     val streaming: Boolean,
     val host: OpenUiHost?,
+    /** The block's own text, which tells a saved card from an update to it. */
+    val source: String = "",
+    /** Set inside a saved card, where [save] keeps the choices made in it. */
+    val card: SavedCard? = null,
+    val save: (group: String, picks: Map<String, Boolean>) -> Unit = { _, _ -> },
     val busyNotice: () -> Unit,
 ) {
     fun values(): Map<String, Any?> = defaults + state
@@ -189,7 +195,7 @@ fun OpenUiBlock(source: String, modifier: Modifier = Modifier) {
     // Survives the re-parse on every streamed chunk, and the message scrolling out of the list and back.
     val state = rememberSaveable(saver = ValuesSaver) { mutableStateMapOf<String, Any?>() }
     val inputs = rememberSaveable(saver = ValuesSaver) { mutableStateMapOf<String, Any?>() }
-    val scope = OpenUiScope(program, defaults, state, inputs, streaming, host) { host?.onBusy?.invoke() }
+    val scope = OpenUiScope(program, defaults, state, inputs, streaming, host, source) { host?.onBusy?.invoke() }
     // A bug the evaluator hits on some model output must not take the app down with it; the block
     // then shows as code. The reply is stored, so a crash here would repeat on every visit.
     val root = runCatching { OpenUiEvaluator(program, scope.values()).root() }.getOrNull()
@@ -272,6 +278,7 @@ internal fun drawable(item: Any?, streaming: Boolean): Boolean = when (val v = u
 private fun Node(n: UiNode, modifier: Modifier, topLevel: Boolean) {
     when (n.type) {
         "Card" -> CardView(n, modifier, topLevel)
+        "SavedCard", "Document" -> SavedNodeView(n, modifier)
         "Stack" -> StackView(n, modifier)
         "CardHeader" -> CardHeaderView(n, modifier)
         "InlineHeader" -> InlineHeaderView(n, modifier)
@@ -312,7 +319,7 @@ private val INPUT_TYPES = nl.bartvandermeeren.dudan.openui.OpenUiLibrary.inputs
 
 /** The reply's own Card sits on the sky like any answer; a Card inside it gets a quiet pane. */
 @Composable
-private fun CardView(n: UiNode, modifier: Modifier, topLevel: Boolean) {
+internal fun CardView(n: UiNode, modifier: Modifier, topLevel: Boolean) {
     val content: @Composable () -> Unit = {
         Children(n.list("children"))
         Sources(OpenUiText.cardSources(n))

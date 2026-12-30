@@ -410,6 +410,13 @@
     <!-- OpenUI replies -->
     <string name="openui_busy">Wait until the reply is finished.</string>
     <string name="openui_submitted">Submitted to chat</string>
+    <string name="openui_document">Document</string>
+    <string name="openui_document_copy">Copy document</string>
+    <string name="openui_document_copied">Copied</string>
+    <string name="openui_document_close">Close document</string>
+    <string name="openui_card_updated">%1$s updated</string>
+    <string name="openui_card_unfinished">The update to %1$s wasn\'t finished</string>
+    <string name="openui_not_saved">Couldn\'t save your choice. Try again.</string>
     <string name="openui_sources">Sources</string>
     <plurals name="openui_show_more_rows">
         <item quantity="one">Show %d more row</item>

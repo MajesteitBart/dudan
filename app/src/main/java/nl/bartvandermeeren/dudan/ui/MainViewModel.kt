@@ -476,6 +476,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private data class ThreadVisit(val sessionId: String, val position: MessagePosition?)
     private val threadTrail = mutableStateListOf<ThreadVisit>()
     internal var messageTarget by mutableStateOf<MessagePosition?>(null)
+    /** The document that is open beside or over its chat, as chat and document id. */
+    internal var openDocument by mutableStateOf<Pair<String, String>?>(null)
     private var navigation = 0L
     internal val canReturnToThread get() = threadTrail.isNotEmpty()
 

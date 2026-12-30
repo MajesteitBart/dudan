@@ -109,6 +109,7 @@ import nl.bartvandermeeren.dudan.ui.components.outlined
 import nl.bartvandermeeren.dudan.ui.components.pane
 import nl.bartvandermeeren.dudan.ui.components.rememberImageBitmap
 import nl.bartvandermeeren.dudan.ui.components.threadText
+import nl.bartvandermeeren.dudan.ui.openui.LocalCardMessage
 import nl.bartvandermeeren.dudan.ui.openui.LocalFormReply
 import nl.bartvandermeeren.dudan.ui.openui.LocalStreaming
 import nl.bartvandermeeren.dudan.ui.theme.GoogleSansCode
@@ -296,7 +297,7 @@ fun AssistantMessageItem(
         }
         message.approval?.let { ApprovalCard(it, onApproval) }
         if (message.text.isNotBlank()) {
-            CompositionLocalProvider(LocalStreaming provides message.isStreaming, LocalFormReply provides formReply) {
+            CompositionLocalProvider(LocalStreaming provides message.isStreaming, LocalFormReply provides formReply, LocalCardMessage provides message.id) {
                 QuoteSelection(message.id, message.text) { Markdown(message.text) }
             }
         }

@@ -20,6 +20,9 @@ object OpenUiText {
 
     fun containsOpenUi(markdown: String): Boolean = openUiBlocks(markdown).isNotEmpty()
 
+    /** The source of every OpenUI block in [markdown], in order. */
+    internal fun sources(markdown: String): List<String> = openUiBlocks(markdown).map { it.literal }
+
     /** [markdown] with every OpenUI block replaced by its markdown equivalent. */
     fun expand(markdown: String): String {
         val blocks = openUiBlocks(markdown)
@@ -69,7 +72,8 @@ object OpenUiText {
     private fun drawsSomething(n: UiNode, hasIcon: (String) -> Boolean): Boolean {
         val visible = { value: Any? -> hasRenderableRoot(value, hasIcon) }
         return when (n.type) {
-            "Card" -> visible(n["children"]) || cardSources(n).isNotEmpty()
+            "Card", "SavedCard" -> visible(n["children"]) || cardSources(n).isNotEmpty()
+            "Document" -> n.hasText("title") || n.hasText("markdown")
             "Stack" -> visible(n["children"])
             "CardHeader" -> n.hasText("title") || n.hasText("subtitle")
             "InlineHeader" -> n.hasText("heading") || n.hasText("description")
@@ -160,8 +164,12 @@ object OpenUiText {
 
     private fun node(n: UiNode, out: MutableList<String>) {
         when (n.type) {
-            "Card" -> {
-                write(n["children"], out)
+            "Document" -> {
+                n.string("title")?.let { out += "## $it" }
+                n.string("markdown")?.let { out += it }
+            }
+            "Card", "SavedCard" -> {
+                if (n.type == "SavedCard") savedItems(n["children"], out) else write(n["children"], out)
                 // Numbered like on screen, so citations such as [1] still point somewhere.
                 cardSources(n).mapIndexed { i, source ->
                     val url = displayText(source["url"])
@@ -240,6 +248,18 @@ object OpenUiText {
                     else -> Unit
                 }
             }
+        }
+    }
+
+    /** A saved card is a list to read as much as a control, so its items count as text. Ticks are left out: they change later. */
+    private fun savedItems(value: Any?, out: MutableList<String>) {
+        when (val v = unbind(value)) {
+            is List<*> -> v.forEach { savedItems(it, out) }
+            is UiNode -> if (SavedCards.keeps(v)) {
+                v.nodes("items").mapNotNull { it.string("label") ?: it.string("title") }
+                    .takeIf { it.isNotEmpty() }?.let { items -> out += items.joinToString("\n") { "- $it" } }
+            } else write(v, out)
+            else -> write(v, out)
         }
     }
 
