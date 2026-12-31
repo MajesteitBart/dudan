@@ -424,6 +424,7 @@
     <string name="editor_edit">Bewerken</string>
     <string name="editor_done">Klaar</string>
     <string name="editor_hint">Hier bewaard. Het gaat mee met je volgende bericht in deze chat.</string>
+    <string name="editor_unsaved">Niet-opgeslagen wijzigingen</string>
     <string name="editor_original">Terug naar de versie van de assistent</string>
     <string name="editor_restore">Mijn tekst terugzetten</string>
     <string name="editor_newer">Er is een nieuwere versie. Die is gemaakt zonder wat jij schreef, dus je tekst staat er nog.</string>

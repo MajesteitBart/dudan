@@ -295,15 +295,22 @@ fun DocumentPane(
     val change = cards?.change
     val place = cards?.chat + "/" + card.id
     val draft = cards?.drafts?.get(place)
-    fun keep(writing: DocumentDraft) {
+    fun store(next: (SavedCard) -> CardChoices): Boolean {
+        if (change?.invoke(card.id, next) == true) return true
+        host?.onNotSaved?.invoke()
+        return false
+    }
+    fun keep(writing: DocumentDraft? = draft): Boolean {
+        if (writing == null || writing.version == writing.saved) return true
+        if (cards?.drafts?.get(place) !== writing) return false
         val version = writing.version
-        if (version == writing.saved || change == null) return
-        if (change(card.id) { it.edited(writing.texts(), System.currentTimeMillis(), writing.source) }) writing.saved = version
-        else host?.onNotSaved?.invoke()
+        if (!store { it.edited(writing.texts(), System.currentTimeMillis(), writing.source) }) return false
+        writing.saved = version
+        return true
     }
     fun choose(next: (SavedCard) -> CardChoices) {
-        cards?.drafts?.remove(place)
-        change?.invoke(card.id, next)
+        // A version choice must put aside even the keystrokes still waiting for autosave.
+        if (keep() && store(next)) cards?.drafts?.remove(place)
     }
     if (draft != null) {
         val current by rememberUpdatedState<(DocumentDraft) -> Unit> { keep(it) }
@@ -335,10 +342,8 @@ fun DocumentPane(
                 if (draft != null) Icons.Outlined.Check else Icons.Outlined.Edit,
                 stringResource(if (draft != null) Res.string.editor_done else Res.string.editor_edit),
                 onClick = {
-                    if (draft == null) cards.drafts[place] = DocumentDraft(card) else {
-                        keep(draft)
-                        cards.drafts.remove(place)
-                    }
+                    if (draft == null) cards.drafts[place] = DocumentDraft(card)
+                    else if (keep()) cards.drafts.remove(place)
                 }, iconSize = 20.dp, tint = if (draft != null) LocalAccent.current.soft else Palette.Icon,
             )
             PlainIconButton(
@@ -367,7 +372,7 @@ fun DocumentPane(
         if (card.newer && change != null) Column(Modifier.fillMaxWidth().background(LocalAccent.current.soft.copy(alpha = .12f)).padding(start = 20.dp, end = 12.dp, top = 10.dp)) {
             Text(stringResource(Res.string.editor_newer), style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary)
             Row {
-                TextButton(onClick = { draft?.let(::keep); change(card.id) { it.keepMine() } }) { Text(stringResource(Res.string.editor_keep)) }
+                TextButton(onClick = { if (keep()) store { it.keepMine() } }) { Text(stringResource(Res.string.editor_keep)) }
                 TextButton(onClick = { choose { it.takeNewer() } }) { Text(stringResource(Res.string.editor_take)) }
             }
         }
@@ -396,7 +401,8 @@ fun DocumentPane(
         }
         if (draft != null) Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             FormatBar(draft, onAsk = ask)
-            Text(stringResource(Res.string.editor_hint), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = Palette.TextSecondary, textAlign = TextAlign.Center)
+            val hint = if (draft.version == draft.saved) Res.string.editor_hint else Res.string.editor_unsaved
+            Text(stringResource(hint), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = Palette.TextSecondary, textAlign = TextAlign.Center)
         }
     }
 }

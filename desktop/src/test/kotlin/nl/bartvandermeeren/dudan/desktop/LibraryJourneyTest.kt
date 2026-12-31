@@ -192,11 +192,29 @@ class LibraryJourneyTest {
             waitForText("There is a newer version", substring = true)
             assertTrue(written().startsWith("My own Saturday"))
             shot("library-4-choice")
-            onNodeWithText("Use the newer one").performClick()
+            // Choose before the last keystrokes have reached the 400 ms autosave.
+            writing().performSemanticsAction(SemanticsActions.SetSelection) { it(0, 0, false) }
+            waitForIdle()
+            mainClock.autoAdvance = false
+            try {
+                writing().performTextInput("Last edit: ")
+                mainClock.advanceTimeByFrame()
+                assertTrue(written(), written().startsWith("Last edit: My own Saturday"))
+                assertTrue(vm.drafts.values.single().let { it.version != it.saved })
+                shot("library-5-pending")
+                onNodeWithText("Use the newer one").performClick()
+            } finally {
+                mainClock.autoAdvance = true
+            }
             waitForText("Nothing planned. Sleep in and read.")
+            shot("library-6-newer")
+            val saved = vm.conversation.value.savedCards().getValue("weekend-plan").choices.mine
+            assertTrue(saved.toString(), saved?.parts?.get(0)?.contains("Last edit: My own Saturday") == true)
             onNodeWithContentDescription("More", useUnmergedTree = false).let { onAllNodesWithContentDescription("More") }.onLast().performClick()
             onNodeWithText("Bring back my text").performClick()
-            waitForText("My own Saturday")
+            waitForIdle()
+            shot("library-7-restored")
+            waitForText("Last edit: My own Saturday")
             onNodeWithText("There is a newer version", substring = true).assertDoesNotExist()
         }
     }
@@ -220,6 +238,24 @@ class LibraryJourneyTest {
         writing().performSemanticsAction(SemanticsActions.SetSelection) { it(0, 0, false) }
         writing().performTextInput("Well: ")
         waitUntil(timeoutMillis = 5_000) { vm.conversation.value.savedCards().getValue("weekend-plan").copyText().startsWith("## Well: Our Saturday") }
+
+        // A nonempty directory in the temporary profile blocks the store's atomic write.
+        val blocked = profile.resolve("followups.json.tmp")
+        assertTrue(blocked.mkdir())
+        val marker = blocked.resolve("busy").apply { writeText("busy") }
+        writing().performSemanticsAction(SemanticsActions.SetSelection) { it(0, 0, false) }
+        waitForIdle()
+        writing().performTextInput("Retry ")
+        onNodeWithContentDescription("Done").performClick()
+        waitForIdle()
+        assertTrue(written(), written().startsWith("Retry Well: Our Saturday"))
+        assertFalse(vm.conversation.value.savedCards().getValue("weekend-plan").copyText().contains("Retry Well"))
+        onNodeWithText("Unsaved changes").assertIsDisplayed()
+        shot("library-8-retry")
+        assertTrue(marker.delete() && blocked.delete())
+        onNodeWithContentDescription("Done").performClick()
+        waitForText("Retry Well: Our Saturday")
+        onNodeWithContentDescription("Edit").assertExists()
     }
 
     @Test

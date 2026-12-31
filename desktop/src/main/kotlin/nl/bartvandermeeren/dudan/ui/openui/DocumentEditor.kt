@@ -114,7 +114,7 @@ internal class DocumentDraft(card: SavedCard) {
     /** Goes up with every change, and [saved] follows once it is kept. */
     var version by mutableIntStateOf(0)
         private set
-    var saved = 0
+    var saved by mutableIntStateOf(0)
     private val undone = ArrayDeque<Step>()
     private val done = ArrayDeque<Step>()
     private var last = 0L

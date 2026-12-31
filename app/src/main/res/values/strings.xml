@@ -432,6 +432,7 @@
     <string name="editor_edit">Edit</string>
     <string name="editor_done">Done</string>
     <string name="editor_hint">Saved here. It goes along with your next message in this chat.</string>
+    <string name="editor_unsaved">Unsaved changes</string>
     <string name="editor_original">Back to the assistant’s version</string>
     <string name="editor_restore">Bring back my text</string>
     <string name="editor_newer">There is a newer version. It was made without what you wrote, so your text is still here.</string>
