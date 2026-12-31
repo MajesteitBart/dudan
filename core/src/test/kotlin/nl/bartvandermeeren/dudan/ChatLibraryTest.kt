@@ -138,6 +138,20 @@ class ChatLibraryTest {
         }
     }
 
+    @Test fun oneRecentPhotoDoesNotHideTheFourthChatsDocument() = runBlocking {
+        MockWebServer().use { server ->
+            val answers = mutableListOf<LibraryReply>()
+            val pager = LibraryPager(api(server), null, "Untitled") { answers += it }
+            server.json("""{"data":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}]}""")
+            server.json("""{"pagination":{"order":"latest"},"data":[{"id":"p","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,abc"}]}]}""")
+            repeat(2) { server.json("""{"pagination":{"order":"latest"},"data":[]}""") }
+            server.json("""{"pagination":{"order":"latest"},"data":[{"id":"r","role":"assistant","content":"```openui-lang\nroot = Document(\"plan\", \"Plan\", \"Go by train\")\n```"}]}""")
+            pager.load(true, { _, _ -> }) {}
+            assertEquals("d", answers.single().chat)
+            assertFalse(pager.hasMore)
+        }
+    }
+
     @Test fun stopsAfterSixEmptyReadsAndResumesAtNextChat() = runBlocking {
         MockWebServer().use { server ->
             val pager = LibraryPager(api(server), null, "Untitled")

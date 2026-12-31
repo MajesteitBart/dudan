@@ -158,15 +158,15 @@ class LibraryPager(
 
     /** Opening the screen must never start an unbounded walk through history. */
     suspend fun load(initial: Boolean, photo: (LibraryFile, String) -> Unit, accept: (List<LibraryFile>) -> Unit) {
-        // Keep the first three recent pages, plus at most one opening row per long chat.
-        // Spend unused probes on nearby chats only when the first pages had no media.
+        // Use spare reads in the six-request budget for nearby chats. A single file in the
+        // first three shouldn't hide a document in the fourth just because the grid is short.
         var pages = 0
         var hits = 0
         repeat(if (initial) 6 else 8) { index ->
             val opening = pending.firstOrNull()?.opening == true
             if (!hasMore || hits >= 12) return
             if (!opening) {
-                if (initial && pages >= 3 && (hits > 0 || pending.isEmpty())) return
+                if (initial && pages >= 3 && pending.isEmpty()) return
                 if (index > 0) delay(400)
                 pages++
             }

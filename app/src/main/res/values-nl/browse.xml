@@ -34,6 +34,7 @@
     <string name="library_recent">Recente geschiedenis</string>
     <string name="library_no_recent">Geen resultaten in de geladen berichten.</string>
     <string name="library_load_more">Meer geschiedenis laden</string>
+    <string name="library_loading_more">Oudere berichten laden…</string>
     <string name="skill_summary_only">Deze verbinding geeft alleen een beschrijving.</string>
     <string name="library_empty">Nog geen bestanden of foto’s in deze chats.</string>
     <string name="library_partial">De lijst is mogelijk onvolledig. Een deel van de geschiedenis kon niet worden geladen.</string>

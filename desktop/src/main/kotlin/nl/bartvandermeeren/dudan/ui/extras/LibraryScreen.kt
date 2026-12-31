@@ -61,10 +61,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -252,7 +256,6 @@ internal fun LibraryScreen(vm: MainViewModel, settings: AppSettings, thisChat: B
             throw e
         } catch (_: Exception) {
             failed = true
-            cache.loaded = false
         } finally {
             checking = false
         }
@@ -287,15 +290,15 @@ internal fun LibraryScreen(vm: MainViewModel, settings: AppSettings, thisChat: B
         }
     }
     val shown = view.from?.let { from -> items.filter { it.chat == from } } ?: items
-    // At the end of the list it reads on by itself, but never through all of a long history: after a few times the user asks.
-    var walked by remember(cache, view.query, view.filter) { mutableIntStateOf(0) }
-    val atEnd by remember(view) {
-        derivedStateOf { view.grid.layoutInfo.let { grid -> (grid.visibleItemsInfo.maxOfOrNull { it.index } ?: 0) >= grid.totalItemsCount - 2 } }
-    }
-    LaunchedEffect(cache, checking, atEnd, walked) {
-        if (!checking && atEnd && !failed && cache.loaded && cache.more && walked < 4) {
-            walked++
-            request++
+    // Filtering can leave just the footer. Fetch one batch when the user scrolls to the end.
+    val paging = remember(cache, view) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (consumed.y < 0 && !view.grid.canScrollForward && !checking && !failed && cache.loaded && cache.more) {
+                    request++
+                }
+                return Offset.Zero
+            }
         }
     }
     val open = view.open
@@ -324,14 +327,15 @@ internal fun LibraryScreen(vm: MainViewModel, settings: AppSettings, thisChat: B
             }
             LibraryScope(items, view, chat?.second, unnamed)
             LazyVerticalStaggeredGrid(
-                columns = StaggeredGridCells.Adaptive(220.dp), state = view.grid, modifier = Modifier.weight(1f).fillMaxWidth(),
+                columns = StaggeredGridCells.Adaptive(220.dp), state = view.grid, modifier = Modifier.weight(1f).fillMaxWidth().nestedScroll(paging),
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp), verticalItemSpacing = 12.dp,
             ) {
                 if (shown.isEmpty()) item(span = StaggeredGridItemSpan.FullLine) {
                     Text(stringResource(when {
-                        checking -> Res.string.library_searching
-                        view.query.isNotBlank() || view.filter != 0 -> if (cache.more) Res.string.library_no_recent else Res.string.browse_empty
+                        checking && !cache.loaded -> Res.string.library_searching
+                        cache.more -> Res.string.library_no_recent
+                        view.query.isNotBlank() || view.filter != 0 || view.from != null -> Res.string.browse_empty
                         else -> Res.string.library_none
                     }), Modifier.padding(12.dp), color = Palette.TextSecondary)
                 }
@@ -344,9 +348,10 @@ internal fun LibraryScreen(vm: MainViewModel, settings: AppSettings, thisChat: B
                 if (!checking && (failed || cache.incomplete)) item(span = StaggeredGridItemSpan.FullLine) {
                     BrowseFailure(Res.string.library_partial) { if (failed) request++ else refresh++ }
                 }
-                if (!checking && !failed && cache.more) item(span = StaggeredGridItemSpan.FullLine) {
+                if (!failed && cache.more && (!checking || cache.loaded)) item(span = StaggeredGridItemSpan.FullLine) {
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        TextButton(onClick = { request++ }, modifier = Modifier.glass(RoundedCornerShape(24.dp)).heightIn(min = 48.dp),
+                        if (checking) Text(stringResource(Res.string.library_loading_more), color = Palette.TextSecondary)
+                        else TextButton(onClick = { request++ }, modifier = Modifier.glass(RoundedCornerShape(24.dp)).heightIn(min = 48.dp),
                             contentPadding = PaddingValues(horizontal = 24.dp)) {
                             Text(stringResource(Res.string.library_load_more), color = Palette.TextPrimary)
                         }
